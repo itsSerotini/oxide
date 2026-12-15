@@ -1,0 +1,497 @@
+//! Window, event loop and frame scheduling.
+//!
+//! Frames are rendered on demand: input, an in-flight animation, a page load or the
+//! palette caret schedule the next one; an idle browser draws nothing.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use oxide_gfx::{Gfx, Point, Scene};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use oxide_core::loader::Loader;
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
+
+use crate::chrome;
+use crate::commands::Command;
+use crate::palette::Target;
+use crate::shell::{Action, Shell, WindowAction};
+use crate::tokens::{Sizes, ThemeMode};
+use crate::ui::{CursorKind, Input, Ui, UiOutcome, UiState};
+
+/// Opens the browser window and runs until it closes.
+pub fn run() -> Result<()> {
+    run_with(Vec::new())
+}
+
+/// Like [`run`], opening each of `urls` (omnibox input is accepted) in a new tab.
+pub fn run_with(urls: Vec<String>) -> Result<()> {
+    let event_loop = EventLoop::<Wake>::with_user_event().build()?;
+    let mut app = App { win: None, error: None, proxy: event_loop.create_proxy(), startup_urls: urls };
+    event_loop.run_app(&mut app)?;
+    match app.error.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Sent from network threads when a page load reports progress or finishes.
+#[derive(Debug, Clone, Copy)]
+pub struct Wake;
+
+struct App {
+    win: Option<WindowState>,
+    error: Option<anyhow::Error>,
+    proxy: EventLoopProxy<Wake>,
+    startup_urls: Vec<String>,
+}
+
+struct WindowState {
+    gfx: Gfx,
+    window: Arc<Window>,
+    shell: Shell,
+    scene: Scene,
+    ui_state: UiState,
+    input: Input,
+    modifiers: ModifiersState,
+    outcome: UiOutcome,
+    edge: Option<ResizeDirection>,
+    cursor: CursorIcon,
+    shown: bool,
+    last_drag_click: Option<Instant>,
+    next_blink: Option<Instant>,
+    loader: Loader,
+}
+
+fn theme_from(t: Option<winit::window::Theme>) -> ThemeMode {
+    match t {
+        Some(winit::window::Theme::Light) => ThemeMode::Light,
+        _ => ThemeMode::Dark,
+    }
+}
+
+impl App {
+    fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
+            .with_title("Oxide")
+            .with_inner_size(LogicalSize::new(1360.0, 860.0))
+            .with_min_inner_size(LogicalSize::new(640.0, 420.0))
+            .with_decorations(false)
+            .with_visible(false);
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            attrs = attrs.with_undecorated_shadow(true).with_corner_preference(CornerPreference::Round);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            // Keep the native traffic lights; content extends underneath the titlebar.
+            attrs = attrs
+                .with_decorations(true)
+                .with_titlebar_transparent(true)
+                .with_title_hidden(true)
+                .with_fullsize_content_view(true);
+        }
+        let window = Arc::new(event_loop.create_window(attrs)?);
+        let gfx = pollster::block_on(Gfx::new(window.clone()))?;
+        let mut shell = Shell::new(theme_from(window.theme()));
+        shell.maximized = window.is_maximized();
+        for u in self.startup_urls.drain(..) {
+            shell.browser.open_tab(&oxide_core::resolve_input(&u));
+        }
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        let loader = Loader::new(
+            shell.browser.https_mode,
+            Arc::new(move || {
+                if let Ok(p) = proxy.lock() {
+                    let _ = p.send_event(Wake);
+                }
+            }),
+        )?;
+        window.request_redraw();
+        self.win = Some(WindowState {
+            gfx,
+            window,
+            shell,
+            scene: Scene::default(),
+            ui_state: UiState::default(),
+            input: Input::default(),
+            modifiers: ModifiersState::empty(),
+            outcome: UiOutcome { redraw: false, animating: false, cursor: CursorKind::Default, in_drag_region: false },
+            edge: None,
+            cursor: CursorIcon::Default,
+            shown: false,
+            last_drag_click: None,
+            next_blink: None,
+            loader,
+        });
+        Ok(())
+    }
+}
+
+impl ApplicationHandler<Wake> for App {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: Wake) {
+        let Some(w) = self.win.as_mut() else { return };
+        let mut changed = false;
+        for ev in w.loader.drain() {
+            changed |= w.shell.browser.apply_load_event(ev);
+        }
+        if changed {
+            w.shell.palette.invalidate();
+            w.window.request_redraw();
+        }
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.win.is_none() {
+            match self.create_window(event_loop) {
+                // Hidden windows get no RedrawRequested on Windows: paint the first frame
+                // directly, which also reveals the window without a white flash.
+                Ok(()) => {
+                    if let Some(w) = self.win.as_mut() {
+                        w.frame(event_loop);
+                    }
+                }
+                Err(e) => {
+                    self.error = Some(e);
+                    event_loop.exit();
+                }
+            }
+        }
+    }
+
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+        if let (StartCause::ResumeTimeReached { .. }, Some(w)) = (cause, &self.win) {
+            w.window.request_redraw();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(w) = self.win.as_mut() else { return };
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::RedrawRequested => w.frame(event_loop),
+            WindowEvent::Resized(size) => {
+                let scale = w.window.scale_factor() as f32;
+                w.gfx.resize(size.width, size.height, scale);
+                w.shell.maximized = w.window.is_maximized();
+                w.window.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let size = w.window.inner_size();
+                w.gfx.resize(size.width, size.height, scale_factor as f32);
+                w.window.request_redraw();
+            }
+            WindowEvent::ThemeChanged(t) => {
+                w.shell.system_theme = theme_from(Some(t));
+                w.window.request_redraw();
+            }
+            WindowEvent::ModifiersChanged(m) => w.modifiers = m.state(),
+            WindowEvent::CursorMoved { position, .. } => w.on_cursor(position),
+            WindowEvent::CursorLeft { .. } => {
+                w.input.mouse = None;
+                w.window.request_redraw();
+            }
+            WindowEvent::MouseInput { state, button, .. } => w.on_mouse(state, button, event_loop),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
+                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / w.gfx.scale(),
+                };
+                w.input.scroll += dy;
+                w.window.request_redraw();
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                if event.state == ElementState::Pressed {
+                    w.on_key(&event, event_loop);
+                }
+            }
+            WindowEvent::Focused(_) | WindowEvent::Occluded(false) => w.window.request_redraw(),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let flow = match self.win.as_ref().and_then(|w| w.next_blink) {
+            Some(t) => ControlFlow::WaitUntil(t),
+            None => ControlFlow::Wait,
+        };
+        event_loop.set_control_flow(flow);
+    }
+}
+
+impl WindowState {
+    fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let busy = self.shell.browser.tick(now);
+        let theme = self.shell.theme();
+        let (w, h) = self.gfx.logical_size();
+
+        let build_start = Instant::now();
+        let mut actions = Vec::new();
+        let outcome = {
+            let mut ui = Ui::new(&mut self.scene, &mut self.gfx.text, theme, &self.input, &mut self.ui_state, now);
+            chrome::build(&mut ui, &mut self.shell, w, h, &mut actions);
+            ui.finish()
+        };
+        self.shell.perf.build_ms = build_start.elapsed().as_secs_f32() * 1000.0;
+
+        let stats = self.gfx.render(&self.scene, theme.p().bg_sidebar);
+        if stats.presented {
+            self.shell.perf.encode_ms = stats.encode_ms;
+            if outcome.animating {
+                self.shell.perf.record_present(now);
+            }
+        }
+        if !self.shown {
+            // Some swapchains will not present to a hidden window; reveal and paint again.
+            self.window.set_visible(true);
+            self.shown = true;
+            self.window.request_redraw();
+        }
+        self.input.end_frame();
+        self.outcome = outcome;
+
+        let had_actions = !actions.is_empty();
+        for a in actions {
+            self.apply(a, event_loop);
+        }
+        self.dispatch_loads();
+        self.update_cursor();
+
+        // Caret blink is the only timer; everything else is event- or animation-driven.
+        self.next_blink = self.shell.palette.open.then(|| {
+            let half = theme.tokens.motion.caret_blink;
+            let since = now.saturating_duration_since(self.shell.palette.opened_at).as_secs_f32();
+            let next = ((since / half).floor() + 1.0) * half;
+            self.shell.palette.opened_at + Duration::from_secs_f32(next)
+        });
+        if outcome.redraw || busy || had_actions || !stats.presented {
+            self.window.request_redraw();
+        }
+    }
+
+    /// Hands navigations queued by the model to the loader.
+    fn dispatch_loads(&mut self) {
+        let requests = self.shell.browser.take_load_requests();
+        if requests.is_empty() {
+            return;
+        }
+        let (w, h) = self.gfx.logical_size();
+        let viewport_w = (w - if self.shell.sidebar_open && !self.shell.zen { self.shell.sidebar_width } else { 0.0 }).max(320.0);
+        let media = oxide_css::media::MediaContext { width: viewport_w, height: h, ..Default::default() };
+        for r in requests {
+            self.loader.start(r.tab, r.nav, r.url, media);
+        }
+    }
+
+    fn apply(&mut self, action: Action, event_loop: &ActiveEventLoop) {
+        if let Some(wa) = self.shell.apply(action, Instant::now()) {
+            self.window_action(wa, event_loop);
+        }
+    }
+
+    fn window_action(&mut self, wa: WindowAction, event_loop: &ActiveEventLoop) {
+        match wa {
+            WindowAction::Minimize => self.window.set_minimized(true),
+            WindowAction::ToggleMaximize => self.window.set_maximized(!self.window.is_maximized()),
+            WindowAction::Close => event_loop.exit(),
+            WindowAction::ToggleFullscreen => {
+                let fs = self.shell.zen.then_some(Fullscreen::Borderless(None));
+                self.window.set_fullscreen(fs);
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn logical(&self, p: PhysicalPosition<f64>) -> Point {
+        let s = self.gfx.scale();
+        Point::new(p.x as f32 / s, p.y as f32 / s)
+    }
+
+    fn on_cursor(&mut self, position: PhysicalPosition<f64>) {
+        let m = self.logical(position);
+        self.input.mouse = Some(m);
+        self.input.mouse_moved = true;
+        self.edge = self.resize_edge(m);
+        self.update_cursor();
+        self.window.request_redraw();
+    }
+
+    /// Borderless windows resize from an invisible band along their edges.
+    fn resize_edge(&self, m: Point) -> Option<ResizeDirection> {
+        if self.shell.maximized || self.shell.zen || self.shell.native_traffic_lights {
+            return None;
+        }
+        let (w, h) = self.gfx.logical_size();
+        let e = Sizes::DEFAULT.window_edge;
+        let (l, r) = (m.x < e, m.x > w - e);
+        let (t, b) = (m.y < e * 0.5, m.y > h - e);
+        Some(match (t, b, l, r) {
+            (true, _, true, _) => ResizeDirection::NorthWest,
+            (true, _, _, true) => ResizeDirection::NorthEast,
+            (_, true, true, _) => ResizeDirection::SouthWest,
+            (_, true, _, true) => ResizeDirection::SouthEast,
+            (true, ..) => ResizeDirection::North,
+            (_, true, ..) => ResizeDirection::South,
+            (_, _, true, _) => ResizeDirection::West,
+            (_, _, _, true) => ResizeDirection::East,
+            _ => return None,
+        })
+    }
+
+    fn update_cursor(&mut self) {
+        let icon = match self.edge {
+            Some(ResizeDirection::East | ResizeDirection::West) => CursorIcon::EwResize,
+            Some(ResizeDirection::North | ResizeDirection::South) => CursorIcon::NsResize,
+            Some(ResizeDirection::NorthWest | ResizeDirection::SouthEast) => CursorIcon::NwseResize,
+            Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest) => CursorIcon::NeswResize,
+            None => match self.outcome.cursor {
+                CursorKind::Default => CursorIcon::Default,
+                CursorKind::Text => CursorIcon::Text,
+                CursorKind::ResizeEw => CursorIcon::EwResize,
+            },
+        };
+        if icon != self.cursor {
+            self.cursor = icon;
+            self.window.set_cursor(icon);
+        }
+    }
+
+    fn on_mouse(&mut self, state: ElementState, button: MouseButton, event_loop: &ActiveEventLoop) {
+        let pressed = state == ElementState::Pressed;
+        match button {
+            MouseButton::Left => {}
+            MouseButton::Back if pressed => return self.apply(Action::Run(Command::Back), event_loop),
+            MouseButton::Forward if pressed => return self.apply(Action::Run(Command::Forward), event_loop),
+            _ => return,
+        }
+        if pressed {
+            if let Some(dir) = self.edge {
+                let _ = self.window.drag_resize_window(dir);
+                return;
+            }
+            if self.outcome.in_drag_region && !self.shell.palette.open {
+                let now = Instant::now();
+                let double = self.last_drag_click.is_some_and(|t| now - t < Duration::from_millis(400));
+                self.last_drag_click = Some(now);
+                if double {
+                    self.window_action(WindowAction::ToggleMaximize, event_loop);
+                } else {
+                    let _ = self.window.drag_window();
+                }
+                return;
+            }
+            self.input.down = true;
+            self.input.pressed = true;
+        } else {
+            self.input.down = false;
+            self.input.released = true;
+        }
+        self.window.request_redraw();
+    }
+
+    fn on_key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        let alt = self.modifiers.alt_key();
+        let shift = self.modifiers.shift_key();
+        let char_key = match &event.logical_key {
+            Key::Character(s) => s.to_lowercase(),
+            _ => String::new(),
+        };
+        let physical = match event.physical_key {
+            PhysicalKey::Code(c) => Some(c),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        self.window.request_redraw();
+
+        if self.shell.palette.open {
+            let rows = chrome::palette_visible_rows(self.gfx.logical_size().1, &self.shell.theme().tokens);
+            let pal = &mut self.shell.palette;
+            pal.opened_at = Instant::now(); // keep the caret solid while typing
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => pal.hide(),
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(a) = pal.selected_action() {
+                        self.apply(Action::Palette(a), event_loop);
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => pal.move_selection(1, rows),
+                Key::Named(NamedKey::ArrowUp) => pal.move_selection(-1, rows),
+                Key::Named(NamedKey::Tab) => pal.move_selection(if shift { -1 } else { 1 }, rows),
+                Key::Named(NamedKey::Backspace) => pal.backspace(ctrl),
+                _ if ctrl && char_key == "a" => pal.select_all(),
+                _ if ctrl && (char_key == "k" || char_key == "l") => pal.hide(),
+                _ if !ctrl && !alt || (ctrl && alt) => {
+                    // Ctrl+Alt is AltGr on many layouts; let its characters through.
+                    if let Some(text) = &event.text {
+                        let typed: String = text.chars().filter(|c| !c.is_control()).collect();
+                        if !typed.is_empty() {
+                            pal.insert(&typed);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let cmd = match (&event.logical_key, physical) {
+            (Key::Named(NamedKey::F11), _) => Some(Command::ToggleZen),
+            (_, Some(KeyCode::KeyS)) if ctrl && alt => Some(Command::ToggleZen),
+            (Key::Named(NamedKey::F5), _) => Some(Command::Reload),
+            (Key::Named(NamedKey::Tab), _) if ctrl => {
+                Some(if shift { Command::PrevTab } else { Command::NextTab })
+            }
+            (Key::Named(NamedKey::ArrowLeft), _) if alt => Some(Command::Back),
+            (Key::Named(NamedKey::ArrowRight), _) if alt => Some(Command::Forward),
+            (_, Some(KeyCode::Backslash)) if ctrl => Some(Command::ToggleSplit),
+            (_, Some(code @ (KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3))) if alt && !ctrl => {
+                Some(Command::SwitchWorkspace(match code {
+                    KeyCode::Digit1 => 0,
+                    KeyCode::Digit2 => 1,
+                    _ => 2,
+                }))
+            }
+            _ if ctrl && !alt => match char_key.as_str() {
+                "k" => {
+                    self.apply(Action::OpenPalette(None, Target::NewTab), event_loop);
+                    return;
+                }
+                "l" => Some(Command::OpenAddress),
+                "t" => Some(Command::NewTab),
+                "w" => Some(Command::CloseTab),
+                "r" => Some(Command::Reload),
+                "b" => Some(Command::ToggleSidebar),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(cmd) = cmd {
+            self.apply(Action::Run(cmd), event_loop);
+            return;
+        }
+
+        // Keyboard focus traversal for the chrome.
+        match &event.logical_key {
+            Key::Named(NamedKey::Tab) => self.ui_state.cycle_focus(shift),
+            Key::Named(NamedKey::Enter | NamedKey::Space) if self.ui_state.focus_visible => {
+                self.input.activate = true;
+            }
+            Key::Named(NamedKey::Escape) => {
+                if self.shell.zen {
+                    self.apply(Action::Run(Command::ToggleZen), event_loop);
+                }
+                self.ui_state.focus = None;
+                self.ui_state.focus_visible = false;
+            }
+            _ => {}
+        }
+    }
+}

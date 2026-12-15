@@ -1,0 +1,29 @@
+[package]
+name = "oxide-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Async HTTP/1.1 + HTTP/2 over rustls, HTTPS-Only, RFC 9111 memory cache, partitioned cookies."
+
+[dependencies]
+tokio = { workspace = true, features = ["time"] }
+hyper.workspace = true
+hyper-util.workspace = true
+hyper-rustls.workspace = true
+rustls.workspace = true
+http-body-util.workspace = true
+http.workspace = true
+bytes.workspace = true
+url.workspace = true
+cookie.workspace = true
+encoding_rs.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

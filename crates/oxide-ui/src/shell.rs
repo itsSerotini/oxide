@@ -1,0 +1,244 @@
+//! Browser-window state that is not part of the browser model: layout, appearance,
+//! palette and scroll positions. Applies [`Action`]s produced by the chrome.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use oxide_core::{Browser, GroupId, HistoryEntry, TabId};
+
+use crate::commands::Command;
+use crate::palette::{Palette, PaletteAction, Target};
+use crate::tokens::{Spacing, Theme, ThemeMode};
+
+/// Things the window itself must do; handled by the event loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    ToggleFullscreen,
+}
+
+/// Everything the chrome can ask for. Collected during a frame, applied after it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Run(Command),
+    Activate(TabId),
+    Close(TabId),
+    ToggleMute(TabId),
+    ToggleGroup(GroupId),
+    ToggleBookmark,
+    OpenPalette(Option<String>, Target),
+    ClosePalette,
+    Palette(PaletteAction),
+    Window(WindowAction),
+    SidebarWidth(f32),
+}
+
+#[derive(Debug, Default)]
+pub struct Perf {
+    pub build_ms: f32,
+    pub encode_ms: f32,
+    presents: Vec<Instant>,
+}
+
+impl Perf {
+    pub fn record_present(&mut self, now: Instant) {
+        self.presents.push(now);
+        let cutoff = now - Duration::from_secs(1);
+        self.presents.retain(|&t| t > cutoff);
+    }
+
+    /// Presented frames in the last second, when continuously animating.
+    pub fn fps(&self, now: Instant) -> Option<usize> {
+        let recent = self.presents.iter().filter(|&&t| now - t < Duration::from_secs(1)).count();
+        (recent > 10).then_some(recent)
+    }
+}
+
+pub struct Shell {
+    pub browser: Browser,
+    pub theme_override: Option<ThemeMode>,
+    pub system_theme: ThemeMode,
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub zen: bool,
+    pub palette: Palette,
+    pub page_scroll: HashMap<TabId, f32>,
+    pub page_height: HashMap<TabId, f32>,
+    pub list_scroll: f32,
+    pub sidebar_drag: Option<(f32, f32)>,
+    pub maximized: bool,
+    pub perf: Perf,
+    /// macOS keeps native traffic lights in the sidebar's top-left corner.
+    pub native_traffic_lights: bool,
+}
+
+impl Shell {
+    pub fn new(system_theme: ThemeMode) -> Self {
+        Shell {
+            browser: Browser::with_demo_session(),
+            theme_override: None,
+            system_theme,
+            sidebar_open: true,
+            sidebar_width: crate::tokens::Sizes::DEFAULT.sidebar_default,
+            zen: false,
+            palette: Palette::default(),
+            page_scroll: HashMap::new(),
+            page_height: HashMap::new(),
+            list_scroll: 0.0,
+            sidebar_drag: None,
+            maximized: false,
+            perf: Perf::default(),
+            native_traffic_lights: cfg!(target_os = "macos"),
+        }
+    }
+
+    pub fn theme(&self) -> Theme {
+        Theme::new(self.theme_override.unwrap_or(self.system_theme))
+    }
+
+    pub fn is_bookmarked(&self) -> bool {
+        self.browser
+            .active_tab()
+            .is_some_and(|t| self.browser.bookmarks.iter().any(|b| b.url == t.url()))
+    }
+
+    /// Applies an action; returns a window action for the event loop if one is needed.
+    pub fn apply(&mut self, action: Action, now: Instant) -> Option<WindowAction> {
+        let active = self.browser.workspace().active;
+        match action {
+            Action::Run(cmd) => return self.run(cmd, now),
+            Action::Activate(id) => self.browser.activate(id),
+            Action::Close(id) => self.browser.close_tab(id),
+            Action::ToggleMute(id) => {
+                if let Some(t) = self.browser.tab_mut(id) {
+                    t.muted = !t.muted;
+                }
+            }
+            Action::ToggleGroup(g) => self.browser.toggle_group(g),
+            Action::ToggleBookmark => {
+                if let Some(t) = self.browser.active_tab() {
+                    let (url, title) = (t.url().to_string(), t.title.clone());
+                    if self.is_bookmarked() {
+                        self.browser.bookmarks.retain(|b| b.url != url);
+                    } else {
+                        self.browser.bookmarks.insert(0, HistoryEntry { url, title });
+                    }
+                }
+            }
+            Action::OpenPalette(prefill, target) => {
+                self.palette.show(prefill.as_deref(), target, now);
+            }
+            Action::ClosePalette => self.palette.hide(),
+            Action::Palette(pa) => {
+                self.palette.hide();
+                match pa {
+                    PaletteAction::SwitchTab(id) => self.browser.activate(id),
+                    PaletteAction::Run(cmd) => return self.run(cmd, now),
+                    PaletteAction::Open(url) => match (self.palette.target, active) {
+                        (Target::CurrentTab, Some(id)) => self.browser.navigate(id, &url),
+                        _ => {
+                            self.browser.open_tab(&url);
+                        }
+                    },
+                }
+            }
+            Action::Window(w) => return Some(w),
+            Action::SidebarWidth(w) => {
+                let s = crate::tokens::Sizes::DEFAULT;
+                self.sidebar_width = Spacing::snap(w.clamp(s.sidebar_min, s.sidebar_max));
+            }
+        }
+        self.palette.invalidate();
+        None
+    }
+
+    pub fn run(&mut self, cmd: Command, now: Instant) -> Option<WindowAction> {
+        let active = self.browser.workspace().active;
+        match cmd {
+            Command::NewTab => self.palette.show(None, Target::NewTab, now),
+            Command::OpenAddress => {
+                let url = self.browser.active_tab().map(|t| t.url().to_string());
+                self.palette.show(url.as_deref(), Target::CurrentTab, now);
+            }
+            Command::CloseTab => {
+                if let Some(id) = active {
+                    self.browser.close_tab(id);
+                }
+            }
+            Command::Reload => {
+                if let Some(id) = active {
+                    self.browser.reload(id);
+                }
+            }
+            Command::Back => {
+                if let Some(id) = active {
+                    self.browser.go_back(id);
+                }
+            }
+            Command::Forward => {
+                if let Some(id) = active {
+                    self.browser.go_forward(id);
+                }
+            }
+            Command::DuplicateTab => {
+                if let Some(id) = active {
+                    self.browser.duplicate(id);
+                }
+            }
+            Command::NextTab | Command::PrevTab => {
+                let ws = self.browser.workspace();
+                let n = ws.tabs.len();
+                if n > 0 {
+                    let i = active.and_then(|a| ws.tabs.iter().position(|t| t.id == a)).unwrap_or(0);
+                    let j = if cmd == Command::NextTab { (i + 1) % n } else { (i + n - 1) % n };
+                    let id = ws.tabs[j].id;
+                    self.browser.activate(id);
+                }
+            }
+            Command::ToggleMute => {
+                if let Some(t) = active.and_then(|id| self.browser.tab_mut(id)) {
+                    t.muted = !t.muted;
+                }
+            }
+            Command::ToggleSidebar => {
+                if self.zen {
+                    self.zen = false;
+                    self.sidebar_open = true;
+                } else {
+                    self.sidebar_open = !self.sidebar_open;
+                }
+            }
+            Command::ToggleZen => {
+                self.zen = !self.zen;
+                return Some(WindowAction::ToggleFullscreen);
+            }
+            Command::ToggleSplit => self.browser.toggle_split(),
+            Command::ToggleTheme => {
+                let cur = self.theme().mode;
+                self.theme_override =
+                    Some(if cur == ThemeMode::Dark { ThemeMode::Light } else { ThemeMode::Dark });
+            }
+            Command::FollowSystemTheme => self.theme_override = None,
+            Command::OpenDesignSystem => self.open_internal("oxide://tokens"),
+            Command::About => self.open_internal("oxide://about"),
+            Command::SwitchWorkspace(i) => {
+                self.browser.switch_workspace(i);
+                self.list_scroll = 0.0;
+            }
+        }
+        self.palette.invalidate();
+        None
+    }
+
+    fn open_internal(&mut self, url: &str) {
+        let existing = self.browser.workspace().tabs.iter().find(|t| t.url() == url).map(|t| t.id);
+        match existing {
+            Some(id) => self.browser.activate(id),
+            None => {
+                self.browser.open_tab(url);
+            }
+        }
+    }
+}

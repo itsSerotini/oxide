@@ -1,0 +1,19 @@
+//! GPU compositor and 2D renderer.
+//!
+//! Phase 1 scope: a retained [`Gfx`] context that draws a layered [`Scene`] of
+//! SDF primitives (rounded rects with hairline borders and gradients, soft shadows,
+//! capsule strokes for vector icons) and shaped text, all in logical pixels.
+//! Phase 3 adds display lists from layout, layer trees and damage tracking.
+
+mod color;
+mod geom;
+mod quad;
+mod renderer;
+mod scene;
+mod text;
+
+pub use color::Color;
+pub use geom::{Point, Rect};
+pub use renderer::{FrameStats, Gfx};
+pub use scene::{Layer, Quad, Scene, TextItem};
+pub use text::{FontRole, TextKey, TextMetrics, TextStyle, TextSystem};

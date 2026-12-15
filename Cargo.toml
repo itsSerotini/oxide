@@ -1,0 +1,105 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/oxide",
+    "crates/oxide-core",
+    "crates/oxide-net",
+    "crates/oxide-html",
+    "crates/oxide-css",
+    "crates/oxide-layout",
+    "crates/oxide-gfx",
+    "crates/oxide-js",
+    "crates/oxide-ui",
+]
+default-members = ["crates/oxide"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+# Later-phase crates are pinned below before any member uses them; that is deliberate.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+# Every third-party dependency is pinned here once and inherited by members with
+# `dep.workspace = true`. Entries no member uses yet are not resolved or built, so
+# later-phase crates are listed now to fix the stack up front.
+[workspace.dependencies]
+# --- internal crates ---
+oxide-core = { path = "crates/oxide-core" }
+oxide-net = { path = "crates/oxide-net" }
+oxide-html = { path = "crates/oxide-html" }
+oxide-css = { path = "crates/oxide-css" }
+oxide-layout = { path = "crates/oxide-layout" }
+oxide-gfx = { path = "crates/oxide-gfx" }
+oxide-js = { path = "crates/oxide-js" }
+oxide-ui = { path = "crates/oxide-ui" }
+
+# --- Phase 1: windowing, GPU, text, diagnostics ---
+winit = "0.30.13"
+wgpu = "30.0.2"
+glyphon = "0.12"          # wgpu text renderer on top of cosmic-text (shaping, fallback, atlas)
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "0.4"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+anyhow = "1.0"
+thiserror = "2.0"
+
+# --- memory & data structures (hot paths) ---
+smallvec = { version = "1.15", features = ["union", "const_generics"] }
+bumpalo = { version = "3.20", features = ["collections"] }
+string_cache = "0.8"
+indexmap = "2.15"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+lru = "0.16"
+
+# --- Phase 2: networking & security ---
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "fs", "sync"] }
+hyper = { version = "1.13", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2", "tokio"] }
+http-body-util = "0.1.5"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12", "aws-lc-rs", "webpki-roots", "logging"] }
+http = "1"
+bytes = "1"
+encoding_rs = "0.8"
+webpki-roots = "1.0"
+quinn = "0.11"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+url = "2.5"
+cookie = "0.18"
+publicsuffix = "2.3"
+adblock = { version = "0.13", default-features = false }
+
+# --- Phase 2/3: parsing, style, layout ---
+cssparser = "0.38"          # CSS Syntax Level 3 tokenizer; cascade/matching stay ours
+rayon = "1.12"
+unicode-segmentation = "1.14"
+
+# --- Phase 4/5: JS, persistence, IPC ---
+boa_engine = "0.22"
+rusqlite = { version = "0.44", features = ["bundled"] }
+ipc-channel = "0.23"
+
+[profile.dev]
+opt-level = 1             # wgpu/shaping are painfully slow at opt-level 0
+
+[profile.dev.package."*"]
+opt-level = 3             # dependencies fully optimized, our crates fast to rebuild
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"

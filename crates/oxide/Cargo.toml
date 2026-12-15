@@ -1,0 +1,22 @@
+[package]
+name = "oxide"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The Oxide browser executable."
+
+[[bin]]
+name = "oxide"
+path = "src/main.rs"
+
+[dependencies]
+oxide-ui.workspace = true
+oxide-core.workspace = true
+oxide-css.workspace = true
+url.workspace = true
+anyhow.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

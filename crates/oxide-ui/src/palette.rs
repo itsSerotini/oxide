@@ -1,0 +1,288 @@
+//! Command palette / floating omnibox model. Rendering lives in `chrome::palette`.
+
+use std::time::Instant;
+
+use oxide_core::{Browser, TabId, resolve_input};
+
+use crate::commands::Command;
+use crate::fuzzy;
+use crate::icons::Icon;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// Navigate the active tab (Ctrl+L, clicking the address field).
+    CurrentTab,
+    /// Open results in a new tab (Ctrl+T, Ctrl+K).
+    NewTab,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PaletteAction {
+    SwitchTab(TabId),
+    Open(String),
+    Run(Command),
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub icon: Icon,
+    pub title: String,
+    pub detail: String,
+    /// Detail is a URL (rendered in mono).
+    pub detail_is_url: bool,
+    pub kind: &'static str,
+    pub action: PaletteAction,
+    score: i32,
+}
+
+#[derive(Debug)]
+pub struct Palette {
+    pub open: bool,
+    pub query: String,
+    /// The prefilled query is selected; the first keystroke replaces it.
+    pub selected_all: bool,
+    pub selected: usize,
+    pub target: Target,
+    pub items: Vec<Item>,
+    pub opened_at: Instant,
+    /// First visible row.
+    pub scroll: usize,
+    dirty: bool,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            selected_all: false,
+            selected: 0,
+            target: Target::NewTab,
+            items: Vec::new(),
+            opened_at: Instant::now(),
+            scroll: 0,
+            dirty: true,
+        }
+    }
+}
+
+const MAX_ITEMS: usize = 48;
+
+impl Palette {
+    pub fn show(&mut self, prefill: Option<&str>, target: Target, now: Instant) {
+        self.open = true;
+        self.target = target;
+        self.query.clear();
+        if let Some(p) = prefill {
+            self.query.push_str(p);
+        }
+        self.selected_all = prefill.is_some();
+        self.selected = 0;
+        self.scroll = 0;
+        self.opened_at = now;
+        self.dirty = true;
+    }
+
+    pub fn hide(&mut self) {
+        self.open = false;
+    }
+
+    pub fn insert(&mut self, s: &str) {
+        if self.selected_all {
+            self.query.clear();
+            self.selected_all = false;
+        }
+        self.query.push_str(s);
+        self.reset_selection();
+    }
+
+    pub fn backspace(&mut self, word: bool) {
+        if self.selected_all {
+            self.query.clear();
+            self.selected_all = false;
+        } else if word {
+            let trimmed = self.query.trim_end().len();
+            let cut = self.query[..trimmed]
+                .rfind(|c: char| c.is_whitespace() || c == '/' || c == '.')
+                .map_or(0, |i| i + 1);
+            self.query.truncate(cut);
+        } else {
+            self.query.pop();
+        }
+        self.reset_selection();
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected_all = !self.query.is_empty();
+    }
+
+    fn reset_selection(&mut self) {
+        self.selected = 0;
+        self.scroll = 0;
+        self.dirty = true;
+    }
+
+    pub fn move_selection(&mut self, delta: i32, visible_rows: usize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let n = self.items.len() as i32;
+        self.selected = (self.selected as i32 + delta).rem_euclid(n) as usize;
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + visible_rows {
+            self.scroll = self.selected + 1 - visible_rows;
+        }
+    }
+
+    pub fn selected_action(&self) -> Option<PaletteAction> {
+        self.items.get(self.selected).map(|i| i.action.clone())
+    }
+
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Rebuilds the ranked result list if the query or the browser changed.
+    pub fn refresh(&mut self, browser: &Browser) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.items.clear();
+        let q = if self.selected_all { "" } else { self.query.trim() };
+
+        if !q.is_empty() {
+            let url = resolve_input(q);
+            let is_search = url.starts_with("https://duckduckgo.com/?q=");
+            self.items.push(Item {
+                icon: if is_search { Icon::Search } else { Icon::Globe },
+                title: if is_search { format!("Search for “{q}”") } else { format!("Open {q}") },
+                detail: if is_search { "DuckDuckGo".into() } else { url.clone() },
+                detail_is_url: !is_search,
+                kind: if is_search { "Search" } else { "Go" },
+                action: PaletteAction::Open(url),
+                score: i32::MAX,
+            });
+        }
+
+        let push = |items: &mut Vec<Item>, item: Item, primary: &str, secondary: &str, bias: i32| {
+            let s = fuzzy::score(q, primary)
+                .into_iter()
+                .chain(fuzzy::score(q, secondary).map(|s| s - 12))
+                .max();
+            if let Some(s) = s {
+                items.push(Item { score: s + bias, ..item });
+            }
+        };
+
+        let active = browser.workspace().active;
+        for t in browser.essentials.iter().chain(browser.workspace().tabs.iter()) {
+            if Some(t.id) == active && q.is_empty() {
+                continue;
+            }
+            push(
+                &mut self.items,
+                Item {
+                    icon: Icon::Layers,
+                    title: t.title.clone(),
+                    detail: t.url().to_string(),
+                    detail_is_url: true,
+                    kind: "Tab",
+                    action: PaletteAction::SwitchTab(t.id),
+                    score: 0,
+                },
+                &t.title,
+                t.url(),
+                if q.is_empty() { 30 } else { 12 },
+            );
+        }
+        let commands = Command::PALETTE
+            .iter()
+            .copied()
+            .chain((0..browser.workspaces.len()).map(Command::SwitchWorkspace));
+        for c in commands {
+            let title = match c {
+                Command::SwitchWorkspace(i) => format!("Switch to {}", browser.workspaces[i].name),
+                _ => c.title().to_string(),
+            };
+            let detail = c.shortcut().to_string();
+            let key = title.clone();
+            push(
+                &mut self.items,
+                Item {
+                    icon: c.icon(),
+                    title,
+                    detail,
+                    detail_is_url: false,
+                    kind: "Command",
+                    action: PaletteAction::Run(c),
+                    score: 0,
+                },
+                &key,
+                "",
+                if q.is_empty() { 10 } else { 6 },
+            );
+        }
+        for (list, kind, icon) in [
+            (&browser.bookmarks, "Bookmark", Icon::Bookmark),
+            (&browser.history, "History", Icon::History),
+        ] {
+            for h in list.iter() {
+                push(
+                    &mut self.items,
+                    Item {
+                        icon,
+                        title: h.title.clone(),
+                        detail: h.url.clone(),
+                        detail_is_url: true,
+                        kind,
+                        action: PaletteAction::Open(h.url.clone()),
+                        score: 0,
+                    },
+                    &h.title,
+                    &h.url,
+                    0,
+                );
+            }
+        }
+        // Stable sort keeps category order for ties.
+        self.items.sort_by_key(|i| std::cmp::Reverse(i.score));
+        self.items.truncate(MAX_ITEMS);
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_ranks_matching_commands() {
+        let b = Browser::with_demo_session();
+        let mut p = Palette::default();
+        p.show(None, Target::NewTab, Instant::now());
+        p.insert("toggle side");
+        p.refresh(&b);
+        // First row is always the raw "search for" entry; the command comes next.
+        assert_eq!(p.items[0].kind, "Search");
+        assert_eq!(p.items[1].action, PaletteAction::Run(Command::ToggleSidebar));
+    }
+
+    #[test]
+    fn prefill_is_replaced_by_first_keystroke() {
+        let mut p = Palette::default();
+        p.show(Some("https://example.com"), Target::CurrentTab, Instant::now());
+        p.insert("g");
+        assert_eq!(p.query, "g");
+    }
+
+    #[test]
+    fn word_backspace() {
+        let mut p = Palette::default();
+        p.show(None, Target::NewTab, Instant::now());
+        p.insert("rust wgpu docs");
+        p.backspace(true);
+        assert_eq!(p.query, "rust wgpu ");
+    }
+}

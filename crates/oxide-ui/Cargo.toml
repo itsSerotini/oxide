@@ -1,0 +1,20 @@
+[package]
+name = "oxide-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Oxide browser chrome: design tokens, immediate-mode widgets, window shell."
+
+[dependencies]
+oxide-core.workspace = true
+oxide-gfx.workspace = true
+oxide-css.workspace = true
+oxide-net.workspace = true
+winit.workspace = true
+pollster.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

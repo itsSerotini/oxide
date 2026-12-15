@@ -1,0 +1,21 @@
+//! Oxide browser chrome.
+//!
+//! - [`tokens`]: the design system (palette, 4px grid, type scale, motion).
+//! - [`ui`]: an immediate-mode layer on top of `oxide-gfx` scenes.
+//! - [`chrome`] / [`pages`]: the sidebar, compact top bar, framed viewport, palette.
+//! - [`app`]: the borderless window and on-demand frame scheduling.
+
+pub mod app;
+pub mod chrome;
+pub mod commands;
+pub mod fuzzy;
+pub mod icons;
+pub mod motion;
+pub mod pages;
+pub mod palette;
+pub mod shell;
+pub mod tokens;
+pub mod ui;
+
+pub use app::{run, run_with};
+pub use tokens::{DesignTokens, Theme, ThemeMode};

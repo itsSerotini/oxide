@@ -1,0 +1,432 @@
+//! The page-loading pipeline: fetch → decode → parse HTML → fetch stylesheets (and
+//! their `@import`s) concurrently → cascade. Runs on a Tokio runtime; parsing and style
+//! run on blocking threads so the network reactor never stalls.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use oxide_css::media::{MediaContext, MediaList};
+use oxide_css::parser::parse_values;
+use oxide_css::{StyleContext, Styles, Stylesheet, compute_styles, parse_stylesheet};
+use oxide_html::{Document, NodeId};
+use oxide_net::{Destination, NetClient, NetError, Request};
+use url::Url;
+
+const MAX_STYLESHEETS: usize = 64;
+const MAX_IMPORT_DEPTH: usize = 4;
+
+#[derive(Debug, Clone, Default)]
+pub struct PageStats {
+    pub bytes: usize,
+    pub subresource_bytes: usize,
+    pub fetch: Duration,
+    pub parse: Duration,
+    pub subresources: Duration,
+    pub style: Duration,
+    pub total: Duration,
+    pub from_cache: bool,
+    pub redirects: usize,
+    pub stylesheets: usize,
+    pub stylesheet_failures: usize,
+    pub style_rules: usize,
+    pub nodes: usize,
+    pub elements: usize,
+    pub selectors_matched: usize,
+}
+
+/// A loaded document with computed styles. Layout and paint consume this in Phase 3.
+pub struct Page {
+    pub url: Url,
+    pub status: u16,
+    pub http_version: &'static str,
+    pub content_type: String,
+    pub title: Option<String>,
+    pub document: Document,
+    pub styles: Styles,
+    pub stats: PageStats,
+}
+
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Page").field("url", &self.url.as_str()).field("status", &self.status).finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum PageError {
+    #[error(transparent)]
+    Net(#[from] NetError),
+    #[error("Oxide can't display `{0}` content yet")]
+    UnsupportedContent(String),
+}
+
+impl PageError {
+    pub fn title(&self) -> &'static str {
+        match self {
+            PageError::Net(e) => e.title(),
+            PageError::UnsupportedContent(_) => "Can't display this file",
+        }
+    }
+}
+
+fn http_version_of(r: &oxide_net::Response) -> &'static str {
+    match format!("{:?}", r.version).as_str() {
+        "HTTP/2.0" => "HTTP/2",
+        "HTTP/3.0" => "HTTP/3",
+        "HTTP/1.0" => "HTTP/1.0",
+        _ => "HTTP/1.1",
+    }
+}
+
+/// Where a stylesheet comes from, in document order.
+enum SheetSource {
+    Inline(String),
+    Link(Url),
+}
+
+fn base_url(doc: &Document, url: &Url) -> Url {
+    doc.find_element("base")
+        .and_then(|b| doc.element(b)?.attr("href").map(str::to_string))
+        .and_then(|h| url.join(&h).ok())
+        .unwrap_or_else(|| url.clone())
+}
+
+fn media_matches(media: Option<&str>, ctx: &MediaContext) -> bool {
+    media.is_none_or(|m| MediaList::parse(&parse_values(m)).matches(ctx))
+}
+
+fn collect_sheets(doc: &Document, base: &Url, media: &MediaContext) -> Vec<SheetSource> {
+    let mut out = Vec::new();
+    for n in doc.descendants(Document::ROOT) {
+        let Some(e) = doc.element(n) else { continue };
+        match &*e.name {
+            "style" if media_matches(e.attr("media"), media) => out.push(SheetSource::Inline(doc.text_content(n))),
+            "link" => {
+                let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
+                let is_sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");
+                let alternate = rel.split_ascii_whitespace().any(|r| r == "alternate");
+                if is_sheet && !alternate && e.attr("disabled").is_none() && media_matches(e.attr("media"), media)
+                    && let Some(u) = e.attr("href").and_then(|h| base.join(h.trim()).ok()) {
+                        out.push(SheetSource::Link(u));
+                    }
+            }
+            _ => {}
+        }
+        if out.len() >= MAX_STYLESHEETS {
+            break;
+        }
+    }
+    out
+}
+
+struct Fetched {
+    sheets: Vec<Stylesheet>,
+    bytes: usize,
+    failures: usize,
+}
+
+/// Fetches a stylesheet and, recursively, its `@import`s; returns them in cascade order.
+fn fetch_sheet(
+    net: NetClient,
+    url: Url,
+    top: Url,
+    media: MediaContext,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Fetched> + Send>> {
+    Box::pin(async move {
+        let req = Request::subresource(url.clone(), Destination::Style, &top);
+        let resp = match net.fetch(req, &|_, _| {}).await {
+            Ok(r) if r.status.is_success() => r,
+            Ok(r) => {
+                tracing::debug!(url = %url, status = %r.status, "stylesheet HTTP error");
+                return Fetched { sheets: Vec::new(), bytes: 0, failures: 1 };
+            }
+            Err(e) => {
+                tracing::debug!(url = %url, error = %e, "stylesheet failed");
+                return Fetched { sheets: Vec::new(), bytes: 0, failures: 1 };
+            }
+        };
+        let bytes = resp.body.len();
+        let text = oxide_net::charset::decode(&resp.body, resp.content_type(), false).0;
+        let sheet = tokio::task::spawn_blocking(move || parse_stylesheet(&text)).await.unwrap_or_default();
+        let mut out = Fetched { sheets: Vec::new(), bytes, failures: 0 };
+        if depth < MAX_IMPORT_DEPTH {
+            let imports: Vec<Url> = sheet
+                .imports()
+                .filter(|(_, m)| m.matches(&media))
+                .filter_map(|(u, _)| resp.url.join(u).ok())
+                .collect();
+            let mut set = tokio::task::JoinSet::new();
+            for (i, u) in imports.into_iter().enumerate() {
+                let fut = fetch_sheet(net.clone(), u, top.clone(), media, depth + 1);
+                set.spawn(async move { (i, fut.await) });
+            }
+            let mut results: Vec<(usize, Fetched)> = set.join_all().await;
+            results.sort_by_key(|(i, _)| *i);
+            for (_, f) in results {
+                out.sheets.extend(f.sheets);
+                out.bytes += f.bytes;
+                out.failures += f.failures;
+            }
+        }
+        out.sheets.push(sheet);
+        out
+    })
+}
+
+/// Loads `url` as a top-level document. `progress` receives 0..1.
+pub async fn load_page(
+    net: &NetClient,
+    url: Url,
+    media: MediaContext,
+    progress: Arc<dyn Fn(f32) + Send + Sync>,
+) -> Result<Page, PageError> {
+    let start = Instant::now();
+    let mut stats = PageStats::default();
+
+    // 1. Document (0–60% of the bar).
+    let p = progress.clone();
+    let resp = net
+        .fetch(Request::document(url), &move |got, total| {
+            let f = match total {
+                Some(t) if t > 0 => got as f32 / t as f32,
+                // Unknown length: creep towards 50% as bytes arrive.
+                _ => 1.0 - 1.0 / (1.0 + got as f32 / 65536.0),
+            };
+            p(0.05 + 0.55 * f.min(1.0));
+        })
+        .await?;
+    stats.fetch = start.elapsed();
+    stats.bytes = resp.body.len();
+    stats.from_cache = resp.from_cache;
+    stats.redirects = resp.redirects;
+    let content_type = resp.content_type().unwrap_or("text/html").to_string();
+    let ct = content_type.to_ascii_lowercase();
+    let is_text = ct.starts_with("text/plain") || ct.starts_with("text/css") || ct.starts_with("application/json") || ct.contains("javascript");
+    if !resp.is_html() && !is_text {
+        return Err(PageError::UnsupportedContent(content_type.split(';').next().unwrap_or("").trim().to_string()));
+    }
+    let final_url = resp.url.clone();
+    let status = resp.status.as_u16();
+    let http_version = http_version_of(&resp);
+
+    // 2. Decode + parse (blocking pool).
+    progress(0.62);
+    let t = Instant::now();
+    let body = resp.body.clone();
+    let html_mode = resp.is_html();
+    let document = tokio::task::spawn_blocking(move || {
+        let (text, _) = oxide_net::charset::decode(&body, Some(&ct), html_mode);
+        if html_mode {
+            oxide_html::parse(&text)
+        } else {
+            // Plain text is shown as a <pre> document, like browsers do.
+            let escaped = text.replace('&', "&amp;").replace('<', "&lt;");
+            oxide_html::parse(&format!("<pre>{escaped}</pre>"))
+        }
+    })
+    .await
+    .unwrap_or_default();
+    stats.parse = t.elapsed();
+    let title = document.title();
+
+    // 3. Stylesheets, fetched concurrently, kept in document order.
+    progress(0.7);
+    let t = Instant::now();
+    let base = base_url(&document, &final_url);
+    let sources = collect_sheets(&document, &base, &media);
+    let mut set = tokio::task::JoinSet::new();
+    let mut inline: Vec<(usize, String)> = Vec::new();
+    for (i, s) in sources.into_iter().enumerate() {
+        match s {
+            SheetSource::Inline(css) => inline.push((i, css)),
+            SheetSource::Link(u) => {
+                let fut = fetch_sheet(net.clone(), u, final_url.clone(), media, 0);
+                set.spawn(async move { (i, fut.await) });
+            }
+        }
+    }
+    let total_links = set.len().max(1);
+    let mut fetched: Vec<(usize, Fetched)> = Vec::new();
+    while let Some(r) = set.join_next().await {
+        if let Ok(r) = r {
+            fetched.push(r);
+        }
+        progress(0.7 + 0.2 * fetched.len() as f32 / total_links as f32);
+    }
+    for (i, css) in inline {
+        let sheet = tokio::task::spawn_blocking(move || parse_stylesheet(&css)).await.unwrap_or_default();
+        fetched.push((i, Fetched { sheets: vec![sheet], bytes: 0, failures: 0 }));
+    }
+    fetched.sort_by_key(|(i, _)| *i);
+    let mut sheets: Vec<Stylesheet> = Vec::new();
+    for (_, f) in fetched {
+        stats.subresource_bytes += f.bytes;
+        stats.stylesheet_failures += f.failures;
+        sheets.extend(f.sheets);
+    }
+    stats.subresources = t.elapsed();
+    stats.stylesheets = sheets.len();
+    stats.style_rules = sheets.iter().map(Stylesheet::style_rule_count).sum();
+
+    // 4. Cascade (rayon inside, so keep it off the async workers).
+    progress(0.92);
+    let t = Instant::now();
+    let (document, styles) = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&Stylesheet> = sheets.iter().collect();
+        let styles = compute_styles(&document, &refs, &StyleContext { media });
+        (document, styles)
+    })
+    .await
+    .map_err(|e| NetError::Http(format!("style task failed: {e}")))?;
+    stats.style = t.elapsed();
+    stats.nodes = document.len();
+    stats.elements = styles.element_count();
+    stats.selectors_matched = styles.selectors_matched;
+    stats.total = start.elapsed();
+    progress(1.0);
+
+    tracing::info!(
+        url = %final_url,
+        status,
+        kb = stats.bytes / 1024,
+        sheets = stats.stylesheets,
+        rules = stats.style_rules,
+        elements = stats.elements,
+        fetch_ms = stats.fetch.as_millis() as u64,
+        parse_ms = stats.parse.as_millis() as u64,
+        css_ms = stats.subresources.as_millis() as u64,
+        style_ms = stats.style.as_millis() as u64,
+        "page loaded"
+    );
+
+    Ok(Page { url: final_url, status, http_version, content_type, title, document, styles, stats })
+}
+
+/// Loads a page on a private runtime, for the CLI and tests.
+pub fn load_blocking(url: Url, media: MediaContext) -> Result<Page, PageError> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .map_err(|e| NetError::Http(e.to_string()))?;
+    rt.block_on(async {
+        let net = NetClient::new(oxide_net::HttpsMode::HttpsOnly);
+        load_page(&net, url, media, Arc::new(|_| {})).await
+    })
+}
+
+impl Page {
+    /// Headings (`h1`–`h3`) with their computed font size, for the outline view.
+    pub fn outline(&self, limit: usize) -> Vec<(u8, String, NodeId)> {
+        let doc = &self.document;
+        let mut out = Vec::new();
+        for n in doc.descendants(Document::ROOT) {
+            let Some(e) = doc.element(n) else { continue };
+            let level = match &*e.name {
+                "h1" => 1,
+                "h2" => 2,
+                "h3" => 3,
+                _ => continue,
+            };
+            if self.is_hidden(n) {
+                continue;
+            }
+            let text: String = doc.text_content(n).split_whitespace().collect::<Vec<_>>().join(" ");
+            if !text.is_empty() {
+                out.push((level, text, n));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// The first visible paragraphs' text.
+    pub fn text_preview(&self, paragraphs: usize, max_chars: usize) -> Vec<String> {
+        let doc = &self.document;
+        let mut out = Vec::new();
+        for n in doc.elements_by_tag("p") {
+            if self.is_hidden(n) {
+                continue;
+            }
+            let text: String = doc.text_content(n).split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.chars().count() < 40 {
+                continue;
+            }
+            let truncated: String = text.chars().take(max_chars).collect();
+            out.push(if truncated.len() < text.len() { format!("{truncated}…") } else { truncated });
+            if out.len() >= paragraphs {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Whether the element or an ancestor computes to `display: none`.
+    pub fn is_hidden(&self, n: NodeId) -> bool {
+        std::iter::once(n)
+            .chain(self.document.ancestors(n))
+            .any(|a| self.styles.get(a).is_some_and(|s| s.display == oxide_css::style::Display::None))
+    }
+}
+
+impl Page {
+    /// A DOM dump annotated with key computed values, for `oxide --dump`.
+    pub fn dump(&self, max_lines: usize) -> String {
+        use std::fmt::Write as _;
+        let doc = &self.document;
+        let mut out = String::new();
+        let mut lines = 0;
+        let mut stack: Vec<(NodeId, usize)> = vec![(Document::ROOT, 0)];
+        while let Some((n, depth)) = stack.pop() {
+            if lines >= max_lines {
+                let _ = writeln!(out, "… (truncated)");
+                break;
+            }
+            let pad = "  ".repeat(depth.saturating_sub(1));
+            match &doc.node(n).data {
+                oxide_html::NodeData::Element(e) => {
+                    let Some(s) = self.styles.get(n) else { continue };
+                    if s.display == oxide_css::style::Display::None {
+                        continue;
+                    }
+                    let mut sel = e.name.to_string();
+                    if let Some(id) = &e.id {
+                        let _ = write!(sel, "#{id}");
+                    }
+                    for c in e.classes.iter().take(3) {
+                        let _ = write!(sel, ".{c}");
+                    }
+                    let bg = s.background();
+                    let _ = writeln!(
+                        out,
+                        "{pad}<{sel}> {:?} {}px/{} w{} {}{}",
+                        s.display,
+                        s.font_size.round(),
+                        s.font_weight,
+                        s.width,
+                        s.color.to_hex(),
+                        if bg.a > 0 { format!(" bg {}", bg.to_hex()) } else { String::new() },
+                    );
+                    lines += 1;
+                }
+                oxide_html::NodeData::Text(t) => {
+                    let t: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !t.is_empty() {
+                        let short: String = t.chars().take(80).collect();
+                        let _ = writeln!(out, "{pad}{short:?}");
+                        lines += 1;
+                    }
+                }
+                _ => {}
+            }
+            let children: Vec<NodeId> = doc.children(n).collect();
+            for c in children.into_iter().rev() {
+                stack.push((c, depth + 1));
+            }
+        }
+        out
+    }
+}

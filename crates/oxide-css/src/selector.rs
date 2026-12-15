@@ -1,0 +1,640 @@
+//! Selectors Level 4 subset: type, universal, id, class, attribute (all operators, `i`
+//! flag), structural and logical pseudo-classes, pseudo-elements, and all four
+//! combinators. Stored right-to-left for matching.
+
+use oxide_html::{Atom, Document, NodeData, NodeId};
+use smallvec::SmallVec;
+
+use crate::parser::ComponentValue as CV;
+use crate::tokenizer::Token;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Combinator {
+    Descendant,
+    Child,
+    NextSibling,
+    SubsequentSibling,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttrOp {
+    Exists,
+    Equals,
+    Includes,
+    DashMatch,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttrSelector {
+    pub name: Atom,
+    pub op: AttrOp,
+    pub value: String,
+    pub case_insensitive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pseudo {
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
+    NthChild(i32, i32),
+    NthLastChild(i32, i32),
+    NthOfType(i32, i32),
+    NthLastOfType(i32, i32),
+    Root,
+    Empty,
+    AnyLink,
+    Checked,
+    Disabled,
+    Enabled,
+    Not(Vec<Selector>),
+    Is(Vec<Selector>),
+    Where(Vec<Selector>),
+    /// Recognised but state-dependent or unsupported (`:hover`, `:has()`…): never matches yet.
+    Never,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PseudoElement {
+    Before,
+    After,
+    Marker,
+    Placeholder,
+    Selection,
+    FirstLine,
+    FirstLetter,
+    Backdrop,
+    FileSelectorButton,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Compound {
+    pub tag: Option<Atom>,
+    pub id: Option<Atom>,
+    pub classes: SmallVec<[Atom; 2]>,
+    pub attrs: SmallVec<[AttrSelector; 1]>,
+    pub pseudos: SmallVec<[Pseudo; 1]>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selector {
+    /// `compounds[0]` is the subject (rightmost).
+    pub compounds: SmallVec<[Compound; 3]>,
+    /// `combinators[i]` joins `compounds[i]` to `compounds[i + 1]`.
+    pub combinators: SmallVec<[Combinator; 3]>,
+    pub specificity: u32,
+    pub pseudo_element: Option<PseudoElement>,
+}
+
+const A: u32 = 1 << 20;
+const B: u32 = 1 << 10;
+const C: u32 = 1;
+
+pub fn specificity_parts(s: u32) -> (u32, u32, u32) {
+    (s / A, (s % A) / B, s % B)
+}
+
+fn max_spec(list: &[Selector]) -> u32 {
+    list.iter().map(|s| s.specificity).max().unwrap_or(0)
+}
+
+impl Compound {
+    fn specificity(&self) -> u32 {
+        let mut s = 0;
+        if self.id.is_some() {
+            s += A;
+        }
+        s += B * (self.classes.len() + self.attrs.len()) as u32;
+        for p in &self.pseudos {
+            s += match p {
+                Pseudo::Not(l) | Pseudo::Is(l) => max_spec(l),
+                Pseudo::Where(_) => 0,
+                _ => B,
+            };
+        }
+        if self.tag.is_some() {
+            s += C;
+        }
+        s
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tag.is_none() && self.id.is_none() && self.classes.is_empty() && self.attrs.is_empty() && self.pseudos.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Parsing
+
+/// Parses a comma-separated selector list. `None` if any selector is invalid (the whole
+/// rule is then dropped, per spec).
+pub fn parse_list(input: &[CV]) -> Option<Vec<Selector>> {
+    let mut out = Vec::new();
+    for part in input.split(|c| matches!(c, CV::Token(Token::Comma))) {
+        out.push(parse_complex(part)?);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Forgiving list for `:is()`/`:where()`: invalid entries are skipped.
+fn parse_forgiving(input: &[CV]) -> Vec<Selector> {
+    input.split(|c| matches!(c, CV::Token(Token::Comma))).filter_map(parse_complex).collect()
+}
+
+fn parse_complex(input: &[CV]) -> Option<Selector> {
+    let mut compounds: Vec<Compound> = Vec::new();
+    let mut combinators: Vec<Combinator> = Vec::new();
+    let mut cur = Compound::default();
+    let mut has_cur = false;
+    let mut pending: Option<Combinator> = None;
+    let mut pseudo_element = None;
+    let mut i = 0;
+    let toks = input;
+
+    let flush = |cur: &mut Compound, has: &mut bool, compounds: &mut Vec<Compound>, combinators: &mut Vec<Combinator>, pending: &mut Option<Combinator>| -> Option<()> {
+        if *has {
+            if !compounds.is_empty() {
+                combinators.push(pending.take().unwrap_or(Combinator::Descendant));
+            } else if pending.is_some() {
+                return None; // leading combinator
+            }
+            compounds.push(std::mem::take(cur));
+            *has = false;
+        }
+        Some(())
+    };
+
+    while i < toks.len() {
+        let t = &toks[i];
+        // Anything after a pseudo-element other than state pseudos is invalid.
+        if pseudo_element.is_some() && !matches!(t, CV::Token(Token::Colon) | CV::Token(Token::Whitespace)) {
+            return None;
+        }
+        match t {
+            CV::Token(Token::Whitespace) => {
+                flush(&mut cur, &mut has_cur, &mut compounds, &mut combinators, &mut pending)?;
+                i += 1;
+                continue;
+            }
+            CV::Token(Token::Delim(c @ ('>' | '+' | '~'))) => {
+                flush(&mut cur, &mut has_cur, &mut compounds, &mut combinators, &mut pending)?;
+                if pending.is_some() || compounds.is_empty() {
+                    return None;
+                }
+                pending = Some(match c {
+                    '>' => Combinator::Child,
+                    '+' => Combinator::NextSibling,
+                    _ => Combinator::SubsequentSibling,
+                });
+            }
+            CV::Token(Token::Ident(name)) if !has_cur => {
+                cur.tag = Some(Atom::from(name.to_ascii_lowercase()));
+                has_cur = true;
+            }
+            CV::Token(Token::Delim('*')) if !has_cur => has_cur = true,
+            CV::Token(Token::Hash(name, true)) => {
+                cur.id = Some(Atom::from(name.as_str()));
+                has_cur = true;
+            }
+            CV::Token(Token::Delim('.')) => {
+                let CV::Token(Token::Ident(name)) = toks.get(i + 1)? else { return None };
+                cur.classes.push(Atom::from(name.as_str()));
+                has_cur = true;
+                i += 1;
+            }
+            CV::Block { open: '[', contents } => {
+                cur.attrs.push(parse_attr(contents)?);
+                has_cur = true;
+            }
+            CV::Token(Token::Colon) => {
+                let double = matches!(toks.get(i + 1), Some(CV::Token(Token::Colon)));
+                if double {
+                    i += 1;
+                }
+                let next = toks.get(i + 1)?;
+                i += 1;
+                match next {
+                    CV::Token(Token::Ident(name)) => {
+                        let lname = name.to_ascii_lowercase();
+                        let legacy_element = matches!(lname.as_str(), "before" | "after" | "first-line" | "first-letter");
+                        if double || legacy_element {
+                            if pseudo_element.is_some() {
+                                return None;
+                            }
+                            pseudo_element = Some(parse_pseudo_element(&lname)?);
+                        } else if pseudo_element.is_some() {
+                            // `::before:hover` etc.: state pseudos on pseudo-elements.
+                            if !matches!(lname.as_str(), "hover" | "focus" | "active") {
+                                return None;
+                            }
+                        } else {
+                            cur.pseudos.push(parse_pseudo_class(&lname)?);
+                        }
+                        has_cur = true;
+                    }
+                    CV::Function { name, args } if !double && pseudo_element.is_none() => {
+                        cur.pseudos.push(parse_pseudo_fn(&name.to_ascii_lowercase(), args)?);
+                        has_cur = true;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    if pending.is_some() && !has_cur {
+        return None; // trailing combinator
+    }
+    if has_cur {
+        flush(&mut cur, &mut has_cur, &mut compounds, &mut combinators, &mut pending)?;
+    } else if pseudo_element.is_some() && compounds.is_empty() {
+        compounds.push(Compound::default());
+    }
+    if compounds.is_empty() {
+        return None;
+    }
+    compounds.reverse();
+    combinators.reverse();
+    let mut specificity: u32 = compounds.iter().map(Compound::specificity).sum();
+    if pseudo_element.is_some() {
+        specificity += C;
+    }
+    Some(Selector { compounds: compounds.into(), combinators: combinators.into(), specificity, pseudo_element })
+}
+
+fn parse_attr(contents: &[CV]) -> Option<AttrSelector> {
+    let toks: Vec<&CV> = contents.iter().filter(|c| !c.is_ws()).collect();
+    let CV::Token(Token::Ident(name)) = toks.first()? else { return None };
+    let name = Atom::from(name.to_ascii_lowercase());
+    if toks.len() == 1 {
+        return Some(AttrSelector { name, op: AttrOp::Exists, value: String::new(), case_insensitive: false });
+    }
+    let (op, mut j) = match (toks.get(1)?, toks.get(2)) {
+        (CV::Token(Token::Delim('=')), _) => (AttrOp::Equals, 2),
+        (CV::Token(Token::Delim(c)), Some(CV::Token(Token::Delim('=')))) => (
+            match c {
+                '~' => AttrOp::Includes,
+                '|' => AttrOp::DashMatch,
+                '^' => AttrOp::Prefix,
+                '$' => AttrOp::Suffix,
+                '*' => AttrOp::Substring,
+                _ => return None,
+            },
+            3,
+        ),
+        _ => return None,
+    };
+    let value = match toks.get(j)? {
+        CV::Token(Token::Ident(s) | Token::String(s)) => s.clone(),
+        CV::Token(Token::Number(n)) => n.to_string(),
+        _ => return None,
+    };
+    j += 1;
+    let case_insensitive = match toks.get(j) {
+        None => false,
+        Some(CV::Token(Token::Ident(f))) if f.eq_ignore_ascii_case("i") => true,
+        Some(CV::Token(Token::Ident(f))) if f.eq_ignore_ascii_case("s") => false,
+        _ => return None,
+    };
+    Some(AttrSelector { name, op, value, case_insensitive })
+}
+
+fn parse_pseudo_element(name: &str) -> Option<PseudoElement> {
+    Some(match name {
+        "before" => PseudoElement::Before,
+        "after" => PseudoElement::After,
+        "marker" => PseudoElement::Marker,
+        "placeholder" => PseudoElement::Placeholder,
+        "selection" => PseudoElement::Selection,
+        "first-line" => PseudoElement::FirstLine,
+        "first-letter" => PseudoElement::FirstLetter,
+        "backdrop" => PseudoElement::Backdrop,
+        "file-selector-button" => PseudoElement::FileSelectorButton,
+        _ => return None,
+    })
+}
+
+fn parse_pseudo_class(name: &str) -> Option<Pseudo> {
+    Some(match name {
+        "first-child" => Pseudo::FirstChild,
+        "last-child" => Pseudo::LastChild,
+        "only-child" => Pseudo::OnlyChild,
+        "first-of-type" => Pseudo::FirstOfType,
+        "last-of-type" => Pseudo::LastOfType,
+        "only-of-type" => Pseudo::OnlyOfType,
+        "root" => Pseudo::Root,
+        "empty" => Pseudo::Empty,
+        "link" | "any-link" => Pseudo::AnyLink,
+        "checked" => Pseudo::Checked,
+        "disabled" => Pseudo::Disabled,
+        "enabled" => Pseudo::Enabled,
+        // Dynamic and UI states: valid, but nothing is hovered/focused until Phase 4.
+        "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target" | "target-within"
+        | "checked-within" | "invalid" | "valid" | "required" | "optional" | "read-only" | "read-write"
+        | "placeholder-shown" | "default" | "indeterminate" | "defined" | "fullscreen" | "modal" | "open"
+        | "popover-open" | "autofill" | "user-invalid" | "user-valid" | "in-range" | "out-of-range" | "playing"
+        | "paused" | "scope" => Pseudo::Never,
+        _ => return None,
+    })
+}
+
+fn parse_pseudo_fn(name: &str, args: &[CV]) -> Option<Pseudo> {
+    Some(match name {
+        "not" => Pseudo::Not(parse_list(trim(args))?),
+        "is" | "matches" | "any" | "-webkit-any" => Pseudo::Is(parse_forgiving(trim(args))),
+        "where" => Pseudo::Where(parse_forgiving(trim(args))),
+        "nth-child" => {
+            let (a, b) = parse_nth(args)?;
+            Pseudo::NthChild(a, b)
+        }
+        "nth-last-child" => {
+            let (a, b) = parse_nth(args)?;
+            Pseudo::NthLastChild(a, b)
+        }
+        "nth-of-type" => {
+            let (a, b) = parse_nth(args)?;
+            Pseudo::NthOfType(a, b)
+        }
+        "nth-last-of-type" => {
+            let (a, b) = parse_nth(args)?;
+            Pseudo::NthLastOfType(a, b)
+        }
+        "has" | "lang" | "dir" | "host" | "host-context" | "state" => Pseudo::Never,
+        _ => return None,
+    })
+}
+
+fn trim(args: &[CV]) -> &[CV] {
+    let start = args.iter().position(|c| !c.is_ws()).unwrap_or(args.len());
+    let end = args.iter().rposition(|c| !c.is_ws()).map_or(start, |e| e + 1);
+    &args[start..end.max(start)]
+}
+
+/// Parses `An+B` by serialising the arguments (the token split of `2n-1` is awkward).
+pub fn parse_nth(args: &[CV]) -> Option<(i32, i32)> {
+    let mut s = String::new();
+    args.iter().for_each(|a| a.to_css(&mut s));
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    match s.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    if s.contains("of") {
+        return None;
+    }
+    match s.find('n') {
+        None => Some((0, s.parse().ok()?)),
+        Some(n) => {
+            let a = match &s[..n] {
+                "" | "+" => 1,
+                "-" => -1,
+                x => x.parse().ok()?,
+            };
+            let rest = &s[n + 1..];
+            let b = if rest.is_empty() { 0 } else { rest.trim_start_matches('+').parse().ok()? };
+            Some((a, b))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Matching
+
+fn nth_matches(a: i32, b: i32, index: i32) -> bool {
+    // index is 1-based; does index == a*n + b for some n >= 0?
+    if a == 0 {
+        return index == b;
+    }
+    let diff = index - b;
+    diff % a == 0 && diff / a >= 0
+}
+
+impl Selector {
+    /// Whether the selector matches `el` (pseudo-element selectors never match an element).
+    pub fn matches(&self, doc: &Document, el: NodeId) -> bool {
+        self.pseudo_element.is_none() && self.match_from(0, doc, el)
+    }
+
+    /// Ignores the pseudo-element, for generating `::before`/`::after` boxes later.
+    pub fn matches_originating(&self, doc: &Document, el: NodeId) -> bool {
+        self.match_from(0, doc, el)
+    }
+
+    fn match_from(&self, idx: usize, doc: &Document, el: NodeId) -> bool {
+        if !compound_matches(&self.compounds[idx], doc, el) {
+            return false;
+        }
+        if idx + 1 == self.compounds.len() {
+            return true;
+        }
+        match self.combinators[idx] {
+            Combinator::Child => doc.parent_element(el).is_some_and(|p| self.match_from(idx + 1, doc, p)),
+            Combinator::Descendant => {
+                let mut cur = doc.parent_element(el);
+                while let Some(p) = cur {
+                    if self.match_from(idx + 1, doc, p) {
+                        return true;
+                    }
+                    cur = doc.parent_element(p);
+                }
+                false
+            }
+            Combinator::NextSibling => doc.prev_element_sibling(el).is_some_and(|s| self.match_from(idx + 1, doc, s)),
+            Combinator::SubsequentSibling => {
+                let mut cur = doc.prev_element_sibling(el);
+                while let Some(s) = cur {
+                    if self.match_from(idx + 1, doc, s) {
+                        return true;
+                    }
+                    cur = doc.prev_element_sibling(s);
+                }
+                false
+            }
+        }
+    }
+
+    /// The rightmost compound, used to bucket rules.
+    pub fn subject(&self) -> &Compound {
+        &self.compounds[0]
+    }
+}
+
+fn attr_matches(a: &AttrSelector, value: Option<&str>) -> bool {
+    let Some(v) = value else { return false };
+    let eq = |x: &str, y: &str| if a.case_insensitive { x.eq_ignore_ascii_case(y) } else { x == y };
+    let want = a.value.as_str();
+    match a.op {
+        AttrOp::Exists => true,
+        AttrOp::Equals => eq(v, want),
+        AttrOp::Includes => !want.is_empty() && v.split_ascii_whitespace().any(|w| eq(w, want)),
+        AttrOp::DashMatch => eq(v, want) || (v.len() > want.len() && eq(&v[..want.len()], want) && v.as_bytes()[want.len()] == b'-'),
+        AttrOp::Prefix => !want.is_empty() && v.len() >= want.len() && v.is_char_boundary(want.len()) && eq(&v[..want.len()], want),
+        AttrOp::Suffix => {
+            !want.is_empty() && v.len() >= want.len() && v.is_char_boundary(v.len() - want.len()) && eq(&v[v.len() - want.len()..], want)
+        }
+        AttrOp::Substring => {
+            !want.is_empty()
+                && if a.case_insensitive {
+                    v.to_ascii_lowercase().contains(&want.to_ascii_lowercase())
+                } else {
+                    v.contains(want)
+                }
+        }
+    }
+}
+
+fn same_type(doc: &Document, a: NodeId, b: NodeId) -> bool {
+    match (doc.element(a), doc.element(b)) {
+        (Some(x), Some(y)) => x.name == y.name,
+        _ => false,
+    }
+}
+
+fn index_of(doc: &Document, el: NodeId, from_end: bool, of_type: bool) -> i32 {
+    let mut n = 1;
+    let mut cur = if from_end { doc.next_element_sibling(el) } else { doc.prev_element_sibling(el) };
+    while let Some(s) = cur {
+        if !of_type || same_type(doc, s, el) {
+            n += 1;
+        }
+        cur = if from_end { doc.next_element_sibling(s) } else { doc.prev_element_sibling(s) };
+    }
+    n
+}
+
+fn compound_matches(c: &Compound, doc: &Document, el: NodeId) -> bool {
+    let Some(e) = doc.element(el) else { return false };
+    if c.tag.as_ref().is_some_and(|t| *t != e.name) {
+        return false;
+    }
+    if c.id.as_ref().is_some_and(|id| e.id.as_ref() != Some(id)) {
+        return false;
+    }
+    if !c.classes.iter().all(|cl| e.classes.contains(cl)) {
+        return false;
+    }
+    if !c.attrs.iter().all(|a| attr_matches(a, e.attr(&a.name))) {
+        return false;
+    }
+    c.pseudos.iter().all(|p| pseudo_matches(p, doc, el))
+}
+
+fn pseudo_matches(p: &Pseudo, doc: &Document, el: NodeId) -> bool {
+    let e = doc.element(el).expect("compound_matches checked this is an element");
+    match p {
+        Pseudo::FirstChild => doc.prev_element_sibling(el).is_none(),
+        Pseudo::LastChild => doc.next_element_sibling(el).is_none(),
+        Pseudo::OnlyChild => doc.prev_element_sibling(el).is_none() && doc.next_element_sibling(el).is_none(),
+        Pseudo::FirstOfType => index_of(doc, el, false, true) == 1,
+        Pseudo::LastOfType => index_of(doc, el, true, true) == 1,
+        Pseudo::OnlyOfType => index_of(doc, el, false, true) == 1 && index_of(doc, el, true, true) == 1,
+        Pseudo::NthChild(a, b) => nth_matches(*a, *b, index_of(doc, el, false, false)),
+        Pseudo::NthLastChild(a, b) => nth_matches(*a, *b, index_of(doc, el, true, false)),
+        Pseudo::NthOfType(a, b) => nth_matches(*a, *b, index_of(doc, el, false, true)),
+        Pseudo::NthLastOfType(a, b) => nth_matches(*a, *b, index_of(doc, el, true, true)),
+        Pseudo::Root => doc.node(el).parent == Some(Document::ROOT),
+        Pseudo::Empty => doc.children(el).all(|c| match &doc.node(c).data {
+            NodeData::Text(t) => t.is_empty(),
+            NodeData::Comment(_) => true,
+            _ => false,
+        }),
+        Pseudo::AnyLink => matches!(&*e.name, "a" | "area") && e.attr("href").is_some(),
+        Pseudo::Checked => {
+            (&*e.name == "input" && e.attr("checked").is_some()) || (&*e.name == "option" && e.attr("selected").is_some())
+        }
+        Pseudo::Disabled => is_form_control(&e.name) && e.attr("disabled").is_some(),
+        Pseudo::Enabled => is_form_control(&e.name) && e.attr("disabled").is_none(),
+        Pseudo::Not(list) => !list.iter().any(|s| s.matches(doc, el)),
+        Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| s.matches(doc, el)),
+        Pseudo::Never => false,
+    }
+}
+
+fn is_form_control(name: &str) -> bool {
+    matches!(name, "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset")
+}
+
+impl Compound {
+    pub fn is_universal(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_values;
+
+    fn sel(s: &str) -> Selector {
+        let mut l = parse_list(&parse_values(s)).unwrap_or_else(|| panic!("invalid selector {s}"));
+        l.remove(0)
+    }
+
+    fn spec(s: &str) -> (u32, u32, u32) {
+        specificity_parts(sel(s).specificity)
+    }
+
+    #[test]
+    fn specificity() {
+        assert_eq!(spec("*"), (0, 0, 0));
+        assert_eq!(spec("li"), (0, 0, 1));
+        assert_eq!(spec("ul li"), (0, 0, 2));
+        assert_eq!(spec("ul ol+li"), (0, 0, 3));
+        assert_eq!(spec("h1 + *[rel=up]"), (0, 1, 1));
+        assert_eq!(spec("ul ol li.red"), (0, 1, 3));
+        assert_eq!(spec("li.red.level"), (0, 2, 1));
+        assert_eq!(spec("#x34y"), (1, 0, 0));
+        assert_eq!(spec("#s12:not(FOO)"), (1, 0, 1));
+        assert_eq!(spec(":is(#a, .b) p"), (1, 0, 1));
+        assert_eq!(spec(":where(#a) p"), (0, 0, 1));
+        assert_eq!(spec("a::before"), (0, 0, 2));
+    }
+
+    #[test]
+    fn invalid_selectors() {
+        for s in ["", "a >", "> a", "a + + b", ":nope", "a::nope", "::before.x", "[x=]", ":-webkit-unknown"] {
+            assert!(parse_list(&parse_values(s)).is_none(), "{s:?} should be invalid");
+        }
+    }
+
+    #[test]
+    fn nth() {
+        let p = |s: &str| parse_nth(&parse_values(s));
+        assert_eq!(p("odd"), Some((2, 1)));
+        assert_eq!(p("2n+1"), Some((2, 1)));
+        assert_eq!(p("-n + 3"), Some((-1, 3)));
+        assert_eq!(p("3"), Some((0, 3)));
+        assert_eq!(p("n"), Some((1, 0)));
+        assert!(nth_matches(2, 1, 3) && !nth_matches(2, 1, 4));
+        assert!(nth_matches(-1, 3, 1) && nth_matches(-1, 3, 3) && !nth_matches(-1, 3, 4));
+    }
+
+    #[test]
+    fn matching() {
+        let doc = oxide_html::parse(
+            r#"<div id=main class="a b"><ul><li>1</li><li class=x lang=en-US>2</li><li>3</li></ul><p><a href=/>l</a></p></div>"#,
+        );
+        let find = |tag: &str, n: usize| doc.elements_by_tag(tag).nth(n).unwrap();
+        let li2 = find("li", 1);
+        assert!(sel("#main ul > li.x").matches(&doc, li2));
+        assert!(sel("li:nth-child(2)").matches(&doc, li2));
+        assert!(sel("li + li.x ~ li").matches(&doc, find("li", 2)));
+        assert!(sel("[lang|=en]").matches(&doc, li2));
+        assert!(sel("div.a.b :not(.x)").matches(&doc, find("li", 0)));
+        assert!(!sel("div.a.b :not(.x)").matches(&doc, li2));
+        assert!(sel("p > a:any-link").matches(&doc, find("a", 0)));
+        assert!(sel(":is(ul, ol) > li:last-child").matches(&doc, find("li", 2)));
+        assert!(!sel("li:hover").matches(&doc, li2));
+        assert!(sel("html:root").matches(&doc, doc.document_element().unwrap()));
+        assert!(!sel("a::before").matches(&doc, find("a", 0)));
+        assert!(sel("[href^='/' i]").matches(&doc, find("a", 0)));
+    }
+}

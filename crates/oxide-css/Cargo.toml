@@ -1,0 +1,15 @@
+[package]
+name = "oxide-css"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CSS Syntax Level 3 parsing, selectors, media queries and a parallel cascade."
+
+[dependencies]
+oxide-html.workspace = true
+smallvec.workspace = true
+rayon.workspace = true
+
+[lints]
+workspace = true

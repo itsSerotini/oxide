@@ -1,0 +1,116 @@
+// SDF primitives in device pixels. Output is premultiplied alpha.
+
+struct Globals {
+    screen: vec2<f32>,
+    scale: f32,
+    _pad: f32,
+};
+@group(0) @binding(0) var<uniform> g: Globals;
+
+struct Inst {
+    @location(0) rect: vec4<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) color2: vec4<f32>,
+    @location(3) border_color: vec4<f32>,
+    @location(4) clip: vec4<f32>,
+    @location(5) params: vec4<f32>,
+    @location(6) line: vec4<f32>,
+};
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) p: vec2<f32>,
+    @location(1) @interpolate(flat) rect: vec4<f32>,
+    @location(2) @interpolate(flat) color: vec4<f32>,
+    @location(3) @interpolate(flat) color2: vec4<f32>,
+    @location(4) @interpolate(flat) border_color: vec4<f32>,
+    @location(5) @interpolate(flat) clip: vec4<f32>,
+    @location(6) @interpolate(flat) params: vec4<f32>,
+    @location(7) @interpolate(flat) line: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
+    let s = g.scale;
+    let kind = inst.params.z;
+    var r = inst.rect * s;
+    var bw = 0.0;
+    if (kind < 1.5) {
+        // Snap rect edges to the device pixel grid so hairlines stay crisp.
+        let x0 = round(r.x);
+        let y0 = round(r.y);
+        r = vec4<f32>(x0, y0, round(r.x + r.z) - x0, round(r.y + r.w) - y0);
+        if (inst.params.y > 0.0) {
+            bw = max(1.0, round(inst.params.y * s));
+        }
+    }
+    var pad = 1.0;
+    if (kind > 1.5 && kind < 2.5) {
+        pad = inst.params.w * s + 1.0;
+    }
+    let corner = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
+    let p = r.xy - vec2<f32>(pad) + corner * (r.zw + vec2<f32>(2.0 * pad));
+
+    var out: VOut;
+    out.pos = vec4<f32>(p.x / g.screen.x * 2.0 - 1.0, 1.0 - p.y / g.screen.y * 2.0, 0.0, 1.0);
+    out.p = p;
+    out.rect = r;
+    out.color = inst.color;
+    out.color2 = inst.color2;
+    out.border_color = inst.border_color;
+    out.clip = inst.clip * s;
+    out.params = vec4<f32>(inst.params.x * s, bw, kind, inst.params.w * s);
+    out.line = inst.line * s;
+    return out;
+}
+
+fn sd_rrect(p: vec2<f32>, c: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p - c) - half + vec2<f32>(r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    if (in.p.x < in.clip.x || in.p.y < in.clip.y || in.p.x >= in.clip.z || in.p.y >= in.clip.w) {
+        discard;
+    }
+    let kind = in.params.z;
+    let half = in.rect.zw * 0.5;
+    let c = in.rect.xy + half;
+    let radius = min(in.params.x, min(half.x, half.y));
+
+    if (kind < 1.5) {
+        let d = sd_rrect(in.p, c, half, radius);
+        let cov = clamp(0.5 - d, 0.0, 1.0);
+        var t = 0.0;
+        if (kind < 0.5) {
+            t = clamp((in.p.x - in.rect.x) / max(in.rect.z, 1.0), 0.0, 1.0);
+        } else {
+            t = clamp((in.p.y - in.rect.y) / max(in.rect.w, 1.0), 0.0, 1.0);
+        }
+        let fill = mix(in.color, in.color2, t);
+        let bw = in.params.y;
+        var bm = 0.0;
+        if (bw > 0.0) {
+            bm = clamp(d + bw + 0.5, 0.0, 1.0);
+        }
+        let b = in.border_color.a * bm;
+        let rgb = in.border_color.rgb * b + fill.rgb * fill.a * (1.0 - b);
+        let a = b + fill.a * (1.0 - b);
+        return vec4<f32>(rgb, a) * cov;
+    } else if (kind < 2.5) {
+        let blur = max(in.params.w, 1.0);
+        let d = sd_rrect(in.p, c, half, radius);
+        let a = in.color.a * (1.0 - smoothstep(-blur, blur, d));
+        return vec4<f32>(in.color.rgb * a, a);
+    } else {
+        let a = in.line.xy;
+        let b = in.line.zw;
+        let pa = in.p - a;
+        let ba = b - a;
+        let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-4), 0.0, 1.0);
+        let d = length(pa - ba * h) - in.params.w * 0.5;
+        let cov = clamp(0.5 - d, 0.0, 1.0) * in.color.a;
+        return vec4<f32>(in.color.rgb * cov, cov);
+    }
+}

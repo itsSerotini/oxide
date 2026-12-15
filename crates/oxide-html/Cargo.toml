@@ -1,0 +1,14 @@
+[package]
+name = "oxide-html"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "HTML5 tokenizer and error-tolerant tree builder producing an arena-allocated DOM."
+
+[dependencies]
+string_cache.workspace = true
+smallvec.workspace = true
+
+[lints]
+workspace = true
