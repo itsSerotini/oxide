@@ -62,7 +62,10 @@
     initEvent(type, bubbles, cancelable) { this.type = type; this.bubbles = !!bubbles; this.cancelable = !!cancelable; }
   }
   Event.NONE = 0; Event.CAPTURING_PHASE = 1; Event.AT_TARGET = 2; Event.BUBBLING_PHASE = 3;
-  class CustomEvent extends Event { constructor(t, i = {}) { super(t, i); this.detail = i.detail === undefined ? null : i.detail; } }
+  class CustomEvent extends Event {
+    constructor(t, i = {}) { super(t, i); this.detail = i.detail === undefined ? null : i.detail; }
+    initCustomEvent(type, bubbles, cancelable, detail) { this.initEvent(type, bubbles, cancelable); this.detail = detail === undefined ? null : detail; }
+  }
   class UIEvent extends Event { constructor(t, i = {}) { super(t, i); this.view = i.view || null; this.detail = i.detail || 0; } }
   class MouseEvent extends UIEvent {
     constructor(t, i = {}) {
@@ -481,6 +484,15 @@
     get scrollWidth() { return 0; } get scrollHeight() { return 0; }
     get scrollTop() { return 0; } set scrollTop(_) {} get scrollLeft() { return 0; } set scrollLeft(_) {}
     attachShadow() { return this; }
+    // <canvas>: a 2D context that accepts drawing calls but paints nothing (no canvas
+    // rendering yet), so feature checks and colour parsing don't throw. No WebGL.
+    getContext(kind) {
+      if (this.tagName !== 'CANVAS' || String(kind) !== '2d') return null;
+      if (!canvasContexts.has(this)) canvasContexts.set(this, canvas2d(this));
+      return canvasContexts.get(this);
+    }
+    toDataURL() { return 'data:,'; }
+    toBlob(cb) { setTimeout(() => cb(new Blob([], { type: 'image/png' })), 0); }
     animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, onfinish: null }; }
   }
   // Reflected string attributes.
@@ -518,8 +530,8 @@
     set title(v) { O.setTitle(String(v)); }
     get readyState() { return readyState; }
     get currentScript() { return currentScript; }
-    get cookie() { return ''; }
-    set cookie(_) {}
+    get cookie() { return O.getCookie(); }
+    set cookie(v) { O.setCookie(String(v)); }
     get location() { return location; }
     set location(v) { location.href = v; }
     get defaultView() { return global; }
@@ -547,7 +559,16 @@
     createTextNode(s) { return wrap(O.createText(String(s))); }
     createComment(s) { return wrap(O.createComment(String(s))); }
     createDocumentFragment() { const id = O.createElement('oxide-fragment'); fragments.add(id); return wrap(id); }
-    createEvent() { return new Event(''); }
+    // Legacy `createEvent(interface)` + `initXEvent(…)`.
+    createEvent(kind) {
+      const k = String(kind).toLowerCase().replace(/s$/, '');
+      const C = { customevent: CustomEvent, mouseevent: MouseEvent, uievent: UIEvent, keyboardevent: KeyboardEvent, focusevent: FocusEvent, messageevent: MessageEvent }[k] || Event;
+      const e = new C('');
+      if (!e.initMouseEvent) e.initMouseEvent = function (type, bubbles, cancelable) { this.initEvent(type, bubbles, cancelable); };
+      if (!e.initUIEvent) e.initUIEvent = function (type, bubbles, cancelable, view, detail) { this.initEvent(type, bubbles, cancelable); this.view = view; this.detail = detail; };
+      if (!e.initKeyboardEvent) e.initKeyboardEvent = function (type, bubbles, cancelable) { this.initEvent(type, bubbles, cancelable); };
+      return e;
+    }
     createRange() { return { setStart() {}, setEnd() {}, selectNodeContents() {}, collapse() {}, getBoundingClientRect: rect, createContextualFragment: (h) => { const f = this.createDocumentFragment(); f.innerHTML = h; return f; } }; }
     createTreeWalker(root) { return { currentNode: root, nextNode() { return null; } }; }
     getElementById(i) { return wrap(O.byId(String(i))); }
@@ -705,64 +726,261 @@
     toString() { return this.href; }
     toJSON() { return this.href; }
     static canParse(u, b) { return O.urlParts(String(u), b === undefined ? '' : String(b)) !== null; }
-    static createObjectURL() { return 'blob:oxide'; }
-    static revokeObjectURL() {}
+    static createObjectURL(b) { const u = 'blob:' + location.origin + '/' + (++blobUrls); blobStore.set(u, b); return u; }
+    static revokeObjectURL(u) { blobStore.delete(String(u)); }
   }
 
   // ---------------------------------------------------------------- fetch & XHR
+  // ---------------------------------------------------------------- encoding, blobs, forms
+  class TextEncoder {
+    get encoding() { return 'utf-8'; }
+    encode(s = '') {
+      s = String(s);
+      const out = [];
+      for (let i = 0; i < s.length; i++) {
+        let c = s.charCodeAt(i);
+        if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
+          const d = s.charCodeAt(i + 1);
+          if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } else c = 0xfffd;
+        } else if (c >= 0xd800 && c < 0xe000) c = 0xfffd;
+        if (c < 0x80) out.push(c);
+        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+        else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+        else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      }
+      return new Uint8Array(out);
+    }
+    encodeInto(s, dest) { const b = this.encode(s); const n = Math.min(b.length, dest.length); dest.set(b.subarray(0, n)); return { read: String(s).length, written: n }; }
+  }
+  function toBytes(v) {
+    if (v instanceof Uint8Array) return v;
+    if (v instanceof ArrayBuffer) return new Uint8Array(v);
+    if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    return null;
+  }
+  class TextDecoder {
+    constructor(label = 'utf-8', opts = {}) {
+      const l = String(label).toLowerCase();
+      if (!['utf-8', 'utf8', 'unicode-1-1-utf-8'].includes(l)) throw new RangeError('TextDecoder: only UTF-8 is supported');
+      this.fatal = !!opts.fatal; this.ignoreBOM = !!opts.ignoreBOM;
+    }
+    get encoding() { return 'utf-8'; }
+    decode(input) {
+      const b = input === undefined ? new Uint8Array(0) : toBytes(input);
+      if (!b) throw new TypeError('TextDecoder.decode: expected a buffer');
+      let s = '', i = 0;
+      if (!this.ignoreBOM && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3;
+      const bad = () => { if (this.fatal) throw new TypeError('The encoded data was not valid UTF-8'); s += '�'; };
+      while (i < b.length) {
+        const c = b[i];
+        let n = 0, cp = 0;
+        if (c < 0x80) { s += String.fromCharCode(c); i++; continue; }
+        if (c >= 0xc2 && c < 0xe0) { n = 1; cp = c & 31; } else if (c >= 0xe0 && c < 0xf0) { n = 2; cp = c & 15; } else if (c >= 0xf0 && c < 0xf5) { n = 3; cp = c & 7; } else { bad(); i++; continue; }
+        let ok = true;
+        for (let k = 1; k <= n; k++) { const d = b[i + k]; if (d === undefined || (d & 0xc0) !== 0x80) { ok = false; break; } cp = (cp << 6) | (d & 63); }
+        if (!ok || (n === 2 && cp < 0x800) || (n === 3 && (cp < 0x10000 || cp > 0x10ffff)) || (cp >= 0xd800 && cp < 0xe000)) { bad(); i++; continue; }
+        s += String.fromCodePoint(cp);
+        i += n + 1;
+      }
+      return s;
+    }
+  }
+  // A string with one char per byte: how binary bodies cross to Rust.
+  function byteString(bytes) { let s = ''; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)); return s; }
+
+  class Blob {
+    constructor(parts = [], opts = {}) {
+      const chunks = [];
+      for (const p of parts) {
+        if (p instanceof Blob) chunks.push(p._bytes);
+        else if (toBytes(p)) chunks.push(toBytes(p));
+        else chunks.push(new TextEncoder().encode(String(p)));
+      }
+      const len = chunks.reduce((n, c) => n + c.length, 0);
+      const bytes = new Uint8Array(len);
+      let o = 0; for (const c of chunks) { bytes.set(c, o); o += c.length; }
+      Object.defineProperty(this, '_bytes', { value: bytes });
+      this.type = String(opts.type || '').toLowerCase();
+    }
+    get size() { return this._bytes.length; }
+    text() { return Promise.resolve(new TextDecoder().decode(this._bytes)); }
+    arrayBuffer() { return Promise.resolve(this._bytes.slice().buffer); }
+    bytes() { return Promise.resolve(this._bytes.slice()); }
+    slice(a = 0, b = this.size, type = '') { return new Blob([this._bytes.slice(a, b)], { type }); }
+  }
+  class File extends Blob { constructor(parts, name, opts = {}) { super(parts, opts); this.name = String(name); this.lastModified = opts.lastModified || Date.now(); } }
+  let blobUrls = 0;
+  const blobStore = new Map();
+
+  class FormData {
+    constructor(form, submitter) { Object.defineProperty(this, '_e', { value: form ? formEntries(form, submitter || null) : [] }); }
+    append(k, v, name) { this._e.push([String(k), v instanceof Blob ? (v instanceof File ? v : new File([v], name || 'blob', { type: v.type })) : String(v)]); }
+    set(k, v, name) { this.delete(k); this.append(k, v, name); }
+    get(k) { const e = this._e.find((x) => x[0] === String(k)); return e ? e[1] : null; }
+    getAll(k) { return this._e.filter((x) => x[0] === String(k)).map((x) => x[1]); }
+    has(k) { return this._e.some((x) => x[0] === String(k)); }
+    delete(k) { for (let i = this._e.length - 1; i >= 0; i--) if (this._e[i][0] === String(k)) this._e.splice(i, 1); }
+    forEach(f, t) { for (const [k, v] of this._e) f.call(t, v, k, this); }
+    entries() { return this._e.map((x) => [x[0], x[1]])[Symbol.iterator](); }
+    keys() { return this._e.map((x) => x[0])[Symbol.iterator](); }
+    values() { return this._e.map((x) => x[1])[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  // multipart/form-data (RFC 7578) as bytes.
+  function multipart(entries) {
+    const boundary = '----OxideFormBoundary' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+    const enc = new TextEncoder();
+    const esc = (s) => String(s).replace(/\r\n?|\n/g, '\r\n').replace(/"/g, '%22');
+    const parts = [];
+    for (const [k, v] of entries) {
+      if (v instanceof Blob) {
+        parts.push(enc.encode('--' + boundary + '\r\nContent-Disposition: form-data; name="' + esc(k) + '"; filename="' + esc(v.name || 'blob') + '"\r\nContent-Type: ' + (v.type || 'application/octet-stream') + '\r\n\r\n'));
+        parts.push(v._bytes, enc.encode('\r\n'));
+      } else {
+        parts.push(enc.encode('--' + boundary + '\r\nContent-Disposition: form-data; name="' + esc(k) + '"\r\n\r\n' + String(v).replace(/\r\n?|\n/g, '\r\n') + '\r\n'));
+      }
+    }
+    parts.push(enc.encode('--' + boundary + '--\r\n'));
+    return { bytes: new Blob(parts)._bytes, type: 'multipart/form-data; boundary=' + boundary };
+  }
+  // Fetch "extract a body": → { text | bytes, type }.
+  function extractBody(body) {
+    if (body === undefined || body === null) return null;
+    if (typeof body === 'string') return { text: body, type: 'text/plain;charset=UTF-8' };
+    if (body instanceof URLSearchParams) return { text: body.toString(), type: 'application/x-www-form-urlencoded;charset=UTF-8' };
+    if (body instanceof FormData) return multipart(body._e);
+    if (body instanceof Blob) return { bytes: body._bytes, type: body.type || null };
+    const b = toBytes(body);
+    if (b) return { bytes: b, type: null };
+    return { text: String(body), type: 'text/plain;charset=UTF-8' };
+  }
+
+  // ---------------------------------------------------------------- fetch
   const pending = new Map();
   class Headers {
-    constructor(init) { this._h = new Map(); if (init) for (const [k, v] of (init instanceof Headers ? init._h : Array.isArray(init) ? init : Object.entries(init))) this._h.set(String(k).toLowerCase(), String(v)); }
+    constructor(init) {
+      this._h = new Map();
+      if (init) for (const [k, v] of (init instanceof Headers ? init._h : Array.isArray(init) ? init : Object.entries(init))) this.append(k, v);
+    }
     get(k) { return this._h.get(String(k).toLowerCase()) ?? null; }
     has(k) { return this._h.has(String(k).toLowerCase()); }
-    set(k, v) { this._h.set(String(k).toLowerCase(), String(v)); }
-    append(k, v) { this.set(k, v); }
+    set(k, v) { this._h.set(String(k).toLowerCase(), String(v).trim()); }
+    append(k, v) { const key = String(k).toLowerCase(); const old = this._h.get(key); this._h.set(key, old === undefined ? String(v).trim() : old + ', ' + String(v).trim()); }
     delete(k) { this._h.delete(String(k).toLowerCase()); }
     forEach(f) { this._h.forEach((v, k) => f(v, k, this)); }
+    keys() { return this._h.keys(); }
+    values() { return this._h.values(); }
     entries() { return this._h.entries(); }
+    getSetCookie() { return []; }
     [Symbol.iterator]() { return this._h.entries(); }
+  }
+  class Request {
+    constructor(input, init = {}) {
+      const src = input instanceof Request ? input : null;
+      this.url = src ? src.url : O.resolve(String(input));
+      this.method = String(init.method || (src && src.method) || 'GET').toUpperCase();
+      this.headers = new Headers(init.headers || (src && src.headers));
+      this._body = init.body !== undefined ? init.body : src ? src._body : null;
+      this.mode = init.mode || (src && src.mode) || 'cors';
+      this.credentials = init.credentials || (src && src.credentials) || 'same-origin';
+      this.signal = init.signal || (src && src.signal) || null;
+      this.cache = init.cache || 'default'; this.redirect = init.redirect || 'follow'; this.referrer = 'about:client';
+    }
+    clone() { return new Request(this); }
+    text() { const b = extractBody(this._body); return Promise.resolve(b ? (b.text ?? new TextDecoder().decode(b.bytes)) : ''); }
+    json() { return this.text().then(JSON.parse); }
   }
   class Response {
     constructor(body = '', init = {}) {
-      this._body = String(body ?? ''); this.status = init.status ?? 200; this.statusText = init.statusText ?? '';
+      this._body = body === null || body === undefined ? '' : body instanceof Blob ? new TextDecoder().decode(body._bytes) : String(body);
+      this.status = init.status ?? 200; this.statusText = init.statusText ?? '';
       this.ok = this.status >= 200 && this.status < 300; this.headers = new Headers(init.headers); this.url = init.url || '';
-      this.redirected = false; this.type = 'basic'; this.bodyUsed = false;
+      this.redirected = false; this.type = init.type || 'basic'; this.bodyUsed = false;
     }
-    text() { this.bodyUsed = true; return Promise.resolve(this._body); }
-    json() { this.bodyUsed = true; return Promise.resolve().then(() => JSON.parse(this._body)); }
-    blob() { return this.text(); }
-    arrayBuffer() { return Promise.reject(new TypeError('arrayBuffer() is not supported')); }
-    clone() { return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url }); }
+    _use() { if (this.bodyUsed) return Promise.reject(new TypeError('Body has already been consumed.')); this.bodyUsed = true; return Promise.resolve(this._body); }
+    text() { return this._use(); }
+    json() { return this._use().then((t) => JSON.parse(t)); }
+    // Bodies arrive as decoded text, so binary responses aren't byte-exact yet.
+    arrayBuffer() { return this._use().then((t) => new TextEncoder().encode(t).buffer); }
+    bytes() { return this._use().then((t) => new TextEncoder().encode(t)); }
+    blob() { return this._use().then((t) => new Blob([t], { type: this.headers.get('content-type') || '' })); }
+    formData() { return this._use().then((t) => { const f = new FormData(); for (const [k, v] of new URLSearchParams(t)) f.append(k, v); return f; }); }
+    clone() { return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, type: this.type }); }
+    static json(data, init = {}) { const h = new Headers(init.headers); if (!h.has('content-type')) h.set('content-type', 'application/json'); return new Response(JSON.stringify(data), { ...init, headers: h }); }
+    static error() { return new Response('', { status: 0, type: 'error' }); }
+    static redirect(url, status = 302) { return new Response('', { status, headers: { location: String(url) } }); }
   }
-  function startFetch(url, init = {}) {
+  function startFetch(input, init = {}) {
+    const req = input instanceof Request && init && Object.keys(init).length === 0 ? input : new Request(input, init);
     return new Promise((resolve, reject) => {
-      const id = O.fetch(String(url), String(init.method || 'GET'), init.body === undefined ? null : init.body);
+      const signal = req.signal;
+      if (signal && signal.aborted) { reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')); return; }
+      const body = ['GET', 'HEAD'].includes(req.method) ? null : extractBody(req._body);
+      if (body && body.type && !req.headers.has('content-type')) req.headers.set('content-type', body.type);
+      const flat = [];
+      for (const [k, v] of req.headers) flat.push(k, v);
+      const id = O.fetch(req.url, req.method, body ? (body.bytes ? byteString(body.bytes) : body.text) : null, flat, !!(body && body.bytes), req.mode, req.credentials);
       pending.set(id, { resolve, reject });
+      if (signal) signal.addEventListener('abort', () => { if (pending.delete(id)) reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')); });
     });
   }
-  global.fetch = (input, init) => startFetch(typeof input === 'object' && input !== null && input.url ? input.url : input, init);
+  global.fetch = (input, init) => startFetch(input, init || {});
+
+  class AbortSignal extends EventTarget {
+    constructor() { super(); this.aborted = false; this.reason = undefined; }
+    throwIfAborted() { if (this.aborted) throw this.reason; }
+    static abort(reason) { const c = new AbortController(); c.abort(reason); return c.signal; }
+    static timeout(ms) { const c = new AbortController(); setTimeout(() => c.abort(new DOMException('The operation timed out.', 'TimeoutError')), ms); return c.signal; }
+    static any(signals) { const c = new AbortController(); for (const s of signals) { if (s.aborted) { c.abort(s.reason); break; } s.addEventListener('abort', () => c.abort(s.reason)); } return c.signal; }
+  }
+  Object.defineProperty(AbortSignal.prototype, 'onabort', {
+    get() { const m = handlerProps.get(this); return (m && m.get('abort')) || null; },
+    set(fn) { let m = handlerProps.get(this); if (!m) { m = new Map(); handlerProps.set(this, m); } m.set('abort', fn); },
+  });
+  class AbortController {
+    constructor() { this.signal = new AbortSignal(); }
+    abort(reason) {
+      const s = this.signal;
+      if (s.aborted) return;
+      s.aborted = true;
+      s.reason = reason === undefined ? new DOMException('The operation was aborted.', 'AbortError') : reason;
+      dispatch(s, new Event('abort'));
+    }
+  }
 
   class XMLHttpRequest extends EventTarget {
-    constructor() { super(); this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.response = ''; this.responseType = ''; this.responseURL = ''; this._headers = new Headers(); this.withCredentials = false; this.timeout = 0; this.upload = new EventTarget(); }
-    open(method, url) { this._method = method; this._url = url; this._set(1); }
-    setRequestHeader() {}
+    constructor() { super(); this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.response = ''; this.responseType = ''; this.responseURL = ''; this._headers = new Headers(); this._req = new Headers(); this.withCredentials = false; this.timeout = 0; this.upload = new EventTarget(); }
+    open(method, url, async = true) { this._method = String(method).toUpperCase(); this._url = url; this._req = new Headers(); this._aborted = false; if (async === false) this._sync = true; this._set(1); }
+    setRequestHeader(k, v) { this._req.append(k, v); }
     overrideMimeType() {}
     getResponseHeader(k) { return this._headers.get(k); }
-    getAllResponseHeaders() { return [...this._headers].map(([k, v]) => k + ': ' + v).join('\r\n'); }
-    abort() { this._aborted = true; }
+    getAllResponseHeaders() { return [...this._headers].map(([k, v]) => k + ': ' + v).join('\r\n') + (this._headers._h.size ? '\r\n' : ''); }
+    abort() { this._aborted = true; if (this._ctl) this._ctl.abort(); }
     _set(s) { this.readyState = s; this.dispatchEvent(new Event('readystatechange')); }
     send(body) {
-      startFetch(this._url, { method: this._method, body }).then((r) => {
+      this._ctl = new AbortController();
+      const init = { method: this._method, headers: this._req, body, credentials: this.withCredentials ? 'include' : 'same-origin', signal: this._ctl.signal };
+      if (this.timeout > 0) setTimeout(() => { if (this.readyState !== 4) { this._ctl.abort(); this._set(4); this.dispatchEvent(new ProgressEvent('timeout')); this.dispatchEvent(new ProgressEvent('loadend')); } }, this.timeout);
+      this.dispatchEvent(new ProgressEvent('loadstart'));
+      startFetch(this._url, init).then((r) => {
         if (this._aborted) return;
         this.status = r.status; this.statusText = r.statusText; this.responseURL = r.url; this._headers = r.headers;
+        this._set(2);
         return r.text().then((t) => {
           this.responseText = t;
-          this.response = this.responseType === 'json' ? (() => { try { return JSON.parse(t); } catch (_) { return null; } })() : t;
+          const rt = this.responseType;
+          this.response = rt === 'json' ? (() => { try { return JSON.parse(t); } catch (_) { return null; } })()
+            : rt === 'arraybuffer' ? new TextEncoder().encode(t).buffer
+            : rt === 'blob' ? new Blob([t], { type: r.headers.get('content-type') || '' })
+            : rt === 'document' ? new DOMParser().parseFromString(t, 'text/html') : t;
           this._set(4);
           this.dispatchEvent(new ProgressEvent('load'));
           this.dispatchEvent(new ProgressEvent('loadend'));
         });
-      }, () => { this._set(4); this.dispatchEvent(new ProgressEvent('error')); this.dispatchEvent(new ProgressEvent('loadend')); });
+      }, (e) => {
+        if (this._aborted) { this._set(4); this.dispatchEvent(new ProgressEvent('abort')); this.dispatchEvent(new ProgressEvent('loadend')); return; }
+        this._set(4); this.dispatchEvent(new ProgressEvent('error')); this.dispatchEvent(new ProgressEvent('loadend'));
+      });
     }
   }
   for (const t of ['load', 'error', 'loadend', 'readystatechange', 'abort', 'timeout', 'progress']) {
@@ -772,6 +990,283 @@
     });
   }
   XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.DONE = 4;
+
+  // ---------------------------------------------------------------- canvas stub
+  const canvasContexts = new WeakMap();
+  function canvas2d(canvas) {
+    const noop = () => {};
+    const state = {
+      canvas, fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, font: '10px sans-serif', globalAlpha: 1,
+      globalCompositeOperation: 'source-over', textAlign: 'start', textBaseline: 'alphabetic', lineCap: 'butt', lineJoin: 'miter',
+      shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', imageSmoothingEnabled: true,
+    };
+    const gradient = () => ({ addColorStop: noop });
+    const imageData = (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(Math.max(0, w * h * 4)) });
+    for (const m of ['fillRect', 'strokeRect', 'clearRect', 'beginPath', 'closePath', 'moveTo', 'lineTo', 'arc', 'arcTo', 'rect', 'roundRect',
+      'bezierCurveTo', 'quadraticCurveTo', 'ellipse', 'fill', 'stroke', 'clip', 'save', 'restore', 'translate', 'rotate', 'scale',
+      'transform', 'setTransform', 'resetTransform', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'setLineDash'])
+      state[m] = noop;
+    state.measureText = (t) => ({ width: String(t).length * 6, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 });
+    state.getImageData = (_x, _y, w, h) => imageData(w, h);
+    state.createImageData = (w, h) => imageData(w, h);
+    state.createLinearGradient = gradient;
+    state.createRadialGradient = gradient;
+    state.createConicGradient = gradient;
+    state.createPattern = () => ({});
+    state.getLineDash = () => [];
+    state.isPointInPath = () => false;
+    state.getTransform = () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
+    return state;
+  }
+
+  // ---------------------------------------------------------------- MutationObserver
+  const mutationObservers = new Set();
+  class MutationRecord {}
+  class MutationObserver {
+    constructor(cb) {
+      if (typeof cb !== 'function') throw new TypeError('MutationObserver: callback is not a function');
+      Object.defineProperty(this, '_cb', { value: cb });
+      Object.defineProperty(this, '_targets', { value: new Map() });
+      Object.defineProperty(this, '_queue', { value: [], writable: true });
+    }
+    observe(target, opts = {}) {
+      if (!target || typeof target.__id !== 'number') throw new TypeError('MutationObserver.observe: target is not a Node');
+      const o = { ...opts };
+      if (o.attributeOldValue || o.attributeFilter) o.attributes = o.attributes ?? true;
+      if (o.characterDataOldValue) o.characterData = o.characterData ?? true;
+      if (!o.childList && !o.attributes && !o.characterData) throw new TypeError('MutationObserver.observe: nothing to observe');
+      this._targets.set(target.__id, o);
+      mutationObservers.add(this);
+      O.setObserving(true);
+    }
+    disconnect() {
+      this._targets.clear();
+      this._queue = [];
+      mutationObservers.delete(this);
+      if (mutationObservers.size === 0) O.setObserving(false);
+    }
+    takeRecords() { const q = this._queue; this._queue = []; return q; }
+  }
+  global.__oxide_deliverMutations = () => {
+    const raw = O.takeMutations();
+    if (!mutationObservers.size) return;
+    // `chain`: the target's inclusive ancestors when the change happened, so `subtree`
+    // observers see changes to nodes removed before delivery.
+    for (const [type, target, added, removed, attributeName, oldValue, prev, next, chain] of raw) {
+      for (const mo of mutationObservers) {
+        let opts = null;
+        for (const n of chain) {
+          const o = mo._targets.get(n);
+          if (o && (n === target || o.subtree)) { opts = o; break; }
+        }
+        if (!opts) continue;
+        if (type === 'childList' && !opts.childList) continue;
+        if (type === 'characterData' && !opts.characterData) continue;
+        if (type === 'attributes' && (!opts.attributes || (opts.attributeFilter && !opts.attributeFilter.includes(attributeName)))) continue;
+        const r = Object.create(MutationRecord.prototype);
+        Object.assign(r, {
+          type, target: wrap(target), addedNodes: wrapAll(added), removedNodes: wrapAll(removed),
+          previousSibling: prev === null ? null : wrap(prev), nextSibling: next === null ? null : wrap(next),
+          attributeName, attributeNamespace: null,
+          oldValue: (type === 'attributes' && opts.attributeOldValue) || (type === 'characterData' && opts.characterDataOldValue) ? oldValue : null,
+        });
+        mo._queue.push(r);
+      }
+    }
+    for (const mo of [...mutationObservers]) {
+      if (!mo._queue.length) continue;
+      const q = mo.takeRecords();
+      try { mo._cb.call(mo, q, mo); } catch (e) { reportError(e); }
+    }
+  };
+
+  // ---------------------------------------------------------------- traversal
+  const NodeFilter = {
+    FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3,
+    SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 0x1, SHOW_ATTRIBUTE: 0x2, SHOW_TEXT: 0x4, SHOW_CDATA_SECTION: 0x8,
+    SHOW_PROCESSING_INSTRUCTION: 0x40, SHOW_COMMENT: 0x80, SHOW_DOCUMENT: 0x100, SHOW_DOCUMENT_TYPE: 0x200, SHOW_DOCUMENT_FRAGMENT: 0x400,
+  };
+  function filterNode(w, node) {
+    if (!(w.whatToShow & (1 << (node.nodeType - 1)))) return NodeFilter.FILTER_SKIP;
+    const f = w.filter;
+    if (!f) return NodeFilter.FILTER_ACCEPT;
+    return typeof f === 'function' ? f(node) : f.acceptNode(node);
+  }
+  class TreeWalker {
+    constructor(root, whatToShow, filter) { this.root = root; this.whatToShow = whatToShow >>> 0; this.filter = filter || null; this.currentNode = root; }
+    parentNode() {
+      for (let n = this.currentNode; n && n !== this.root;) {
+        n = n.parentNode;
+        if (n && filterNode(this, n) === NodeFilter.FILTER_ACCEPT) return (this.currentNode = n);
+      }
+      return null;
+    }
+    _child(first) {
+      let n = first ? this.currentNode.firstChild : this.currentNode.lastChild;
+      while (n) {
+        const r = filterNode(this, n);
+        if (r === NodeFilter.FILTER_ACCEPT) return (this.currentNode = n);
+        if (r === NodeFilter.FILTER_SKIP) { const c = first ? n.firstChild : n.lastChild; if (c) { n = c; continue; } }
+        while (n) {
+          const s = first ? n.nextSibling : n.previousSibling;
+          if (s) { n = s; break; }
+          const p = n.parentNode;
+          if (!p || p === this.root || p === this.currentNode) return null;
+          n = p;
+        }
+      }
+      return null;
+    }
+    firstChild() { return this._child(true); }
+    lastChild() { return this._child(false); }
+    _sibling(next) {
+      let n = this.currentNode;
+      if (n === this.root) return null;
+      for (;;) {
+        let s = next ? n.nextSibling : n.previousSibling;
+        while (s) {
+          n = s;
+          const r = filterNode(this, n);
+          if (r === NodeFilter.FILTER_ACCEPT) return (this.currentNode = n);
+          s = next ? n.firstChild : n.lastChild;
+          if (r === NodeFilter.FILTER_REJECT || !s) s = next ? n.nextSibling : n.previousSibling;
+        }
+        n = n.parentNode;
+        if (!n || n === this.root || filterNode(this, n) === NodeFilter.FILTER_ACCEPT) return null;
+      }
+    }
+    nextSibling() { return this._sibling(true); }
+    previousSibling() { return this._sibling(false); }
+    nextNode() {
+      let n = this.currentNode;
+      for (;;) {
+        let r = NodeFilter.FILTER_ACCEPT;
+        while (r !== NodeFilter.FILTER_REJECT && n.firstChild) {
+          n = n.firstChild;
+          r = filterNode(this, n);
+          if (r === NodeFilter.FILTER_ACCEPT) return (this.currentNode = n);
+        }
+        let s = null;
+        for (let t = n; t; t = t.parentNode) {
+          if (t === this.root) return null;
+          if ((s = t.nextSibling)) break;
+        }
+        if (!s) return null;
+        n = s;
+        r = filterNode(this, n);
+        if (r === NodeFilter.FILTER_ACCEPT) return (this.currentNode = n);
+        if (r === NodeFilter.FILTER_REJECT) {
+          // Skip the rejected subtree: continue from its next sibling.
+          for (;;) {
+            let t = n, nx = null;
+            for (; t; t = t.parentNode) { if (t === this.root) return null; if ((nx = t.nextSibling)) break; }
+            if (!nx) return null;
+            n = nx;
+            const rr = filterNode(this, n);
+            if (rr === NodeFilter.FILTER_ACCEPT) return (this.currentNode = n);
+            if (rr === NodeFilter.FILTER_SKIP) break;
+          }
+        }
+      }
+    }
+    previousNode() {
+      let n = this.currentNode;
+      while (n !== this.root) {
+        let s = n.previousSibling;
+        while (s) {
+          n = s;
+          let r = filterNode(this, n);
+          while (r !== NodeFilter.FILTER_REJECT && n.lastChild) { n = n.lastChild; r = filterNode(this, n); }
+          if (r === NodeFilter.FILTER_ACCEPT) return (this.currentNode = n);
+          s = n.previousSibling;
+        }
+        if (n === this.root || !n.parentNode) return null;
+        n = n.parentNode;
+        if (filterNode(this, n) === NodeFilter.FILTER_ACCEPT) return (this.currentNode = n);
+      }
+      return null;
+    }
+  }
+  class NodeIterator {
+    constructor(root, whatToShow, filter) { this.root = root; this.whatToShow = whatToShow >>> 0; this.filter = filter || null; this.referenceNode = root; this.pointerBeforeReferenceNode = true; }
+    nextNode() {
+      // Document order over all node types: walk with a TreeWalker that accepts everything.
+      const w = new TreeWalker(this.root, NodeFilter.SHOW_ALL, null);
+      w.currentNode = this.referenceNode;
+      let n = this.pointerBeforeReferenceNode ? this.referenceNode : w.nextNode();
+      this.pointerBeforeReferenceNode = false;
+      while (n) {
+        this.referenceNode = n;
+        if (filterNode(this, n) === NodeFilter.FILTER_ACCEPT) return n;
+        n = w.nextNode();
+      }
+      return null;
+    }
+    previousNode() {
+      const w = new TreeWalker(this.root, NodeFilter.SHOW_ALL, null);
+      w.currentNode = this.referenceNode;
+      let n = !this.pointerBeforeReferenceNode ? this.referenceNode : w.previousNode();
+      this.pointerBeforeReferenceNode = true;
+      while (n) {
+        this.referenceNode = n;
+        if (filterNode(this, n) === NodeFilter.FILTER_ACCEPT) return n;
+        n = w.previousNode();
+      }
+      return null;
+    }
+    detach() {}
+  }
+  Document.prototype.createTreeWalker = function (root, whatToShow = NodeFilter.SHOW_ALL, filter = null) { return new TreeWalker(root, whatToShow, filter); };
+  Document.prototype.createNodeIterator = function (root, whatToShow = NodeFilter.SHOW_ALL, filter = null) { return new NodeIterator(root, whatToShow, filter); };
+
+  // ---------------------------------------------------------------- messaging
+  class MessageEvent extends Event {
+    constructor(t, i = {}) { super(t, i); this.data = i.data ?? null; this.origin = i.origin ?? ''; this.lastEventId = i.lastEventId ?? ''; this.source = i.source ?? null; this.ports = i.ports || []; }
+  }
+  // Messages are cloned (structured clone, approximated) and delivered as a task.
+  function cloneMessage(v) { try { return global.structuredClone(v); } catch (_) { return v; } }
+  class MessagePort extends EventTarget {
+    constructor() { super(); this._other = null; this._started = false; this._closed = false; this._queue = []; }
+    postMessage(data) {
+      const other = this._other;
+      if (!other || this._closed) return;
+      const msg = cloneMessage(data);
+      setTimeout(() => other._deliver(msg), 0);
+    }
+    _deliver(msg) {
+      if (this._closed) return;
+      if (!this._started) { this._queue.push(msg); return; }
+      dispatch(this, new MessageEvent('message', { data: msg }));
+    }
+    start() { if (this._started) return; this._started = true; const q = this._queue; this._queue = []; for (const m of q) dispatch(this, new MessageEvent('message', { data: m })); }
+    close() { this._closed = true; }
+  }
+  // Setting `onmessage` implicitly starts the port (HTML spec).
+  Object.defineProperty(MessagePort.prototype, 'onmessage', {
+    get() { const m = handlerProps.get(this); return (m && m.get('message')) || null; },
+    set(fn) { let m = handlerProps.get(this); if (!m) { m = new Map(); handlerProps.set(this, m); } m.set('message', fn); this.start(); },
+  });
+  class MessageChannel {
+    constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1._other = this.port2; this.port2._other = this.port1; }
+  }
+  class BroadcastChannel extends EventTarget { constructor(name) { super(); this.name = String(name); } postMessage() {} close() {} }
+
+  // ---------------------------------------------------------------- Image / Audio constructors
+  function Image(width, height) {
+    const img = document.createElement('img');
+    if (width !== undefined) img.setAttribute('width', String(width));
+    if (height !== undefined) img.setAttribute('height', String(height));
+    return img;
+  }
+  Image.prototype = Element.prototype;
+  function Audio(src) { const a = document.createElement('audio'); if (src !== undefined) a.setAttribute('src', String(src)); return a; }
+  function Option(text = '', value, defaultSelected, selected) {
+    const o = document.createElement('option');
+    o.textContent = String(text);
+    if (value !== undefined) o.setAttribute('value', String(value));
+    if (defaultSelected || selected) o.setAttribute('selected', '');
+    return o;
+  }
 
   // ---------------------------------------------------------------- misc web APIs
   class Storage {
@@ -811,12 +1306,14 @@
     window: global, self: global, top: global, parent: global, frames: global, opener: null, frameElement: null,
     document, Node, Element, CharacterData, Text, Comment, Document, DocumentFragment, EventTarget, Event, CustomEvent,
     UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, ProgressEvent, DOMException,
-    URL, URLSearchParams, Headers, Response, XMLHttpRequest, Storage, DOMParser,
-    MutationObserver: Observer, ResizeObserver: Observer, PerformanceObserver: Observer, IntersectionObserver,
+    URL, URLSearchParams, Headers, Request, Response, XMLHttpRequest, Storage, DOMParser,
+    TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
+    MessageChannel, MessagePort, MessageEvent, BroadcastChannel, Image, Audio, Option, MutationRecord,
+    MutationObserver, ResizeObserver: Observer, PerformanceObserver: Observer, IntersectionObserver,
     localStorage: new Storage(), sessionStorage: new Storage(),
     navigator: {
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
-      vendor: '', language: 'en-US', languages: ['en-US', 'en'], onLine: true, cookieEnabled: false, hardwareConcurrency: 4,
+      vendor: '', language: 'en-US', languages: ['en-US', 'en'], onLine: true, cookieEnabled: true, hardwareConcurrency: 4,
       maxTouchPoints: 0, webdriver: false, doNotTrack: '1', sendBeacon: () => true,
       clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve('') },
       serviceWorker: undefined, mediaDevices: undefined,
@@ -829,7 +1326,15 @@
       randomUUID() { return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => { const r = (Math.random() * 16) | 0; return (c === 'x' ? r : (r & 3) | 8).toString(16); }); },
     },
     structuredClone: (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))),
-    scrollTo() {}, scrollBy() {}, scroll() {}, focus() {}, blur() {}, print() {}, stop() {}, postMessage() {},
+    scrollTo() {}, scrollBy() {}, scroll() {}, focus() {}, blur() {}, print() {}, stop() {},
+    // Same-window messaging (no frames yet): delivered to this window as a task.
+    postMessage(data, targetOrigin) {
+      const origin = location.origin;
+      const t = typeof targetOrigin === 'object' && targetOrigin ? targetOrigin.targetOrigin : targetOrigin;
+      if (t && t !== '*' && t !== '/' && t !== origin) return;
+      const msg = cloneMessage(data);
+      setTimeout(() => dispatch(global, new MessageEvent('message', { data: msg, origin, source: global })), 0);
+    },
     alert(m) { O.log('warn', 'alert: ' + m); }, confirm() { return false; }, prompt() { return null; },
     matchMedia(q) { return { matches: O.matchMedia(String(q)), media: String(q), onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} }; },
     getComputedStyle(el) { return new Proxy({}, { get: (_, p) => (p === 'getPropertyValue' ? (k) => (el && el.style ? el.style.getPropertyValue(k) : '') : el && el.style ? el.style[p] : '') }); },
@@ -926,10 +1431,23 @@
     const attr = (n) => (submitter && submitter.getAttribute('form' + n)) || form.getAttribute(n);
     const method = (attr('method') || 'get').toLowerCase();
     if (method === 'dialog') return;
-    if (method !== 'get') {
-      console.warn('Oxide: ' + method.toUpperCase() + ' form submission is not supported yet');
+    if (method === 'post') {
+      const enctype = (attr('enctype') || '').toLowerCase();
+      const entries = formEntries(form, submitter);
+      const action = O.resolve(attr('action') || location.href).split('#')[0];
+      if (enctype === 'multipart/form-data') {
+        const m = multipart(entries);
+        O.submit(action, m.type, byteString(m.bytes), true);
+      } else if (enctype === 'text/plain') {
+        O.submit(action, 'text/plain', entries.map(([k, v]) => k + '=' + v).join('\r\n') + '\r\n', false);
+      } else {
+        const p = new URLSearchParams();
+        for (const [k, v] of entries) p.append(k, v);
+        O.submit(action, 'application/x-www-form-urlencoded', p.toString(), false);
+      }
       return;
     }
+    if (method !== 'get') return;
     const params = new URLSearchParams();
     for (const [k, v] of formEntries(form, submitter)) params.append(k, v);
     const base = O.resolve(attr('action') || location.href).split('#')[0].split('?')[0];

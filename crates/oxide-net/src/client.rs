@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, Method, StatusCode, header};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -22,6 +22,7 @@ const MAX_REDIRECTS: usize = 20;
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
+const DISK_CACHE_BUDGET: u64 = 256 * 1024 * 1024;
 pub const USER_AGENT: &str = concat!(
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/",
     env!("CARGO_PKG_VERSION"),
@@ -54,16 +55,73 @@ pub struct Request {
     pub destination: Destination,
     /// The page the user is on; keys the cookie partition. Defaults to `url`.
     pub top_level: Option<Url>,
+    pub method: Method,
+    pub body: Option<Bytes>,
+    /// Extra request headers (from scripts or forms). Headers the browser controls
+    /// (`Cookie`, `Host`, `Content-Length`…) are ignored here.
+    pub headers: Vec<(String, String)>,
+    /// Headers Oxide itself sets (`Origin`, CORS preflight headers); never from pages.
+    pub browser_headers: Vec<(String, String)>,
+    /// Send and store cookies (false for cross-origin script requests).
+    pub credentials: bool,
 }
 
 impl Request {
     pub fn document(url: Url) -> Self {
-        Self { url, destination: Destination::Document, top_level: None }
+        Self { url, destination: Destination::Document, top_level: None, method: Method::GET, body: None, headers: Vec::new(), browser_headers: Vec::new(), credentials: true }
     }
 
     pub fn subresource(url: Url, destination: Destination, top_level: &Url) -> Self {
-        Self { url, destination, top_level: Some(top_level.clone()) }
+        Self { url, destination, top_level: Some(top_level.clone()), method: Method::GET, body: None, headers: Vec::new(), browser_headers: Vec::new(), credentials: true }
     }
+
+    /// Sets the method and body (e.g. a POST form or `fetch` with a body).
+    pub fn with_body(mut self, method: Method, body: Option<Bytes>, content_type: Option<&str>) -> Self {
+        self.method = method;
+        self.body = body;
+        if let Some(ct) = content_type {
+            self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+            self.headers.push(("content-type".into(), ct.into()));
+        }
+        self
+    }
+}
+
+/// Request headers a page may not set (Fetch §4.6 "forbidden request-header").
+fn forbidden_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "accept-charset" | "accept-encoding" | "access-control-request-headers" | "access-control-request-method"
+            | "connection" | "content-length" | "cookie" | "cookie2" | "date" | "dnt" | "expect" | "host"
+            | "keep-alive" | "origin" | "referer" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "user-agent" | "via"
+    ) || n.starts_with("proxy-")
+        || n.starts_with("sec-")
+}
+
+/// Undoes `Content-Encoding` (gzip, deflate, br). Unknown encodings are left as-is.
+fn decode_body(encoding: &str, body: Bytes) -> Result<Bytes, NetError> {
+    use std::io::Read;
+    let mut out = Vec::with_capacity(body.len() * 4);
+    let r = match encoding.trim().to_ascii_lowercase().as_str() {
+        "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(&body[..]).take(MAX_BODY as u64 + 1).read_to_end(&mut out),
+        // "deflate" is zlib-wrapped by the spec, but some servers send raw deflate.
+        "deflate" => flate2::read::ZlibDecoder::new(&body[..])
+            .take(MAX_BODY as u64 + 1)
+            .read_to_end(&mut out)
+            .or_else(|_| {
+                out.clear();
+                flate2::read::DeflateDecoder::new(&body[..]).take(MAX_BODY as u64 + 1).read_to_end(&mut out)
+            }),
+        "br" => brotli_decompressor::Decompressor::new(&body[..], 64 * 1024).take(MAX_BODY as u64 + 1).read_to_end(&mut out),
+        "identity" | "" => return Ok(body),
+        _ => return Ok(body),
+    };
+    r.map_err(|e| NetError::Http(format!("{encoding} decoding failed: {e}")))?;
+    if out.len() > MAX_BODY {
+        return Err(NetError::BodyTooLarge);
+    }
+    Ok(Bytes::from(out))
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +182,7 @@ pub struct NetClient {
 }
 
 struct Inner {
-    client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
+    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     cache: Mutex<HttpCache>,
     cookies: Mutex<CookieJar>,
     mode: HttpsMode,
@@ -133,6 +191,12 @@ struct Inner {
 impl NetClient {
     /// Must be called inside a Tokio runtime.
     pub fn new(mode: HttpsMode) -> Self {
+        Self::with_storage(mode, None)
+    }
+
+    /// Like [`NetClient::new`]; with `profile`, cookies persist in `profile/cookies.db`
+    /// and the HTTP cache gets a disk tier in `profile/Cache/http.db`.
+    pub fn with_storage(mode: HttpsMode, profile: Option<&std::path::Path>) -> Self {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_nodelay(true);
@@ -151,8 +215,11 @@ impl NetClient {
         Self {
             inner: Arc::new(Inner {
                 client,
-                cache: Mutex::new(HttpCache::new(CACHE_BUDGET)),
-                cookies: Mutex::new(CookieJar::default()),
+                cache: Mutex::new(match profile {
+                    Some(dir) => HttpCache::with_disk(CACHE_BUDGET, &dir.join("Cache").join("http.db"), DISK_CACHE_BUDGET),
+                    None => HttpCache::new(CACHE_BUDGET),
+                }),
+                cookies: Mutex::new(profile.map_or_else(CookieJar::default, |dir| CookieJar::open(&dir.join("cookies.db")))),
                 mode,
             }),
         }
@@ -164,6 +231,26 @@ impl NetClient {
 
     pub fn cookie_count(&self) -> usize {
         self.inner.cookies.lock().len()
+    }
+
+    /// Clears the HTTP cache (memory and disk).
+    pub fn clear_cache(&self) {
+        self.inner.cache.lock().clear();
+    }
+
+    /// Removes every cookie (memory and disk).
+    pub fn clear_cookies(&self) {
+        self.inner.cookies.lock().clear();
+    }
+
+    /// `document.cookie` for the top-level page at `url`.
+    pub fn document_cookie(&self, url: &Url) -> String {
+        self.inner.cookies.lock().script_cookies(url)
+    }
+
+    /// `document.cookie = value` on the top-level page at `url`.
+    pub fn set_document_cookie(&self, url: &Url, value: &str) {
+        self.inner.cookies.lock().set_from_script(url, value);
     }
 
     /// Applies the HTTPS policy to a URL before it hits the network.
@@ -184,7 +271,8 @@ impl NetClient {
         }
     }
 
-    /// GET with redirects, cache, cookies and an overall timeout.
+    /// A request with redirects, cache (GET only), cookies, decompression and an
+    /// overall timeout.
     pub async fn fetch(&self, req: Request, progress: Progress<'_>) -> Result<Response, NetError> {
         match tokio::time::timeout(TIMEOUT, self.fetch_inner(req, progress)).await {
             Ok(r) => r,
@@ -198,10 +286,14 @@ impl NetClient {
         // Requests we upgraded ourselves: a failure means the site lacks HTTPS.
         let mut upgraded = url.scheme() != req.url.scheme();
         let mut redirects = 0;
+        let mut method = req.method.clone();
+        let mut body_bytes = req.body.clone();
+        let mut extra = req.headers.clone();
         loop {
             let top = req.top_level.clone().unwrap_or_else(|| url.clone());
             let key = cache_key(&url);
-            let cached = self.inner.cache.lock().get(&key);
+            // Only GET is cached; other methods always hit the network.
+            let cached = if method == Method::GET { self.inner.cache.lock().get(&key) } else { None };
             if let Some(c) = &cached
                 && c.is_fresh(Instant::now()) {
                     progress(c.body.len() as u64, Some(c.body.len() as u64));
@@ -218,12 +310,28 @@ impl NetClient {
                 }
 
             let mut builder = http::Request::builder()
-                .method(Method::GET)
+                .method(method.clone())
                 .uri(url.as_str())
                 .header(header::USER_AGENT, USER_AGENT)
                 .header(header::ACCEPT, req.destination.accept())
-                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
-            if let Some(c) = self.inner.cookies.lock().header_for(&url, &top) {
+                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .header(header::ACCEPT_ENCODING, "gzip, deflate, br");
+            for (k, v) in &extra {
+                if !forbidden_header(k) && !k.eq_ignore_ascii_case("accept") {
+                    builder = builder.header(k.as_str(), v.as_str());
+                } else if k.eq_ignore_ascii_case("accept") {
+                    // A page-set Accept replaces the destination default.
+                    if let Some(h) = builder.headers_mut() {
+                        h.insert(header::ACCEPT, http::HeaderValue::from_str(v).unwrap_or(http::HeaderValue::from_static("*/*")));
+                    }
+                }
+            }
+            for (k, v) in &req.browser_headers {
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+            if req.credentials
+                && let Some(c) = self.inner.cookies.lock().header_for(&url, &top)
+            {
                 builder = builder.header(header::COOKIE, c);
             }
             if let Some(c) = cached.as_ref().filter(|c| c.has_validators()) {
@@ -234,7 +342,9 @@ impl NetClient {
                     builder = builder.header(header::IF_MODIFIED_SINCE, lm);
                 }
             }
-            let http_req = builder.body(Empty::new()).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
+            let http_req = builder
+                .body(Full::new(body_bytes.clone().unwrap_or_default()))
+                .map_err(|e| NetError::InvalidUrl(e.to_string()))?;
             let resp = self.inner.client.request(http_req).await.map_err(|e| match classify(&url, e) {
                 NetError::Connect(_) | NetError::Tls(_) | NetError::Http(_) if upgraded => {
                     NetError::HttpsOnly(url.host_str().unwrap_or_default().to_string())
@@ -243,7 +353,7 @@ impl NetClient {
             })?;
             let (parts, mut body) = resp.into_parts();
 
-            for v in parts.headers.get_all(header::SET_COOKIE) {
+            for v in parts.headers.get_all(header::SET_COOKIE).iter().filter(|_| req.credentials) {
                 if let Ok(s) = v.to_str() {
                     self.inner.cookies.lock().set_from_header(&url, &top, s);
                 }
@@ -258,6 +368,14 @@ impl NetClient {
                     }
                     let next = url.join(loc).map_err(|_| NetError::InvalidUrl(loc.to_string()))?;
                     tracing::debug!(from = %url, to = %next, status = %parts.status, "redirect");
+                    // 303 always, and 301/302 for POST, continue as a body-less GET
+                    // (Fetch §4.4); 307/308 keep the method and body.
+                    let s = parts.status.as_u16();
+                    if s == 303 && method != Method::HEAD || (matches!(s, 301 | 302) && method == Method::POST) {
+                        method = Method::GET;
+                        body_bytes = None;
+                        extra.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("content-"));
+                    }
                     upgraded = next.scheme() == "http" && self.inner.mode != HttpsMode::Permissive;
                     url = self.upgrade(next)?;
                     continue;
@@ -296,8 +414,19 @@ impl NetClient {
                     progress(buf.len() as u64, total);
                 }
             }
-            let body = buf.freeze();
-            self.inner.cache.lock().store(&key, parts.status.as_u16(), &parts.headers, &body);
+            let mut parts = parts;
+            let mut body = buf.freeze();
+            // Decode (possibly stacked) content codings, last applied first.
+            if let Some(enc) = parts.headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).map(str::to_string) {
+                for coding in enc.split(',').rev() {
+                    body = decode_body(coding, body)?;
+                }
+                parts.headers.remove(header::CONTENT_ENCODING);
+                parts.headers.remove(header::CONTENT_LENGTH);
+            }
+            if method == Method::GET {
+                self.inner.cache.lock().store(&key, parts.status.as_u16(), &parts.headers, &body);
+            }
             tracing::debug!(
                 status = %parts.status,
                 version = ?parts.version,
@@ -345,5 +474,41 @@ fn classify(url: &Url, e: hyper_util::client::legacy::Error) -> NetError {
         NetError::Connect(msg)
     } else {
         NetError::Http(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn content_codings_decode() {
+        let text = b"hello hello hello compressed world".repeat(20);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&text).unwrap();
+        let gz = gz.finish().unwrap();
+        assert_eq!(&decode_body("gzip", Bytes::from(gz)).unwrap()[..], &text[..]);
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&text).unwrap();
+        assert_eq!(&decode_body("deflate", Bytes::from(z.finish().unwrap())).unwrap()[..], &text[..]);
+        let mut raw = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        raw.write_all(&text).unwrap();
+        assert_eq!(&decode_body("deflate", Bytes::from(raw.finish().unwrap())).unwrap()[..], &text[..], "raw deflate fallback");
+        // A tiny brotli stream for "hello" (generated with `brotli -c`).
+        let br: &[u8] = &[0x0b, 0x02, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x03];
+        assert_eq!(&decode_body("br", Bytes::from_static(br)).unwrap()[..], b"hello");
+        assert!(decode_body("gzip", Bytes::from_static(b"not gzip")).is_err());
+    }
+
+    #[test]
+    fn pages_cannot_set_browser_controlled_headers() {
+        for h in ["Cookie", "host", "Content-Length", "Sec-Fetch-Site", "Proxy-Authorization", "Origin"] {
+            assert!(forbidden_header(h), "{h}");
+        }
+        for h in ["Content-Type", "X-Requested-With", "Authorization", "Accept"] {
+            assert!(!forbidden_header(h), "{h}");
+        }
     }
 }

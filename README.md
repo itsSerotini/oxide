@@ -72,7 +72,7 @@ Measured with `oxide --dump` on this machine:
 
 Known gaps: no adoption-agency algorithm or foster parenting in the tree builder; only the
 commonly used named character references; `:has()` and `:visited` parse but never match;
-`@supports` blocks are always applied; no HTTP/3, disk cache, content blocking or compression yet.
+`@supports` blocks are always applied; no HTTP/3 or content blocking yet.
 
 ## Phase 3 status
 
@@ -129,7 +129,7 @@ page's handlers first, then the default action, such as following a link (unless
 Known gaps:
 
 - **Input:** text fields are single-line (textarea line breaks show as spaces); no text selection, clipboard paste or IME; no `<select>` popup; no focus ring on inline elements (links); keys don't scroll the page.
-- **APIs:** geometry APIs (`getBoundingClientRect`, `offset*`) return 0; `fetch` is GET/HEAD only; POST forms are refused (a console warning, no request); no `document.write`.
+- **APIs:** geometry APIs (`getBoundingClientRect`, `offset*`) return 0; no `document.write`, custom elements, Shadow DOM, iframes or WebSockets; canvas is a no-op stub; `fetch` response bodies are text (binary responses aren't byte-exact).
 - **Not run or loaded:** ES modules are skipped; images inserted by script aren't fetched.
 - **Viewport:** media queries are not re-evaluated on resize.
 - **Styling:** `:hover`/`:focus` rules that reach siblings (`a:hover + b`) aren't restyled incrementally.
@@ -142,3 +142,32 @@ Known gaps:
 - **Focus and keys:** a click focuses the nearest focusable element (with `focus`/`blur`/`focusin`/`focusout`), and Tab / Shift+Tab move through focusable elements. Keys not taken by browser shortcuts go to the last page clicked (`keydown`/`keypress`/`keyup`). The UA focus ring is a 2px copper `outline` (the `outline` property is new).
 - **Text fields:** typing, Backspace/Delete (Ctrl for words), arrows, Home/End and `maxlength`, with `input` and `change` events and a caret; passwords are masked. Values live in a `FormState` next to the DOM (`.value` reads and writes it).
 - **Forms:** checkboxes and radios toggle (and revert if the click is cancelled), labels forward clicks, Enter submits, and GET forms navigate with an `application/x-www-form-urlencoded` query. Checkboxes and radios are drawn natively in the accent colour.
+
+### Compatibility quick wins
+
+- **Compression:** requests advertise `gzip, deflate, br`, and responses are decoded (stacked codings too). Wikipedia's document now downloads in about half the time.
+- **Requests with bodies:** `fetch`/XHR support any method, request headers (browser-controlled ones such as `Cookie` and `Host` are ignored) and bodies: strings, `URLSearchParams`, `FormData` (multipart), `Blob` and typed arrays. POST forms submit `application/x-www-form-urlencoded`, `multipart/form-data` or `text/plain`, and 303 (or 301/302 after POST) redirects continue as GET.
+- **Same-origin policy:** same-origin requests send cookies. Cross-origin requests send `Origin`, and send cookies only with `credentials: 'include'` (which then needs `Access-Control-Allow-Credentials`). Non-simple cross-origin requests get an `OPTIONS` preflight. Responses are exposed only with a matching `Access-Control-Allow-Origin`, cross-origin headers are filtered to the safelist plus `Access-Control-Expose-Headers`, and `no-cors` responses are opaque.
+- **Cookies for scripts:** `document.cookie` reads and writes the real (partitioned) cookie jar, minus `HttpOnly` cookies, which scripts can neither see nor overwrite.
+- **New APIs:**
+  - `MutationObserver` (real records, `subtree`, old values, async delivery)
+  - `TextEncoder`/`TextDecoder` (UTF-8)
+  - `Blob`, `File`, `FormData`, `Request`, `AbortController`/`AbortSignal`
+  - `TreeWalker`/`NodeIterator`/`NodeFilter`, `MessageChannel`/`MessagePort`, same-window `postMessage`
+  - `new Image()`/`Audio()`/`Option()`, `document.createEvent` with `init*Event`
+  - a no-op canvas 2D context
+- **Measured:** YouTube's script errors went from 6 (4 of them missing APIs) to 3. The remaining 3 are its Polymer/custom-elements bootstrap, which needs custom elements and Shadow DOM.
+
+## Phase 5 status: persistence and disk cache
+
+Phase 5 is process isolation, caching, persisted history and bookmarks, and DevTools. Done so far:
+
+- **Profile folder:** `%LOCALAPPDATA%\Oxide\Profile` (Windows) or `~/.local/share/oxide/profile`; `OXIDE_PROFILE` overrides it. It holds SQLite databases (bundled `rusqlite`, WAL mode):
+  - `browser.db`: history (visit counts, last visit), bookmarks, and the open session (workspaces, groups, essentials, every tab's back/forward list, active and split tabs, mute state).
+  - `cookies.db`: persistent cookies (`Max-Age`/`Expires`), restored at start. Session cookies stay in memory, as in other browsers. `Expires=` dates are now honoured; previously only `Max-Age` was.
+  - `Cache/http.db`: the HTTP cache's disk tier (256 MB, least-recently-used eviction). Memory misses fall through to it, and freshness carries across restarts.
+- **Restore:** at start the last session comes back, with tabs unloaded and the active one loading immediately. The first run gets the demo session, with its history and bookmarks seeded into the profile.
+- **Saving:** history and bookmark changes are written as they happen. The session is saved at most every 2 s when it changed, and on close.
+- **Measured:** after a restart, Hacker News's stylesheet comes from disk in 2 ms instead of 1.5 s from the network.
+
+Still to do in Phase 5: process isolation (renderer processes) and docked DevTools. There's no UI yet for clearing history, cookies or the cache (`NetClient::clear_cache`/`clear_cookies` and `Browser::clear_history` exist).

@@ -279,6 +279,17 @@ pub async fn load_page(
     media: MediaContext,
     progress: Arc<dyn Fn(f32) + Send + Sync>,
 ) -> Result<Page, PageError> {
+    load_page_with(net, url, None, media, progress).await
+}
+
+/// Like [`load_page`]; `post` sends the document request as a POST form submission.
+pub async fn load_page_with(
+    net: &NetClient,
+    url: Url,
+    post: Option<crate::PostBody>,
+    media: MediaContext,
+    progress: Arc<dyn Fn(f32) + Send + Sync>,
+) -> Result<Page, PageError> {
     let start = Instant::now();
     let mut stats = PageStats::default();
 
@@ -290,7 +301,11 @@ pub async fn load_page(
         let mime = if mime.is_empty() { "text/plain".to_string() } else { mime };
         oxide_net::Response::synthetic(url, &mime, bytes)
     } else {
-        net.fetch(Request::document(url), &move |got, total| {
+        let mut req = Request::document(url);
+        if let Some(p) = post {
+            req = req.with_body(oxide_net::Method::POST, Some(p.body.into()), Some(&p.content_type));
+        }
+        net.fetch(req, &move |got, total| {
             let f = match total {
                 Some(t) if t > 0 => got as f32 / t as f32,
                 // Unknown length: creep towards 50% as bytes arrive.

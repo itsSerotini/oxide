@@ -23,10 +23,30 @@ use url::Url;
 pub enum HostRequest {
     /// Navigate the tab (a link click, `location.href = …`).
     Navigate(String),
-    /// `fetch()` / XHR: answer with [`crate::Runtime::complete_fetch`].
-    Fetch { id: u32, url: String, method: String, body: Option<String> },
+    /// Navigate with a POST body (a `method=post` form submission).
+    Submit { url: String, content_type: String, body: Vec<u8> },
+    /// `fetch()` / XHR: answer with [`crate::Runtime::complete_fetch`]. `mode` and
+    /// `credentials` are the Fetch API's (`cors`/`no-cors`/`same-origin`,
+    /// `omit`/`same-origin`/`include`); the host enforces CORS.
+    Fetch {
+        id: u32,
+        url: String,
+        method: String,
+        body: Option<Vec<u8>>,
+        headers: Vec<(String, String)>,
+        mode: String,
+        credentials: String,
+    },
     /// A `<script src>` was inserted: answer with [`crate::Runtime::run_loaded_script`].
     LoadScript { node: NodeId, url: String },
+}
+
+/// Script access to the cookie jar (`document.cookie`), provided by the host.
+pub trait CookieStore: Send + Sync {
+    /// Cookies visible to scripts on the page at `url` (`HttpOnly` excluded).
+    fn get(&self, url: &Url) -> String;
+    /// Applies a `document.cookie = …` assignment from the page at `url`.
+    fn set(&self, url: &Url, value: &str);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +99,11 @@ pub(crate) struct State {
     pub focus_value: Option<String>,
     /// Element state or form values changed since the last publish.
     pub interaction_dirty: bool,
+    /// The browser's cookie jar, for `document.cookie` (none in tests: always empty).
+    pub cookies: Option<std::sync::Arc<dyn CookieStore>>,
+    /// Some `MutationObserver` is observing: record DOM changes.
+    pub observing: bool,
+    pub mutations: Vec<MutationRecord>,
 }
 
 thread_local! {
@@ -104,6 +129,9 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             form: FormState::default(),
             focus_value: None,
             interaction_dirty: false,
+            cookies: None,
+            observing: false,
+            mutations: Vec::new(),
         })
     });
 }
@@ -247,6 +275,7 @@ fn get_attr(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
 fn set_attr(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let (name, value) = (str_arg(a, 1, ctx)?, str_arg(a, 2, ctx)?);
     on_node(a, (), |st, id| {
+        record_attr(st, id, &name);
         st.doc.set_attr(id, &name, &value);
         st.dirty = true;
     });
@@ -256,8 +285,99 @@ fn set_attr(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
 fn remove_attr(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let name = str_arg(a, 1, ctx)?;
     on_node(a, (), |st, id| {
+        if st.doc.element(id).is_some_and(|e| e.attr(&name).is_some()) {
+            record_attr(st, id, &name);
+        }
         st.doc.remove_attr(id, &name);
         st.dirty = true;
+    });
+    Ok(JsValue::undefined())
+}
+
+// ---------------------------------------------------------------------------------------
+// Mutation records (for MutationObserver)
+
+/// One DOM change, in the shape `MutationRecord` needs.
+#[derive(Debug, Clone)]
+pub struct MutationRecord {
+    /// "childList", "attributes" or "characterData".
+    pub kind: &'static str,
+    pub target: NodeId,
+    pub added: Vec<NodeId>,
+    pub removed: Vec<NodeId>,
+    pub attribute: Option<String>,
+    pub old_value: Option<String>,
+    pub previous: Option<NodeId>,
+    pub next: Option<NodeId>,
+    /// The target's inclusive ancestors when the change happened (for `subtree`
+    /// observers, even if the target is removed before delivery).
+    pub path: Vec<NodeId>,
+}
+
+fn record_attr(st: &mut State, id: NodeId, name: &str) {
+    if st.observing {
+        let old = st.doc.element(id).and_then(|e| e.attr(name)).map(str::to_string);
+        st.mutations.push(MutationRecord {
+            kind: "attributes",
+            target: id,
+            added: Vec::new(),
+            removed: Vec::new(),
+            attribute: Some(name.to_ascii_lowercase()),
+            old_value: old,
+            previous: None,
+            next: None,
+            path: path_of(&st.doc, id),
+        });
+    }
+}
+
+fn record_children(st: &mut State, target: NodeId, added: Vec<NodeId>, removed: Vec<NodeId>, previous: Option<NodeId>, next: Option<NodeId>) {
+    if st.observing && (!added.is_empty() || !removed.is_empty()) {
+        let path = path_of(&st.doc, target);
+        st.mutations.push(MutationRecord { kind: "childList", target, added, removed, attribute: None, old_value: None, previous, next, path });
+    }
+}
+
+/// Records replacing all of `id`'s children (textContent / innerHTML).
+fn replace_children(st: &mut State, id: NodeId, f: impl FnOnce(&mut State)) {
+    let before: Vec<NodeId> = if st.observing { st.doc.children(id).collect() } else { Vec::new() };
+    f(st);
+    if st.observing {
+        let after: Vec<NodeId> = st.doc.children(id).collect();
+        record_children(st, id, after, before, None, None);
+    }
+}
+
+/// `takeMutations()` → [[kind, target, [added], [removed], attr, oldValue, prev, next, [path]], …].
+fn take_mutations(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let recs = with(|st| std::mem::take(&mut st.mutations));
+    let mut out = Vec::with_capacity(recs.len());
+    for r in recs {
+        let opt = |v: Option<String>| v.map_or(JsValue::null(), |v| s(&v));
+        let row = [
+            s(r.kind),
+            id_val(Some(r.target)),
+            ids(r.added.into_iter(), ctx),
+            ids(r.removed.into_iter(), ctx),
+            opt(r.attribute),
+            opt(r.old_value),
+            id_val(r.previous),
+            id_val(r.next),
+            ids(r.path.into_iter(), ctx),
+        ];
+        out.push(JsValue::from(JsArray::from_iter(row, ctx)));
+    }
+    Ok(JsArray::from_iter(out, ctx).into())
+}
+
+/// `setObserving(bool)`: whether any observer is registered.
+fn set_observing(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    let on = a.first().is_some_and(JsValue::to_boolean);
+    with(|st| {
+        st.observing = on;
+        if !on {
+            st.mutations.clear();
+        }
     });
     Ok(JsValue::undefined())
 }
@@ -281,7 +401,25 @@ fn set_text(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
     let t = str_arg(a, 1, ctx)?;
     on_node(a, (), |st, id| {
         trace(st, "setText", id);
-        st.doc.set_text_content(id, &t);
+        if let NodeData::Text(old) | NodeData::Comment(old) = &st.doc.node(id).data {
+            if st.observing {
+                let old = old.clone();
+                st.mutations.push(MutationRecord {
+                    kind: "characterData",
+                    target: id,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    attribute: None,
+                    old_value: Some(old),
+                    previous: None,
+                    next: None,
+                    path: path_of(&st.doc, id),
+                });
+            }
+            st.doc.set_text_content(id, &t);
+        } else {
+            replace_children(st, id, |st| st.doc.set_text_content(id, &t));
+        }
         st.dirty = true;
     });
     Ok(JsValue::undefined())
@@ -299,7 +437,7 @@ fn set_inner_html(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     let html = str_arg(a, 1, ctx)?;
     on_node(a, (), |st, id| {
         trace(st, "setInnerHTML", id);
-        st.doc.set_inner_html(id, &html);
+        replace_children(st, id, |st| st.doc.set_inner_html(id, &html));
         st.dirty = true;
         queue_scripts(st, id);
     });
@@ -335,9 +473,16 @@ fn insert_before(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValu
         if st.doc.is_connected(child) {
             trace(st, "move", child);
         }
+        let old_parent = st.doc.node(child).parent;
+        let old_siblings = (st.doc.node(child).prev_sibling, st.doc.node(child).next_sibling);
         let ok = st.doc.insert_before(parent, child, reference);
         if ok {
             st.dirty = true;
+            if let Some(op) = old_parent {
+                record_children(st, op, Vec::new(), vec![child], old_siblings.0, old_siblings.1);
+            }
+            let (prev, next) = (st.doc.node(child).prev_sibling, st.doc.node(child).next_sibling);
+            record_children(st, parent, vec![child], Vec::new(), prev, next);
             queue_scripts(st, child);
         }
         ok
@@ -369,7 +514,11 @@ fn queue_scripts(st: &mut State, root: NodeId) {
 fn remove(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     on_node(a, (), |st, id| {
         trace(st, "remove", id);
+        let (parent, prev, next) = (st.doc.node(id).parent, st.doc.node(id).prev_sibling, st.doc.node(id).next_sibling);
         st.doc.detach(id);
+        if let Some(p) = parent {
+            record_children(st, p, Vec::new(), vec![id], prev, next);
+        }
         st.dirty = true;
     });
     Ok(JsValue::undefined())
@@ -560,11 +709,39 @@ fn log(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::undefined())
 }
 
-/// `fetch(url, method, body)` → request id; the host answers via `__oxide_fetchDone`.
+/// A request body from JS: a UTF-8 string, or (`binary`) a "byte string" with one char
+/// per byte, as the prelude produces from typed arrays and blobs.
+fn body_bytes(v: Option<&JsValue>, binary: bool, ctx: &mut Context) -> JsResult<Option<Vec<u8>>> {
+    let Some(v) = v.filter(|v| !v.is_undefined() && !v.is_null()) else { return Ok(None) };
+    let s = v.to_string(ctx)?.to_std_string_escaped();
+    Ok(Some(if binary { s.chars().map(|c| c as u32 as u8).collect() } else { s.into_bytes() }))
+}
+
+/// `fetch(url, method, body, headers[k, v, …], binaryBody, mode, credentials)` → id.
 fn fetch(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let url = str_arg(a, 0, ctx)?;
     let method = str_arg(a, 1, ctx)?.to_ascii_uppercase();
-    let body = a.get(2).filter(|v| !v.is_undefined() && !v.is_null()).map(|v| v.to_string(ctx)).transpose()?;
+    let binary = a.get(4).is_some_and(JsValue::to_boolean);
+    let body = body_bytes(a.get(2), binary, ctx)?;
+    let mut headers = Vec::new();
+    if let Some(arr) = a.get(3).and_then(JsValue::as_object) {
+        let len = arr.get(js_string!("length"), ctx)?.to_number(ctx)? as u32;
+        let mut i = 0;
+        while i + 1 < len {
+            let k = arr.get(i, ctx)?.to_string(ctx)?.to_std_string_escaped();
+            let v = arr.get(i + 1, ctx)?.to_string(ctx)?.to_std_string_escaped();
+            headers.push((k, v));
+            i += 2;
+        }
+    }
+    let opt = |i: usize, ctx: &mut Context, default: &str| -> JsResult<String> {
+        match a.get(i).filter(|v| !v.is_undefined() && !v.is_null()) {
+            Some(v) => Ok(v.to_string(ctx)?.to_std_string_escaped()),
+            None => Ok(default.to_string()),
+        }
+    };
+    let mode = opt(5, ctx, "cors")?;
+    let credentials = opt(6, ctx, "same-origin")?;
     let id = with(|st| {
         let id = st.next_fetch;
         st.next_fetch += 1;
@@ -573,11 +750,44 @@ fn fetch(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
             id,
             url,
             method: if method.is_empty() { "GET".into() } else { method },
-            body: body.map(|b| b.to_std_string_escaped()),
+            body,
+            headers,
+            mode,
+            credentials,
         });
         id
     });
     Ok(JsValue::from(id as f64))
+}
+
+/// `submit(url, contentType, body, binary)`: a POST form navigation.
+fn submit(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let u = str_arg(a, 0, ctx)?;
+    let content_type = str_arg(a, 1, ctx)?;
+    let binary = a.get(3).is_some_and(JsValue::to_boolean);
+    let body = body_bytes(a.get(2), binary, ctx)?.unwrap_or_default();
+    with(|st| {
+        if let Ok(abs) = st.url.join(&u) {
+            st.requests.push(HostRequest::Submit { url: abs.to_string(), content_type, body });
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
+/// `document.cookie` (getter): asks the host, which owns the cookie jar.
+fn get_cookie(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok(s(&with(|st| st.cookies.as_ref().map(|c| c.get(&st.url)).unwrap_or_default())))
+}
+
+/// `document.cookie = "name=value; …"`.
+fn set_cookie(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let v = str_arg(a, 0, ctx)?;
+    with(|st| {
+        if let Some(c) = &st.cookies {
+            c.set(&st.url, &v);
+        }
+    });
+    Ok(JsValue::undefined())
 }
 
 /// Registers every primitive on a global `__oxide` object.
@@ -627,7 +837,12 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("setTimer", set_timer, 2),
         ("clearTimer", clear_timer, 1),
         ("log", log, 2),
-        ("fetch", fetch, 3),
+        ("fetch", fetch, 7),
+        ("submit", submit, 4),
+        ("takeMutations", take_mutations, 0),
+        ("setObserving", set_observing, 1),
+        ("getCookie", get_cookie, 0),
+        ("setCookie", set_cookie, 1),
         ("focused", focused, 0),
         ("setFocus", set_focus_native, 2),
         ("takeChanged", take_changed, 1),
@@ -752,4 +967,8 @@ fn is_text_field(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValu
 
 fn is_focusable(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::from(on_node(a, false, |st, id| oxide_html::form::is_focusable(&st.doc, id))))
+}
+
+fn path_of(doc: &Document, n: NodeId) -> Vec<NodeId> {
+    std::iter::once(n).chain(doc.ancestors(n)).collect()
 }

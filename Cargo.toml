@@ -68,6 +68,8 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "tim
 hyper = { version = "1.13", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2", "tokio"] }
 http-body-util = "0.1.5"
+flate2 = "1"
+brotli-decompressor = "5"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12", "aws-lc-rs", "webpki-roots", "logging"] }
 http = "1"

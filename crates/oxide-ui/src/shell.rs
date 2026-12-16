@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use oxide_core::{Browser, GroupId, HistoryEntry, TabId};
+use oxide_core::{Browser, GroupId, TabId};
 
 use crate::commands::Command;
 use crate::palette::{Palette, PaletteAction, Target};
@@ -96,8 +96,13 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(system_theme: ThemeMode) -> Self {
+        Self::with_browser(system_theme, Browser::with_demo_session())
+    }
+
+    /// A shell around an existing browser (e.g. one restored from the profile).
+    pub fn with_browser(system_theme: ThemeMode, browser: Browser) -> Self {
         Shell {
-            browser: Browser::with_demo_session(),
+            browser,
             theme_override: None,
             system_theme,
             sidebar_open: true,
@@ -141,11 +146,8 @@ impl Shell {
             Action::ToggleBookmark => {
                 if let Some(t) = self.browser.active_tab() {
                     let (url, title) = (t.url().to_string(), t.title.clone());
-                    if self.is_bookmarked() {
-                        self.browser.bookmarks.retain(|b| b.url != url);
-                    } else {
-                        self.browser.bookmarks.insert(0, HistoryEntry { url, title });
-                    }
+                    let on = !self.is_bookmarked();
+                    self.browser.set_bookmark(&url, &title, on);
                 }
             }
             Action::OpenPalette(prefill, target) => {

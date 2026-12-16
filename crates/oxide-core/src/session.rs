@@ -1,0 +1,208 @@
+//! The browser's persistent state as plain data: the open session (workspaces, tabs
+//! with their back/forward lists, groups, essentials) and the changes to history and
+//! bookmarks the profile store should record.
+
+use std::time::Instant;
+
+use crate::{Browser, GroupId, HistoryEntry, HttpsMode, LoadState, Tab, TabGroup, TabId, Workspace, title_for_url};
+
+/// A change for the profile store, queued by [`Browser`] and drained by the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileChange {
+    /// A page finished loading (a history visit).
+    Visit(HistoryEntry),
+    /// A bookmark was added (`true`) or removed.
+    Bookmark(HistoryEntry, bool),
+    /// Browsing history was cleared.
+    ClearHistory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTab {
+    pub title: String,
+    /// Back/forward list and the current position in it.
+    pub history: Vec<String>,
+    pub cursor: usize,
+    /// Index into the workspace's groups.
+    pub group: Option<usize>,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGroup {
+    pub name: String,
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionWorkspace {
+    pub name: String,
+    pub groups: Vec<SessionGroup>,
+    pub tabs: Vec<SessionTab>,
+    /// Indexes into `tabs`.
+    pub active: Option<usize>,
+    pub split: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Session {
+    pub essentials: Vec<SessionTab>,
+    pub workspaces: Vec<SessionWorkspace>,
+    pub active_workspace: usize,
+}
+
+fn snapshot_tab(t: &Tab, groups: &[TabGroup]) -> SessionTab {
+    SessionTab {
+        title: t.title.clone(),
+        history: t.history.clone(),
+        cursor: t.cursor.min(t.history.len().saturating_sub(1)),
+        group: t.group.and_then(|g| groups.iter().position(|x| x.id == g)),
+        muted: t.muted,
+    }
+}
+
+impl Browser {
+    /// The open session, for saving.
+    pub fn session(&self) -> Session {
+        Session {
+            essentials: self.essentials.iter().map(|t| snapshot_tab(t, &[])).collect(),
+            workspaces: self
+                .workspaces
+                .iter()
+                .map(|w| SessionWorkspace {
+                    name: w.name.clone(),
+                    groups: w.groups.iter().map(|g| SessionGroup { name: g.name.clone(), collapsed: g.collapsed }).collect(),
+                    tabs: w.tabs.iter().map(|t| snapshot_tab(t, &w.groups)).collect(),
+                    active: w.active.and_then(|a| w.tabs.iter().position(|t| t.id == a)),
+                    split: w.split.and_then(|a| w.tabs.iter().position(|t| t.id == a)),
+                })
+                .collect(),
+            active_workspace: self.active_workspace,
+        }
+    }
+
+    /// Rebuilds a browser from a saved session. Tabs come back unloaded and load when
+    /// first shown (the active one immediately). An empty session yields one new tab.
+    pub fn from_session(session: Session, history: Vec<HistoryEntry>, bookmarks: Vec<HistoryEntry>) -> Self {
+        let mut b = Browser {
+            essentials: Vec::new(),
+            workspaces: Vec::new(),
+            active_workspace: 0,
+            history,
+            bookmarks,
+            https_mode: HttpsMode::HttpsOnly,
+            next_id: 1,
+            next_nav: 1,
+            pending: Vec::new(),
+            changes: Vec::new(),
+        };
+        let restore = |b: &mut Browser, s: &SessionTab, groups: &[GroupId]| -> Option<Tab> {
+            if s.history.is_empty() {
+                return None;
+            }
+            let mut t = b.make_tab(&s.history[0]);
+            t.history = s.history.clone();
+            t.cursor = s.cursor.min(t.history.len() - 1);
+            t.title = if s.title.is_empty() { title_for_url(t.url()) } else { s.title.clone() };
+            t.group = s.group.and_then(|g| groups.get(g).copied());
+            t.muted = s.muted;
+            t.load = LoadState::Unloaded;
+            t.last_active = Instant::now();
+            Some(t)
+        };
+        for s in &session.essentials {
+            if let Some(t) = restore(&mut b, s, &[]) {
+                b.essentials.push(t);
+            }
+        }
+        for w in &session.workspaces {
+            let groups: Vec<TabGroup> =
+                w.groups.iter().map(|g| TabGroup { id: GroupId(b.bump()), name: g.name.clone(), collapsed: g.collapsed }).collect();
+            let ids: Vec<GroupId> = groups.iter().map(|g| g.id).collect();
+            let tabs: Vec<Tab> = w.tabs.iter().filter_map(|s| restore(&mut b, s, &ids)).collect();
+            let pick = |i: Option<usize>| i.and_then(|i| tabs.get(i)).map(|t| t.id);
+            let (active, split) = (pick(w.active).or(tabs.first().map(|t| t.id)), pick(w.split));
+            b.workspaces.push(Workspace { name: w.name.clone(), tabs, groups, active, split: split.filter(|s| Some(*s) != active) });
+        }
+        if b.workspaces.is_empty() {
+            b.workspaces.push(Workspace { name: "Personal".into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None });
+        }
+        b.active_workspace = session.active_workspace.min(b.workspaces.len() - 1);
+        // Every workspace shows something.
+        for i in 0..b.workspaces.len() {
+            if b.workspaces[i].tabs.is_empty() {
+                let t = b.make_tab("oxide://newtab");
+                b.workspaces[i].active = Some(t.id);
+                b.workspaces[i].tabs.push(t);
+            }
+        }
+        if let Some(a) = b.workspace().active {
+            b.activate(a);
+        }
+        b
+    }
+
+    /// Changes for the profile store since the last call.
+    pub fn take_profile_changes(&mut self) -> Vec<ProfileChange> {
+        std::mem::take(&mut self.changes)
+    }
+
+    pub fn is_bookmarked(&self, url: &str) -> bool {
+        self.bookmarks.iter().any(|b| b.url == url)
+    }
+
+    /// Adds or removes a bookmark for `url`.
+    pub fn set_bookmark(&mut self, url: &str, title: &str, on: bool) {
+        self.bookmarks.retain(|b| b.url != url);
+        let e = HistoryEntry { url: url.to_string(), title: title.to_string() };
+        if on {
+            self.bookmarks.insert(0, e.clone());
+        }
+        self.changes.push(ProfileChange::Bookmark(e, on));
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.changes.push(ProfileChange::ClearHistory);
+    }
+
+    /// The id a restored tab got (tests and the UI's first frame).
+    pub fn tab_ids(&self) -> Vec<TabId> {
+        self.essentials.iter().chain(self.workspaces.iter().flat_map(|w| w.tabs.iter())).map(|t| t.id).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_round_trip() {
+        let mut b = Browser::with_demo_session();
+        let id = b.open_tab("https://example.com/a");
+        b.navigate(id, "https://example.com/b");
+        b.go_back(id);
+        let s = b.session();
+        let r = Browser::from_session(s.clone(), Vec::new(), Vec::new());
+        assert_eq!(r.session(), s, "restoring and saving again is lossless");
+        let restored = r.workspace().tabs.iter().find(|t| t.history.len() == 2).unwrap();
+        assert_eq!(restored.url(), "https://example.com/a");
+        assert!(restored.can_go_forward());
+        // Groups map back to the right tabs.
+        let docs = &r.workspaces[0].groups[0];
+        assert_eq!(r.workspaces[0].tabs.iter().filter(|t| t.group == Some(docs.id)).count(), 3);
+    }
+
+    #[test]
+    fn empty_sessions_get_a_new_tab_and_changes_are_queued() {
+        let mut b = Browser::from_session(Session::default(), Vec::new(), Vec::new());
+        assert_eq!(b.workspace().tabs.len(), 1);
+        assert_eq!(b.active_tab().unwrap().url(), "oxide://newtab");
+        b.set_bookmark("https://servo.org", "Servo", true);
+        assert!(b.is_bookmarked("https://servo.org"));
+        b.set_bookmark("https://servo.org", "Servo", false);
+        assert!(!b.is_bookmarked("https://servo.org"));
+        assert_eq!(b.take_profile_changes().len(), 2);
+        assert!(b.take_profile_changes().is_empty());
+    }
+}

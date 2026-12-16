@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree. Everything below was checked in the
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **127 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **140 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 12 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 10 + 5 (page thread) · ui 14 · js 14 · oxide (bin) 0 |
+| Tests per crate | net 17 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 14 + 5 (page thread) · ui 14 · js 18 · oxide (bin) 0 |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -679,6 +679,21 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
 - **CSS additions:** `outline` (painted after content by `display.rs`) and `cursor`. UA rules: a copper `:focus-visible` ring and default cursors.
 - **Measured** on Wikipedia: a hover restyle takes 1–12 ms (1 element), against ~37 ms for a full cascade. Relayout of the snapshot takes ~14 ms.
 
+**Compatibility quick wins (after Phase 4):**
+- **`oxide-net`:**
+  - `Request` gained `method`, `body`, `headers` (page-set and filtered by `forbidden_header`), `browser_headers` (Oxide-only: `Origin` and preflight headers) and `credentials`; use `with_body`.
+  - The body type is `Full<Bytes>`. Redirects follow Fetch §4.4 method rewriting, and only GET is cached.
+  - `decode_body` handles gzip/deflate (zlib or raw)/br via `flate2` and `brotli-decompressor`.
+  - The cookie jar gained `script_cookies`/`set_from_script` (`HttpOnly` filtered), exposed as `NetClient::document_cookie`/`set_document_cookie`.
+- **`oxide-core`:**
+  - `PostBody` travels through `LoadEvent::Navigate { post }`, `Browser::navigate_with`, `LoadRequest.post`, `Loader::start_with` and `load_page_with`. History stores only the URL, so going back reloads with GET.
+  - `script.rs::js_fetch` enforces CORS (preflight, `Access-Control-Allow-Origin`/`-Credentials`, exposed-header filtering, opaque `no-cors`).
+  - `JarAccess` implements `oxide_js::CookieStore`.
+- **`oxide-js`:**
+  - New `HostRequest::Submit` and an extended `HostRequest::Fetch` (bytes, headers, mode, credentials).
+  - Mutation natives record `MutationRecord`s (with the ancestor path at mutation time) while observers exist. `Runtime::run_jobs` delivers them after promise jobs.
+  - The prelude adds `TextEncoder`/`TextDecoder`, `Blob`/`File`/`FormData`, `Request`, `AbortController`, `TreeWalker`/`NodeIterator`, `MessageChannel`, `postMessage`, `Image`/`Audio`/`Option`, `createEvent` and a no-op canvas 2D context.
+
 **Phase 4 gaps (next work):**
 - **Input:**
   - Text fields are single-line: textarea line breaks render as spaces.
@@ -687,12 +702,44 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
   - No focus ring on inline elements: `outline` paints only on fragments with boxes.
   - Keys don't scroll the page.
   - Caret placement by click position is missing: a click puts the caret at the end.
-- **Unimplemented APIs:** geometry (`getBoundingClientRect`, `offset*`, `scroll*` return 0); `fetch` is GET/HEAD only; POST forms are refused; no `document.write`.
+- **Unimplemented APIs:** geometry (`getBoundingClientRect`, `offset*`, `scroll*` return 0); no `document.write`, custom elements, Shadow DOM, iframes or WebSockets; canvas 2D is a no-op stub; `fetch` bodies are delivered as text.
 - **Script support:** ES modules are skipped; `async`/`defer` run in document order.
 - **Not loaded or re-evaluated:** images added by scripts; media queries on resize. `HostMsg::Resize` exists, but the UI doesn't send it yet.
 - **Timers:** background-tab timers aren't throttled.
 - **Process model:** scripts share the browser process, with no sandbox or IPC. The per-tab thread with message-passing is the seam for Phase 5 renderer processes.
 - **Off-thread layout:** still pending (first layout of a large page is ~90 ms on the UI thread).
+
+---
+
+## 6b. Phase 5 (in progress): persistence and disk cache
+
+- **`oxide-core/src/profile.rs`:** `Profile::default_dir()` (`OXIDE_PROFILE`, else `%LOCALAPPDATA%\Oxide\Profile` or the XDG data dir) and `Profile::open(dir)`, which opens `browser.db`. Tables:
+  - `history(url PK, title, visits, last_visit)`
+  - `bookmarks(url PK, title, added)`
+  - `session_meta`, `session_workspaces`, `session_groups`, `session_tabs(ws = -1 for essentials, history = back/forward list, newline-joined)`
+
+  Methods:
+  - `load_browser()` restores the saved session, or seeds the demo session on first run.
+  - `apply(&[ProfileChange])` records changes.
+  - `save_session(&Session)` writes the session, skipping it when unchanged.
+- **`oxide-core/src/session.rs`:**
+  - Plain-data `Session`/`SessionWorkspace`/`SessionTab`/`SessionGroup`.
+  - `Browser::session()` and `Browser::from_session()`: tabs come back unloaded, the active tab is activated (so it loads), and empty workspaces get a new tab.
+  - `ProfileChange::{Visit, Bookmark, ClearHistory}`, queued by `Browser` (visits in `apply_load_event`, `set_bookmark`, `clear_history`) and drained with `take_profile_changes()`.
+- **`oxide-net`:**
+  - `NetClient::with_storage(mode, Some(dir))` opens `cookies.db` (`CookieJar::open`: write-through for cookies with an expiry, expired rows dropped at start; `Expires` is parsed now) and `Cache/http.db` (`DiskCache`: one table with BLOB bodies, 256 MB budget, LRU eviction; ages are stored as wall-clock time and rebased onto `Instant` at load).
+  - `HttpCache::get` falls through to disk and promotes hits to memory.
+  - `clear_cache()`/`clear_cookies()` exist.
+- **UI** (`app.rs`):
+  - `create_window` opens the profile, builds the shell with `Shell::with_browser`, and passes the profile folder to `Loader::with_profile`.
+  - `WindowState::persist(force)` runs every frame: it applies changes immediately and saves the session at most every 2 s, or always on close (`CloseRequested`, the close button).
+  - Bookmark toggling goes through `Browser::set_bookmark`.
+- **Verified:** a run with a scratch `OXIDE_PROFILE`, a graceful close and a second run restored the session with HN active and loaded. HN's CSS came from the disk cache in 2 ms instead of 1,511 ms.
+- **Remaining for Phase 5:**
+  - process isolation (the page thread's message boundary, `HostMsg`/`LoadEvent`, is the seam)
+  - docked DevTools
+  - UI to clear browsing data
+  - a public-suffix list for cookie sites
 
 ---
 

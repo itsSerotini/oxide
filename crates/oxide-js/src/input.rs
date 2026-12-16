@@ -89,9 +89,7 @@ impl Runtime {
             },
             None => JsValue::undefined(),
         };
-        if let Err(e) = self.ctx.run_jobs() {
-            natives::with(|st| st.console.push((crate::LogLevel::Error, format!("Uncaught (in promise) {e}"))));
-        }
+        self.run_jobs();
         out
     }
 

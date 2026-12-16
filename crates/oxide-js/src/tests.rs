@@ -272,11 +272,12 @@ fn checkboxes_radios_and_labels() {
 }
 
 #[test]
-fn forms_submit_with_get_and_refuse_post() {
+fn forms_submit_with_get_and_post() {
     let mut r = rt(
         "<body><form id=f action=/search><input name=q id=q><input type=checkbox name=x value=1 checked>
          <select name=s><option value=a>A<option value=b selected>B</select><button id=go name=btn value=go>Go</button></form>
-         <form id=p method=post action=/login><input name=user id=u></form></body>",
+         <form id=p method=post action=/login><input name=user id=u><input type=password name=pw value='a&b c'></form>
+         <form id=m method=post enctype=multipart/form-data action=/up><input name=note value=hi></form></body>",
     );
     let q = find(&r, "q");
     r.dispatch_click(q);
@@ -286,13 +287,26 @@ fn forms_submit_with_get_and_refuse_post() {
         r.take_requests(),
         vec![HostRequest::Navigate("https://example.test/search?q=rust+lang&x=1&s=b&btn=go".into())]
     );
-    // POST is not supported yet: nothing is sent, and the page is told why.
+    // POST forms submit a urlencoded body.
     let u = find(&r, "u");
     r.dispatch_click(u);
     type_text(&mut r, "me");
     r.key_down(&key("Enter"));
-    assert_eq!(r.take_requests(), vec![]);
-    assert!(r.take_console().iter().any(|(_, m)| m.contains("POST form submission is not supported")));
+    assert_eq!(
+        r.take_requests(),
+        vec![HostRequest::Submit {
+            url: "https://example.test/login".into(),
+            content_type: "application/x-www-form-urlencoded".into(),
+            body: b"user=me&pw=a%26b+c".to_vec(),
+        }]
+    );
+    // multipart/form-data with a generated boundary.
+    r.run_script(None, "document.getElementById('m').submit()", "t");
+    let reqs = r.take_requests();
+    let HostRequest::Submit { content_type, body, .. } = &reqs[0] else { panic!("{reqs:?}") };
+    let boundary = content_type.strip_prefix("multipart/form-data; boundary=").expect("multipart type");
+    let body = String::from_utf8(body.clone()).unwrap();
+    assert_eq!(body, format!("--{boundary}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n--{boundary}--\r\n"));
 }
 
 #[test]
@@ -321,4 +335,111 @@ fn hover_and_active_state_with_events() {
     r.pointer_up(Some(a), 0);
     assert_eq!(r.element_state().active, None);
     assert!(r.take_interaction_dirty());
+}
+
+#[test]
+fn fetch_sends_bodies_headers_and_modes() {
+    let mut r = rt("<body></body>");
+    r.run_script(
+        None,
+        "const fd = new FormData(); fd.append('a', '1');
+         fetch('/api', { method: 'post', body: JSON.stringify({ x: 1 }), headers: { 'Content-Type': 'application/json', 'X-Token': 't' } });
+         fetch('https://cdn.other.test/p', { method: 'POST', body: new URLSearchParams({ q: 'a b' }), credentials: 'include', mode: 'cors' });
+         fetch('/bin', { method: 'PUT', body: new Uint8Array([0, 255, 128]) });
+         const c = new AbortController(); fetch('/slow', { signal: c.signal }).catch((e) => { window.aborted = e.name; }); c.abort();",
+        "t",
+    );
+    let reqs = r.take_requests();
+    let fetches: Vec<_> = reqs
+        .iter()
+        .filter_map(|q| match q {
+            HostRequest::Fetch { url, method, body, headers, mode, credentials, .. } => Some((url.clone(), method.clone(), body.clone(), headers.clone(), mode.clone(), credentials.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fetches[0].1, "POST");
+    assert_eq!(fetches[0].2.as_deref(), Some(&br#"{"x":1}"#[..]));
+    assert!(fetches[0].3.contains(&("content-type".into(), "application/json".into())));
+    assert!(fetches[0].3.contains(&("x-token".into(), "t".into())));
+    assert_eq!(fetches[1].2.as_deref(), Some(&b"q=a+b"[..]));
+    assert!(fetches[1].3.contains(&("content-type".into(), "application/x-www-form-urlencoded;charset=UTF-8".into())));
+    assert_eq!((fetches[1].4.as_str(), fetches[1].5.as_str()), ("cors", "include"));
+    assert_eq!(fetches[2].2.as_deref(), Some(&[0u8, 255, 128][..]), "binary bodies are byte-exact");
+    assert_eq!(r.eval("window.aborted").unwrap(), "AbortError");
+}
+
+struct TestJar(std::sync::Mutex<Vec<String>>);
+
+impl crate::CookieStore for TestJar {
+    fn get(&self, _: &Url) -> String {
+        self.0.lock().unwrap().join("; ")
+    }
+    fn set(&self, _: &Url, v: &str) {
+        self.0.lock().unwrap().push(v.split(';').next().unwrap().to_string());
+    }
+}
+
+#[test]
+fn document_cookie_uses_the_host_jar() {
+    let mut r = rt("<body></body>");
+    assert_eq!(r.eval("document.cookie").unwrap(), "", "no jar: empty");
+    r.set_cookie_store(std::sync::Arc::new(TestJar(std::sync::Mutex::new(vec!["a=1".into()]))));
+    r.run_script(None, "document.cookie = 'b=2; path=/; max-age=60';", "t");
+    assert_eq!(r.eval("document.cookie").unwrap(), "a=1; b=2");
+}
+
+#[test]
+fn mutation_observers_receive_records() {
+    let mut r = rt("<body><div id=root><p id=p class=a>text</p></div></body>");
+    r.run_script(
+        None,
+        "window.log = [];
+         const mo = new MutationObserver((recs) => { for (const m of recs) log.push(m.type + ':' + (m.attributeName || '') + ':' + (m.oldValue ?? '') + ':' + m.addedNodes.length + '/' + m.removedNodes.length); });
+         mo.observe(document.getElementById('root'), { childList: true, subtree: true, attributes: true, attributeOldValue: true, characterData: true });
+         const p = document.getElementById('p');
+         p.className = 'b';
+         p.appendChild(document.createElement('span'));
+         p.firstChild.data = 'changed';
+         p.remove();
+         window.sync = log.length;",
+        "t",
+    );
+    assert_eq!(r.eval("sync").unwrap(), "0", "delivery is asynchronous");
+    assert_eq!(r.eval("log.join(' ')").unwrap(), "attributes:class:a:0/0 childList:::1/0 characterData:::0/0 childList:::0/1");
+    // Disconnected observers get nothing.
+    r.run_script(None, "mo.disconnect(); document.body.appendChild(document.createElement('i'));", "t");
+    assert_eq!(r.eval("log.length").unwrap(), "4");
+}
+
+#[test]
+fn encoding_traversal_messaging_and_constructors() {
+    let mut r = rt("<body><div id=a><p>x</p><!--c--><span>y</span></div></body>");
+    r.run_script(
+        None,
+        "const bytes = new TextEncoder().encode('é€😀');
+         window.enc = Array.from(bytes).join(',');
+         window.dec = new TextDecoder().decode(bytes) + '|' + new TextDecoder().decode(new Uint8Array([0xff, 0x41]));
+         const w = document.createTreeWalker(document.getElementById('a'), NodeFilter.SHOW_ELEMENT);
+         const seen = []; while (w.nextNode()) seen.push(w.currentNode.tagName);
+         window.walk = seen.join(',');
+         const it = document.createNodeIterator(document.getElementById('a'), NodeFilter.SHOW_COMMENT);
+         window.iter = it.nextNode().data;
+         const ch = new MessageChannel();
+         ch.port2.onmessage = (e) => { window.msg = e.data.n; };
+         ch.port1.postMessage({ n: 42 });
+         const img = new Image(10, 20);
+         window.imgOut = img.tagName + img.getAttribute('width');
+         window.blob = new Blob(['ab', new Uint8Array([99])]).size;",
+        "t",
+    );
+    assert_eq!(r.eval("enc").unwrap(), "195,169,226,130,172,240,159,152,128");
+    assert_eq!(r.eval("dec").unwrap(), "é€😀|\u{fffd}A");
+    assert_eq!(r.eval("walk").unwrap(), "P,SPAN");
+    assert_eq!(r.eval("iter").unwrap(), "c");
+    assert_eq!(r.eval("imgOut").unwrap(), "IMG10");
+    assert_eq!(r.eval("blob").unwrap(), "3");
+    // MessageChannel delivers on a later task.
+    r.run_timers(Instant::now() + Duration::from_millis(10));
+    assert_eq!(r.eval("msg").unwrap(), "42");
+    assert_eq!(errors(&mut r), Vec::<String>::new());
 }

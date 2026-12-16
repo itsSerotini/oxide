@@ -13,7 +13,7 @@ use tokio::task::AbortHandle;
 use url::Url;
 
 use crate::TabId;
-use crate::page::{Page, PageError, load_page};
+use crate::page::{Page, PageError};
 use crate::script::{HostMsg, ScriptHandle};
 
 #[derive(Debug)]
@@ -25,7 +25,7 @@ pub enum LoadEvent {
     /// Scripts changed the DOM: a restyled snapshot replaces the tab's page.
     Updated { tab: TabId, nav: u64, page: Arc<Page> },
     /// A script (or a link click it handled) asked to navigate the tab.
-    Navigate { tab: TabId, nav: u64, url: String },
+    Navigate { tab: TabId, nav: u64, url: String, post: Option<crate::PostBody> },
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -43,6 +43,11 @@ pub struct Loader {
 
 impl Loader {
     pub fn new(mode: HttpsMode, wake: Waker) -> std::io::Result<Self> {
+        Self::with_profile(mode, wake, None)
+    }
+
+    /// Like [`Loader::new`]; with a profile folder, cookies and the HTTP cache persist.
+    pub fn with_profile(mode: HttpsMode, wake: Waker, profile: Option<&std::path::Path>) -> std::io::Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(8)
@@ -51,7 +56,7 @@ impl Loader {
             .build()?;
         let net = {
             let _guard = rt.enter();
-            NetClient::new(mode)
+            NetClient::with_storage(mode, profile)
         };
         let (tx, rx) = channel();
         Ok(Self { rt, net, tx, rx, wake, tasks: HashMap::new(), hosts: HashMap::new() })
@@ -62,6 +67,11 @@ impl Loader {
     }
 
     pub fn start(&mut self, tab: TabId, nav: u64, url: Url, media: MediaContext) {
+        self.start_with(tab, nav, url, None, media);
+    }
+
+    /// Starts a load; `post` makes it a POST form submission.
+    pub fn start_with(&mut self, tab: TabId, nav: u64, url: Url, post: Option<crate::PostBody>, media: MediaContext) {
         self.cancel(tab);
         let net = self.net.clone();
         let tx = self.tx.clone();
@@ -79,7 +89,7 @@ impl Loader {
         });
         tracing::debug!(%url, ?tab, nav, "load start");
         let handle = self.rt.spawn(async move {
-            let result = load_page(&net, url, media, progress).await.map(Arc::new);
+            let result = crate::page::load_page_with(&net, url, post, media, progress).await.map(Arc::new);
             let page = result.as_ref().ok().cloned();
             let _ = tx.send(LoadEvent::Done { tab, nav, result });
             wake();

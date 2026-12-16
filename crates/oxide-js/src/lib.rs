@@ -16,12 +16,12 @@ mod natives;
 
 use std::time::Instant;
 
-use boa_engine::{Context, JsString, JsValue, Source};
+use boa_engine::{Context, JsString, JsValue, Source, js_string};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
 pub use input::{KeyInput, Modifiers};
-pub use natives::{HostRequest, LogLevel};
+pub use natives::{CookieStore, HostRequest, LogLevel};
 
 const PRELUDE: &str = include_str!("prelude.js");
 
@@ -89,9 +89,22 @@ impl Runtime {
         natives::with(|st| st.console.push((LogLevel::Error, msg.to_string())));
     }
 
-    fn run_jobs(&mut self) {
-        if let Err(e) = self.ctx.run_jobs() {
-            self.report(&format!("Uncaught (in promise) {e}"));
+    /// Microtask checkpoint: promise jobs, then MutationObserver delivery (which can
+    /// queue more of both; bounded so a self-triggering observer can't hang the page).
+    pub(crate) fn run_jobs(&mut self) {
+        for _ in 0..16 {
+            if let Err(e) = self.ctx.run_jobs() {
+                self.report(&format!("Uncaught (in promise) {e}"));
+            }
+            if natives::with(|st| st.mutations.is_empty()) {
+                return;
+            }
+            let f = self.ctx.global_object().get(js_string!("__oxide_deliverMutations"), &mut self.ctx).unwrap_or_default();
+            if let Some(f) = f.as_callable()
+                && let Err(e) = f.call(&JsValue::undefined(), &[], &mut self.ctx)
+            {
+                self.report(&format!("Uncaught {e}"));
+            }
         }
     }
 
@@ -203,6 +216,11 @@ impl Runtime {
     /// The document URL (changes with `history.pushState`).
     pub fn url(&self) -> Url {
         natives::with(|st| st.url.clone())
+    }
+
+    /// Connects `document.cookie` to the browser's cookie jar.
+    pub fn set_cookie_store(&mut self, store: std::sync::Arc<dyn CookieStore>) {
+        natives::with(|st| st.cookies = Some(store));
     }
 
     pub fn set_viewport(&mut self, w: f32, h: f32) {

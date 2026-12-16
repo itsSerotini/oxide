@@ -13,7 +13,9 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use oxide_core::TabId;
+use oxide_core::Browser;
 use oxide_core::loader::Loader;
+use oxide_core::profile::Profile;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
@@ -70,6 +72,9 @@ struct WindowState {
     page_hover: Option<(TabId, Option<oxide_html::NodeId>)>,
     /// The page that receives keystrokes: the last one clicked, until the chrome is used.
     page_focus: Option<TabId>,
+    /// Where history, bookmarks and the session are saved (`None`: memory only).
+    profile: Option<Profile>,
+    last_save: Instant,
 }
 
 fn theme_from(t: Option<winit::window::Theme>) -> ThemeMode {
@@ -106,19 +111,33 @@ impl App {
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
         let gfx = pollster::block_on(Gfx::new(window.clone()))?;
-        let mut shell = Shell::new(theme_from(window.theme()));
+        // The profile restores the last session, history and bookmarks; without one
+        // (no writable folder) everything lives in memory for this run.
+        let mut profile = Profile::default_dir().and_then(|dir| match Profile::open(&dir) {
+            Ok(p) => {
+                tracing::info!(dir = %dir.display(), "profile opened");
+                Some(p)
+            }
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "profile unavailable; nothing will be saved");
+                None
+            }
+        });
+        let browser = profile.as_mut().map_or_else(Browser::with_demo_session, Profile::load_browser);
+        let mut shell = Shell::with_browser(theme_from(window.theme()), browser);
         shell.maximized = window.is_maximized();
         for u in self.startup_urls.drain(..) {
             shell.browser.open_tab(&oxide_core::resolve_input(&u));
         }
         let proxy = std::sync::Mutex::new(self.proxy.clone());
-        let loader = Loader::new(
+        let loader = Loader::with_profile(
             shell.browser.https_mode,
             Arc::new(move || {
                 if let Ok(p) = proxy.lock() {
                     let _ = p.send_event(Wake);
                 }
             }),
+            profile.as_ref().map(|p| p.dir()),
         )?;
         window.request_redraw();
         self.win = Some(WindowState {
@@ -136,6 +155,8 @@ impl App {
             last_drag_click: None,
             page_hover: None,
             page_focus: None,
+            profile,
+            last_save: Instant::now(),
             next_blink: None,
             loader,
         });
@@ -183,7 +204,10 @@ impl ApplicationHandler<Wake> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(w) = self.win.as_mut() else { return };
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                w.persist(true);
+                event_loop.exit();
+            }
             WindowEvent::RedrawRequested => w.frame(event_loop),
             WindowEvent::Resized(size) => {
                 let scale = w.window.scale_factor() as f32;
@@ -281,6 +305,7 @@ impl WindowState {
             self.apply(a, event_loop);
         }
         self.dispatch_loads();
+        self.persist(false);
         self.update_cursor();
 
         // Caret blink is the only timer; everything else is event- or animation-driven.
@@ -316,7 +341,23 @@ impl WindowState {
         let viewport_w = (w - if self.shell.sidebar_open && !self.shell.zen { self.shell.sidebar_width } else { 0.0 }).max(320.0);
         let media = oxide_css::media::MediaContext { width: viewport_w, height: h, ..Default::default() };
         for r in requests {
-            self.loader.start(r.tab, r.nav, r.url, media);
+            self.loader.start_with(r.tab, r.nav, r.url, r.post, media);
+        }
+    }
+
+    /// Records history/bookmark changes right away, and saves the open session at most
+    /// every 2 seconds (`force`: now, e.g. on exit). Unchanged sessions aren't rewritten.
+    fn persist(&mut self, force: bool) {
+        let Some(profile) = self.profile.as_mut() else { return };
+        let changes = self.shell.browser.take_profile_changes();
+        if let Err(e) = profile.apply(&changes) {
+            tracing::warn!(error = %e, "couldn't save history or bookmarks");
+        }
+        if force || self.last_save.elapsed() >= Duration::from_secs(2) {
+            self.last_save = Instant::now();
+            if let Err(e) = profile.save_session(&self.shell.browser.session()) {
+                tracing::warn!(error = %e, "couldn't save the session");
+            }
         }
     }
 
@@ -421,7 +462,10 @@ impl WindowState {
         match wa {
             WindowAction::Minimize => self.window.set_minimized(true),
             WindowAction::ToggleMaximize => self.window.set_maximized(!self.window.is_maximized()),
-            WindowAction::Close => event_loop.exit(),
+            WindowAction::Close => {
+                self.persist(true);
+                event_loop.exit();
+            }
             WindowAction::ToggleFullscreen => {
                 let fs = self.shell.zen.then_some(Fullscreen::Borderless(None));
                 self.window.set_fullscreen(fs);

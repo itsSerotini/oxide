@@ -97,6 +97,7 @@ impl Host {
         let start = Instant::now();
         let viewport = (self.page.media.width, self.page.media.height);
         let mut rt = Runtime::new((*self.page.document).clone(), self.page.url.clone(), viewport);
+        rt.set_cookie_store(Arc::new(JarAccess(self.net.clone())));
 
         let scripts = self.page.scripts.clone();
         for s in scripts.iter() {
@@ -166,13 +167,19 @@ impl Host {
         for req in rt.take_requests() {
             match req {
                 HostRequest::Navigate(url) => {
-                    let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url });
+                    let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post: None });
                     (self.wake)();
                 }
-                HostRequest::Fetch { id, url, method, body } => {
+                HostRequest::Submit { url, content_type, body } => {
+                    let post = Some(crate::PostBody { content_type, body });
+                    let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post });
+                    (self.wake)();
+                }
+                HostRequest::Fetch { id, url, method, body, headers, mode, credentials } => {
                     let (net, tx, top) = (self.net.clone(), self.self_tx.clone(), self.page.url.clone());
                     self.rt.spawn(async move {
-                        let r = js_fetch(&net, &url, &method, body, &top).await;
+                        let req = JsFetch { url, method, body, headers, mode, credentials };
+                        let r = js_fetch(&net, req, &top).await;
                         let _ = tx.send(HostMsg::FetchDone(id, r));
                     });
                 }
@@ -241,13 +248,64 @@ impl Host {
     }
 }
 
-/// `fetch()` for scripts: GET only for now (the client has no request bodies yet).
-async fn js_fetch(net: &NetClient, url: &str, method: &str, body: Option<String>, top: &Url) -> Result<FetchResponse, String> {
-    if method != "GET" && method != "HEAD" {
-        return Err(format!("{method} requests are not supported yet"));
+/// `document.cookie` backed by the browser's cookie jar.
+struct JarAccess(NetClient);
+
+impl oxide_js::CookieStore for JarAccess {
+    fn get(&self, url: &Url) -> String {
+        self.0.document_cookie(url)
     }
-    let _ = body;
-    let url = Url::parse(url).map_err(|e| e.to_string())?;
+
+    fn set(&self, url: &Url, value: &str) {
+        self.0.set_document_cookie(url, value);
+    }
+}
+
+/// A script's `fetch()` / XHR request.
+struct JsFetch {
+    url: String,
+    method: String,
+    body: Option<Vec<u8>>,
+    headers: Vec<(String, String)>,
+    /// `cors`, `no-cors` or `same-origin`.
+    mode: String,
+    /// `omit`, `same-origin` or `include`.
+    credentials: String,
+}
+
+/// Headers a page may send cross-origin without a preflight (Fetch §2.2.2, simplified).
+fn cors_safelisted(name: &str, value: &str) -> bool {
+    match name.to_ascii_lowercase().as_str() {
+        "accept" | "accept-language" | "content-language" => true,
+        "content-type" => {
+            let essence = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            matches!(essence.as_str(), "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain")
+        }
+        _ => false,
+    }
+}
+
+fn header<'a>(r: &'a oxide_net::Response, name: &str) -> Option<&'a str> {
+    r.headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim)
+}
+
+/// Whether a cross-origin response may be shown to the page (Fetch §4.9 CORS check).
+fn cors_allows(r: &oxide_net::Response, origin: &str, credentials: bool) -> bool {
+    match header(r, "access-control-allow-origin") {
+        Some("*") => !credentials,
+        Some(o) if o == origin => !credentials || header(r, "access-control-allow-credentials") == Some("true"),
+        _ => false,
+    }
+}
+
+/// `fetch()` for scripts, enforcing the same-origin policy:
+/// - same-origin requests send cookies unless `credentials: 'omit'`;
+/// - cross-origin requests carry `Origin`, send cookies only with `credentials: 'include'`,
+///   need an approving `OPTIONS` preflight unless they're "simple", and their responses
+///   are only exposed with a matching `Access-Control-Allow-Origin`;
+/// - `no-cors` requests get an opaque response (status 0, no body or headers).
+async fn js_fetch(net: &NetClient, req: JsFetch, top: &Url) -> Result<FetchResponse, String> {
+    let url = Url::parse(&req.url).map_err(|e| e.to_string())?;
     if url.scheme() == "data" {
         let (b, mime) = crate::image::data_url(url.as_str()).ok_or("invalid data: URL")?;
         return Ok(FetchResponse {
@@ -258,14 +316,115 @@ async fn js_fetch(net: &NetClient, url: &str, method: &str, body: Option<String>
             headers: vec![("content-type".into(), mime)],
         });
     }
-    let req = Request::subresource(url, Destination::Script, top);
-    let fetch = net.fetch(req, &|_, _| {});
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("{}: URL scheme is not supported", url.scheme()));
+    }
+    let method = oxide_net::Method::from_bytes(req.method.as_bytes()).map_err(|_| format!("invalid method {}", req.method))?;
+    let origin = top.origin().ascii_serialization();
+    let same_origin = url.origin() == top.origin();
+    if !same_origin && req.mode == "same-origin" {
+        return Err("cross-origin request in same-origin mode".into());
+    }
+    let opaque = !same_origin && req.mode == "no-cors";
+    if opaque && !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+        return Err(format!("{method} is not allowed in no-cors mode"));
+    }
+    let credentials = match req.credentials.as_str() {
+        "omit" => false,
+        "include" => true,
+        _ => same_origin,
+    };
+    let simple = matches!(method.as_str(), "GET" | "HEAD" | "POST") && req.headers.iter().all(|(k, v)| cors_safelisted(k, v));
+
+    // CORS preflight for non-simple cross-origin requests.
+    if !same_origin && !opaque && !simple {
+        let mut pre = Request::subresource(url.clone(), Destination::Script, top).with_body(oxide_net::Method::OPTIONS, None, None);
+        pre.credentials = false;
+        let unsafe_headers: Vec<String> = req.headers.iter().filter(|(k, v)| !cors_safelisted(k, v)).map(|(k, _)| k.to_ascii_lowercase()).collect();
+        pre.browser_headers.push(("origin".into(), origin.clone()));
+        pre.browser_headers.push(("access-control-request-method".into(), method.to_string()));
+        if !unsafe_headers.is_empty() {
+            pre.browser_headers.push(("access-control-request-headers".into(), unsafe_headers.join(",")));
+        }
+        let r = tokio::time::timeout(Duration::from_secs(30), net.fetch(pre, &|_, _| {}))
+            .await
+            .map_err(|_| "preflight timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        let list = |name: &str| -> Vec<String> { header(&r, name).unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect() };
+        let methods = list("access-control-allow-methods");
+        let allowed_headers = list("access-control-allow-headers");
+        let wildcard = !credentials;
+        let method_ok = matches!(method.as_str(), "GET" | "HEAD" | "POST")
+            || methods.iter().any(|m| m.eq_ignore_ascii_case(method.as_str()))
+            || (wildcard && methods.iter().any(|m| m == "*"));
+        let headers_ok = unsafe_headers.iter().all(|h| allowed_headers.contains(h) || (wildcard && allowed_headers.iter().any(|a| a == "*")));
+        if !r.status.is_success() || !cors_allows(&r, &origin, credentials) || !method_ok || !headers_ok {
+            return Err(format!("CORS preflight for {url} was not approved"));
+        }
+    }
+
+    let mut request = Request::subresource(url.clone(), Destination::Script, top).with_body(method, req.body.map(Into::into), None);
+    request.headers = req.headers;
+    request.credentials = credentials;
+    if !same_origin || !matches!(request.method.as_str(), "GET" | "HEAD") {
+        request.browser_headers.push(("origin".into(), origin.clone()));
+    }
+    let fetch = net.fetch(request, &|_, _| {});
     let r = tokio::time::timeout(Duration::from_secs(30), fetch).await.map_err(|_| "timeout".to_string())?.map_err(|e| e.to_string())?;
+    if opaque {
+        return Ok(FetchResponse { status: 0, status_text: String::new(), url: String::new(), body: String::new(), headers: Vec::new() });
+    }
+    if !same_origin && !cors_allows(&r, &origin, credentials) {
+        return Err(format!("CORS: {url} did not allow access from {origin}"));
+    }
+    // Cross-origin responses expose only safelisted headers and those the server lists.
+    let exposed: Vec<String> = header(&r, "access-control-expose-headers").unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
+    let visible = |k: &str| {
+        same_origin
+            || matches!(k, "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma")
+            || exposed.iter().any(|e| e == k || (e == "*" && !credentials))
+    };
     Ok(FetchResponse {
         status: r.status.as_u16(),
         status_text: r.status.canonical_reason().unwrap_or("").to_string(),
         url: r.url.to_string(),
         body: r.text(),
-        headers: r.headers.iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect(),
+        headers: r
+            .headers
+            .iter()
+            .filter(|(k, _)| k.as_str() != "set-cookie" && k.as_str() != "set-cookie2" && visible(k.as_str()))
+            .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
+            .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resp(headers: &[(&str, &str)]) -> oxide_net::Response {
+        let mut r = oxide_net::Response::synthetic(Url::parse("https://api.example.org/x").unwrap(), "text/plain", Vec::new());
+        for (k, v) in headers {
+            r.headers.insert(http_name(k), v.parse().unwrap());
+        }
+        r
+    }
+
+    fn http_name(k: &str) -> oxide_net::HeaderName {
+        oxide_net::HeaderName::from_bytes(k.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn cors_checks() {
+        let o = "https://site.example";
+        assert!(cors_allows(&resp(&[("access-control-allow-origin", "*")]), o, false));
+        assert!(!cors_allows(&resp(&[("access-control-allow-origin", "*")]), o, true), "no wildcard with credentials");
+        assert!(!cors_allows(&resp(&[("access-control-allow-origin", "https://other.example")]), o, false));
+        assert!(!cors_allows(&resp(&[("access-control-allow-origin", o)]), o, true), "credentials need allow-credentials");
+        assert!(cors_allows(&resp(&[("access-control-allow-origin", o), ("access-control-allow-credentials", "true")]), o, true));
+        assert!(!cors_allows(&resp(&[]), o, false));
+        assert!(cors_safelisted("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8"));
+        assert!(!cors_safelisted("Content-Type", "application/json"));
+        assert!(!cors_safelisted("X-Token", "1"));
+    }
 }

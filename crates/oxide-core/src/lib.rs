@@ -8,7 +8,11 @@
 pub mod image;
 pub mod loader;
 pub mod page;
+pub mod profile;
 pub mod script;
+pub mod session;
+
+pub use session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,12 +36,21 @@ pub enum LoadState {
     Failed(PageError),
 }
 
+/// A form submission's request body (POST navigations).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostBody {
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
 /// A navigation the UI should start on its loader.
 #[derive(Debug, Clone)]
 pub struct LoadRequest {
     pub tab: TabId,
     pub nav: u64,
     pub url: url::Url,
+    /// Set for a POST form submission; `None` is a GET.
+    pub post: Option<PostBody>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -116,7 +129,7 @@ pub struct Workspace {
     pub split: Option<TabId>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub url: String,
     pub title: String,
@@ -135,6 +148,8 @@ pub struct Browser {
     next_id: u64,
     next_nav: u64,
     pending: Vec<LoadRequest>,
+    /// History and bookmark changes for the profile store.
+    changes: Vec<session::ProfileChange>,
 }
 
 /// A title for a URL until the page itself provides one.
@@ -189,6 +204,7 @@ impl Browser {
             next_id: 1,
             next_nav: 1,
             pending: Vec::new(),
+            changes: Vec::new(),
         };
         for url in [
             "https://github.com",
@@ -301,6 +317,10 @@ impl Browser {
 
     /// Queues a load of the tab's current URL (internal pages render natively).
     fn request_load(&mut self, id: TabId) {
+        self.request_load_with(id, None);
+    }
+
+    fn request_load_with(&mut self, id: TabId, post: Option<PostBody>) {
         let nav = self.next_nav;
         let Some(t) = self.tab_mut(id) else { return };
         t.hibernated = false;
@@ -313,7 +333,7 @@ impl Browser {
                 t.load = LoadState::Loading { nav, started: Instant::now(), progress: 0.02 };
                 t.nav = nav;
                 self.next_nav += 1;
-                self.pending.push(LoadRequest { tab: id, nav, url });
+                self.pending.push(LoadRequest { tab: id, nav, url, post: post.clone() });
             }
             Err(e) => {
                 t.load = LoadState::Failed(PageError::Net(oxide_net::NetError::InvalidUrl(e.to_string())));
@@ -359,11 +379,11 @@ impl Browser {
                 t.load = LoadState::Loaded(page);
                 true
             }
-            LoadEvent::Navigate { tab, nav, url } => {
+            LoadEvent::Navigate { tab, nav, url, post } => {
                 if self.tab_mut_any(tab).is_none_or(|t| t.nav != nav) {
                     return false;
                 }
-                self.navigate(tab, &url);
+                self.navigate_with(tab, &url, post);
                 true
             }
             LoadEvent::Done { tab, nav, result } => {
@@ -385,7 +405,8 @@ impl Browser {
                 }
                 if let Some(h) = history_entry {
                     self.history.retain(|x| x.url != h.url);
-                    self.history.insert(0, h);
+                    self.history.insert(0, h.clone());
+                    self.changes.push(session::ProfileChange::Visit(h));
                 }
                 true
             }
@@ -487,13 +508,19 @@ impl Browser {
     }
 
     pub fn navigate(&mut self, id: TabId, url: &str) {
+        self.navigate_with(id, url, None);
+    }
+
+    /// Navigates with an optional POST body (form submission). History keeps the URL
+    /// only: going back to it reloads it with GET.
+    pub fn navigate_with(&mut self, id: TabId, url: &str, post: Option<PostBody>) {
         if let Some(t) = self.tab_mut(id) {
             t.history.truncate(t.cursor + 1);
             t.history.push(url.to_string());
             t.cursor += 1;
             t.title = title_for_url(url);
         }
-        self.request_load(id);
+        self.request_load_with(id, post);
     }
 
     pub fn go_back(&mut self, id: TabId) {

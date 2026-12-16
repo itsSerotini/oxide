@@ -13,6 +13,7 @@ mod client;
 pub mod cookies;
 
 pub use client::{Destination, NetClient, Progress, Request, Response, USER_AGENT};
+pub use http::{HeaderName, Method};
 pub use url::Url;
 
 /// How the network stack treats plain `http://` navigations.

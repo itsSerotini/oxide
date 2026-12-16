@@ -1,0 +1,284 @@
+//! The user profile on disk: a folder holding `browser.db` (history, bookmarks, the
+//! open session) plus the network stores (`cookies.db`, `Cache/http.db`, owned by
+//! `oxide-net`).
+//!
+//! Location: `$OXIDE_PROFILE` if set, else `%LOCALAPPDATA%\Oxide\Profile` on Windows
+//! and `$XDG_DATA_HOME/oxide/profile` (or `~/.local/share/oxide/profile`) elsewhere.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use rusqlite::{Connection, params};
+
+use crate::session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
+use crate::{Browser, HistoryEntry};
+
+/// How many history entries are kept in memory for the palette (all stay on disk).
+const HISTORY_IN_MEMORY: usize = 5000;
+
+#[derive(Debug, thiserror::Error)]
+#[error("profile store: {0}")]
+pub struct ProfileError(#[from] rusqlite::Error);
+
+pub struct Profile {
+    dir: PathBuf,
+    conn: Connection,
+    /// The session as last saved, to skip identical writes.
+    saved: Option<Session>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Profile {
+    /// Where the profile lives unless `OXIDE_PROFILE` says otherwise.
+    pub fn default_dir() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("OXIDE_PROFILE") {
+            return Some(PathBuf::from(p));
+        }
+        if cfg!(windows) {
+            return std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Oxide").join("Profile"));
+        }
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .map(|d| d.join("oxide").join("profile"))
+    }
+
+    /// Opens (creating if needed) the profile in `dir`.
+    pub fn open(dir: &Path) -> Result<Self, ProfileError> {
+        let _ = std::fs::create_dir_all(dir);
+        let conn = Connection::open(dir.join("browser.db"))?;
+        Self::init(dir, conn)
+    }
+
+    /// A profile that lives only in memory (tests, `--incognito`-style runs).
+    pub fn in_memory() -> Result<Self, ProfileError> {
+        Self::init(Path::new(""), Connection::open_in_memory()?)
+    }
+
+    fn init(dir: &Path, conn: Connection) -> Result<Self, ProfileError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS history (
+                 url TEXT PRIMARY KEY, title TEXT NOT NULL, visits INTEGER NOT NULL, last_visit INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS history_recent ON history(last_visit DESC);
+             CREATE TABLE IF NOT EXISTS bookmarks (url TEXT PRIMARY KEY, title TEXT NOT NULL, added INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS session_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS session_workspaces (
+                 pos INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER, split INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS session_groups (
+                 ws INTEGER NOT NULL, pos INTEGER NOT NULL, name TEXT NOT NULL, collapsed INTEGER NOT NULL,
+                 PRIMARY KEY (ws, pos)
+             );
+             -- ws = -1 for essentials. `history` is the back/forward list, newline-separated.
+             CREATE TABLE IF NOT EXISTS session_tabs (
+                 ws INTEGER NOT NULL, pos INTEGER NOT NULL, title TEXT NOT NULL, history TEXT NOT NULL,
+                 cursor INTEGER NOT NULL, grp INTEGER, muted INTEGER NOT NULL,
+                 PRIMARY KEY (ws, pos)
+             );",
+        )?;
+        Ok(Self { dir: dir.to_path_buf(), conn, saved: None })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Most recent visits first.
+    pub fn history(&self) -> Result<Vec<HistoryEntry>, ProfileError> {
+        let mut stmt = self.conn.prepare("SELECT url, title FROM history ORDER BY last_visit DESC, rowid DESC LIMIT ?1")?;
+        let rows = stmt.query_map([HISTORY_IN_MEMORY as i64], |r| Ok(HistoryEntry { url: r.get(0)?, title: r.get(1)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Most recently added first.
+    pub fn bookmarks(&self) -> Result<Vec<HistoryEntry>, ProfileError> {
+        let mut stmt = self.conn.prepare("SELECT url, title FROM bookmarks ORDER BY added DESC, rowid DESC")?;
+        let rows = stmt.query_map([], |r| Ok(HistoryEntry { url: r.get(0)?, title: r.get(1)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn visit_count(&self, url: &str) -> u32 {
+        self.conn.query_row("SELECT visits FROM history WHERE url = ?1", [url], |r| r.get(0)).unwrap_or(0)
+    }
+
+    /// Records history and bookmark changes.
+    pub fn apply(&mut self, changes: &[ProfileChange]) -> Result<(), ProfileError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let now = now_ms();
+        for c in changes {
+            match c {
+                ProfileChange::Visit(e) => {
+                    tx.execute(
+                        "INSERT INTO history (url, title, visits, last_visit) VALUES (?1, ?2, 1, ?3)
+                         ON CONFLICT(url) DO UPDATE SET title = excluded.title, visits = visits + 1, last_visit = excluded.last_visit",
+                        params![e.url, e.title, now],
+                    )?;
+                }
+                ProfileChange::Bookmark(e, true) => {
+                    tx.execute("INSERT OR REPLACE INTO bookmarks (url, title, added) VALUES (?1, ?2, ?3)", params![e.url, e.title, now])?;
+                }
+                ProfileChange::Bookmark(e, false) => {
+                    tx.execute("DELETE FROM bookmarks WHERE url = ?1", [&e.url])?;
+                }
+                ProfileChange::ClearHistory => {
+                    tx.execute("DELETE FROM history", [])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Saves the open session (skipped when nothing changed since the last save).
+    pub fn save_session(&mut self, session: &Session) -> Result<bool, ProfileError> {
+        if self.saved.as_ref() == Some(session) {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute_batch("DELETE FROM session_meta; DELETE FROM session_workspaces; DELETE FROM session_groups; DELETE FROM session_tabs;")?;
+        tx.execute("INSERT INTO session_meta (key, value) VALUES ('active_workspace', ?1)", [session.active_workspace as i64])?;
+        let put_tab = |ws: i64, pos: usize, t: &SessionTab| {
+            tx.execute(
+                "INSERT INTO session_tabs (ws, pos, title, history, cursor, grp, muted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![ws, pos as i64, t.title, t.history.join("\n"), t.cursor as i64, t.group.map(|g| g as i64), t.muted],
+            )
+        };
+        for (i, t) in session.essentials.iter().enumerate() {
+            put_tab(-1, i, t)?;
+        }
+        for (w, ws) in session.workspaces.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO session_workspaces (pos, name, active, split) VALUES (?1, ?2, ?3, ?4)",
+                params![w as i64, ws.name, ws.active.map(|a| a as i64), ws.split.map(|a| a as i64)],
+            )?;
+            for (g, grp) in ws.groups.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO session_groups (ws, pos, name, collapsed) VALUES (?1, ?2, ?3, ?4)",
+                    params![w as i64, g as i64, grp.name, grp.collapsed],
+                )?;
+            }
+            for (i, t) in ws.tabs.iter().enumerate() {
+                put_tab(w as i64, i, t)?;
+            }
+        }
+        tx.commit()?;
+        self.saved = Some(session.clone());
+        Ok(true)
+    }
+
+    /// The last saved session, if there is one.
+    pub fn session(&self) -> Result<Option<Session>, ProfileError> {
+        let workspaces_n: i64 = self.conn.query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))?;
+        if workspaces_n == 0 {
+            return Ok(None);
+        }
+        let tabs = |ws: i64| -> Result<Vec<SessionTab>, ProfileError> {
+            let mut stmt = self.conn.prepare("SELECT title, history, cursor, grp, muted FROM session_tabs WHERE ws = ?1 ORDER BY pos")?;
+            let rows = stmt.query_map([ws], |r| {
+                Ok(SessionTab {
+                    title: r.get(0)?,
+                    history: r.get::<_, String>(1)?.split('\n').filter(|s| !s.is_empty()).map(str::to_string).collect(),
+                    cursor: r.get::<_, i64>(2)?.max(0) as usize,
+                    group: r.get::<_, Option<i64>>(3)?.map(|g| g.max(0) as usize),
+                    muted: r.get(4)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        };
+        let mut workspaces = Vec::new();
+        let mut stmt = self.conn.prepare("SELECT pos, name, active, split FROM session_workspaces ORDER BY pos")?;
+        let rows: Vec<(i64, String, Option<i64>, Option<i64>)> =
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+        for (pos, name, active, split) in rows {
+            let mut gs = self.conn.prepare("SELECT name, collapsed FROM session_groups WHERE ws = ?1 ORDER BY pos")?;
+            let groups = gs.query_map([pos], |r| Ok(SessionGroup { name: r.get(0)?, collapsed: r.get(1)? }))?.collect::<Result<_, _>>()?;
+            workspaces.push(SessionWorkspace {
+                name,
+                groups,
+                tabs: tabs(pos)?,
+                active: active.map(|a| a.max(0) as usize),
+                split: split.map(|a| a.max(0) as usize),
+            });
+        }
+        let active_workspace: i64 =
+            self.conn.query_row("SELECT value FROM session_meta WHERE key = 'active_workspace'", [], |r| r.get(0)).unwrap_or(0);
+        Ok(Some(Session { essentials: tabs(-1)?, workspaces, active_workspace: active_workspace.max(0) as usize }))
+    }
+
+    /// The browser to start with: the saved session with stored history and bookmarks,
+    /// or the first-run demo session.
+    pub fn load_browser(&mut self) -> Browser {
+        let history = self.history().unwrap_or_default();
+        let bookmarks = self.bookmarks().unwrap_or_default();
+        match self.session() {
+            Ok(Some(s)) => {
+                self.saved = Some(s.clone());
+                Browser::from_session(s, history, bookmarks)
+            }
+            Ok(None) => {
+                // First run: the demo session, with its seed history and bookmarks stored.
+                let mut b = Browser::with_demo_session();
+                let seed: Vec<ProfileChange> = b
+                    .history
+                    .iter()
+                    .rev()
+                    .map(|e| ProfileChange::Visit(e.clone()))
+                    .chain(b.bookmarks.iter().rev().map(|e| ProfileChange::Bookmark(e.clone(), true)))
+                    .collect();
+                if history.is_empty() && bookmarks.is_empty() {
+                    let _ = self.apply(&seed);
+                } else {
+                    b.history = history;
+                    b.bookmarks = bookmarks;
+                }
+                b
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "couldn't read the saved session; starting fresh");
+                Browser::with_demo_session()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_bookmarks_and_session_survive_reopening() {
+        let dir = std::env::temp_dir().join(format!("oxide-profile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (session, url) = {
+            let mut p = Profile::open(&dir).unwrap();
+            let mut b = p.load_browser();
+            assert!(!b.history.is_empty(), "first run seeds the demo history");
+            let id = b.open_tab("https://example.com/page");
+            b.set_bookmark("https://example.com/page", "Example page", true);
+            let visit = HistoryEntry { url: "https://example.com/page".into(), title: "Example page".into() };
+            p.apply(&[ProfileChange::Visit(visit.clone()), ProfileChange::Visit(visit)]).unwrap();
+            p.apply(&b.take_profile_changes()).unwrap();
+            assert!(p.save_session(&b.session()).unwrap());
+            assert!(!p.save_session(&b.session()).unwrap(), "unchanged sessions aren't rewritten");
+            (b.session(), b.tab(id).unwrap().url().to_string())
+        };
+        let mut p = Profile::open(&dir).unwrap();
+        assert_eq!(p.visit_count(&url), 2);
+        let b = p.load_browser();
+        assert_eq!(b.session(), session);
+        assert_eq!(b.bookmarks[0].url, url);
+        assert_eq!(b.history[0].url, url, "most recent visit first");
+        assert_eq!(b.active_tab().unwrap().url(), url, "the active tab is restored");
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
