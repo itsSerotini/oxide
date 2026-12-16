@@ -1,0 +1,281 @@
+//! DOM mutation (for scripts) and serialisation (`innerHTML`/`outerHTML`).
+//!
+//! Node ids stay stable: removed nodes are only detached, so ids held by script
+//! wrappers remain valid and can be re-inserted.
+
+use std::fmt::Write as _;
+
+use smallvec::SmallVec;
+
+use crate::dom::{Atom, Attr, Document, ElementData, NodeData, NodeId};
+
+fn is_void(n: &str) -> bool {
+    matches!(
+        n,
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr"
+    )
+}
+
+impl Document {
+    /// Whether `ancestor` is `node` or one of its ancestors.
+    pub fn is_inclusive_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+        ancestor == node || self.ancestors(node).any(|a| a == ancestor)
+    }
+
+    /// Whether the node is reachable from the document root.
+    pub fn is_connected(&self, node: NodeId) -> bool {
+        node == Document::ROOT || self.ancestors(node).any(|a| a == Document::ROOT)
+    }
+
+    /// Detaches `node` from its parent (no-op if already detached).
+    pub fn detach(&mut self, node: NodeId) {
+        let n = &self.nodes[node.index()];
+        let (parent, prev, next) = (n.parent, n.prev_sibling, n.next_sibling);
+        let Some(parent) = parent else { return };
+        match prev {
+            Some(p) => self.nodes[p.index()].next_sibling = next,
+            None => self.nodes[parent.index()].first_child = next,
+        }
+        match next {
+            Some(nx) => self.nodes[nx.index()].prev_sibling = prev,
+            None => self.nodes[parent.index()].last_child = prev,
+        }
+        let n = &mut self.nodes[node.index()];
+        n.parent = None;
+        n.prev_sibling = None;
+        n.next_sibling = None;
+    }
+
+    /// Inserts `child` into `parent` before `reference` (append when `None`). Moves the
+    /// child if it is already in the tree. Returns false for a hierarchy error.
+    pub fn insert_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) -> bool {
+        if self.is_inclusive_ancestor(child, parent) || child == Document::ROOT {
+            return false;
+        }
+        if let Some(r) = reference {
+            if self.node(r).parent != Some(parent) {
+                return false;
+            }
+            if r == child {
+                return true;
+            }
+        }
+        self.detach(child);
+        match reference {
+            None => self.append(parent, child),
+            Some(r) => {
+                let prev = self.nodes[r.index()].prev_sibling;
+                {
+                    let c = &mut self.nodes[child.index()];
+                    c.parent = Some(parent);
+                    c.prev_sibling = prev;
+                    c.next_sibling = Some(r);
+                }
+                self.nodes[r.index()].prev_sibling = Some(child);
+                match prev {
+                    Some(p) => self.nodes[p.index()].next_sibling = Some(child),
+                    None => self.nodes[parent.index()].first_child = Some(child),
+                }
+            }
+        }
+        true
+    }
+
+    /// Removes every child of `node`.
+    pub fn clear_children(&mut self, node: NodeId) {
+        while let Some(c) = self.node(node).first_child {
+            self.detach(c);
+        }
+    }
+
+    pub fn create_element(&mut self, name: &str) -> NodeId {
+        self.create(NodeData::Element(ElementData::new(Atom::from(name.to_ascii_lowercase()), SmallVec::new())))
+    }
+
+    pub fn create_text(&mut self, text: &str) -> NodeId {
+        self.create(NodeData::Text(text.to_string()))
+    }
+
+    /// Sets an attribute, keeping the cached `id` and class list in sync.
+    pub fn set_attr(&mut self, node: NodeId, name: &str, value: &str) {
+        let NodeData::Element(e) = &mut self.nodes[node.index()].data else { return };
+        let name = name.to_ascii_lowercase();
+        match e.attrs.iter_mut().find(|a| *a.name == name) {
+            Some(a) => a.value = value.to_string(),
+            None => e.attrs.push(Attr { name: Atom::from(name.as_str()), value: value.to_string() }),
+        }
+        sync_cached(e, &name);
+    }
+
+    pub fn remove_attr(&mut self, node: NodeId, name: &str) {
+        let NodeData::Element(e) = &mut self.nodes[node.index()].data else { return };
+        let name = name.to_ascii_lowercase();
+        e.attrs.retain(|a| *a.name != *name);
+        sync_cached(e, &name);
+    }
+
+    /// Replaces a text or comment node's data.
+    pub fn set_data(&mut self, node: NodeId, data: &str) {
+        match &mut self.nodes[node.index()].data {
+            NodeData::Text(t) | NodeData::Comment(t) => *t = data.to_string(),
+            _ => {}
+        }
+    }
+
+    /// `textContent = …`: replaces the children with one text node (or sets the data).
+    pub fn set_text_content(&mut self, node: NodeId, text: &str) {
+        if matches!(self.node(node).data, NodeData::Text(_) | NodeData::Comment(_)) {
+            self.set_data(node, text);
+            return;
+        }
+        self.clear_children(node);
+        if !text.is_empty() {
+            let t = self.create_text(text);
+            self.append(node, t);
+        }
+    }
+
+    /// Deep-copies `src_node` from `src` into this document (detached). Returns the copy.
+    pub fn import(&mut self, src: &Document, src_node: NodeId) -> NodeId {
+        let copy = self.create(src.node(src_node).data.clone());
+        let children: Vec<NodeId> = src.children(src_node).collect();
+        for c in children {
+            let cc = self.import(src, c);
+            self.append(copy, cc);
+        }
+        copy
+    }
+
+    /// Deep clone within this document (`cloneNode(true)`), or shallow.
+    pub fn clone_node(&mut self, node: NodeId, deep: bool) -> NodeId {
+        let copy = self.create(self.node(node).data.clone());
+        if deep {
+            let children: Vec<NodeId> = self.children(node).collect();
+            for c in children {
+                let cc = self.clone_node(c, true);
+                self.append(copy, cc);
+            }
+        }
+        copy
+    }
+
+    /// `innerHTML = …`: parses `html` as body content and replaces the children.
+    pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
+        let frag = crate::parse(&format!("<!doctype html><body>{html}"));
+        self.clear_children(node);
+        let Some(body) = frag.find_element("body") else { return };
+        let kids: Vec<NodeId> = frag.children(body).collect();
+        for k in kids {
+            let c = self.import(&frag, k);
+            self.append(node, c);
+        }
+    }
+
+    /// Serialises a node's children (`innerHTML`) or the node itself (`outerHTML`).
+    pub fn serialize(&self, node: NodeId, include_self: bool) -> String {
+        let mut out = String::new();
+        if include_self {
+            self.serialize_into(node, &mut out);
+        } else {
+            for c in self.children(node) {
+                self.serialize_into(c, &mut out);
+            }
+        }
+        out
+    }
+
+    fn serialize_into(&self, node: NodeId, out: &mut String) {
+        match &self.node(node).data {
+            NodeData::Element(e) => {
+                let _ = write!(out, "<{}", e.name);
+                for a in &e.attrs {
+                    let v = a.value.replace('&', "&amp;").replace('"', "&quot;");
+                    let _ = write!(out, " {}=\"{v}\"", a.name);
+                }
+                out.push('>');
+                if is_void(&e.name) {
+                    return;
+                }
+                let raw = matches!(&*e.name, "script" | "style");
+                for c in self.children(node) {
+                    if raw {
+                        if let Some(t) = self.node(c).text() {
+                            out.push_str(t);
+                        }
+                    } else {
+                        self.serialize_into(c, out);
+                    }
+                }
+                let _ = write!(out, "</{}>", e.name);
+            }
+            NodeData::Text(t) => {
+                out.push_str(&t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\u{a0}', "&nbsp;"))
+            }
+            NodeData::Comment(c) => {
+                let _ = write!(out, "<!--{c}-->");
+            }
+            NodeData::Doctype { name } => {
+                let _ = write!(out, "<!DOCTYPE {name}>");
+            }
+            NodeData::Document => {
+                for c in self.children(node) {
+                    self.serialize_into(c, out);
+                }
+            }
+        }
+    }
+}
+
+fn sync_cached(e: &mut ElementData, changed: &str) {
+    match changed {
+        "id" => e.id = e.attr("id").map(Atom::from),
+        "class" => {
+            e.classes = e.attr("class").map(|v| v.split_ascii_whitespace().map(Atom::from).collect()).unwrap_or_default();
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parse;
+
+    #[test]
+    fn insert_move_and_remove() {
+        let mut d = parse("<ul id=l><li>a</li><li>b</li></ul>");
+        let ul = d.find_element("ul").unwrap();
+        let lis: Vec<_> = d.elements_by_tag("li").collect();
+        // Move "b" before "a".
+        assert!(d.insert_before(ul, lis[1], Some(lis[0])));
+        assert_eq!(d.serialize(ul, false), "<li>b</li><li>a</li>");
+        // Can't insert an ancestor into its descendant.
+        assert!(!d.insert_before(lis[0], ul, None));
+        d.detach(lis[0]);
+        assert_eq!(d.serialize(ul, false), "<li>b</li>");
+        assert!(!d.is_connected(lis[0]));
+    }
+
+    #[test]
+    fn attributes_keep_id_and_classes_in_sync() {
+        let mut d = parse("<div></div>");
+        let div = d.find_element("div").unwrap();
+        d.set_attr(div, "ID", "x");
+        d.set_attr(div, "class", "a b");
+        let e = d.element(div).unwrap();
+        assert_eq!(e.id.as_deref(), Some("x"));
+        assert!(e.has_class("b"));
+        d.remove_attr(div, "class");
+        assert!(d.element(div).unwrap().classes.is_empty());
+    }
+
+    #[test]
+    fn inner_html_round_trip() {
+        let mut d = parse("<div></div>");
+        let div = d.find_element("div").unwrap();
+        d.set_inner_html(div, "<p class=x>a &amp; <b>b</b></p><br>tail");
+        assert_eq!(d.serialize(div, false), "<p class=\"x\">a &amp; <b>b</b></p><br>tail");
+        assert_eq!(d.serialize(div, true), "<div><p class=\"x\">a &amp; <b>b</b></p><br>tail</div>");
+        d.set_text_content(div, "<plain>");
+        assert_eq!(d.serialize(div, false), "&lt;plain&gt;");
+    }
+}

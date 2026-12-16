@@ -94,6 +94,9 @@ fn new_tab(ui: &mut Ui, frame: Rect) -> f32 {
     let p = *ui.theme.p();
     let c = frame.center();
     let heading = tk.type_.heading;
+    let mark = 56.0;
+    let mark_y = c.y - tk.space.s12 - tk.space.s4 - mark;
+    crate::brand::draw(ui, crate::brand::Brand::Mark, Rect::new((c.x - mark * 0.5).round(), mark_y.round(), mark, mark), 1.0);
     ui.label(&heading, "Oxide", Rect::new(frame.x, c.y - tk.space.s12, frame.w, heading.line_height), p.text_tertiary, Align::Center, None);
     // "Ctrl K  to search, open or run a command" centred as one line.
     let body = tk.type_.body;
@@ -152,19 +155,23 @@ fn about(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
     let top = frame.y + tk.space.s12 - scroll;
     let mut y = top;
     let display = tk.type_.display;
-    ui.label(&display, "Oxide", Rect::new(x, y, col_w, display.line_height), p.text_primary, Align::Start, None);
+    let mark = display.line_height;
+    crate::brand::draw(ui, crate::brand::Brand::Mark, Rect::new(x, y, mark, mark), 1.0);
+    let tx = x + mark + tk.space.s3;
+    ui.label(&display, "Oxide", Rect::new(tx, y, col_w - (tx - x), display.line_height), p.text_primary, Align::Start, None);
     y += display.line_height + tk.space.s2;
     let url = tk.type_.url;
-    let version = concat!("Version ", env!("CARGO_PKG_VERSION"), " · Phase 1 shell");
+    let version = concat!("Version ", env!("CARGO_PKG_VERSION"), " · Phase 4");
     ui.label(&url, version, Rect::new(x, y, col_w, 16.0), p.text_tertiary, Align::Start, None);
     y += tk.space.s8;
     let body = tk.type_.body.wrapped(col_w);
     for para in [
         "A browser written from scratch in Rust. The chrome you are looking at is drawn by oxide-gfx: \
          SDF rounded rectangles, hairlines, capsule-stroked icons and glyphon text, composited by wgpu.",
-        "Planned: oxide-net (HTTP/1.1–3, cache, cookies, content blocking), oxide-html and oxide-css \
-         (spec parsers and a parallel cascade), oxide-layout (block, inline, flex, grid), oxide-js \
-         (Boa behind a trait) and a multi-process, sandboxed oxide-core.",
+        "Pages are fetched by oxide-net (HTTP/1.1 and HTTP/2 over rustls), parsed and styled by \
+         oxide-html and oxide-css (a parallel cascade), laid out by oxide-layout (block, inline, flex, \
+         tables) and run their scripts in oxide-js (Boa), one thread per tab.",
+        "Next: process isolation, an HTTP cache, persistent history and bookmarks, and DevTools.",
     ] {
         let m = ui.text_at(&body, para, x, y, p.text_secondary);
         y += m.height + tk.space.s4;

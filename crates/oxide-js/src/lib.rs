@@ -1,11 +1,232 @@
-//! JavaScript runtime and Web APIs (Phase 4).
+//! JavaScript runtime and Web APIs.
 //!
-//! The engine sits behind [`ScriptEngine`] so `boa_engine` (pure Rust) can later be
-//! swapped for V8 or QuickJS bindings without touching the DOM bindings.
+//! [`Runtime`] embeds Boa (pure Rust) and owns one document. The DOM API is split:
+//! - `natives.rs`: ~45 Rust primitives over node ids (tree access and mutation,
+//!   selectors, timers, console, navigation and network *requests*);
+//! - `prelude.js`: the web-facing API built on them (`Node`/`Element`/`Document`
+//!   wrappers with identity caching, events with capture/bubble and inline `on*`
+//!   handlers, timers, `fetch`/XHR, `location`, `history`, storage, observers…).
+//!
+//! The runtime never blocks: network work is returned as [`HostRequest`]s, which the
+//! host answers with [`Runtime::complete_fetch`] / [`Runtime::run_loaded_script`].
+//! A runtime is tied to its thread (Boa contexts are `!Send`), one per tab.
 
-/// Minimal engine abstraction. Grows with the event loop in Phase 4.
+mod input;
+mod natives;
+
+use std::time::Instant;
+
+use boa_engine::{Context, JsString, JsValue, Source};
+use oxide_html::{Document, NodeId};
+use url::Url;
+
+pub use input::{KeyInput, Modifiers};
+pub use natives::{HostRequest, LogLevel};
+
+const PRELUDE: &str = include_str!("prelude.js");
+
+/// Minimal engine abstraction, kept so the engine could be swapped later.
 pub trait ScriptEngine {
-    type Error: std::error::Error;
+    type Error: std::fmt::Debug;
     /// Evaluates a classic script and returns its completion value as a string.
     fn eval(&mut self, source: &str) -> Result<String, Self::Error>;
 }
+
+/// Script `type` values that run as classic scripts (HTML §4.12.1.1).
+pub fn is_classic_script(ty: Option<&str>) -> bool {
+    match ty.map(|t| t.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(t) => matches!(
+            t.as_str(),
+            "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript"
+                | "application/x-javascript" | "text/jscript" | "module"
+        ),
+    }
+}
+
+/// A completed network response for `fetch()`/XHR.
+#[derive(Debug, Clone, Default)]
+pub struct FetchResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub body: String,
+    pub headers: Vec<(String, String)>,
+}
+
+pub struct Runtime {
+    ctx: Context,
+}
+
+impl Runtime {
+    /// Creates the runtime for `doc` at `url`. Only one runtime may live per thread.
+    pub fn new(doc: Document, url: Url, viewport: (f32, f32)) -> Self {
+        natives::install(doc, url, viewport);
+        let mut ctx = Context::default();
+        ctx.runtime_limits_mut().set_recursion_limit(4096);
+        natives::register(&mut ctx).expect("registering natives cannot fail");
+        if let Err(e) = ctx.eval(Source::from_bytes(PRELUDE)) {
+            // A broken prelude is a bug in Oxide, not in the page.
+            panic!("prelude failed: {e}");
+        }
+        let _ = ctx.run_jobs();
+        Self { ctx }
+    }
+
+    fn call_global(&mut self, name: &str, args: &[JsValue]) {
+        let f = match self.ctx.global_object().get(JsString::from(name), &mut self.ctx) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        if let Some(f) = f.as_callable()
+            && let Err(e) = f.call(&JsValue::undefined(), args, &mut self.ctx) {
+                self.report(&format!("Uncaught {e}"));
+            }
+        self.run_jobs();
+    }
+
+    fn report(&mut self, msg: &str) {
+        natives::with(|st| st.console.push((LogLevel::Error, msg.to_string())));
+    }
+
+    fn run_jobs(&mut self) {
+        if let Err(e) = self.ctx.run_jobs() {
+            self.report(&format!("Uncaught (in promise) {e}"));
+        }
+    }
+
+    /// Runs a classic script; errors are reported to the console, never propagated.
+    pub fn run_script(&mut self, node: Option<NodeId>, source: &str, name: &str) {
+        let id = node.map_or(JsValue::null(), |n| JsValue::from(n.0 as f64));
+        self.call_global("__oxide_setCurrentScript", &[id]);
+        if let Some(n) = node {
+            natives::with(|st| st.mark_script_started(n));
+        }
+        if let Err(e) = self.ctx.eval(Source::from_bytes(source)) {
+            self.report(&format!("Uncaught {e} ({name})"));
+        }
+        self.call_global("__oxide_setCurrentScript", &[JsValue::null()]);
+        self.run_jobs();
+    }
+
+    /// Marks a parser-inserted script as handled, so re-insertion doesn't rerun it.
+    pub fn mark_script(&mut self, node: NodeId) {
+        natives::with(|st| st.mark_script_started(node));
+    }
+
+    /// `"interactive"` fires `DOMContentLoaded`; `"complete"` fires `load`.
+    pub fn lifecycle(&mut self, stage: &str) {
+        self.call_global("__oxide_lifecycle", &[JsValue::from(JsString::from(stage))]);
+    }
+
+    /// A full trusted click at `node`: press (with focus), release, then `click` and its
+    /// default action (following a link becomes a [`HostRequest::Navigate`]) unless a
+    /// listener cancels it.
+    pub fn dispatch_click(&mut self, node: NodeId) {
+        self.pointer_down(Some(node), 0);
+        self.pointer_up(Some(node), 0);
+        self.click(node);
+    }
+
+    /// Fires an event of `kind` at `node` (no default action).
+    pub fn fire(&mut self, node: NodeId, kind: &str) {
+        self.call_global("__oxide_fire", &[JsValue::from(node.0 as f64), JsValue::from(JsString::from(kind))]);
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        natives::with(|st| st.next_deadline())
+    }
+
+    /// Runs every timer due at `now`.
+    pub fn run_timers(&mut self, now: Instant) -> usize {
+        let due = natives::with(|st| st.take_due(now));
+        for id in &due {
+            self.call_global("__oxide_fireTimer", &[JsValue::from(*id as f64)]);
+        }
+        due.len()
+    }
+
+    pub fn complete_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
+        let s = |v: &str| JsValue::from(JsString::from(v));
+        match result {
+            Ok(r) => {
+                let flat: Vec<JsValue> = r.headers.iter().flat_map(|(k, v)| [s(k), s(v)]).collect();
+                let headers = boa_engine::object::builtins::JsArray::from_iter(flat, &mut self.ctx);
+                self.call_global(
+                    "__oxide_fetchDone",
+                    &[
+                        JsValue::from(id as f64),
+                        JsValue::from(true),
+                        JsValue::from(r.status as f64),
+                        s(&r.status_text),
+                        s(&r.url),
+                        s(&r.body),
+                        headers.into(),
+                    ],
+                );
+            }
+            Err(e) => self.call_global("__oxide_fetchDone", &[JsValue::from(id as f64), JsValue::from(false), s(&e)]),
+        }
+    }
+
+    /// Executes a dynamically inserted `<script src>` (or fires its `error` event).
+    pub fn run_loaded_script(&mut self, node: NodeId, source: Result<String, String>, url: &str) {
+        match source {
+            Ok(src) => {
+                self.run_script(Some(node), &src, url);
+                self.fire(node, "load");
+            }
+            Err(e) => {
+                self.report(&format!("Failed to load script {url}: {e}"));
+                self.fire(node, "error");
+            }
+        }
+    }
+
+    pub fn take_requests(&mut self) -> Vec<HostRequest> {
+        natives::with(|st| std::mem::take(&mut st.requests))
+    }
+
+    pub fn take_console(&mut self) -> Vec<(LogLevel, String)> {
+        natives::with(|st| std::mem::take(&mut st.console))
+    }
+
+    /// Whether the DOM changed since the last call.
+    pub fn take_dirty(&mut self) -> bool {
+        natives::with(|st| std::mem::take(&mut st.dirty))
+    }
+
+    pub fn with_document<R>(&self, f: impl FnOnce(&Document) -> R) -> R {
+        natives::with(|st| f(&st.doc))
+    }
+
+    /// The document URL (changes with `history.pushState`).
+    pub fn url(&self) -> Url {
+        natives::with(|st| st.url.clone())
+    }
+
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        natives::with(|st| st.viewport = (w, h));
+        self.call_global("__oxide_resize", &[]);
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        natives::uninstall();
+    }
+}
+
+impl ScriptEngine for Runtime {
+    type Error = String;
+
+    fn eval(&mut self, source: &str) -> Result<String, String> {
+        let r = self.ctx.eval(Source::from_bytes(source)).map_err(|e| e.to_string())?;
+        let out = r.to_string(&mut self.ctx).map_err(|e| e.to_string())?.to_std_string_escaped();
+        self.run_jobs();
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests;

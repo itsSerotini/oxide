@@ -1,11 +1,13 @@
 # Oxide
 
-A web browser written from scratch in Rust. **Phase 3: real pages are fetched, parsed, styled, laid out and painted on the GPU inside the Phase 1 shell.**
+A web browser written from scratch in Rust. **Phase 4: pages run JavaScript (Boa) against a live DOM, with an event loop per tab, on top of the Phase 3 fetch → style → layout → GPU paint pipeline.**
 
 ```
 cargo run                                   # browser window (OXIDE_LOG=debug for more logging)
 cargo run -- https://news.ycombinator.com   # open URLs at startup
 cargo run -- --dump en.wikipedia.org        # headless: fetch, parse, style, lay out; print timings and the styled DOM
+cargo run -- --dump <url> --js              # same, after page scripts have run and settled
+cargo run -- --dump <url> --click 'a#x'     # also click an element through the page's JS and report the outcome
 cargo test --workspace                      # add `-p oxide-net -- --ignored` for live-network tests
 ```
 
@@ -30,6 +32,7 @@ Every third-party crate is pinned once in the root `Cargo.toml`, later phases in
 
 - Neutral surface ramp `bg-canvas / bg-sidebar / bg-surface / bg-elevated / bg-hover`, dark and light.
 - One accent, oxidised copper `#D96B43`, used only for focus rings, primary actions and progress.
+- Brand: `assets/icon/` (app icon, mark, small-size favicon cut) is the window, taskbar and `.exe` icon (`crates/oxide/build.rs` generates the `.ico`) and the mark on `oxide://newtab` and `oxide://about` (`crates/oxide-ui/src/brand.rs`). Chrome icons stay code-drawn strokes.
 - 1px hairlines (`rgba(255,255,255,.08)` / `rgba(0,0,0,.08)`); shadows only on the command palette.
 - 4px grid, enforced by unit tests; type scale 13/12/11 in the chrome, mono for URLs and badges.
 - One easing curve, `cubic-bezier(0.2, 0, 0, 1)`, at 120/160/180 ms; animations retarget without jumping.
@@ -68,7 +71,7 @@ Measured with `oxide --dump` on this machine:
 | en.wikipedia.org/wiki/Rust_(programming_language) | 9,839 | 1,470 | 8.5 ms | 37 ms |
 
 Known gaps: no adoption-agency algorithm or foster parenting in the tree builder; only the
-commonly used named character references; `:hover`/`:focus`/`:has()` parse but never match;
+commonly used named character references; `:has()` and `:visited` parse but never match;
 `@supports` blocks are always applied; no HTTP/3, disk cache, content blocking or compression yet.
 
 ## Phase 3 status
@@ -93,6 +96,49 @@ image sizes and keeps aspect ratios under `max-width`.
 
 Known gaps: no gradients, multiple background layers, animated GIFs, `srcset` density selection
 or inline `<svg>` rendering; CSS Grid is laid out as flexbox; no `rowspan`, `border-collapse`, `text-align:
-justify`, `vertical-align` beyond the common cases, or `:hover` restyling; absolutely positioned
+justify` or `vertical-align` beyond the common cases; absolutely positioned
 boxes use an approximate static position; the first layout of a large page (~90 ms) happens on
 the UI thread.
+
+## Phase 4 status
+
+Every loaded page gets its own page thread (`oxide-core/src/script.rs`), scripts or not. The thread
+owns a Boa context and a mutable copy of the DOM. Classic scripts (inline, `src`, `defer`/`async`
+treated as in-order, `nomodule` fallbacks) run after first paint. Then `DOMContentLoaded` and
+`load` fire, and the thread runs an event loop: timers, `requestAnimationFrame`, fetch completions,
+dynamically inserted `<script src>`, and page clicks. Each time the DOM changes, the thread restyles
+it and sends the UI a new page snapshot.
+
+The DOM API is two layers: about 45 native primitives on node ids (`oxide-js/src/natives.rs`), and
+a JS prelude (`prelude.js`) that builds the Web API on top. That prelude covers:
+
+- nodes, elements, fragments, events (capture and bubble), inline `on*` handlers
+- `classList`, `dataset`, `style`, `innerHTML`/`outerHTML`, selectors
+- timers, `fetch`/`XMLHttpRequest` (GET), `URL`, `location`/`history`, storage
+- `DOMParser` and `createHTMLDocument`
+
+Clicks hit-test the display list to the element under the pointer. A click goes through the
+page's handlers first, then the default action, such as following a link (unless
+`preventDefault`).
+
+| Page | Scripts | Run time |
+|---|---|---|
+| news.ycombinator.com | 1 | ~13 ms |
+| Wikipedia "Rust (programming language)" | 4 (+ ResourceLoader modules) | ~100 ms |
+
+Known gaps:
+
+- **Input:** text fields are single-line (textarea line breaks show as spaces); no text selection, clipboard paste or IME; no `<select>` popup; no focus ring on inline elements (links); keys don't scroll the page.
+- **APIs:** geometry APIs (`getBoundingClientRect`, `offset*`) return 0; `fetch` is GET/HEAD only; POST forms are refused (a console warning, no request); no `document.write`.
+- **Not run or loaded:** ES modules are skipped; images inserted by script aren't fetched.
+- **Viewport:** media queries are not re-evaluated on resize.
+- **Styling:** `:hover`/`:focus` rules that reach siblings (`a:hover + b`) aren't restyled incrementally.
+- **Process model:** scripts share the browser process (no sandbox yet).
+
+### Interaction (Phase 4 polish)
+
+- **Element state:** `:hover`, `:active`, `:focus`, `:focus-within` and `:focus-visible` match real state (plus `:required`/`:optional`/`:read-only`/`:read-write`). State lives outside the DOM; a hover publishes an incremental restyle that reuses the document (Wikipedia: 1–12 ms instead of a ~37 ms full cascade), and hovers that change no style publish nothing.
+- **Pointer events:** the UI hit-tests every frame and sends hover, press and release to the page thread, which fires `mouseover`/`out`/`enter`/`leave`, `pointerdown`/`up`, `mousedown`/`up` and `click`. CSS `cursor` picks the mouse cursor.
+- **Focus and keys:** a click focuses the nearest focusable element (with `focus`/`blur`/`focusin`/`focusout`), and Tab / Shift+Tab move through focusable elements. Keys not taken by browser shortcuts go to the last page clicked (`keydown`/`keypress`/`keyup`). The UA focus ring is a 2px copper `outline` (the `outline` property is new).
+- **Text fields:** typing, Backspace/Delete (Ctrl for words), arrows, Home/End and `maxlength`, with `input` and `change` events and a caret; passwords are masked. Values live in a `FormState` next to the DOM (`.value` reads and writes it).
+- **Forms:** checkboxes and radios toggle (and revert if the click is cancelled), labels forward clicks, Enter submits, and GET forms navigate with an `application/x-www-form-urlencoded` query. Checkboxes and radios are drawn natively in the accent colour.

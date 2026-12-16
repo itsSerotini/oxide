@@ -1,0 +1,160 @@
+//! End-to-end: load `data:` pages through the real loader and script thread.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use oxide_core::loader::{LoadEvent, Loader};
+use oxide_core::page::Page;
+use oxide_core::script::HostMsg;
+use oxide_core::TabId;
+use oxide_css::media::MediaContext;
+use oxide_html::{Document, NodeId};
+use oxide_net::HttpsMode;
+use url::Url;
+
+fn data_url(html: &str) -> Url {
+    let enc: String = html
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    Url::parse(&format!("data:text/html,{enc}")).unwrap()
+}
+
+/// Waits for an event matching `pick`, returning what it extracts.
+fn wait<T>(loader: &mut Loader, mut pick: impl FnMut(&LoadEvent) -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        for e in loader.drain() {
+            if let Some(v) = pick(&e) {
+                return v;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for loader event");
+}
+
+fn load(html: &str) -> (Loader, TabId, Arc<Page>) {
+    let mut loader = Loader::new(HttpsMode::HttpsOnly, Arc::new(|| {})).unwrap();
+    let tab = TabId(1);
+    loader.start(tab, 1, data_url(html), MediaContext::default());
+    let page = wait(&mut loader, |e| match e {
+        LoadEvent::Done { result: Ok(p), .. } => Some(p.clone()),
+        LoadEvent::Done { result: Err(e), .. } => panic!("load failed: {e}"),
+        _ => None,
+    });
+    (loader, tab, page)
+}
+
+fn updated(loader: &mut Loader) -> Arc<Page> {
+    wait(loader, |e| match e {
+        LoadEvent::Updated { page, .. } => Some(page.clone()),
+        _ => None,
+    })
+}
+
+fn by_id(doc: &Document, id: &str) -> NodeId {
+    doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap()
+}
+
+#[test]
+fn scripts_mutate_the_dom_and_snapshots_are_restyled() {
+    let (mut loader, _tab, page) = load(
+        "<title>before</title><style>.on { color: rgb(255, 0, 0) }</style>
+         <p id=p>hello</p>
+         <script>
+           document.title = 'after';
+           const p = document.getElementById('p');
+           p.textContent = 'changed';
+           p.className = 'on';
+         </script>",
+    );
+    assert_eq!(page.title.as_deref(), Some("before"), "the first paint doesn't wait for scripts");
+    let snap = updated(&mut loader);
+    assert_eq!(snap.title.as_deref(), Some("after"));
+    let p = by_id(&snap.document, "p");
+    assert_eq!(snap.document.text_content(p), "changed");
+    assert_eq!(snap.styles.get(p).unwrap().color, oxide_css::values::Rgba::rgb(0xff0000));
+    assert!(Arc::ptr_eq(&snap.images, &page.images), "snapshots share the image store");
+}
+
+#[test]
+fn clicks_run_handlers_then_follow_links() {
+    let (mut loader, tab, page) = load(
+        "<a id=a href='https://example.test/next'>go</a>
+         <script>
+           document.getElementById('a').addEventListener('click', () => { document.title = 'clicked'; });
+         </script>",
+    );
+    let a = by_id(&page.document, "a");
+    assert!(loader.send(tab, HostMsg::Click(a)));
+    let url = wait(&mut loader, |e| match e {
+        LoadEvent::Navigate { url, .. } => Some(url.clone()),
+        _ => None,
+    });
+    assert_eq!(url, "https://example.test/next");
+}
+
+#[test]
+fn timers_keep_running_after_load() {
+    let (mut loader, _tab, _page) = load(
+        "<p id=t>0</p><script>
+           let n = 0;
+           const iv = setInterval(() => { document.getElementById('t').textContent = String(++n); if (n === 3) clearInterval(iv); }, 5);
+         </script>",
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last = String::new();
+    while last != "3" && Instant::now() < deadline {
+        let snap = updated(&mut loader);
+        last = snap.document.text_content(by_id(&snap.document, "t"));
+    }
+    assert_eq!(last, "3");
+}
+
+#[test]
+fn pages_without_scripts_still_get_a_page_thread() {
+    let (loader, tab, _page) = load("<p>static</p>");
+    // Interaction (hover, focus, typing, form submission) runs there too.
+    assert!(loader.has_host(tab));
+}
+
+#[test]
+fn hover_restyles_without_cloning_the_dom_and_typing_updates_values() {
+    use oxide_core::script::{KeyInput, Modifiers};
+    let (mut loader, tab, page) = load(
+        "<style>a:hover { color: rgb(255, 0, 0) } p:hover { color: rgb(0, 0, 255) }</style>
+         <a id=a href='https://example.test/x'>link</a><p id=p>text</p>
+         <form action='https://example.test/search'><input id=q name=q></form>",
+    );
+    let doc = &page.document;
+    let (a, q) = (by_id(doc, "a"), by_id(doc, "q"));
+    assert!(loader.send(tab, HostMsg::PointerMove(Some(a))));
+    let snap = updated(&mut loader);
+    assert_eq!(snap.styles.get(a).unwrap().color, oxide_css::values::Rgba::rgb(0xff0000));
+    assert!(Arc::ptr_eq(&snap.document, &page.document), "hover reuses the document");
+
+    // Click into the field and type; Enter submits the GET form.
+    loader.send(tab, HostMsg::PointerDown(Some(q), 0));
+    loader.send(tab, HostMsg::PointerUp(Some(q), 0));
+    loader.send(tab, HostMsg::Click(q));
+    for c in ["h", "i"] {
+        let key = KeyInput { key: c.into(), text: Some(c.into()), ..Default::default() };
+        loader.send(tab, HostMsg::Key { down: true, key });
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut value = String::new();
+    while value != "hi" && Instant::now() < deadline {
+        let snap = updated(&mut loader);
+        value = snap.form.values.get(&q).cloned().unwrap_or_default();
+        assert_eq!(snap.form.focus, Some(q));
+    }
+    assert_eq!(value, "hi");
+    let enter = KeyInput { key: "Enter".into(), mods: Modifiers::default(), ..Default::default() };
+    loader.send(tab, HostMsg::Key { down: true, key: enter });
+    let url = wait(&mut loader, |e| match e {
+        LoadEvent::Navigate { url, .. } => Some(url.clone()),
+        _ => None,
+    });
+    assert_eq!(url, "https://example.test/search?q=hi");
+}

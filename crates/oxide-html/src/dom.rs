@@ -93,7 +93,7 @@ impl Node {
 /// A parsed document. Node 0 is always the document node.
 #[derive(Debug, Clone)]
 pub struct Document {
-    nodes: Vec<Node>,
+    pub(crate) nodes: Vec<Node>,
     /// Whether a standards-mode doctype was seen (no quirks mode yet).
     pub has_doctype: bool,
 }

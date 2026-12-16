@@ -14,6 +14,7 @@ use url::Url;
 
 use crate::TabId;
 use crate::page::{Page, PageError, load_page};
+use crate::script::{HostMsg, ScriptHandle};
 
 #[derive(Debug)]
 pub enum LoadEvent {
@@ -21,6 +22,10 @@ pub enum LoadEvent {
     Done { tab: TabId, nav: u64, result: Result<Arc<Page>, PageError> },
     /// More of the page's images have been decoded.
     ImagesUpdated { tab: TabId, nav: u64 },
+    /// Scripts changed the DOM: a restyled snapshot replaces the tab's page.
+    Updated { tab: TabId, nav: u64, page: Arc<Page> },
+    /// A script (or a link click it handled) asked to navigate the tab.
+    Navigate { tab: TabId, nav: u64, url: String },
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -32,6 +37,8 @@ pub struct Loader {
     rx: Receiver<LoadEvent>,
     wake: Waker,
     tasks: HashMap<TabId, AbortHandle>,
+    /// One script thread per tab whose page has scripts.
+    hosts: HashMap<TabId, ScriptHandle>,
 }
 
 impl Loader {
@@ -47,7 +54,7 @@ impl Loader {
             NetClient::new(mode)
         };
         let (tx, rx) = channel();
-        Ok(Self { rt, net, tx, rx, wake, tasks: HashMap::new() })
+        Ok(Self { rt, net, tx, rx, wake, tasks: HashMap::new(), hosts: HashMap::new() })
     }
 
     pub fn net(&self) -> &NetClient {
@@ -100,11 +107,52 @@ impl Loader {
         if let Some(h) = self.tasks.remove(&tab) {
             h.abort();
         }
+        // Dropping the handle ends the tab's script thread.
+        self.hosts.remove(&tab);
     }
 
-    /// Events that arrived since the last call.
+    /// Sends a message to the tab's script thread. False if the page runs no scripts.
+    pub fn send(&self, tab: TabId, msg: HostMsg) -> bool {
+        self.hosts.get(&tab).is_some_and(|h| h.send(msg))
+    }
+
+    /// Whether the tab has a live page thread (every loaded page does).
+    pub fn has_host(&self, tab: TabId) -> bool {
+        self.hosts.contains_key(&tab)
+    }
+
+    /// Stops loads and script threads of tabs that are gone or hibernated.
+    pub fn retain(&mut self, keep: impl Fn(TabId) -> bool) {
+        let dead: Vec<TabId> = self.tasks.keys().chain(self.hosts.keys()).copied().filter(|t| !keep(*t)).collect();
+        for t in dead {
+            self.cancel(t);
+        }
+    }
+
+    /// Events that arrived since the last call. A finished load starts the page's
+    /// script thread.
     pub fn drain(&mut self) -> Vec<LoadEvent> {
         // Tasks stay registered after `Done`: they keep loading images until replaced.
-        self.rx.try_iter().collect()
+        let events: Vec<LoadEvent> = self.rx.try_iter().collect();
+        for e in &events {
+            if let LoadEvent::Done { tab, nav, result } = e {
+                self.hosts.remove(tab);
+                if let Ok(page) = result {
+                    let host = crate::script::spawn(
+                        page.clone(),
+                        *tab,
+                        *nav,
+                        self.tx.clone(),
+                        self.wake.clone(),
+                        self.net.clone(),
+                        self.rt.handle().clone(),
+                    );
+                    if let Some(h) = host {
+                        self.hosts.insert(*tab, h);
+                    }
+                }
+            }
+        }
+        events
     }
 }

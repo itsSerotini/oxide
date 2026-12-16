@@ -56,7 +56,16 @@ pub enum Pseudo {
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
-    /// Recognised but state-dependent or unsupported (`:hover`, `:has()`…): never matches yet.
+    Hover,
+    Active,
+    Focus,
+    FocusVisible,
+    FocusWithin,
+    Required,
+    Optional,
+    ReadOnly,
+    ReadWrite,
+    /// Recognised but unsupported (`:visited`, `:has()`…): never matches.
     Never,
 }
 
@@ -335,9 +344,18 @@ fn parse_pseudo_class(name: &str) -> Option<Pseudo> {
         "checked" => Pseudo::Checked,
         "disabled" => Pseudo::Disabled,
         "enabled" => Pseudo::Enabled,
-        // Dynamic and UI states: valid, but nothing is hovered/focused until Phase 4.
-        "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target" | "target-within"
-        | "checked-within" | "invalid" | "valid" | "required" | "optional" | "read-only" | "read-write"
+        "hover" => Pseudo::Hover,
+        "active" => Pseudo::Active,
+        "focus" => Pseudo::Focus,
+        "focus-visible" => Pseudo::FocusVisible,
+        "focus-within" => Pseudo::FocusWithin,
+        "required" => Pseudo::Required,
+        "optional" => Pseudo::Optional,
+        "read-only" => Pseudo::ReadOnly,
+        "read-write" => Pseudo::ReadWrite,
+        // Valid but not tracked: never match.
+        "visited" | "target" | "target-within"
+        | "checked-within" | "invalid" | "valid"
         | "placeholder-shown" | "default" | "indeterminate" | "defined" | "fullscreen" | "modal" | "open"
         | "popover-open" | "autofill" | "user-invalid" | "user-valid" | "in-range" | "out-of-range" | "playing"
         | "paused" | "scope" => Pseudo::Never,
@@ -417,41 +435,105 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
     diff % a == 0 && diff / a >= 0
 }
 
+/// Dynamic element state behind `:hover`, `:active`, `:focus`, `:focus-within` and
+/// `:focus-visible`. Kept outside the DOM so hovering never mutates the document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ElementState {
+    /// The element under the pointer (it and its ancestors match `:hover`).
+    pub hover: Option<NodeId>,
+    /// The element being pressed (it and its ancestors match `:active`).
+    pub active: Option<NodeId>,
+    pub focus: Option<NodeId>,
+    /// Whether the focus should be visibly indicated (keyboard focus or a text field).
+    pub focus_visible: bool,
+}
+
+impl ElementState {
+    pub const NONE: ElementState = ElementState { hover: None, active: None, focus: None, focus_visible: false };
+
+    /// The elements whose state differs between `self` and `other`: the parts of the
+    /// hover/active/focus ancestor chains below their common ancestors.
+    pub fn changed_elements(&self, other: &ElementState, doc: &Document) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut chain_diff = |a: Option<NodeId>, b: Option<NodeId>| {
+            if a == b {
+                return;
+            }
+            let chain = |n: Option<NodeId>| -> Vec<NodeId> { n.map(|n| std::iter::once(n).chain(doc.ancestors(n)).collect()).unwrap_or_default() };
+            let (ca, cb) = (chain(a), chain(b));
+            out.extend(ca.iter().filter(|n| !cb.contains(n)));
+            out.extend(cb.iter().filter(|n| !ca.contains(n)));
+        };
+        chain_diff(self.hover, other.hover);
+        chain_diff(self.active, other.active);
+        chain_diff(self.focus, other.focus);
+        if self.focus_visible != other.focus_visible {
+            out.extend(self.focus.into_iter().chain(other.focus));
+        }
+        out.retain(|&n| doc.element(n).is_some());
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
 impl Selector {
     /// Whether the selector matches `el` (pseudo-element selectors never match an element).
     pub fn matches(&self, doc: &Document, el: NodeId) -> bool {
-        self.pseudo_element.is_none() && self.match_from(0, doc, el)
+        self.matches_in(doc, &ElementState::NONE, el)
+    }
+
+    /// Like [`Selector::matches`], with dynamic element state.
+    pub fn matches_in(&self, doc: &Document, state: &ElementState, el: NodeId) -> bool {
+        self.pseudo_element.is_none() && self.match_from(0, doc, state, el)
     }
 
     /// Ignores the pseudo-element, for generating `::before`/`::after` boxes later.
-    pub fn matches_originating(&self, doc: &Document, el: NodeId) -> bool {
-        self.match_from(0, doc, el)
+    pub fn matches_originating(&self, doc: &Document, state: &ElementState, el: NodeId) -> bool {
+        self.match_from(0, doc, state, el)
     }
 
-    fn match_from(&self, idx: usize, doc: &Document, el: NodeId) -> bool {
-        if !compound_matches(&self.compounds[idx], doc, el) {
+    /// Whether any compound uses a dynamic state pseudo-class (`:hover`, `:focus`…).
+    pub fn is_state_dependent(&self) -> bool {
+        self.compounds.iter().any(|c| c.pseudos.iter().any(pseudo_is_dynamic))
+    }
+
+    /// Whether a state change on an element can change whether this selector matches
+    /// one of its descendants (`.menu:hover .item`, or state inside `:is()`/`:not()`,
+    /// treated conservatively).
+    pub fn state_beyond_subject(&self) -> bool {
+        self.compounds.iter().enumerate().any(|(i, c)| {
+            c.pseudos.iter().any(|p| match p {
+                Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(Selector::is_state_dependent),
+                _ => i > 0 && pseudo_is_dynamic(p),
+            })
+        })
+    }
+
+    fn match_from(&self, idx: usize, doc: &Document, state: &ElementState, el: NodeId) -> bool {
+        if !compound_matches(&self.compounds[idx], doc, state, el) {
             return false;
         }
         if idx + 1 == self.compounds.len() {
             return true;
         }
         match self.combinators[idx] {
-            Combinator::Child => doc.parent_element(el).is_some_and(|p| self.match_from(idx + 1, doc, p)),
+            Combinator::Child => doc.parent_element(el).is_some_and(|p| self.match_from(idx + 1, doc, state, p)),
             Combinator::Descendant => {
                 let mut cur = doc.parent_element(el);
                 while let Some(p) = cur {
-                    if self.match_from(idx + 1, doc, p) {
+                    if self.match_from(idx + 1, doc, state, p) {
                         return true;
                     }
                     cur = doc.parent_element(p);
                 }
                 false
             }
-            Combinator::NextSibling => doc.prev_element_sibling(el).is_some_and(|s| self.match_from(idx + 1, doc, s)),
+            Combinator::NextSibling => doc.prev_element_sibling(el).is_some_and(|s| self.match_from(idx + 1, doc, state, s)),
             Combinator::SubsequentSibling => {
                 let mut cur = doc.prev_element_sibling(el);
                 while let Some(s) = cur {
-                    if self.match_from(idx + 1, doc, s) {
+                    if self.match_from(idx + 1, doc, state, s) {
                         return true;
                     }
                     cur = doc.prev_element_sibling(s);
@@ -510,7 +592,7 @@ fn index_of(doc: &Document, el: NodeId, from_end: bool, of_type: bool) -> i32 {
     n
 }
 
-fn compound_matches(c: &Compound, doc: &Document, el: NodeId) -> bool {
+fn compound_matches(c: &Compound, doc: &Document, state: &ElementState, el: NodeId) -> bool {
     let Some(e) = doc.element(el) else { return false };
     if c.tag.as_ref().is_some_and(|t| *t != e.name) {
         return false;
@@ -524,10 +606,29 @@ fn compound_matches(c: &Compound, doc: &Document, el: NodeId) -> bool {
     if !c.attrs.iter().all(|a| attr_matches(a, e.attr(&a.name))) {
         return false;
     }
-    c.pseudos.iter().all(|p| pseudo_matches(p, doc, el))
+    c.pseudos.iter().all(|p| pseudo_matches(p, doc, state, el))
 }
 
-fn pseudo_matches(p: &Pseudo, doc: &Document, el: NodeId) -> bool {
+fn pseudo_is_dynamic(p: &Pseudo) -> bool {
+    match p {
+        Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => true,
+        Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(Selector::is_state_dependent),
+        _ => false,
+    }
+}
+
+fn is_text_field(e: &oxide_html::ElementData) -> bool {
+    match &*e.name {
+        "textarea" => true,
+        "input" => !matches!(
+            e.attr("type").map(str::to_ascii_lowercase).as_deref(),
+            Some("checkbox" | "radio" | "submit" | "button" | "reset" | "hidden" | "image" | "file" | "range" | "color")
+        ),
+        _ => false,
+    }
+}
+
+fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) -> bool {
     let e = doc.element(el).expect("compound_matches checked this is an element");
     match p {
         Pseudo::FirstChild => doc.prev_element_sibling(el).is_none(),
@@ -552,8 +653,20 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, el: NodeId) -> bool {
         }
         Pseudo::Disabled => is_form_control(&e.name) && e.attr("disabled").is_some(),
         Pseudo::Enabled => is_form_control(&e.name) && e.attr("disabled").is_none(),
-        Pseudo::Not(list) => !list.iter().any(|s| s.matches(doc, el)),
-        Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| s.matches(doc, el)),
+        Pseudo::Hover => state.hover.is_some_and(|h| doc.is_inclusive_ancestor(el, h)),
+        Pseudo::Active => state.active.is_some_and(|a| doc.is_inclusive_ancestor(el, a)),
+        Pseudo::Focus => state.focus == Some(el),
+        Pseudo::FocusVisible => state.focus == Some(el) && (state.focus_visible || is_text_field(e)),
+        Pseudo::FocusWithin => state.focus.is_some_and(|f| doc.is_inclusive_ancestor(el, f)),
+        Pseudo::Required => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_some(),
+        Pseudo::Optional => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_none(),
+        Pseudo::ReadWrite => {
+            (is_text_field(e) && e.attr("readonly").is_none() && e.attr("disabled").is_none())
+                || e.attr("contenteditable").is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true"))
+        }
+        Pseudo::ReadOnly => !pseudo_matches(&Pseudo::ReadWrite, doc, state, el),
+        Pseudo::Not(list) => !list.iter().any(|s| s.matches_in(doc, state, el)),
+        Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| s.matches_in(doc, state, el)),
         Pseudo::Never => false,
     }
 }

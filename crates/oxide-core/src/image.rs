@@ -142,6 +142,26 @@ fn decode_svg(bytes: &[u8]) -> Option<DecodedImage> {
     })
 }
 
+/// Rasterises an SVG so its longer side is `px` pixels (for icons drawn at a known size).
+pub fn rasterize_svg(bytes: &[u8], px: u32) -> Option<DecodedImage> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
+    let size = tree.size();
+    let (w, h) = (size.width().max(1.0), size.height().max(1.0));
+    let scale = px.clamp(1, MAX_DIM) as f32 / w.max(h);
+    let (rw, rh) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
+    let mut pixmap = tiny_skia::Pixmap::new(rw, rh)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    Some(DecodedImage {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        width: w,
+        height: h,
+        raster_width: rw,
+        raster_height: rh,
+        pixels: Arc::from(pixmap.take()),
+    })
+}
+
 /// Decodes a `data:` URL's payload and media type.
 pub fn data_url(url: &str) -> Option<(Vec<u8>, String)> {
     let rest = url.strip_prefix("data:")?;

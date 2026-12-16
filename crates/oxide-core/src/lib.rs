@@ -8,6 +8,7 @@
 pub mod image;
 pub mod loader;
 pub mod page;
+pub mod script;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -57,6 +58,8 @@ pub struct Tab {
     pub hibernated: bool,
     pub last_active: Instant,
     pub load: LoadState,
+    /// Id of the tab's current navigation; events from older ones are ignored.
+    pub nav: u64,
 }
 
 impl Tab {
@@ -284,6 +287,7 @@ impl Browser {
             hibernated: false,
             last_active: Instant::now(),
             load: LoadState::Unloaded,
+            nav: 0,
         }
     }
 
@@ -307,6 +311,7 @@ impl Browser {
         match url::Url::parse(t.url()) {
             Ok(url) => {
                 t.load = LoadState::Loading { nav, started: Instant::now(), progress: 0.02 };
+                t.nav = nav;
                 self.next_nav += 1;
                 self.pending.push(LoadRequest { tab: id, nav, url });
             }
@@ -341,6 +346,26 @@ impl Browser {
                 _ => false,
             },
             LoadEvent::ImagesUpdated { tab, .. } => self.tab(tab).is_some() || self.essentials.iter().any(|t| t.id == tab),
+            LoadEvent::Updated { tab, nav, page } => {
+                let Some(t) = self.tab_mut_any(tab) else { return false };
+                if t.nav != nav || !matches!(t.load, LoadState::Loaded(_)) {
+                    return false;
+                }
+                // `document.title = …` and `history.pushState` show up here.
+                if let Some(title) = &page.title {
+                    t.title = title.clone();
+                }
+                t.history[t.cursor] = page.url.to_string();
+                t.load = LoadState::Loaded(page);
+                true
+            }
+            LoadEvent::Navigate { tab, nav, url } => {
+                if self.tab_mut_any(tab).is_none_or(|t| t.nav != nav) {
+                    return false;
+                }
+                self.navigate(tab, &url);
+                true
+            }
             LoadEvent::Done { tab, nav, result } => {
                 let Some(t) = self.tab_mut_any(tab) else { return false };
                 if !matches!(t.load, LoadState::Loading { nav: n, .. } if n == nav) {

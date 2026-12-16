@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 description = "The Oxide browser executable."
 
+build = "build.rs"
+
 [[bin]]
 name = "oxide"
 path = "src/main.rs"
@@ -15,10 +17,19 @@ oxide-ui.workspace = true
 oxide-core.workspace = true
 oxide-css.workspace = true
 oxide-gfx.workspace = true
+oxide-net.workspace = true
 oxide-layout.workspace = true
+oxide-html.workspace = true
 url.workspace = true
 anyhow.workspace = true
 tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+[build-dependencies]
+resvg.workspace = true
+image.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

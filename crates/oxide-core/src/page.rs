@@ -47,11 +47,94 @@ pub struct Page {
     pub http_version: &'static str,
     pub content_type: String,
     pub title: Option<String>,
-    pub document: Document,
-    pub styles: Styles,
+    pub document: Arc<Document>,
+    pub styles: Arc<Styles>,
+    /// Typed values, focus and caret (owned by the page thread; empty at load).
+    pub form: Arc<oxide_html::FormState>,
     pub stats: PageStats,
-    /// Decoded images, filled in after the page is shown.
-    pub images: ImageStore,
+    /// Decoded images, filled in after the page is shown. Shared by script snapshots.
+    pub images: Arc<ImageStore>,
+    /// Author stylesheets in cascade order, kept so script changes can be restyled.
+    pub sheets: Arc<Vec<Stylesheet>>,
+    pub media: MediaContext,
+    /// Parser-inserted classic scripts in document order, already fetched.
+    pub scripts: Arc<Vec<PageScript>>,
+}
+
+/// A `<script>` element ready to run.
+#[derive(Debug, Clone)]
+pub struct PageScript {
+    pub node: NodeId,
+    /// URL for external scripts, `inline` otherwise (for error messages).
+    pub name: String,
+    pub source: Result<String, String>,
+}
+
+/// Parser-inserted scripts to run: classic scripts and `nomodule` fallbacks. Module
+/// scripts are skipped (no module loader yet), so `nomodule` fallbacks are what run.
+fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, String)> {
+    let mut out = Vec::new();
+    for n in doc.descendants(Document::ROOT) {
+        let Some(e) = doc.element(n) else { continue };
+        if &*e.name != "script" {
+            continue;
+        }
+        let ty = e.attr("type").map(|t| t.trim().to_ascii_lowercase());
+        if ty.as_deref() == Some("module") || !oxide_js::is_classic_script(ty.as_deref()) {
+            continue;
+        }
+        match e.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+            Some(src) => {
+                if let Ok(u) = base.join(src) {
+                    out.push((n, Some(u), String::new()));
+                }
+            }
+            None => out.push((n, None, doc.text_content(n))),
+        }
+    }
+    out
+}
+
+/// Fetches external scripts concurrently; results stay in document order.
+async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, top: &Url) -> Vec<PageScript> {
+    let found = collect_scripts(doc, base);
+    let mut set = tokio::task::JoinSet::new();
+    let mut out: Vec<Option<PageScript>> = vec![None; found.len()];
+    for (i, (node, url, inline)) in found.into_iter().enumerate() {
+        match url {
+            None => out[i] = Some(PageScript { node, name: "inline".into(), source: Ok(inline) }),
+            Some(u) => {
+                let net = net.clone();
+                let top = top.clone();
+                set.spawn(async move {
+                    let name = u.to_string();
+                    let source = fetch_script_text(&net, u, &top).await;
+                    (i, PageScript { node, name, source })
+                });
+            }
+        }
+    }
+    while let Some(r) = set.join_next().await {
+        if let Ok((i, s)) = r {
+            out[i] = Some(s);
+        }
+    }
+    out.into_iter().flatten().collect()
+}
+
+/// Fetches one script as text (used for parser and dynamically inserted scripts).
+pub async fn fetch_script_text(net: &NetClient, url: Url, top: &Url) -> Result<String, String> {
+    if url.scheme() == "data" {
+        return crate::image::data_url(url.as_str())
+            .map(|(b, _)| String::from_utf8_lossy(&b).into_owned())
+            .ok_or_else(|| "invalid data: URL".to_string());
+    }
+    let req = Request::subresource(url, Destination::Script, top);
+    match net.fetch(req, &|_, _| {}).await {
+        Ok(r) if r.status.is_success() => Ok(oxide_net::charset::decode(&r.body, r.content_type(), false).0),
+        Ok(r) => Err(format!("HTTP {}", r.status)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 impl std::fmt::Debug for Page {
@@ -201,8 +284,13 @@ pub async fn load_page(
 
     // 1. Document (0–60% of the bar).
     let p = progress.clone();
-    let resp = net
-        .fetch(Request::document(url), &move |got, total| {
+    let resp = if url.scheme() == "data" {
+        // `data:` documents (handy for tests and demos).
+        let (bytes, mime) = crate::image::data_url(url.as_str()).ok_or_else(|| NetError::InvalidUrl(url.to_string()))?;
+        let mime = if mime.is_empty() { "text/plain".to_string() } else { mime };
+        oxide_net::Response::synthetic(url, &mime, bytes)
+    } else {
+        net.fetch(Request::document(url), &move |got, total| {
             let f = match total {
                 Some(t) if t > 0 => got as f32 / t as f32,
                 // Unknown length: creep towards 50% as bytes arrive.
@@ -210,7 +298,8 @@ pub async fn load_page(
             };
             p(0.05 + 0.55 * f.min(1.0));
         })
-        .await?;
+        .await?
+    };
     stats.fetch = start.elapsed();
     stats.bytes = resp.body.len();
     stats.from_cache = resp.from_cache;
@@ -291,12 +380,17 @@ pub async fn load_page(
     stats.stylesheets = sheets.len();
     stats.style_rules = sheets.iter().map(Stylesheet::style_rule_count).sum();
 
+    // Scripts are fetched now and run later on the tab's script thread.
+    let scripts = Arc::new(fetch_scripts(net, &document, &base, &final_url).await);
+
     // 4. Cascade (rayon inside, so keep it off the async workers).
     progress(0.92);
     let t = Instant::now();
+    let sheets = Arc::new(sheets);
+    let sheets_for_style = sheets.clone();
     let (document, styles) = tokio::task::spawn_blocking(move || {
-        let refs: Vec<&Stylesheet> = sheets.iter().collect();
-        let styles = compute_styles(&document, &refs, &StyleContext { media });
+        let refs: Vec<&Stylesheet> = sheets_for_style.iter().collect();
+        let styles = compute_styles(&document, &refs, &StyleContext { media, ..Default::default() });
         (document, styles)
     })
     .await
@@ -322,7 +416,22 @@ pub async fn load_page(
         "page loaded"
     );
 
-    Ok(Page { url: final_url, base, images: ImageStore::default(), status, http_version, content_type, title, document, styles, stats })
+    Ok(Page {
+        url: final_url,
+        base,
+        images: Arc::new(ImageStore::default()),
+        sheets,
+        media,
+        scripts,
+        status,
+        http_version,
+        content_type,
+        title,
+        document: Arc::new(document),
+        styles: Arc::new(styles),
+        form: Arc::default(),
+        stats,
+    })
 }
 
 /// Loads a page on a private runtime, for the CLI and tests.

@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "JavaScript runtime (Boa) with DOM bindings, events, timers and fetch requests."
 
 [dependencies]
+boa_engine.workspace = true
+oxide-html.workspace = true
+oxide-css.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

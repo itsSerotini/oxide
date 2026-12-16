@@ -13,11 +13,11 @@ use oxide_css::style::{
 };
 use oxide_css::values::{LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba};
 use oxide_css::{ComputedStyle, Styles};
-use oxide_html::{Document, NodeId};
+use oxide_html::{Document, FormState};
 
 use crate::Rect;
 use crate::boxes::{self, BoxKind, InlineItem, LayoutBox, Replaced};
-use crate::display::{self, Background, BgImage, BorderPaint, DisplayList, Fragment, Item};
+use crate::display::{self, Background, BgImage, BorderPaint, DisplayList, Fragment, Hit, Item};
 use crate::text::{FontSpec, TextMeasurer};
 
 #[derive(Debug, Clone, Default)]
@@ -28,7 +28,8 @@ pub struct LayoutStats {
     pub paint_items: usize,
 }
 
-/// Lays out a styled document for a `viewport_w × viewport_h` viewport.
+/// Lays out a styled document for a `viewport_w × viewport_h` viewport, with no form
+/// state (default control values, nothing focused).
 pub fn layout_document(
     doc: &Document,
     styles: &Styles,
@@ -37,9 +38,23 @@ pub fn layout_document(
     m: &mut dyn TextMeasurer,
     sizes: boxes::ImageSizes<'_>,
 ) -> (DisplayList, LayoutStats) {
+    static NONE: std::sync::LazyLock<FormState> = std::sync::LazyLock::new(FormState::default);
+    layout_document_with(doc, styles, &NONE, viewport_w, viewport_h, m, sizes)
+}
+
+/// Lays out a styled document; `form` supplies typed values and the focused field's caret.
+pub fn layout_document_with(
+    doc: &Document,
+    styles: &Styles,
+    form: &FormState,
+    viewport_w: f32,
+    viewport_h: f32,
+    m: &mut dyn TextMeasurer,
+    sizes: boxes::ImageSizes<'_>,
+) -> (DisplayList, LayoutStats) {
     let mut stats = LayoutStats::default();
     let t = Instant::now();
-    let Some(root) = boxes::build(doc, styles, sizes) else {
+    let Some(root) = boxes::build(doc, styles, form, sizes) else {
         return (DisplayList { width: viewport_w, height: viewport_h, ..Default::default() }, stats);
     };
     stats.boxes = root.count();
@@ -49,6 +64,7 @@ pub fn layout_document(
     let mut ctx = Ctx {
         m,
         doc,
+        form,
         intrinsic: HashMap::new(),
         pieces: HashMap::new(),
         abs: Vec::new(),
@@ -230,6 +246,10 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
             radius,
         });
     }
+    if !matches!(s.outline_style, BorderStyle::None | BorderStyle::Hidden) && s.outline_width > 0.0 {
+        let c = s.resolve_color(s.outline_color);
+        f.outline = Some((BorderPaint { widths: [s.outline_width; 4], colors: [c; 4], radius }, s.outline_offset));
+    }
     f.visible = s.visibility == Visibility::Visible;
     f.opacity = s.opacity;
     if let Some(url) = &s.mask_image {
@@ -334,8 +354,8 @@ impl Bfc {
 
 #[derive(Debug, Clone)]
 enum Piece {
-    Word { text: String, w: f32, style: Arc<ComputedStyle>, link: Option<NodeId>, deco: (u8, Rgba) },
-    Space { w: f32, style: Arc<ComputedStyle>, link: Option<NodeId>, breakable: bool, deco: (u8, Rgba) },
+    Word { text: String, w: f32, style: Arc<ComputedStyle>, link: Hit, deco: (u8, Rgba) },
+    Space { w: f32, style: Arc<ComputedStyle>, link: Hit, breakable: bool, deco: (u8, Rgba) },
     Break,
     Atomic { idx: usize },
     Start { style: Arc<ComputedStyle>, w: f32 },
@@ -381,13 +401,14 @@ struct AbsFrame<'t> {
 struct Ctx<'t, 'm> {
     m: &'m mut dyn TextMeasurer,
     doc: &'t Document,
+    form: &'t FormState,
     intrinsic: HashMap<*const LayoutBox, (f32, f32)>,
     pieces: HashMap<*const LayoutBox, Rc<Vec<Piece>>>,
     abs: Vec<AbsFrame<'t>>,
 }
 
 /// A text run being accumulated on a line: (text, x, width, style, link, decoration).
-type Run = Option<(String, f32, f32, Arc<ComputedStyle>, Option<NodeId>, (u8, Rgba))>;
+type Run = Option<(String, f32, f32, Arc<ComputedStyle>, Hit, (u8, Rgba))>;
 
 fn atomic_box(items: &[InlineItem], idx: usize) -> &LayoutBox {
     match &items[idx] {
@@ -418,12 +439,14 @@ impl<'t> Ctx<'t, '_> {
         let pd = padding(s, cb_w);
         let mg = margins(s, cb_w);
         let mut frag = Fragment::new();
+        let mut clip_content = false;
         frag.node = b.node;
         frag.link = b.link;
 
         // Width.
         let replaced_size = match &b.kind {
             BoxKind::Replaced(Replaced::Image { width, height, .. }) => Some((*width, *height)),
+            BoxKind::Replaced(Replaced::Check { .. }) => Some((13.0, 13.0)),
             BoxKind::Replaced(Replaced::Control { text, width, .. }) => {
                 let font = FontSpec::from_style(s);
                 let tw = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };
@@ -489,6 +512,41 @@ impl<'t> Ctx<'t, '_> {
                     Replaced::Image { .. } if content_w >= 8.0 && h >= 8.0 => {
                         frag.items.push(Item::Placeholder { rect: Rect::new(off.0, off.1, content_w, h) });
                     }
+                    Replaced::Check { checked, radio } => {
+                        let size = content_w.min(h).max(8.0);
+                        let rect = Rect::new(off.0, off.1 + (h - size) / 2.0, size, size);
+                        let radius = if *radio { size / 2.0 } else { 2.5 };
+                        // Oxide's accent marks the checked state.
+                        let accent = Rgba::rgb(0xD96B43);
+                        let white = Rgba::rgb(0xffffff);
+                        if *checked {
+                            frag.items.push(Item::Rect { rect, color: accent, radius });
+                            if *radio {
+                                let d = size * 0.32;
+                                frag.items.push(Item::Rect { rect: Rect::new(rect.x + d, rect.y + d, size - 2.0 * d, size - 2.0 * d), color: white, radius: size });
+                            } else {
+                                let font = FontSpec { size: size * 0.85, line_height: size, weight: 700, italic: false, ..FontSpec::from_style(s) };
+                                let tw = self.m.width("✓", &font);
+                                frag.items.push(Item::Text {
+                                    x: rect.x + (size - tw) / 2.0,
+                                    y: rect.y,
+                                    width: tw,
+                                    text: "✓".into(),
+                                    baseline: self.m.baseline(&font),
+                                    font,
+                                    color: white,
+                                    decoration: 0,
+                                    decoration_color: white,
+                                    link: Hit { link: b.link, node: b.node },
+                                });
+                            }
+                        } else {
+                            let gray = Rgba::rgb(0x767676);
+                            frag.items.push(Item::Rect { rect, color: white, radius });
+                            frag.items.push(Item::Border { rect, paint: BorderPaint { widths: [1.0; 4], colors: [gray; 4], radius } });
+                        }
+                        frag.baseline = Some(rect.bottom() - 2.0);
+                    }
                     Replaced::Control { text, placeholder, .. } => {
                         let font = FontSpec::from_style(s);
                         let base = self.m.baseline(&font);
@@ -497,9 +555,27 @@ impl<'t> Ctx<'t, '_> {
                             color.a /= 2;
                         }
                         let tw = self.m.width(text, &font);
+                        let ty = off.1 + (h - font.line_height) / 2.0;
+                        // The focused field draws a caret and scrolls to keep it visible.
+                        let mut shift = 0.0;
+                        if let Some(caret) = b.node.and_then(|n| self.form.caret_in(n)) {
+                            let prefix: String = if *placeholder { String::new() } else { text.chars().take(caret).collect() };
+                            let cx = self.m.width(&prefix, &font);
+                            shift = (cx - content_w + 1.0).max(0.0);
+                            let mut caret_color = s.color;
+                            caret_color.a = caret_color.a.max(200);
+                            frag.items.push(Item::Rect {
+                                rect: Rect::new((off.0 + cx - shift).round(), ty, 1.0, font.line_height),
+                                color: caret_color,
+                                radius: 0.0,
+                            });
+                        }
+                        if shift > 0.0 || tw > content_w {
+                            clip_content = true;
+                        }
                         frag.items.push(Item::Text {
-                            x: off.0,
-                            y: off.1 + (h - font.line_height) / 2.0,
+                            x: off.0 - shift,
+                            y: ty,
                             width: tw.min(content_w),
                             text: text.clone(),
                             font,
@@ -507,7 +583,7 @@ impl<'t> Ctx<'t, '_> {
                             baseline: base,
                             decoration: 0,
                             decoration_color: color,
-                            link: None,
+                            link: Hit { link: b.link, node: b.node },
                         });
                         frag.baseline = Some(off.1 + (h - s.line_height_px()) / 2.0 + base);
                     }
@@ -532,7 +608,7 @@ impl<'t> Ctx<'t, '_> {
         frag.rect.h = h + bd.v() + pd.v();
         box_paint(&mut frag, s, bb_w);
 
-        if s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible {
+        if clip_content || s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible {
             frag.clip = Some(Rect::new(bd.l, bd.t, bb_w - bd.h(), frag.rect.h - bd.v()));
         }
         if s.display == Display::ListItem {
@@ -813,7 +889,7 @@ impl<'t> Ctx<'t, '_> {
             baseline: base,
             decoration: 0,
             decoration_color: s.color,
-            link: None,
+            link: Hit { link: None, node: b.node },
         });
     }
 
@@ -1603,6 +1679,7 @@ impl<'t> Ctx<'t, '_> {
         } else {
             let (mn, mx) = match &b.kind {
                 BoxKind::Replaced(Replaced::Image { width, .. }) => (*width, *width),
+                BoxKind::Replaced(Replaced::Check { .. }) => (13.0, 13.0),
                 BoxKind::Replaced(Replaced::Control { text, width, .. }) => {
                     let font = FontSpec::from_style(s);
                     let w = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };
@@ -1752,6 +1829,49 @@ mod tests {
     use crate::display::PaintItem;
     use crate::text::FixedMeasurer;
     use oxide_css::{StyleContext, compute_styles, parse_stylesheet};
+    use oxide_html::NodeId;
+
+    #[test]
+    fn hit_testing_resolves_text_to_its_inline_element() {
+        let doc = oxide_html::parse("<body style='margin:0;font-size:10px;line-height:20px'><p style='margin:0'>aa <span id=s>bb</span></p></body>");
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let span = doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| &*e.name == "span")).unwrap();
+        let p = doc.find_element("p").unwrap();
+        // "aa " is 15px wide at 5px per char; "bb" follows.
+        assert_eq!(d.hit_at(17.0, 5.0), Some(span));
+        assert_eq!(d.hit_at(5.0, 5.0), Some(p));
+        assert_eq!(d.hit_at(300.0, 5.0), Some(p), "the block itself is hit outside the text");
+    }
+
+    #[test]
+    fn typed_values_caret_and_focus_ring() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0;font-size:10px'><input id=q value=default style='font-size:10px;padding:0;border:0'><input id=p type=password style='font-size:10px'></body>",
+        );
+        let id = |s: &str| doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(s))).unwrap();
+        let (q, p) = (id("q"), id("p"));
+        let mut form = FormState::default();
+        form.values.insert(q, "hello".into());
+        form.values.insert(p, "pw".into());
+        form.focus = Some(q);
+        form.caret = 2;
+        let state = oxide_css::ElementState { focus: Some(q), ..Default::default() };
+        let styles = compute_styles(&doc, &[], &StyleContext { state, ..Default::default() });
+        let d = layout_document_with(&doc, &styles, &form, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let t = texts(&d);
+        assert_eq!(t[0].0, "hello", "the typed value replaces the default");
+        assert_eq!(t[1].0, "••", "password values are masked");
+        // The caret: a 1px rect two 5px chars after the text start.
+        let caret = d.items.iter().find_map(|i| match i {
+            PaintItem::Rect { rect, .. } if rect.w == 1.0 => Some(*rect),
+            _ => None,
+        });
+        assert_eq!(caret.map(|r| r.x - t[0].1), Some(10.0));
+        // :focus-visible draws the UA focus ring (a text field focused by click counts).
+        let ring = d.items.iter().any(|i| matches!(i, PaintItem::Border { paint, .. } if paint.widths == [2.0; 4] && paint.colors[0] == Rgba::rgb(0xD96B43)));
+        assert!(ring, "focus ring drawn");
+    }
 
     fn lay(html: &str, css: &str, w: f32) -> DisplayList {
         let doc = oxide_html::parse(html);

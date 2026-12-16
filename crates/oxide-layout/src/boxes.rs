@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use oxide_css::style::{Display, Float, Position};
 use oxide_css::{ComputedStyle, Styles};
-use oxide_html::{Document, NodeData, NodeId};
+use oxide_html::{Document, FormState, NodeData, NodeId};
+
+use crate::display::Hit;
 
 #[derive(Debug)]
 pub enum Replaced {
@@ -12,11 +14,13 @@ pub enum Replaced {
     Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, is_img: bool },
     /// Form controls showing a line of text.
     Control { text: String, placeholder: bool, width: f32 },
+    /// A checkbox or radio button (13×13), drawn natively.
+    Check { checked: bool, radio: bool },
 }
 
 #[derive(Debug)]
 pub enum InlineItem {
-    Text { text: String, style: Arc<ComputedStyle>, link: Option<NodeId> },
+    Text { text: String, style: Arc<ComputedStyle>, link: Hit },
     /// Start of an inline element (its left padding/border/margin, background span).
     Start { style: Arc<ComputedStyle>, node: NodeId },
     End { style: Arc<ComputedStyle>, node: NodeId },
@@ -80,12 +84,13 @@ struct Builder<'a> {
     doc: &'a Document,
     styles: &'a Styles,
     sizes: ImageSizes<'a>,
+    form: &'a FormState,
 }
 
 /// Builds the box tree for the document element. `None` if it renders nothing.
-pub fn build(doc: &Document, styles: &Styles, sizes: ImageSizes<'_>) -> Option<LayoutBox> {
+pub fn build(doc: &Document, styles: &Styles, form: &FormState, sizes: ImageSizes<'_>) -> Option<LayoutBox> {
     let root = doc.document_element()?;
-    let b = Builder { doc, styles, sizes };
+    let b = Builder { doc, styles, sizes, form };
     b.element(root, None)
 }
 
@@ -195,17 +200,14 @@ impl<'a> Builder<'a> {
             "input" => {
                 let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
                 match ty.as_str() {
-                    "checkbox" | "radio" => Replaced::Image { width: 13.0, height: 13.0, intrinsic: None, node: n, is_img: false },
+                    "checkbox" | "radio" => Replaced::Check { checked: e.attr("checked").is_some(), radio: ty == "radio" },
                     "submit" | "button" | "reset" => Replaced::Control {
                         text: e.attr("value").unwrap_or(if ty == "reset" { "Reset" } else { "Submit" }).to_string(),
                         placeholder: false,
                         width: 0.0,
                     },
                     _ => {
-                        let (text, placeholder) = match e.attr("value").filter(|v| !v.is_empty()) {
-                            Some(v) => (v.to_string(), false),
-                            None => (e.attr("placeholder").unwrap_or("").to_string(), true),
-                        };
+                        let (text, placeholder) = self.field_text(n);
                         let cols = e.attr("size").and_then(|s| s.parse::<f32>().ok()).unwrap_or(20.0);
                         Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55 }
                     }
@@ -213,8 +215,8 @@ impl<'a> Builder<'a> {
             }
             "textarea" => {
                 let cols = e.attr("cols").and_then(|s| s.parse::<f32>().ok()).unwrap_or(20.0);
-                let text = self.doc.text_content(n);
-                Replaced::Control { text, placeholder: false, width: cols * style.font_size * 0.55 }
+                let (text, placeholder) = self.field_text(n);
+                Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55 }
             }
             "select" => {
                 let first = self
@@ -229,13 +231,27 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// What a text field shows: its value (masked for passwords), else its placeholder.
+    fn field_text(&self, n: NodeId) -> (String, bool) {
+        let value = self.form.value(self.doc, n);
+        if value.is_empty() {
+            let ph = self.doc.element(n).and_then(|e| e.attr("placeholder")).unwrap_or("");
+            return (ph.to_string(), true);
+        }
+        if oxide_html::form::is_password(self.doc, n) {
+            return (oxide_html::form::mask(&value), false);
+        }
+        // Single-line rendering for now: textarea line breaks become spaces.
+        (value.replace(['\n', '\r'], " "), false)
+    }
+
     fn children(&self, n: NodeId, style: &Arc<ComputedStyle>, link: Option<NodeId>) -> Vec<Child> {
         let mut out = Vec::new();
         if let Some(ps) = self.styles.before(n) {
             self.pseudo(n, ps, link, &mut out);
         }
         for c in self.doc.children(n) {
-            self.child(c, style, link, &mut out);
+            self.child(n, c, style, link, &mut out);
         }
         if let Some(ps) = self.styles.after(n) {
             self.pseudo(n, ps, link, &mut out);
@@ -246,7 +262,7 @@ impl<'a> Builder<'a> {
     /// A `::before`/`::after` box with its generated text.
     fn pseudo(&self, n: NodeId, ps: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {
         let text = ps.content.as_deref().unwrap_or("").to_string();
-        let text_item = |text: String| InlineItem::Text { text, style: ps.clone(), link };
+        let text_item = |text: String| InlineItem::Text { text, style: ps.clone(), link: Hit { link, node: Some(n) } };
         match ps.display {
             Display::Inline => {
                 out.push(Child::Inline(InlineItem::Start { style: ps.clone(), node: n }));
@@ -267,10 +283,10 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn child(&self, c: NodeId, parent_style: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {
+    fn child(&self, parent: NodeId, c: NodeId, parent_style: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {
         match &self.doc.node(c).data {
             NodeData::Text(t) => {
-                out.push(Child::Inline(InlineItem::Text { text: t.clone(), style: parent_style.clone(), link }));
+                out.push(Child::Inline(InlineItem::Text { text: t.clone(), style: parent_style.clone(), link: Hit { link, node: Some(parent) } }));
             }
             NodeData::Element(e) => {
                 let Some(style) = self.style(c) else { return };
@@ -279,7 +295,7 @@ impl<'a> Builder<'a> {
                     Display::None => {}
                     Display::Contents => {
                         for gc in self.doc.children(c) {
-                            self.child(gc, &style, elink, out);
+                            self.child(c, gc, &style, elink, out);
                         }
                     }
                     _ if &*e.name == "br" => out.push(Child::Inline(InlineItem::Break { style })),
@@ -396,7 +412,7 @@ mod tests {
         let doc = oxide_html::parse(html);
         let sheet = parse_stylesheet(css);
         let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
-        build(&doc, &styles, &|_| None).unwrap()
+        build(&doc, &styles, &FormState::default(), &|_| None).unwrap()
     }
 
     fn body(root: &LayoutBox) -> &LayoutBox {

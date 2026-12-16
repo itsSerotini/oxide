@@ -1,0 +1,345 @@
+//! User input: pointer, focus and keyboard. The runtime updates element state
+//! (`:hover`, `:active`, `:focus`), dispatches DOM events through the prelude, and runs
+//! default actions (text editing, focus traversal, activation) when nobody cancels them.
+
+use boa_engine::{JsString, JsValue};
+use oxide_html::{Document, FormState, NodeId, form};
+
+use crate::Runtime;
+use crate::natives::{self, with};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+/// A key event as the UI saw it, in DOM terms.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyInput {
+    /// `KeyboardEvent.key`: `"a"`, `"Enter"`, `"ArrowLeft"`…
+    pub key: String,
+    /// `KeyboardEvent.code`: `"KeyA"`, `"Enter"`…
+    pub code: String,
+    /// The text this key produces, if any (layout- and modifier-aware).
+    pub text: Option<String>,
+    pub mods: Modifiers,
+    pub repeat: bool,
+}
+
+impl KeyInput {
+    /// Text to insert into a field: printable, and not a shortcut (AltGr, reported as
+    /// Ctrl+Alt on Windows, still types).
+    fn insertable(&self) -> Option<&str> {
+        let t = self.text.as_deref()?;
+        let shortcut = (self.mods.ctrl && !self.mods.alt) || self.mods.meta;
+        (!t.is_empty() && !shortcut && !t.chars().any(char::is_control)).then_some(t)
+    }
+}
+
+fn id(n: Option<NodeId>) -> JsValue {
+    n.map_or(JsValue::null(), |n| JsValue::from(n.0 as f64))
+}
+
+fn js_str(s: &str) -> JsValue {
+    JsValue::from(JsString::from(s))
+}
+
+fn tag_and_type(doc: &Document, n: NodeId) -> (String, String) {
+    doc.element(n).map_or_else(Default::default, |e| {
+        (e.name.to_string(), e.attr("type").unwrap_or(if &*e.name == "button" { "submit" } else { "text" }).to_ascii_lowercase())
+    })
+}
+
+/// Start of the word before `i` (for Ctrl+Backspace / Ctrl+Left).
+fn word_start(chars: &[char], mut i: usize) -> usize {
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+/// End of the word after `i` (for Ctrl+Delete / Ctrl+Right).
+fn word_end(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    while i < chars.len() && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+impl Runtime {
+    /// Calls a prelude entry point and returns its result.
+    fn call_value(&mut self, name: &str, args: &[JsValue]) -> JsValue {
+        let f = self.ctx.global_object().get(JsString::from(name), &mut self.ctx).unwrap_or_default();
+        let out = match f.as_callable() {
+            Some(f) => match f.call(&JsValue::undefined(), args, &mut self.ctx) {
+                Ok(v) => v,
+                Err(e) => {
+                    natives::with(|st| st.console.push((crate::LogLevel::Error, format!("Uncaught {e}"))));
+                    JsValue::undefined()
+                }
+            },
+            None => JsValue::undefined(),
+        };
+        if let Err(e) = self.ctx.run_jobs() {
+            natives::with(|st| st.console.push((crate::LogLevel::Error, format!("Uncaught (in promise) {e}"))));
+        }
+        out
+    }
+
+    /// The pointer moved onto `node` (`None`: off the page). Updates `:hover` and fires
+    /// `mouseover`/`mouseout`/`mouseenter`/`mouseleave` when the element changes.
+    pub fn pointer_move(&mut self, node: Option<NodeId>) {
+        let old = with(|st| st.estate.hover);
+        if old == node {
+            return;
+        }
+        with(|st| {
+            st.estate.hover = node;
+            st.interaction_dirty = true;
+        });
+        self.call_value("__oxide_hover", &[id(old), id(node)]);
+    }
+
+    /// A button was pressed over `node`. The primary button sets `:active` and moves
+    /// focus to the nearest focusable ancestor (or clears it) unless `mousedown` is
+    /// cancelled.
+    pub fn pointer_down(&mut self, node: Option<NodeId>, button: u16) {
+        if button == 0 {
+            with(|st| {
+                st.estate.active = node;
+                st.interaction_dirty = true;
+            });
+        }
+        let proceed = match node {
+            Some(n) => self.call_value("__oxide_pointer", &[js_str("down"), id(Some(n)), JsValue::from(button)]).to_boolean(),
+            None => true,
+        };
+        if proceed && button == 0 {
+            let target = with(|st| {
+                node.and_then(|n| std::iter::once(n).chain(st.doc.ancestors(n)).find(|&a| form::is_focusable(&st.doc, a)))
+            });
+            // Clicking the focused field keeps its caret.
+            if target.is_none() || target != with(|st| st.form.focus) {
+                self.focus(target, false);
+            }
+        }
+    }
+
+    pub fn pointer_up(&mut self, node: Option<NodeId>, button: u16) {
+        if button == 0 {
+            with(|st| {
+                st.estate.active = None;
+                st.interaction_dirty = true;
+            });
+        }
+        if let Some(n) = node {
+            self.call_value("__oxide_pointer", &[js_str("up"), id(Some(n)), JsValue::from(button)]);
+        }
+    }
+
+    /// A click (press and release on the same element): `click` plus its default action.
+    pub fn click(&mut self, node: NodeId) {
+        self.call_value("__oxide_click", &[id(Some(node))]);
+    }
+
+    /// Moves focus with `blur`/`focus` events. `visible` marks keyboard focus
+    /// (`:focus-visible`).
+    pub fn focus(&mut self, node: Option<NodeId>, visible: bool) {
+        self.call_value("__oxide_focus", &[id(node), JsValue::from(visible)]);
+    }
+
+    /// Tab / Shift+Tab: the next focusable element in tree order, wrapping around.
+    pub fn focus_next(&mut self, reverse: bool) {
+        let next = with(|st| {
+            let doc = &st.doc;
+            let all: Vec<NodeId> = doc
+                .descendants(Document::ROOT)
+                .filter(|&n| {
+                    form::is_focusable(doc, n)
+                        && !doc.element(n).and_then(|e| e.attr("tabindex")).and_then(|t| t.trim().parse::<i32>().ok()).is_some_and(|t| t < 0)
+                })
+                .collect();
+            if all.is_empty() {
+                return None;
+            }
+            let pos = st.form.focus.and_then(|f| all.iter().position(|&n| n == f));
+            Some(match (pos, reverse) {
+                (None, false) => all[0],
+                (None, true) => all[all.len() - 1],
+                (Some(i), false) => all[(i + 1) % all.len()],
+                (Some(i), true) => all[(i + all.len() - 1) % all.len()],
+            })
+        });
+        if next.is_some() {
+            self.focus(next, true);
+        }
+    }
+
+    fn dispatch_key(&mut self, kind: &str, k: &KeyInput) -> bool {
+        let target = with(|st| st.form.focus.filter(|&f| st.doc.is_connected(f)).or_else(|| st.doc.find_element("body")));
+        let m = k.mods;
+        self.call_value(
+            "__oxide_key",
+            &[
+                js_str(kind),
+                id(target),
+                js_str(&k.key),
+                js_str(&k.code),
+                JsValue::from(m.shift),
+                JsValue::from(m.ctrl),
+                JsValue::from(m.alt),
+                JsValue::from(m.meta),
+                JsValue::from(k.repeat),
+            ],
+        )
+        .to_boolean()
+    }
+
+    /// A key was pressed: `keydown`, then (unless cancelled) the default action —
+    /// editing the focused field, Tab navigation, or activating a focused control.
+    pub fn key_down(&mut self, k: &KeyInput) {
+        if !self.dispatch_key("keydown", k) {
+            return;
+        }
+        if k.key == "Tab" && !k.mods.ctrl && !k.mods.alt && !k.mods.meta {
+            self.focus_next(k.mods.shift);
+            return;
+        }
+        let focus = with(|st| st.form.focus.filter(|&f| st.doc.is_connected(f)));
+        if let Some(f) = focus.filter(|&f| with(|st| form::is_text_field(&st.doc, f))) {
+            self.edit(f, k);
+            return;
+        }
+        if k.insertable().is_some() && !self.dispatch_key("keypress", k) {
+            return;
+        }
+        let Some(f) = focus else { return };
+        let (tag, ty) = with(|st| tag_and_type(&st.doc, f));
+        let activates = match k.key.as_str() {
+            "Enter" => tag == "a" || tag == "area" || tag == "summary" || (tag == "button") || (tag == "input" && matches!(ty.as_str(), "submit" | "button" | "reset" | "image")),
+            " " => tag == "button" || tag == "summary" || (tag == "input" && matches!(ty.as_str(), "checkbox" | "radio" | "submit" | "button" | "reset")),
+            _ => false,
+        };
+        if activates {
+            self.click(f);
+        }
+    }
+
+    pub fn key_up(&mut self, k: &KeyInput) {
+        self.dispatch_key("keyup", k);
+    }
+
+    /// Inserts text at the caret of the focused field (typing, paste).
+    pub fn insert_text(&mut self, text: &str) {
+        let Some(f) = with(|st| st.form.focus.filter(|&f| form::is_text_field(&st.doc, f))) else { return };
+        self.apply_edit(f, |chars, caret| {
+            let ins: Vec<char> = text.chars().collect();
+            chars.splice(caret..caret, ins.iter().copied());
+            Some(("insertText", Some(text.to_string()), caret + ins.len()))
+        });
+    }
+
+    fn edit(&mut self, f: NodeId, k: &KeyInput) {
+        let word = k.mods.ctrl || k.mods.alt;
+        let textarea = with(|st| st.doc.element(f).is_some_and(|e| &*e.name == "textarea"));
+        match k.key.as_str() {
+            "Backspace" => self.apply_edit(f, |chars, c| {
+                (c > 0).then(|| {
+                    let start = if word { word_start(chars, c) } else { c - 1 };
+                    chars.drain(start..c);
+                    ("deleteContentBackward", None, start)
+                })
+            }),
+            "Delete" => self.apply_edit(f, |chars, c| {
+                (c < chars.len()).then(|| {
+                    let end = if word { word_end(chars, c) } else { c + 1 };
+                    chars.drain(c..end);
+                    ("deleteContentForward", None, c)
+                })
+            }),
+            "ArrowLeft" | "ArrowRight" | "Home" | "End" | "ArrowUp" | "ArrowDown" => {
+                with(|st| {
+                    let chars: Vec<char> = st.value(f).chars().collect();
+                    let c = st.form.caret.min(chars.len());
+                    st.form.caret = match k.key.as_str() {
+                        "ArrowLeft" if word => word_start(&chars, c),
+                        "ArrowLeft" => c.saturating_sub(1),
+                        "ArrowRight" if word => word_end(&chars, c),
+                        "ArrowRight" => (c + 1).min(chars.len()),
+                        "Home" | "ArrowUp" => 0,
+                        _ => chars.len(),
+                    };
+                    st.interaction_dirty = true;
+                });
+            }
+            "Enter" if textarea => self.insert_text("\n"),
+            "Enter" => {
+                self.call_value("__oxide_implicitSubmit", &[id(Some(f))]);
+            }
+            _ => {
+                if let Some(t) = k.insertable().map(str::to_string)
+                    && self.dispatch_key("keypress", k)
+                {
+                    self.insert_text(&t);
+                }
+            }
+        }
+    }
+
+    /// Applies an edit to the focused field's chars and caret; on change, stores the new
+    /// value and fires `input`. `maxlength` caps insertions.
+    fn apply_edit(&mut self, f: NodeId, op: impl FnOnce(&mut Vec<char>, usize) -> Option<(&'static str, Option<String>, usize)>) {
+        let changed = with(|st| {
+            let old = st.value(f);
+            let mut chars: Vec<char> = old.chars().collect();
+            let caret = st.form.caret.min(chars.len());
+            let (kind, data, mut new_caret) = op(&mut chars, caret)?;
+            if kind == "insertText"
+                && let Some(max) = st.doc.element(f).and_then(|e| e.attr("maxlength")).and_then(|m| m.trim().parse::<usize>().ok())
+                && chars.len() > max
+                && chars.len() > old.chars().count()
+            {
+                // Keep what fits.
+                let over = chars.len() - max.max(old.chars().count());
+                let start = new_caret - over;
+                chars.drain(start..new_caret);
+                new_caret = start;
+            }
+            let value: String = chars.into_iter().collect();
+            if value == old {
+                return None;
+            }
+            st.form.values.insert(f, value);
+            st.form.caret = new_caret;
+            st.interaction_dirty = true;
+            Some((kind, data))
+        });
+        if let Some((kind, data)) = changed {
+            let data = data.map_or(JsValue::null(), |d| js_str(&d));
+            self.call_value("__oxide_input", &[id(Some(f)), js_str(kind), data]);
+        }
+    }
+
+    /// Element state for styling (`:hover`, `:active`, `:focus`…).
+    pub fn element_state(&self) -> oxide_css::ElementState {
+        with(|st| st.estate)
+    }
+
+    pub fn form_state(&self) -> FormState {
+        with(|st| st.form.clone())
+    }
+
+    /// Whether element state or form values changed since the last call.
+    pub fn take_interaction_dirty(&mut self) -> bool {
+        with(|st| std::mem::take(&mut st.interaction_dirty))
+    }
+}

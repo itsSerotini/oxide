@@ -80,6 +80,24 @@ pub struct Response {
 }
 
 impl Response {
+    /// A response that didn't come from the network (`data:` URLs, internal pages).
+    pub fn synthetic(url: Url, content_type: &str, body: Vec<u8>) -> Self {
+        let mut headers = HeaderMap::new();
+        if let Ok(v) = http::HeaderValue::from_str(content_type) {
+            headers.insert(header::CONTENT_TYPE, v);
+        }
+        Response {
+            url,
+            status: StatusCode::OK,
+            headers,
+            body: Bytes::from(body),
+            from_cache: false,
+            redirects: 0,
+            version: http::Version::HTTP_11,
+            elapsed: Duration::ZERO,
+        }
+    }
+
     pub fn content_type(&self) -> Option<&str> {
         self.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
     }

@@ -10,13 +10,13 @@ use oxide_core::page::Page;
 use oxide_core::TabId;
 use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_core::image::{DecodedImage, img_source};
-use oxide_css::style::BgSize;
+use oxide_css::style::{BgSize, Cursor};
 use oxide_gfx::ImageDraw;
 use oxide_html::NodeId;
 use oxide_layout::display::BgImage;
 use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, TextMeasurer};
 
-use crate::shell::Action;
+use crate::shell::{Action, PageEvent};
 use crate::ui::{Align, CursorKind, Ui, id};
 
 /// Bridges layout's measurement API to the GPU text system, so pages are measured
@@ -102,7 +102,7 @@ pub fn layout_for(cache: &mut HashMap<TabId, CachedLayout>, tab: TabId, page: &A
     let t = Instant::now();
     let mut m = PageMeasurer::new(text);
     let sizes = |n: NodeId| node_image(page, n).map(|i| (i.width, i.height));
-    let (list, stats) = oxide_layout::layout_document(&page.document, &page.styles, width, height, &mut m, &sizes);
+    let (list, stats) = oxide_layout::layout_document_with(&page.document, &page.styles, &page.form, width, height, &mut m, &sizes);
     let time = t.elapsed();
     tracing::info!(
         url = %page.url,
@@ -224,15 +224,39 @@ pub fn paint(
         .mouse
         .filter(|m| frame.contains(*m) && resp.hovered)
         .and_then(|m| list.link_at(m.x - frame.x, m.y - frame.y + scroll));
+    let mut link_url = None;
     if let Some(node) = hovered_link {
         ui.cursor = CursorKind::Pointer;
         let href = page.document.element(node).and_then(|e| e.attr("href")).unwrap_or("");
         if let Ok(url) = page.url.join(href.trim()) {
             status_pill(ui, frame, url.as_str());
-            if resp.clicked {
-                actions.push(Action::Navigate { tab, url: url.to_string(), new_tab: ui.input.modifier_new_tab });
-            }
+            link_url = Some(url.to_string());
         }
+    }
+    // The element under the pointer drives :hover, the cursor and DOM pointer events.
+    let pointer = ui.input.mouse.filter(|m| frame.contains(*m) && resp.hovered).map(|m| list.hit_at(m.x - frame.x, m.y - frame.y + scroll));
+    if let Some(node) = pointer {
+        actions.push(Action::PageInput { tab, event: PageEvent::Hover(node) });
+        if resp.press_started {
+            actions.push(Action::PageInput { tab, event: PageEvent::Down(node) });
+        }
+        if ui.input.released {
+            actions.push(Action::PageInput { tab, event: PageEvent::Up(node) });
+        }
+        match node.and_then(|n| page.styles.get(n)).map(|s| s.cursor) {
+            Some(Cursor::Pointer) => ui.cursor = CursorKind::Pointer,
+            Some(Cursor::Text) => ui.cursor = CursorKind::Text,
+            Some(Cursor::EwResize | Cursor::ColResize) => ui.cursor = CursorKind::ResizeEw,
+            Some(Cursor::Default) if hovered_link.is_none() => ui.cursor = CursorKind::Default,
+            _ => {}
+        }
+    }
+    // Clicks go to the element under the pointer; scripts get the first say.
+    if resp.clicked
+        && let Some(m) = ui.input.mouse
+    {
+        let target = list.hit_at(m.x - frame.x, m.y - frame.y + scroll);
+        actions.push(Action::PageClick { tab, node: target, link: link_url, new_tab: ui.input.modifier_new_tab });
     }
     list.height
 }

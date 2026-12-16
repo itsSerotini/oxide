@@ -16,4 +16,5 @@ pub mod tokenizer;
 pub mod values;
 
 pub use parser::{Declaration, Rule, Stylesheet, parse_stylesheet};
-pub use style::{ComputedStyle, Origin, StyleContext, Styles, compute_styles};
+pub use selector::ElementState;
+pub use style::{ComputedStyle, Origin, StyleContext, Styles, compute_styles, restyle_for_state, restyle_subtrees};

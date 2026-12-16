@@ -1,0 +1,324 @@
+use std::time::{Duration, Instant};
+
+use oxide_html::{Document, NodeId};
+use url::Url;
+
+use crate::{FetchResponse, HostRequest, LogLevel, Runtime, ScriptEngine};
+
+fn rt(html: &str) -> Runtime {
+    Runtime::new(oxide_html::parse(html), Url::parse("https://example.test/dir/page.html").unwrap(), (1024.0, 768.0))
+}
+
+fn body_html(r: &Runtime) -> String {
+    r.with_document(|d| {
+        let b = d.find_element("body").unwrap();
+        d.serialize(b, false)
+    })
+}
+
+fn find(r: &Runtime, id: &str) -> NodeId {
+    r.with_document(|d: &Document| {
+        d.descendants(Document::ROOT).find(|&n| d.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap()
+    })
+}
+
+fn errors(r: &mut Runtime) -> Vec<String> {
+    r.take_console().into_iter().filter(|(l, _)| *l == LogLevel::Error).map(|(_, m)| m).collect()
+}
+
+#[test]
+fn dom_building_and_queries() {
+    let mut r = rt("<body><ul id=list><li class=a>one</li></ul></body>");
+    r.run_script(
+        None,
+        r#"
+        const ul = document.getElementById('list');
+        const li = document.createElement('LI');
+        li.textContent = 'two';
+        li.classList.add('b', 'c');
+        li.classList.remove('c');
+        ul.appendChild(li);
+        ul.insertBefore(document.createTextNode('!'), ul.firstChild);
+        document.querySelector('li.a').setAttribute('data-x', '1');
+        document.title = 'Changed';
+        window.__count = document.querySelectorAll('li').length;
+        "#,
+        "test",
+    );
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+    assert!(r.take_dirty());
+    assert_eq!(
+        body_html(&r),
+        r#"<ul id="list">!<li class="a" data-x="1">one</li><li class="b">two</li></ul>"#
+    );
+    assert_eq!(r.eval("String(__count) + document.title").unwrap(), "2Changed");
+    assert_eq!(r.eval("document.querySelector('li') === document.querySelectorAll('li')[0]").unwrap(), "true");
+}
+
+#[test]
+fn inner_html_style_and_dataset() {
+    let mut r = rt("<body><div id=d></div></body>");
+    r.run_script(
+        None,
+        "const d = document.getElementById('d');
+         d.innerHTML = '<p>a</p><p>b</p>';
+         d.style.backgroundColor = 'red';
+         d.dataset.fooBar = 'baz';",
+        "t",
+    );
+    assert_eq!(body_html(&r), r#"<div id="d" style="background-color: red" data-foo-bar="baz"><p>a</p><p>b</p></div>"#);
+    assert_eq!(r.eval("d.children.length + ':' + d.style.backgroundColor + ':' + d.dataset.fooBar").unwrap(), "2:red:baz");
+}
+
+#[test]
+fn events_bubble_and_inline_handlers_cancel_navigation() {
+    let mut r = rt(r#"<body><div id=outer><a id=l href="/next">go</a><a id=n href="/x" onclick="return false">no</a></div></body>"#);
+    r.run_script(
+        None,
+        "window.log = [];
+         document.getElementById('outer').addEventListener('click', e => log.push('bubble:' + e.target.id));
+         document.addEventListener('click', e => log.push('capture'), true);",
+        "t",
+    );
+    let link = find(&r, "l");
+    r.dispatch_click(link);
+    assert_eq!(r.eval("log.join(',')").unwrap(), "capture,bubble:l");
+    assert_eq!(r.take_requests(), vec![HostRequest::Navigate("https://example.test/next".into())]);
+    // An inline handler returning false prevents the default action.
+    let no = find(&r, "n");
+    r.dispatch_click(no);
+    assert!(r.take_requests().is_empty());
+}
+
+#[test]
+fn timers_run_in_order_and_can_be_cleared() {
+    let mut r = rt("<body></body>");
+    r.run_script(
+        None,
+        "window.out = [];
+         setTimeout(() => out.push('b'), 20);
+         setTimeout(() => out.push('a'), 10);
+         const c = setTimeout(() => out.push('never'), 5);
+         clearTimeout(c);
+         let n = 0; const iv = setInterval(() => { if (++n === 2) clearInterval(iv); out.push('i' + n); }, 1);",
+        "t",
+    );
+    assert!(r.next_deadline().is_some());
+    let mut t = Instant::now();
+    for _ in 0..5 {
+        t += Duration::from_millis(30);
+        r.run_timers(t);
+    }
+    assert_eq!(r.eval("out.join(',')").unwrap(), "i1,a,b,i2");
+}
+
+#[test]
+fn promises_and_fetch_round_trip() {
+    let mut r = rt("<body></body>");
+    r.run_script(
+        None,
+        "Promise.resolve().then(() => document.title = 'micro');
+         fetch('/api').then(r => r.json()).then(j => { document.title = j.msg + r_status; });
+         var r_status = '';",
+        "t",
+    );
+    assert_eq!(r.eval("document.title").unwrap(), "micro");
+    let reqs = r.take_requests();
+    let HostRequest::Fetch { id, url, method, .. } = &reqs[0] else { panic!("{reqs:?}") };
+    assert_eq!((url.as_str(), method.as_str()), ("https://example.test/api", "GET"));
+    r.complete_fetch(*id, Ok(FetchResponse { status: 200, body: r#"{"msg":"hi"}"#.into(), ..Default::default() }));
+    assert_eq!(r.eval("document.title").unwrap(), "hi");
+}
+
+#[test]
+fn scratch_documents_never_touch_the_page() {
+    let mut r = rt("<body><main id=m>content</main></body>");
+    r.run_script(
+        None,
+        "const d = document.implementation.createHTMLDocument('');
+         d.body.innerHTML = '<form></form><form></form>';
+         window.n = d.body.children.length + ':' + d.querySelectorAll('form').length;
+         const p = new DOMParser().parseFromString('<p id=x>hi</p>', 'text/html');
+         window.t = p.getElementById('x').textContent;",
+        "t",
+    );
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+    assert_eq!(r.eval("n + '|' + t").unwrap(), "2:2|hi");
+    assert_eq!(body_html(&r), r#"<main id="m">content</main>"#);
+}
+
+#[test]
+fn errors_are_isolated_per_script() {
+    let mut r = rt("<body></body>");
+    r.run_script(None, "throw new Error('boom')", "a.js");
+    r.run_script(None, "document.title = 'still runs'", "b.js");
+    let errs = errors(&mut r);
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].contains("boom") && errs[0].contains("a.js"), "{errs:?}");
+    assert_eq!(r.eval("document.title").unwrap(), "still runs");
+}
+
+#[test]
+fn dynamic_scripts_are_requested_once_and_fire_load() {
+    let mut r = rt("<body></body>");
+    r.run_script(
+        None,
+        "const s = document.createElement('script');
+         s.src = 'lib.js';
+         s.onload = () => { document.title = 'loaded ' + window.LIB; };
+         document.head.appendChild(s);
+         document.body.appendChild(s);",
+        "t",
+    );
+    let reqs = r.take_requests();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    let HostRequest::LoadScript { node, url } = &reqs[0] else { panic!() };
+    assert_eq!(url, "https://example.test/dir/lib.js");
+    r.run_loaded_script(*node, Ok("window.LIB = 42".into()), url);
+    assert_eq!(r.eval("document.title").unwrap(), "loaded 42");
+}
+
+#[test]
+fn lifecycle_events_and_location() {
+    let mut r = rt("<body></body>");
+    r.run_script(
+        None,
+        "window.seen = [];
+         document.addEventListener('DOMContentLoaded', () => seen.push(document.readyState));
+         window.addEventListener('load', () => seen.push('load'));
+         window.onload = () => seen.push('onload');",
+        "t",
+    );
+    r.lifecycle("interactive");
+    r.lifecycle("complete");
+    assert_eq!(r.eval("seen.join(',')").unwrap(), "interactive,load,onload");
+    assert_eq!(r.eval("location.hostname + location.pathname").unwrap(), "example.test/dir/page.html");
+    r.eval("history.pushState({}, '', '/other?q=1')").unwrap();
+    assert_eq!(r.url().as_str(), "https://example.test/other?q=1");
+    r.eval("location.href = 'https://elsewhere.test/'").unwrap();
+    assert_eq!(r.take_requests(), vec![HostRequest::Navigate("https://elsewhere.test/".into())]);
+}
+
+fn key(k: &str) -> crate::KeyInput {
+    let printable = k.chars().count() == 1;
+    crate::KeyInput { key: k.into(), code: String::new(), text: printable.then(|| k.to_string()), ..Default::default() }
+}
+
+fn type_text(r: &mut Runtime, s: &str) {
+    for c in s.chars() {
+        let k = key(&c.to_string());
+        r.key_down(&k);
+        r.key_up(&k);
+    }
+}
+
+#[test]
+fn typing_edits_the_focused_field_and_fires_events() {
+    let mut r = rt("<body><input id=q value=ab maxlength=6><input id=other></body>");
+    r.run_script(
+        None,
+        "window.log = [];
+         const q = document.getElementById('q');
+         for (const t of ['focus', 'blur', 'input', 'change', 'keydown'])
+           q.addEventListener(t, (e) => log.push(t + (e.data ? ':' + e.data : '')));",
+        "t",
+    );
+    let q = find(&r, "q");
+    r.dispatch_click(q);
+    assert_eq!(r.form_state().focus, Some(q));
+    assert_eq!(r.form_state().caret, 2, "focus puts the caret at the end");
+    type_text(&mut r, "cd");
+    r.key_down(&key("ArrowLeft"));
+    r.key_down(&key("Backspace"));
+    type_text(&mut r, "XYZW"); // maxlength 6 drops the W
+    assert_eq!(r.eval("document.getElementById('q').value").unwrap(), "abXYZd");
+    assert_eq!(r.form_state().caret, 5);
+    // Tab moves focus; leaving an edited field fires change.
+    r.key_down(&crate::KeyInput { key: "Tab".into(), ..Default::default() });
+    assert_eq!(r.form_state().focus, Some(find(&r, "other")));
+    assert!(r.element_state().focus_visible, "keyboard focus is visible");
+    let log = r.eval("log.join(',')").unwrap();
+    assert!(log.starts_with("focus,keydown,input:c,keydown,input:d,keydown,keydown,input,"), "{log}");
+    assert!(log.ends_with("keydown,change,blur"), "{log}");
+    assert_eq!(r.eval("document.activeElement.id").unwrap(), "other");
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+}
+
+#[test]
+fn cancelled_keydown_inserts_nothing() {
+    let mut r = rt("<body><input id=q></body>");
+    r.run_script(None, "document.getElementById('q').onkeydown = (e) => e.key !== 'x';", "t");
+    let q = find(&r, "q");
+    r.dispatch_click(q);
+    type_text(&mut r, "axb");
+    assert_eq!(r.eval("document.getElementById('q').value").unwrap(), "ab");
+}
+
+#[test]
+fn checkboxes_radios_and_labels() {
+    let mut r = rt(
+        "<body><input type=checkbox id=c><label id=l for=c>check</label>
+         <input type=radio name=g id=r1 checked><input type=radio name=g id=r2>
+         <input type=checkbox id=locked onclick='return false'></body>",
+    );
+    r.dispatch_click(find(&r, "c"));
+    assert_eq!(r.eval("document.getElementById('c').checked").unwrap(), "true");
+    r.dispatch_click(find(&r, "l"));
+    assert_eq!(r.eval("document.getElementById('c').checked").unwrap(), "false", "a label click toggles its control");
+    r.dispatch_click(find(&r, "r2"));
+    assert_eq!(r.eval("['r1', 'r2'].map((i) => document.getElementById(i).checked).join()").unwrap(), "false,true");
+    r.dispatch_click(find(&r, "locked"));
+    assert_eq!(r.eval("document.getElementById('locked').checked").unwrap(), "false", "a cancelled click reverts the toggle");
+}
+
+#[test]
+fn forms_submit_with_get_and_refuse_post() {
+    let mut r = rt(
+        "<body><form id=f action=/search><input name=q id=q><input type=checkbox name=x value=1 checked>
+         <select name=s><option value=a>A<option value=b selected>B</select><button id=go name=btn value=go>Go</button></form>
+         <form id=p method=post action=/login><input name=user id=u></form></body>",
+    );
+    let q = find(&r, "q");
+    r.dispatch_click(q);
+    type_text(&mut r, "rust lang");
+    r.key_down(&key("Enter"));
+    assert_eq!(
+        r.take_requests(),
+        vec![HostRequest::Navigate("https://example.test/search?q=rust+lang&x=1&s=b&btn=go".into())]
+    );
+    // POST is not supported yet: nothing is sent, and the page is told why.
+    let u = find(&r, "u");
+    r.dispatch_click(u);
+    type_text(&mut r, "me");
+    r.key_down(&key("Enter"));
+    assert_eq!(r.take_requests(), vec![]);
+    assert!(r.take_console().iter().any(|(_, m)| m.contains("POST form submission is not supported")));
+}
+
+#[test]
+fn hover_and_active_state_with_events() {
+    let mut r = rt("<body><div id=outer><a id=a href=#x>link</a></div><p id=p>text</p></body>");
+    r.run_script(
+        None,
+        "window.log = [];
+         for (const id of ['outer', 'a', 'p'])
+           for (const t of ['mouseover', 'mouseout', 'mouseenter', 'mouseleave'])
+             document.getElementById(id).addEventListener(t, (e) => { if (e.currentTarget === e.target || !e.bubbles) log.push(id + ':' + t); });",
+        "t",
+    );
+    let a = find(&r, "a");
+    r.pointer_move(Some(a));
+    assert_eq!(r.element_state().hover, Some(a));
+    assert_eq!(r.eval("document.querySelector('#outer:hover') !== null").unwrap(), "true");
+    r.pointer_move(Some(find(&r, "p")));
+    assert_eq!(
+        r.eval("log.join(',')").unwrap(),
+        "a:mouseover,outer:mouseenter,a:mouseenter,a:mouseout,a:mouseleave,outer:mouseleave,p:mouseover,p:mouseenter"
+    );
+    r.pointer_down(Some(a), 0);
+    assert_eq!(r.element_state().active, Some(a));
+    assert_eq!(r.form_state().focus, Some(a), "links are focusable");
+    r.pointer_up(Some(a), 0);
+    assert_eq!(r.element_state().active, None);
+    assert!(r.take_interaction_dirty());
+}

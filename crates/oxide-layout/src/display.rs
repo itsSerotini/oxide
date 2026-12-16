@@ -53,7 +53,7 @@ pub enum Item {
         baseline: f32,
         decoration: u8,
         decoration_color: Rgba,
-        link: Option<NodeId>,
+        link: Hit,
     },
     Rect { rect: Rect, color: Rgba, radius: f32 },
     Border { rect: Rect, paint: BorderPaint },
@@ -87,6 +87,8 @@ pub struct Fragment {
     pub children: Vec<Fragment>,
     pub background: Option<Background>,
     pub border: Option<BorderPaint>,
+    /// `outline`, drawn outside the border box (offset by `.1`) after the content.
+    pub outline: Option<(BorderPaint, f32)>,
     pub background_image: Option<BgImage>,
     /// Clip descendants to the padding box (`overflow` other than visible).
     pub clip: Option<Rect>,
@@ -159,6 +161,8 @@ impl PaintItem {
 pub struct DisplayList {
     pub items: Vec<PaintItem>,
     pub links: Vec<(Rect, NodeId)>,
+    /// Element regions in paint order, for hit testing (later entries are on top).
+    pub hits: Vec<(Rect, NodeId)>,
     pub width: f32,
     pub height: f32,
     /// The canvas background (propagated from the root or body element).
@@ -170,6 +174,18 @@ impl DisplayList {
     pub fn link_at(&self, x: f32, y: f32) -> Option<NodeId> {
         self.links.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, n)| *n)
     }
+
+    /// The topmost element under a page-coordinate point (text resolves to its parent).
+    pub fn hit_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, n)| *n)
+    }
+}
+
+/// What a text run belongs to: the enclosing link (if any) and its parent element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Hit {
+    pub link: Option<NodeId>,
+    pub node: Option<NodeId>,
 }
 
 fn fade(c: Rgba, opacity: f32) -> Rgba {
@@ -210,6 +226,10 @@ impl Flattener {
             && f.node == Some(link) && r.w > 0.0 && r.h > 0.0 {
                 self.out.links.push((r, link));
             }
+        if let Some(n) = f.node
+            && f.visible && r.w > 0.0 && r.h > 0.0 {
+                self.out.hits.push((r, n));
+            }
         let clipped = f.clip.map(|c| c.translate(x, y));
         if let Some(c) = clipped {
             self.out.items.push(PaintItem::PushClip(c));
@@ -228,6 +248,20 @@ impl Flattener {
         }
         if clipped.is_some() {
             self.out.items.push(PaintItem::PopClip);
+        }
+        if f.visible
+            && let Some((o, offset)) = &f.outline
+        {
+            let d = offset + o.widths[0];
+            let mut paint = o.clone();
+            for c in &mut paint.colors {
+                *c = fade(*c, opacity);
+            }
+            if paint.radius > 0.0 {
+                paint.radius += d.max(0.0);
+            }
+            let rect = Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d);
+            self.out.items.push(PaintItem::Border { rect, paint });
         }
     }
 
@@ -260,8 +294,12 @@ impl Flattener {
                         }
                     }
                 }
-                if let Some(l) = link {
-                    self.out.links.push((Rect::new(ax, ay, *width, font.line_height), *l));
+                let r = Rect::new(ax, ay, *width, font.line_height);
+                if let Some(l) = link.link {
+                    self.out.links.push((r, l));
+                }
+                if let Some(n) = link.node {
+                    self.out.hits.push((r, n));
                 }
             }
             Item::Rect { rect, color, radius } => {

@@ -1,4 +1,6 @@
-# Oxide — Handoff after Phase 3 (+ images)
+# Oxide — Handoff after Phase 4 (JS runtime, event loop, DOM bindings)
+
+> Phase 4 summary is in §6. Sections 1–5 describe the Phase 3 pipeline it builds on; where Phase 4 changed them it says so inline.
 
 Audited 2026-12-16 against the working tree. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
@@ -11,9 +13,9 @@ Audited 2026-12-16 against the working tree. Everything below was checked in the
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **100 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **127 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 12 (+1 ignored) · html 20 · css 25 · layout 18 · gfx 2 · core 10 · ui 13 · js 0 · oxide (bin) 0 |
+| Tests per crate | net 12 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 10 + 5 (page thread) · ui 14 · js 14 · oxide (bin) 0 |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -32,9 +34,12 @@ Wikipedia's 35 images finish about 200 ms after the page appears. The sidebar ba
 cargo run                                         # browser window (OXIDE_LOG=debug|trace for logs)
 cargo run -- news.ycombinator.com example.com     # open URLs in tabs at startup
 cargo run -- --dump <url> [--width N] [--lines N] # headless fetch → parse → style → layout; prints timings + styled DOM
+cargo run -- --dump <url> --js                    # same, through the real loader + script thread, after scripts settle
+cargo run -- --dump <url> --click <selector>      # also click an element via page JS; prints navigations and hit-test result
+OXIDE_TRACE_DOM=1 …                               # log destructive DOM operations from scripts (remove/move/innerHTML/textContent)
 ```
 
-**Repository state:** git on `main` with a single commit (`first commit`). All Phase 2, Phase 3 and image work is **uncommitted** in the working tree (see `git status`). Commit before starting Phase 4.
+**Repository state:** `main` has `first commit` and `Phases 2-3: networking, HTML/CSS, layout, painting and images`. Phase 4 is in the working tree until committed.
 
 ---
 
@@ -495,7 +500,7 @@ These are pinned in the root `Cargo.toml` but **not used by any crate yet** (the
 - `image_urls(page)` collects `<img src | first srcset candidate>` and background/mask URLs of visible elements, at most 160.
 - `load_images` runs 8 concurrent fetches via a semaphore and decodes on the blocking pool.
 
-**JavaScript** (`crates/oxide-js/src/lib.rs`): only `pub trait ScriptEngine { type Error; fn eval(&mut self, source: &str) -> Result<String, Self::Error>; }`. No engine, event loop or DOM bindings. `<script>` content is parsed as raw text and ignored. `boa_engine 0.22` is pinned in the root `Cargo.toml`.
+**JavaScript:** implemented in Phase 4. See §6. `Page` also gained `sheets`, `media` and `scripts` (`PageScript { node, name, source }`), and `images` is now an `Arc<ImageStore>` so snapshots share it.
 
 **IPC / multi-process: none.** There are no renderer processes, sandboxing or `ipc-channel` use. The page pipeline runs in-process on Tokio and blocking threads, and the `Page` is shared with the UI thread via `Arc`.
 
@@ -586,52 +591,108 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
 
 ---
 
-## 6. Phase 4 readiness & entry points (JS runtime, event loop, DOM bindings, split view, multi-tab)
+## 6. Phase 4: JS runtime, event loop and DOM bindings (implemented)
 
-**Already in place:**
-- **Multi-tab and split view:** split is modelled in `Workspace.split` with `Browser::toggle_split` and rendered as two panes in `chrome::viewport()`, with click-to-focus. Each pane has its own layout cache and scroll position, keyed by `TabId`.
-- **Tabs:** per-tab load states, lazy loading, hibernation, tab groups, workspaces, essentials.
-- **Engine abstraction:** the `ScriptEngine` trait in `crates/oxide-js/src/lib.rs`.
-- **Wake-up plumbing:** a way to wake the UI from other threads (`Waker` / `EventLoopProxy<Wake>`), plus stale-event protection through `nav` ids.
+**Threading model.**
+- `Loader::drain` sees `LoadEvent::Done(Ok(page))`. If `page.scripts` is non-empty, it calls `script::spawn` (`crates/oxide-core/src/script.rs`).
+- `spawn` starts a thread `oxide-js-{tab}` with a 16 MB stack. The thread owns an `oxide_js::Runtime`, which is `!Send` because of Boa, and a mutable clone of the document.
+- The UI keeps painting the immutable `Arc<Page>`. Whenever scripts dirty the DOM, the thread restyles its copy (`compute_styles` with `page.sheets`/`media`) and sends `LoadEvent::Updated { tab, nav, page }`. `Browser::apply_load_event` swaps the page in when `nav` still matches. Layout caches key on the `Arc`, so a snapshot relays out automatically.
+- **Host lifetimes:**
+  - The `Loader.hosts` map holds one `ScriptHandle` (an mpsc `Sender<HostMsg>`) per tab.
+  - A host goes away when its tab navigates (`cancel`) or when it is reaped by `Loader::retain` in `app.rs::dispatch_loads`. Only tabs that are Loading or Loaded keep hosts, so closed and hibernated tabs stop their scripts.
+  - Dropping the sender ends the thread.
 
-**Recommended order:**
+**Event loop** (`Host::run`):
+1. Run `page.scripts` in document order. Each script calls `mark_script` (sets `document.currentScript`) and then `service()`.
+2. Call `lifecycle("interactive")` (`DOMContentLoaded`), then `lifecycle("complete")` (`load`), then publish.
+3. Loop:
+   1. `recv_timeout` until the next timer deadline.
+   2. Drain the queued `HostMsg`s: `Click`, `Resize`, `FetchDone`, `ScriptLoaded`.
+   3. `run_timers(now)`.
+   4. `service()`.
+   5. Publish if the DOM is dirty.
 
-1. **Make the DOM mutable** (`crates/oxide-html/src/dom.rs`):
-   - Add `remove`, `insert_before`, `set_attr` (keeping `ElementData.id`/`classes` in sync) and `set_text`. Keep `NodeId`s stable; removed slots become tombstones.
-   - Add a `generation`/dirty flag per node.
-   - Then change `Page` (`crates/oxide-core/src/page.rs`) from immutable-in-`Arc` to an owned per-tab document. Either:
-     - a `PageState` behind `Arc<RwLock<…>>`, or
-     - move the document to a per-tab "renderer" thread that owns the DOM, JS and style, and ships a `DisplayList` back to the UI. This is the better match for the Phase 5 process model.
-2. **Incremental style and layout:**
-   - `compute_styles` currently recomputes everything. Add `restyle(&Document, &mut Styles, dirty: &[NodeId])`, starting with whole-document recompute guarded by a dirty flag.
-   - Extend `Styles` when node count grows. Its storage is `styles: Vec<Option<Arc<ComputedStyle>>>`, indexed by node.
-   - Make `webview::layout_for`'s cache key include a document generation.
-3. **JS engine** (`crates/oxide-js`):
-   - Add `boa_engine.workspace = true` and implement `ScriptEngine` for a `BoaEngine`.
-   - Run `<script>` elements in document order once parsing is done. External scripts need `oxide_net::Destination::Script` (it exists) fetched in `page.rs`; there's no async/defer ordering yet.
-   - Host objects (`window`, `document`, `console`, timers) bound to the mutable DOM by `NodeId`.
-4. **Event loop:** a per-tab task queue, a microtask checkpoint, `setTimeout`/`setInterval`, and `requestAnimationFrame` tied to UI frames.
-   - The UI already renders on demand; wake it with the existing `Waker` and a new `LoadEvent` variant, or a dedicated `PageEvent` channel next to `crates/oxide-core/src/loader.rs`.
-5. **Input → DOM events:**
-   - Replace link-only hit testing with fragment-based hit testing. Keep `NodeId`s for all boxes in `DisplayList` (today `display::flatten` only records link rects), or add a `hit_test(x, y) -> Option<NodeId>` over the fragment tree.
-   - Route mouse and keyboard events from `webview::paint` / `app.rs::on_mouse`/`on_key` into the page.
-   - Implement `:hover`/`:focus`/`:active` by giving `Pseudo::Never` real state checks in `crates/oxide-css/src/selector.rs::pseudo_matches`, via an element-state set passed into matching.
-6. **Forms and focus:** turn `Replaced::Control` (`crates/oxide-layout/src/boxes.rs`) into real editable controls with in-page focus (separate from the chrome's `UiState.focus`).
-7. **Split view and multi-tab:**
-   - Per-pane `MediaContext` (media queries are evaluated once at load in `app.rs::dispatch_loads`; re-evaluate on pane resize).
-   - Per-tab JS lifetimes tied to hibernation (`Browser::tick` already drops the `Page`).
-   - Background-tab timer throttling.
-   - Ctrl-click and middle-click already map to `Action::Navigate { new_tab: true }` (`crates/oxide-ui/src/shell.rs`).
-8. **Off-thread layout:** move `layout_document` off the UI thread. It needs a thread-local `TextSystem`/font database, because `PageMeasurer` borrows the UI's. That removes the ~90 ms cold-layout hitch and pairs with step 1.
+Microtasks (promises) run after each job via Boa's job queue.
 
-**Files Phase 4 will touch first:**
-- `crates/oxide-js/src/lib.rs`
-- `crates/oxide-html/src/dom.rs`
-- `crates/oxide-core/src/{page.rs,loader.rs,lib.rs}`
-- `crates/oxide-css/src/{style.rs,selector.rs}`
-- `crates/oxide-layout/src/display.rs`
-- `crates/oxide-ui/src/{webview.rs,app.rs,shell.rs}`
-- root `Cargo.toml` (`boa_engine` is already pinned)
+**Runtime API** (`crates/oxide-js/src/lib.rs`):
+- Engine: Boa 0.22, `default-features = false, features = ["annex-b"]`.
+- `Runtime::new(doc, url, viewport)`
+- `run_script`, `mark_script`, `lifecycle`
+- `dispatch_click(node)`, `fire(node, kind)`
+- `next_deadline`, `run_timers`
+- `complete_fetch`, `run_loaded_script`
+- `take_requests` → `HostRequest::{Navigate, Fetch, LoadScript}`
+- `take_console`, `take_dirty`, `with_document`, `set_viewport`
+
+The runtime never blocks. The host fulfils requests on the loader's Tokio runtime and feeds the results back as `HostMsg`s. Script errors go to the console as `Uncaught …` and never stop later scripts.
+
+**DOM bindings** are in two layers:
+1. **`natives.rs`:** about 45 primitives on a global `__oxide`. They work on `NodeId` integers and strings against a thread-local `State` (document, URL, viewport, timers heap, request queue, console buffer, dirty flag). Connected `<script src>` insertions queue a `LoadScript` exactly once.
+2. **`prelude.js`:** builds the Web API in JS, with wrappers cached by id:
+   - **Nodes and documents:** `Node`, `Element`, `Text`, `Comment`, `DocumentFragment`, `Document`, and a detached `Document` for `createHTMLDocument`/`DOMParser`. It is a separate `<html>` subtree in the same arena, so jQuery-style feature tests never touch the page.
+   - **Events:** the full capture/target/bubble dispatch, `once`, `stopImmediatePropagation`, inline `on*` attributes and properties, `window.on*`.
+   - **Element helpers:** `classList`, `dataset`, `style` (a Proxy over the style attribute), `innerHTML`/`outerHTML`, `insertAdjacent*`, `closest`/`matches`.
+   - **Scheduling:** timers, `requestAnimationFrame` (16 ms), `requestIdleCallback`, `queueMicrotask`.
+   - **Navigation:** `location`, `history.pushState`.
+   - **Networking:** `URL`, `URLSearchParams`, `Headers`, `Response`, `fetch`, `XMLHttpRequest`.
+   - **Globals:** `Storage` (in-memory), `btoa`/`atob`, `navigator`/`screen`/`performance`/`crypto`/`matchMedia`.
+   - **Stubs:** observers (`IntersectionObserver` reports every target visible once).
+
+**Mutable DOM** (`crates/oxide-html/src/mutate.rs`):
+- Node operations: `detach`, `insert_before` (moves; rejects hierarchy errors), `create_*`, `set_attr`/`remove_attr` (keep the cached `id`/`classes` in sync), `set_text_content`.
+- Copying: `clone_node`, `import`.
+- HTML I/O: `set_inner_html` (the real parser), `serialize`.
+- Ids are stable: detached nodes stay in the arena.
+- **Consequence:** the cascade (`oxide-css/src/style.rs`) now walks in tree order, because a moved node can have a smaller id than its new parent. A regression test covers this.
+
+**Input:**
+- Hit testing: `DisplayList.hits` (element rects in paint order) and `hit_at(x, y)`. Text runs carry `Hit { link, node }`.
+- Click routing: `webview.rs` emits `Action::PageClick { tab, node, link, new_tab }`. `WindowState::apply` (`app.rs`) routes it:
+  - Ctrl-click on a link opens a new tab directly.
+  - Otherwise, if the tab has a script host, the click goes to `HostMsg::Click`. The prelude dispatches pointer, mouse and click events, then runs the default action: follow the nearest `a[href]`, evaluate `javascript:` URLs, or treat `#hash` as a same-document navigation.
+  - Without a host, links navigate as before.
+- `LoadEvent::Navigate` from scripts goes through `Browser::navigate`.
+
+**Measured:**
+- Hacker News: 1 script, 13 ms.
+- Wikipedia "Rust (programming language)": 4 scripts plus ResourceLoader modules (jQuery and friends), ~100 ms, then a full relayout of the snapshot. Link clicks still navigate.
+- Verified in the window and by `--dump --click`.
+
+**Interaction (Phase 4 polish).** Every loaded page now gets a page thread, scripts or not, because input is handled there.
+- **Element state** (`oxide_css::ElementState { hover, active, focus, focus_visible }`, in `selector.rs`) is passed through `StyleContext.state` into matching. It lives outside the DOM.
+  - `Styles` records the state it was computed with.
+  - `restyle_for_state` diffs the old and new hover/active/focus ancestor chains. It re-matches only the state-dependent rules (a separate rule index) and restyles the subtrees whose matches changed.
+  - It scans descendants only when a state selector reaches them (`.menu:hover .item`). Sibling-reaching state selectors are not covered.
+- **`Page`** now shares `document: Arc<Document>`, `styles: Arc<Styles>` and `form: Arc<FormState>`. A state-only publish reuses the document Arc, and hovers that change no style aren't sent at all (`script.rs::publish`).
+- **Form state** (`oxide_html::form`): `FormState { values, focus, caret }` holds dirty values; `is_text_field`, `is_focusable` and `default_value` are helpers.
+  - Layout calls `layout_document_with(doc, styles, form, …)`, which draws values (masked for passwords), the caret and horizontal scrolling of long values.
+  - `Replaced::Check` draws checkboxes and radios.
+- **Runtime input** (`oxide-js/src/input.rs`):
+  - Pointer: `pointer_move`, `pointer_down` (sets `:active`, focuses the nearest focusable ancestor), `pointer_up` and `click`.
+  - Focus: `focus` and `focus_next` (Tab).
+  - Keys: `key_down` (`keydown`, then the default action: editing, Tab, Enter/Space activation), `key_up` and `insert_text`.
+  - The prelude implements the events, activation (checkbox and radio toggles with revert, labels, submit/reset buttons, `<summary>`), `doFocus` with `change`-on-blur, and GET form submission (POST is refused with a console warning).
+- **UI routing:**
+  - `webview.rs` emits `Action::PageInput { tab, event: Hover | Down | Up }` every frame the pointer is over a page. `app.rs::route_page_input` dedupes hover, sends `PointerMove(None)` when the pointer leaves, and gives the clicked page keyboard focus (`page_focus`).
+  - `page_key` forwards keys that browser shortcuts didn't take, on press and on release.
+  - CSS `cursor` picks the mouse cursor.
+- **CSS additions:** `outline` (painted after content by `display.rs`) and `cursor`. UA rules: a copper `:focus-visible` ring and default cursors.
+- **Measured** on Wikipedia: a hover restyle takes 1–12 ms (1 element), against ~37 ms for a full cascade. Relayout of the snapshot takes ~14 ms.
+
+**Phase 4 gaps (next work):**
+- **Input:**
+  - Text fields are single-line: textarea line breaks render as spaces.
+  - No selection, clipboard paste or IME. `HostMsg::Text` exists for paste/IME.
+  - No `<select>` popup.
+  - No focus ring on inline elements: `outline` paints only on fragments with boxes.
+  - Keys don't scroll the page.
+  - Caret placement by click position is missing: a click puts the caret at the end.
+- **Unimplemented APIs:** geometry (`getBoundingClientRect`, `offset*`, `scroll*` return 0); `fetch` is GET/HEAD only; POST forms are refused; no `document.write`.
+- **Script support:** ES modules are skipped; `async`/`defer` run in document order.
+- **Not loaded or re-evaluated:** images added by scripts; media queries on resize. `HostMsg::Resize` exists, but the UI doesn't send it yet.
+- **Timers:** background-tab timers aren't throttled.
+- **Process model:** scripts share the browser process, with no sandbox or IPC. The per-tab thread with message-passing is the seam for Phase 5 renderer processes.
+- **Off-thread layout:** still pending (first layout of a large page is ~90 ms on the UI thread).
 
 ---
 
@@ -662,23 +723,26 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 **Naming:** `oxide-<role>.svg` with roles `icon` (full app icon), `mark` (logo glyph) and `favicon` (small-size cut). There are no PNG, ICO, ICNS, SDF or atlas files.
 
-### 7.2 Loading & rendering pipeline: current state
+### 7.2 Loading & rendering pipeline: current state (wired up)
 
-- **Not referenced anywhere in the code.** There is no `include_bytes!`, no `build.rs`, no winit `with_window_icon`, no Windows `.ico` resource and no macOS bundle. The window and taskbar use the OS default icon.
-- The tools to use them exist:
-  - `resvg 0.51` is a dependency of `oxide-core`: `crates/oxide-core/src/image.rs::decode()` → `decode_svg()` rasterises SVG at 2× into premultiplied RGBA. Note that `resvg` has `default-features = false`, so SVG `<text>` is unavailable; these assets have none.
-  - GPU upload goes through `oxide_gfx::ImageDraw` / `Ui::image()`.
-  - The asset SVGs use linear/radial gradients and `feDropShadow`, all of which resvg supports.
-- **To wire up:**
-  - **Window/taskbar icon:**
-    1. `include_bytes!("../../../assets/icon/oxide-icon.svg")` in `crates/oxide-ui/src/app.rs`.
-    2. Rasterise with `oxide_core::image::decode(bytes, Some("image/svg+xml"), "oxide-icon.svg")` at 256 px.
-    3. Un-premultiply, because winit expects straight RGBA.
-    4. `winit::window::Icon::from_rgba` → `.with_window_icon(Some(icon))` in `App::create_window`.
-  - **Windows .exe icon:** a `build.rs` in `crates/oxide` with `winres`/`embed-resource` and a generated `.ico` (16/24/32/48/256 px, using `oxide-favicon.svg` for ≤24 px and `oxide-icon.svg` above).
-  - **In-app brand mark:**
-    - Draw `oxide-mark.svg` (or `oxide-favicon.svg` at ≤24 px) via `Ui::image` on `oxide://newtab` (currently the word "Oxide" in `pages.rs::new_tab`) and `oxide://about`.
-    - As favicons for internal pages in `chrome.rs::favicon()`, which uses stroke icons today.
+- **`crates/oxide-ui/src/brand.rs`:**
+  - Embeds the three SVGs with `include_bytes!`, via `enum Brand { Icon, Mark, Favicon }`.
+  - `Brand::mark_for(size)` picks the favicon cut at 24 px and below.
+  - `raster(brand, px)` caches rasters per thread, keyed by `(brand, px)`. It uses `oxide_core::image::rasterize_svg(bytes, px)`, a sized variant of the resvg path.
+  - `draw(ui, brand, rect, opacity)` rasterises at 3× the logical size, bucketed to powers of two (32–1024), and fits the image with its aspect preserved.
+  - `window_icon()` produces a 256 px straight-alpha `winit::window::Icon`.
+- **Window and taskbar:** `App::create_window` calls `.with_window_icon(brand::window_icon())`.
+- **Windows `.exe` icon** (`crates/oxide/build.rs`):
+  - Rasterises the SVGs with resvg at 16/20/24 (favicon cut) and 32/40/48/64/256 px (full icon).
+  - Writes `oxide.ico` with `image`'s `IcoEncoder` and embeds it with `winresource`.
+  - A missing resource compiler only produces a build warning.
+- **In-app surfaces:**
+  - The new-tab page shows a 56 px mark above "Oxide".
+  - The about page puts the mark beside the display title; its text was updated for Phase 4.
+  - Internal-page favicons in the sidebar and tab strip use `oxide://newtab` and `oxide://about` (`chrome.rs::favicon`).
+  - `oxide://tokens` keeps its `Layers` stroke icon.
+- **Test:** `brand::tests::brand_assets_rasterise` checks that each asset parses and draws opaque pixels, and that the window icon builds.
+- **Not done:** macOS bundle icons (`.icns`) and Linux desktop files.
 
 ### 7.3 Design-system integration: UI icons vs brand assets
 

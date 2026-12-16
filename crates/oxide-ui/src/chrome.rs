@@ -52,9 +52,13 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
 
 fn favicon(ui: &mut Ui, url: &str, r: Rect, bg: Color, opacity: f32) {
     let p = *ui.theme.p();
+    // Oxide's own pages wear the brand mark; the design-system page keeps its icon.
+    if matches!(url, "oxide://newtab" | "oxide://about") {
+        crate::brand::draw(ui, crate::brand::Brand::mark_for(r.w), r, opacity);
+        return;
+    }
     let internal = match url {
         "oxide://tokens" => Some(Icon::Layers),
-        "oxide://newtab" => Some(Icon::Search),
         u if u.starts_with("oxide://") => Some(Icon::Shield),
         _ => None,
     };

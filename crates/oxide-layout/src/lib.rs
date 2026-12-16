@@ -17,7 +17,7 @@ pub mod layout;
 mod text;
 
 pub use display::{DisplayList, PaintItem};
-pub use layout::{LayoutStats, layout_document};
+pub use layout::{LayoutStats, layout_document, layout_document_with};
 pub use text::{FixedMeasurer, FontSpec, TextMeasurer};
 
 /// An axis-aligned rectangle in CSS px.

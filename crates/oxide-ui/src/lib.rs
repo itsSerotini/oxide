@@ -6,6 +6,7 @@
 //! - [`app`]: the borderless window and on-demand frame scheduling.
 
 pub mod app;
+pub mod brand;
 pub mod chrome;
 pub mod commands;
 pub mod fuzzy;

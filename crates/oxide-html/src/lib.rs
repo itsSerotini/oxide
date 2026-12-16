@@ -11,11 +11,14 @@
 //! parenting and full foreign-content rules (SVG/MathML are parsed as plain elements).
 
 pub mod dom;
+pub mod form;
+mod mutate;
 mod entities;
 pub mod tokenizer;
 pub mod tree_builder;
 
 pub use dom::{Attr, Atom, Document, ElementData, Node, NodeData, NodeId};
+pub use form::FormState;
 
 /// Parses a complete HTML document.
 pub fn parse(input: &str) -> Document {

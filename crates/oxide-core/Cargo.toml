@@ -10,6 +10,7 @@ description = "Browser-process state and the page-loading pipeline (net → HTML
 oxide-net.workspace = true
 oxide-html.workspace = true
 oxide-css.workspace = true
+oxide-js.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 url.workspace = true
 tracing.workspace = true
@@ -21,3 +22,9 @@ percent-encoding.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+oxide-css.workspace = true
+oxide-html.workspace = true
+oxide-net.workspace = true
+url.workspace = true

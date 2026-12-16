@@ -12,6 +12,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use oxide_core::TabId;
 use oxide_core::loader::Loader;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
@@ -19,7 +20,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 use crate::chrome;
 use crate::commands::Command;
 use crate::palette::Target;
-use crate::shell::{Action, Shell, WindowAction};
+use crate::shell::{Action, PageEvent, Shell, WindowAction};
 use crate::tokens::{Sizes, ThemeMode};
 use crate::ui::{CursorKind, Input, Ui, UiOutcome, UiState};
 
@@ -65,6 +66,10 @@ struct WindowState {
     last_drag_click: Option<Instant>,
     next_blink: Option<Instant>,
     loader: Loader,
+    /// Last element reported under the pointer, per tab (for `:hover` and mouseover).
+    page_hover: Option<(TabId, Option<oxide_html::NodeId>)>,
+    /// The page that receives keystrokes: the last one clicked, until the chrome is used.
+    page_focus: Option<TabId>,
 }
 
 fn theme_from(t: Option<winit::window::Theme>) -> ThemeMode {
@@ -82,7 +87,8 @@ impl App {
             .with_inner_size(LogicalSize::new(1360.0, 860.0))
             .with_min_inner_size(LogicalSize::new(640.0, 420.0))
             .with_decorations(false)
-            .with_visible(false);
+            .with_visible(false)
+            .with_window_icon(crate::brand::window_icon());
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
@@ -128,6 +134,8 @@ impl App {
             cursor: CursorIcon::Default,
             shown: false,
             last_drag_click: None,
+            page_hover: None,
+            page_focus: None,
             next_blink: None,
             loader,
         });
@@ -213,6 +221,8 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 if event.state == ElementState::Pressed {
                     w.on_key(&event, event_loop);
+                } else {
+                    w.page_key(&event, false);
                 }
             }
             WindowEvent::Focused(_) | WindowEvent::Occluded(false) => w.window.request_redraw(),
@@ -237,6 +247,7 @@ impl WindowState {
         let (w, h) = self.gfx.logical_size();
 
         let build_start = Instant::now();
+        let pressed_this_frame = self.input.pressed;
         let mut actions = Vec::new();
         let outcome = {
             let mut ui = Ui::new(&mut self.scene, &mut self.gfx.text, theme, &self.input, &mut self.ui_state, now);
@@ -261,6 +272,10 @@ impl WindowState {
         self.input.end_frame();
         self.outcome = outcome;
 
+        // Page pointer reports arrive every frame; they never count as "something
+        // happened" for redraw purposes (that would redraw forever).
+        let (page_input, actions): (Vec<Action>, Vec<Action>) = actions.into_iter().partition(|a| matches!(a, Action::PageInput { .. }));
+        self.route_page_input(page_input, pressed_this_frame);
         let had_actions = !actions.is_empty();
         for a in actions {
             self.apply(a, event_loop);
@@ -282,6 +297,17 @@ impl WindowState {
 
     /// Hands navigations queued by the model to the loader.
     fn dispatch_loads(&mut self) {
+        // Closed and hibernated tabs lose their loads and script threads.
+        let b = &self.shell.browser;
+        let live: std::collections::HashSet<oxide_core::TabId> = b
+            .essentials
+            .iter()
+            .chain(b.workspaces.iter().flat_map(|w| w.tabs.iter()))
+            .filter(|t| matches!(t.load, oxide_core::LoadState::Loading { .. } | oxide_core::LoadState::Loaded(_)))
+            .map(|t| t.id)
+            .collect();
+        self.loader.retain(|t| live.contains(&t));
+
         let requests = self.shell.browser.take_load_requests();
         if requests.is_empty() {
             return;
@@ -294,7 +320,98 @@ impl WindowState {
         }
     }
 
+    /// Sends pointer state to page threads: hover changes (and leaving the page), presses
+    /// and releases. A press in a page gives it keyboard focus; a press elsewhere takes it.
+    fn route_page_input(&mut self, events: Vec<Action>, pressed: bool) {
+        use oxide_core::script::HostMsg;
+        let mut hovered = None;
+        let mut pressed_page = None;
+        for a in events {
+            let Action::PageInput { tab, event } = a else { continue };
+            match event {
+                PageEvent::Hover(n) => hovered = Some((tab, n)),
+                PageEvent::Down(n) => {
+                    pressed_page = Some(tab);
+                    self.loader.send(tab, HostMsg::PointerDown(n, 0));
+                }
+                PageEvent::Up(n) => {
+                    self.loader.send(tab, HostMsg::PointerUp(n, 0));
+                }
+            }
+        }
+        if hovered != self.page_hover {
+            if let Some((old, _)) = self.page_hover
+                && hovered.is_none_or(|(t, _)| t != old)
+            {
+                self.loader.send(old, HostMsg::PointerMove(None));
+            }
+            if let Some((tab, n)) = hovered {
+                self.loader.send(tab, HostMsg::PointerMove(n));
+            }
+            self.page_hover = hovered;
+        }
+        if pressed {
+            self.page_focus = pressed_page;
+            if pressed_page.is_some() {
+                // Typing now goes to the page, not to a chrome control.
+                self.ui_state.focus = None;
+                self.ui_state.focus_visible = false;
+            }
+        }
+    }
+
+    /// Forwards a key to the focused page, if any. Returns whether it was sent.
+    fn page_key(&mut self, event: &KeyEvent, down: bool) -> bool {
+        let Some(tab) = self.page_focus else { return false };
+        if self.shell.palette.open || self.ui_state.focus.is_some() {
+            return false;
+        }
+        let key = oxide_core::script::KeyInput {
+            key: match (&event.logical_key, event.text.as_deref()) {
+                (Key::Character(s), _) => s.to_string(),
+                (Key::Named(NamedKey::Space), _) => " ".into(),
+                (Key::Named(n), _) => format!("{n:?}"),
+                // Injected or composed input (IME, on-screen keyboards) may carry text
+                // without an identified key: the text is the best `key` there is.
+                (_, Some(t)) if !t.is_empty() && !t.chars().any(char::is_control) => t.to_string(),
+                _ => "Unidentified".into(),
+            },
+            code: match event.physical_key {
+                PhysicalKey::Code(c) => format!("{c:?}"),
+                PhysicalKey::Unidentified(_) => String::new(),
+            },
+            text: event.text.as_ref().map(|t| t.to_string()),
+            mods: oxide_core::script::Modifiers {
+                shift: self.modifiers.shift_key(),
+                ctrl: self.modifiers.control_key(),
+                alt: self.modifiers.alt_key(),
+                meta: self.modifiers.super_key(),
+            },
+            repeat: event.repeat,
+        };
+        self.loader.send(tab, oxide_core::script::HostMsg::Key { down, key })
+    }
+
     fn apply(&mut self, action: Action, event_loop: &ActiveEventLoop) {
+        // Page clicks need the loader (script threads), which the shell doesn't own.
+        let action = match action {
+            Action::PageClick { tab, node, link, new_tab } => {
+                // Ctrl/Cmd-click opens the link in a new tab without running page scripts.
+                if new_tab && link.is_some() {
+                    Action::Navigate { tab, url: link.unwrap_or_default(), new_tab: true }
+                } else if let Some(n) = node
+                    && self.loader.send(tab, oxide_core::script::HostMsg::Click(n))
+                {
+                    // The script thread decides whether the link is followed.
+                    return;
+                } else if let Some(url) = link {
+                    Action::Navigate { tab, url, new_tab: false }
+                } else {
+                    return;
+                }
+            }
+            a => a,
+        };
         if let Some(wa) = self.shell.apply(action, Instant::now()) {
             self.window_action(wa, event_loop);
         }
@@ -479,6 +596,14 @@ impl WindowState {
         };
         if let Some(cmd) = cmd {
             self.apply(Action::Run(cmd), event_loop);
+            return;
+        }
+
+        // A page that was clicked last gets the keys browser shortcuts didn't take.
+        if self.page_key(event, true) {
+            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) && self.shell.zen {
+                self.apply(Action::Run(Command::ToggleZen), event_loop);
+            }
             return;
         }
 

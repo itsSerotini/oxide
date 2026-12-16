@@ -19,6 +19,16 @@ pub enum WindowAction {
     ToggleFullscreen,
 }
 
+/// Pointer activity over a page, with the element under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageEvent {
+    /// Reported every frame the pointer is over the page.
+    Hover(Option<oxide_html::NodeId>),
+    /// Primary button pressed / released over the page.
+    Down(Option<oxide_html::NodeId>),
+    Up(Option<oxide_html::NodeId>),
+}
+
 /// Everything the chrome can ask for. Collected during a frame, applied after it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -35,6 +45,12 @@ pub enum Action {
     SidebarWidth(f32),
     /// Follow a link (resolved URL) in a tab, or in a new tab.
     Navigate { tab: TabId, url: String, new_tab: bool },
+    /// Pointer activity over a page (hit-tested element; `None`: no element). Routed to
+    /// the page thread by `app.rs`.
+    PageInput { tab: TabId, event: PageEvent },
+    /// A click inside a page: dispatched to the page's scripts if it has any (handled in
+    /// `app.rs`, which owns the loader), otherwise a plain link follow.
+    PageClick { tab: TabId, node: Option<oxide_html::NodeId>, link: Option<String>, new_tab: bool },
 }
 
 #[derive(Debug, Default)]
@@ -150,6 +166,8 @@ impl Shell {
                 }
             }
             Action::Window(w) => return Some(w),
+            // Routed by `app.rs` before reaching the shell.
+            Action::PageClick { .. } | Action::PageInput { .. } => {}
             Action::Navigate { tab, url, new_tab } => {
                 if new_tab {
                     self.browser.open_tab(&url);

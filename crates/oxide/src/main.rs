@@ -3,7 +3,7 @@
 
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: oxide [<url>...] | oxide --dump <url> [--width <px>] [--lines <n>]";
+const USAGE: &str = "usage: oxide [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>]";
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -21,10 +21,17 @@ fn main() -> anyhow::Result<()> {
     let mut url = None;
     let mut width = 1280.0;
     let mut lines = 200;
+    let mut js = false;
+    let mut click: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dump" => url = it.next().cloned(),
+            "--js" => js = true,
+            "--click" => {
+                click = it.next().cloned();
+                js = true;
+            }
             "--width" => width = it.next().and_then(|w| w.parse().ok()).unwrap_or(width),
             "--lines" => lines = it.next().and_then(|n| n.parse().ok()).unwrap_or(lines),
             "-h" | "--help" => {
@@ -35,14 +42,72 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let Some(url) = url else { anyhow::bail!(USAGE) };
-    dump(&url, width, lines)
+    dump(&url, width, lines, js, click.as_deref())
+}
+
+/// Loads through the real loader and script thread; returns the page after scripts
+/// settle (no DOM snapshot for `settle`).
+fn load_with_scripts(url: url::Url, media: oxide_css::media::MediaContext, click: Option<&str>) -> anyhow::Result<std::sync::Arc<oxide_core::page::Page>> {
+    use oxide_core::loader::{LoadEvent, Loader};
+    use std::time::{Duration, Instant};
+    let mut loader = Loader::new(oxide_net::HttpsMode::HttpsOnly, std::sync::Arc::new(|| {}))?;
+    let tab = oxide_core::TabId(1);
+    loader.start(tab, 1, url, media);
+    let mut page = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let settle = Duration::from_millis(1500);
+    let mut last_change = Instant::now();
+    while Instant::now() < deadline {
+        for e in loader.drain() {
+            match e {
+                LoadEvent::Done { result, .. } => {
+                    page = Some(result?);
+                    last_change = Instant::now();
+                }
+                LoadEvent::Updated { page: p, .. } => {
+                    page = Some(p);
+                    last_change = Instant::now();
+                }
+                LoadEvent::Navigate { url, .. } => println!("script navigation requested: {url}"),
+                _ => {}
+            }
+        }
+        if page.is_some() && last_change.elapsed() > settle {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let page = page.ok_or_else(|| anyhow::anyhow!("timed out"))?;
+    // `--click <selector>`: click the first match and report what the page does.
+    if let Some(sel) = click {
+        let list = oxide_css::selector::parse_list(&oxide_css::parser::parse_values(sel)).ok_or_else(|| anyhow::anyhow!("invalid selector"))?;
+        let doc = &page.document;
+        let node = doc
+            .descendants(oxide_html::Document::ROOT)
+            .find(|&n| doc.element(n).is_some() && list.iter().any(|s| s.matches(doc, n)))
+            .ok_or_else(|| anyhow::anyhow!("no element matches {sel}"))?;
+        println!("clicking {sel} ({node:?}); page thread: {}", loader.has_host(tab));
+        loader.send(tab, oxide_core::script::HostMsg::Click(node));
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            for e in loader.drain() {
+                match e {
+                    LoadEvent::Navigate { url, .. } => println!("-> navigate {url}"),
+                    LoadEvent::Updated { .. } => println!("-> DOM updated"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(page)
 }
 
 /// Fetches, parses and styles a page without opening a window.
-fn dump(input: &str, width: f32, lines: usize) -> anyhow::Result<()> {
+fn dump(input: &str, width: f32, lines: usize, js: bool, click: Option<&str>) -> anyhow::Result<()> {
     let url = url::Url::parse(&oxide_core::resolve_input(input))?;
     let media = oxide_css::media::MediaContext { width, height: width * 0.625, ..Default::default() };
-    let page = oxide_core::page::load_blocking(url, media)?;
+    let page = if js { load_with_scripts(url, media, click)? } else { std::sync::Arc::new(oxide_core::page::load_blocking(url, media)?) };
     let s = &page.stats;
     println!("{} {} {}", page.http_version, page.status, page.url);
     println!("title:  {}", page.title.as_deref().unwrap_or("(none)"));
@@ -77,6 +142,26 @@ fn dump(input: &str, width: f32, lines: usize) -> anyhow::Result<()> {
             list.height.round(),
             list.links.len()
         );
+        // With --click: report what the pointer would actually hit at the target's centre.
+        if let (Some(sel), "warm") = (click, pass) {
+            let doc = &page.document;
+            let parsed = oxide_css::selector::parse_list(&oxide_css::parser::parse_values(sel)).unwrap_or_default();
+            let target = doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some() && parsed.iter().any(|s| s.matches(doc, n)));
+            if let Some((r, _)) = target.and_then(|t| list.hits.iter().find(|(_, n)| *n == t)) {
+                let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                let hit = list.hit_at(x, y);
+                let describe = |n: oxide_html::NodeId| {
+                    doc.element(n).map_or("?".to_string(), |e| {
+                        format!("<{}{}{}>", e.name, e.id.as_ref().map(|i| format!("#{i}")).unwrap_or_default(), e.classes.iter().map(|c| format!(".{c}")).collect::<String>())
+                    })
+                };
+                println!("hit test at ({x:.0}, {y:.0}): {:?} {}", hit, hit.map(describe).unwrap_or_default());
+                if let Some(h) = hit {
+                    let chain: Vec<String> = doc.ancestors(h).take(6).map(describe).collect();
+                    println!("  ancestors: {}", chain.join(" < "));
+                }
+            }
+        }
     }
     println!();
     print!("{}", page.dump(lines));

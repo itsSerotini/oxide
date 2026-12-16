@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 
 
 use crate::parser::{ComponentValue as CV, Declaration, Rule, Stylesheet, parse_style_attribute, parse_stylesheet};
-use crate::selector::{PseudoElement, Selector};
+use crate::selector::{ElementState, PseudoElement, Selector};
 use crate::tokenizer::Token;
 use crate::values::{
     self, ColorValue, LengthContext, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, keyword, significant,
@@ -101,6 +101,12 @@ keyword_enum!(BorderStyle {
     Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset",
 } default None);
 keyword_enum!(Overflow { Visible = "visible", Hidden = "hidden", Clip = "clip", Scroll = "scroll", Auto = "auto" } default Visible);
+keyword_enum!(Cursor {
+    Auto = "auto", Default = "default", None = "none", Pointer = "pointer", Text = "text", VerticalText = "vertical-text",
+    Help = "help", Wait = "wait", Progress = "progress", Crosshair = "crosshair", Move = "move", Grab = "grab",
+    Grabbing = "grabbing", NotAllowed = "not-allowed", ColResize = "col-resize", RowResize = "row-resize",
+    EwResize = "ew-resize", NsResize = "ns-resize", ZoomIn = "zoom-in", ZoomOut = "zoom-out",
+} default Auto);
 keyword_enum!(Visibility { Visible = "visible", Hidden = "hidden", Collapse = "collapse" } default Visible);
 keyword_enum!(FontStyle { Normal = "normal", Italic = "italic", Oblique = "oblique" } default Normal);
 keyword_enum!(TextAlign {
@@ -201,6 +207,11 @@ pub struct ComputedStyle {
     pub border_color: Sides<ColorValue>,
     /// top-left, top-right, bottom-right, bottom-left
     pub border_radius: [LP; 4],
+    pub outline_width: f32,
+    pub outline_style: BorderStyle,
+    pub outline_color: ColorValue,
+    pub outline_offset: f32,
+    pub cursor: Cursor,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
     pub opacity: f32,
@@ -279,6 +290,11 @@ impl ComputedStyle {
             border_width: Sides::all(3.0),
             border_style: Sides::all(BorderStyle::None),
             border_color: Sides::all(ColorValue::CurrentColor),
+            outline_width: 3.0,
+            outline_style: BorderStyle::None,
+            outline_color: ColorValue::CurrentColor,
+            outline_offset: 0.0,
+            cursor: Cursor::Auto,
             border_radius: [LP::ZERO; 4],
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
@@ -332,6 +348,7 @@ impl ComputedStyle {
     pub fn inherit(parent: &ComputedStyle) -> Self {
         ComputedStyle {
             visibility: parent.visibility,
+            cursor: parent.cursor,
             color: parent.color,
             font_family: parent.font_family.clone(),
             font_size: parent.font_size,
@@ -401,7 +418,8 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
         "white-space" => white_space, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
         "vertical-align" => vertical_align, "list-style-type" => list_style_type, "list-style-position" => list_style_position,
-        "border-spacing" => border_spacing,
+        "border-spacing" => border_spacing, "outline-width" => outline_width, "outline-style" => outline_style,
+        "outline-color" => outline_color, "outline-offset" => outline_offset, "cursor" => cursor,
         "flex-direction" => flex_direction, "flex-wrap" => flex_wrap, "flex-grow" => flex_grow, "flex-shrink" => flex_shrink,
         "flex-basis" => flex_basis, "order" => order, "justify-content" => justify_content, "align-items" => align_items,
         "align-self" => align_self, "align-content" => align_content, "row-gap" => row_gap, "column-gap" => column_gap, "content" => content,
@@ -413,7 +431,7 @@ fn is_inherited(name: &str) -> bool {
         name,
         "visibility" | "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "line-height"
             | "text-align" | "text-transform" | "text-indent" | "white-space" | "letter-spacing" | "word-spacing"
-            | "list-style-type" | "list-style-position" | "border-spacing"
+            | "list-style-type" | "list-style-position" | "border-spacing" | "cursor"
     )
 }
 
@@ -437,6 +455,7 @@ const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 /// Expands a shorthand into longhands; `None` if `name` is not a shorthand.
 fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<CV>)>> {
     let longhands: &[&str] = match name {
+        "outline" => &["outline-width", "outline-style", "outline-color"],
         "margin" => &["margin-top", "margin-right", "margin-bottom", "margin-left"],
         "padding" => &["padding-top", "padding-right", "padding-bottom", "padding-left"],
         "inset" => &["top", "right", "bottom", "left"],
@@ -633,6 +652,24 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             vec![("flex-grow".into(), g), ("flex-shrink".into(), s), ("flex-basis".into(), b)]
         }
         "font" => font_shorthand(v)?,
+        "outline" => {
+            let (mut width, mut style, mut color) = (None, None, None);
+            for c in sig {
+                let kw = c.ident().map(str::to_ascii_lowercase);
+                if kw.as_deref().is_some_and(|k| k == "auto" || BorderStyle::parse(k).is_some()) {
+                    style = Some(pair(c));
+                } else if values::color_from(c).is_some() {
+                    color = Some(pair(c));
+                } else {
+                    width = Some(pair(c));
+                }
+            }
+            vec![
+                ("outline-width".into(), width.unwrap_or_else(|| ident_cv("medium"))),
+                ("outline-style".into(), style.unwrap_or_else(|| ident_cv("none"))),
+                ("outline-color".into(), color.unwrap_or_else(|| ident_cv("currentcolor"))),
+            ]
+        }
         _ => {
             // border, border-<side>
             let mut width = None;
@@ -958,6 +995,13 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             if keyword(v).as_deref() == Some("normal") { Some(0.0) } else { values::single(v).and_then(|c| values::length_px(c, ctx)) }
         ),
         "vertical-align" => set!(s.vertical_align, kw_enum(v, VerticalAlign::parse)),
+        "outline-width" => set!(s.outline_width, border_width(v, ctx)),
+        // `auto` is the UA's focus ring style: drawn solid.
+        "outline-style" => set!(s.outline_style, kw_enum(v, |k| if k == "auto" { Some(BorderStyle::Solid) } else { BorderStyle::parse(k) })),
+        "outline-color" => set!(s.outline_color, if keyword(v).as_deref() == Some("invert") { Some(ColorValue::CurrentColor) } else { values::color(v) }),
+        "outline-offset" => set!(s.outline_offset, values::single(v).and_then(|c| values::length_px(c, ctx))),
+        // `cursor: url(x.cur), pointer`: the keyword fallback is what we can show.
+        "cursor" => set!(s.cursor, significant(v).filter_map(|c| c.ident()).last().and_then(|k| Cursor::parse(&k.to_ascii_lowercase()))),
         "list-style-type" => set!(s.list_style_type, kw_enum(v, ListStyleType::parse)),
         "list-style-position" => set!(s.list_style_position, kw_enum(v, ListStylePosition::parse)),
         "border-spacing" => set!(s.border_spacing, significant(v).next().and_then(|c| values::length_px(c, ctx)).filter(|w| *w >= 0.0)),
@@ -1140,6 +1184,8 @@ pub enum Origin {
 #[derive(Debug, Clone, Copy)]
 #[derive(Default)]
 pub struct StyleContext {
+    /// Hover/active/focus state used for dynamic pseudo-classes.
+    pub state: crate::selector::ElementState,
     pub media: crate::media::MediaContext,
 }
 
@@ -1161,6 +1207,10 @@ struct RuleIndex<'a> {
     count: usize,
     /// Which rules this index holds: element rules, or one pseudo-element's.
     pseudo: Option<PseudoElement>,
+    /// Index only selectors that depend on element state.
+    only_state: bool,
+    /// Some indexed state selector has its state pseudo-class outside the subject.
+    beyond_subject: bool,
 }
 
 impl<'a> RuleIndex<'a> {
@@ -1174,8 +1224,11 @@ impl<'a> RuleIndex<'a> {
                 Rule::Style(sr) => {
                     *order += 1;
                     for sel in &sr.selectors {
-                        if sel.pseudo_element != self.pseudo {
+                        if sel.pseudo_element != self.pseudo || (self.only_state && !sel.is_state_dependent()) {
                             continue;
+                        }
+                        if self.only_state && sel.state_beyond_subject() {
+                            self.beyond_subject = true;
                         }
                         let ir = IndexedRule { selector: sel, decls: &sr.declarations, origin, order: *order };
                         let subj = sel.subject();
@@ -1202,11 +1255,15 @@ impl<'a> RuleIndex<'a> {
         }
     }
 
-    fn candidates(&self, doc: &Document, el: NodeId, out: &mut SmallVec<[IndexedRule<'a>; 32]>) {
+    fn reaches_descendants(&self) -> bool {
+        self.beyond_subject
+    }
+
+    fn candidates(&self, doc: &Document, state: &ElementState, el: NodeId, out: &mut SmallVec<[IndexedRule<'a>; 32]>) {
         let Some(e) = doc.element(el) else { return };
         let mut push = |list: &Vec<IndexedRule<'a>>| {
             for r in list {
-                if r.selector.matches_originating(doc, el) {
+                if r.selector.matches_originating(doc, state, el) {
                     out.push(*r);
                 }
             }
@@ -1291,6 +1348,12 @@ button { border: 2px outset buttonface; padding: 1px 6px; background-color: butt
 img { border-style: none; }
 summary { display: list-item; list-style-type: disclosure-closed; }
 details[open] > summary { list-style-type: disclosure-open; }
+:focus-visible { outline: auto 2px #D96B43; outline-offset: 1px; }
+input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offset: 0; }
+a:any-link, summary, label[for] { cursor: pointer; }
+input, textarea { cursor: text; }
+button, select, input[type=submit i], input[type=button i], input[type=reset i], input[type=checkbox i], input[type=radio i], input[type=image i], input[type=file i] { cursor: default; }
+:disabled { cursor: default; }
 "#;
 
 fn ua_sheet() -> &'static Stylesheet {
@@ -1308,10 +1371,13 @@ fn quirks_sheet() -> &'static Stylesheet {
 }
 
 /// Per-node computed styles plus cascade statistics.
+#[derive(Clone)]
 pub struct Styles {
     styles: Vec<Option<Arc<ComputedStyle>>>,
     before: HashMap<NodeId, Arc<ComputedStyle>>,
     after: HashMap<NodeId, Arc<ComputedStyle>>,
+    /// The element state these styles were computed with.
+    pub state: ElementState,
     pub rules_indexed: usize,
     pub selectors_matched: usize,
     pub match_time: Duration,
@@ -1350,20 +1416,124 @@ struct Matched<'a> {
 
 /// Computes styles for every element. `author` sheets are in cascade order (imports
 /// already spliced in before the sheet that imports them).
+fn build_index<'a>(doc: &Document, author: &[&'a Stylesheet], ctx: &StyleContext, pseudo: Option<PseudoElement>, only_state: bool) -> RuleIndex<'a> {
+    let mut index = RuleIndex { pseudo, only_state, ..Default::default() };
+    let mut order = 0;
+    index.add_sheet(ua_sheet(), Origin::UserAgent, ctx, &mut order);
+    if !doc.has_doctype {
+        index.add_sheet(quirks_sheet(), Origin::UserAgent, ctx, &mut order);
+    }
+    for s in author {
+        index.add_sheet(s, Origin::Author, ctx, &mut order);
+    }
+    index
+}
+
+/// Updates `styles` for a change of element state (`ctx.state` vs `styles.state`):
+/// only elements whose state-dependent rules match differently are restyled, together
+/// with their subtrees (for inheritance). Returns how many elements were restyled.
+///
+/// Not covered: state selectors reaching siblings (`a:hover + b`), which need a full
+/// [`compute_styles`].
+pub fn restyle_for_state(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext, styles: &mut Styles) -> usize {
+    let old = styles.state;
+    let new = ctx.state;
+    if old == new {
+        return 0;
+    }
+    styles.state = new;
+    let changed = old.changed_elements(&new, doc);
+    if changed.is_empty() {
+        return 0;
+    }
+    // Which elements' state-dependent matches differ between the two states?
+    let state_indexes = [None, Some(PseudoElement::Before), Some(PseudoElement::After)].map(|p| build_index(doc, author, ctx, p, true));
+    if state_indexes.iter().all(|i| i.count == 0) {
+        return 0;
+    }
+    let reaches_descendants = state_indexes.iter().any(|i| i.reaches_descendants());
+    let differs = |el: NodeId| {
+        state_indexes.iter().any(|index| {
+            let (mut a, mut b) = (SmallVec::new(), SmallVec::new());
+            index.candidates(doc, &old, el, &mut a);
+            index.candidates(doc, &new, el, &mut b);
+            let key = |v: &SmallVec<[IndexedRule; 32]>| v.iter().map(|r| (r.order, r.selector as *const Selector as usize)).collect::<SmallVec<[_; 8]>>();
+            key(&a) != key(&b)
+        })
+    };
+    let mut roots: Vec<NodeId> = Vec::new();
+    for &c in &changed {
+        if reaches_descendants {
+            // `.menu:hover .item`: descendants can change without the element changing.
+            for n in std::iter::once(c).chain(doc.descendants(c)) {
+                if doc.element(n).is_some() && differs(n) {
+                    roots.push(n);
+                }
+            }
+        } else if differs(c) {
+            roots.push(c);
+        }
+    }
+    restyle_subtrees(doc, author, ctx, styles, &roots)
+}
+
+/// Recomputes the styles of `roots` and everything below them (ancestors' styles are
+/// taken as they are). Returns the number of elements restyled.
+pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext, styles: &mut Styles, roots: &[NodeId]) -> usize {
+    if roots.is_empty() {
+        return 0;
+    }
+    // Drop roots inside other roots; they're restyled with their ancestor.
+    let mut tops: Vec<NodeId> = roots.iter().copied().filter(|&r| !roots.iter().any(|&o| o != r && doc.is_inclusive_ancestor(o, r))).collect();
+    tops.sort();
+    tops.dedup();
+    let index = build_index(doc, author, ctx, None, false);
+    let before_index = build_index(doc, author, ctx, Some(PseudoElement::Before), false);
+    let after_index = build_index(doc, author, ctx, Some(PseudoElement::After), false);
+    if styles.styles.len() < doc.len() {
+        styles.styles.resize(doc.len(), None);
+    }
+    let initial = Arc::new(ComputedStyle::initial());
+    let mut root_font_size = doc.document_element().and_then(|r| styles.get(r)).map_or(16.0, |s| s.font_size);
+    let mut count = 0;
+    for top in tops {
+        for id in std::iter::once(top).chain(doc.descendants(top)) {
+            let Some(e) = doc.element(id) else { continue };
+            // Children of `display: none` subtrees still get styles; layout skips them.
+            let mut rules = SmallVec::new();
+            index.candidates(doc, &ctx.state, id, &mut rules);
+            let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
+            let m = Matched { rules, inline, hints: presentational_hints(doc, id) };
+            let parent_style = doc.parent_element(id).and_then(|p| styles.styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
+            let is_root = doc.node(id).parent == Some(Document::ROOT);
+            let style = cascade_one(&m, &parent_style, is_root, root_font_size, ctx);
+            if is_root {
+                root_font_size = style.font_size;
+            }
+            for (pidx, is_before) in [(&before_index, true), (&after_index, false)] {
+                let mut prules = SmallVec::new();
+                pidx.candidates(doc, &ctx.state, id, &mut prules);
+                let map = if is_before { &mut styles.before } else { &mut styles.after };
+                map.remove(&id);
+                if prules.is_empty() {
+                    continue;
+                }
+                let pm = Matched { rules: prules, inline: Vec::new(), hints: Vec::new() };
+                let ps = cascade_one(&pm, &style, false, root_font_size, ctx);
+                if ps.content.is_some() && ps.display != Display::None {
+                    map.insert(id, Arc::new(ps));
+                }
+            }
+            styles.styles[id.index()] = Some(Arc::new(style));
+            count += 1;
+        }
+    }
+    count
+}
+
 pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext) -> Styles {
     let t0 = Instant::now();
-    let build = |pseudo: Option<PseudoElement>| {
-        let mut index = RuleIndex { pseudo, ..Default::default() };
-        let mut order = 0;
-        index.add_sheet(ua_sheet(), Origin::UserAgent, ctx, &mut order);
-        if !doc.has_doctype {
-            index.add_sheet(quirks_sheet(), Origin::UserAgent, ctx, &mut order);
-        }
-        for s in author {
-            index.add_sheet(s, Origin::Author, ctx, &mut order);
-        }
-        index
-    };
+    let build = |pseudo: Option<PseudoElement>| build_index(doc, author, ctx, pseudo, false);
     let index = build(None);
     let before_index = build(Some(PseudoElement::Before));
     let after_index = build(Some(PseudoElement::After));
@@ -1376,13 +1546,13 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
             let id = NodeId(i);
             let e = doc.element(id)?;
             let mut rules = SmallVec::new();
-            index.candidates(doc, id, &mut rules);
+            index.candidates(doc, &ctx.state, id, &mut rules);
             let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
             let hints = presentational_hints(doc, id);
             let mut before = SmallVec::new();
-            before_index.candidates(doc, id, &mut before);
+            before_index.candidates(doc, &ctx.state, id, &mut before);
             let mut after = SmallVec::new();
-            after_index.candidates(doc, id, &mut after);
+            after_index.candidates(doc, &ctx.state, id, &mut after);
             Some((Matched { rules, inline, hints }, before, after))
         })
         .collect();
@@ -1396,9 +1566,11 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
     let mut root_font_size = 16.0;
     let mut before = HashMap::new();
     let mut after = HashMap::new();
-    for (i, m) in matched.iter().enumerate() {
-        let Some((m, before_rules, after_rules)) = m else { continue };
-        let id = NodeId(i as u32);
+    // Tree order, not id order: scripts can move nodes under parents created later.
+    // Detached nodes (removed by scripts) get no style.
+    for id in doc.descendants(Document::ROOT) {
+        let i = id.index();
+        let Some((m, before_rules, after_rules)) = &matched[i] else { continue };
         let parent_style = doc.parent_element(id).and_then(|p| styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
         let is_root = doc.node(id).parent == Some(Document::ROOT);
         let style = cascade_one(m, &parent_style, is_root, root_font_size, ctx);
@@ -1422,6 +1594,7 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
         styles,
         before,
         after,
+        state: ctx.state,
         rules_indexed: index.count,
         selectors_matched,
         match_time,
@@ -1957,12 +2130,12 @@ mod tests {
         let sheet = parse_stylesheet(
             "@media (max-width: 600px) { #f { display: none } } @media (min-width: 601px) { #f { display: flex } } #fl { float: left }",
         );
-        let ctx = StyleContext { media: MediaContext { width: 1024.0, ..Default::default() } };
+        let ctx = StyleContext { media: MediaContext { width: 1024.0, ..Default::default() }, ..Default::default() };
         let st = compute_styles(&doc, &[&sheet], &ctx);
         assert_eq!(by_id(&doc, &st, "f").display, Display::Flex);
         assert_eq!(by_id(&doc, &st, "s").display, Display::Block, "flex items are blockified");
         assert_eq!(by_id(&doc, &st, "fl").display, Display::Block, "floats are blockified");
-        let narrow = StyleContext { media: MediaContext { width: 400.0, ..Default::default() } };
+        let narrow = StyleContext { media: MediaContext { width: 400.0, ..Default::default() }, ..Default::default() };
         let st = compute_styles(&doc, &[&sheet], &narrow);
         assert_eq!(by_id(&doc, &st, "f").display, Display::None);
     }
@@ -1991,6 +2164,58 @@ mod tests {
         assert_eq!(b.mask_image.as_deref(), Some("m.svg"));
         assert_eq!(b.mask_size, BgSize::Contain);
         assert_eq!(b.mask_repeat, (false, false));
+    }
+
+    #[test]
+    fn moved_nodes_inherit_from_their_new_parent() {
+        let mut doc = oxide_html::parse("<div style='color: red'></div>");
+        let span = doc.create_element("span");
+        let red = doc.find_element("div").unwrap();
+        // Create a parent after the child, then move the child under it.
+        let outer = doc.create_element("p");
+        doc.insert_before(red, outer, None);
+        doc.insert_before(outer, span, None);
+        assert!(span < outer);
+        let st = compute_styles(&doc, &[], &StyleContext::default());
+        assert_eq!(st.get(span).unwrap().color, Rgba::rgb(0xff0000));
+    }
+
+    #[test]
+    fn state_restyle_matches_a_full_cascade() {
+        let doc = oxide_html::parse(
+            "<!doctype html><ul class=menu><li id=a><a id=l href=#>x<b id=b>y</b></a></li><li id=c><input id=i></li></ul><p id=p>z</p>",
+        );
+        let sheet = parse_stylesheet(
+            "a:hover { color: rgb(255, 0, 0) } li:hover > a { text-decoration: underline }
+             .menu:hover #p, .menu:hover li { background-color: rgb(0, 0, 255) }
+             input:focus { border-color: rgb(0, 255, 0) } li:focus-within { color: rgb(1, 2, 3) }
+             a:active::after { content: '!' }",
+        );
+        let id = |s: &str| doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(s))).unwrap();
+        let base = StyleContext::default();
+        let mut styles = compute_styles(&doc, &[&sheet], &base);
+        let states = [
+            ElementState { hover: Some(id("b")), ..Default::default() },
+            ElementState { hover: Some(id("b")), active: Some(id("l")), ..Default::default() },
+            ElementState { hover: Some(id("i")), focus: Some(id("i")), ..Default::default() },
+            ElementState::NONE,
+        ];
+        for state in states {
+            let ctx = StyleContext { state, ..base };
+            restyle_for_state(&doc, &[&sheet], &ctx, &mut styles);
+            let full = compute_styles(&doc, &[&sheet], &ctx);
+            for n in doc.descendants(Document::ROOT).filter(|&n| doc.element(n).is_some()) {
+                let (a, b) = (styles.get(n).unwrap(), full.get(n).unwrap());
+                assert_eq!((a.color, a.background(), a.text_decoration_line), (b.color, b.background(), b.text_decoration_line), "{state:?} {n:?}");
+                assert_eq!(styles.after(n).is_some(), full.after(n).is_some(), "{state:?} ::after {n:?}");
+            }
+        }
+        // The hovered link (inside the hovered <li>) is red and underlined.
+        let ctx = StyleContext { state: states[0], ..base };
+        let full = compute_styles(&doc, &[&sheet], &ctx);
+        assert_eq!(full.get(id("l")).unwrap().color, Rgba::rgb(0xff0000));
+        assert_eq!(full.get(id("c")).unwrap().background(), Rgba::rgb(0x0000ff));
+        assert_eq!(full.get(id("p")).unwrap().background(), Rgba::TRANSPARENT);
     }
 
     #[test]
