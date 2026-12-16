@@ -1,186 +1,215 @@
+<div align="center">
+
+<img src="assets/icon/oxide-icon.svg" alt="Oxide" width="128" height="128">
+
 # Oxide
 
-A web browser written from scratch in Rust. **Phase 4: pages run JavaScript (Boa) against a live DOM, with an event loop per tab, on top of the Phase 3 fetch → style → layout → GPU paint pipeline.**
+A web browser engine and shell written from scratch in Rust, with a GPU rendering pipeline built on `wgpu`.
+
+[![Rust 2024](https://img.shields.io/badge/rust-2024_edition-orange?logo=rust)](https://doc.rust-lang.org/edition-guide/rust-2024/)
+[![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-orange)](Cargo.toml)
+[![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-blue)](LICENSE.txt)
+![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-lightgrey)
+
+</div>
+
+---
+
+## Overview
+
+Oxide is an experimental browser in which every stage of the page pipeline, from the HTML tokenizer to the layout engine, is written for this project. Third-party crates supply the foundations — `hyper` and `rustls` for transport, `wgpu` and `glyphon` for the GPU and text, Boa for JavaScript, SQLite for storage — while parsing, the cascade, layout, painting and the browser UI are Oxide's own.
+
+The browser chrome is a custom immediate-mode UI drawn by the same `wgpu` renderer as page content: a collapsible, resizable sidebar with tree-style tabs and workspaces, a floating command palette, split view and a zen mode. All chrome visuals come from a single set of design tokens.
+
+Oxide is a pre-alpha project. Real pages such as Hacker News and Wikipedia load, run their scripts and respond to input, but large parts of the web platform are still missing (see [Known limitations](#known-limitations)). Development and testing happen on Windows 11; other platforms have not been verified.
+
+## Features
+
+What is implemented today, by subsystem.
+
+**Networking** (`oxide-net`)
+- HTTP/1.1 and HTTP/2 over `hyper`, negotiated with ALPN; TLS via `rustls` with the `aws-lc-rs` provider and post-quantum key exchange (X25519MLKEM768) where the server supports it.
+- HTTPS-Only mode by default: `http://` URLs and redirects are upgraded.
+- Redirects (up to 20), timeouts, a 32 MiB body cap, streaming progress, and gzip/deflate/brotli decoding.
+- HTTP cache with revalidation (`ETag`, `Last-Modified`): a 64 MiB in-memory LRU backed by a 256 MB on-disk tier.
+- Cookie jar partitioned by top-level site, with `SameSite`, `Secure`, `HttpOnly` and persistent cookies.
+- CORS for script requests, including preflights and credentialed requests.
+- Charset detection: BOM, `Content-Type`, `<meta>` prescan, then UTF-8.
+
+**HTML and CSS** (`oxide-html`, `oxide-css`)
+- Byte-oriented HTML5 tokenizer and an error-tolerant tree builder producing an arena DOM, with a mutation API for scripts.
+- CSS Syntax Level 3 tokenizer and parser; `@media` and `@import` (fetched concurrently).
+- Selectors: type, class, id, attribute (all operators), combinators, structural pseudo-classes, `:not()`/`:is()`/`:where()`, `::before`/`::after`, and live `:hover`, `:active`, `:focus` and `:focus-visible`.
+- Media Queries Level 4, including range syntax and `prefers-color-scheme`.
+- `calc()`/`min()`/`max()`/`clamp()`, custom properties with `var()`, modern and legacy colour syntax.
+- Cascade with origins, `!important`, presentational hints and quirks-mode table rules; selector matching runs in parallel with `rayon`. Hover and focus changes restyle incrementally.
+
+**Layout** (`oxide-layout`)
+- Block flow with margin collapsing, floats and block formatting contexts.
+- Inline layout: `white-space` modes, line breaking, baseline alignment, inline backgrounds and borders.
+- Flexbox (row/column, wrap, grow/shrink, gaps, alignment), automatic table layout with `colspan`, and relative, absolute and fixed positioning with `z-index`.
+- Overflow clipping, list markers, replaced elements (images, form controls) and a flat display list with hit-testing regions.
+
+**Rendering** (`oxide-gfx`)
+- A single instanced SDF pipeline for rounded rectangles, borders, gradients, soft shadows and stroked icons.
+- Text shaping and rasterisation through `glyphon` / cosmic-text, with a shared glyph atlas and shaping caches.
+- Images as GPU textures: PNG, JPEG, GIF (first frame), WebP, ICO, BMP, SVG via `resvg`, and `data:` URLs; `background-image` and `mask-image` with size, position and repeat.
+- On-demand rendering with FIFO (vsync) presentation; an idle window draws nothing.
+
+**JavaScript and interaction** (`oxide-js`, `oxide-core`)
+- Boa-based runtime with a per-page event loop: timers, `requestAnimationFrame`, promises and microtasks, `DOMContentLoaded` and `load`.
+- DOM bindings for nodes, events (capture and bubble), `classList`, `dataset`, `style`, `innerHTML`, `MutationObserver`, `fetch`/`XMLHttpRequest`, `URL`, `FormData`, `Blob`, `TextEncoder`/`TextDecoder`, `localStorage` (in memory) and more.
+- Pointer, focus and keyboard events routed to the page; editable text fields, checkboxes, radios, labels and GET/POST form submission.
+
+**Process isolation and persistence**
+- Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `bincode` frames. Networking, cookies, styling, layout and painting stay in the browser process.
+- On Windows, renderers drop their privileges, run at Low integrity and sit in a job object with memory and UI limits. A crashed renderer shows a recovery page without affecting other tabs.
+- A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists) and persistent cookies. The previous session is restored on start.
+
+**Browser UI** (`oxide-ui`)
+- Collapsible, resizable sidebar with navigation controls, omnibox, pinned essentials, workspaces and tree-style tab groups.
+- Floating command palette (`Ctrl+K` / `Ctrl+L`) with fuzzy search over open tabs, commands, workspaces, bookmarks and history; text that isn't a URL is searched on DuckDuckGo.
+- Split view, zen (fullscreen) mode, dark and light themes, background-tab hibernation after 10 minutes.
+- Internal pages: `oxide://newtab`, `oxide://about`, and `oxide://tokens`, a live specimen of the design system.
+
+## Architecture
 
 ```
-cargo run                                   # browser window (OXIDE_LOG=debug for more logging)
-cargo run -- https://news.ycombinator.com   # open URLs at startup
-cargo run -- --dump en.wikipedia.org        # headless: fetch, parse, style, lay out; print timings and the styled DOM
-cargo run -- --dump <url> --js              # same, after page scripts have run and settled
-cargo run -- --dump <url> --click 'a#x'     # also click an element through the page's JS and report the outcome
-cargo test --workspace                      # add `-p oxide-net -- --ignored` for live-network tests
+URL ─► oxide-net ─► oxide-html ─► oxide-css ─► oxide-layout ─► DisplayList ─► oxide-gfx ─► wgpu
+       fetch,       tokenize,     parse,       box tree,       paint items,   quads, text,
+       TLS, cache   tree build    cascade      block/inline/   hit regions    images
+                                               flex/table
 ```
 
-## Workspace
+`oxide-core` drives this pipeline: it fetches and parses the document, loads stylesheets and images, and runs the cascade on a Tokio runtime. The resulting `Page` is shared with the UI thread, which lays it out and paints it through `oxide-gfx`. Scripts run in a per-tab renderer process; a broker thread in the browser applies their DOM updates, restyles, and publishes new page snapshots for layout.
 
-| Crate | Phase | Status |
-|---|---|---|
-| `oxide` | 1 | Binary entry point, `tracing` setup |
-| `oxide-ui` | 1 | Design tokens, immediate-mode UI, chrome, command palette, window loop |
-| `oxide-gfx` | 1 | wgpu renderer: SDF rounded rects / hairlines / shadows / capsule strokes + glyphon text, layered scenes |
-| `oxide-core` | 1–2 | Browser model (workspaces, tabs, history, hibernation) and the page pipeline: fetch → decode → parse → stylesheets → cascade, on Tokio |
-| `oxide-net` | 2 | HTTP/1.1 + HTTP/2 (hyper, rustls + aws-lc-rs with post-quantum key exchange), HTTPS-Only, redirects, RFC 9111 memory cache, partitioned cookie jar, charset sniffing |
-| `oxide-html` | 2 | Byte-oriented HTML5 tokenizer, error-tolerant tree builder, arena DOM with interned names |
-| `oxide-css` | 2 | CSS Syntax L3, Selectors L4 subset, Media Queries L4, `calc()`/`min()`/`max()`/`clamp()`, colours, shorthands, `var()`, cascade with rayon-parallel matching |
-| `oxide-layout` | 3 | Box tree (anonymous blocks, `::before`/`::after`, replaced elements), block flow with margin collapsing and floats, inline layout with line breaking and baseline alignment, flexbox, automatic tables, relative/absolute/fixed positioning, overflow clipping, list markers, display list with link regions |
-| `oxide-js` | 4 | Stub |
-
-Every third-party crate is pinned once in the root `Cargo.toml`, later phases included
-(hyper/rustls/quinn, cssparser, boa_engine, rusqlite, ipc-channel). Entries no member uses yet are not built.
-
-## Design system (`crates/oxide-ui/src/tokens.rs`)
-
-- Neutral surface ramp `bg-canvas / bg-sidebar / bg-surface / bg-elevated / bg-hover`, dark and light.
-- One accent, oxidised copper `#D96B43`, used only for focus rings, primary actions and progress.
-- Brand: `assets/icon/` (app icon, mark, small-size favicon cut) is the window, taskbar and `.exe` icon (`crates/oxide/build.rs` generates the `.ico`) and the mark on `oxide://newtab` and `oxide://about` (`crates/oxide-ui/src/brand.rs`). Chrome icons stay code-drawn strokes.
-- 1px hairlines (`rgba(255,255,255,.08)` / `rgba(0,0,0,.08)`); shadows only on the command palette.
-- 4px grid, enforced by unit tests; type scale 13/12/11 in the chrome, mono for URLs and badges.
-- One easing curve, `cubic-bezier(0.2, 0, 0, 1)`, at 120/160/180 ms; animations retarget without jumping.
-- States: hover +4% luminance, pressed −2% and 0.98 scale, focus-visible 2px accent ring.
-
-Open `oxide://tokens` (the first tab, or *Open Design System* in the palette) for a live specimen.
-
-## Shortcuts
-
-| | |
+| Crate | Responsibility |
 |---|---|
-| `Ctrl K` / `Ctrl T` | Command palette, results open in a new tab |
-| `Ctrl L` | Palette prefilled with the current URL, navigates this tab |
-| `Ctrl B` | Collapse/expand the sidebar (viewport goes edge-to-edge) |
-| `Ctrl Alt S` / `F11` | Zen mode: all chrome hidden, fullscreen |
-| `Ctrl \` | Split view |
-| `Ctrl W`, `Ctrl R`, `Alt ←/→`, `Ctrl Tab` | Close, reload, back/forward, cycle tabs |
-| `Alt 1–3` | Switch workspace |
-| `Tab` / `Shift Tab`, `Enter` | Keyboard focus through the chrome |
+| [`oxide`](crates/oxide) | Binary entry point: CLI, logging, renderer-process dispatch, Windows `.exe` icon |
+| [`oxide-ui`](crates/oxide-ui) | Window and event loop (`winit`), design tokens, immediate-mode UI, sidebar, command palette, internal pages, page view |
+| [`oxide-gfx`](crates/oxide-gfx) | `wgpu` renderer: SDF quads, text via `glyphon`, image textures, layered scenes |
+| [`oxide-core`](crates/oxide-core) | Browser model (tabs, workspaces, history), load pipeline, image loading, renderer processes, IPC, sandbox, profile storage |
+| [`oxide-net`](crates/oxide-net) | HTTP client, TLS, HTTP cache, cookie jar, charset decoding |
+| [`oxide-html`](crates/oxide-html) | HTML tokenizer, tree builder, arena DOM and its mutation API, form state |
+| [`oxide-css`](crates/oxide-css) | CSS tokenizer and parser, selectors, media queries, values, cascade |
+| [`oxide-layout`](crates/oxide-layout) | Box generation, layout algorithms, display list |
+| [`oxide-js`](crates/oxide-js) | JavaScript runtime on Boa, native DOM primitives and the JS prelude that builds the Web API |
 
-## Rendering notes
+All third-party dependencies are pinned once in the root [`Cargo.toml`](Cargo.toml) and inherited by the member crates.
 
-- Frames render on demand: input, a running animation, a page load or the caret timer schedule the next frame. An idle window draws nothing.
-- Present mode is FIFO (vsync), so animations run at the display's refresh rate (120 Hz+ where available).
-- Composition happens in sRGB space, as browsers do, so token alphas match their CSS meaning.
-- Spans `ui.build`, `gfx.prepare`, `gfx.encode`, `text.shape` cover the frame. The sidebar badge shows CPU frame time, plus FPS while animating.
+## Getting started
 
-## Phase 2 status
+### Prerequisites
 
-Measured with `oxide --dump` on this machine:
+- **Rust** 1.88 or newer (edition 2024), installed via [rustup](https://rustup.rs).
+- **A C compiler.** `aws-lc-rs` (TLS) and the bundled SQLite are compiled from C sources: MSVC Build Tools on Windows, Xcode Command Line Tools on macOS, `gcc` or `clang` on Linux.
+- **A GPU driver supported by `wgpu`:** Vulkan or DirectX 12 on Windows, Metal on macOS, Vulkan on Linux.
+- **Linux only:** the `winit` windowing libraries, for example on Debian/Ubuntu:
+  ```sh
+  sudo apt install libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev mesa-vulkan-drivers
+  ```
 
-| Page | Elements | Style rules | Parse | Cascade |
-|---|---|---|---|---|
-| example.com | 10 | 2 | 0.1 ms | 1 ms |
-| news.ycombinator.com | 779 | 98 | 0.7 ms | 3 ms |
-| en.wikipedia.org/wiki/Rust_(programming_language) | 9,839 | 1,470 | 8.5 ms | 37 ms |
+> **Platform status.** Oxide is developed and tested on Windows 11. The macOS window code has not been compiled, Linux is untested, and the renderer sandbox is applied only on Windows.
 
-Known gaps: no adoption-agency algorithm or foster parenting in the tree builder; only the
-commonly used named character references; `:has()` and `:visited` parse but never match;
-`@supports` blocks are always applied; no HTTP/3 or content blocking yet.
+### Build and run
 
-## Phase 3 status
+```sh
+git clone https://github.com/itsSerotini/oxide.git
+cd oxide
 
-Layout runs on the UI thread with the same shaper that paints (cosmic-text via glyphon), cached
-per tab and viewport width. Measured with `oxide --dump` (first layout / re-layout):
+cargo build --release
+cargo run --release                                   # open the browser window
+cargo run --release -- news.ycombinator.com example.com   # open URLs in tabs at startup
+```
 
-| Page | Boxes | Paint items | Layout (cold / warm) |
-|---|---|---|---|
-| example.com | 3 | 3 | 10 ms / 0.02 ms |
-| news.ycombinator.com | 462 | 484 | 26 ms / 1 ms |
-| Wikipedia "Rust (programming language)" | 1,715 | 7,637 | ~90 ms / ~14 ms |
+Debug builds (`cargo run`) are usable: workspace crates build at `opt-level = 1` and dependencies at `opt-level = 3`.
 
-Painting culls to the viewport; links show a status pill and navigate on click (Ctrl-click opens
-a new tab). Pages without a doctype get the quirks-mode table rule; legacy attributes
-(`bgcolor`, `width`, `align`, `valign`, `cellpadding`, `cellspacing`, `<font>`, …) map to CSS.
+Headless mode loads a page without a window and prints timings and the styled DOM, which is useful for debugging:
 
-Images load after the page is shown (up to 8 at a time) and are drawn as GPU textures: PNG, JPEG,
-GIF (first frame), WebP, ICO and BMP via `image`, SVG via `resvg` at 2x, plus `data:` URLs.
-`background-image` (size, position, repeat) and `mask-image` are painted; layout uses intrinsic
-image sizes and keeps aspect ratios under `max-width`.
+```sh
+cargo run -- --dump <url> [--width N] [--lines N]   # fetch, parse, style and lay out
+cargo run -- --dump <url> --js                      # also run the page's scripts until they settle
+cargo run -- --dump <url> --click <selector>        # also click an element through the page's JS
+```
 
-Known gaps: no gradients, multiple background layers, animated GIFs, `srcset` density selection
-or inline `<svg>` rendering; CSS Grid is laid out as flexbox; no `rowspan`, `border-collapse`, `text-align:
-justify` or `vertical-align` beyond the common cases; absolutely positioned
-boxes use an approximate static position; the first layout of a large page (~90 ms) happens on
-the UI thread.
+| Environment variable | Effect |
+|---|---|
+| `OXIDE_LOG` | Log filter, e.g. `debug`, `trace` or `info,js=debug` (page console output) |
+| `OXIDE_PROFILE` | Profile folder (default: `%LOCALAPPDATA%\Oxide\Profile` on Windows, the XDG data directory elsewhere) |
+| `OXIDE_SINGLE_PROCESS` | Run pages on threads instead of renderer processes |
+| `OXIDE_TRACE_DOM` | Log destructive DOM operations performed by scripts |
 
-## Phase 4 status
+### Tests
 
-Every loaded page gets its own page thread (`oxide-core/src/script.rs`), scripts or not. The thread
-owns a Boa context and a mutable copy of the DOM. Classic scripts (inline, `src`, `defer`/`async`
-treated as in-order, `nomodule` fallbacks) run after first paint. Then `DOMContentLoaded` and
-`load` fire, and the thread runs an event loop: timers, `requestAnimationFrame`, fetch completions,
-dynamically inserted `<script src>`, and page clicks. Each time the DOM changes, the thread restyles
-it and sends the UI a new page snapshot.
+```sh
+cargo test --workspace                     # unit and integration tests
+cargo test -p oxide-net -- --ignored       # tests that need the live network
+cargo clippy --workspace --all-targets
+```
 
-The DOM API is two layers: about 45 native primitives on node ids (`oxide-js/src/natives.rs`), and
-a JS prelude (`prelude.js`) that builds the Web API on top. That prelude covers:
+On Windows, a running `oxide.exe` locks the binary and makes builds of the `oxide` crate fail with "Access is denied"; close the browser first, or use `cargo test --workspace --exclude oxide`.
 
-- nodes, elements, fragments, events (capture and bubble), inline `on*` handlers
-- `classList`, `dataset`, `style`, `innerHTML`/`outerHTML`, selectors
-- timers, `fetch`/`XMLHttpRequest` (GET), `URL`, `location`/`history`, storage
-- `DOMParser` and `createHTMLDocument`
+### Keyboard shortcuts
 
-Clicks hit-test the display list to the element under the pointer. A click goes through the
-page's handlers first, then the default action, such as following a link (unless
-`preventDefault`).
+| Keys | Action |
+|---|---|
+| `Ctrl+K` | Command palette; results open in a new tab |
+| `Ctrl+L` | Command palette prefilled with the current URL; navigates the current tab |
+| `Ctrl+T` | New tab (opens the palette) |
+| `Ctrl+W` | Close tab |
+| `Ctrl+R` / `F5` | Reload |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Alt+←` / `Alt+→` | Back / forward (mouse back/forward buttons also work) |
+| `Ctrl+B` | Collapse or expand the sidebar |
+| `Ctrl+\` | Toggle split view |
+| `Ctrl+Alt+S` / `F11` | Zen mode (fullscreen, chrome hidden) |
+| `Alt+1` – `Alt+3` | Switch workspace |
+| `Tab` / `Shift+Tab`, `Enter` / `Space` | Move keyboard focus through the chrome, activate |
+| `Esc` | Leave zen mode, clear focus |
+| `Ctrl+click` on a link | Open in a new tab |
 
-| Page | Scripts | Run time |
-|---|---|---|
-| news.ycombinator.com | 1 | ~13 ms |
-| Wikipedia "Rust (programming language)" | 4 (+ ResourceLoader modules) | ~100 ms |
+Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` opens it and `Esc` closes the palette. Keys not claimed by a browser shortcut go to the page that was clicked last.
 
-Known gaps:
+## Roadmap
 
-- **Input:** text fields are single-line (textarea line breaks show as spaces); no text selection, clipboard paste or IME; no `<select>` popup; no focus ring on inline elements (links); keys don't scroll the page.
-- **APIs:** geometry APIs (`getBoundingClientRect`, `offset*`) return 0; no `document.write`, custom elements, Shadow DOM, iframes or WebSockets; canvas is a no-op stub; `fetch` response bodies are text (binary responses aren't byte-exact).
-- **Not run or loaded:** ES modules are skipped; images inserted by script aren't fetched.
-- **Viewport:** media queries are not re-evaluated on resize.
-- **Styling:** `:hover`/`:focus` rules that reach siblings (`a:hover + b`) aren't restyled incrementally.
-- **Process model:** scripts share the browser process (no sandbox yet).
+- [x] **Phase 1 — Shell and rendering foundation:** `winit` window, `wgpu` renderer, text, design tokens, immediate-mode UI, sidebar, tabs and workspaces, command palette, split view, zen mode.
+- [x] **Phase 2 — Networking and parsing:** HTTP/1.1 and HTTP/2 with TLS, HTTPS-Only, cache, cookies, HTML5 parsing, CSS parsing and the cascade.
+- [x] **Phase 3 — Layout and painting:** block, inline, float, flex, table and positioned layout, display list, GPU painting, images, links.
+- [x] **Phase 4 — JavaScript and interaction:** Boa runtime, per-tab event loop, DOM bindings, pointer/keyboard/focus events, form controls and submission, CORS.
+- [ ] **Phase 5 — Isolation, persistence and tooling** *(in progress)*
+  - [x] Renderer processes with IPC and crash recovery
+  - [x] Windows sandbox (Low integrity, dropped privileges, job object)
+  - [x] SQLite profile: history, bookmarks, session restore, persistent cookies
+  - [x] Disk-backed HTTP cache
+  - [ ] Docked DevTools (DOM tree, computed styles, console, network log)
+  - [ ] UI for clearing browsing data
+  - [ ] Renderer hang detection
+  - [ ] Sandboxing on macOS and Linux, and at the network level
 
-### Interaction (Phase 4 polish)
+Beyond Phase 5, the main open areas are geometry APIs backed by real layout (`getBoundingClientRect`), CSS transforms, `box-shadow`, web fonts and Grid, ES modules, iframes, custom elements and Shadow DOM, text selection and clipboard, and moving layout off the UI thread.
 
-- **Element state:** `:hover`, `:active`, `:focus`, `:focus-within` and `:focus-visible` match real state (plus `:required`/`:optional`/`:read-only`/`:read-write`). State lives outside the DOM; a hover publishes an incremental restyle that reuses the document (Wikipedia: 1–12 ms instead of a ~37 ms full cascade), and hovers that change no style publish nothing.
-- **Pointer events:** the UI hit-tests every frame and sends hover, press and release to the page thread, which fires `mouseover`/`out`/`enter`/`leave`, `pointerdown`/`up`, `mousedown`/`up` and `click`. CSS `cursor` picks the mouse cursor.
-- **Focus and keys:** a click focuses the nearest focusable element (with `focus`/`blur`/`focusin`/`focusout`), and Tab / Shift+Tab move through focusable elements. Keys not taken by browser shortcuts go to the last page clicked (`keydown`/`keypress`/`keyup`). The UA focus ring is a 2px copper `outline` (the `outline` property is new).
-- **Text fields:** typing, Backspace/Delete (Ctrl for words), arrows, Home/End and `maxlength`, with `input` and `change` events and a caret; passwords are masked. Values live in a `FormState` next to the DOM (`.value` reads and writes it).
-- **Forms:** checkboxes and radios toggle (and revert if the click is cancelled), labels forward clicks, Enter submits, and GET forms navigate with an `application/x-www-form-urlencoded` query. Checkboxes and radios are drawn natively in the accent colour.
+## Known limitations
 
-### Compatibility quick wins
+A non-exhaustive list; [`HANDOFF.md`](HANDOFF.md) documents the current state in detail.
 
-- **Compression:** requests advertise `gzip, deflate, br`, and responses are decoded (stacked codings too). Wikipedia's document now downloads in about half the time.
-- **Requests with bodies:** `fetch`/XHR support any method, request headers (browser-controlled ones such as `Cookie` and `Host` are ignored) and bodies: strings, `URLSearchParams`, `FormData` (multipart), `Blob` and typed arrays. POST forms submit `application/x-www-form-urlencoded`, `multipart/form-data` or `text/plain`, and 303 (or 301/302 after POST) redirects continue as GET.
-- **Same-origin policy:** same-origin requests send cookies. Cross-origin requests send `Origin`, and send cookies only with `credentials: 'include'` (which then needs `Access-Control-Allow-Credentials`). Non-simple cross-origin requests get an `OPTIONS` preflight. Responses are exposed only with a matching `Access-Control-Allow-Origin`, cross-origin headers are filtered to the safelist plus `Access-Control-Expose-Headers`, and `no-cors` responses are opaque.
-- **Cookies for scripts:** `document.cookie` reads and writes the real (partitioned) cookie jar, minus `HttpOnly` cookies, which scripts can neither see nor overwrite.
-- **New APIs:**
-  - `MutationObserver` (real records, `subtree`, old values, async delivery)
-  - `TextEncoder`/`TextDecoder` (UTF-8)
-  - `Blob`, `File`, `FormData`, `Request`, `AbortController`/`AbortSignal`
-  - `TreeWalker`/`NodeIterator`/`NodeFilter`, `MessageChannel`/`MessagePort`, same-window `postMessage`
-  - `new Image()`/`Audio()`/`Option()`, `document.createEvent` with `init*Event`
-  - a no-op canvas 2D context
-- **Measured:** YouTube's script errors went from 6 (4 of them missing APIs) to 3. The remaining 3 are its Polymer/custom-elements bootstrap, which needs custom elements and Shadow DOM.
+- **CSS:** no Grid (laid out as flexbox), transforms, transitions, animations, `box-shadow`, `@font-face` or multiple background layers; `lab()`/`oklch()`/`color-mix()` are not supported.
+- **Layout:** no `text-align: justify`, `rowspan`, `border-collapse`, scroll containers inside the page, inline SVG or iframe contents; media queries and viewport units are not re-evaluated on resize.
+- **JavaScript:** ES modules are skipped; geometry APIs return 0; no `document.write`, custom elements, Shadow DOM or WebSockets; canvas is a no-op stub.
+- **Input:** no text selection, clipboard, IME or `<select>` popup; text fields are single-line.
+- **Network:** no HTTP/3, no content blocking, no public-suffix list for cookie partitioning; the HTTP cache ignores `Vary`.
+- **Platforms:** see [Platform status](#prerequisites) above.
 
-## Phase 5 status: persistence and disk cache
+## Contributing
 
-Phase 5 is process isolation, caching, persisted history and bookmarks, and DevTools. Done so far:
+Oxide is at an early stage, and the internal APIs change often. Before larger changes, please open an issue to discuss the approach.
 
-- **Profile folder:** `%LOCALAPPDATA%\Oxide\Profile` (Windows) or `~/.local/share/oxide/profile`; `OXIDE_PROFILE` overrides it. It holds SQLite databases (bundled `rusqlite`, WAL mode):
-  - `browser.db`: history (visit counts, last visit), bookmarks, and the open session (workspaces, groups, essentials, every tab's back/forward list, active and split tabs, mute state).
-  - `cookies.db`: persistent cookies (`Max-Age`/`Expires`), restored at start. Session cookies stay in memory, as in other browsers. `Expires=` dates are now honoured; previously only `Max-Age` was.
-  - `Cache/http.db`: the HTTP cache's disk tier (256 MB, least-recently-used eviction). Memory misses fall through to it, and freshness carries across restarts.
-- **Restore:** at start the last session comes back, with tabs unloaded and the active one loading immediately. The first run gets the demo session, with its history and bookmarks seeded into the profile.
-- **Saving:** history and bookmark changes are written as they happen. The session is saved at most every 2 s when it changed, and on close.
-- **Measured:** after a restart, Hacker News's stylesheet comes from disk in 2 ms instead of 1.5 s from the network.
+- Read [`HANDOFF.md`](HANDOFF.md) first: it describes the architecture, the cross-crate contracts (such as `NodeId` as the join key and the coordinate spaces) and the known pitfalls.
+- Keep `cargo test --workspace` passing and `cargo clippy --workspace --all-targets` free of warnings.
+- Add third-party dependencies only through `[workspace.dependencies]` in the root `Cargo.toml`.
+- Chrome visuals come from the design tokens in `crates/oxide-ui/src/tokens.rs`, and UI icons are code-drawn strokes in `crates/oxide-ui/src/icons.rs`; don't add icon files or hard-coded colours.
+- Treat messages from renderer processes as untrusted input, and never write to stdout from code that can run in a renderer: stdout carries the IPC stream.
+- After changes to IPC, the renderer, the broker or the sandbox, run both `oxide-core`'s tests (single-process mode) and `crates/oxide/tests/renderer_process.rs` (real processes).
 
-Still to do in Phase 5: docked DevTools. There's no UI yet for clearing history, cookies or the cache (`NetClient::clear_cache`/`clear_cookies` and `Browser::clear_history` exist).
+## License
 
-### Process isolation
-
-Each loaded tab's page runs in its own renderer process, `oxide.exe --renderer`. The renderer holds the page's DOM and JavaScript and nothing else:
-
-- **Browser side:** networking (with CORS), the cookie jar, styling, layout and painting stay in the browser. A per-tab broker thread restyles each update from the renderer off the UI thread: a full cascade after DOM changes, incremental after hover, focus or typing.
-- **IPC:** length-prefixed `bincode` frames over the renderer's stdin/stdout. The renderer sends DOM snapshots, interaction state, and fetch, script-load and cookie requests. The browser answers cookie requests only for the page's own origin.
-- **Sandbox (Windows):** a job object kills all renderers when the browser exits, caps each at 4 GB, and blocks clipboard, desktop and global-atom access. Before touching page content, each renderer disables its privileges and drops to Low integrity, so it can't write to the user's files. At startup it reports this; the log line is `renderer ready low_integrity=true privileges_dropped=true writes_blocked=true`.
-- **Crashes:** a renderer that dies shows "This page crashed" with *Try again*; the browser and other tabs keep running.
-- **Single process:** `OXIDE_SINGLE_PROCESS=1` runs pages as threads, as before (tests use this mode).
-- **Measured:** Wikipedia's scripts run in about 70 ms in the renderer, against about 100 ms before, because styling moved off the page's thread. A renderer starts in about 10 ms.
-
-Not yet: hang detection (a renderer stuck in a script loop isn't killed), no network-level sandbox (renderers simply have no network code, but aren't blocked from sockets), and sandbox restrictions only on Windows.
+Oxide is licensed under the [Mozilla Public License 2.0](LICENSE.txt).
