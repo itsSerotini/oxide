@@ -9,6 +9,19 @@ use std::time::{Duration, Instant};
 use cookie::{Cookie, SameSite};
 use url::Url;
 
+use crate::schema::{self, SchemaError};
+
+/// `cookies.db` schema history; see [`crate::schema`]. Append only.
+const MIGRATIONS: &[&str] = &[
+    // v1: the schema before versioning.
+    "CREATE TABLE IF NOT EXISTS cookies (
+         name TEXT NOT NULL, value TEXT NOT NULL, domain TEXT NOT NULL, host_only INTEGER NOT NULL,
+         path TEXT NOT NULL, secure INTEGER NOT NULL, http_only INTEGER NOT NULL, same_site TEXT NOT NULL,
+         expires INTEGER NOT NULL, partition TEXT NOT NULL,
+         PRIMARY KEY (name, domain, path, partition)
+     );",
+];
+
 #[derive(Debug, Clone)]
 pub struct StoredCookie {
     pub name: String,
@@ -123,20 +136,13 @@ impl CookieJar {
     /// A jar backed by the SQLite database at `path`: loads the unexpired persistent
     /// cookies and writes changes through. Falls back to memory only on error.
     pub fn open(path: &std::path::Path) -> Self {
-        let conn = (|| -> rusqlite::Result<rusqlite::Connection> {
+        let conn = (|| -> Result<rusqlite::Connection, SchemaError> {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let conn = rusqlite::Connection::open(path)?;
-            conn.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 CREATE TABLE IF NOT EXISTS cookies (
-                     name TEXT NOT NULL, value TEXT NOT NULL, domain TEXT NOT NULL, host_only INTEGER NOT NULL,
-                     path TEXT NOT NULL, secure INTEGER NOT NULL, http_only INTEGER NOT NULL, same_site TEXT NOT NULL,
-                     expires INTEGER NOT NULL, partition TEXT NOT NULL,
-                     PRIMARY KEY (name, domain, path, partition)
-                 );",
-            )?;
+            let mut conn = rusqlite::Connection::open(path)?;
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            schema::migrate(&mut conn, "cookies.db", MIGRATIONS)?;
             let now = crate::cache::unix_ms(std::time::SystemTime::now());
             conn.execute("DELETE FROM cookies WHERE expires <= ?1", [now])?;
             Ok(conn)
@@ -291,6 +297,52 @@ mod tests {
         assert_eq!(jar.header_for(&page, &page).unwrap(), "keep=1; until=2", "session and deleted cookies don't come back");
         jar.clear();
         assert!(CookieJar::open(&db).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `cookies.db` as builds before schema versioning left it, holding one
+    /// persistent cookie for `site.example`.
+    fn write_unversioned_jar(db: &std::path::Path) {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        let far = crate::cache::unix_ms(std::time::SystemTime::now()) + 3_600_000;
+        conn.execute(
+            "INSERT INTO cookies VALUES ('old', '1', 'site.example', 1, '/', 0, 0, 'Lax', ?1, 'site.example')",
+            [far],
+        )
+        .unwrap();
+        assert_eq!(schema::version(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn unversioned_cookie_store_is_migrated_with_its_cookies() {
+        let dir = std::env::temp_dir().join(format!("oxide-test-cookies-v0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("cookies.db");
+        write_unversioned_jar(&db);
+        let page = u("https://site.example/");
+        let mut jar = CookieJar::open(&db);
+        assert_eq!(jar.header_for(&page, &page).as_deref(), Some("old=1"));
+        assert_eq!(schema::version(jar.store.as_ref().unwrap()).unwrap() as usize, MIGRATIONS.len());
+        drop(jar);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cookie_store_from_a_newer_build_falls_back_to_memory() {
+        let dir = std::env::temp_dir().join(format!("oxide-test-cookies-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("cookies.db");
+        write_unversioned_jar(&db);
+        rusqlite::Connection::open(&db).unwrap().execute_batch("PRAGMA user_version = 999").unwrap();
+        let jar = CookieJar::open(&db);
+        assert!(jar.is_empty() && jar.store.is_none(), "an unknown schema isn't read or written");
+        drop(jar);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let rows: i64 = conn.query_row("SELECT count(*) FROM cookies", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

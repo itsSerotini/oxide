@@ -1,0 +1,140 @@
+# Oxide — Next Steps
+
+Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
+
+## Where the project stands
+
+- Phases 1–4 are done. Phase 5 has renderer processes, the Windows sandbox, the SQLite profile and the disk cache. Still missing from Phase 5: DevTools, a clear-browsing-data UI, hang detection, and sandboxing on other platforms.
+- About 24k lines in 9 crates. `cargo test --workspace` was re-run for this plan: **143 passed, 0 failed, 1 ignored**, matching HANDOFF §1.
+- **Confirmed in code** (not just in the docs):
+  - The HTTP cache ignores `Vary` (`oxide-net/src/cache.rs`).
+  - The UI never sends `HostMsg::Resize`.
+  - Nothing limits a runaway script: there's no heartbeat and no Boa runtime limit.
+  - `cookies.rs::site_of` uses the last two host labels.
+- **Risks that grow the longer they wait:**
+  1. **No database schema versioning.** Any change to a table breaks existing profiles (HANDOFF §8.2).
+  2. **No CI.** There's no `.github/`, and every guarantee ("tests pass, 0 clippy warnings") relies on someone remembering to run the commands.
+  3. **The MSRV is only declared.** `rust-version = "1.88"` is set, but every build ran on 1.100.
+  4. **`bincode = "1.3"` carries the IPC.** bincode 1.x is unmaintained (RUSTSEC advisory), and it now sits on a security boundary.
+  5. **Parts of HANDOFF are out of date.** §2, §3.6 and §5 still say "oxide-js: stub", "IPC: none", "JS: none" and "Persistence: none". Those sections contradict §6/§6b and will mislead the next reader.
+
+---
+
+## Milestone 0 — Hygiene (≈1–2 days, do first)
+
+Small, low-risk work that protects everything after it.
+
+| # | Task | Done when |
+|---|---|---|
+| 0.1 | ✅ **CI** (`.github/workflows/ci.yml`): `windows-latest` runs `cargo clippy --workspace --all-targets -D warnings` and `cargo test --workspace`, including `crates/oxide/tests/renderer_process.rs`. A non-blocking `ubuntu-latest` `cargo check` job catches platform-specific build breaks early. | A PR shows green checks; a deliberate clippy warning fails the job. |
+| 0.1b | **rustfmt**: the code has never been formatted with rustfmt (about 1,000 diffs at default settings, about 250 at `max_width = 140`). Agree on a `rustfmt.toml`, reformat in one standalone commit, then add `cargo fmt --check` to CI. | `cargo fmt --check` passes in CI. |
+| 0.2 | ✅ **MSRV**: 1.88 didn't build (Boa 0.22 needs 1.91; resvg, rusqlite and cosmic-text need 1.89). `rust-version` is now 1.91, and CI checks it by reading the value from `Cargo.toml`. | The declared MSRV is checked in CI. |
+| 0.3 | ✅ **Schema versioning**: `oxide_net::schema::migrate` with `PRAGMA user_version` and an append-only `MIGRATIONS` list per DB. Tests cover v0 (pre-versioning) fixtures, refusal of too-new databases, and rollback. | A profile created by today's build opens after a schema change. |
+| 0.4 | **IPC serialization**: move `ipc.rs` from bincode 1 to `bincode 2` (serde mode) or `postcard`. Add a fuzz-style test that feeds random and truncated frames to the broker's decoder and expects an error, never a panic. | The renderer-process tests pass and the malformed-frame test passes. |
+| 0.5 | **Dependency pins**: `ipc-channel` was replaced by the custom stdin/stdout framing, so remove it. `cssparser` is unused: decide whether to use it (see 4.3) or remove it. Mark the pins that are still deliberately planned (`quinn`, `h3`, `adblock`, `publicsuffix`). | Every `[workspace.dependencies]` entry is used or commented with the milestone that will use it. |
+| 0.6 | **HANDOFF accuracy**: rewrite the stale lines in §2, §3.6 and §5 (or mark them as Phase 3 history), and point §8 to this file. | No section contradicts another. |
+
+## Milestone 1 — Finish Phase 5 (≈2–3 weeks)
+
+Do the correctness and security items first because they're small. DevTools is the biggest item, and it makes every later compatibility fix faster to diagnose.
+
+### 1.1 Renderer hang detection (security/robustness, small)
+- The broker sends a `ToPage::Ping(seq)` every 2 s. The renderer answers `FromPage::Pong(seq)` from its event loop, between jobs.
+- If no answer arrives within 10 s while the tab is in the foreground, show a "Page unresponsive — Wait / Stop" bar. If no answer arrives within 30 s, or the user chooses Stop, kill the child and reuse the `LoadEvent::Crashed` path.
+- Backstop: Boa `RuntimeLimits` (loop iteration and recursion) set high enough not to break real sites.
+- **Test:** `renderer_process.rs` loads `while(true){}` and expects `Crashed` (or the hung state) within the timeout.
+
+### 1.2 Cookie site correctness: public-suffix list (security)
+- Replace `site_of` with an eTLD+1 lookup via `publicsuffix` and an embedded list snapshot.
+- Reject `Domain=` attributes that name a public suffix.
+- **Tests:** `a.co.uk` and `b.co.uk` get separate partitions; a cookie with `Domain=co.uk` is rejected; `github.io` subdomains are isolated.
+- Changing the partition key changes `cookies.db` contents, so do this **after 0.3**.
+
+### 1.3 `Vary` in the HTTP cache (correctness)
+- Store the request headers named by `Vary` with each entry and match on them. Treat `Vary: *` as uncacheable.
+- Needs a schema change in `Cache/http.db`, so do it after 0.3.
+
+### 1.4 Clear browsing data
+- Add a command-palette entry ("Clear browsing data…") that opens a small sheet: a time range (last hour, day, all) and checkboxes for history, cookies and cache.
+- It wires up the `Browser::clear_history`, `NetClient::clear_cache` and `NetClient::clear_cookies` methods, which already exist. Time ranges need `WHERE last_visit >= ?` variants.
+- Styled from tokens only; the focus ring and primary button use the accent.
+
+### 1.5 Docked DevTools (the main Phase 5 deliverable)
+Build it in vertical slices, each one shippable on its own:
+1. **Plumbing (no UI):**
+   - A per-tab console ring buffer in the `Broker`, filled from `FromPage::Log`.
+   - A `NetObserver` hook in `NetClient::fetch_inner` that records method, URL, status, bytes, timing, `from_cache` and the CORS verdict, keyed by tab.
+   - Unit tests for both.
+2. **Panel shell:** a third pane in `chrome::viewport`, docked right or bottom, with an animated split that reuses the split-view code. Toggle with `F12` / `Ctrl+Shift+I`, plus a palette command.
+3. **Elements:** a DOM tree from `Page.document` (lazy expansion, virtualised rows) and computed styles from `Page.styles` for the selected `NodeId`. Hovering a node highlights its fragment rects in the page.
+4. **Element picker:** `DisplayList::hit_at` selects the node in the tree.
+5. **Console:** the log view, plus an eval input that sends a new `ToPage::Eval` to the renderer. Results come back as `FromPage::Log`, so the renderer never learns DevTools exists beyond eval.
+6. **Network:** a waterfall list from the observer.
+- **Rule:** DevTools state lives on the browser side only. Treat everything the renderer reports as untrusted (HANDOFF §8.2).
+
+### 1.6 Non-Windows sandbox (can slip to after Milestone 2)
+- **Linux:** seccomp-bpf plus namespaces, or Landlock.
+- **macOS:** a Seatbelt profile. That also needs the macOS window path compiled for the first time.
+- Network-level sandboxing is already structurally true: renderers have no sockets of their own and the broker fetches everything. Document it, and on Windows add an AppContainer token so the renderer can't open sockets.
+
+**Phase 5 exit:** every README Phase 5 box is ticked except possibly 1.6, which then moves to its own line item.
+
+## Milestone 2 — Phase 6: Layout fidelity & responsiveness (≈4–6 weeks)
+
+These fix the most visible "this page looks or acts broken" problems.
+
+1. **Responsive re-evaluation.** On resize, recompute `MediaContext` and send `HostMsg::Resize`. Re-run the cascade only if a media query or `vw`/`vh` result changes; record which ones a sheet uses.
+2. **Geometry APIs.**
+   - After each layout, the UI sends a compact `NodeId → border-box rect` table (plus scroll offsets) to the renderer as `ToPage::Layout`.
+   - `getBoundingClientRect`, `offset*`, `client*`, `scroll*` and `IntersectionObserver` then read the last table synchronously.
+   - Bound the table size, and send it only for nodes the page has asked about, once the renderer subscribes to them.
+3. **Off-thread layout.** Move `layout_document` to a layout thread per tab (or to the broker). The UI keeps painting the last `DisplayList` and swaps in the new one when it's ready. This fixes the ~90 ms Wikipedia hitch and makes item 2 cheap.
+4. **Paint features:** `box-shadow`, linear and radial gradients (the quad shader already does two-stop vertical/horizontal), all four `border-radius` corners, `opacity` groups, then 2D `transform` (a paint-time matrix on fragments and hit-testing).
+5. **`@font-face`.** Fetch, sanitize (or reject) and register fonts with cosmic-text's font database for that page only.
+6. **CSS Grid**, at least explicit tracks, `fr`, `repeat()`, named areas and auto-placement. Today grid falls back to flex.
+7. **Smaller layout gaps:** `text-align: justify`, `overflow-wrap`/`word-break`, `rowspan`, `border-collapse`, `align-content`, and scroll containers (`overflow: auto` inside the page).
+
+**Measure:** keep a fixed list of pages (example.com, HN, Wikipedia plus 3–5 more that break today) with `--dump` timings, and add screenshot diffs once rendering is deterministic.
+
+## Milestone 3 — Phase 7: Platform & input (≈6+ weeks)
+
+1. **ES modules.** A module map and loader over `FromPage::LoadScript`; `type=module`, `import`, dynamic `import()`. Many modern sites need this.
+2. **Iframes.** A nested document with its own renderer and browsing context. This is the start of real site isolation. It also lets users solve Google's reCAPTCHA legitimately (HANDOFF §8.2: never spoof the UA).
+3. **Custom elements and Shadow DOM.** This includes the style scoping that Shadow DOM needs in the cascade.
+4. **Input:**
+   - text selection and copy
+   - clipboard paste (`HostMsg::Text` already exists)
+   - multi-line `<textarea>`
+   - `<select>` popup as a chrome overlay
+   - caret placement by click
+   - keyboard scrolling
+   - focus rings on inline elements
+   - IME
+5. **Missing APIs:** WebSockets (broker-side socket, with frames over IPC), real `localStorage` persisted per origin in the profile, binary-exact `fetch` bodies, and canvas 2D (start with fill/stroke rect and text).
+
+## Milestone 4 — Performance (interleave with 2–3)
+
+Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low memory per tab.
+
+- **Incremental restyle** after DOM mutations (today every mutation re-runs a ~35 ms cascade), plus a Bloom filter for descendant selectors.
+- **Large CSS:** YouTube's 3.8 MB takes ~2 s. Profile it first. Then either optimise the tokenizer or adopt `cssparser`, which is already pinned, and resolve 0.5 either way.
+- **Compositor:** damage tracking, retained page layers or tiles so scrolling doesn't re-emit every item, an image atlas and mipmaps.
+- **Benchmarks:** add a `--bench` mode or criterion benches for parse, cascade and layout on saved page fixtures, so regressions show up in CI.
+
+## Milestone 5 — Remaining items from the original vision
+
+These are in `original-prompt.md` and not built yet:
+- **Network:** HTTP/3 (`quinn`/`h3`), the content blocker (`adblock`), DNS prefetch.
+- **Browser features:** downloads, picture-in-picture, tab hover previews, IndexedDB.
+- **Testing:** a **WPT subset runner**, starting with `css/`, `html/syntax` and `dom/` tests that the headless `--dump --js` path can already run.
+- **Platforms:** macOS and Linux builds and packaging (`.icns`, `.desktop`), and an installer.
+
+---
+
+## Recommended next three PRs
+
+1. ✅ **`ci-and-schema`:** 0.1 + 0.2 + 0.3 (CI, MSRV, `user_version` migrations). Unblocks 1.2 and 1.3 safely. The rustfmt pass (0.1b) is a separate PR.
+2. **`renderer-watchdog`:** 1.1 hang detection, with the `while(true)` process test.
+3. **`cookie-psl-and-vary`:** 1.2 + 1.3, the two correctness fixes that need the migrations from PR 1.
+
+After those, start DevTools slice 1 (plumbing). Follow the repository workflow throughout: work on a branch, fast-forward `main` after approval, and add no attribution lines to commits.

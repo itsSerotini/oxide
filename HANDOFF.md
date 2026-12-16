@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree. Everything below was checked in the
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **143 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **153 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 17 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 15 + 5 (page thread) · ui 14 · js 18 · oxide (bin) 2 (renderer processes) |
+| Tests per crate | net 25 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 17 + 5 (page thread) · ui 14 · js 18 · oxide (bin) 2 (renderer processes) |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -45,7 +45,7 @@ OXIDE_TRACE_DOM=1 …                               # log destructive DOM operat
 
 ## 2. Workspace & crate architecture
 
-- **Edition / toolchain:** Rust edition 2024, `rust-version = "1.88"` (developed on 1.100.1), resolver 3.
+- **Edition / toolchain:** Rust edition 2024, `rust-version = "1.91"` (checked in CI; developed on 1.100.1), resolver 3.
 - **Lints:**
   - `[workspace.lints]` sets `unsafe_op_in_unsafe_fn = deny` and `clippy::dbg_macro = warn`.
   - `cargo::unused_workspace_dependencies = allow`, so later-phase dependencies can be pinned before any crate uses them.
@@ -889,7 +889,10 @@ Written after `ca42360` (Phase 5: process isolation). The order below is a recom
 
 **Profile and persistence**
 - **Profile location.** It defaults to `%LOCALAPPDATA%\Oxide\Profile`. When launched from the Claude desktop app, `%LOCALAPPDATA%` may be virtualised to the app's private copy. Set `OXIDE_PROFILE` to a fixed folder when the session must be shared between launches.
-- **No schema versioning.** `browser.db`, `cookies.db` and `Cache/http.db` have none. Before changing any table, add `PRAGMA user_version` checks and migrations, or old profiles will break.
+- **Schema versioning.** `browser.db`, `cookies.db` and `Cache/http.db` keep their version in `PRAGMA user_version`, applied by `oxide_net::schema::migrate` from each store's `MIGRATIONS` list (`profile.rs`, `cookies.rs`, `cache.rs`).
+  - To change a table, **append** a migration. Never edit one that has shipped.
+  - Migration 1 is the pre-versioning schema (`IF NOT EXISTS`), so profiles from before versioning (version 0) upgrade in place.
+  - A database newer than the build is refused untouched: the profile and cookie jar fall back to memory and the disk cache is disabled for that run.
 - **Save timing.** The session is saved at most every 2 s and on a clean close; a crash or kill loses the last couple of seconds. History and bookmarks are written immediately.
 
 **Web compatibility**

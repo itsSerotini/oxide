@@ -7,7 +7,7 @@
 A web browser engine and shell written from scratch in Rust, with a GPU rendering pipeline built on `wgpu`.
 
 [![Rust 2024](https://img.shields.io/badge/rust-2024_edition-orange?logo=rust)](https://doc.rust-lang.org/edition-guide/rust-2024/)
-[![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-orange)](Cargo.toml)
+[![MSRV 1.91](https://img.shields.io/badge/MSRV-1.91-orange)](Cargo.toml)
 [![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-blue)](LICENSE.txt)
 ![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-lightgrey)
 
@@ -101,7 +101,7 @@ All third-party dependencies are pinned once in the root [`Cargo.toml`](Cargo.to
 
 ### Prerequisites
 
-- **Rust** 1.88 or newer (edition 2024), installed via [rustup](https://rustup.rs).
+- **Rust** 1.91 or newer (edition 2024), installed via [rustup](https://rustup.rs).
 - **A C compiler.** `aws-lc-rs` (TLS) and the bundled SQLite are compiled from C sources: MSVC Build Tools on Windows, Xcode Command Line Tools on macOS, `gcc` or `clang` on Linux.
 - **A GPU driver supported by `wgpu`:** Vulkan or DirectX 12 on Windows, Metal on macOS, Vulkan on Linux.
 - **Linux only:** the `winit` windowing libraries, for example on Debian/Ubuntu:

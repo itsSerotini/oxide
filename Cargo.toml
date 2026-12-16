@@ -16,7 +16,7 @@ default-members = ["crates/oxide"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91"
 license = "MPL-2.0"
 
 # Later-phase crates are pinned below before any member uses them; that is deliberate.

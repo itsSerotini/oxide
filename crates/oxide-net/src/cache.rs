@@ -12,6 +12,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::HeaderMap;
 
+use crate::schema::{self, SchemaError};
+
+/// `Cache/http.db` schema history; see [`crate::schema`]. Append only.
+const MIGRATIONS: &[&str] = &[
+    // v1: the schema before versioning.
+    "CREATE TABLE IF NOT EXISTS entries (
+         key TEXT PRIMARY KEY,
+         status INTEGER NOT NULL,
+         headers TEXT NOT NULL,
+         body BLOB NOT NULL,
+         stored_at INTEGER NOT NULL,
+         max_age INTEGER,
+         no_cache INTEGER NOT NULL,
+         etag TEXT,
+         last_modified TEXT,
+         last_used INTEGER NOT NULL
+     );
+     CREATE INDEX IF NOT EXISTS entries_lru ON entries(last_used);",
+];
+
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
     pub status: u16,
@@ -209,28 +229,13 @@ pub struct DiskCache {
 }
 
 impl DiskCache {
-    pub fn open(path: &Path, budget: u64) -> rusqlite::Result<Self> {
+    pub fn open(path: &Path, budget: u64) -> Result<Self, SchemaError> {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let conn = rusqlite::Connection::open(path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS entries (
-                 key TEXT PRIMARY KEY,
-                 status INTEGER NOT NULL,
-                 headers TEXT NOT NULL,
-                 body BLOB NOT NULL,
-                 stored_at INTEGER NOT NULL,
-                 max_age INTEGER,
-                 no_cache INTEGER NOT NULL,
-                 etag TEXT,
-                 last_modified TEXT,
-                 last_used INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS entries_lru ON entries(last_used);",
-        )?;
+        let mut conn = rusqlite::Connection::open(path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        schema::migrate(&mut conn, "Cache/http.db", MIGRATIONS)?;
         Ok(Self { conn, budget })
     }
 
@@ -357,6 +362,26 @@ mod tests {
         let d = std::env::temp_dir().join(format!("oxide-test-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn unversioned_disk_cache_is_migrated_with_its_entries() {
+        let dir = temp_dir("cache-v0");
+        let db = dir.join("http.db");
+        let h = headers(&[("cache-control", "max-age=3600"), ("content-type", "text/css")]);
+        {
+            let mut c = HttpCache::with_disk(1 << 20, &db, 10_000);
+            assert!(c.store("https://a.test/old.css", 200, &h, &Bytes::from_static(b"p{}")));
+        }
+        // Make it look like a pre-versioning database.
+        rusqlite::Connection::open(&db).unwrap().execute_batch("PRAGMA user_version = 0").unwrap();
+        let disk = DiskCache::open(&db, 10_000).unwrap();
+        assert_eq!(schema::version(&disk.conn).unwrap() as usize, MIGRATIONS.len());
+        assert_eq!(&disk.get("https://a.test/old.css").expect("entry kept").body[..], b"p{}");
+        drop(disk);
+        rusqlite::Connection::open(&db).unwrap().execute_batch("PRAGMA user_version = 999").unwrap();
+        assert!(matches!(DiskCache::open(&db, 10_000), Err(SchemaError::TooNew { found: 999, .. })));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

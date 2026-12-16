@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use oxide_net::schema::{self, SchemaError};
 use rusqlite::{Connection, params};
 
 use crate::session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
@@ -16,9 +17,37 @@ use crate::{Browser, HistoryEntry};
 /// How many history entries are kept in memory for the palette (all stay on disk).
 const HISTORY_IN_MEMORY: usize = 5000;
 
+/// `browser.db` schema history; see [`oxide_net::schema`]. Append only.
+const MIGRATIONS: &[&str] = &[
+    // v1: the schema before versioning.
+    "CREATE TABLE IF NOT EXISTS history (
+         url TEXT PRIMARY KEY, title TEXT NOT NULL, visits INTEGER NOT NULL, last_visit INTEGER NOT NULL
+     );
+     CREATE INDEX IF NOT EXISTS history_recent ON history(last_visit DESC);
+     CREATE TABLE IF NOT EXISTS bookmarks (url TEXT PRIMARY KEY, title TEXT NOT NULL, added INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS session_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS session_workspaces (
+         pos INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER, split INTEGER
+     );
+     CREATE TABLE IF NOT EXISTS session_groups (
+         ws INTEGER NOT NULL, pos INTEGER NOT NULL, name TEXT NOT NULL, collapsed INTEGER NOT NULL,
+         PRIMARY KEY (ws, pos)
+     );
+     -- ws = -1 for essentials. `history` is the back/forward list, newline-separated.
+     CREATE TABLE IF NOT EXISTS session_tabs (
+         ws INTEGER NOT NULL, pos INTEGER NOT NULL, title TEXT NOT NULL, history TEXT NOT NULL,
+         cursor INTEGER NOT NULL, grp INTEGER, muted INTEGER NOT NULL,
+         PRIMARY KEY (ws, pos)
+     );",
+];
+
 #[derive(Debug, thiserror::Error)]
-#[error("profile store: {0}")]
-pub struct ProfileError(#[from] rusqlite::Error);
+pub enum ProfileError {
+    #[error("profile store: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("profile store: {0}")]
+    Schema(#[from] SchemaError),
+}
 
 pub struct Profile {
     dir: PathBuf,
@@ -58,30 +87,9 @@ impl Profile {
         Self::init(Path::new(""), Connection::open_in_memory()?)
     }
 
-    fn init(dir: &Path, conn: Connection) -> Result<Self, ProfileError> {
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS history (
-                 url TEXT PRIMARY KEY, title TEXT NOT NULL, visits INTEGER NOT NULL, last_visit INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS history_recent ON history(last_visit DESC);
-             CREATE TABLE IF NOT EXISTS bookmarks (url TEXT PRIMARY KEY, title TEXT NOT NULL, added INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS session_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS session_workspaces (
-                 pos INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER, split INTEGER
-             );
-             CREATE TABLE IF NOT EXISTS session_groups (
-                 ws INTEGER NOT NULL, pos INTEGER NOT NULL, name TEXT NOT NULL, collapsed INTEGER NOT NULL,
-                 PRIMARY KEY (ws, pos)
-             );
-             -- ws = -1 for essentials. `history` is the back/forward list, newline-separated.
-             CREATE TABLE IF NOT EXISTS session_tabs (
-                 ws INTEGER NOT NULL, pos INTEGER NOT NULL, title TEXT NOT NULL, history TEXT NOT NULL,
-                 cursor INTEGER NOT NULL, grp INTEGER, muted INTEGER NOT NULL,
-                 PRIMARY KEY (ws, pos)
-             );",
-        )?;
+    fn init(dir: &Path, mut conn: Connection) -> Result<Self, ProfileError> {
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        schema::migrate(&mut conn, "browser.db", MIGRATIONS)?;
         Ok(Self { dir: dir.to_path_buf(), conn, saved: None })
     }
 
@@ -279,6 +287,54 @@ mod tests {
         assert_eq!(b.history[0].url, url, "most recent visit first");
         assert_eq!(b.active_tab().unwrap().url(), url, "the active tab is restored");
         drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fixture_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oxide-profile-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A `browser.db` as builds before schema versioning left it: the tables exist,
+    /// `user_version` is 0, and there is user data in them.
+    fn write_unversioned_profile(dir: &Path) {
+        let conn = Connection::open(dir.join("browser.db")).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute(
+            "INSERT INTO history (url, title, visits, last_visit) VALUES ('https://old.example/', 'Old', 3, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO bookmarks (url, title, added) VALUES ('https://old.example/', 'Old', 1000)", [])
+            .unwrap();
+        assert_eq!(schema::version(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn unversioned_profile_is_migrated_with_its_data() {
+        let dir = fixture_dir("v0");
+        write_unversioned_profile(&dir);
+        let p = Profile::open(&dir).unwrap();
+        assert_eq!(schema::version(&p.conn).unwrap() as usize, MIGRATIONS.len());
+        assert_eq!(p.visit_count("https://old.example/"), 3);
+        assert_eq!(p.bookmarks().unwrap()[0].url, "https://old.example/");
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_from_a_newer_build_is_refused_untouched() {
+        let dir = fixture_dir("newer");
+        write_unversioned_profile(&dir);
+        Connection::open(dir.join("browser.db")).unwrap().execute_batch("PRAGMA user_version = 999").unwrap();
+        assert!(matches!(Profile::open(&dir), Err(ProfileError::Schema(SchemaError::TooNew { found: 999, .. }))));
+        let conn = Connection::open(dir.join("browser.db")).unwrap();
+        assert_eq!(schema::version(&conn).unwrap(), 999);
+        let visits: i64 = conn.query_row("SELECT visits FROM history", [], |r| r.get(0)).unwrap();
+        assert_eq!(visits, 3, "the newer profile's data is left alone");
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
