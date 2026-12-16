@@ -192,7 +192,10 @@ impl ApplicationHandler<Wake> for App {
                 w.shell.system_theme = theme_from(Some(t));
                 w.window.request_redraw();
             }
-            WindowEvent::ModifiersChanged(m) => w.modifiers = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                w.modifiers = m.state();
+                w.input.modifier_new_tab = w.modifiers.control_key() || w.modifiers.super_key();
+            }
             WindowEvent::CursorMoved { position, .. } => w.on_cursor(position),
             WindowEvent::CursorLeft { .. } => {
                 w.input.mouse = None;
@@ -356,6 +359,7 @@ impl WindowState {
                 CursorKind::Default => CursorIcon::Default,
                 CursorKind::Text => CursorIcon::Text,
                 CursorKind::ResizeEw => CursorIcon::EwResize,
+                CursorKind::Pointer => CursorIcon::Pointer,
             },
         };
         if icon != self.cursor {

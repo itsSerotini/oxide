@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="16" height="16">
+  <title>Oxide</title>
+  <!--
+    Small-size variant for 16-24px (tabs, favicons, menu bars).
+    Same construction as oxide-mark.svg, re-cut for legibility:
+      channel 32 -> 64 (local y 480..544), inner r 152 -> 136 (band 160),
+      scale 0.8 -> 0.84, flat two-tone fills, no chamfer or edge highlights.
+    At 16px: band ~4.2px, channel ~1.7px, aperture ~7px.
+  -->
+  <g transform="translate(256 256) scale(0.84) translate(-512 -512) rotate(-45 512 512)">
+    <path fill="#E07A52" d="M217.5 480A296 296 0 0 1 806.5 480H644A136 136 0 0 0 380 480Z"/>
+    <path fill="#A3441F" d="M217.5 544A296 296 0 0 0 806.5 544H644A136 136 0 0 1 380 544Z"/>
+  </g>
+</svg>

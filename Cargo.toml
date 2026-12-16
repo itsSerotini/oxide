@@ -83,6 +83,10 @@ publicsuffix = "2.3"
 adblock = { version = "0.13", default-features = false }
 
 # --- Phase 2/3: parsing, style, layout ---
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico", "bmp"] }
+resvg = { version = "0.51", default-features = false }
+base64 = "0.22"
+percent-encoding = "2.3"
 cssparser = "0.38"          # CSS Syntax Level 3 tokenizer; cascade/matching stay ours
 rayon = "1.12"
 unicode-segmentation = "1.14"

@@ -7,7 +7,11 @@ use std::time::{Duration, Instant};
 
 use oxide_css::media::{MediaContext, MediaList};
 use oxide_css::parser::parse_values;
+use oxide_css::parser::{ComponentValue, Rule};
+use oxide_css::tokenizer::Token;
 use oxide_css::{StyleContext, Styles, Stylesheet, compute_styles, parse_stylesheet};
+
+use crate::image::ImageStore;
 use oxide_html::{Document, NodeId};
 use oxide_net::{Destination, NetClient, NetError, Request};
 use url::Url;
@@ -37,6 +41,8 @@ pub struct PageStats {
 /// A loaded document with computed styles. Layout and paint consume this in Phase 3.
 pub struct Page {
     pub url: Url,
+    /// Base URL for relative references (`<base href>` or the document URL).
+    pub base: Url,
     pub status: u16,
     pub http_version: &'static str,
     pub content_type: String,
@@ -44,6 +50,8 @@ pub struct Page {
     pub document: Document,
     pub styles: Styles,
     pub stats: PageStats,
+    /// Decoded images, filled in after the page is shown.
+    pub images: ImageStore,
 }
 
 impl std::fmt::Debug for Page {
@@ -148,7 +156,14 @@ fn fetch_sheet(
         };
         let bytes = resp.body.len();
         let text = oxide_net::charset::decode(&resp.body, resp.content_type(), false).0;
-        let sheet = tokio::task::spawn_blocking(move || parse_stylesheet(&text)).await.unwrap_or_default();
+        let sheet_url = resp.url.clone();
+        let sheet = tokio::task::spawn_blocking(move || {
+            let mut s = parse_stylesheet(&text);
+            absolutize(&mut s, &sheet_url);
+            s
+        })
+        .await
+        .unwrap_or_default();
         let mut out = Fetched { sheets: Vec::new(), bytes, failures: 0 };
         if depth < MAX_IMPORT_DEPTH {
             let imports: Vec<Url> = sheet
@@ -255,7 +270,14 @@ pub async fn load_page(
         progress(0.7 + 0.2 * fetched.len() as f32 / total_links as f32);
     }
     for (i, css) in inline {
-        let sheet = tokio::task::spawn_blocking(move || parse_stylesheet(&css)).await.unwrap_or_default();
+        let b = base.clone();
+        let sheet = tokio::task::spawn_blocking(move || {
+            let mut s = parse_stylesheet(&css);
+            absolutize(&mut s, &b);
+            s
+        })
+        .await
+        .unwrap_or_default();
         fetched.push((i, Fetched { sheets: vec![sheet], bytes: 0, failures: 0 }));
     }
     fetched.sort_by_key(|(i, _)| *i);
@@ -300,7 +322,7 @@ pub async fn load_page(
         "page loaded"
     );
 
-    Ok(Page { url: final_url, status, http_version, content_type, title, document, styles, stats })
+    Ok(Page { url: final_url, base, images: ImageStore::default(), status, http_version, content_type, title, document, styles, stats })
 }
 
 /// Loads a page on a private runtime, for the CLI and tests.
@@ -428,5 +450,60 @@ impl Page {
             }
         }
         out
+    }
+}
+
+/// Resolves every `url()` in a stylesheet against the sheet's own URL (CSS Values §4.5),
+/// so later lookups don't need to know which sheet a value came from.
+fn absolutize(sheet: &mut Stylesheet, base: &Url) {
+    fn values(v: &mut [ComponentValue], base: &Url) {
+        for c in v {
+            match c {
+                ComponentValue::Token(Token::Url(u)) => {
+                    if let Ok(a) = base.join(u) {
+                        *u = a.to_string();
+                    }
+                }
+                ComponentValue::Function { name, args } if name == "url" => {
+                    for a in args.iter_mut() {
+                        if let ComponentValue::Token(Token::String(u)) = a
+                            && let Ok(abs) = base.join(u) {
+                                *u = abs.to_string();
+                            }
+                    }
+                }
+                ComponentValue::Function { args, .. } => values(args, base),
+                ComponentValue::Block { contents, .. } => values(contents, base),
+                _ => {}
+            }
+        }
+    }
+    fn rules(rs: &mut [Rule], base: &Url) {
+        for r in rs {
+            match r {
+                Rule::Style(s) => {
+                    for d in &mut s.declarations {
+                        values(&mut d.value, base);
+                    }
+                }
+                Rule::Media { rules: inner, .. } => rules(inner, base),
+                Rule::Import { .. } => {}
+            }
+        }
+    }
+    rules(&mut sheet.rules, base);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stylesheet_urls_resolve_against_the_sheet() {
+        let mut s = parse_stylesheet("a { background: url(img/x.png) } @media screen { b { mask-image: url('/m.svg') } }");
+        absolutize(&mut s, &Url::parse("https://cdn.example/css/site.css").unwrap());
+        let css = format!("{s:?}");
+        assert!(css.contains("https://cdn.example/css/img/x.png"), "{css}");
+        assert!(css.contains("https://cdn.example/m.svg"), "{css}");
     }
 }

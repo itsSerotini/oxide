@@ -2,7 +2,7 @@
 //! internal `oxide://` pages (the design-system specimen, new tab, about) and a
 //! placeholder for web URLs.
 
-use oxide_core::page::{Page, PageError};
+use oxide_core::page::PageError;
 use oxide_core::{LoadState, Tab, host_of};
 use oxide_gfx::{Color, Point, Quad, Rect};
 
@@ -38,7 +38,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
             "oxide://tokens" => design_system(ui, frame, scroll),
             "oxide://newtab" => new_tab(ui, frame),
             "oxide://about" => about(ui, frame, scroll),
-            _ => web(ui, tab, frame, scroll, actions),
+            _ => web(ui, shell, tab, frame, scroll, actions),
         }
     };
     shell.page_height.insert(tab.id, height);
@@ -421,176 +421,18 @@ fn design_system(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------------------
-// Web pages (Phase 2): the pipeline's result, until layout and paint land in Phase 3.
+// Web pages: laid out and painted by oxide-layout.
 
-fn web(ui: &mut Ui, tab: &Tab, frame: Rect, scroll: f32, actions: &mut Vec<Action>) -> f32 {
+fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, actions: &mut Vec<Action>) -> f32 {
     match &tab.load {
-        LoadState::Loaded(page) => page_report(ui, page, frame, scroll),
+        LoadState::Loaded(page) => {
+            let list = crate::webview::layout_for(&mut shell.layouts, tab.id, page, frame.w, frame.h, ui.text);
+            crate::webview::paint(ui, tab.id, page, &list, frame, scroll, actions)
+        }
         LoadState::Failed(err) => error_page(ui, tab, err, frame, actions),
         LoadState::Loading { .. } => frame.h,
         LoadState::Unloaded => placeholder(ui, tab, frame),
     }
-}
-
-/// `1234567` → `1,234,567`.
-fn thousands(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn bytes(n: usize) -> String {
-    if n >= 1024 * 1024 {
-        format!("{:.1} MB", n as f32 / (1024.0 * 1024.0))
-    } else if n >= 1024 {
-        format!("{:.0} KB", n as f32 / 1024.0)
-    } else {
-        format!("{n} B")
-    }
-}
-
-fn ms(d: std::time::Duration) -> String {
-    let v = d.as_secs_f32() * 1000.0;
-    if v < 10.0 { format!("{v:.1} ms") } else { format!("{v:.0} ms") }
-}
-
-/// A rounded chip with an optional icon; returns its width.
-fn chip(ui: &mut Ui, icon: Option<Icon>, text: &str, x: f32, y: f32) -> f32 {
-    let tk = ui.theme.tokens;
-    let p = *ui.theme.p();
-    let style = tk.type_.meta;
-    let tw = ui.measure(&style, text).width;
-    let icon_w = if icon.is_some() { tk.icon.small + tk.space.s1 } else { 0.0 };
-    let r = Rect::new(x, y, (tw + icon_w + tk.space.s5).ceil(), tk.space.s6);
-    ui.panel(r, p.bg_surface, tk.radius.full, p.border);
-    let mut tx = r.x + tk.space.s2 + 2.0;
-    if let Some(i) = icon {
-        ui.icon(i, Rect::new(tx, r.y, tk.icon.small, r.h), p.text_primary, tk.icon.rest_opacity, p.bg_surface);
-        tx += icon_w;
-    }
-    ui.label(&style, text, Rect::new(tx, r.y, tw + 1.0, r.h), p.text_secondary, Align::Start, None);
-    r.w
-}
-
-fn page_report(ui: &mut Ui, page: &Page, frame: Rect, scroll: f32) -> f32 {
-    let tk = ui.theme.tokens;
-    let p = *ui.theme.p();
-    let col_w = 720.0f32.min(frame.w - tk.space.s12);
-    let x = (frame.center().x - col_w * 0.5).round();
-    let top = frame.y + tk.space.s12 - scroll;
-    let mut y = top;
-    let s = &page.stats;
-
-    let url_style = tk.type_.url;
-    ui.label(&url_style, page.url.as_str(), Rect::new(x, y, col_w, 16.0), p.text_tertiary, Align::Start, Some(p.bg_canvas));
-    y += tk.space.s6;
-    let display = tk.type_.display;
-    let title = page.title.clone().unwrap_or_else(|| host_of(page.url.as_str()).to_string());
-    ui.label(&display, &title, Rect::new(x, y, col_w, display.line_height), p.text_primary, Align::Start, Some(p.bg_canvas));
-    y += display.line_height + tk.space.s3;
-
-    // Response chips.
-    let mut cx = x;
-    let status = format!("{} · {}", page.http_version, page.status);
-    cx += chip(ui, Some(if page.url.scheme() == "https" { Icon::Lock } else { Icon::LockOpen }), &status, cx, y) + tk.space.s2;
-    cx += chip(ui, None, &bytes(s.bytes), cx, y) + tk.space.s2;
-    if s.from_cache {
-        cx += chip(ui, Some(Icon::History), "from cache", cx, y) + tk.space.s2;
-    }
-    if s.redirects > 0 {
-        let r = format!("{} redirect{}", s.redirects, if s.redirects == 1 { "" } else { "s" });
-        cx += chip(ui, Some(Icon::CornerDownLeft), &r, cx, y) + tk.space.s2;
-    }
-    let ct = page.content_type.split(';').next().unwrap_or("").trim().to_string();
-    chip(ui, None, &ct, cx, y);
-    y += tk.space.s6 + tk.space.s8;
-
-    // Pipeline timings: one neutral bar per stage, scaled to the slowest.
-    let heading = tk.type_.heading;
-    ui.label(&heading, "Pipeline", Rect::new(x, y, col_w, heading.line_height), p.text_primary, Align::Start, None);
-    y += heading.line_height + tk.space.s3;
-    let stages = [
-        ("Fetch document", s.fetch, bytes(s.bytes)),
-        ("Parse HTML", s.parse, format!("{} nodes", thousands(s.nodes))),
-        ("Fetch + parse CSS", s.subresources, format!("{} sheets · {}", s.stylesheets, bytes(s.subresource_bytes))),
-        ("Cascade", s.style, format!("{} elements", thousands(s.elements))),
-    ];
-    let max = stages.iter().map(|(_, d, _)| d.as_secs_f32()).fold(0.0001, f32::max);
-    let label_w = 160.0;
-    let value_w = 72.0;
-    let note_w = 168.0;
-    let bar_w = (col_w - label_w - value_w - note_w - tk.space.s4).max(tk.space.s8);
-    let meta = tk.type_.meta;
-    let badge = tk.type_.badge;
-    for (name, d, note) in &stages {
-        let row = Rect::new(x, y, col_w, tk.space.s8);
-        ui.label(&meta, name, Rect::new(row.x, row.y, label_w, row.h), p.text_secondary, Align::Start, None);
-        let track = Rect::new(row.x + label_w, row.center().y - 4.0, bar_w, 8.0);
-        ui.fill(track, p.bg_surface, tk.radius.full);
-        let fw = (d.as_secs_f32() / max * bar_w).max(2.0);
-        ui.fill(Rect::new(track.x, track.y, fw, track.h), p.text_tertiary, tk.radius.full);
-        let vr = Rect::new(track.right() + tk.space.s2, row.y, value_w, row.h);
-        ui.label(&badge, &ms(*d), vr, p.text_primary, Align::End, None);
-        ui.label(&meta, note, Rect::new(vr.right() + tk.space.s3, row.y, note_w - tk.space.s3, row.h), p.text_tertiary, Align::Start, Some(p.bg_canvas));
-        y += row.h;
-    }
-    let total = format!("Total {} · {} style rules · {} selector matches", ms(s.total), thousands(s.style_rules), thousands(s.selectors_matched));
-    ui.label(&meta, &total, Rect::new(x, y + tk.space.s1, col_w, 16.0), p.text_tertiary, Align::Start, Some(p.bg_canvas));
-    y += tk.space.s6;
-    if s.stylesheet_failures > 0 {
-        let f = format!("{} stylesheet(s) failed to load", s.stylesheet_failures);
-        ui.label(&meta, &f, Rect::new(x, y, col_w, 16.0), p.text_secondary, Align::Start, None);
-        y += tk.space.s5;
-    }
-
-    // Outline: headings with their computed typography.
-    let outline = page.outline(24);
-    if !outline.is_empty() {
-        y += tk.space.s8;
-        ui.label(&heading, "Outline", Rect::new(x, y, col_w, heading.line_height), p.text_primary, Align::Start, None);
-        y += heading.line_height + tk.space.s2;
-        let title_style = tk.type_.title;
-        for (level, text, node) in &outline {
-            let indent = (*level as f32 - 1.0) * tk.space.s5;
-            let row = Rect::new(x + indent, y, col_w - indent, tk.space.s8);
-            let Some(cs) = page.styles.get(*node) else { continue };
-            let sw = Rect::new(row.x, row.center().y - 5.0, 10.0, 10.0);
-            let c = cs.color;
-            ui.panel(sw, Color::rgba(c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0), tk.radius.xs * 0.5, p.border_strong);
-            let info = format!("h{level} · {:.0}px {}", cs.font_size, cs.font_weight);
-            let iw = ui.measure(&badge, &info).width;
-            let ir = Rect::new(row.right() - iw, row.y, iw, row.h);
-            ui.label(&badge, &info, ir, p.text_tertiary, Align::End, None);
-            let tr = Rect::new(sw.right() + tk.space.s2, row.y, ir.x - sw.right() - tk.space.s5, row.h);
-            ui.label(&title_style, text, tr, if *level == 1 { p.text_primary } else { p.text_secondary }, Align::Start, Some(p.bg_canvas));
-            y += row.h;
-        }
-    }
-
-    // Text preview.
-    let preview = page.text_preview(3, 420);
-    if !preview.is_empty() {
-        y += tk.space.s8;
-        ui.label(&heading, "Text", Rect::new(x, y, col_w, heading.line_height), p.text_primary, Align::Start, None);
-        y += heading.line_height + tk.space.s2;
-        let body = tk.type_.body.wrapped(col_w);
-        for para in &preview {
-            y += ui.text_at(&body, para, x, y, p.text_secondary).height + tk.space.s3;
-        }
-    }
-
-    y += tk.space.s6;
-    ui.hairline_h(x, y, col_w, p.border);
-    y += tk.space.s3;
-    ui.label(&meta, "Fetched, parsed and styled by Oxide. Layout and painting of the page itself arrive in Phase 3.", Rect::new(x, y, col_w, 16.0), p.text_tertiary, Align::Start, Some(p.bg_canvas));
-    y += tk.space.s5;
-    y - top + tk.space.s12
 }
 
 fn error_page(ui: &mut Ui, tab: &Tab, err: &PageError, frame: Rect, actions: &mut Vec<Action>) -> f32 {

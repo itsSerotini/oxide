@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Oxide</title>
+  <!-- Same geometry as oxide-icon.svg, scaled 0.8 to fill the 512 canvas (outer diameter 473.6). No chassis, no shadow. -->
+  <defs>
+    <linearGradient id="copper-lit" gradientUnits="userSpaceOnUse" x1="0" y1="216" x2="0" y2="496">
+      <stop offset="0" stop-color="#E8835C"/>
+      <stop offset="0.5" stop-color="#D96B43"/>
+      <stop offset="1" stop-color="#B54E2A"/>
+    </linearGradient>
+    <linearGradient id="copper-shadow" gradientUnits="userSpaceOnUse" x1="0" y1="528" x2="0" y2="808">
+      <stop offset="0" stop-color="#9A3F20"/>
+      <stop offset="1" stop-color="#6E2914"/>
+    </linearGradient>
+    <linearGradient id="chamfer-dark" gradientUnits="userSpaceOnUse" x1="0" y1="336" x2="0" y2="496">
+      <stop offset="0" stop-color="#8A381C"/>
+      <stop offset="1" stop-color="#6E2914"/>
+    </linearGradient>
+    <linearGradient id="chamfer-lit" gradientUnits="userSpaceOnUse" x1="0" y1="528" x2="0" y2="688">
+      <stop offset="0" stop-color="#E8835C"/>
+      <stop offset="1" stop-color="#C85C36"/>
+    </linearGradient>
+    <linearGradient id="bevel-edge" gradientUnits="userSpaceOnUse" x1="0" y1="216" x2="0" y2="440">
+      <stop offset="0" stop-color="#F4A98B" stop-opacity="0.4"/>
+      <stop offset="1" stop-color="#F4A98B" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(256 256) scale(0.8) translate(-512 -512) rotate(-45 512 512)">
+    <path fill="url(#copper-lit)" d="M216.5 496A296 296 0 0 1 807.5 496H663A152 152 0 0 0 361 496Z"/>
+    <path fill="url(#chamfer-dark)" d="M336.5 496A176 176 0 0 1 687.5 496H663A152 152 0 0 0 361 496Z"/>
+    <path fill="url(#copper-shadow)" d="M216.5 528A296 296 0 0 0 807.5 528H663A152 152 0 0 1 361 528Z"/>
+    <path fill="url(#chamfer-lit)" d="M336.5 528A176 176 0 0 0 687.5 528H663A152 152 0 0 1 361 528Z"/>
+    <path fill="none" stroke="url(#bevel-edge)" stroke-width="3" d="M218 494.5A294.5 294.5 0 0 1 806 494.5"/>
+  </g>
+</svg>

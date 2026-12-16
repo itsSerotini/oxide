@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oxide — Icon Preview</title>
+<link rel="icon" href="oxide-favicon.svg" type="image/svg+xml">
+<style>
+  :root { --dark: #111215; --light: #F5F5F7; --copper: #D96B43; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif; background: #0B0C0E; color: #C9CBD1; }
+  header { padding: 40px 48px 24px; display: flex; align-items: center; gap: 16px; }
+  header img { width: 40px; height: 40px; }
+  header h1 { margin: 0; font-size: 20px; font-weight: 600; color: #EDEEF1; letter-spacing: -0.01em; }
+  header p { margin: 2px 0 0; color: #7A7D86; }
+  section { padding: 40px 48px; }
+  section.dark { background: var(--dark); }
+  section.light { background: var(--light); color: #3A3B40; }
+  h2 { margin: 0 0 24px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.12em; color: #7A7D86; }
+  .row { display: flex; align-items: flex-end; gap: 40px; flex-wrap: wrap; }
+  figure { margin: 0; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  figcaption { font: 11px/1 ui-monospace, "SF Mono", Consolas, monospace; color: #7A7D86; }
+  .sub { margin-top: 40px; }
+
+  /* Simulated macOS dock */
+  .desk { margin-top: 40px; height: 180px; border-radius: 14px; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 14px; }
+  .dark .desk { background: linear-gradient(160deg, #2A2C33, #15161A); }
+  .light .desk { background: linear-gradient(160deg, #DCDDE3, #F2F2F5); }
+  .dock { display: flex; align-items: flex-end; gap: 6px; padding: 6px; border-radius: 22px; backdrop-filter: blur(20px); }
+  .dark .dock { background: rgba(40,42,48,0.55); box-shadow: inset 0 0 0 0.5px rgba(255,255,255,0.14); }
+  .light .dock { background: rgba(255,255,255,0.5); box-shadow: inset 0 0 0 0.5px rgba(0,0,0,0.12); }
+  .dock > * { width: 64px; height: 64px; flex: none; }
+  .ph { border-radius: 15px; position: relative; }
+  .ph::after { content: ""; position: absolute; inset: 22%; border-radius: 50%; background: rgba(255,255,255,0.35); }
+  .ph.a { background: linear-gradient(#6B8FC9, #3F5F9A); }
+  .ph.b { background: linear-gradient(#F2F2F2, #CFCFD4); }
+  .ph.b::after { background: rgba(0,0,0,0.15); }
+  .ph.c { background: linear-gradient(#6CC183, #3A8E54); }
+  .ph.d { background: linear-gradient(#3A3C43, #1E1F24); }
+  .dock .oxide { position: relative; }
+  .dock .oxide::after { content: ""; position: absolute; left: 50%; bottom: -5px; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; }
+  .dark .dock .oxide::after { background: rgba(255,255,255,0.7); }
+  .light .dock .oxide::after { background: rgba(0,0,0,0.55); }
+
+  /* Simulated browser tab bar */
+  .chrome { margin-top: 32px; border-radius: 10px; overflow: hidden; max-width: 760px; }
+  .dark .chrome { background: #1A1B1F; box-shadow: 0 0 0 1px #24262B; }
+  .light .chrome { background: #E4E4E8; box-shadow: 0 0 0 1px #D2D2D7; }
+  .tabs { display: flex; align-items: flex-end; gap: 2px; height: 40px; padding: 0 10px; }
+  .lights { display: flex; gap: 7px; align-self: center; margin-right: 14px; }
+  .lights i { width: 11px; height: 11px; border-radius: 50%; background: #FF5F57; }
+  .lights i:nth-child(2) { background: #FEBC2E; } .lights i:nth-child(3) { background: #28C840; }
+  .tab { display: flex; align-items: center; gap: 8px; width: 230px; height: 32px; padding: 0 12px; border-radius: 8px 8px 0 0; font-size: 12px; white-space: nowrap; overflow: hidden; }
+  .dark .tab { color: #8B8E97; } .light .tab { color: #6A6B72; }
+  .tab.on { }
+  .dark .tab.on { background: #26282E; color: #E3E4E8; }
+  .light .tab.on { background: #FFFFFF; color: #1D1D1F; }
+  .tab img, .tab .fav { width: 16px; height: 16px; flex: none; }
+  .fav { border-radius: 4px; background: #5C6070; }
+  .bar { height: 40px; display: flex; align-items: center; padding: 0 12px; }
+  .dark .bar { background: #26282E; } .light .bar { background: #FFFFFF; }
+  .url { flex: 1; height: 26px; border-radius: 7px; display: flex; align-items: center; padding: 0 10px; font-size: 12px; }
+  .dark .url { background: #1A1B1F; color: #8B8E97; } .light .url { background: #F0F0F3; color: #6A6B72; }
+
+  /* True-pixel rasters, magnified */
+  canvas.px { width: 128px; height: 128px; image-rendering: pixelated; border-radius: 4px; }
+  .dark canvas.px { box-shadow: 0 0 0 1px #24262B; } .light canvas.px { box-shadow: 0 0 0 1px #D2D2D7; }
+</style>
+</head>
+<body>
+<header>
+  <img src="oxide-mark.svg" alt="">
+  <div><h1>Oxide — App Icon</h1><p>oxide-icon.svg (1024 master) · oxide-mark.svg (512 symbol) · oxide-favicon.svg (16–24px)</p></div>
+</header>
+
+<template id="tpl">
+  <h2>App icon</h2>
+  <div class="row">
+    <figure><img src="oxide-icon.svg" width="512" height="512" alt="Oxide icon 512"><figcaption>512</figcaption></figure>
+    <figure><img src="oxide-icon.svg" width="128" height="128" alt=""><figcaption>128</figcaption></figure>
+    <figure><img src="oxide-icon.svg" width="64" height="64" alt=""><figcaption>64</figcaption></figure>
+    <figure><img src="oxide-icon.svg" width="32" height="32" alt=""><figcaption>32</figcaption></figure>
+    <figure><img src="oxide-icon.svg" width="16" height="16" alt=""><figcaption>16</figcaption></figure>
+  </div>
+
+  <h2 class="sub">Mark</h2>
+  <div class="row">
+    <figure><img src="oxide-mark.svg" width="128" height="128" alt=""><figcaption>128</figcaption></figure>
+    <figure><img src="oxide-mark.svg" width="64" height="64" alt=""><figcaption>64</figcaption></figure>
+    <figure><img src="oxide-mark.svg" width="32" height="32" alt=""><figcaption>32</figcaption></figure>
+    <figure><img src="oxide-mark.svg" width="16" height="16" alt=""><figcaption>16</figcaption></figure>
+    <figure><img class="src" hidden src="oxide-icon.svg" alt=""><canvas class="px" data-size="16"></canvas><figcaption>icon @16 ×8</figcaption></figure>
+    <figure><img class="src" hidden src="oxide-mark.svg" alt=""><canvas class="px" data-size="16"></canvas><figcaption>mark @16 ×8</figcaption></figure>
+    <figure><img src="oxide-favicon.svg" width="16" height="16" alt=""><figcaption>favicon 16</figcaption></figure>
+    <figure><img class="src" hidden src="oxide-favicon.svg" alt=""><canvas class="px" data-size="16"></canvas><figcaption>favicon @16 ×8</figcaption></figure>
+    <figure><img class="src" hidden src="oxide-icon.svg" alt=""><canvas class="px" data-size="32"></canvas><figcaption>icon @32 ×4</figcaption></figure>
+  </div>
+
+  <div class="desk">
+    <div class="dock">
+      <div class="ph b"></div><div class="ph a"></div>
+      <img class="oxide" src="oxide-icon.svg" alt="Oxide">
+      <div class="ph c"></div><div class="ph d"></div>
+    </div>
+  </div>
+
+  <div class="chrome">
+    <div class="tabs">
+      <div class="lights"><i></i><i></i><i></i></div>
+      <div class="tab on"><img src="oxide-favicon.svg" alt="">Oxide — New Tab</div>
+      <div class="tab"><span class="fav"></span>Documentation</div>
+      <div class="tab"><img src="oxide-mark.svg" alt="">Settings · mark @16</div>
+    </div>
+    <div class="bar"><div class="url">oxide://newtab</div></div>
+  </div>
+</template>
+
+<section class="dark"></section>
+<section class="light"></section>
+
+<script>
+  const tpl = document.getElementById('tpl');
+  document.querySelectorAll('section').forEach(s => s.appendChild(tpl.content.cloneNode(true)));
+  // Rasterise at true pixel size, then show magnified with nearest-neighbour scaling.
+  document.querySelectorAll('canvas.px').forEach(c => {
+    const n = +c.dataset.size;
+    c.width = c.height = n;
+    const img = c.previousElementSibling;
+    const draw = () => c.getContext("2d").drawImage(img, 0, 0, n, n);
+    img.complete ? draw() : img.addEventListener("load", draw);
+  });
+</script>
+</body>
+</html>

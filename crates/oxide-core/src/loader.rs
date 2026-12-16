@@ -19,6 +19,8 @@ use crate::page::{Page, PageError, load_page};
 pub enum LoadEvent {
     Progress { tab: TabId, nav: u64, progress: f32 },
     Done { tab: TabId, nav: u64, result: Result<Arc<Page>, PageError> },
+    /// More of the page's images have been decoded.
+    ImagesUpdated { tab: TabId, nav: u64 },
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -71,8 +73,25 @@ impl Loader {
         tracing::debug!(%url, ?tab, nav, "load start");
         let handle = self.rt.spawn(async move {
             let result = load_page(&net, url, media, progress).await.map(Arc::new);
+            let page = result.as_ref().ok().cloned();
             let _ = tx.send(LoadEvent::Done { tab, nav, result });
             wake();
+            // Images stream in after the page is shown; repaint at most every 50 ms.
+            if let Some(page) = page {
+                let last = std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
+                let (itx, iwake) = (tx.clone(), wake.clone());
+                let notify = move || {
+                    if let Ok(mut l) = last.lock()
+                        && l.elapsed() >= std::time::Duration::from_millis(50) {
+                            *l = std::time::Instant::now();
+                            let _ = itx.send(LoadEvent::ImagesUpdated { tab, nav });
+                            iwake();
+                        }
+                };
+                crate::image::load_images(&net, page, Arc::new(notify)).await;
+                let _ = tx.send(LoadEvent::ImagesUpdated { tab, nav });
+                wake();
+            }
         });
         self.tasks.insert(tab, handle.abort_handle());
     }
@@ -85,12 +104,7 @@ impl Loader {
 
     /// Events that arrived since the last call.
     pub fn drain(&mut self) -> Vec<LoadEvent> {
-        let events: Vec<LoadEvent> = self.rx.try_iter().collect();
-        for e in &events {
-            if let LoadEvent::Done { tab, .. } = e {
-                self.tasks.remove(tab);
-            }
-        }
-        events
+        // Tasks stay registered after `Done`: they keep loading images until replaced.
+        self.rx.try_iter().collect()
     }
 }

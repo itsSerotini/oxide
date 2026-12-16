@@ -38,6 +38,8 @@ pub struct Input {
     pub scroll: f32,
     /// Enter/Space on the keyboard-focused control.
     pub activate: bool,
+    /// Ctrl/Cmd held: links open in a new tab.
+    pub modifier_new_tab: bool,
 }
 
 impl Input {
@@ -58,6 +60,7 @@ pub enum CursorKind {
     Default,
     Text,
     ResizeEw,
+    Pointer,
 }
 
 /// Interaction state that survives between frames.
@@ -261,6 +264,18 @@ impl<'a> Ui<'a> {
     pub fn quad_over(&mut self, q: Quad) {
         let clip = self.clip;
         self.scene.layer(self.layer).over.push(q.clip(clip));
+    }
+
+    /// Queues an image after the quads drawn so far on this layer, clipped to the
+    /// current clip.
+    pub fn image(&mut self, mut d: oxide_gfx::ImageDraw) {
+        d.clip = self.clip.intersect(&d.clip);
+        if d.clip.w <= 0.0 || d.clip.h <= 0.0 {
+            return;
+        }
+        let layer = self.scene.layer(self.layer);
+        let mark = layer.under.len();
+        layer.images.push((mark, d));
     }
 
     pub fn fill(&mut self, r: Rect, color: Color, radius: f32) {

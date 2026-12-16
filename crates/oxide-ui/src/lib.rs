@@ -16,6 +16,7 @@ pub mod palette;
 pub mod shell;
 pub mod tokens;
 pub mod ui;
+pub mod webview;
 
 pub use app::{run, run_with};
 pub use tokens::{DesignTokens, Theme, ThemeMode};

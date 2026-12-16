@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 
 
 use crate::parser::{ComponentValue as CV, Declaration, Rule, Stylesheet, parse_style_attribute, parse_stylesheet};
-use crate::selector::Selector;
+use crate::selector::{PseudoElement, Selector};
 use crate::tokenizer::Token;
 use crate::values::{
     self, ColorValue, LengthContext, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, keyword, significant,
@@ -209,6 +209,16 @@ pub struct ComputedStyle {
     pub color: Rgba,
     pub background_color: ColorValue,
     pub background_image: Option<Arc<str>>,
+    pub background_size: BgSize,
+    /// (x, y) offsets of the image within the box.
+    pub background_position: (LP, LP),
+    /// (repeat-x, repeat-y)
+    pub background_repeat: (bool, bool),
+    /// `mask-image`: the image's alpha masks the element's background colour.
+    pub mask_image: Option<Arc<str>>,
+    pub mask_size: BgSize,
+    pub mask_position: (LP, LP),
+    pub mask_repeat: (bool, bool),
 
     pub font_family: Arc<Vec<String>>,
     pub font_size: f32,
@@ -226,6 +236,8 @@ pub struct ComputedStyle {
     pub vertical_align: VerticalAlign,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
+    /// Horizontal `border-spacing` between table cells, in px.
+    pub border_spacing: f32,
 
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
@@ -241,6 +253,8 @@ pub struct ComputedStyle {
     pub column_gap: LP,
 
     pub custom: Arc<CustomProperties>,
+    /// Generated content (`::before`/`::after`); `None` for `normal`/`none`.
+    pub content: Option<Arc<str>>,
 }
 
 impl ComputedStyle {
@@ -273,6 +287,13 @@ impl ComputedStyle {
             color: Rgba::BLACK,
             background_color: ColorValue::Rgba(Rgba::TRANSPARENT),
             background_image: None,
+            background_size: BgSize::Auto,
+            background_position: (LP::ZERO, LP::ZERO),
+            background_repeat: (true, true),
+            mask_image: None,
+            mask_size: BgSize::Auto,
+            mask_position: (LP::ZERO, LP::ZERO),
+            mask_repeat: (true, true),
             font_family: Arc::new(vec!["serif".into()]),
             font_size: 16.0,
             font_weight: 400,
@@ -289,6 +310,7 @@ impl ComputedStyle {
             vertical_align: VerticalAlign::Baseline,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
+            border_spacing: 0.0,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Nowrap,
             flex_grow: 0.0,
@@ -302,6 +324,7 @@ impl ComputedStyle {
             row_gap: LP::ZERO,
             column_gap: LP::ZERO,
             custom: Arc::new(HashMap::new()),
+            content: None,
         }
     }
 
@@ -323,6 +346,7 @@ impl ComputedStyle {
             word_spacing: parent.word_spacing,
             list_style_type: parent.list_style_type,
             list_style_position: parent.list_style_position,
+            border_spacing: parent.border_spacing,
             custom: parent.custom.clone(),
             ..Self::initial()
         }
@@ -369,14 +393,18 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "border-bottom-color" => border_color.bottom, "border-left-color" => border_color.left,
         "overflow-x" => overflow_x, "overflow-y" => overflow_y, "opacity" => opacity, "visibility" => visibility,
         "color" => color, "background-color" => background_color, "background-image" => background_image,
+        "background-size" => background_size, "background-position" => background_position,
+        "background-repeat" => background_repeat, "mask-image" => mask_image, "mask-size" => mask_size,
+        "mask-position" => mask_position, "mask-repeat" => mask_repeat,
         "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight, "font-style" => font_style,
         "line-height" => line_height, "text-align" => text_align, "text-decoration-line" => text_decoration_line,
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
         "white-space" => white_space, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
         "vertical-align" => vertical_align, "list-style-type" => list_style_type, "list-style-position" => list_style_position,
+        "border-spacing" => border_spacing,
         "flex-direction" => flex_direction, "flex-wrap" => flex_wrap, "flex-grow" => flex_grow, "flex-shrink" => flex_shrink,
         "flex-basis" => flex_basis, "order" => order, "justify-content" => justify_content, "align-items" => align_items,
-        "align-self" => align_self, "align-content" => align_content, "row-gap" => row_gap, "column-gap" => column_gap,
+        "align-self" => align_self, "align-content" => align_content, "row-gap" => row_gap, "column-gap" => column_gap, "content" => content,
     )
 }
 
@@ -385,7 +413,7 @@ fn is_inherited(name: &str) -> bool {
         name,
         "visibility" | "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "line-height"
             | "text-align" | "text-transform" | "text-indent" | "white-space" | "letter-spacing" | "word-spacing"
-            | "list-style-type" | "list-style-position"
+            | "list-style-type" | "list-style-position" | "border-spacing"
     )
 }
 
@@ -420,7 +448,8 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "flex-flow" => &["flex-direction", "flex-wrap"],
         "list-style" => &["list-style-type", "list-style-position"],
         "text-decoration" => &["text-decoration-line", "text-decoration-color"],
-        "background" => &["background-color", "background-image"],
+        "background" => &["background-color", "background-image", "background-position", "background-size", "background-repeat"],
+        "mask" => &["mask-image", "mask-position", "mask-size", "mask-repeat"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
         "font" => &["font-style", "font-weight", "font-size", "line-height", "font-family"],
         "place-items" => &["align-items"],
@@ -499,25 +528,65 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             ));
             out
         }
-        "background" => {
-            // Colour and the first url(); positions/repeat/size arrive with painting.
+        "background" | "mask" => {
+            let is_mask = name == "mask";
             let mut color = vec![CV::Token(Token::Ident("transparent".into()))];
-            let mut image = vec![CV::Token(Token::Ident("none".into()))];
+            let mut image: Option<Vec<CV>> = None;
+            let mut position: Vec<CV> = Vec::new();
+            let mut size: Vec<CV> = Vec::new();
+            let mut repeat: Vec<CV> = Vec::new();
+            let mut after_slash = false;
+            let mut layer_has_image = false;
             for c in sig {
+                // Later layers only contribute their colour once the first image is taken.
+                let take = image.is_none() || !layer_has_image;
                 match c {
-                    CV::Token(Token::Url(_)) => image = pair(c),
-                    CV::Function { name, .. } if name == "url" => image = pair(c),
                     CV::Token(Token::Comma) => {
-                        // Only the last layer may carry a colour; reset at each layer.
                         color = vec![CV::Token(Token::Ident("transparent".into()))];
+                        after_slash = false;
+                        if image.is_some() {
+                            layer_has_image = true;
+                        }
+                    }
+                    CV::Token(Token::Url(_)) => {
+                        if image.is_none() {
+                            image = Some(pair(c));
+                        }
+                    }
+                    CV::Function { name, .. } if name == "url" => {
+                        if image.is_none() {
+                            image = Some(pair(c));
+                        }
                     }
                     // Gradients are valid images that aren't painted yet.
                     CV::Function { name, .. } if name.ends_with("gradient") || name == "image-set" => {}
-                    // Position, size, repeat, attachment and box components.
-                    CV::Token(Token::Dimension(..) | Token::Percentage(_) | Token::Number(_) | Token::Delim('/')) => {}
+                    CV::Token(Token::Delim('/')) => after_slash = true,
+                    CV::Token(Token::Dimension(..) | Token::Percentage(_) | Token::Number(_)) if take =>
+                    {
+                        if after_slash { size.push(c.clone()) } else { position.push(c.clone()) }
+                    }
+                    CV::Function { name, .. } if take && matches!(name.as_str(), "calc" | "min" | "max" | "clamp") => {
+                        if after_slash { size.push(c.clone()) } else { position.push(c.clone()) }
+                    }
+                    _ if c.ident().is_some_and(|k| matches!(k.to_ascii_lowercase().as_str(), "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round")) => {
+                        if take {
+                            repeat.push(c.clone());
+                        }
+                    }
+                    _ if c.ident().is_some_and(|k| matches!(k.to_ascii_lowercase().as_str(), "cover" | "contain")) => {
+                        if take {
+                            size.push(c.clone());
+                        }
+                    }
+                    _ if c.ident().is_some_and(|k| matches!(k.to_ascii_lowercase().as_str(), "left" | "right" | "top" | "bottom" | "center")) => {
+                        if take {
+                            if after_slash { size.push(c.clone()) } else { position.push(c.clone()) }
+                        }
+                    }
+                    _ if c.ident().is_some_and(|k| k.eq_ignore_ascii_case("auto") && after_slash) => size.push(c.clone()),
                     _ if c.ident().is_some_and(is_background_keyword) => {}
                     _ => {
-                        if values::color_from(c).is_some() {
+                        if !is_mask && values::color_from(c).is_some() {
                             color = pair(c);
                         } else {
                             // Unknown component: the whole declaration is invalid.
@@ -526,7 +595,24 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
                     }
                 }
             }
-            vec![("background-color".into(), color), ("background-image".into(), image)]
+            let or = |v: Vec<CV>, default: &str| if v.is_empty() { ident_cv(default) } else { v };
+            let image = image.unwrap_or_else(|| ident_cv("none"));
+            if is_mask {
+                vec![
+                    ("mask-image".into(), image),
+                    ("mask-position".into(), or(position, "left")),
+                    ("mask-size".into(), or(size, "auto")),
+                    ("mask-repeat".into(), or(repeat, "repeat")),
+                ]
+            } else {
+                vec![
+                    ("background-color".into(), color),
+                    ("background-image".into(), image),
+                    ("background-position".into(), or(position, "left")),
+                    ("background-size".into(), or(size, "auto")),
+                    ("background-repeat".into(), or(repeat, "repeat")),
+                ]
+            }
         }
         "flex" => {
             let num = |c: &CV| matches!(c, CV::Token(Token::Number(_)));
@@ -808,20 +894,14 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             })
         ),
         "background-color" => set!(s.background_color, values::color(v)),
-        "background-image" => set!(
-            s.background_image,
-            match values::single(v) {
-                Some(CV::Token(Token::Url(u))) => Some(Some(Arc::from(u.as_str()))),
-                Some(CV::Function { name, args }) if name == "url" => match significant(args).next() {
-                    Some(CV::Token(Token::String(u))) => Some(Some(Arc::from(u.as_str()))),
-                    _ => None,
-                },
-                Some(c) if c.ident().is_some_and(|i| i.eq_ignore_ascii_case("none")) => Some(None),
-                // Gradients etc. are valid but not painted yet.
-                Some(CV::Function { .. }) => Some(None),
-                _ => None,
-            }
-        ),
+        "background-image" => set!(s.background_image, image_url(v)),
+        "background-size" => set!(s.background_size, bg_size(v, ctx)),
+        "background-position" => set!(s.background_position, bg_position(v, ctx)),
+        "background-repeat" => set!(s.background_repeat, bg_repeat(v)),
+        "mask-image" => set!(s.mask_image, image_url(v)),
+        "mask-size" => set!(s.mask_size, bg_size(v, ctx)),
+        "mask-position" => set!(s.mask_position, bg_position(v, ctx)),
+        "mask-repeat" => set!(s.mask_repeat, bg_repeat(v)),
         "font-family" => set!(s.font_family, font_family(v).map(Arc::new)),
         "font-size" => {
             let size = match keyword(v).as_deref() {
@@ -880,6 +960,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "vertical-align" => set!(s.vertical_align, kw_enum(v, VerticalAlign::parse)),
         "list-style-type" => set!(s.list_style_type, kw_enum(v, ListStyleType::parse)),
         "list-style-position" => set!(s.list_style_position, kw_enum(v, ListStylePosition::parse)),
+        "border-spacing" => set!(s.border_spacing, significant(v).next().and_then(|c| values::length_px(c, ctx)).filter(|w| *w >= 0.0)),
         "flex-direction" => set!(s.flex_direction, kw_enum(v, FlexDirection::parse)),
         "flex-wrap" => set!(s.flex_wrap, kw_enum(v, FlexWrap::parse)),
         "flex-grow" => set!(s.flex_grow, values::number(v).filter(|n| *n >= 0.0)),
@@ -898,6 +979,39 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "align-content" => set!(s.align_content, alignment(v)),
         "row-gap" => set!(s.row_gap, if keyword(v).as_deref() == Some("normal") { Some(LP::ZERO) } else { lp(v) }),
         "column-gap" => set!(s.column_gap, if keyword(v).as_deref() == Some("normal") { Some(LP::ZERO) } else { lp(v) }),
+        "content" => {
+            let mut text = String::new();
+            let mut any = false;
+            for c in significant(v) {
+                match c {
+                    CV::Token(Token::String(s)) => {
+                        text.push_str(s);
+                        any = true;
+                    }
+                    CV::Token(Token::Ident(k)) => match k.to_ascii_lowercase().as_str() {
+                        "none" | "normal" => {
+                            s.content = None;
+                            return true;
+                        }
+                        "open-quote" => {
+                            text.push('\u{201C}');
+                            any = true;
+                        }
+                        "close-quote" => {
+                            text.push('\u{201D}');
+                            any = true;
+                        }
+                        _ => any = true,
+                    },
+                    // url(), counter(), attr(): valid, but not rendered yet.
+                    _ => any = true,
+                }
+            }
+            if any {
+                s.content = Some(Arc::from(text.as_str()));
+            }
+            any
+        }
         "border-radius" => {
             // `a b c d [/ …]`: elliptical radii are reduced to their horizontal part.
             let horiz: Vec<CV> = v.iter().take_while(|c| !matches!(c, CV::Token(Token::Delim('/')))).cloned().collect();
@@ -1045,6 +1159,8 @@ struct RuleIndex<'a> {
     by_tag: HashMap<Atom, Vec<IndexedRule<'a>>>,
     universal: Vec<IndexedRule<'a>>,
     count: usize,
+    /// Which rules this index holds: element rules, or one pseudo-element's.
+    pseudo: Option<PseudoElement>,
 }
 
 impl<'a> RuleIndex<'a> {
@@ -1058,8 +1174,8 @@ impl<'a> RuleIndex<'a> {
                 Rule::Style(sr) => {
                     *order += 1;
                     for sel in &sr.selectors {
-                        if sel.pseudo_element.is_some() {
-                            continue; // generated content arrives with layout
+                        if sel.pseudo_element != self.pseudo {
+                            continue;
                         }
                         let ir = IndexedRule { selector: sel, decls: &sr.declarations, origin, order: *order };
                         let subj = sel.subject();
@@ -1090,7 +1206,7 @@ impl<'a> RuleIndex<'a> {
         let Some(e) = doc.element(el) else { return };
         let mut push = |list: &Vec<IndexedRule<'a>>| {
             for r in list {
-                if r.selector.matches(doc, el) {
+                if r.selector.matches_originating(doc, el) {
                     out.push(*r);
                 }
             }
@@ -1164,7 +1280,8 @@ u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
 mark { background-color: yellow; color: black; }
 a:any-link { color: linktext; text-decoration: underline; }
-center { text-align: center; }
+center { text-align: -webkit-center; }
+input[type=hidden i] { display: none; }
 nobr { white-space: nowrap; }
 fieldset { margin-left: 2px; margin-right: 2px; border: 2px groove gray; padding: 0.35em 0.75em 0.625em; }
 legend { padding-left: 2px; padding-right: 2px; }
@@ -1181,9 +1298,20 @@ fn ua_sheet() -> &'static Stylesheet {
     UA.get_or_init(|| parse_stylesheet(UA_CSS))
 }
 
+/// Quirks-mode additions (HTML §15.3.2): documents without a doctype don't let
+/// inherited text styles leak into tables.
+pub const QUIRKS_CSS: &str = "table { font-weight: initial; font-style: initial; font-size: initial; line-height: initial; white-space: initial; text-align: initial; }";
+
+fn quirks_sheet() -> &'static Stylesheet {
+    static Q: OnceLock<Stylesheet> = OnceLock::new();
+    Q.get_or_init(|| parse_stylesheet(QUIRKS_CSS))
+}
+
 /// Per-node computed styles plus cascade statistics.
 pub struct Styles {
     styles: Vec<Option<Arc<ComputedStyle>>>,
+    before: HashMap<NodeId, Arc<ComputedStyle>>,
+    after: HashMap<NodeId, Arc<ComputedStyle>>,
     pub rules_indexed: usize,
     pub selectors_matched: usize,
     pub match_time: Duration,
@@ -1199,6 +1327,15 @@ impl Styles {
         self.styles.get(id.index()).and_then(|s| s.as_ref())
     }
 
+    /// The `::before` pseudo-element's style, if it generates content.
+    pub fn before(&self, id: NodeId) -> Option<&Arc<ComputedStyle>> {
+        self.before.get(&id)
+    }
+
+    pub fn after(&self, id: NodeId) -> Option<&Arc<ComputedStyle>> {
+        self.after.get(&id)
+    }
+
     pub fn element_count(&self) -> usize {
         self.styles.iter().filter(|s| s.is_some()).count()
     }
@@ -1207,21 +1344,33 @@ impl Styles {
 struct Matched<'a> {
     rules: SmallVec<[IndexedRule<'a>; 32]>,
     inline: Vec<Declaration>,
+    /// Presentational hints from legacy attributes (`bgcolor`, `width`, `align`…).
+    hints: Vec<Declaration>,
 }
 
 /// Computes styles for every element. `author` sheets are in cascade order (imports
 /// already spliced in before the sheet that imports them).
 pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext) -> Styles {
     let t0 = Instant::now();
-    let mut index = RuleIndex::default();
-    let mut order = 0;
-    index.add_sheet(ua_sheet(), Origin::UserAgent, ctx, &mut order);
-    for s in author {
-        index.add_sheet(s, Origin::Author, ctx, &mut order);
-    }
+    let build = |pseudo: Option<PseudoElement>| {
+        let mut index = RuleIndex { pseudo, ..Default::default() };
+        let mut order = 0;
+        index.add_sheet(ua_sheet(), Origin::UserAgent, ctx, &mut order);
+        if !doc.has_doctype {
+            index.add_sheet(quirks_sheet(), Origin::UserAgent, ctx, &mut order);
+        }
+        for s in author {
+            index.add_sheet(s, Origin::Author, ctx, &mut order);
+        }
+        index
+    };
+    let index = build(None);
+    let before_index = build(Some(PseudoElement::Before));
+    let after_index = build(Some(PseudoElement::After));
 
     // Parallel selector matching: read-only over the DOM and the index.
-    let matched: Vec<Option<Matched>> = (0..doc.len() as u32)
+    type PseudoRules<'a> = SmallVec<[IndexedRule<'a>; 32]>;
+    let matched: Vec<Option<(Matched, PseudoRules, PseudoRules)>> = (0..doc.len() as u32)
         .into_par_iter()
         .map(|i| {
             let id = NodeId(i);
@@ -1229,19 +1378,26 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
             let mut rules = SmallVec::new();
             index.candidates(doc, id, &mut rules);
             let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
-            Some(Matched { rules, inline })
+            let hints = presentational_hints(doc, id);
+            let mut before = SmallVec::new();
+            before_index.candidates(doc, id, &mut before);
+            let mut after = SmallVec::new();
+            after_index.candidates(doc, id, &mut after);
+            Some((Matched { rules, inline, hints }, before, after))
         })
         .collect();
     let match_time = t0.elapsed();
-    let selectors_matched = matched.iter().flatten().map(|m| m.rules.len()).sum();
+    let selectors_matched = matched.iter().flatten().map(|(m, b, a)| m.rules.len() + b.len() + a.len()).sum();
 
     // Sequential cascade in tree order (parents have lower ids than children).
     let t1 = Instant::now();
     let initial = Arc::new(ComputedStyle::initial());
     let mut styles: Vec<Option<Arc<ComputedStyle>>> = vec![None; doc.len()];
     let mut root_font_size = 16.0;
+    let mut before = HashMap::new();
+    let mut after = HashMap::new();
     for (i, m) in matched.iter().enumerate() {
-        let Some(m) = m else { continue };
+        let Some((m, before_rules, after_rules)) = m else { continue };
         let id = NodeId(i as u32);
         let parent_style = doc.parent_element(id).and_then(|p| styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
         let is_root = doc.node(id).parent == Some(Document::ROOT);
@@ -1249,10 +1405,23 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
         if is_root {
             root_font_size = style.font_size;
         }
+        // Generated content: the element is the pseudo-element's parent.
+        for (rules, map) in [(before_rules, &mut before), (after_rules, &mut after)] {
+            if rules.is_empty() {
+                continue;
+            }
+            let pm = Matched { rules: rules.clone(), inline: Vec::new(), hints: Vec::new() };
+            let ps = cascade_one(&pm, &style, false, root_font_size, ctx);
+            if ps.content.is_some() && ps.display != Display::None {
+                map.insert(id, Arc::new(ps));
+            }
+        }
         styles[i] = Some(Arc::new(style));
     }
     Styles {
         styles,
+        before,
+        after,
         rules_indexed: index.count,
         selectors_matched,
         match_time,
@@ -1276,6 +1445,10 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
             };
             decls.push((level, r.selector.specificity, r.order, k as u32, d));
         }
+    }
+    // Hints count as author declarations that every author rule overrides.
+    for (k, d) in m.hints.iter().enumerate() {
+        decls.push((1, 0, 0, k as u32, d));
     }
     for (k, d) in m.inline.iter().enumerate() {
         decls.push((if d.important { 4 } else { 2 }, u32::MAX, u32::MAX, k as u32, d));
@@ -1349,10 +1522,11 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
             };
             let lctx = base_ctx(s.font_size);
             let wide = keyword(&value).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
-            let longhands = expand(&d.name, &value, wide.as_deref());
+            let dname = unprefix(&d.name);
+            let longhands = expand(dname, &value, wide.as_deref());
             let items: Vec<(String, Vec<CV>)> = match longhands {
                 Some(list) => list,
-                None => vec![(d.name.clone(), value.into_owned())],
+                None => vec![(dname.to_string(), value.into_owned())],
             };
             for (name, v) in items {
                 if pass == 1 && name == "font-size" {
@@ -1397,6 +1571,276 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
         }
     }
     s
+}
+
+/// HTML's "presentational hints": legacy attributes mapped to CSS (HTML §15.3).
+fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Declaration> {
+    let Some(e) = doc.element(id) else { return Vec::new() };
+    let name: &str = &e.name;
+    let mut css = String::new();
+    let mut add = |prop: &str, value: &str| {
+        css.push_str(prop);
+        css.push(':');
+        css.push_str(value);
+        css.push(';');
+    };
+    // `width="85%"`, `width=18` → CSS lengths; junk is ignored.
+    let dim = |v: &str| -> Option<String> {
+        let v = v.trim();
+        let digits: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if digits.is_empty() {
+            return None;
+        }
+        Some(if v[digits.len()..].trim_start().starts_with('%') { format!("{digits}%") } else { format!("{digits}px") })
+    };
+    let color = |v: &str| -> String {
+        let v = v.trim();
+        // Legacy colours are often written without the '#'.
+        if v.len() == 6 && v.chars().all(|c| c.is_ascii_hexdigit()) { format!("#{v}") } else { v.to_string() }
+    };
+    let is_cell = matches!(name, "td" | "th");
+    if matches!(name, "body" | "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot")
+        && let Some(v) = e.attr("bgcolor") {
+            add("background-color", &color(v));
+        }
+    if matches!(name, "table" | "td" | "th" | "img" | "col" | "hr" | "iframe" | "canvas" | "video" | "object" | "embed" | "svg" | "input") {
+        if let Some(w) = e.attr("width").and_then(dim) {
+            add("width", &w);
+        }
+        if let Some(h) = e.attr("height").and_then(dim) {
+            add("height", &h);
+        }
+    }
+    if let Some(a) = e.attr("align") {
+        let a = a.trim().to_ascii_lowercase();
+        match name {
+            "table" | "img" | "iframe" | "object" | "embed" => match a.as_str() {
+                "left" | "right" => add("float", &a),
+                "center" if name == "table" => add("margin", "0 auto"),
+                "middle" | "absmiddle" => add("vertical-align", "middle"),
+                "top" | "bottom" => add("vertical-align", &a),
+                _ => {}
+            },
+            "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "caption" => {
+                match a.as_str() {
+                    // Browsers centre block children too for these.
+                    "center" | "middle" => add("text-align", "-webkit-center"),
+                    "left" | "right" | "justify" => add("text-align", &a),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if matches!(name, "td" | "th" | "tr" | "tbody" | "thead" | "tfoot")
+        && let Some(v) = e.attr("valign") {
+            add("vertical-align", v.trim());
+        }
+    if is_cell && e.attr("nowrap").is_some() {
+        add("white-space", "nowrap");
+    }
+    if name == "table" {
+        if let Some(s) = e.attr("cellspacing").and_then(dim) {
+            add("border-spacing", &s);
+        }
+        if let Some(b) = e.attr("border").and_then(|b| b.trim().parse::<f32>().ok()).filter(|b| *b > 0.0) {
+            add("border", &format!("{b}px outset gray"));
+        }
+    }
+    if is_cell {
+        // cellpadding and border live on the table but style its cells.
+        if let Some(table) = doc.ancestors(id).find(|&a| doc.element(a).is_some_and(|t| &*t.name == "table")) {
+            let t = doc.element(table).expect("filtered on element");
+            if let Some(p) = t.attr("cellpadding").and_then(dim) {
+                add("padding", &p);
+            }
+            if t.attr("border").and_then(|b| b.trim().parse::<f32>().ok()).is_some_and(|b| b > 0.0) {
+                add("border", "1px inset gray");
+            }
+        }
+    }
+    match name {
+        "font" => {
+            if let Some(c) = e.attr("color") {
+                add("color", &color(c));
+            }
+            if let Some(f) = e.attr("face") {
+                add("font-family", f);
+            }
+            if let Some(s) = e.attr("size") {
+                let s = s.trim();
+                let base: i32 = 3;
+                let n = if let Some(r) = s.strip_prefix('+') {
+                    r.parse::<i32>().map(|d| base + d).ok()
+                } else if let Some(r) = s.strip_prefix('-') {
+                    r.parse::<i32>().map(|d| base - d).ok()
+                } else {
+                    s.parse().ok()
+                };
+                if let Some(n) = n {
+                    let kw = ["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"];
+                    add("font-size", kw[(n.clamp(1, 7) - 1) as usize]);
+                }
+            }
+        }
+        "body" => {
+            if let Some(c) = e.attr("text") {
+                add("color", &color(c));
+            }
+        }
+        "hr" => {
+            if let Some(h) = e.attr("size").and_then(dim) {
+                add("height", &h);
+            }
+            if e.attr("noshade").is_some() {
+                add("border-style", "solid");
+            }
+        }
+        "ol" | "ul" | "li" => {
+            if let Some(t) = e.attr("type") {
+                let t = match t.trim() {
+                    "1" => "decimal",
+                    "a" => "lower-alpha",
+                    "A" => "upper-alpha",
+                    "i" => "lower-roman",
+                    "I" => "upper-roman",
+                    other => other,
+                };
+                add("list-style-type", t);
+            }
+        }
+        _ => {}
+    }
+    if css.is_empty() { Vec::new() } else { parse_style_attribute(&css) }
+}
+
+/// `background-size` / `mask-size`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BgSize {
+    #[default]
+    Auto,
+    Cover,
+    Contain,
+    /// Width and height; `Auto` keeps the aspect ratio.
+    Explicit(LPA, LPA),
+}
+
+/// Maps `-webkit-` mask properties onto the standard names.
+fn unprefix(name: &str) -> &str {
+    match name {
+        "-webkit-mask" => "mask",
+        "-webkit-mask-image" => "mask-image",
+        "-webkit-mask-size" => "mask-size",
+        "-webkit-mask-position" => "mask-position",
+        "-webkit-mask-repeat" => "mask-repeat",
+        "-webkit-background-size" => "background-size",
+        n => n,
+    }
+}
+
+/// The first layer of an image list: a URL, or `None` for `none`/gradients.
+fn image_url(v: &[CV]) -> Option<Option<Arc<str>>> {
+    let first = v.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
+    match values::single(first) {
+        Some(CV::Token(Token::Url(u))) => Some(Some(Arc::from(u.as_str()))),
+        Some(CV::Function { name, args }) if name == "url" => match significant(args).next() {
+            Some(CV::Token(Token::String(u))) => Some(Some(Arc::from(u.as_str()))),
+            _ => None,
+        },
+        Some(c) if c.ident().is_some_and(|i| i.eq_ignore_ascii_case("none")) => Some(None),
+        // Gradients and image-set() are valid but not painted yet.
+        Some(CV::Function { .. }) => Some(None),
+        _ => None,
+    }
+}
+
+fn bg_size(v: &[CV], ctx: &LengthContext) -> Option<BgSize> {
+    let first = v.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
+    let parts: Vec<&CV> = significant(first).collect();
+    match parts.as_slice() {
+        [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("cover")) => Some(BgSize::Cover),
+        [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("contain")) => Some(BgSize::Contain),
+        [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("auto")) => Some(BgSize::Auto),
+        [w] => Some(BgSize::Explicit(values::lpa_from(w, ctx)?, LPA::Auto)),
+        [w, h] => Some(BgSize::Explicit(values::lpa_from(w, ctx)?, values::lpa_from(h, ctx)?)),
+        _ => None,
+    }
+}
+
+fn bg_repeat(v: &[CV]) -> Option<(bool, bool)> {
+    let first = v.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
+    let kws: Vec<String> = significant(first).map(|c| c.ident().map(str::to_ascii_lowercase)).collect::<Option<_>>()?;
+    let one = |k: &str| match k {
+        "repeat" | "space" | "round" => Some(true),
+        "no-repeat" => Some(false),
+        _ => None,
+    };
+    match kws.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["repeat-x"] => Some((true, false)),
+        ["repeat-y"] => Some((false, true)),
+        [k] => one(k).map(|r| (r, r)),
+        [x, y] => Some((one(x)?, one(y)?)),
+        _ => None,
+    }
+}
+
+/// `<bg-position>`: keywords, lengths and edge offsets (`right 10px top`).
+fn bg_position(v: &[CV], ctx: &LengthContext) -> Option<(LP, LP)> {
+    let first = v.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
+    let parts: Vec<&CV> = significant(first).collect();
+    let pct = |p: f32| LP { px: 0.0, percent: p };
+    let kw = |c: &CV| c.ident().map(str::to_ascii_lowercase);
+    let horizontal = |k: &str| matches!(k, "left" | "right");
+    let vertical = |k: &str| matches!(k, "top" | "bottom");
+    let edge = |k: &str| match k {
+        "left" | "top" => Some(pct(0.0)),
+        "right" | "bottom" => Some(pct(100.0)),
+        "center" => Some(pct(50.0)),
+        _ => None,
+    };
+    let val = |c: &CV| match kw(c) {
+        Some(k) => edge(&k),
+        None => values::lp_from(c, ctx),
+    };
+    match parts.as_slice() {
+        [a] => {
+            let k = kw(a);
+            match k.as_deref() {
+                Some(k) if vertical(k) => Some((pct(50.0), edge(k)?)),
+                _ => Some((val(a)?, pct(50.0))),
+            }
+        }
+        [a, b] => {
+            let (ka, kb) = (kw(a), kw(b));
+            if ka.as_deref().is_some_and(vertical) || kb.as_deref().is_some_and(horizontal) {
+                Some((val(b)?, val(a)?))
+            } else {
+                Some((val(a)?, val(b)?))
+            }
+        }
+        // Edge offsets: `right 10px bottom 20px`, `right 10px top`, `left top 5px`.
+        _ => {
+            let (mut x, mut y) = (pct(50.0), pct(50.0));
+            let mut i = 0;
+            while i < parts.len() {
+                let k = kw(parts[i])?;
+                let off = parts.get(i + 1).filter(|c| kw(c).is_none()).and_then(|c| values::lp_from(c, ctx));
+                let from_end = matches!(k.as_str(), "right" | "bottom");
+                let pos = match off {
+                    Some(o) if from_end => LP { px: -o.px, percent: 100.0 - o.percent },
+                    Some(o) => o,
+                    None => edge(&k)?,
+                };
+                if horizontal(&k) {
+                    x = pos;
+                } else {
+                    y = pos;
+                }
+                i += if off.is_some() { 2 } else { 1 };
+            }
+            Some((x, y))
+        }
+    }
 }
 
 fn is_background_keyword(k: &str) -> bool {
@@ -1527,6 +1971,52 @@ mod tests {
     fn invalid_background_shorthand_is_ignored() {
         let (d, s) = styles("<div id=a>x</div>", "#a { background: #f00 } #a { background: frobnicate(1) #00f }");
         assert_eq!(by_id(&d, &s, "a").background(), Rgba::rgb(0xff0000));
+    }
+
+    #[test]
+    fn background_and_mask_longhands() {
+        let (d, s) = styles(
+            "<div id=a>x</div><span id=b>y</span>",
+            "#a { background: #eee url(i.png) no-repeat right 4px center / 16px auto }
+             #b { -webkit-mask-image: url(m.svg); mask-size: contain; mask-position: center; mask-repeat: no-repeat }",
+        );
+        let a = by_id(&d, &s, "a");
+        assert_eq!(a.background_image.as_deref(), Some("i.png"));
+        assert_eq!(a.background_repeat, (false, false));
+        assert_eq!(a.background_position.0, LP { px: -4.0, percent: 100.0 });
+        assert_eq!(a.background_position.1, LP { px: 0.0, percent: 50.0 });
+        assert_eq!(a.background_size, BgSize::Explicit(LPA::Lp(LP::px(16.0)), LPA::Auto));
+        assert_eq!(a.background(), Rgba::rgb(0xeeeeee));
+        let b = by_id(&d, &s, "b");
+        assert_eq!(b.mask_image.as_deref(), Some("m.svg"));
+        assert_eq!(b.mask_size, BgSize::Contain);
+        assert_eq!(b.mask_repeat, (false, false));
+    }
+
+    #[test]
+    fn zero_cellspacing_and_cellpadding() {
+        let (d, s) = styles("<table id=t cellspacing=0 cellpadding=0><tr><td id=c>x</td></tr></table>", "");
+        assert_eq!(by_id(&d, &s, "t").border_spacing, 0.0);
+        assert_eq!(by_id(&d, &s, "c").padding.left, LP::ZERO);
+    }
+
+    #[test]
+    fn presentational_hints_like_hacker_news() {
+        let (d, s) = styles(
+            "<center><table id=t width=\"85%\" cellspacing=0 cellpadding=2 bgcolor=\"#f6f6ef\"><tr><td id=c bgcolor=ff6600 valign=top nowrap>x</td></tr></table></center><font id=f color=red size=+1>y</font>",
+            "",
+        );
+        let t = by_id(&d, &s, "t");
+        assert_eq!(t.width, LPA::Lp(LP { px: 0.0, percent: 85.0 }));
+        assert_eq!(t.background(), Rgba::rgb(0xf6f6ef));
+        let c = by_id(&d, &s, "c");
+        assert_eq!(c.background(), Rgba::rgb(0xff6600));
+        assert_eq!(c.padding.left, LP::px(2.0));
+        assert_eq!(c.vertical_align, VerticalAlign::Top);
+        assert_eq!(c.white_space, WhiteSpace::Nowrap);
+        let f = by_id(&d, &s, "f");
+        assert_eq!(f.color, Rgba::rgb(0xff0000));
+        assert_eq!(f.font_size, 18.0);
     }
 
     #[test]

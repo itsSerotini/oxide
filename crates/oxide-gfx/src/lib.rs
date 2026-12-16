@@ -7,6 +7,7 @@
 
 mod color;
 mod geom;
+mod image;
 mod quad;
 mod renderer;
 mod scene;
@@ -14,6 +15,7 @@ mod text;
 
 pub use color::Color;
 pub use geom::{Point, Rect};
+pub use image::ImageDraw;
 pub use renderer::{FrameStats, Gfx};
 pub use scene::{Layer, Quad, Scene, TextItem};
 pub use text::{FontRole, TextKey, TextMetrics, TextStyle, TextSystem};

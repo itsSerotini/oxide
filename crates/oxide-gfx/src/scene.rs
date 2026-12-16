@@ -1,3 +1,4 @@
+use crate::image::ImageDraw;
 use crate::{Color, Point, Rect, TextKey};
 
 const KIND_RECT_H: f32 = 0.0;
@@ -110,6 +111,8 @@ pub struct TextItem {
 #[derive(Debug, Default)]
 pub struct Layer {
     pub under: Vec<Quad>,
+    /// Images, each drawn after the first `mark` quads of `under`.
+    pub images: Vec<(usize, ImageDraw)>,
     pub text: Vec<TextItem>,
     pub over: Vec<Quad>,
 }
@@ -119,10 +122,11 @@ impl Layer {
         self.under.clear();
         self.text.clear();
         self.over.clear();
+        self.images.clear();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.under.is_empty() && self.text.is_empty() && self.over.is_empty()
+        self.under.is_empty() && self.images.is_empty() && self.text.is_empty() && self.over.is_empty()
     }
 }
 

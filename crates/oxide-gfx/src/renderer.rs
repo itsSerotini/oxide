@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use glyphon::{Cache, ColorMode, Resolution, TextAtlas, TextRenderer, Viewport};
 use winit::window::Window;
 
+use crate::image::ImagePipeline;
 use crate::quad::QuadPipeline;
 use crate::{Color, Quad, Scene, TextSystem};
 
@@ -26,6 +27,7 @@ pub struct Gfx {
     config: wgpu::SurfaceConfiguration,
     scale: f32,
     quads: QuadPipeline,
+    images: ImagePipeline,
     scratch: Vec<Quad>,
     pub text: TextSystem,
     atlas: TextAtlas,
@@ -96,6 +98,7 @@ impl Gfx {
         let color_mode = if format.is_srgb() { ColorMode::Accurate } else { ColorMode::Web };
         let atlas = TextAtlas::with_color_mode(&device, &queue, &cache, format, color_mode);
         let quads = QuadPipeline::new(&device, format);
+        let images = ImagePipeline::new(&device, format, quads.globals_layout());
 
         Ok(Self {
             instance,
@@ -105,6 +108,7 @@ impl Gfx {
             config,
             scale: window.scale_factor() as f32,
             quads,
+            images,
             scratch: Vec::with_capacity(1024),
             text: TextSystem::new(),
             atlas,
@@ -188,6 +192,7 @@ impl Gfx {
             ranges.push((a..b, b..c));
         }
         self.quads.upload(&self.device, &self.queue, &self.scratch, size, self.scale);
+        self.images.prepare(&self.device, &self.queue, scene.layers().iter().flat_map(|l| l.images.iter().map(|(_, d)| d)));
 
         while self.text_renderers.len() < scene.layers().len() {
             self.text_renderers.push(TextRenderer::new(
@@ -233,9 +238,19 @@ impl Gfx {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            let mut image_index = 0u32;
             for (i, layer) in scene.layers().iter().enumerate() {
                 let (under, over) = ranges[i].clone();
-                self.quads.draw(&mut pass, under);
+                // Quads up to each image's mark, then the image, then the rest.
+                let mut cursor = under.start;
+                for (mark, draw) in &layer.images {
+                    let end = (under.start + *mark as u32).min(under.end);
+                    self.quads.draw(&mut pass, cursor..end);
+                    self.images.draw(&mut pass, self.quads.globals(), draw.id, image_index);
+                    image_index += 1;
+                    cursor = end;
+                }
+                self.quads.draw(&mut pass, cursor..under.end);
                 if !layer.text.is_empty()
                     && let Err(err) =
                         self.text_renderers[i].render(&self.atlas, &self.viewport, &mut pass)

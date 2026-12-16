@@ -14,6 +14,7 @@ pub(crate) struct QuadPipeline {
     pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
     instances: wgpu::Buffer,
     capacity: usize,
 }
@@ -91,7 +92,7 @@ impl QuadPipeline {
         });
         let capacity = 1024;
         let instances = Self::alloc(device, capacity);
-        Self { pipeline, globals, bind_group, instances, capacity }
+        Self { pipeline, globals, bind_group, layout, instances, capacity }
     }
 
     fn alloc(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -120,6 +121,15 @@ impl QuadPipeline {
         }
         let g = Globals { screen: [size.0 as f32, size.1 as f32], scale, _pad: 0.0 };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+    }
+
+    /// The globals (screen size, scale) layout and bind group, shared with images.
+    pub fn globals_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.layout
+    }
+
+    pub fn globals(&self) -> &wgpu::BindGroup {
+        &self.bind_group
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>) {

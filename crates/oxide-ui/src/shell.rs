@@ -33,6 +33,8 @@ pub enum Action {
     Palette(PaletteAction),
     Window(WindowAction),
     SidebarWidth(f32),
+    /// Follow a link (resolved URL) in a tab, or in a new tab.
+    Navigate { tab: TabId, url: String, new_tab: bool },
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +68,8 @@ pub struct Shell {
     pub palette: Palette,
     pub page_scroll: HashMap<TabId, f32>,
     pub page_height: HashMap<TabId, f32>,
+    /// Page layouts, cached per tab and viewport width.
+    pub layouts: HashMap<TabId, crate::webview::CachedLayout>,
     pub list_scroll: f32,
     pub sidebar_drag: Option<(f32, f32)>,
     pub maximized: bool,
@@ -86,6 +90,7 @@ impl Shell {
             palette: Palette::default(),
             page_scroll: HashMap::new(),
             page_height: HashMap::new(),
+            layouts: HashMap::new(),
             list_scroll: 0.0,
             sidebar_drag: None,
             maximized: false,
@@ -145,6 +150,14 @@ impl Shell {
                 }
             }
             Action::Window(w) => return Some(w),
+            Action::Navigate { tab, url, new_tab } => {
+                if new_tab {
+                    self.browser.open_tab(&url);
+                } else {
+                    self.browser.navigate(tab, &url);
+                    self.page_scroll.remove(&tab);
+                }
+            }
             Action::SidebarWidth(w) => {
                 let s = crate::tokens::Sizes::DEFAULT;
                 self.sidebar_width = Spacing::snap(w.clamp(s.sidebar_min, s.sidebar_max));

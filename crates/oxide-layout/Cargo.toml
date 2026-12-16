@@ -4,8 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Box tree and layout (block, inline, floats, flex, tables, positioning) producing a display list."
 
 [dependencies]
+oxide-html.workspace = true
+oxide-css.workspace = true
 
 [lints]
 workspace = true

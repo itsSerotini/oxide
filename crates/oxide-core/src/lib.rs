@@ -5,6 +5,7 @@
 //! [`loader::LoadEvent`]s come back through [`Browser::apply_load_event`]. In Phase 5 the
 //! loader moves into sandboxed renderer processes behind IPC.
 
+pub mod image;
 pub mod loader;
 pub mod page;
 
@@ -339,6 +340,7 @@ impl Browser {
                 }
                 _ => false,
             },
+            LoadEvent::ImagesUpdated { tab, .. } => self.tab(tab).is_some() || self.essentials.iter().any(|t| t.id == tab),
             LoadEvent::Done { tab, nav, result } => {
                 let Some(t) = self.tab_mut_any(tab) else { return false };
                 if !matches!(t.load, LoadState::Loading { nav: n, .. } if n == nav) {

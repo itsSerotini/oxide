@@ -1,0 +1,457 @@
+//! Box generation (CSS Display §2, CSS 2.1 §9.2).
+
+use std::sync::Arc;
+
+use oxide_css::style::{Display, Float, Position};
+use oxide_css::{ComputedStyle, Styles};
+use oxide_html::{Document, NodeData, NodeId};
+
+#[derive(Debug)]
+pub enum Replaced {
+    /// `<img>`, `<video>`, `<canvas>`, `<iframe>`…: painted as a placeholder for now.
+    Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, is_img: bool },
+    /// Form controls showing a line of text.
+    Control { text: String, placeholder: bool, width: f32 },
+}
+
+#[derive(Debug)]
+pub enum InlineItem {
+    Text { text: String, style: Arc<ComputedStyle>, link: Option<NodeId> },
+    /// Start of an inline element (its left padding/border/margin, background span).
+    Start { style: Arc<ComputedStyle>, node: NodeId },
+    End { style: Arc<ComputedStyle>, node: NodeId },
+    /// An atomic inline: inline-block, inline-flex, inline-table or a replaced element.
+    Atomic { lbox: Box<LayoutBox>, link: Option<NodeId> },
+    Break { style: Arc<ComputedStyle> },
+}
+
+#[derive(Debug)]
+pub enum BoxKind {
+    /// A block container whose children are all block-level boxes.
+    Block,
+    /// A block container establishing an inline formatting context.
+    Inline(Vec<InlineItem>),
+    Flex,
+    Table,
+    TableRow,
+    TableCell,
+    Replaced(Replaced),
+}
+
+#[derive(Debug)]
+pub struct LayoutBox {
+    pub node: Option<NodeId>,
+    pub style: Arc<ComputedStyle>,
+    pub kind: BoxKind,
+    pub children: Vec<LayoutBox>,
+    /// The nearest `a[href]` ancestor, for hit-testing.
+    pub link: Option<NodeId>,
+}
+
+impl LayoutBox {
+    pub fn is_out_of_flow(&self) -> bool {
+        matches!(self.style.position, Position::Absolute | Position::Fixed)
+    }
+
+    pub fn is_float(&self) -> bool {
+        self.style.float != Float::None && !self.is_out_of_flow()
+    }
+
+    /// Number of boxes in this subtree (for stats).
+    pub fn count(&self) -> usize {
+        let inline_atomics: usize = match &self.kind {
+            BoxKind::Inline(items) => items
+                .iter()
+                .map(|i| match i {
+                    InlineItem::Atomic { lbox, .. } => lbox.count(),
+                    _ => 0,
+                })
+                .sum(),
+            _ => 0,
+        };
+        1 + inline_atomics + self.children.iter().map(LayoutBox::count).sum::<usize>()
+    }
+}
+
+/// Intrinsic sizes of loaded images, by element.
+pub type ImageSizes<'a> = &'a dyn Fn(NodeId) -> Option<(f32, f32)>;
+
+struct Builder<'a> {
+    doc: &'a Document,
+    styles: &'a Styles,
+    sizes: ImageSizes<'a>,
+}
+
+/// Builds the box tree for the document element. `None` if it renders nothing.
+pub fn build(doc: &Document, styles: &Styles, sizes: ImageSizes<'_>) -> Option<LayoutBox> {
+    let root = doc.document_element()?;
+    let b = Builder { doc, styles, sizes };
+    b.element(root, None)
+}
+
+enum Child {
+    Block(LayoutBox),
+    Inline(InlineItem),
+}
+
+fn is_link(doc: &Document, n: NodeId) -> bool {
+    doc.element(n).is_some_and(|e| matches!(&*e.name, "a" | "area") && e.attr("href").is_some())
+}
+
+fn anonymous_style(parent: &ComputedStyle) -> Arc<ComputedStyle> {
+    let mut s = ComputedStyle::inherit(parent);
+    s.display = Display::Block;
+    s.border_width = oxide_css::style::Sides::all(0.0);
+    Arc::new(s)
+}
+
+impl<'a> Builder<'a> {
+    fn style(&self, n: NodeId) -> Option<Arc<ComputedStyle>> {
+        self.styles.get_arc(n).cloned()
+    }
+
+    /// A box for an element, or `None` for `display: none`.
+    fn element(&self, n: NodeId, link: Option<NodeId>) -> Option<LayoutBox> {
+        let style = self.style(n)?;
+        if style.display == Display::None {
+            return None;
+        }
+        let link = if is_link(self.doc, n) { Some(n) } else { link };
+        if let Some(r) = self.replaced(n, &style) {
+            return Some(LayoutBox { node: Some(n), style, kind: BoxKind::Replaced(r), children: Vec::new(), link });
+        }
+        let kind_hint = match style.display {
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => Some(BoxKind::Flex),
+            Display::Table | Display::InlineTable => Some(BoxKind::Table),
+            Display::TableRow => Some(BoxKind::TableRow),
+            Display::TableCell => Some(BoxKind::TableCell),
+            _ => None,
+        };
+        let children = self.children(n, &style, link);
+        Some(match kind_hint {
+            Some(BoxKind::Flex) => {
+                // Every in-flow child of a flex container is a flex item (anonymous for text).
+                let kids = self.block_level_children(children, &style, true);
+                LayoutBox { node: Some(n), style, kind: BoxKind::Flex, children: kids, link }
+            }
+            Some(kind @ (BoxKind::Table | BoxKind::TableRow)) => {
+                let kids = self.block_level_children(children, &style, false);
+                LayoutBox { node: Some(n), style, kind, children: kids, link }
+            }
+            Some(BoxKind::TableCell) | None => {
+                let mut b = self.container(n, style, children, link);
+                if matches!(b.style.display, Display::TableCell) {
+                    b.kind = match b.kind {
+                        BoxKind::Inline(items) => {
+                            // Cells keep their inline content in an anonymous child.
+                            let anon = LayoutBox {
+                                node: None,
+                                style: anonymous_style(&b.style),
+                                kind: BoxKind::Inline(items),
+                                children: Vec::new(),
+                                link,
+                            };
+                            b.children.insert(0, anon);
+                            BoxKind::TableCell
+                        }
+                        _ => BoxKind::TableCell,
+                    };
+                }
+                b
+            }
+            Some(_) => unreachable!(),
+        })
+    }
+
+    fn replaced(&self, n: NodeId, style: &ComputedStyle) -> Option<Replaced> {
+        let e = self.doc.element(n)?;
+        let px = |l: oxide_css::values::LengthPercentageAuto| l.lp().filter(|l| l.percent == 0.0).map(|l| l.px);
+        let attr_px = |a: &str| e.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
+        let size = |dw: f32, dh: f32| {
+            let w = px(style.width).or_else(|| attr_px("width"));
+            let h = px(style.height).or_else(|| attr_px("height"));
+            match (w, h) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) => (w, if dw > 0.0 { w * dh / dw } else { 0.0 }),
+                (None, Some(h)) => (if dh > 0.0 { h * dw / dh } else { 0.0 }, h),
+                (None, None) => (dw, dh),
+            }
+        };
+        Some(match &*e.name {
+            "img" => {
+                let intrinsic = (self.sizes)(n);
+                let (iw, ih) = intrinsic.unwrap_or((0.0, 0.0));
+                let (width, height) = size(iw, ih);
+                Replaced::Image { width, height, intrinsic, node: n, is_img: true }
+            }
+            "svg" => {
+                let (width, height) = size(0.0, 0.0);
+                Replaced::Image { width, height, intrinsic: None, node: n, is_img: false }
+            }
+            "video" | "canvas" | "iframe" | "embed" | "object" => {
+                let (width, height) = size(300.0, 150.0);
+                Replaced::Image { width, height, intrinsic: None, node: n, is_img: false }
+            }
+            "input" => {
+                let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
+                match ty.as_str() {
+                    "checkbox" | "radio" => Replaced::Image { width: 13.0, height: 13.0, intrinsic: None, node: n, is_img: false },
+                    "submit" | "button" | "reset" => Replaced::Control {
+                        text: e.attr("value").unwrap_or(if ty == "reset" { "Reset" } else { "Submit" }).to_string(),
+                        placeholder: false,
+                        width: 0.0,
+                    },
+                    _ => {
+                        let (text, placeholder) = match e.attr("value").filter(|v| !v.is_empty()) {
+                            Some(v) => (v.to_string(), false),
+                            None => (e.attr("placeholder").unwrap_or("").to_string(), true),
+                        };
+                        let cols = e.attr("size").and_then(|s| s.parse::<f32>().ok()).unwrap_or(20.0);
+                        Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55 }
+                    }
+                }
+            }
+            "textarea" => {
+                let cols = e.attr("cols").and_then(|s| s.parse::<f32>().ok()).unwrap_or(20.0);
+                let text = self.doc.text_content(n);
+                Replaced::Control { text, placeholder: false, width: cols * style.font_size * 0.55 }
+            }
+            "select" => {
+                let first = self
+                    .doc
+                    .descendants(n)
+                    .find(|&c| self.doc.element(c).is_some_and(|o| &*o.name == "option"))
+                    .map(|o| self.doc.text_content(o).trim().to_string())
+                    .unwrap_or_default();
+                Replaced::Control { text: first, placeholder: false, width: 0.0 }
+            }
+            _ => return None,
+        })
+    }
+
+    fn children(&self, n: NodeId, style: &Arc<ComputedStyle>, link: Option<NodeId>) -> Vec<Child> {
+        let mut out = Vec::new();
+        if let Some(ps) = self.styles.before(n) {
+            self.pseudo(n, ps, link, &mut out);
+        }
+        for c in self.doc.children(n) {
+            self.child(c, style, link, &mut out);
+        }
+        if let Some(ps) = self.styles.after(n) {
+            self.pseudo(n, ps, link, &mut out);
+        }
+        out
+    }
+
+    /// A `::before`/`::after` box with its generated text.
+    fn pseudo(&self, n: NodeId, ps: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {
+        let text = ps.content.as_deref().unwrap_or("").to_string();
+        let text_item = |text: String| InlineItem::Text { text, style: ps.clone(), link };
+        match ps.display {
+            Display::Inline => {
+                out.push(Child::Inline(InlineItem::Start { style: ps.clone(), node: n }));
+                if !text.is_empty() {
+                    out.push(Child::Inline(text_item(text)));
+                }
+                out.push(Child::Inline(InlineItem::End { style: ps.clone(), node: n }));
+            }
+            d => {
+                let kind = if text.is_empty() { BoxKind::Block } else { BoxKind::Inline(vec![text_item(text)]) };
+                let b = LayoutBox { node: None, style: ps.clone(), kind, children: Vec::new(), link };
+                if d.is_inline_level() && ps.float == Float::None {
+                    out.push(Child::Inline(InlineItem::Atomic { lbox: Box::new(b), link }));
+                } else {
+                    out.push(Child::Block(b));
+                }
+            }
+        }
+    }
+
+    fn child(&self, c: NodeId, parent_style: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {
+        match &self.doc.node(c).data {
+            NodeData::Text(t) => {
+                out.push(Child::Inline(InlineItem::Text { text: t.clone(), style: parent_style.clone(), link }));
+            }
+            NodeData::Element(e) => {
+                let Some(style) = self.style(c) else { return };
+                let elink = if is_link(self.doc, c) { Some(c) } else { link };
+                match style.display {
+                    Display::None => {}
+                    Display::Contents => {
+                        for gc in self.doc.children(c) {
+                            self.child(gc, &style, elink, out);
+                        }
+                    }
+                    _ if &*e.name == "br" => out.push(Child::Inline(InlineItem::Break { style })),
+                    Display::Inline if !self.is_replaced(c) && style.float == Float::None && !matches!(style.position, Position::Absolute | Position::Fixed) => {
+                        let kids = self.children(c, &style, elink);
+                        if kids.iter().all(|k| matches!(k, Child::Inline(_))) {
+                            out.push(Child::Inline(InlineItem::Start { style: style.clone(), node: c }));
+                            out.extend(kids);
+                            out.push(Child::Inline(InlineItem::End { style, node: c }));
+                        } else if let Some(b) = self.element(c, link) {
+                            // Block-in-inline: treat the inline as a block (simplified split).
+                            out.push(Child::Block(b));
+                        }
+                    }
+                    d if d.is_inline_level() && style.float == Float::None && !matches!(style.position, Position::Absolute | Position::Fixed) => {
+                        if let Some(b) = self.element(c, link) {
+                            out.push(Child::Inline(InlineItem::Atomic { lbox: Box::new(b), link: elink }));
+                        }
+                    }
+                    _ => {
+                        if let Some(b) = self.element(c, link) {
+                            out.push(Child::Block(b));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_replaced(&self, n: NodeId) -> bool {
+        self.doc.element(n).is_some_and(|e| {
+            matches!(&*e.name, "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "textarea" | "select")
+        })
+    }
+
+    /// A block container: an IFC if all children are inline, else block children with
+    /// inline runs wrapped in anonymous blocks.
+    fn container(&self, n: NodeId, style: Arc<ComputedStyle>, children: Vec<Child>, link: Option<NodeId>) -> LayoutBox {
+        if children.iter().all(|c| matches!(c, Child::Inline(_))) {
+            let items: Vec<InlineItem> = children
+                .into_iter()
+                .map(|c| match c {
+                    Child::Inline(i) => i,
+                    Child::Block(_) => unreachable!(),
+                })
+                .collect();
+            let kind = if has_content(&items) { BoxKind::Inline(items) } else { BoxKind::Block };
+            return LayoutBox { node: Some(n), style, kind, children: Vec::new(), link };
+        }
+        let kids = self.block_level_children(children, &style, false);
+        LayoutBox { node: Some(n), style, kind: BoxKind::Block, children: kids, link }
+    }
+
+    /// Wraps runs of inline children in anonymous blocks.
+    fn block_level_children(&self, children: Vec<Child>, style: &Arc<ComputedStyle>, _flex_container: bool) -> Vec<LayoutBox> {
+        let mut out = Vec::new();
+        let mut run: Vec<InlineItem> = Vec::new();
+        let flush = |run: &mut Vec<InlineItem>, out: &mut Vec<LayoutBox>| {
+            if !run.is_empty() {
+                let items = std::mem::take(run);
+                if has_content(&items) {
+                    out.push(LayoutBox {
+                        node: None,
+                        style: anonymous_style(style),
+                        kind: BoxKind::Inline(items),
+                        children: Vec::new(),
+                        link: None,
+                    });
+                }
+            }
+        };
+        for c in children {
+            match c {
+                Child::Inline(i) => run.push(i),
+                Child::Block(b) => {
+                    flush(&mut run, &mut out);
+                    out.push(b);
+                }
+            }
+        }
+        flush(&mut run, &mut out);
+        out
+    }
+}
+
+/// Whether inline content would produce anything visible (not just collapsible spaces).
+fn has_content(items: &[InlineItem]) -> bool {
+    items.iter().any(|i| match i {
+        InlineItem::Text { text, style, .. } => {
+            use oxide_css::style::WhiteSpace;
+            match style.white_space {
+                WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => !text.is_empty(),
+                _ => text.chars().any(|c| !c.is_whitespace()),
+            }
+        }
+        InlineItem::Atomic { .. } | InlineItem::Break { .. } => true,
+        InlineItem::Start { style, .. } => {
+            style.background().a > 0
+                || style.border_width.left > 0.0
+                || style.padding.left.px > 0.0
+                || style.padding.right.px > 0.0
+        }
+        InlineItem::End { .. } => false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxide_css::{StyleContext, compute_styles, parse_stylesheet};
+
+    fn tree(html: &str, css: &str) -> LayoutBox {
+        let doc = oxide_html::parse(html);
+        let sheet = parse_stylesheet(css);
+        let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
+        build(&doc, &styles, &|_| None).unwrap()
+    }
+
+    fn body(root: &LayoutBox) -> &LayoutBox {
+        root.children.iter().find(|c| c.node.is_some()).unwrap()
+    }
+
+    #[test]
+    fn anonymous_blocks_wrap_inline_runs() {
+        let root = tree("<body>text <b>bold</b><div>block</div> tail</body>", "");
+        let body = body(&root);
+        assert!(matches!(body.kind, BoxKind::Block));
+        assert_eq!(body.children.len(), 3);
+        assert!(body.children[0].node.is_none() && matches!(body.children[0].kind, BoxKind::Inline(_)));
+        assert!(matches!(body.children[1].kind, BoxKind::Inline(_)));
+        assert!(body.children[2].node.is_none());
+    }
+
+    #[test]
+    fn display_none_and_whitespace_only_runs_vanish() {
+        let root = tree("<body>\n  <div>a</div>\n  <p hidden>x</p>\n  <script>1</script>\n</body>", "");
+        assert_eq!(body(&root).children.len(), 1);
+    }
+
+    #[test]
+    fn inline_blocks_and_images_are_atomic() {
+        let root = tree("<body><p>a <span style='display:inline-block'>b</span> <img width=10 height=20></p></body>", "");
+        let p = &body(&root).children[0];
+        let BoxKind::Inline(items) = &p.kind else { panic!() };
+        let atomics = items.iter().filter(|i| matches!(i, InlineItem::Atomic { .. })).count();
+        assert_eq!(atomics, 2);
+    }
+
+    #[test]
+    fn generated_content_creates_break_opportunities() {
+        let root = tree(
+            "<body><ul class=h><li>a</li><li>b</li></ul></body>",
+            ".h li { display: inline } .h li::after { content: \" · \" } .h li:last-child::after { content: none }",
+        );
+        let ul = &body(&root).children[0];
+        let BoxKind::Inline(items) = &ul.kind else { panic!() };
+        let texts: Vec<&str> = items
+            .iter()
+            .filter_map(|i| match i {
+                InlineItem::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["a", " · ", "b"]);
+    }
+
+    #[test]
+    fn block_in_inline_is_blockified_and_links_propagate() {
+        let root = tree("<body><a href='/x'><div>in</div></a></body>", "");
+        let a = &body(&root).children[0];
+        assert!(a.link.is_some());
+        assert!(matches!(a.kind, BoxKind::Block));
+    }
+}

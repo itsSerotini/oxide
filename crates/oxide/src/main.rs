@@ -62,6 +62,22 @@ fn dump(input: &str, width: f32, lines: usize) -> anyhow::Result<()> {
         "time:   fetch {:?} · parse {:?} · css {:?} · style {:?} · total {:?}",
         s.fetch, s.parse, s.subresources, s.style, s.total
     );
+    // Layout with the real font stack (CPU only). The second run shows warm-cache cost.
+    let mut text = oxide_gfx::TextSystem::new();
+    for pass in ["cold", "warm"] {
+        let t = std::time::Instant::now();
+        let mut m = oxide_ui::webview::PageMeasurer::new(&mut text);
+        let (list, ls) = oxide_layout::layout_document(&page.document, &page.styles, width, width * 0.625, &mut m, &|_| None);
+        println!(
+            "layout: {pass}: {:?} ({} boxes, {} paint items, page {}x{}, {} links)",
+            t.elapsed(),
+            ls.boxes,
+            ls.paint_items,
+            list.width,
+            list.height.round(),
+            list.links.len()
+        );
+    }
     println!();
     print!("{}", page.dump(lines));
     Ok(())
