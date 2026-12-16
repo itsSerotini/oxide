@@ -6,6 +6,15 @@ use tracing_subscriber::EnvFilter;
 const USAGE: &str = "usage: oxide [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>]";
 
 fn main() -> anyhow::Result<()> {
+    // A renderer process (started by the browser): its own minimal entry point.
+    if std::env::args().nth(1).as_deref() == Some("--renderer") {
+        tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::try_from_env("OXIDE_LOG").unwrap_or_else(|_| EnvFilter::new("warn")))
+            .with_writer(std::io::stderr)
+            .with_target(false)
+            .init();
+        std::process::exit(oxide_core::renderer::main());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("OXIDE_LOG")
@@ -51,6 +60,7 @@ fn load_with_scripts(url: url::Url, media: oxide_css::media::MediaContext, click
     use oxide_core::loader::{LoadEvent, Loader};
     use std::time::{Duration, Instant};
     let mut loader = Loader::new(oxide_net::HttpsMode::HttpsOnly, std::sync::Arc::new(|| {}))?;
+    loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
     let tab = oxide_core::TabId(1);
     loader.start(tab, 1, url, media);
     let mut page = None;

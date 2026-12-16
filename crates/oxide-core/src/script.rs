@@ -1,75 +1,138 @@
-//! The per-tab page thread: owns the page's JavaScript runtime, a mutable copy of its
-//! DOM and its interaction state (hover/active/focus, typed values, caret). Every loaded
-//! page gets one, with or without scripts, because input is handled here too.
+//! The browser side of a page: launches its renderer (a thread or a sandboxed process,
+//! see [`crate::renderer`]) and brokers everything the renderer may not do itself.
 //!
-//! Event loop, per iteration:
-//! 1. wait for a message (pointer, key, fetch/script result, resize) or the next timer;
-//! 2. run due timers (microtasks run after every task inside the runtime);
-//! 3. hand network requests to the shared Tokio runtime, whose results come back as
-//!    messages;
-//! 4. publish a new [`Page`] snapshot: after DOM changes, a full restyle of a cloned DOM;
-//!    after hover/focus/typing only, an incremental restyle that reuses the document.
+//! The broker thread, one per tab:
+//! - restyles each [`FromPage::Update`] off the UI thread (full cascade after DOM
+//!   changes, incremental after hover/focus/typing) and publishes a new [`Page`];
+//! - performs the renderer's fetches and script loads on the shared Tokio runtime,
+//!   enforcing CORS, and answers cookie reads, only ever for the page's own origin;
+//! - turns script navigations into [`LoadEvent::Navigate`];
+//! - reports a renderer that exits unexpectedly as [`LoadEvent::Crashed`].
 //!
-//! Snapshots are coalesced naturally: everything queued is processed before the next
-//! restyle. A slow or looping script stalls only this thread, never the UI. Dropping the
-//! [`ScriptHandle`] ends the thread.
+//! Dropping the [`ScriptHandle`] closes the renderer.
 
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use oxide_css::{StyleContext, Stylesheet, compute_styles, restyle_for_state};
-use oxide_html::NodeId;
-use oxide_js::{FetchResponse, HostRequest, LogLevel, Runtime};
+use oxide_js::{FetchResponse, LogLevel};
 pub use oxide_js::{KeyInput, Modifiers};
 use oxide_net::{Destination, NetClient, Request};
 use url::Url;
 
-use crate::TabId;
+pub use crate::ipc::HostMsg;
+use crate::ipc::{FetchRequest, FromPage, PageInit, ToPage, read_frame, write_frame};
 use crate::loader::{LoadEvent, Waker};
 use crate::page::{Page, fetch_script_text};
+use crate::renderer::{Link, run_page};
+use crate::sandbox::Job;
+use crate::TabId;
 
-#[derive(Debug)]
-pub enum HostMsg {
-    /// The pointer is over this element (`None`: outside the page).
-    PointerMove(Option<NodeId>),
-    /// A button press / release over an element (button 0 is primary).
-    PointerDown(Option<NodeId>, u16),
-    PointerUp(Option<NodeId>, u16),
-    /// A completed click on an element (already hit-tested by the UI).
-    Click(NodeId),
-    Key { down: bool, key: KeyInput },
-    /// Text to insert into the focused field (paste).
-    Text(String),
-    Resize(f32, f32),
-    FetchDone(u32, Result<FetchResponse, String>),
-    ScriptLoaded(NodeId, String, Result<String, String>),
+/// Where pages run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RendererMode {
+    /// A thread in the browser process (tests, `OXIDE_SINGLE_PROCESS=1`).
+    Thread,
+    /// A sandboxed child process: `exe --renderer`.
+    Process { exe: PathBuf },
 }
 
-/// Owned by the loader; dropping it stops the script thread.
+impl RendererMode {
+    /// Separate renderer processes (this executable with `--renderer`), unless
+    /// `OXIDE_SINGLE_PROCESS` is set or the executable path is unknown.
+    pub fn default_for_app() -> Self {
+        if std::env::var_os("OXIDE_SINGLE_PROCESS").is_some() {
+            return RendererMode::Thread;
+        }
+        std::env::current_exe().map_or(RendererMode::Thread, |exe| RendererMode::Process { exe })
+    }
+}
+
+/// Sends input and replies to the renderer.
+#[derive(Clone)]
+enum PageSender {
+    Thread(Sender<HostMsg>),
+    Process(Arc<Mutex<std::process::ChildStdin>>),
+}
+
+impl PageSender {
+    fn send(&self, msg: ToPage) -> bool {
+        match self {
+            PageSender::Thread(tx) => match msg {
+                ToPage::Host(m) => tx.send(m).is_ok(),
+                // Thread renderers read cookies directly and never get an Init over the wire.
+                ToPage::Cookie(_) | ToPage::Init(_) => true,
+            },
+            PageSender::Process(stdin) => {
+                let mut w = stdin.lock().unwrap_or_else(|e| e.into_inner());
+                write_frame(&mut *w, &msg).is_ok()
+            }
+        }
+    }
+}
+
+/// Owned by the loader; dropping it closes the page's renderer.
 pub struct ScriptHandle {
-    tx: Sender<HostMsg>,
+    to_page: PageSender,
+    child: Option<std::process::Child>,
+    closing: Arc<AtomicBool>,
 }
 
 impl ScriptHandle {
     pub fn send(&self, msg: HostMsg) -> bool {
-        self.tx.send(msg).is_ok()
+        self.to_page.send(ToPage::Host(msg))
+    }
+
+    /// The renderer's process id (multi-process mode).
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
     }
 }
 
-struct Host {
-    tab: TabId,
-    nav: u64,
-    page: Arc<Page>,
-    events: Sender<LoadEvent>,
-    wake: Waker,
-    net: NetClient,
-    rt: tokio::runtime::Handle,
-    self_tx: Sender<HostMsg>,
-    url: Url,
+impl Drop for ScriptHandle {
+    fn drop(&mut self) {
+        // An exit we caused isn't a crash.
+        self.closing.store(true, Ordering::SeqCst);
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            // Reap it off-thread so closing a tab never waits on the process.
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+        }
+    }
 }
 
-/// Starts the page thread for `page`. `None` only if the thread can't be created.
+/// What reaches the broker thread.
+enum BrokerMsg {
+    Page(FromPage),
+    /// The renderer process ended without being asked to.
+    Exited(String),
+}
+
+/// A renderer thread's link: cookies straight from the jar, messages over a channel.
+struct ThreadLink {
+    tx: Mutex<Sender<BrokerMsg>>,
+    net: NetClient,
+    origin: url::Origin,
+}
+
+impl Link for ThreadLink {
+    fn send(&self, msg: FromPage) {
+        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).send(BrokerMsg::Page(msg));
+    }
+
+    fn get_cookie(&self, url: &Url) -> String {
+        if url.origin() == self.origin { self.net.document_cookie(url) } else { String::new() }
+    }
+}
+
+/// Starts the renderer for `page` and its broker. `None` if neither can be started.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     page: Arc<Page>,
     tab: TabId,
@@ -78,151 +141,227 @@ pub fn spawn(
     wake: Waker,
     net: NetClient,
     rt: tokio::runtime::Handle,
+    mode: &RendererMode,
+    job: Option<&Job>,
 ) -> Option<ScriptHandle> {
-    let (tx, rx) = channel();
-    let self_tx = tx.clone();
-    let url = page.url.clone();
-    let host = Host { tab, nav, page, events, wake, net, rt, self_tx, url };
-    std::thread::Builder::new()
-        .name(format!("oxide-js-{}", tab.0))
-        // Deeply recursive scripts need room; Boa also enforces a recursion limit.
-        .stack_size(16 * 1024 * 1024)
-        .spawn(move || host.run(rx))
-        .ok()?;
-    Some(ScriptHandle { tx })
+    let init = PageInit {
+        url: page.url.clone(),
+        document: page.document.clone(),
+        viewport: (page.media.width, page.media.height),
+        scripts: page.scripts.clone(),
+    };
+    let (broker_tx, broker_rx) = channel::<BrokerMsg>();
+    let closing = Arc::new(AtomicBool::new(false));
+    let (to_page, child) = match mode {
+        RendererMode::Thread => {
+            let (host_tx, host_rx) = channel();
+            let link = Arc::new(ThreadLink { tx: Mutex::new(broker_tx), net: net.clone(), origin: page.url.origin() });
+            std::thread::Builder::new()
+                .name(format!("oxide-js-{}", tab.0))
+                // Deeply recursive scripts need room; Boa also enforces a recursion limit.
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || run_page(init, host_rx, link))
+                .ok()?;
+            (PageSender::Thread(host_tx), None)
+        }
+        RendererMode::Process { exe } => {
+            let (sender, child) = launch(exe, &init, tab, broker_tx, closing.clone(), job)?;
+            (sender, Some(child))
+        }
+    };
+    let broker = Broker { tab, nav, page, events, wake, net, rt, to_page: to_page.clone(), started: Instant::now() };
+    std::thread::Builder::new().name(format!("oxide-broker-{}", tab.0)).spawn(move || broker.run(broker_rx)).ok()?;
+    Some(ScriptHandle { to_page, child, closing })
 }
 
-impl Host {
-    fn run(mut self, rx: Receiver<HostMsg>) {
-        let start = Instant::now();
-        let viewport = (self.page.media.width, self.page.media.height);
-        let mut rt = Runtime::new((*self.page.document).clone(), self.page.url.clone(), viewport);
-        rt.set_cookie_store(Arc::new(JarAccess(self.net.clone())));
-
-        let scripts = self.page.scripts.clone();
-        for s in scripts.iter() {
-            rt.mark_script(s.node);
-            match &s.source {
-                Ok(src) => rt.run_script(Some(s.node), src, &s.name),
-                Err(e) => tracing::warn!(script = %s.name, error = %e, "script failed to load"),
-            }
-            self.service(&mut rt);
+/// Starts `exe --renderer`, sends it the page and pumps its messages to the broker.
+fn launch(
+    exe: &PathBuf,
+    init: &PageInit,
+    tab: TabId,
+    broker: Sender<BrokerMsg>,
+    closing: Arc<AtomicBool>,
+    job: Option<&Job>,
+) -> Option<(PageSender, std::process::Child)> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.arg("--renderer").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(exe = %exe.display(), error = %e, "couldn't start a renderer process");
+            return None;
         }
-        rt.lifecycle("interactive");
-        rt.lifecycle("complete");
-        self.service(&mut rt);
-        self.publish(&mut rt);
-        tracing::info!(url = %self.page.url, scripts = scripts.len(), ms = start.elapsed().as_millis() as u64, "scripts ran");
-
-        loop {
-            let msg = match rt.next_deadline() {
-                Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
-                    Ok(m) => Some(m),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                },
-                None => match rx.recv() {
-                    Ok(m) => Some(m),
-                    Err(_) => break,
-                },
+    };
+    if let Some(job) = job
+        && !job.assign(&child)
+    {
+        tracing::warn!(pid = child.id(), "renderer not placed in the sandbox job");
+    }
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+    if write_frame(&mut stdin, &ToPage::Init(init.clone())).is_err() {
+        let _ = child.kill();
+        return None;
+    }
+    let _ = stdin.flush();
+    std::thread::Builder::new()
+        .name(format!("oxide-renderer-out-{}", tab.0))
+        .spawn(move || {
+            let reason = loop {
+                match read_frame::<FromPage>(&mut stdout) {
+                    Ok(Some(m)) => {
+                        if broker.send(BrokerMsg::Page(m)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => break "the renderer process exited".to_string(),
+                    Err(e) => break format!("the renderer sent a bad message ({e})"),
+                }
             };
-            // Handle everything already queued before restyling once.
-            let mut batch: Vec<HostMsg> = msg.into_iter().collect();
-            batch.extend(rx.try_iter());
-            for m in batch {
-                self.handle(&mut rt, m);
+            if !closing.load(Ordering::SeqCst) {
+                let _ = broker.send(BrokerMsg::Exited(reason));
             }
-            rt.run_timers(Instant::now());
-            self.service(&mut rt);
-            self.publish(&mut rt);
+        })
+        .ok()?;
+    Some((PageSender::Process(Arc::new(Mutex::new(stdin))), child))
+}
+
+struct Broker {
+    tab: TabId,
+    nav: u64,
+    /// The latest snapshot (sent or not): styles diff against it.
+    page: Arc<Page>,
+    events: Sender<LoadEvent>,
+    wake: Waker,
+    net: NetClient,
+    rt: tokio::runtime::Handle,
+    to_page: PageSender,
+    started: Instant,
+}
+
+impl Broker {
+    fn run(mut self, rx: Receiver<BrokerMsg>) {
+        while let Ok(first) = rx.recv() {
+            // Coalesce: of a burst of updates only the last DOM and state matter.
+            let mut batch = vec![first];
+            batch.extend(rx.try_iter());
+            let mut pending: Option<(Option<Arc<oxide_html::Document>>, Url, oxide_css::ElementState, oxide_html::FormState)> = None;
+            for m in batch {
+                match m {
+                    BrokerMsg::Page(FromPage::Update { document, url, state, form }) => {
+                        let doc = document.or_else(|| pending.take().and_then(|p| p.0));
+                        pending = Some((doc, url, state, form));
+                    }
+                    BrokerMsg::Page(other) => {
+                        if let Some((d, u, s, f)) = pending.take() {
+                            self.publish(d, u, s, f);
+                        }
+                        self.handle(other);
+                    }
+                    BrokerMsg::Exited(reason) => {
+                        tracing::warn!(tab = self.tab.0, url = %self.page.url, "{reason}");
+                        let _ = self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
+                        (self.wake)();
+                        return;
+                    }
+                }
+            }
+            if let Some((d, u, s, f)) = pending.take() {
+                self.publish(d, u, s, f);
+            }
         }
-        tracing::debug!(tab = self.tab.0, "script thread ended");
     }
 
-    fn handle(&mut self, rt: &mut Runtime, msg: HostMsg) {
+    fn same_origin(&self, url: &Url) -> bool {
+        url.origin() == self.page.url.origin()
+    }
+
+    fn handle(&mut self, msg: FromPage) {
         match msg {
-            HostMsg::PointerMove(n) => rt.pointer_move(n),
-            HostMsg::PointerDown(n, b) => rt.pointer_down(n, b),
-            HostMsg::PointerUp(n, b) => rt.pointer_up(n, b),
-            HostMsg::Click(node) => rt.click(node),
-            HostMsg::Key { down: true, key } => rt.key_down(&key),
-            HostMsg::Key { down: false, key } => rt.key_up(&key),
-            HostMsg::Text(t) => rt.insert_text(&t),
-            HostMsg::Resize(w, h) => rt.set_viewport(w, h),
-            HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
-            HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
-        }
-    }
-
-    /// Forwards console output and turns runtime requests into work.
-    fn service(&mut self, rt: &mut Runtime) {
-        for (level, msg) in rt.take_console() {
-            let msg: String = msg.chars().take(500).collect();
-            match level {
-                LogLevel::Error => tracing::warn!(target: "js", url = %self.url, "{msg}"),
+            FromPage::Ready(r) => {
+                tracing::info!(
+                    tab = self.tab.0,
+                    low_integrity = r.low_integrity,
+                    privileges_dropped = r.privileges_dropped,
+                    writes_blocked = r.writes_blocked,
+                    ms = self.started.elapsed().as_millis() as u64,
+                    "renderer ready"
+                );
+            }
+            FromPage::Update { .. } => unreachable!("updates are batched in run()"),
+            FromPage::Navigate { url, post } => {
+                let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post });
+                (self.wake)();
+            }
+            FromPage::Fetch { id, request } => {
+                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone());
+                self.rt.spawn(async move {
+                    let r = js_fetch(&net, request, &top).await;
+                    tx.send(ToPage::Host(HostMsg::FetchDone(id, r)));
+                });
+            }
+            FromPage::LoadScript { node, url } => {
+                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone());
+                self.rt.spawn(async move {
+                    let r = match Url::parse(&url) {
+                        Ok(u) => fetch_script_text(&net, u, &top).await,
+                        Err(e) => Err(e.to_string()),
+                    };
+                    tx.send(ToPage::Host(HostMsg::ScriptLoaded(node, url, r)));
+                });
+            }
+            // A renderer only ever gets its own page's cookies.
+            FromPage::GetCookie(url) => {
+                let c = if self.same_origin(&url) { self.net.document_cookie(&url) } else { String::new() };
+                self.to_page.send(ToPage::Cookie(c));
+            }
+            FromPage::SetCookie(url, value) => {
+                if self.same_origin(&url) {
+                    self.net.set_document_cookie(&url, &value);
+                }
+            }
+            FromPage::Log(level, msg) => match level {
+                LogLevel::Error => tracing::warn!(target: "js", url = %self.page.url, "{msg}"),
                 LogLevel::Warn => tracing::info!(target: "js", "{msg}"),
                 LogLevel::Log | LogLevel::Debug => tracing::debug!(target: "js", "{msg}"),
-            }
-        }
-        for req in rt.take_requests() {
-            match req {
-                HostRequest::Navigate(url) => {
-                    let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post: None });
-                    (self.wake)();
-                }
-                HostRequest::Submit { url, content_type, body } => {
-                    let post = Some(crate::PostBody { content_type, body });
-                    let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post });
-                    (self.wake)();
-                }
-                HostRequest::Fetch { id, url, method, body, headers, mode, credentials } => {
-                    let (net, tx, top) = (self.net.clone(), self.self_tx.clone(), self.page.url.clone());
-                    self.rt.spawn(async move {
-                        let req = JsFetch { url, method, body, headers, mode, credentials };
-                        let r = js_fetch(&net, req, &top).await;
-                        let _ = tx.send(HostMsg::FetchDone(id, r));
-                    });
-                }
-                HostRequest::LoadScript { node, url } => {
-                    let (net, tx, top) = (self.net.clone(), self.self_tx.clone(), self.page.url.clone());
-                    self.rt.spawn(async move {
-                        let r = match Url::parse(&url) {
-                            Ok(u) => fetch_script_text(&net, u, &top).await,
-                            Err(e) => Err(e.to_string()),
-                        };
-                        let _ = tx.send(HostMsg::ScriptLoaded(node, url, r));
-                    });
-                }
+            },
+            FromPage::ScriptsRan { count, ms } => {
+                tracing::info!(url = %self.page.url, scripts = count, ms, "scripts ran");
             }
         }
     }
 
-    /// Sends a new page snapshot to the UI if anything visible changed. `self.page` is
-    /// always the latest snapshot (sent or not), so state diffs are against it.
-    fn publish(&mut self, rt: &mut Runtime) {
-        let dom = rt.take_dirty();
-        let interaction = rt.take_interaction_dirty();
-        if !dom && !interaction {
-            return;
-        }
+    /// Restyles and sends a new page snapshot to the UI if anything visible changed.
+    fn publish(&mut self, document: Option<Arc<oxide_html::Document>>, url: Url, state: oxide_css::ElementState, form: oxide_html::FormState) {
         let t = Instant::now();
         let p = self.page.clone();
+        // `history.pushState` may change the URL, never the origin.
+        let url = if self.same_origin(&url) { url } else { p.url.clone() };
         let refs: Vec<&Stylesheet> = p.sheets.iter().collect();
-        let ctx = StyleContext { media: p.media, state: rt.element_state() };
-        let form = rt.form_state();
-        let (document, styles, restyled) = if dom {
-            let document = Arc::new(rt.with_document(|d| d.clone()));
-            let styles = compute_styles(&document, &refs, &ctx);
-            (document, Arc::new(styles), None)
-        } else {
-            let mut styles = (*p.styles).clone();
-            let n = restyle_for_state(&p.document, &refs, &ctx, &mut styles);
-            (p.document.clone(), Arc::new(styles), Some(n))
+        let ctx = StyleContext { media: p.media, state };
+        let dom = document.is_some();
+        let (document, styles, restyled) = match document {
+            Some(document) => {
+                let styles = compute_styles(&document, &refs, &ctx);
+                (document, Arc::new(styles), None)
+            }
+            None => {
+                let mut styles = (*p.styles).clone();
+                let n = restyle_for_state(&p.document, &refs, &ctx, &mut styles);
+                (p.document.clone(), Arc::new(styles), Some(n))
+            }
         };
         // Hovering things no rule styles changes nothing on screen.
-        let visible = restyled != Some(0) || form != *p.form;
+        let visible = restyled != Some(0) || form != *p.form || url != p.url;
         let snapshot = Arc::new(Page {
-            url: rt.url(),
+            url,
             base: p.base.clone(),
             status: p.status,
             http_version: p.http_version,
@@ -248,30 +387,9 @@ impl Host {
     }
 }
 
-/// `document.cookie` backed by the browser's cookie jar.
-struct JarAccess(NetClient);
+/// The fields `js_fetch` needs (the renderer sends them as an IPC `FetchRequest`).
+type JsFetch = FetchRequest;
 
-impl oxide_js::CookieStore for JarAccess {
-    fn get(&self, url: &Url) -> String {
-        self.0.document_cookie(url)
-    }
-
-    fn set(&self, url: &Url, value: &str) {
-        self.0.set_document_cookie(url, value);
-    }
-}
-
-/// A script's `fetch()` / XHR request.
-struct JsFetch {
-    url: String,
-    method: String,
-    body: Option<Vec<u8>>,
-    headers: Vec<(String, String)>,
-    /// `cors`, `no-cors` or `same-origin`.
-    mode: String,
-    /// `omit`, `same-origin` or `include`.
-    credentials: String,
-}
 
 /// Headers a page may send cross-origin without a preflight (Fetch §2.2.2, simplified).
 fn cors_safelisted(name: &str, value: &str) -> bool {

@@ -1,0 +1,194 @@
+//! The renderer: runs one page's DOM and JavaScript. It has no network access and no
+//! styling or painting; everything it needs from the browser goes through a [`Link`].
+//!
+//! It runs either as a thread in the browser process (single-process mode and tests) or
+//! as its own sandboxed process, `oxide --renderer`, talking over stdin/stdout ([`main`]).
+//!
+//! Event loop, per iteration:
+//! 1. wait for a message (pointer, key, fetch/script result, resize) or the next timer;
+//! 2. run due timers (microtasks run after every task inside the runtime);
+//! 3. forward network requests and console output to the browser;
+//! 4. if the DOM or the interaction state changed, send an [`FromPage::Update`].
+
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
+
+use oxide_js::{HostRequest, Runtime};
+use url::Url;
+
+use crate::ipc::{FetchRequest, FromPage, HostMsg, PageInit, ToPage, read_frame, write_frame};
+
+/// The renderer's connection to the browser.
+pub trait Link: Send + Sync {
+    fn send(&self, msg: FromPage);
+    /// `document.cookie` (synchronous: blocks until the browser answers).
+    fn get_cookie(&self, url: &Url) -> String;
+}
+
+struct CookieBridge(Arc<dyn Link>);
+
+impl oxide_js::CookieStore for CookieBridge {
+    fn get(&self, url: &Url) -> String {
+        self.0.get_cookie(url)
+    }
+
+    fn set(&self, url: &Url, value: &str) {
+        self.0.send(FromPage::SetCookie(url.clone(), value.to_string()));
+    }
+}
+
+/// Runs the page until `rx` closes (the browser dropped it or navigated away).
+pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
+    let start = Instant::now();
+    let mut rt = Runtime::new((*init.document).clone(), init.url.clone(), init.viewport);
+    rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));
+
+    for s in init.scripts.iter() {
+        rt.mark_script(s.node);
+        match &s.source {
+            Ok(src) => rt.run_script(Some(s.node), src, &s.name),
+            Err(e) => link.send(FromPage::Log(oxide_js::LogLevel::Warn, format!("script {} failed to load: {e}", s.name))),
+        }
+        service(&mut rt, &*link);
+    }
+    rt.lifecycle("interactive");
+    rt.lifecycle("complete");
+    service(&mut rt, &*link);
+    publish(&mut rt, &*link);
+    link.send(FromPage::ScriptsRan { count: init.scripts.len(), ms: start.elapsed().as_millis() as u64 });
+
+    loop {
+        let msg = match rt.next_deadline() {
+            Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => break,
+            },
+        };
+        // Handle everything already queued before publishing once.
+        let mut batch: Vec<HostMsg> = msg.into_iter().collect();
+        batch.extend(rx.try_iter());
+        for m in batch {
+            handle(&mut rt, m);
+        }
+        rt.run_timers(Instant::now());
+        service(&mut rt, &*link);
+        publish(&mut rt, &*link);
+    }
+}
+
+fn handle(rt: &mut Runtime, msg: HostMsg) {
+    match msg {
+        HostMsg::PointerMove(n) => rt.pointer_move(n),
+        HostMsg::PointerDown(n, b) => rt.pointer_down(n, b),
+        HostMsg::PointerUp(n, b) => rt.pointer_up(n, b),
+        HostMsg::Click(node) => rt.click(node),
+        HostMsg::Key { down: true, key } => rt.key_down(&key),
+        HostMsg::Key { down: false, key } => rt.key_up(&key),
+        HostMsg::Text(t) => rt.insert_text(&t),
+        HostMsg::Resize(w, h) => rt.set_viewport(w, h),
+        HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
+        HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
+    }
+}
+
+/// Forwards console output and the runtime's requests to the browser.
+fn service(rt: &mut Runtime, link: &dyn Link) {
+    for (level, msg) in rt.take_console() {
+        link.send(FromPage::Log(level, msg.chars().take(500).collect()));
+    }
+    for req in rt.take_requests() {
+        link.send(match req {
+            HostRequest::Navigate(url) => FromPage::Navigate { url, post: None },
+            HostRequest::Submit { url, content_type, body } => FromPage::Navigate { url, post: Some(crate::PostBody { content_type, body }) },
+            HostRequest::Fetch { id, url, method, body, headers, mode, credentials } => {
+                FromPage::Fetch { id, request: FetchRequest { url, method, body, headers, mode, credentials } }
+            }
+            HostRequest::LoadScript { node, url } => FromPage::LoadScript { node, url },
+        });
+    }
+}
+
+/// Sends the DOM (if it changed) and the interaction state to the browser.
+fn publish(rt: &mut Runtime, link: &dyn Link) {
+    let dom = rt.take_dirty();
+    let interaction = rt.take_interaction_dirty();
+    if !dom && !interaction {
+        return;
+    }
+    let document = dom.then(|| Arc::new(rt.with_document(|d| d.clone())));
+    link.send(FromPage::Update { document, url: rt.url(), state: rt.element_state(), form: rt.form_state() });
+}
+
+// ---------------------------------------------------------------------------------------
+// The renderer process
+
+/// A [`Link`] over the process's stdout; cookie answers arrive via the stdin reader.
+struct StdioLink {
+    out: std::sync::Mutex<std::io::Stdout>,
+    cookies: std::sync::Mutex<Receiver<String>>,
+}
+
+impl Link for StdioLink {
+    fn send(&self, msg: FromPage) {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        if write_frame(&mut *out, &msg).is_err() {
+            // The browser is gone: nothing left to render for.
+            std::process::exit(0);
+        }
+    }
+
+    fn get_cookie(&self, url: &Url) -> String {
+        self.send(FromPage::GetCookie(url.clone()));
+        let rx = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
+    }
+}
+
+/// Entry point of `oxide --renderer`: sandbox, read the page, run it.
+pub fn main() -> i32 {
+    // Confine the process before it sees any page content.
+    let report = crate::sandbox::lower_current_process();
+    let mut stdin = std::io::stdin().lock();
+    let init = match read_frame::<ToPage>(&mut stdin) {
+        Ok(Some(ToPage::Init(init))) => init,
+        _ => return 2,
+    };
+    let (host_tx, host_rx) = channel::<HostMsg>();
+    let (cookie_tx, cookie_rx) = channel::<String>();
+    let link = Arc::new(StdioLink { out: std::sync::Mutex::new(std::io::stdout()), cookies: std::sync::Mutex::new(cookie_rx) });
+    link.send(FromPage::Ready(report));
+    drop(stdin);
+    // stdin → page loop. When the browser closes the pipe, the loop ends.
+    std::thread::Builder::new()
+        .name("oxide-renderer-in".into())
+        .spawn(move || pump_stdin(host_tx, cookie_tx))
+        .expect("spawning the input thread");
+    // Run the page on a thread with a large stack (deeply recursive scripts).
+    let page = std::thread::Builder::new()
+        .name("oxide-renderer-page".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || run_page(init, host_rx, link))
+        .expect("spawning the page thread");
+    let _ = page.join();
+    0
+}
+
+fn pump_stdin(host: Sender<HostMsg>, cookies: Sender<String>) {
+    let mut stdin = std::io::stdin().lock();
+    while let Ok(Some(msg)) = read_frame::<ToPage>(&mut stdin) {
+        let ok = match msg {
+            ToPage::Host(m) => host.send(m).is_ok(),
+            ToPage::Cookie(c) => cookies.send(c).is_ok(),
+            ToPage::Init(_) => true,
+        };
+        if !ok {
+            break;
+        }
+    }
+}

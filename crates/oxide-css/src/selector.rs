@@ -437,7 +437,7 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
 
 /// Dynamic element state behind `:hover`, `:active`, `:focus`, `:focus-within` and
 /// `:focus-visible`. Kept outside the DOM so hovering never mutates the document.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ElementState {
     /// The element under the pointer (it and its ancestors match `:hover`).
     pub hover: Option<NodeId>,

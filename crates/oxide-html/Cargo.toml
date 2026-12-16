@@ -7,6 +7,7 @@ license.workspace = true
 description = "HTML5 tokenizer and error-tolerant tree builder producing an arena-allocated DOM."
 
 [dependencies]
+serde.workspace = true
 string_cache.workspace = true
 smallvec.workspace = true
 

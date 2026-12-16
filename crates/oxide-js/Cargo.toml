@@ -7,6 +7,7 @@ license.workspace = true
 description = "JavaScript runtime (Boa) with DOM bindings, events, timers and fetch requests."
 
 [dependencies]
+serde.workspace = true
 boa_engine.workspace = true
 oxide-html.workspace = true
 oxide-css.workspace = true

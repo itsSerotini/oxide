@@ -62,7 +62,7 @@ pub struct Page {
 }
 
 /// A `<script>` element ready to run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PageScript {
     pub node: NodeId,
     /// URL for external scripts, `inline` otherwise (for error messages).
@@ -147,6 +147,9 @@ impl std::fmt::Debug for Page {
 pub enum PageError {
     #[error(transparent)]
     Net(#[from] NetError),
+    /// The page's renderer process died (a crash, or killed for using too much memory).
+    #[error("{0}")]
+    Crashed(String),
     #[error("Oxide can't display `{0}` content yet")]
     UnsupportedContent(String),
 }
@@ -156,6 +159,7 @@ impl PageError {
         match self {
             PageError::Net(e) => e.title(),
             PageError::UnsupportedContent(_) => "Can't display this file",
+            PageError::Crashed(_) => "This page crashed",
         }
     }
 }

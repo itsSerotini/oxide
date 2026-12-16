@@ -7,6 +7,7 @@ license.workspace = true
 description = "CSS Syntax Level 3 parsing, selectors, media queries and a parallel cascade."
 
 [dependencies]
+serde.workspace = true
 oxide-html.workspace = true
 smallvec.workspace = true
 rayon.workspace = true

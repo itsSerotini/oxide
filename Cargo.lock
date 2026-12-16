@@ -197,6 +197,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "bincode"
+version = "1.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2390,6 +2399,7 @@ name = "oxide-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bincode",
  "image",
  "oxide-css",
  "oxide-html",
@@ -2398,10 +2408,12 @@ dependencies = [
  "percent-encoding",
  "resvg",
  "rusqlite",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2410,6 +2422,7 @@ version = "0.1.0"
 dependencies = [
  "oxide-html",
  "rayon",
+ "serde",
  "smallvec",
 ]
 
@@ -2429,6 +2442,7 @@ dependencies = [
 name = "oxide-html"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "smallvec",
  "string_cache",
 ]
@@ -2440,6 +2454,7 @@ dependencies = [
  "boa_engine",
  "oxide-css",
  "oxide-html",
+ "serde",
  "url",
 ]
 
@@ -3278,6 +3293,9 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "smithay-client-toolkit"
@@ -3887,6 +3905,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]

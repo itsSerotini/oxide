@@ -45,7 +45,7 @@ pub fn is_classic_script(ty: Option<&str>) -> bool {
 }
 
 /// A completed network response for `fetch()`/XHR.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FetchResponse {
     pub status: u16,
     pub status_text: String,

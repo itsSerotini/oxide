@@ -170,4 +170,17 @@ Phase 5 is process isolation, caching, persisted history and bookmarks, and DevT
 - **Saving:** history and bookmark changes are written as they happen. The session is saved at most every 2 s when it changed, and on close.
 - **Measured:** after a restart, Hacker News's stylesheet comes from disk in 2 ms instead of 1.5 s from the network.
 
-Still to do in Phase 5: process isolation (renderer processes) and docked DevTools. There's no UI yet for clearing history, cookies or the cache (`NetClient::clear_cache`/`clear_cookies` and `Browser::clear_history` exist).
+Still to do in Phase 5: docked DevTools. There's no UI yet for clearing history, cookies or the cache (`NetClient::clear_cache`/`clear_cookies` and `Browser::clear_history` exist).
+
+### Process isolation
+
+Each loaded tab's page runs in its own renderer process, `oxide.exe --renderer`. The renderer holds the page's DOM and JavaScript and nothing else:
+
+- **Browser side:** networking (with CORS), the cookie jar, styling, layout and painting stay in the browser. A per-tab broker thread restyles each update from the renderer off the UI thread: a full cascade after DOM changes, incremental after hover, focus or typing.
+- **IPC:** length-prefixed `bincode` frames over the renderer's stdin/stdout. The renderer sends DOM snapshots, interaction state, and fetch, script-load and cookie requests. The browser answers cookie requests only for the page's own origin.
+- **Sandbox (Windows):** a job object kills all renderers when the browser exits, caps each at 4 GB, and blocks clipboard, desktop and global-atom access. Before touching page content, each renderer disables its privileges and drops to Low integrity, so it can't write to the user's files. At startup it reports this; the log line is `renderer ready low_integrity=true privileges_dropped=true writes_blocked=true`.
+- **Crashes:** a renderer that dies shows "This page crashed" with *Try again*; the browser and other tabs keep running.
+- **Single process:** `OXIDE_SINGLE_PROCESS=1` runs pages as threads, as before (tests use this mode).
+- **Measured:** Wikipedia's scripts run in about 70 ms in the renderer, against about 100 ms before, because styling moved off the page's thread. A renderer starts in about 10 ms.
+
+Not yet: hang detection (a renderer stuck in a script loop isn't killed), no network-level sandbox (renderers simply have no network code, but aren't blocked from sockets), and sandbox restrictions only on Windows.

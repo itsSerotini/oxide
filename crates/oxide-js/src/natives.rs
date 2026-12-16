@@ -49,7 +49,7 @@ pub trait CookieStore: Send + Sync {
     fn set(&self, url: &Url, value: &str);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LogLevel {
     Debug,
     Log,

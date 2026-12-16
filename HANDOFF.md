@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree. Everything below was checked in the
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **140 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **143 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 17 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 14 + 5 (page thread) · ui 14 · js 18 · oxide (bin) 0 |
+| Tests per crate | net 17 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 15 + 5 (page thread) · ui 14 · js 18 · oxide (bin) 2 (renderer processes) |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -735,8 +735,26 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
   - `WindowState::persist(force)` runs every frame: it applies changes immediately and saves the session at most every 2 s, or always on close (`CloseRequested`, the close button).
   - Bookmark toggling goes through `Browser::set_bookmark`.
 - **Verified:** a run with a scratch `OXIDE_PROFILE`, a graceful close and a second run restored the session with HN active and loaded. HN's CSS came from the disk cache in 2 ms instead of 1,511 ms.
+**Process isolation (Phase 5):**
+- **Renderer** (`renderer.rs`): `run_page(PageInit, Receiver<HostMsg>, Arc<dyn Link>)` is the page loop (the old script thread, minus networking and styling).
+  - `Link::send(FromPage)` and `Link::get_cookie` are the renderer's only channel to the browser.
+  - `renderer::main()` is the process entry (`oxide --renderer`, dispatched first in `crates/oxide/src/main.rs`). It sandboxes itself, reads `ToPage::Init`, then pumps stdin. Cookie answers go to a dedicated channel so `document.cookie` can block.
+- **IPC** (`ipc.rs`):
+  - `ToPage { Init, Host(HostMsg), Cookie }`.
+  - `FromPage { Ready(SandboxReport), Update { document?, url, state, form }, Navigate, Fetch, LoadScript, GetCookie, SetCookie, Log, ScriptsRan }`.
+  - Frames are a `u32` length plus `bincode`, capped at 512 MB. DOM, form, element-state, key and fetch types derive serde.
+- **Browser side** (`script.rs`):
+  - `spawn(..., &RendererMode, Option<&Job>)` starts either a thread (`ThreadLink`) or a process (`launch`: `CREATE_NO_WINDOW`, assigned to the job, `Init` written to stdin, a reader thread feeding the broker).
+  - The `Broker` thread coalesces updates, restyles (`compute_styles` / `restyle_for_state`) and publishes `LoadEvent::Updated`. It also performs fetches (CORS) and script loads, answers cookie requests only for the page's origin, ignores cross-origin URL changes, and turns an unexpected exit into `LoadEvent::Crashed`.
+  - Dropping `ScriptHandle` marks the exit as expected and kills the child.
+- **Sandbox** (`sandbox.rs`):
+  - `Job`: kill on close, die on unhandled exception, a 4 GB per-process memory limit, and UI limits (desktop, display settings, exit Windows, global atoms, handles, clipboard read/write, system parameters).
+  - `lower_current_process()`: `AdjustTokenPrivileges(DisableAll)`, integrity set to `WinLowLabelSid`, and a probe write to `%TEMP%` that must fail.
+- **Modes:** `Loader::set_renderer(RendererMode::default_for_app())` uses processes unless `OXIDE_SINGLE_PROCESS` is set; `Loader::renderer_pid(tab)` reports a tab's renderer. A crash shows `PageError::Crashed` with "Try again".
+- **Tests:** `crates/oxide/tests/renderer_process.rs` runs the real binary. It covers a DOM change and hover over IPC, crash detection after `taskkill`, renderer replacement on navigation, and no renderers left after the loader drops.
+
 - **Remaining for Phase 5:**
-  - process isolation (the page thread's message boundary, `HostMsg`/`LoadEvent`, is the seam)
+  - renderer hang detection; network-level sandboxing; sandbox on non-Windows
   - docked DevTools
   - UI to clear browsing data
   - a public-suffix list for cookie sites

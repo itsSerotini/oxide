@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::{Document, NodeId};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FormState {
     /// Values that differ from the default (`value` attribute / textarea text).
     pub values: HashMap<NodeId, String>,

@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 pub type Atom = string_cache::DefaultAtom;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct NodeId(pub u32);
 
 impl NodeId {
@@ -16,13 +16,13 @@ impl NodeId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Attr {
     pub name: Atom,
     pub value: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ElementData {
     /// Lower-case local name.
     pub name: Atom,
@@ -51,7 +51,7 @@ impl ElementData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum NodeData {
     Document,
     Doctype { name: String },
@@ -60,7 +60,7 @@ pub enum NodeData {
     Comment(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Node {
     pub parent: Option<NodeId>,
     pub first_child: Option<NodeId>,
@@ -91,7 +91,7 @@ impl Node {
 }
 
 /// A parsed document. Node 0 is always the document node.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Document {
     pub(crate) nodes: Vec<Node>,
     /// Whether a standards-mode doctype was seen (no quirks mode yet).

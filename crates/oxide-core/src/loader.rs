@@ -26,6 +26,8 @@ pub enum LoadEvent {
     Updated { tab: TabId, nav: u64, page: Arc<Page> },
     /// A script (or a link click it handled) asked to navigate the tab.
     Navigate { tab: TabId, nav: u64, url: String, post: Option<crate::PostBody> },
+    /// The page's renderer process died: the tab shows a crash page.
+    Crashed { tab: TabId, nav: u64, reason: String },
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -37,8 +39,11 @@ pub struct Loader {
     rx: Receiver<LoadEvent>,
     wake: Waker,
     tasks: HashMap<TabId, AbortHandle>,
-    /// One script thread per tab whose page has scripts.
+    /// One renderer (thread or process) per loaded tab.
     hosts: HashMap<TabId, ScriptHandle>,
+    renderer: crate::script::RendererMode,
+    /// Sandbox job holding every renderer process (created on first use).
+    job: Option<crate::sandbox::Job>,
 }
 
 impl Loader {
@@ -59,7 +64,20 @@ impl Loader {
             NetClient::with_storage(mode, profile)
         };
         let (tx, rx) = channel();
-        Ok(Self { rt, net, tx, rx, wake, tasks: HashMap::new(), hosts: HashMap::new() })
+        Ok(Self { rt, net, tx, rx, wake, tasks: HashMap::new(), hosts: HashMap::new(), renderer: crate::script::RendererMode::Thread, job: None })
+    }
+
+    /// Runs pages in sandboxed renderer processes (`exe --renderer`) instead of threads.
+    pub fn set_renderer(&mut self, mode: crate::script::RendererMode) {
+        if matches!(mode, crate::script::RendererMode::Process { .. }) && self.job.is_none() {
+            self.job = crate::sandbox::Job::new();
+        }
+        self.renderer = mode;
+    }
+
+    /// The renderer process id of a tab's page (multi-process mode).
+    pub fn renderer_pid(&self, tab: TabId) -> Option<u32> {
+        self.hosts.get(&tab).and_then(|h| h.pid())
     }
 
     pub fn net(&self) -> &NetClient {
@@ -156,6 +174,8 @@ impl Loader {
                         self.wake.clone(),
                         self.net.clone(),
                         self.rt.handle().clone(),
+                        &self.renderer,
+                        self.job.as_ref(),
                     );
                     if let Some(h) = host {
                         self.hosts.insert(*tab, h);

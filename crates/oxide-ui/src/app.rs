@@ -130,7 +130,7 @@ impl App {
             shell.browser.open_tab(&oxide_core::resolve_input(&u));
         }
         let proxy = std::sync::Mutex::new(self.proxy.clone());
-        let loader = Loader::with_profile(
+        let mut loader = Loader::with_profile(
             shell.browser.https_mode,
             Arc::new(move || {
                 if let Ok(p) = proxy.lock() {
@@ -139,6 +139,7 @@ impl App {
             }),
             profile.as_ref().map(|p| p.dir()),
         )?;
+        loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
         window.request_redraw();
         self.win = Some(WindowState {
             gfx,

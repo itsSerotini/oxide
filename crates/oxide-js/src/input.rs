@@ -8,7 +8,7 @@ use oxide_html::{Document, FormState, NodeId, form};
 use crate::Runtime;
 use crate::natives::{self, with};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Modifiers {
     pub shift: bool,
     pub ctrl: bool,
@@ -17,7 +17,7 @@ pub struct Modifiers {
 }
 
 /// A key event as the UI saw it, in DOM terms.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KeyInput {
     /// `KeyboardEvent.key`: `"a"`, `"Enter"`, `"ArrowLeft"`…
     pub key: String,

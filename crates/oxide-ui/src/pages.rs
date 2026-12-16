@@ -450,6 +450,7 @@ fn error_page(ui: &mut Ui, tab: &Tab, err: &PageError, frame: Rect, actions: &mu
     let mut y = (frame.center().y - 96.0).round();
     let icon = match err {
         PageError::Net(oxide_net::NetError::Tls(_)) => Icon::Shield,
+        PageError::Crashed(_) => Icon::RotateCw,
         _ => Icon::Globe,
     };
     ui.icon(icon, Rect::new(x, y, 24.0, 24.0), p.text_primary, tk.icon.rest_opacity, p.bg_canvas);

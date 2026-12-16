@@ -8,7 +8,10 @@
 pub mod image;
 pub mod loader;
 pub mod page;
+pub mod ipc;
 pub mod profile;
+pub mod renderer;
+pub mod sandbox;
 pub mod script;
 pub mod session;
 
@@ -37,7 +40,7 @@ pub enum LoadState {
 }
 
 /// A form submission's request body (POST navigations).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PostBody {
     pub content_type: String,
     pub body: Vec<u8>,
@@ -384,6 +387,16 @@ impl Browser {
                     return false;
                 }
                 self.navigate_with(tab, &url, post);
+                true
+            }
+            LoadEvent::Crashed { tab, nav, reason } => {
+                let Some(t) = self.tab_mut_any(tab) else { return false };
+                if t.nav != nav {
+                    return false;
+                }
+                t.load = LoadState::Failed(PageError::Crashed(format!(
+                    "The process running this page stopped ({reason}). Reload to try again."
+                )));
                 true
             }
             LoadEvent::Done { tab, nav, result } => {
