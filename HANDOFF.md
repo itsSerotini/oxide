@@ -1,6 +1,6 @@
-# Oxide — Handoff after Phase 4 (JS runtime, event loop, DOM bindings)
+# Oxide — Handoff after Phase 5 persistence and process isolation
 
-> Phase 4 summary is in §6. Sections 1–5 describe the Phase 3 pipeline it builds on; where Phase 4 changed them it says so inline.
+> Phase 4 is in §6; Phase 5 so far (persistence, disk cache, process isolation) is in §6b; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
 Audited 2026-12-16 against the working tree. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
@@ -39,7 +39,7 @@ cargo run -- --dump <url> --click <selector>      # also click an element via pa
 OXIDE_TRACE_DOM=1 …                               # log destructive DOM operations from scripts (remove/move/innerHTML/textContent)
 ```
 
-**Repository state:** `main` has `first commit` and `Phases 2-3: networking, HTML/CSS, layout, painting and images`. Phase 4 is in the working tree until committed.
+**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`). No other branches.
 
 ---
 
@@ -711,7 +711,7 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
 
 ---
 
-## 6b. Phase 5 (in progress): persistence and disk cache
+## 6b. Phase 5 (in progress): persistence, disk cache and process isolation
 
 - **`oxide-core/src/profile.rs`:** `Profile::default_dir()` (`OXIDE_PROFILE`, else `%LOCALAPPDATA%\Oxide\Profile` or the XDG data dir) and `Profile::open(dir)`, which opens `browser.db`. Tables:
   - `history(url PK, title, visits, last_visit)`
@@ -829,3 +829,80 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
   - Use `assets/icon/*` only for brand surfaces: the window/app icon, the internal-page logo and about/new-tab branding. Use `oxide-favicon.svg` below 24 px and `oxide-mark.svg`/`oxide-icon.svg` above.
   - Don't create placeholder logos.
   - Load the SVGs through the existing resvg path (`oxide_core::image::decode`) rather than adding another SVG stack.
+
+---
+
+## 8. Next steps & attention points
+
+Written after `ca42360` (Phase 5: process isolation). The order below is a recommendation, most valuable first.
+
+### 8.1 Next steps
+
+1. **Docked DevTools: the last Phase 5 item.**
+   - Build it on the browser side, so the renderer stays unaware of it. The per-tab `Broker` (`crates/oxide-core/src/script.rs`) already holds the latest `Page` (DOM, styles, form state).
+   - Data sources:
+     - **DOM tree and computed styles:** read `Page.document` / `Page.styles` for the selected `NodeId`.
+     - **Console:** `FromPage::Log` reaches the broker. Keep a per-tab ring buffer instead of only logging through `tracing`.
+     - **Network log:** add an observer hook in `NetClient::fetch_inner` (method, URL, status, bytes, timing, `from_cache`, CORS result).
+   - **Element picker:** use `DisplayList::hit_at`, which the UI already uses for clicks.
+   - **Layout:** a third pane next to split view, following the design tokens (§3.1).
+2. **Clear-browsing-data UI.** `Browser::clear_history`, `NetClient::clear_cache` and `NetClient::clear_cookies` already exist. Add a command-palette entry or a settings sheet.
+3. **Renderer hang detection.** A renderer stuck in a script loop is never killed. Options:
+   - The broker pings and expects `ScriptsRan` or a heartbeat within N seconds, then kills the child and shows the crash page.
+   - Boa's runtime limits (loop iteration and recursion) as a backstop.
+4. **Geometry APIs from real layout.**
+   - `getBoundingClientRect` and `offset*` return 0, which breaks menus, carousels, lazy loaders and sticky headers.
+   - Layout runs in the UI, so the UI must send layout results (box rects by `NodeId`) back to the renderer after each layout. Reads stay synchronous against the last layout.
+5. **CSS rendering gaps:** transforms, gradients, `box-shadow`, inline `<svg>`, `@font-face` web fonts and real Grid (currently laid out as flexbox). Together these cover most "looks broken" reports.
+6. **Platform features:**
+   - **ES modules:** a module loader over `FromPage::LoadScript`.
+   - **Iframes:** a nested document, ideally its own renderer. Google's captcha needs these.
+   - **Custom elements and Shadow DOM:** YouTube's Polymer bootstrap needs these.
+7. **Input:** text selection, clipboard (`HostMsg::Text` exists for paste), IME, a `<select>` popup, multi-line `<textarea>` rendering, keyboard page scrolling, caret placement by click, and focus rings on inline elements.
+8. **Performance:**
+   - Off-thread layout: the first layout of Wikipedia takes about 90 ms on the UI thread.
+   - Incremental restyle after DOM mutations: every DOM update currently recomputes the whole cascade (about 35 ms on Wikipedia, now on the broker thread).
+   - Parsing of very large CSS: YouTube's 3.8 MB takes about 2 s.
+   - Boa interpreter speed.
+9. **Smaller items:**
+   - a public-suffix list for cookie sites (`cookies.rs::site_of` uses the last two labels)
+   - `Vary` support in the HTTP cache
+   - a CORS preflight cache
+   - binary-exact `fetch` bodies (responses cross as text)
+   - sandbox restrictions on macOS and Linux
+   - session saves closer than every 2 s
+
+### 8.2 Attention points (gotchas)
+
+**Editing and building**
+- **CRLF line endings.** Source files are CRLF after checkout. Multi-line `perl`/`sed` patterns built around `\n` silently match nothing. Use the Edit tool or single-line anchored patterns, and normalise generated files with `sed -i 's/\r$//; s/$/\r/'`.
+- **A running `oxide.exe` locks `target/debug/oxide.exe`.** Building or testing the `oxide` crate then fails with "Access is denied". Close the app, or run `cargo test --workspace --exclude oxide`. Don't point `CARGO_TARGET_DIR` at a fresh folder to dodge the lock: that rebuilds every dependency and looks frozen for many minutes.
+- **Method shadowing.** `Arc<Document>` implements serde's `Serialize`, so `arc_doc.serialize(node, include_self)` resolves to the serde method and fails to compile. Call `Document::serialize(&doc, node, include_self)`.
+
+**Renderer processes**
+- **Entry point.** The renderer is the same executable started with `--renderer`, dispatched first in `crates/oxide/src/main.rs`, before UI or tracing setup.
+- **stdout is the IPC channel.** Never `println!` anything in code that can run in a renderer: it corrupts the frame stream and the browser reports a crash. Diagnostics go to stderr through `tracing`.
+- **Low integrity.** Renderers can't write to the user's files or registry. Anything a page feature needs from disk or the network must go through a `FromPage` request that the broker performs.
+- **Treat `FromPage` as untrusted input.** The broker already checks origins for cookie reads and writes and for URL changes, and frames are capped at 512 MB. Keep that discipline for every new message: never trust a URL, origin or size the renderer claims.
+- **Test coverage of the two modes.** `oxide-core` tests use single-process (thread) mode. Only `crates/oxide/tests/renderer_process.rs` exercises real processes, because it needs the `oxide` binary through `CARGO_BIN_EXE_oxide`. Run both after touching `ipc.rs`, `renderer.rs`, `script.rs` or `sandbox.rs`.
+- **Release build is GUI-subsystem.** `oxide.exe` has no console, so stdout and stderr aren't visible when launched by double-click. Renderer pipes still work. Use `--dump` or a debug build for logs.
+
+**Profile and persistence**
+- **Profile location.** It defaults to `%LOCALAPPDATA%\Oxide\Profile`. When launched from the Claude desktop app, `%LOCALAPPDATA%` may be virtualised to the app's private copy. Set `OXIDE_PROFILE` to a fixed folder when the session must be shared between launches.
+- **No schema versioning.** `browser.db`, `cookies.db` and `Cache/http.db` have none. Before changing any table, add `PRAGMA user_version` checks and migrations, or old profiles will break.
+- **Save timing.** The session is saved at most every 2 s and on a clean close; a crash or kill loses the last couple of seconds. History and bookmarks are written immediately.
+
+**Web compatibility**
+- **The HTTP cache ignores `Vary`.** A response that varies by header could be served to a request it doesn't match. Fix this before widening what gets cached.
+- **`restyle_for_state` (incremental hover/focus restyle)** doesn't cover state selectors that reach siblings (`a:hover + b`). Those need a full `compute_styles`.
+- **Google search** answers Oxide with a 429 bot-check page whose reCAPTCHA lives in an iframe. Don't try to disguise Oxide (user-agent spoofing) or otherwise get around bot detection. The legitimate path is iframe support, so the user can solve the captcha.
+- **Debugging pages headless:**
+  - `oxide --dump <url> --js` loads a page and runs its scripts with no window.
+  - `--click <selector>` clicks an element through the page's JS.
+  - `OXIDE_LOG=info,js=debug` logs page console output.
+  - `OXIDE_TRACE_DOM=1` logs destructive DOM operations.
+  - Boa's errors lack function names, so locate failures by script URL and `line:col`.
+
+**Repository conventions**
+- **Commits never include Claude attribution** (no `Co-Authored-By` lines); this is the owner's standing rule. The workflow has been: work on `main`, branch before committing, then fast-forward `main` and delete the branch once approved.
+- **`original-prompt.md`** is the owner's untracked file. Don't commit it.
