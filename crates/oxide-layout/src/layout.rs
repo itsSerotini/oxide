@@ -212,8 +212,13 @@ fn establishes_bfc(b: &LayoutBox) -> bool {
         || matches!(b.kind, BoxKind::Flex | BoxKind::Table | BoxKind::TableCell | BoxKind::Replaced(_))
 }
 
+/// The four corner radii of a box `w` wide (percentages resolve against the width).
+fn radii(s: &ComputedStyle, w: f32) -> crate::display::Radii {
+    s.border_radius.map(|r| r.resolve(w).max(0.0))
+}
+
 fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
-    let radius = s.border_radius[0].resolve(w);
+    let radius = radii(s, w);
     let bg = s.background();
     if bg.a > 0 {
         f.background = Some(Background { color: bg, radius });
@@ -511,7 +516,7 @@ impl<'t> Ctx<'t, '_> {
                     Replaced::Check { checked, radio } => {
                         let size = content_w.min(h).max(8.0);
                         let rect = Rect::new(off.0, off.1 + (h - size) / 2.0, size, size);
-                        let radius = if *radio { size / 2.0 } else { 2.5 };
+                        let radius = [if *radio { size / 2.0 } else { 2.5 }; 4];
                         // Oxide's accent marks the checked state.
                         let accent = Rgba::rgb(0xD96B43);
                         let white = Rgba::rgb(0xffffff);
@@ -522,7 +527,7 @@ impl<'t> Ctx<'t, '_> {
                                 frag.items.push(Item::Rect {
                                     rect: Rect::new(rect.x + d, rect.y + d, size - 2.0 * d, size - 2.0 * d),
                                     color: white,
-                                    radius: size,
+                                    radius: [size; 4],
                                 });
                             } else {
                                 let font = FontSpec {
@@ -573,7 +578,7 @@ impl<'t> Ctx<'t, '_> {
                             frag.items.push(Item::Rect {
                                 rect: Rect::new((off.0 + cx - shift).round(), ty, 1.0, font.line_height),
                                 color: caret_color,
-                                radius: 0.0,
+                                radius: [0.0; 4],
                             });
                         }
                         if shift > 0.0 || tw > content_w {
@@ -1681,7 +1686,7 @@ impl<'t> Ctx<'t, '_> {
                     frag.items.push(Item::Rect {
                         rect: Rect::new(off.0 + spacing, off.1 + y, content_w - 2.0 * spacing, row_h),
                         color: bg,
-                        radius: 0.0,
+                        radius: [0.0; 4],
                     });
                 }
             }
@@ -1845,7 +1850,7 @@ fn span_rect(s: &ComputedStyle, x0: f32, x1: f32, baseline: f32, off: (f32, f32)
     let top = baseline - s.font_size * 0.92 - s.padding.top.px - s.border_width.top;
     let bottom = baseline + s.font_size * 0.26 + s.padding.bottom.px + s.border_width.bottom;
     let r = Rect::new(off.0 + x0, off.1 + top, (x1 - x0).max(0.0), bottom - top);
-    let radius = s.border_radius[0].resolve(r.w);
+    let radius = radii(s, r.w);
     if bg.a > 0 {
         out.push(Item::Rect { rect: r, color: bg, radius });
     }

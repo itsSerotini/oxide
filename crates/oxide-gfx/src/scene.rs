@@ -17,7 +17,8 @@ pub struct Quad {
     clip: [f32; 4],
     /// radius, border width, kind, extra (blur or stroke width)
     params: [f32; 4],
-    /// segment endpoints for strokes
+    /// Segment endpoints for strokes; corner radii (top-left, top-right, bottom-right,
+    /// bottom-left) for rects and shadows.
     line: [f32; 4],
 }
 
@@ -45,6 +46,7 @@ impl Quad {
     pub fn shadow(rect: Rect, radius: f32, blur: f32, color: Color) -> Self {
         let mut q = Self::base(rect, color, KIND_SHADOW);
         q.params[0] = radius;
+        q.line = [radius; 4];
         q.params[3] = blur;
         q
     }
@@ -61,6 +63,14 @@ impl Quad {
 
     pub fn radius(mut self, r: f32) -> Self {
         self.params[0] = r;
+        self.line = [r; 4];
+        self
+    }
+
+    /// Per-corner radii: top-left, top-right, bottom-right, bottom-left.
+    pub fn radii(mut self, r: [f32; 4]) -> Self {
+        self.params[0] = r.iter().copied().fold(0.0, f32::max);
+        self.line = r;
         self
     }
 

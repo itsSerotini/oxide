@@ -64,6 +64,19 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     return out;
 }
 
+// The radius of the corner `p` is nearest to (top-left, top-right, bottom-right, bottom-left).
+fn corner_radius(p: vec2<f32>, c: vec2<f32>, radii: vec4<f32>, half: vec2<f32>) -> f32 {
+    var r = radii.x;
+    if (p.x >= c.x && p.y < c.y) {
+        r = radii.y;
+    } else if (p.x >= c.x && p.y >= c.y) {
+        r = radii.z;
+    } else if (p.x < c.x && p.y >= c.y) {
+        r = radii.w;
+    }
+    return min(r, min(half.x, half.y));
+}
+
 fn sd_rrect(p: vec2<f32>, c: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
     let q = abs(p - c) - half + vec2<f32>(r);
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -77,7 +90,8 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let kind = in.params.z;
     let half = in.rect.zw * 0.5;
     let c = in.rect.xy + half;
-    let radius = min(in.params.x, min(half.x, half.y));
+    // Rects and shadows carry per-corner radii in `line`.
+    let radius = corner_radius(in.p, c, in.line, half);
 
     if (kind < 1.5) {
         let d = sd_rrect(in.p, c, half, radius);

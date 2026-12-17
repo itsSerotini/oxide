@@ -11,10 +11,13 @@ use oxide_html::NodeId;
 use crate::Rect;
 use crate::text::FontSpec;
 
+/// Corner radii in px: top-left, top-right, bottom-right, bottom-left.
+pub type Radii = [f32; 4];
+
 #[derive(Debug, Clone)]
 pub struct Background {
     pub color: Rgba,
-    pub radius: f32,
+    pub radius: Radii,
 }
 
 /// A background or mask image layer.
@@ -27,7 +30,7 @@ pub struct BgImage {
     pub repeat: (bool, bool),
     /// `Some(colour)` for `mask-image`: the image's alpha cuts out this colour.
     pub mask: Option<Rgba>,
-    pub radius: f32,
+    pub radius: Radii,
 }
 
 #[derive(Debug, Clone)]
@@ -35,7 +38,7 @@ pub struct BorderPaint {
     /// top, right, bottom, left
     pub widths: [f32; 4],
     pub colors: [Rgba; 4],
-    pub radius: f32,
+    pub radius: Radii,
 }
 
 /// Content painted by a fragment, in its local (border-box) coordinates.
@@ -58,7 +61,7 @@ pub enum Item {
     Rect {
         rect: Rect,
         color: Rgba,
-        radius: f32,
+        radius: Radii,
     },
     Border {
         rect: Rect,
@@ -144,7 +147,7 @@ pub enum PaintItem {
     Rect {
         rect: Rect,
         color: Rgba,
-        radius: f32,
+        radius: Radii,
     },
     Border {
         rect: Rect,
@@ -296,8 +299,10 @@ impl Flattener {
             for c in &mut paint.colors {
                 *c = fade(*c, opacity);
             }
-            if paint.radius > 0.0 {
-                paint.radius += d.max(0.0);
+            for r in &mut paint.radius {
+                if *r > 0.0 {
+                    *r += d.max(0.0);
+                }
             }
             let rect = Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d);
             self.out.items.push(PaintItem::Border { rect, paint });
@@ -329,7 +334,7 @@ impl Flattener {
                     ] {
                         if decoration & bit != 0 {
                             let r = Rect::new(ax, (base + dy).round(), *width, t);
-                            self.out.items.push(PaintItem::Rect { rect: r, color: dc, radius: 0.0 });
+                            self.out.items.push(PaintItem::Rect { rect: r, color: dc, radius: [0.0; 4] });
                         }
                     }
                 }

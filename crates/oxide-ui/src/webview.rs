@@ -251,15 +251,17 @@ pub fn paint(ui: &mut Ui, tab: TabId, page: &Page, list: &DisplayList, frame: Re
         match item {
             PaintItem::Rect { rect, color: c, radius } => {
                 let (x, y) = to_screen(rect.x, rect.y);
-                ui.fill(Rect::new(x, y, rect.w, rect.h), color(*c), *radius);
+                if c.a > 0 {
+                    ui.quad(Quad::rect(Rect::new(x, y, rect.w, rect.h), color(*c)).radii(*radius));
+                }
             }
             PaintItem::Border { rect, paint } => {
                 let (x, y) = to_screen(rect.x, rect.y);
                 let r = Rect::new(x, y, rect.w, rect.h);
                 let [t, rt, b, l] = paint.widths;
                 let uniform = paint.widths.iter().all(|w| *w == t) && paint.colors.iter().all(|c| *c == paint.colors[0]);
-                if uniform && paint.radius > 0.0 {
-                    ui.quad(Quad::rect(r, Color::TRANSPARENT).radius(paint.radius).border(t, color(paint.colors[0])));
+                if uniform && paint.radius.iter().any(|r| *r > 0.0) {
+                    ui.quad(Quad::rect(r, Color::TRANSPARENT).radii(paint.radius).border(t, color(paint.colors[0])));
                 } else {
                     let edges = [
                         (Rect::new(r.x, r.y, r.w, t), paint.colors[0]),
@@ -434,7 +436,7 @@ fn paint_background(ui: &mut Ui, img: &DecodedImage, area: Rect, layer: &BgImage
     let dest = Rect::new(x0, y0, x1 - x0, y1 - y0);
     let prev = ui.push_clip(area);
     let mask = layer.mask.map(color);
-    ui.image(draw(img, dest, [u0, v0, u1, v1], if layer.repeat == (true, true) { layer.radius } else { 0.0 }, mask));
+    ui.image(draw(img, dest, [u0, v0, u1, v1], if layer.repeat == (true, true) { layer.radius[0] } else { 0.0 }, mask));
     ui.restore_clip(prev);
 }
 
