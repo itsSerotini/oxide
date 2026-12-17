@@ -255,8 +255,72 @@ pub struct Embed {
     pub clip: Rect,
 }
 
+/// A position in a page's text: a text item of the display list and a char offset.
+type TextPos = (usize, usize);
+
+/// Text the user selects in a page with the pointer (outside text fields, which the
+/// page itself handles), and the press or drag in progress.
+#[derive(Debug, Default, Clone)]
+pub struct TextSelection {
+    /// The display list the positions index (`None`: nothing selected).
+    list: Option<usize>,
+    anchor: TextPos,
+    focus: TextPos,
+    /// Where the primary button went down, and the text field it went down in.
+    press: Option<(oxide_gfx::Point, Option<NodeId>)>,
+    /// The pointer moved since the press: a drag, not a click.
+    dragged: bool,
+}
+
+impl TextSelection {
+    fn range(&self, list: &DisplayList) -> Option<(TextPos, TextPos)> {
+        (self.list == Some(list as *const DisplayList as usize) && self.anchor != self.focus)
+            .then(|| if self.anchor <= self.focus { (self.anchor, self.focus) } else { (self.focus, self.anchor) })
+    }
+
+    /// The selected text, in display order; runs on different lines are joined with
+    /// line breaks.
+    pub fn text(&self, list: &DisplayList) -> Option<String> {
+        let ((i0, c0), (i1, c1)) = self.range(list)?;
+        let mut out = String::new();
+        let mut last_y: Option<f32> = None;
+        for (i, item) in list.items.iter().enumerate().take(i1 + 1).skip(i0) {
+            let PaintItem::Text { text, y, font, .. } = item else { continue };
+            let from = if i == i0 { c0 } else { 0 };
+            let to = if i == i1 { c1 } else { text.chars().count() };
+            if let Some(ly) = last_y
+                && (y - ly).abs() > font.line_height * 0.5
+            {
+                out.push('\n');
+            }
+            out.extend(text.chars().skip(from).take(to.saturating_sub(from)));
+            last_y = Some(*y);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub fn clear(&mut self) {
+        self.list = None;
+    }
+}
+
+/// The char boundary in `text` nearest to `dx` from its start.
+fn char_at(ui: &mut Ui, style: &TextStyle, text: &str, dx: f32) -> usize {
+    let mut best = (0usize, dx.abs());
+    let mut prefix = String::new();
+    for (i, c) in text.chars().enumerate() {
+        prefix.push(c);
+        let d = (ui.text.measure_width(style, &prefix).width - dx).abs();
+        if d < best.1 {
+            best = (i + 1, d);
+        }
+    }
+    best.0
+}
+
 /// Paints the display list into `frame`, scrolled by `scroll`. Returns the content height.
-/// `<iframe>` boxes are not painted here but listed in `embeds`.
+/// `<iframe>` boxes are not painted here but listed in `embeds`. `selection` is the
+/// page's pointer text selection (painted here, and updated by presses and drags).
 #[allow(clippy::too_many_arguments)]
 pub fn paint(
     ui: &mut Ui,
@@ -268,9 +332,25 @@ pub fn paint(
     element_scroll: &dyn Fn(&Scroller) -> f32,
     actions: &mut Vec<Action>,
     embeds: &mut Vec<Embed>,
+    selection: &mut TextSelection,
 ) -> f32 {
     let canvas = list.background.map_or(Color::WHITE, color);
     ui.fill(frame, Color::rgba(canvas.r, canvas.g, canvas.b, 1.0), 0.0);
+    let resp = ui.interact(id(("page", tab)), frame, false);
+    let list_key = list as *const DisplayList as usize;
+    if selection.list.is_some_and(|l| l != list_key) {
+        // A new layout: positions in the old one mean nothing now.
+        selection.clear();
+    }
+    // Where to look for a text position: the pointer while pressing or dragging in text.
+    let pressing = resp.press_started && ui.input.mouse.is_some_and(|m| frame.contains(m));
+    let dragging = !pressing && ui.input.down && selection.press.is_some_and(|(_, field)| field.is_none());
+    let seek = ui.input.mouse.filter(|_| pressing || (dragging && ui.input.mouse_moved));
+    // Best text position found for `seek`: inside a run, then beside one on its row,
+    // then the end of the last run above the pointer.
+    let mut found: Option<(u8, TextPos)> = None;
+    let sel_range = selection.range(list);
+    let highlight = Color::rgba(0xD9 as f32 / 255.0, 0x6B as f32 / 255.0, 0x43 as f32 / 255.0, 0.33);
 
     let (top, bottom) = (scroll, scroll + frame.h);
     // Extra offset of the scroll containers currently painted into.
@@ -280,7 +360,7 @@ pub fn paint(
     // Per clip: the scroller it opened (with its offset and screen clip), if any.
     let mut scrolls: Vec<Option<(usize, f32, Rect)>> = Vec::new();
     let mut roles: HashMap<usize, FontRole> = HashMap::new();
-    for item in &list.items {
+    for (index, item) in list.items.iter().enumerate() {
         if let Some((y0, y1)) = item.y_range()
             && (y1 - sdy.get() < top || y0 - sdy.get() > bottom)
         {
@@ -314,11 +394,44 @@ pub fn paint(
                     }
                 }
             }
-            PaintItem::Text { x, y, text, font, color: c, .. } => {
+            PaintItem::Text { x, y, width, text, font, color: c, .. } => {
                 let key = Arc::as_ptr(&font.family) as usize;
                 let role = *roles.entry(key).or_insert_with(|| ui.text.resolve_family(&font.family));
                 let style = font_style(font, role);
                 let (sx, sy) = to_screen(*x, *y);
+                // The selected part of the run, under its text.
+                if let Some(((i0, c0), (i1, c1))) = sel_range
+                    && (i0..=i1).contains(&index)
+                {
+                    let n = text.chars().count();
+                    let from = if index == i0 { c0.min(n) } else { 0 };
+                    let to = if index == i1 { c1.min(n) } else { n };
+                    if from < to {
+                        let mut w = |k: usize| {
+                            if k == 0 { 0.0 } else { ui.text.measure_width(&style, &text.chars().take(k).collect::<String>()).width }
+                        };
+                        let (x0, x1) = (w(from), w(to));
+                        ui.fill(Rect::new(sx + x0, sy, x1 - x0, font.line_height), highlight, 0.0);
+                    }
+                }
+                if let Some(m) = seek {
+                    let r = Rect::new(sx, sy, *width, font.line_height);
+                    let n = text.chars().count();
+                    let best = found.map_or(0, |(rank, _)| rank);
+                    if r.contains(m) {
+                        found = Some((3, (index, char_at(ui, &style, text, m.x - sx))));
+                    } else if m.y >= r.y && m.y < r.bottom() && best <= 2 {
+                        // Beside a run on the pointer's row: its end if the pointer is
+                        // past it, its start for the row's first run.
+                        if m.x >= r.right() {
+                            found = Some((2, (index, n)));
+                        } else if best < 2 {
+                            found = Some((2, (index, 0)));
+                        }
+                    } else if r.bottom() <= m.y && best <= 1 {
+                        found = Some((1, (index, n)));
+                    }
+                }
                 ui.text_at(&style, text, sx, sy, color(*c));
             }
             PaintItem::Placeholder { rect } => {
@@ -399,7 +512,6 @@ pub fn paint(
     }
 
     // Links: pointer cursor, status pill with the target, click to follow.
-    let resp = ui.interact(id(("page", tab)), frame, false);
     let hovered_link = ui
         .input
         .mouse
@@ -436,8 +548,63 @@ pub fn paint(
             _ => {}
         }
     }
-    // Clicks go to the element under the pointer; scripts get the first say.
+    // Pressing starts a selection: a caret (and a selection the page keeps) in a text
+    // field, or a text selection the browser keeps elsewhere. Dragging extends it.
+    if pressing && let Some(m) = ui.input.mouse {
+        let (px, py) = (m.x - frame.x, m.y - frame.y + scroll);
+        let field = pointer.flatten().filter(|&n| list.field(n).is_some());
+        selection.press = Some((m, field));
+        selection.dragged = false;
+        selection.clear();
+        match field {
+            Some(n) => {
+                if let Some(c) = list.caret_at(n, px, py, element_scroll) {
+                    actions.push(Action::PageInput { tab, event: PageEvent::Caret(n, c, ui.input.shift) });
+                }
+            }
+            None => {
+                if let Some((_, pos)) = found {
+                    selection.list = Some(list_key);
+                    selection.anchor = pos;
+                    selection.focus = pos;
+                }
+            }
+        }
+    } else if ui.input.down
+        && let (Some((start, field)), Some(m)) = (selection.press, ui.input.mouse)
+        && ui.input.mouse_moved
+    {
+        if (m.x - start.x).abs() + (m.y - start.y).abs() > 4.0 {
+            selection.dragged = true;
+        }
+        if selection.dragged {
+            match field {
+                Some(n) => {
+                    if let Some(c) = list.caret_at(n, m.x - frame.x, m.y - frame.y + scroll, element_scroll) {
+                        actions.push(Action::PageInput { tab, event: PageEvent::Caret(n, c, true) });
+                    }
+                }
+                None => {
+                    if let Some((_, pos)) = found
+                        && selection.list == Some(list_key)
+                    {
+                        selection.focus = pos;
+                    }
+                }
+            }
+        }
+    }
+    let dragged = selection.dragged;
+    if ui.input.released && selection.press.is_some() {
+        selection.press = None;
+        if selection.anchor == selection.focus {
+            selection.clear();
+        }
+    }
+    // Clicks go to the element under the pointer; scripts get the first say. A drag
+    // (selecting text) isn't a click.
     if resp.clicked
+        && !dragged
         && let Some(m) = ui.input.mouse
     {
         let target = list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, element_scroll);
@@ -627,5 +794,36 @@ mod scroll_tests {
         assert_eq!(wheel_target(&list, 10.0, 60.0, 40.0, &at(100.0)), Some((NodeId(1), 40.0)), "inner at its end: the outer one");
         assert_eq!(wheel_target(&list, 10.0, 200.0, -40.0, &at(0.0)), None, "the outer is already at the top");
         assert_eq!(wheel_target(&list, 10.0, 400.0, 40.0, &at(0.0)), None, "outside every scroller");
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn selected_text_spans_runs_and_lines() {
+        let font = FontSpec::from_style(&oxide_css::style::ComputedStyle::initial());
+        let run = |x: f32, y: f32, t: &str| PaintItem::Text {
+            x,
+            y,
+            width: 50.0,
+            text: t.into(),
+            font: font.clone(),
+            color: oxide_css::values::Rgba::BLACK,
+            baseline: 12.0,
+        };
+        let list = DisplayList {
+            items: vec![run(0.0, 0.0, "Hello "), run(40.0, 0.0, "brave"), PaintItem::PopClip, run(0.0, 30.0, "new world")],
+            ..Default::default()
+        };
+        let mut sel =
+            TextSelection { list: Some(&list as *const DisplayList as usize), anchor: (3, 3), focus: (0, 2), ..Default::default() };
+        assert_eq!(sel.text(&list).as_deref(), Some("llo brave\nnew"), "backwards selections read forwards");
+        sel.focus = sel.anchor;
+        assert_eq!(sel.text(&list), None, "a collapsed selection is nothing");
+        sel.focus = (0, 2);
+        sel.clear();
+        assert_eq!(sel.text(&list), None);
     }
 }

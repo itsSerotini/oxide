@@ -759,3 +759,51 @@ fn textareas_edit_and_move_by_line() {
     r.key_down(&key("ArrowDown"));
     assert_eq!(caret(&r), 17, "down: same column of the next line, clamped");
 }
+
+#[test]
+fn field_selections_edit_copy_and_cut() {
+    let mut r = rt("<body><input id=q value='hello world'><input id=pw type=password value=secret></body>");
+    r.run_script(None, "window.log = []; document.addEventListener('copy', (e) => log.push('copy')); document.addEventListener('cut', (e) => log.push('cut'));", "t");
+    let q = find(&r, "q");
+    r.dispatch_click(q);
+    // A click at char 6, then a drag (or Shift+click) to char 11 selects "world".
+    r.set_caret(q, 6, false);
+    r.set_caret(q, 11, true);
+    assert_eq!(r.eval("const q = document.getElementById('q'); q.selectionStart + ',' + q.selectionEnd").unwrap(), "6,11");
+    let ctrl =
+        |k: &str| crate::KeyInput { key: k.into(), mods: crate::Modifiers { ctrl: true, ..Default::default() }, ..Default::default() };
+    let shift =
+        |k: &str| crate::KeyInput { key: k.into(), mods: crate::Modifiers { shift: true, ..Default::default() }, ..Default::default() };
+    r.key_down(&ctrl("c"));
+    assert!(r.take_requests().contains(&HostRequest::Copy("world".into())));
+    // Typing replaces the selection.
+    type_text(&mut r, "there");
+    assert_eq!(r.eval("q.value").unwrap(), "hello there");
+    // Shift+Left selects backwards; Backspace deletes the selection.
+    for _ in 0..5 {
+        r.key_down(&shift("ArrowLeft"));
+    }
+    assert_eq!(r.eval("q.selectionStart + ',' + q.selectionEnd").unwrap(), "6,11");
+    r.key_down(&key("Backspace"));
+    assert_eq!(r.eval("q.value").unwrap(), "hello ");
+    // Ctrl+A then cut: everything goes to the clipboard and the field empties.
+    r.key_down(&ctrl("a"));
+    r.key_down(&ctrl("x"));
+    assert!(r.take_requests().contains(&HostRequest::Copy("hello ".into())));
+    assert_eq!(r.eval("q.value").unwrap(), "");
+    // A listener can replace what's copied.
+    r.eval("q.value = 'abc'; q.setSelectionRange(0, 2); q.addEventListener('copy', (e) => { e.clipboardData.setData('text/plain', 'custom'); e.preventDefault(); });").unwrap();
+    r.key_down(&ctrl("c"));
+    assert!(r.take_requests().contains(&HostRequest::Copy("custom".into())));
+    // Without Shift, Left collapses the selection to its start.
+    r.eval("q.setSelectionRange(1, 3)").unwrap();
+    r.key_down(&key("ArrowLeft"));
+    assert_eq!(r.eval("q.selectionStart + ',' + q.selectionEnd").unwrap(), "1,1");
+    // Password fields never copy.
+    let pw = find(&r, "pw");
+    r.dispatch_click(pw);
+    r.key_down(&ctrl("a"));
+    r.key_down(&ctrl("c"));
+    assert!(!r.take_requests().iter().any(|q| matches!(q, HostRequest::Copy(_))));
+    assert_eq!(r.eval("log.join()").unwrap(), "copy,cut,copy");
+}

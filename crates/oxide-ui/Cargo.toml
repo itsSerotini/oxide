@@ -15,6 +15,7 @@ oxide-layout.workspace = true
 oxide-html.workspace = true
 winit.workspace = true
 pollster.workspace = true
+arboard.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 

@@ -49,6 +49,8 @@ wgpu = "30.0.2"
 glyphon = "0.12"          # wgpu text renderer on top of cosmic-text (shaping, fallback, atlas)
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "0.4"
+# System clipboard for copy and paste (the UI process only: renderers can't touch it).
+arboard = { version = "3.7", default-features = false }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 anyhow = "1.0"

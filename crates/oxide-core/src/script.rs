@@ -523,6 +523,12 @@ impl Broker {
                 }
             }
             FromPage::Pong(_) => unreachable!("pongs are handled in run_batch()"),
+            FromPage::Copy(text) => {
+                if text.len() <= 16 << 20 {
+                    let _ = self.events.send(LoadEvent::Copy { tab: self.tab, nav: self.nav, text });
+                    (self.wake)();
+                }
+            }
             FromPage::PostMessage { target, data, target_origin } => {
                 // Untrusted: the browser decides who receives it, and with which origin.
                 if data.len() <= 16 << 20 && target_origin.len() <= 2048 {

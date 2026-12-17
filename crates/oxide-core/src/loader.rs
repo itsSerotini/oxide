@@ -75,6 +75,13 @@ pub enum LoadEvent {
         nav: u64,
         by_user: bool,
     },
+    /// The page wants `text` on the clipboard (the user copied or cut). The UI only
+    /// honours it right after the user asked to copy in that page.
+    Copy {
+        tab: TabId,
+        nav: u64,
+        text: String,
+    },
     /// The page posted a message to another window; [`crate::frames::FrameTree::route_message`]
     /// delivers it.
     PostMessage {

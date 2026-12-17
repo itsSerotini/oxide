@@ -33,6 +33,8 @@ pub enum HostRequest {
     LoadScript { node: NodeId, url: String },
     /// A module a module graph imports: answer with [`crate::Runtime::module_loaded`].
     LoadModule { url: String },
+    /// Put text on the clipboard (the user copied or cut a selection).
+    Copy(String),
     /// `postMessage` to another window: the browser routes it and checks the origin.
     PostMessage { target: MessageTarget, data: String, target_origin: String },
     /// `scrollTo` / `scrollIntoView`: scroll the page so its top-left is at this page
@@ -1091,7 +1093,8 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("getValue", get_value, 1),
         ("setValue", set_value, 2),
         ("caret", caret, 0),
-        ("setCaret", set_caret, 1),
+        ("setCaret", set_caret, 2),
+        ("selectionRange", selection_range, 0),
         ("isTextField", is_text_field, 1),
         ("isFocusable", is_focusable, 1),
         ("hovered", hovered, 0),
@@ -1139,6 +1142,7 @@ impl State {
         self.estate.focus_visible = visible && node.is_some();
         self.focus_value = node.filter(|&n| oxide_html::form::is_text_field(&self.doc, n)).map(|n| self.form.value(&self.doc, n));
         self.form.caret = self.focus_value.as_ref().map_or(0, |v| v.chars().count());
+        self.form.anchor = None;
         self.interaction_dirty = true;
     }
 
@@ -1149,6 +1153,7 @@ impl State {
     pub fn set_value(&mut self, n: NodeId, v: String) {
         if self.form.focus == Some(n) {
             self.form.caret = v.chars().count();
+            self.form.anchor = None;
         }
         self.form.values.insert(n, v);
         self.interaction_dirty = true;
@@ -1193,11 +1198,27 @@ fn caret(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::from(with(|st| st.form.caret) as f64))
 }
 
+/// `selectionRange()` → [start, end] of the focused field (start == end: no selection).
+fn selection_range(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (a, b) = with(|st| {
+        let c = st.form.caret;
+        let a = st.form.anchor.unwrap_or(c);
+        (a.min(c), a.max(c))
+    });
+    Ok(JsArray::from_iter([JsValue::from(a as f64), JsValue::from(b as f64)], ctx).into())
+}
+
+/// `setCaret(end, start?)`: puts the caret at `end`, selecting from `start` if given.
 fn set_caret(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let n = a.first().map(|v| v.to_number(ctx)).transpose()?.unwrap_or(0.0).max(0.0) as usize;
+    let start = match a.get(1) {
+        Some(v) if !v.is_undefined() && !v.is_null() => Some(v.to_number(ctx)?.max(0.0) as usize),
+        _ => None,
+    };
     with(|st| {
         let len = st.form.focus.map_or(0, |f| st.value(f).chars().count());
         st.form.caret = n.min(len);
+        st.form.anchor = start.map(|s| s.min(len)).filter(|&s| s != n.min(len));
         st.interaction_dirty = true;
     });
     Ok(JsValue::undefined())

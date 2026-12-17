@@ -479,15 +479,16 @@
     }
     focus() { if (O.isFocusable(this.__id) || this.hasAttribute('tabindex')) doFocus(this, false); }
     blur() { if (O.focused() === this.__id) doFocus(null, false); }
-    select() {}
+    select() { if (O.focused() !== this.__id) this.focus(); if (O.focused() === this.__id) O.setCaret(this.value.length, 0); }
     submit() { if (this.tagName === 'FORM') doSubmit(this, null); }
     requestSubmit(submitter) { if (this.tagName === 'FORM') submitForm(this, submitter || null); }
     reset() { if (this.tagName === 'FORM') resetForm(this); }
-    get selectionStart() { return O.focused() === this.__id ? O.caret() : this.value.length; }
-    set selectionStart(v) { if (O.focused() === this.__id) O.setCaret(v); }
-    get selectionEnd() { return this.selectionStart; }
-    set selectionEnd(v) { this.selectionStart = v; }
-    setSelectionRange(_s, e) { if (O.focused() === this.__id) O.setCaret(e); }
+    get selectionStart() { return O.focused() === this.__id ? O.selectionRange()[0] : this.value.length; }
+    set selectionStart(v) { if (O.focused() === this.__id) O.setCaret(Math.max(Number(v), this.selectionEnd), Number(v)); }
+    get selectionEnd() { return O.focused() === this.__id ? O.selectionRange()[1] : this.value.length; }
+    set selectionEnd(v) { if (O.focused() === this.__id) O.setCaret(Number(v), Math.min(this.selectionStart, Number(v))); }
+    setSelectionRange(s, e) { if (O.focused() === this.__id) O.setCaret(Number(e), Number(s)); }
+
     get defaultValue() { return this.tagName === 'TEXTAREA' ? this.textContent : (this.getAttribute('value') ?? ''); }
     set defaultValue(v) { if (this.tagName === 'TEXTAREA') this.textContent = String(v); else this.setAttribute('value', String(v)); }
     get defaultChecked() { return this.hasAttribute('checked'); }
@@ -1902,6 +1903,23 @@
     ev.keyCode = ev.which = kc;
     ev.charCode = type === 'keypress' && key.length === 1 ? key.charCodeAt(0) : 0;
     return dispatch(el, ev);
+  };
+  // `copy` / `cut` at the focused element: listeners can cancel it or replace the
+  // data (`clipboardData.setData`). Returns the text to put on the clipboard, or null.
+  global.__oxide_clipboard = (kind, id, text) => {
+    const store = new Map([['text/plain', text]]);
+    let set = false;
+    const clipboardData = {
+      getData: (t) => store.get(String(t).toLowerCase() === 'text' ? 'text/plain' : String(t).toLowerCase()) ?? '',
+      setData: (t, v) => { store.set(String(t).toLowerCase() === 'text' ? 'text/plain' : String(t).toLowerCase(), String(v)); set = true; },
+      clearData: () => { store.clear(); set = true; },
+      get types() { return [...store.keys()]; },
+    };
+    const ev = trusted(new Event(kind, { bubbles: true, cancelable: true, composed: true }));
+    ev.clipboardData = clipboardData;
+    const proceed = dispatch(id === null ? document : wrap(id), ev);
+    if (!proceed) return set ? (store.get('text/plain') ?? '') : null;
+    return text;
   };
   global.__oxide_input = (id, inputType, data) => {
     const el = wrap(id);

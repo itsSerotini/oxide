@@ -27,6 +27,9 @@ pub enum PageEvent {
     /// Primary button pressed / released over the page.
     Down(Option<oxide_html::NodeId>),
     Up(Option<oxide_html::NodeId>),
+    /// A press or drag in a text field: the caret goes here (`true`: extending the
+    /// selection).
+    Caret(oxide_html::NodeId, usize, bool),
 }
 
 /// Everything the chrome can ask for. Collected during a frame, applied after it.
@@ -137,6 +140,8 @@ pub struct Shell {
     /// Where each tab's frames were drawn last frame (on screen, clipped), outermost
     /// first: the wheel goes to the innermost one under the pointer.
     pub frame_rects: HashMap<TabId, Vec<(TabId, oxide_gfx::Rect)>>,
+    /// Text selected with the pointer, per tab or frame.
+    pub selections: HashMap<TabId, crate::webview::TextSelection>,
     pub list_scroll: f32,
     pub sidebar_drag: Option<(f32, f32)>,
     pub maximized: bool,
@@ -169,6 +174,7 @@ impl Shell {
             layout_worker: None,
             frames: Default::default(),
             frame_rects: HashMap::new(),
+            selections: HashMap::new(),
             list_scroll: 0.0,
             sidebar_drag: None,
             maximized: false,

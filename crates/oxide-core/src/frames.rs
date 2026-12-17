@@ -234,7 +234,8 @@ impl FrameTree {
             | LoadEvent::Unresponsive { tab, nav, .. }
             | LoadEvent::ScrollTo { tab, nav, .. }
             | LoadEvent::Hung { tab, nav, .. }
-            | LoadEvent::PostMessage { tab, nav, .. } => (*tab, *nav),
+            | LoadEvent::PostMessage { tab, nav, .. }
+            | LoadEvent::Copy { tab, nav, .. } => (*tab, *nav),
         };
         if !is_frame(tab) {
             return Some(ev);
@@ -284,7 +285,7 @@ impl FrameTree {
                 None
             }
             // The UI scrolls frames like tabs; messages are routed with the tab's.
-            e @ (LoadEvent::ScrollTo { .. } | LoadEvent::PostMessage { .. }) => Some(e),
+            e @ (LoadEvent::ScrollTo { .. } | LoadEvent::PostMessage { .. } | LoadEvent::Copy { .. }) => Some(e),
             LoadEvent::Progress { .. } | LoadEvent::ImagesUpdated { .. } | LoadEvent::Unresponsive { .. } => None,
         }
     }

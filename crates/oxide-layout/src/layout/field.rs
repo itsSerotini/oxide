@@ -117,6 +117,26 @@ impl Ctx<'_, '_> {
         let left = origin.0 - shift_x;
         let mut overflow = shift_x > 0.0 || shift_y > 0.0;
 
+        // The selection, under the text: Oxide's accent, translucent.
+        if let Some((a, z)) = field.and_then(|n| self.form.selection_in(n)).filter(|_| !placeholder) {
+            for (i, (start, t)) in lines.iter().enumerate() {
+                let end = start + t.chars().count();
+                let (from, to) = (a.max(*start), z.min(end));
+                // A selected line break shows as a sliver after the line's text.
+                let newline = z > end && a <= end && i + 1 < lines.len() && lines[i + 1].0 > end;
+                if from > to || (from == to && !newline) {
+                    continue;
+                }
+                let x0 = xs[i][from - start];
+                let x1 = xs[i][to - start] + if newline { font.size * 0.3 } else { 0.0 };
+                frag.items.push(Item::Rect {
+                    rect: Rect::new(left + x0, top + i as f32 * lh, x1 - x0, lh),
+                    color: oxide_css::values::Rgba { r: 0xD9, g: 0x6B, b: 0x43, a: 0x55 },
+                    radius: [0.0; 4],
+                });
+            }
+        }
+
         for (i, (_, t)) in lines.iter().enumerate() {
             let y = top + i as f32 * lh;
             let tw = *xs[i].last().unwrap_or(&0.0);

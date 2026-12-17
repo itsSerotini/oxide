@@ -2538,4 +2538,25 @@ mod tests {
             "above the field: the first line; past its text: the line end"
         );
     }
+
+    #[test]
+    fn the_focused_fields_selection_is_highlighted() {
+        let doc = oxide_html::parse("<body style='margin:0'><input id=q style='font-size:10px;padding:0;border:0'></body>");
+        let q =
+            doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some("q"))).unwrap();
+        let mut form = FormState::default();
+        form.values.insert(q, "hello".into());
+        form.focus = Some(q);
+        form.anchor = Some(1);
+        form.caret = 3;
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document_with(&doc, &styles, &form, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let text_x = texts(&d)[0].1;
+        let sel = d.items.iter().find_map(|i| match i {
+            PaintItem::Rect { rect, color, .. } if color.a == 0x55 => Some(*rect),
+            _ => None,
+        });
+        // 5px characters: "el" from 5px to 15px.
+        assert_eq!(sel.map(|r| (r.x - text_x, r.w)), Some((5.0, 10.0)));
+    }
 }

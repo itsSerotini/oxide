@@ -40,6 +40,8 @@ pub struct Input {
     pub activate: bool,
     /// Ctrl/Cmd held: links open in a new tab.
     pub modifier_new_tab: bool,
+    /// Shift held (extends text selections).
+    pub shift: bool,
 }
 
 impl Input {

@@ -566,7 +566,8 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
             let offsets = &shell.element_scroll;
             let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(tab.id, n)).copied()).unwrap_or(0.0);
             let mut embeds = Vec::new();
-            let height = crate::webview::paint(ui, tab.id, page, &list, frame, scroll, &off, actions, &mut embeds);
+            let selection = shell.selections.entry(tab.id).or_default();
+            let height = crate::webview::paint(ui, tab.id, page, &list, frame, scroll, &off, actions, &mut embeds, selection);
             let mut rects = Vec::new();
             frames(ui, shell, tab.id, tab.nav, embeds, actions, &mut rects);
             shell.frame_rects.insert(tab.id, rects);
@@ -617,7 +618,8 @@ fn frames(
                         let offsets = &shell.element_scroll;
                         let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(id, n)).copied()).unwrap_or(0.0);
                         let mut inner = Vec::new();
-                        let h = crate::webview::paint(ui, id, &page, &list, e.rect, scroll, &off, actions, &mut inner);
+                        let selection = shell.selections.entry(id).or_default();
+                        let h = crate::webview::paint(ui, id, &page, &list, e.rect, scroll, &off, actions, &mut inner, selection);
                         shell.page_height.insert(id, h);
                         frames(ui, shell, id, nav, inner, actions, rects);
                     }

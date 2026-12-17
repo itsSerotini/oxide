@@ -15,6 +15,9 @@ pub struct FormState {
     pub focus: Option<NodeId>,
     /// Caret position in the focused field, in chars.
     pub caret: usize,
+    /// The other end of the focused field's selection (`None`: nothing selected).
+    #[serde(default)]
+    pub anchor: Option<usize>,
 }
 
 impl FormState {
@@ -24,6 +27,12 @@ impl FormState {
             return v.clone();
         }
         default_value(doc, n)
+    }
+
+    /// The selected range (start, end) in `n`, if it's focused and has a selection.
+    pub fn selection_in(&self, n: NodeId) -> Option<(usize, usize)> {
+        let a = self.anchor.filter(|_| self.focus == Some(n))?;
+        (a != self.caret).then(|| (a.min(self.caret), a.max(self.caret)))
     }
 
     /// The caret if `n` is the focused element.

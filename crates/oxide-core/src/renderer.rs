@@ -149,6 +149,11 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::Key { down: true, key } => rt.key_down(&key),
         HostMsg::Key { down: false, key } => rt.key_up(&key),
         HostMsg::Text(t) => rt.insert_text(&t),
+        HostMsg::Caret { node, caret, extend } => {
+            if known(&node) {
+                rt.set_caret(node, caret, extend);
+            }
+        }
         HostMsg::Resize(w, h) => rt.set_viewport(w, h),
         HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
@@ -182,6 +187,7 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
             }
             HostRequest::LoadScript { node, url } => FromPage::LoadScript { node, url },
             HostRequest::LoadModule { url } => FromPage::LoadModule { url },
+            HostRequest::Copy(text) => FromPage::Copy(text),
             HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
             HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
         });

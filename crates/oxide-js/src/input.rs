@@ -276,39 +276,109 @@ impl Runtime {
         self.dispatch_key("keyup", k);
     }
 
-    /// Inserts text at the caret of the focused field (typing, paste).
+    /// Inserts text at the caret of the focused field (typing, paste), replacing the
+    /// selection.
     pub fn insert_text(&mut self, text: &str) {
         let Some(f) = with(|st| st.form.focus.filter(|&f| form::is_text_field(&st.doc, f))) else { return };
+        let sel = with(|st| st.form.selection_in(f));
         self.apply_edit(f, |chars, caret| {
             let ins: Vec<char> = text.chars().collect();
-            chars.splice(caret..caret, ins.iter().copied());
-            Some(("insertText", Some(text.to_string()), caret + ins.len()))
+            let (a, b) = sel.map_or((caret, caret), |(a, b)| (a.min(chars.len()), b.min(chars.len())));
+            chars.splice(a..b, ins.iter().copied());
+            Some(("insertText", Some(text.to_string()), a + ins.len()))
         });
+    }
+
+    /// Puts the caret in the focused text field `node` (a click there). With `extend`
+    /// (Shift+click, dragging), the selection runs from where it started to `caret`.
+    pub fn set_caret(&mut self, node: NodeId, caret: usize, extend: bool) {
+        with(|st| {
+            if st.form.focus != Some(node) || !form::is_text_field(&st.doc, node) {
+                return;
+            }
+            let len = st.value(node).chars().count();
+            let caret = caret.min(len);
+            let old = st.form.caret.min(len);
+            st.form.anchor = if extend { Some(st.form.anchor.unwrap_or(old)) } else { None };
+            st.form.caret = caret;
+            if st.form.anchor == Some(caret) {
+                st.form.anchor = None;
+            }
+            st.interaction_dirty = true;
+        });
+    }
+
+    /// The selected text of the focused field (never a password's).
+    fn selected_text(&self, f: NodeId) -> Option<String> {
+        with(|st| {
+            let (a, b) = st.form.selection_in(f)?;
+            if form::is_password(&st.doc, f) {
+                return None;
+            }
+            Some(st.value(f).chars().skip(a).take(b - a).collect())
+        })
+    }
+
+    /// Ctrl+C / Ctrl+X in a field: `copy`/`cut` events, then the clipboard request (and
+    /// for cut, deleting the selection).
+    fn copy_selection(&mut self, f: NodeId, cut: bool) {
+        let Some(text) = self.selected_text(f) else { return };
+        let out = self.call_value("__oxide_clipboard", &[js_str(if cut { "cut" } else { "copy" }), id(Some(f)), js_str(&text)]);
+        let Some(data) = out.as_string().map(|s| s.to_std_string_escaped()) else { return };
+        with(|st| st.requests.push(crate::HostRequest::Copy(data)));
+        if cut {
+            self.delete_selection(f, "deleteByCut");
+        }
+    }
+
+    /// Deletes the focused field's selection. Returns whether there was one.
+    fn delete_selection(&mut self, f: NodeId, kind: &'static str) -> bool {
+        let Some((a, b)) = with(|st| st.form.selection_in(f)) else { return false };
+        self.apply_edit(f, |chars, _| {
+            chars.drain(a.min(chars.len())..b.min(chars.len()));
+            Some((kind, None, a))
+        });
+        true
     }
 
     fn edit(&mut self, f: NodeId, k: &KeyInput) {
         let word = k.mods.ctrl || k.mods.alt;
+        let shortcut = (k.mods.ctrl && !k.mods.alt) || k.mods.meta;
         let textarea = with(|st| st.doc.element(f).is_some_and(|e| &*e.name == "textarea"));
-        match k.key.as_str() {
-            "Backspace" => self.apply_edit(f, |chars, c| {
+        match k.key.to_ascii_lowercase().as_str() {
+            "a" if shortcut => with(|st| {
+                let len = st.value(f).chars().count();
+                st.form.anchor = (len > 0).then_some(0);
+                st.form.caret = len;
+                st.interaction_dirty = true;
+            }),
+            "c" if shortcut => self.copy_selection(f, false),
+            "x" if shortcut => self.copy_selection(f, true),
+            "backspace" if self.delete_selection(f, "deleteContentBackward") => {}
+            "delete" if self.delete_selection(f, "deleteContentForward") => {}
+            "backspace" => self.apply_edit(f, |chars, c| {
                 (c > 0).then(|| {
                     let start = if word { word_start(chars, c) } else { c - 1 };
                     chars.drain(start..c);
                     ("deleteContentBackward", None, start)
                 })
             }),
-            "Delete" => self.apply_edit(f, |chars, c| {
+            "delete" => self.apply_edit(f, |chars, c| {
                 (c < chars.len()).then(|| {
                     let end = if word { word_end(chars, c) } else { c + 1 };
                     chars.drain(c..end);
                     ("deleteContentForward", None, c)
                 })
             }),
-            "ArrowLeft" | "ArrowRight" | "Home" | "End" | "ArrowUp" | "ArrowDown" => {
+            "arrowleft" | "arrowright" | "home" | "end" | "arrowup" | "arrowdown" => {
                 with(|st| {
                     let chars: Vec<char> = st.value(f).chars().collect();
                     let c = st.form.caret.min(chars.len());
-                    st.form.caret = match k.key.as_str() {
+                    let sel = st.form.selection_in(f);
+                    let next = match k.key.as_str() {
+                        // Without Shift, Left/Right first collapse a selection to its end.
+                        "ArrowLeft" if !k.mods.shift && sel.is_some() => sel.map_or(c, |s| s.0),
+                        "ArrowRight" if !k.mods.shift && sel.is_some() => sel.map_or(c, |s| s.1),
                         "ArrowLeft" if word => word_start(&chars, c),
                         "ArrowLeft" => c.saturating_sub(1),
                         "ArrowRight" if word => word_end(&chars, c),
@@ -318,11 +388,14 @@ impl Runtime {
                         "Home" | "ArrowUp" => 0,
                         _ => chars.len(),
                     };
+                    // Shift extends the selection from where it started.
+                    st.form.anchor = if k.mods.shift { Some(st.form.anchor.unwrap_or(c)).filter(|&a| a != next) } else { None };
+                    st.form.caret = next;
                     st.interaction_dirty = true;
                 });
             }
-            "Enter" if textarea => self.insert_text("\n"),
-            "Enter" => {
+            "enter" if textarea => self.insert_text("\n"),
+            "enter" => {
                 self.call_value("__oxide_implicitSubmit", &[id(Some(f))]);
             }
             _ => {
@@ -360,6 +433,7 @@ impl Runtime {
             }
             st.form.values.insert(f, value);
             st.form.caret = new_caret;
+            st.form.anchor = None;
             st.interaction_dirty = true;
             Some((kind, data))
         });

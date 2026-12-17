@@ -36,6 +36,12 @@ pub enum HostMsg {
     },
     /// Text to insert into the focused field (paste).
     Text(String),
+    /// A click (or drag, with `extend`) in the focused text field put the caret here.
+    Caret {
+        node: NodeId,
+        caret: usize,
+        extend: bool,
+    },
     Resize(f32, f32),
     FetchDone(u32, Result<FetchResponse, String>),
     ScriptLoaded(NodeId, String, Result<String, String>),
@@ -159,6 +165,8 @@ pub enum FromPage {
     },
     /// The value of a [`HostMsg::Eval`] (`Err`: what it threw).
     EvalResult(Result<String, String>),
+    /// The user copied or cut text in the page: put it on the clipboard.
+    Copy(String),
     /// `postMessage` to another window: routed (and origin-checked) by the browser.
     PostMessage {
         target: oxide_js::MessageTarget,

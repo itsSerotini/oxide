@@ -78,6 +78,9 @@ struct WindowState {
     page_hover: Option<(TabId, Option<oxide_html::NodeId>)>,
     /// The page that receives keystrokes: the last one clicked, until the chrome is used.
     page_focus: Option<TabId>,
+    /// The page the user last asked to copy or cut in, and when: a page's clipboard
+    /// write is only honoured right after one.
+    copy_request: Option<(TabId, Instant)>,
     /// Where history, bookmarks and the session are saved (`None`: memory only).
     profile: Option<Profile>,
     last_save: Instant,
@@ -172,6 +175,7 @@ impl App {
             last_drag_click: None,
             page_hover: None,
             page_focus: None,
+            copy_request: None,
             profile,
             viewports: Default::default(),
             last_viewport: None,
@@ -209,6 +213,14 @@ impl ApplicationHandler<Wake> for App {
                 changed |= is_frame_event;
                 continue;
             };
+            // A copy or cut in the page: onto the clipboard if the user just asked for one.
+            if let LoadEvent::Copy { tab, text, .. } = ev {
+                if w.copy_request.is_some_and(|(t, at)| t == tab && at.elapsed() < Duration::from_secs(2)) {
+                    w.copy_request = None;
+                    set_clipboard(&text);
+                }
+                continue;
+            }
             // A page asked to scroll (`scrollTo`, `scrollIntoView`): the window owns scrolling.
             if let LoadEvent::ScrollTo { tab, nav, y, .. } = ev {
                 let current = match w.shell.frames.get(tab) {
@@ -291,6 +303,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::ModifiersChanged(m) => {
                 w.modifiers = m.state();
                 w.input.modifier_new_tab = w.modifiers.control_key() || w.modifiers.super_key();
+                w.input.shift = w.modifiers.shift_key();
             }
             WindowEvent::CursorMoved { position, .. } => w.on_cursor(position),
             WindowEvent::CursorLeft { .. } => {
@@ -485,6 +498,9 @@ impl WindowState {
                 PageEvent::Up(n) => {
                     self.loader.send(tab, HostMsg::PointerUp(n, 0));
                 }
+                PageEvent::Caret(node, caret, extend) => {
+                    self.loader.send(tab, HostMsg::Caret { node, caret, extend });
+                }
             }
         }
         if hovered != self.page_hover {
@@ -537,7 +553,17 @@ impl WindowState {
             },
             repeat: event.repeat,
         };
+        if down && (key.mods.ctrl || key.mods.meta) && matches!(key.key.to_ascii_lowercase().as_str(), "c" | "x") {
+            self.copy_request = Some((tab, Instant::now()));
+        }
         self.loader.send(tab, oxide_core::script::HostMsg::Key { down, key })
+    }
+
+    /// The pointer selection in the focused page (or frame), if any.
+    fn page_selection_text(&self) -> Option<String> {
+        let tab = self.page_focus?;
+        let list = &self.shell.layouts.get(&tab)?.list;
+        self.shell.selections.get(&tab)?.text(list)
     }
 
     fn apply(&mut self, action: Action, event_loop: &ActiveEventLoop) {
@@ -870,6 +896,16 @@ impl WindowState {
             return;
         }
 
+        // Ctrl+C with text selected in the page (outside fields) copies it here.
+        if ctrl
+            && !alt
+            && !shift
+            && char_key == "c"
+            && let Some(text) = self.page_selection_text()
+        {
+            set_clipboard(&text);
+            return;
+        }
         // A page that was clicked last gets the keys browser shortcuts didn't take.
         if self.page_key(event, true) {
             if matches!(event.logical_key, Key::Named(NamedKey::Escape)) && self.shell.zen {
@@ -893,5 +929,13 @@ impl WindowState {
             }
             _ => {}
         }
+    }
+}
+
+/// Puts text on the system clipboard (logging, not failing, when it's unavailable).
+fn set_clipboard(text: &str) {
+    match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())) {
+        Ok(()) => tracing::debug!(chars = text.chars().count(), "copied to the clipboard"),
+        Err(e) => tracing::warn!(error = %e, "couldn't write the clipboard"),
     }
 }
