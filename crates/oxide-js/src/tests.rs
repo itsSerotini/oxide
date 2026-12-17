@@ -435,3 +435,18 @@ fn encoding_traversal_messaging_and_constructors() {
     assert_eq!(r.eval("msg").unwrap(), "42");
     assert_eq!(errors(&mut r), Vec::<String>::new());
 }
+
+#[test]
+fn runaway_loops_hit_the_iteration_limit_and_later_scripts_still_run() {
+    let mut r = rt("<body><p id=p>before</p></body>");
+    r.set_loop_iteration_limit(10_000);
+    // `try` can't swallow the limit: the loop must end.
+    r.run_script(None, "try { let i = 0; while (true) { i++; } } catch (e) { document.title = 'caught'; }", "loop.js");
+    let errs = errors(&mut r);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("loop.js"), "{}", errs[0]);
+    // Normal loops below the limit, and the next script, are unaffected.
+    r.run_script(None, "let s = 0; for (let i = 0; i < 5000; i++) s += i; document.getElementById('p').textContent = String(s);", "ok.js");
+    assert!(errors(&mut r).is_empty());
+    assert!(body_html(&r).contains("12497500"), "{}", body_html(&r));
+}

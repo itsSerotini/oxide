@@ -63,12 +63,26 @@ pub struct Runtime {
     ctx: Context,
 }
 
+/// Iterations one loop may run before Boa throws an uncatchable `RuntimeLimit` error.
+///
+/// A backstop for runaway scripts: a renderer process that hangs is killed by the
+/// browser's watchdog, but a renderer *thread* (single-process mode) can't be, so the
+/// loop has to end itself. About 268 million iterations take ~20 s in Boa (measured),
+/// far beyond what a real page runs in one loop.
+pub const LOOP_ITERATION_LIMIT: u64 = 1 << 28;
+
 impl Runtime {
+    /// Overrides [`LOOP_ITERATION_LIMIT`] (tests use a small one).
+    pub fn set_loop_iteration_limit(&mut self, limit: u64) {
+        self.ctx.runtime_limits_mut().set_loop_iteration_limit(limit);
+    }
+
     /// Creates the runtime for `doc` at `url`. Only one runtime may live per thread.
     pub fn new(doc: Document, url: Url, viewport: (f32, f32)) -> Self {
         natives::install(doc, url, viewport);
         let mut ctx = Context::default();
         ctx.runtime_limits_mut().set_recursion_limit(4096);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
         natives::register(&mut ctx).expect("registering natives cannot fail");
         if let Err(e) = ctx.eval(Source::from_bytes(PRELUDE)) {
             // A broken prelude is a bug in Oxide, not in the page.
