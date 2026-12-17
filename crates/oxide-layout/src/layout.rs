@@ -1092,7 +1092,7 @@ impl<'t> Ctx<'t, '_> {
         let s = &*b.style;
         let shared = self.pieces(b, items);
         // Copied only if `overflow-wrap` has to split a word.
-        let mut pieces: std::borrow::Cow<'_, Vec<Piece>> = std::borrow::Cow::Borrowed(&*shared);
+        let mut pieces: std::borrow::Cow<'_, [Piece]> = std::borrow::Cow::Borrowed(&shared[..]);
         let strut = FontSpec::from_style(s);
         let strut_a = self.m.baseline(&strut);
         let strut_d = strut.line_height - strut_a;
