@@ -20,6 +20,7 @@ use crate::boxes::{self, BoxKind, InlineItem, LayoutBox, Replaced};
 use crate::display::{self, Background, BgImage, BorderPaint, DisplayList, Fragment, Hit, Item};
 use crate::text::{FontSpec, TextMeasurer};
 
+mod field;
 mod grid;
 
 #[derive(Debug, Clone, Default)]
@@ -497,10 +498,10 @@ impl<'t> Ctx<'t, '_> {
         let replaced_size = match &b.kind {
             BoxKind::Replaced(Replaced::Image { width, height, .. }) => Some((*width, *height)),
             BoxKind::Replaced(Replaced::Check { .. }) => Some((13.0, 13.0)),
-            BoxKind::Replaced(Replaced::Control { text, width, .. }) => {
+            BoxKind::Replaced(Replaced::Control { text, width, rows, .. }) => {
                 let font = FontSpec::from_style(s);
                 let tw = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };
-                Some((tw, font.line_height))
+                Some((tw, font.line_height * (*rows).max(1) as f32))
             }
             _ => None,
         };
@@ -609,45 +610,8 @@ impl<'t> Ctx<'t, '_> {
                         }
                         frag.baseline = Some(rect.bottom() - 2.0);
                     }
-                    Replaced::Control { text, placeholder, .. } => {
-                        let font = FontSpec::from_style(s);
-                        let base = self.m.baseline(&font);
-                        let mut color = s.color;
-                        if *placeholder {
-                            color.a /= 2;
-                        }
-                        let tw = self.m.width(text, &font);
-                        let ty = off.1 + (h - font.line_height) / 2.0;
-                        // The focused field draws a caret and scrolls to keep it visible.
-                        let mut shift = 0.0;
-                        if let Some(caret) = b.node.and_then(|n| self.form.caret_in(n)) {
-                            let prefix: String = if *placeholder { String::new() } else { text.chars().take(caret).collect() };
-                            let cx = self.m.width(&prefix, &font);
-                            shift = (cx - content_w + 1.0).max(0.0);
-                            let mut caret_color = s.color;
-                            caret_color.a = caret_color.a.max(200);
-                            frag.items.push(Item::Rect {
-                                rect: Rect::new((off.0 + cx - shift).round(), ty, 1.0, font.line_height),
-                                color: caret_color,
-                                radius: [0.0; 4],
-                            });
-                        }
-                        if shift > 0.0 || tw > content_w {
-                            clip_content = true;
-                        }
-                        frag.items.push(Item::Text {
-                            x: off.0 - shift,
-                            y: ty,
-                            width: tw.min(content_w),
-                            text: text.clone(),
-                            font,
-                            color,
-                            baseline: base,
-                            decoration: 0,
-                            decoration_color: color,
-                            link: Hit { link: b.link, node: b.node },
-                        });
-                        frag.baseline = Some(off.1 + (h - s.line_height_px()) / 2.0 + base);
+                    Replaced::Control { text, placeholder, rows, .. } => {
+                        clip_content |= self.text_control(b, s, text, *placeholder, *rows > 0, off, content_w, h, &mut frag);
                     }
                     _ => {}
                 }
@@ -2542,5 +2506,36 @@ mod tests {
         let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
         let words: Vec<String> = texts(&d).into_iter().map(|t| t.0).filter(|t| !t.trim().is_empty()).collect();
         assert_eq!(words, ["head", "light-a", "light-b", "fallback-c"]);
+    }
+
+    #[test]
+    fn textareas_wrap_scroll_to_the_caret_and_record_their_geometry() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0;font-size:10px'><textarea id=t rows=2 style='font-size:10px;line-height:10px;padding:0;border:0;width:40px'></textarea></body>",
+        );
+        let t =
+            doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some("t"))).unwrap();
+        let mut form = FormState::default();
+        // 5px characters: 8 fit on a 40px line.
+        form.values.insert(t, "one two three\nfour".into());
+        form.focus = Some(t);
+        form.caret = 18;
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document_with(&doc, &styles, &form, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let field = d.field(t).expect("text fields record their geometry");
+        let starts: Vec<usize> = field.lines.iter().map(|l| l.start).collect();
+        assert_eq!(starts, [0, 8, 14], "wrapped at a space, then at the line break");
+        assert_eq!(field.rect.h, 20.0, "two rows tall");
+        // The caret is on the third line, so the field scrolled one line down.
+        assert_eq!(field.lines[2].y, field.rect.y + 10.0);
+        let shown: Vec<String> = texts(&d).into_iter().map(|t| t.0).collect();
+        assert_eq!(shown, ["three", "four"], "lines scrolled out of view aren't painted");
+        // Clicks map to character boundaries.
+        assert_eq!(d.caret_at(t, field.rect.x + 11.0, field.rect.y + 15.0, &|_| 0.0), Some(16));
+        assert_eq!(
+            d.caret_at(t, field.rect.x + 100.0, field.rect.y - 50.0, &|_| 0.0),
+            Some(8),
+            "above the field: the first line; past its text: the line end"
+        );
     }
 }

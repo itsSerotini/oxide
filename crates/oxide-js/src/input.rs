@@ -75,6 +75,33 @@ fn word_end(chars: &[char], mut i: usize) -> usize {
     i
 }
 
+/// Caret movement in a multi-line value: `Home`/`End` go to the ends of the caret's
+/// line, `ArrowUp`/`ArrowDown` to the same column of the line above or below (the text's
+/// own lines; the renderer doesn't know where the field wraps them).
+fn line_move(chars: &[char], c: usize, key: &str) -> usize {
+    let line_start = |i: usize| chars[..i].iter().rposition(|&ch| ch == '\n').map_or(0, |p| p + 1);
+    let line_end = |i: usize| chars[i..].iter().position(|&ch| ch == '\n').map_or(chars.len(), |p| i + p);
+    let start = line_start(c);
+    let col = c - start;
+    match key {
+        "Home" => start,
+        "End" => line_end(c),
+        "ArrowUp" if start == 0 => 0,
+        "ArrowUp" => {
+            let prev = line_start(start - 1);
+            (prev + col).min(start - 1)
+        }
+        _ => {
+            let end = line_end(c);
+            if end == chars.len() {
+                return chars.len();
+            }
+            let next_end = line_end(end + 1);
+            (end + 1 + col).min(next_end)
+        }
+    }
+}
+
 impl Runtime {
     /// Calls a prelude entry point and returns its result.
     fn call_value(&mut self, name: &str, args: &[JsValue]) -> JsValue {
@@ -286,6 +313,8 @@ impl Runtime {
                         "ArrowLeft" => c.saturating_sub(1),
                         "ArrowRight" if word => word_end(&chars, c),
                         "ArrowRight" => (c + 1).min(chars.len()),
+                        // Textareas move within and between lines.
+                        key if textarea && !k.mods.ctrl => line_move(&chars, c, key),
                         "Home" | "ArrowUp" => 0,
                         _ => chars.len(),
                     };

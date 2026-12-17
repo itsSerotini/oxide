@@ -152,6 +152,8 @@ pub enum Item {
     Placeholder {
         rect: Rect,
     },
+    /// Where a text field's characters are (not painted: for caret placement).
+    Field(Box<TextField>),
 }
 
 impl Item {
@@ -164,7 +166,59 @@ impl Item {
             Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Placeholder { rect } | Item::Image { rect, .. } => {
                 *rect = rect.translate(dx, dy)
             }
+            Item::Field(f) => f.translate(dx, dy),
         }
+    }
+}
+
+/// One visual line of a text field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldLine {
+    /// Where the line's first character starts (after the field's scrolling).
+    pub x: f32,
+    pub y: f32,
+    pub height: f32,
+    /// Index (in chars) of the line's first character in the field's value.
+    pub start: usize,
+    /// Each character boundary's offset from `x` (one more entry than characters).
+    pub xs: Vec<f32>,
+}
+
+/// A text field's character geometry, so a click can place the caret and the UI can
+/// find the caret (for IME). Page coordinates, unscrolled by scroll containers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextField {
+    pub node: NodeId,
+    /// The field's content box (its visible text area).
+    pub rect: Rect,
+    pub lines: Vec<FieldLine>,
+    /// The scroll container it's inside, if any.
+    pub scroller: Option<usize>,
+}
+
+impl TextField {
+    fn translate(&mut self, dx: f32, dy: f32) {
+        self.rect = self.rect.translate(dx, dy);
+        for l in &mut self.lines {
+            l.x += dx;
+            l.y += dy;
+        }
+    }
+
+    /// The character boundary nearest to page point (x, y): lines by y (clamped to the
+    /// first and last), then the boundary by x.
+    pub fn caret_at(&self, x: f32, y: f32) -> usize {
+        let Some(line) = self.lines.iter().find(|l| y < l.y + l.height).or(self.lines.last()) else { return 0 };
+        let i =
+            line.xs.iter().enumerate().min_by(|a, b| (line.x + a.1 - x).abs().total_cmp(&(line.x + b.1 - x).abs())).map_or(0, |(i, _)| i);
+        line.start + i
+    }
+
+    /// Where the caret before character `caret` is drawn: (x, top, height).
+    pub fn caret_rect(&self, caret: usize) -> Option<Rect> {
+        let line = self.lines.iter().rev().find(|l| l.start <= caret)?;
+        let x = line.xs.get(caret - line.start).or(line.xs.last())?;
+        Some(Rect::new(line.x + x, line.y, 1.0, line.height))
     }
 }
 
@@ -307,6 +361,8 @@ pub struct DisplayList {
     pub height: f32,
     /// The canvas background (propagated from the root or body element).
     pub background: Option<Rgba>,
+    /// Text fields' character geometry.
+    pub fields: Vec<TextField>,
 }
 
 /// A scroll container: its clip (padding box, page coordinates, unscrolled), how far its
@@ -369,6 +425,18 @@ impl DisplayList {
             let dy = self.scroll_offset(sc, offset);
             (r.translate(0.0, -dy).contains(x, y) && self.inside(sc, x, y, offset)).then_some(*n)
         })
+    }
+
+    /// The caret a click at page point (x, y) puts in text field `node`, with scroll
+    /// containers scrolled by `offset`.
+    pub fn caret_at(&self, node: NodeId, x: f32, y: f32, offset: &dyn Fn(&Scroller) -> f32) -> Option<usize> {
+        let f = self.fields.iter().rev().find(|f| f.node == node)?;
+        Some(f.caret_at(x, y + self.scroll_offset(f.scroller, offset)))
+    }
+
+    /// A text field's geometry.
+    pub fn field(&self, node: NodeId) -> Option<&TextField> {
+        self.fields.iter().rev().find(|f| f.node == node)
     }
 
     /// The innermost scroll container under a page point, then its ancestors.
@@ -607,6 +675,12 @@ impl Flattener {
             Item::Border { rect, paint } => self.out.items.push(PaintItem::Border { rect: rect.translate(x, y), paint: paint.clone() }),
             Item::Placeholder { rect } => self.out.items.push(PaintItem::Placeholder { rect: rect.translate(x, y) }),
             Item::Image { rect, node } => self.out.items.push(PaintItem::Image { rect: rect.translate(x, y), node: *node }),
+            Item::Field(f) => {
+                let mut f = (**f).clone();
+                f.translate(x, y);
+                f.scroller = self.scroll_stack.last().copied();
+                self.out.fields.push(f);
+            }
         }
     }
 

@@ -13,8 +13,9 @@ pub enum Replaced {
     /// `<img>`, `<video>`, `<canvas>`, `<iframe>`…. With `by_node`, the browser paints the
     /// element's content (an image, a frame); the others are placeholders.
     Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, by_node: bool },
-    /// Form controls showing a line of text.
-    Control { text: String, placeholder: bool, width: f32 },
+    /// Form controls showing text: buttons, selects and text fields. `rows` is a
+    /// `<textarea>`'s visible line count (0 for single-line controls).
+    Control { text: String, placeholder: bool, width: f32, rows: u32 },
     /// A checkbox or radio button (13×13), drawn natively.
     Check { checked: bool, radio: bool },
 }
@@ -222,18 +223,20 @@ impl<'a> Builder<'a> {
                         text: e.attr("value").unwrap_or(if ty == "reset" { "Reset" } else { "Submit" }).to_string(),
                         placeholder: false,
                         width: 0.0,
+                        rows: 0,
                     },
                     _ => {
                         let (text, placeholder) = self.field_text(n);
                         let cols = e.attr("size").and_then(|s| s.parse::<f32>().ok()).unwrap_or(20.0);
-                        Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55 }
+                        Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: 0 }
                     }
                 }
             }
             "textarea" => {
                 let cols = e.attr("cols").and_then(|s| s.parse::<f32>().ok()).unwrap_or(20.0);
                 let (text, placeholder) = self.field_text(n);
-                Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55 }
+                let rows = e.attr("rows").and_then(|s| s.trim().parse::<u32>().ok()).filter(|r| *r > 0).unwrap_or(2);
+                Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: rows.min(1000) }
             }
             "select" => {
                 let first = self
@@ -242,7 +245,7 @@ impl<'a> Builder<'a> {
                     .find(|&c| self.doc.element(c).is_some_and(|o| &*o.name == "option"))
                     .map(|o| self.doc.text_content(o).trim().to_string())
                     .unwrap_or_default();
-                Replaced::Control { text: first, placeholder: false, width: 0.0 }
+                Replaced::Control { text: first, placeholder: false, width: 0.0, rows: 0 }
             }
             _ => return None,
         })
@@ -258,8 +261,8 @@ impl<'a> Builder<'a> {
         if oxide_html::form::is_password(self.doc, n) {
             return (oxide_html::form::mask(&value), false);
         }
-        // Single-line rendering for now: textarea line breaks become spaces.
-        (value.replace(['\n', '\r'], " "), false)
+        // Textareas keep their line breaks; single-line fields can't contain any.
+        (value.replace('\r', ""), false)
     }
 
     fn children(&self, n: NodeId, style: &Arc<ComputedStyle>, link: Option<NodeId>) -> Vec<Child> {

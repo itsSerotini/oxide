@@ -1,0 +1,188 @@
+//! Text controls: the value (or placeholder) of an `<input>` or `<textarea>`, laid out
+//! inside the control's content box.
+//!
+//! - Single-line fields keep one line and scroll horizontally to keep the caret visible.
+//! - Textareas break at their line breaks and wrap at the box width (at spaces, or
+//!   anywhere in a word too long for a line), and scroll vertically to the caret.
+//!
+//! The focused field draws its caret. Every text field records its character geometry
+//! ([`TextField`]), which the browser uses to put the caret where the user clicks.
+
+use std::collections::HashMap;
+
+use oxide_css::style::ComputedStyle;
+
+use super::Ctx;
+use crate::boxes::LayoutBox;
+use crate::display::{FieldLine, Fragment, Hit, Item, TextField};
+use crate::{FontSpec, Rect};
+
+/// A line of a text control: its first char's index and its text.
+type Line = (usize, String);
+
+/// Breaks `text` into lines no wider than `width`: at line breaks, then greedily at
+/// spaces (trailing spaces stay on their line), and inside words that don't fit alone.
+pub(crate) fn wrap_lines(text: &str, width: f32, measure: &mut dyn FnMut(&str) -> f32) -> Vec<Line> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for para in text.split('\n') {
+        let chars: Vec<char> = para.chars().collect();
+        let mut line_start = 0usize;
+        let mut i = 0usize;
+        let mut last_break: Option<usize> = None;
+        while i < chars.len() {
+            let candidate: String = chars[line_start..=i].iter().collect();
+            if chars[i] != ' ' && measure(&candidate) > width && i > line_start {
+                let end = match last_break {
+                    Some(b) if b > line_start => b,
+                    _ => i, // a word longer than the line: break inside it
+                };
+                out.push((start + line_start, chars[line_start..end].iter().collect()));
+                line_start = end;
+                last_break = None;
+                continue;
+            }
+            if chars[i] == ' ' {
+                last_break = Some(i + 1);
+            }
+            i += 1;
+        }
+        out.push((start + line_start, chars[line_start..].iter().collect()));
+        start += chars.len() + 1;
+    }
+    out
+}
+
+impl Ctx<'_, '_> {
+    /// Lays out a text control's text into `frag` at `origin` (the content box, `w`×`h`).
+    /// Returns whether the content overflows (and needs clipping).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn text_control(
+        &mut self,
+        b: &LayoutBox,
+        s: &ComputedStyle,
+        text: &str,
+        placeholder: bool,
+        multiline: bool,
+        origin: (f32, f32),
+        w: f32,
+        h: f32,
+        frag: &mut Fragment,
+    ) -> bool {
+        let font = FontSpec::from_style(s);
+        let lh = font.line_height;
+        let base = self.m.baseline(&font);
+        let mut color = s.color;
+        if placeholder {
+            color.a /= 2;
+        }
+        let field = b.node.filter(|&n| oxide_html::form::is_text_field(self.doc, n));
+        let mut widths: HashMap<char, f32> = HashMap::new();
+        let m = &mut *self.m;
+        let mut char_w = |c: char| *widths.entry(c).or_insert_with(|| m.width(c.encode_utf8(&mut [0; 4]), &font));
+        let lines: Vec<Line> =
+            if multiline { wrap_lines(text, w, &mut |t: &str| t.chars().map(&mut char_w).sum()) } else { vec![(0, text.to_string())] };
+        // Character boundaries of each line (a sum of character widths: close to the
+        // shaped run, and the same numbers the caret and clicks use).
+        let xs: Vec<Vec<f32>> = lines
+            .iter()
+            .map(|(_, t)| {
+                let mut acc = 0.0;
+                std::iter::once(0.0)
+                    .chain(t.chars().map(|c| {
+                        acc += char_w(c);
+                        acc
+                    }))
+                    .collect()
+            })
+            .collect();
+
+        // The caret (focused field only) and the scroll that keeps it in view.
+        let caret = field.and_then(|n| self.form.caret_in(n)).map(|c| if placeholder { 0 } else { c });
+        let caret_pos = caret.map(|c| {
+            let li = lines.iter().rposition(|(start, _)| *start <= c).unwrap_or(0);
+            let col = (c - lines[li].0).min(xs[li].len() - 1);
+            (li, xs[li][col])
+        });
+        let (mut shift_x, mut shift_y) = (0.0f32, 0.0f32);
+        if let Some((li, cx)) = caret_pos {
+            if multiline {
+                shift_y = ((li + 1) as f32 * lh - h).max(0.0);
+            } else {
+                shift_x = (cx - w + 1.0).max(0.0);
+            }
+        }
+        // Single-line text is centred vertically; textareas start at the top.
+        let top = if multiline { origin.1 - shift_y } else { origin.1 + (h - lh) / 2.0 };
+        let left = origin.0 - shift_x;
+        let mut overflow = shift_x > 0.0 || shift_y > 0.0;
+
+        for (i, (_, t)) in lines.iter().enumerate() {
+            let y = top + i as f32 * lh;
+            let tw = *xs[i].last().unwrap_or(&0.0);
+            overflow |= tw > w || y + lh > origin.1 + h + 0.5;
+            if t.is_empty() || y + lh <= origin.1 || y >= origin.1 + h {
+                continue;
+            }
+            frag.items.push(Item::Text {
+                x: left,
+                y,
+                width: tw.min(w),
+                text: t.clone(),
+                font: font.clone(),
+                color,
+                baseline: base,
+                decoration: 0,
+                decoration_color: color,
+                link: Hit { link: b.link, node: b.node },
+            });
+        }
+        if let Some((li, cx)) = caret_pos {
+            let mut caret_color = s.color;
+            caret_color.a = caret_color.a.max(200);
+            frag.items.push(Item::Rect {
+                rect: Rect::new((left + cx).round(), top + li as f32 * lh, 1.0, lh),
+                color: caret_color,
+                radius: [0.0; 4],
+            });
+        }
+        if let Some(node) = field {
+            let lines = if placeholder { vec![(0, String::new())] } else { lines };
+            let field_lines = lines
+                .iter()
+                .enumerate()
+                .map(|(i, (start, _))| FieldLine {
+                    x: left,
+                    y: top + i as f32 * lh,
+                    height: lh,
+                    start: *start,
+                    xs: if placeholder { vec![0.0] } else { xs[i].clone() },
+                })
+                .collect();
+            frag.items.push(Item::Field(Box::new(TextField {
+                node,
+                rect: Rect::new(origin.0, origin.1, w, h),
+                lines: field_lines,
+                scroller: None,
+            })));
+        }
+        frag.baseline = Some(if multiline { origin.1 + base } else { origin.1 + (h - s.line_height_px()) / 2.0 + base });
+        overflow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_lines;
+
+    #[test]
+    fn lines_break_at_newlines_spaces_and_inside_long_words() {
+        // Every character is 1 unit wide.
+        let mut m = |t: &str| t.chars().count() as f32;
+        let lines = wrap_lines("one two three\n\nabcdefghij", 8.0, &mut m);
+        assert_eq!(
+            lines,
+            vec![(0, "one two ".to_string()), (8, "three".into()), (14, "".into()), (15, "abcdefgh".into()), (23, "ij".into())]
+        );
+    }
+}

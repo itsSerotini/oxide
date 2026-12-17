@@ -734,3 +734,28 @@ fn events_from_shadow_trees_are_retargeted_to_the_host() {
     // Uncomposed events stay inside; composed ones reach the document as the host.
     assert_eq!(r.eval("seen.join(' ')").unwrap(), "button:b root:b doc:host:7");
 }
+
+#[test]
+fn textareas_edit_and_move_by_line() {
+    let mut r = rt("<body><textarea id=t>first line\nab\nthird</textarea></body>");
+    let t = find(&r, "t");
+    r.dispatch_click(t);
+    let caret = |r: &Runtime| r.form_state().caret;
+    assert_eq!(caret(&r), 19, "focus puts the caret at the end");
+    r.key_down(&key("Home"));
+    assert_eq!(caret(&r), 14, "Home: start of the last line");
+    r.key_down(&key("ArrowRight"));
+    r.key_down(&key("ArrowRight"));
+    r.key_down(&key("ArrowRight"));
+    r.key_down(&key("ArrowUp"));
+    assert_eq!(caret(&r), 13, "up: same column, clamped to the shorter line");
+    r.key_down(&key("ArrowUp"));
+    assert_eq!(caret(&r), 2);
+    r.key_down(&key("End"));
+    assert_eq!(caret(&r), 10);
+    r.key_down(&key("Enter"));
+    type_text(&mut r, "new");
+    assert_eq!(r.eval("document.getElementById('t').value").unwrap(), "first line\nnew\nab\nthird");
+    r.key_down(&key("ArrowDown"));
+    assert_eq!(caret(&r), 17, "down: same column of the next line, clamped");
+}
