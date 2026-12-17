@@ -24,6 +24,16 @@ pub trait Link: Send + Sync {
     fn send(&self, msg: FromPage);
     /// `document.cookie` (synchronous: blocks until the browser answers).
     fn get_cookie(&self, url: &Url) -> String;
+    /// A module for `import()` (synchronous: blocks until the browser answers).
+    fn load_module(&self, url: &Url) -> Result<String, String>;
+}
+
+struct ModuleBridge(Arc<dyn Link>);
+
+impl oxide_js::ModuleFetcher for ModuleBridge {
+    fn fetch_module(&self, url: &Url) -> Result<String, String> {
+        self.0.load_module(url)
+    }
 }
 
 struct CookieBridge(Arc<dyn Link>);
@@ -43,8 +53,11 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     let start = Instant::now();
     let mut rt = Runtime::new((*init.document).clone(), init.url.clone(), init.viewport);
     rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));
+    rt.set_module_fetcher(Arc::new(ModuleBridge(link.clone())));
 
-    for s in init.scripts.iter() {
+    // Classic scripts in document order, then module scripts (deferred, also in
+    // document order once their imports have loaded).
+    for s in init.scripts.iter().filter(|s| !s.module) {
         rt.mark_script(s.node);
         match &s.source {
             Ok(src) => rt.run_script(Some(s.node), src, &s.name),
@@ -52,11 +65,26 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
         }
         service(&mut rt, &*link);
     }
-    rt.lifecycle("interactive");
-    rt.lifecycle("complete");
+    for s in init.scripts.iter().filter(|s| s.module) {
+        rt.run_module(Some(s.node), s.external.then_some(s.name.as_str()), s.source.clone());
+        service(&mut rt, &*link);
+    }
+    // `DOMContentLoaded` waits for module scripts, whose imports arrive in the loop.
+    let mut loaded = false;
+    let finish_loading = |rt: &mut Runtime, loaded: &mut bool| {
+        if *loaded || rt.modules_pending() {
+            return;
+        }
+        *loaded = true;
+        rt.lifecycle("interactive");
+        rt.lifecycle("complete");
+        service(rt, &*link);
+        publish(rt, &*link);
+        link.send(FromPage::ScriptsRan { count: init.scripts.len(), ms: start.elapsed().as_millis() as u64 });
+    };
+    finish_loading(&mut rt, &mut loaded);
     service(&mut rt, &*link);
     publish(&mut rt, &*link);
-    link.send(FromPage::ScriptsRan { count: init.scripts.len(), ms: start.elapsed().as_millis() as u64 });
 
     loop {
         let msg = match rt.next_deadline() {
@@ -88,6 +116,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
         }
         rt.run_timers(Instant::now());
         service(&mut rt, &*link);
+        finish_loading(&mut rt, &mut loaded);
         publish(&mut rt, &*link);
     }
 }
@@ -120,6 +149,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::Resize(w, h) => rt.set_viewport(w, h),
         HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
+        HostMsg::ModuleLoaded(url, r) => rt.module_loaded(&url, r),
         // Answered in `run_page`, which owns the link.
         HostMsg::Layout { boxes, width, height } => rt.set_layout(boxes, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
@@ -142,6 +172,7 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
                 FromPage::Fetch { id, request: FetchRequest { url, method, body, headers, mode, credentials } }
             }
             HostRequest::LoadScript { node, url } => FromPage::LoadScript { node, url },
+            HostRequest::LoadModule { url } => FromPage::LoadModule { url },
             HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
         });
     }
@@ -165,6 +196,7 @@ fn publish(rt: &mut Runtime, link: &dyn Link) {
 struct StdioLink {
     out: std::sync::Mutex<std::io::Stdout>,
     cookies: std::sync::Mutex<Receiver<String>>,
+    modules: std::sync::Mutex<Receiver<(Url, Result<String, String>)>>,
 }
 
 impl Link for StdioLink {
@@ -181,6 +213,20 @@ impl Link for StdioLink {
         let rx = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
         rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
     }
+
+    fn load_module(&self, url: &Url) -> Result<String, String> {
+        self.send(FromPage::LoadModuleSync(url.clone()));
+        let rx = self.modules.lock().unwrap_or_else(|e| e.into_inner());
+        // Skip late answers to earlier requests that timed out.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok((u, r)) if &u == url => return r,
+                Ok(_) => continue,
+                Err(_) => return Err("timed out".into()),
+            }
+        }
+    }
 }
 
 /// Entry point of `oxide --renderer`: sandbox, read the page, run it.
@@ -194,13 +240,18 @@ pub fn main() -> i32 {
     };
     let (host_tx, host_rx) = channel::<HostMsg>();
     let (cookie_tx, cookie_rx) = channel::<String>();
-    let link = Arc::new(StdioLink { out: std::sync::Mutex::new(std::io::stdout()), cookies: std::sync::Mutex::new(cookie_rx) });
+    let (module_tx, module_rx) = channel::<(Url, Result<String, String>)>();
+    let link = Arc::new(StdioLink {
+        out: std::sync::Mutex::new(std::io::stdout()),
+        cookies: std::sync::Mutex::new(cookie_rx),
+        modules: std::sync::Mutex::new(module_rx),
+    });
     link.send(FromPage::Ready(report));
     drop(stdin);
     // stdin → page loop. When the browser closes the pipe, the loop ends.
     std::thread::Builder::new()
         .name("oxide-renderer-in".into())
-        .spawn(move || pump_stdin(host_tx, cookie_tx))
+        .spawn(move || pump_stdin(host_tx, cookie_tx, module_tx))
         .expect("spawning the input thread");
     // Run the page on a thread with a large stack (deeply recursive scripts).
     let page = std::thread::Builder::new()
@@ -212,12 +263,13 @@ pub fn main() -> i32 {
     0
 }
 
-fn pump_stdin(host: Sender<HostMsg>, cookies: Sender<String>) {
+fn pump_stdin(host: Sender<HostMsg>, cookies: Sender<String>, modules: Sender<(Url, Result<String, String>)>) {
     let mut stdin = std::io::stdin().lock();
     while let Ok(Some(msg)) = read_frame::<ToPage>(&mut stdin) {
         let ok = match msg {
             ToPage::Host(m) => host.send(m).is_ok(),
             ToPage::Cookie(c) => cookies.send(c).is_ok(),
+            ToPage::Module(u, m) => modules.send((u, m)).is_ok(),
             ToPage::Init(_) => true,
         };
         if !ok {

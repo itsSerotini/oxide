@@ -280,3 +280,36 @@ fn pages_see_layout_geometry_and_can_scroll_the_window() {
         _ => None,
     });
 }
+
+#[test]
+fn module_scripts_run_before_dom_content_loaded() {
+    let (mut loader, _tab, _page) = load(
+        "<title>t</title>
+         <script>window.log = []; document.addEventListener('DOMContentLoaded', () => { log.push('dcl'); document.title = log.join(); });</script>
+         <script type=module>
+           import { v } from 'data:text/javascript,export const v = 7';
+           log.push('inline' + v);
+         </script>
+         <script type=module src=\"data:text/javascript,log.push('external')\"></script>
+         <script nomodule>log.push('nomodule')</script>
+         <script>log.push('classic')</script>",
+    );
+    let snap = wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. } if page.title.as_deref() != Some("t") => Some(page.clone()),
+        _ => None,
+    });
+    assert_eq!(snap.title.as_deref(), Some("classic,inline7,external,dcl"));
+}
+
+#[test]
+fn dynamic_import_loads_through_the_broker() {
+    let (mut loader, _tab, _page) = load(
+        "<title>t</title>
+         <script>import('data:text/javascript,export default 9').then(m => { document.title = 'got' + m.default; });</script>",
+    );
+    let snap = wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. } if page.title.as_deref() != Some("t") => Some(page.clone()),
+        _ => None,
+    });
+    assert_eq!(snap.title.as_deref(), Some("got9"));
+}

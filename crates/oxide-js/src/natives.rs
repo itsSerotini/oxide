@@ -31,6 +31,8 @@ pub enum HostRequest {
     Fetch { id: u32, url: String, method: String, body: Option<Vec<u8>>, headers: Vec<(String, String)>, mode: String, credentials: String },
     /// A `<script src>` was inserted: answer with [`crate::Runtime::run_loaded_script`].
     LoadScript { node: NodeId, url: String },
+    /// A module a module graph imports: answer with [`crate::Runtime::module_loaded`].
+    LoadModule { url: String },
     /// `scrollTo` / `scrollIntoView`: scroll the page so its top-left is at this page
     /// position (CSS px).
     Scroll { x: f32, y: f32 },
@@ -86,6 +88,9 @@ pub(crate) struct State {
     start: Instant,
     /// Script elements already executed or requested (so re-insertion doesn't rerun).
     started_scripts: std::collections::HashSet<NodeId>,
+    /// Inserted scripts the runtime starts at its next checkpoint (inline classic
+    /// scripts and every module script).
+    pub inserted_scripts: Vec<InsertedScript>,
     /// Hover/active/focus state for `:hover` etc. (`estate.focus` mirrors `form.focus`).
     pub estate: ElementState,
     /// Typed values, focus and caret.
@@ -125,6 +130,7 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             next_fetch: 1,
             start: Instant::now(),
             started_scripts: Default::default(),
+            inserted_scripts: Vec::new(),
             estate: ElementState::default(),
             form: FormState::default(),
             focus_value: None,
@@ -459,7 +465,7 @@ fn set_inner_html(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         trace(st, "setInnerHTML", id);
         replace_children(st, id, |st| st.doc.set_inner_html(id, &html));
         st.dirty = true;
-        queue_scripts(st, id);
+        queue_scripts(st, id, true);
     });
     Ok(JsValue::undefined())
 }
@@ -503,15 +509,36 @@ fn insert_before(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValu
             }
             let (prev, next) = (st.doc.node(child).prev_sibling, st.doc.node(child).next_sibling);
             record_children(st, parent, vec![child], Vec::new(), prev, next);
-            queue_scripts(st, child);
+            queue_scripts(st, child, false);
         }
         ok
     });
     Ok(JsValue::from(ok))
 }
 
-/// Dynamically inserted `<script src>` elements load once they're connected.
-fn queue_scripts(st: &mut State, root: NodeId) {
+/// A script element inserted into the document, for the runtime to start.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum InsertedScript {
+    /// An inline classic script: runs at the runtime's next checkpoint.
+    Classic { node: NodeId, source: String },
+    /// `<script type=module>`, external (`url`) or inline.
+    Module { node: NodeId, url: Option<String>, source: String },
+}
+
+/// Starts scripts once they're connected: `<script src>` loads through the host, and
+/// inline classic and all module scripts are queued for the runtime. Scripts created
+/// by `innerHTML` (`by_parser`) don't run inline, as in browsers.
+fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool) {
+    if by_parser {
+        // Parsed inline scripts never run, even if moved into the page later (this
+        // also covers `DOMParser` documents, which are parsed detached).
+        let parsed: Vec<NodeId> = st
+            .doc
+            .descendants(root)
+            .filter(|&n| st.doc.element(n).is_some_and(|e| &*e.name == "script" && e.attr("src").is_none()))
+            .collect();
+        st.started_scripts.extend(parsed);
+    }
     if !st.doc.is_connected(root) {
         return;
     }
@@ -521,12 +548,29 @@ fn queue_scripts(st: &mut State, root: NodeId) {
         if &*e.name != "script" {
             continue;
         }
-        let Some(src) = e.attr("src").map(str::to_string) else { continue };
-        if !crate::is_classic_script(e.attr("type")) || !st.started_scripts.insert(n) {
+        let ty = e.attr("type").map(|t| t.trim().to_ascii_lowercase());
+        let module = ty.as_deref() == Some("module");
+        if !module && (!crate::is_classic_script(ty.as_deref()) || e.attr("nomodule").is_some()) {
             continue;
         }
-        if let Ok(u) = st.url.join(src.trim()) {
-            st.requests.push(HostRequest::LoadScript { node: n, url: u.to_string() });
+        let src = e.attr("src").map(|s| s.trim().to_string());
+        if (src.is_none() && by_parser) || !st.started_scripts.insert(n) {
+            continue;
+        }
+        let url = src.as_deref().and_then(|s| st.url.join(s).ok()).map(|u| u.to_string());
+        match (module, url) {
+            (true, url) => {
+                let source = if url.is_none() { st.doc.text_content(n) } else { String::new() };
+                st.inserted_scripts.push(InsertedScript::Module { node: n, url, source });
+            }
+            (false, Some(url)) => st.requests.push(HostRequest::LoadScript { node: n, url }),
+            (false, None) if src.is_none() => {
+                let source = st.doc.text_content(n);
+                if !source.trim().is_empty() {
+                    st.inserted_scripts.push(InsertedScript::Classic { node: n, source });
+                }
+            }
+            (false, None) => {}
         }
     }
 }

@@ -12,8 +12,11 @@
 //! A runtime is tied to its thread (Boa contexts are `!Send`), one per tab.
 
 mod input;
+mod modules;
 mod natives;
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Instant;
 
 use boa_engine::{Context, JsString, JsValue, Source, js_string};
@@ -21,6 +24,7 @@ use oxide_html::{Document, NodeId};
 use url::Url;
 
 pub use input::{KeyInput, Modifiers};
+pub use modules::ModuleFetcher;
 pub use natives::{CookieStore, HostRequest, LogLevel};
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -44,7 +48,6 @@ pub fn is_classic_script(ty: Option<&str>) -> bool {
                 | "application/ecmascript"
                 | "application/x-javascript"
                 | "text/jscript"
-                | "module"
         ),
     }
 }
@@ -61,6 +64,9 @@ pub struct FetchResponse {
 
 pub struct Runtime {
     ctx: Context,
+    modules: Rc<modules::Modules>,
+    /// Inside the script checkpoint (inserted scripts don't start re-entrantly).
+    in_checkpoint: Cell<bool>,
 }
 
 /// Iterations one loop may run before Boa throws an uncatchable `RuntimeLimit` error.
@@ -80,7 +86,8 @@ impl Runtime {
     /// Creates the runtime for `doc` at `url`. Only one runtime may live per thread.
     pub fn new(doc: Document, url: Url, viewport: (f32, f32)) -> Self {
         natives::install(doc, url, viewport);
-        let mut ctx = Context::default();
+        let modules = Rc::new(modules::Modules::default());
+        let mut ctx = Context::builder().module_loader(modules.clone()).build().expect("building a context cannot fail");
         ctx.runtime_limits_mut().set_recursion_limit(4096);
         ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
         natives::register(&mut ctx).expect("registering natives cannot fail");
@@ -89,7 +96,7 @@ impl Runtime {
             panic!("prelude failed: {e}");
         }
         let _ = ctx.run_jobs();
-        Self { ctx }
+        Self { ctx, modules, in_checkpoint: Cell::new(false) }
     }
 
     fn call_global(&mut self, name: &str, args: &[JsValue]) {
@@ -112,6 +119,11 @@ impl Runtime {
     /// Microtask checkpoint: promise jobs, then MutationObserver delivery (which can
     /// queue more of both; bounded so a self-triggering observer can't hang the page).
     pub(crate) fn run_jobs(&mut self) {
+        self.deliver_jobs();
+        self.start_inserted_scripts();
+    }
+
+    fn deliver_jobs(&mut self) {
         for _ in 0..16 {
             if let Err(e) = self.ctx.run_jobs() {
                 self.report(&format!("Uncaught (in promise) {e}"));
@@ -225,6 +237,104 @@ impl Runtime {
                 self.fire(node, "error");
             }
         }
+    }
+
+    /// Starts a parser-inserted `<script type=module>`: external ones (`url`) with the
+    /// source fetched with the page, inline ones with `url` `None`. Parser-inserted
+    /// modules run in document order; [`Runtime::modules_pending`] says whether some
+    /// still wait for their imports (`DOMContentLoaded` waits for them).
+    pub fn run_module(&mut self, node: Option<NodeId>, url: Option<&str>, source: Result<String, String>) {
+        if let Some(n) = node {
+            natives::with(|st| st.mark_script_started(n));
+        }
+        match url {
+            Some(u) => self.modules.add_external(node, u, Some(source), true, &mut self.ctx),
+            None => self.modules.add_inline(node, source.as_deref().unwrap_or_default(), true, &mut self.ctx),
+        }
+        self.drive_modules();
+    }
+
+    /// The host's answer to a [`HostRequest::LoadModule`].
+    pub fn module_loaded(&mut self, url: &str, source: Result<String, String>) {
+        self.modules.arrived(url, source, &mut self.ctx);
+        self.drive_modules();
+    }
+
+    /// Whether parser-inserted module scripts are still waiting for their imports.
+    pub fn modules_pending(&self) -> bool {
+        self.modules.ordered_pending()
+    }
+
+    /// Fetches modules for `import()` synchronously (provided by the host).
+    pub fn set_module_fetcher(&mut self, f: std::sync::Arc<dyn ModuleFetcher>) {
+        self.modules.set_fetcher(f);
+    }
+
+    /// Loads waiting module graphs, then evaluates the roots that are ready.
+    fn drive_modules(&mut self) {
+        for done in self.modules.drive(&mut self.ctx) {
+            let ok = match done.result {
+                Ok(module) => {
+                    let evaluated = module.link(&mut self.ctx).and_then(|()| module.evaluate(&mut self.ctx));
+                    match evaluated {
+                        Ok(p) => {
+                            self.run_jobs();
+                            if let boa_engine::builtins::promise::PromiseState::Rejected(e) = p.state() {
+                                let msg = format!("Uncaught {}", e.display());
+                                self.report(&msg);
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            self.report(&format!("Uncaught {e}"));
+                            false
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.report(&e);
+                    false
+                }
+            };
+            if let (Some(n), true) = (done.node, done.events) {
+                self.fire(n, if ok { "load" } else { "error" });
+            }
+        }
+        self.run_jobs();
+    }
+
+    /// Starts scripts the page inserted since the last checkpoint.
+    fn start_inserted_scripts(&mut self) {
+        if self.in_checkpoint.replace(true) {
+            return;
+        }
+        let mut modules = false;
+        // Bounded: a script that keeps inserting scripts can't hang the page here.
+        for _ in 0..64 {
+            let batch = natives::with(|st| std::mem::take(&mut st.inserted_scripts));
+            if batch.is_empty() {
+                break;
+            }
+            for s in batch {
+                match s {
+                    natives::InsertedScript::Classic { node, source } => {
+                        self.run_script(Some(node), &source, "inline");
+                    }
+                    natives::InsertedScript::Module { node, url: Some(url), .. } => {
+                        self.modules.add_external(Some(node), &url, None, false, &mut self.ctx);
+                        modules = true;
+                    }
+                    natives::InsertedScript::Module { node, url: None, source } => {
+                        self.modules.add_inline(Some(node), &source, false, &mut self.ctx);
+                        modules = true;
+                    }
+                }
+            }
+        }
+        if modules {
+            self.drive_modules();
+        }
+        self.in_checkpoint.set(false);
     }
 
     pub fn take_requests(&mut self) -> Vec<HostRequest> {

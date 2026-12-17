@@ -39,6 +39,8 @@ pub enum HostMsg {
     Resize(f32, f32),
     FetchDone(u32, Result<FetchResponse, String>),
     ScriptLoaded(NodeId, String, Result<String, String>),
+    /// The answer to [`FromPage::LoadModule`]: a module's URL and source.
+    ModuleLoaded(String, Result<String, String>),
     /// Liveness probe from the broker's watchdog. The page loop answers with
     /// [`FromPage::Pong`] between tasks, so a script stuck in a loop never answers.
     Ping(u64),
@@ -72,6 +74,8 @@ pub enum ToPage {
     Host(HostMsg),
     /// The answer to [`FromPage::GetCookie`].
     Cookie(String),
+    /// The answer to [`FromPage::LoadModuleSync`].
+    Module(Url, Result<String, String>),
 }
 
 /// A script's `fetch()`, as the browser's network side needs it.
@@ -119,6 +123,13 @@ pub enum FromPage {
         node: NodeId,
         url: String,
     },
+    /// A module a `<script type=module>` graph imports: answered with
+    /// [`HostMsg::ModuleLoaded`].
+    LoadModule {
+        url: String,
+    },
+    /// A module `import()` needs now: the renderer blocks until [`ToPage::Module`].
+    LoadModuleSync(Url),
     /// `document.cookie` read: the browser answers with [`ToPage::Cookie`].
     GetCookie(Url),
     SetCookie(Url, String),

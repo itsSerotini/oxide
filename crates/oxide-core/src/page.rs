@@ -71,11 +71,15 @@ pub struct PageScript {
     /// URL for external scripts, `inline` otherwise (for error messages).
     pub name: String,
     pub source: Result<String, String>,
+    /// `<script type=module>`: runs as a module, after the classic scripts.
+    pub module: bool,
+    /// An external script (`name` is its URL).
+    pub external: bool,
 }
 
-/// Parser-inserted scripts to run: classic scripts and `nomodule` fallbacks. Module
-/// scripts are skipped (no module loader yet), so `nomodule` fallbacks are what run.
-fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, String)> {
+/// Parser-inserted scripts to run, in document order: classic scripts and module
+/// scripts. `nomodule` fallbacks are skipped, since modules are supported.
+fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, String, bool)> {
     let mut out = Vec::new();
     for n in doc.descendants(Document::ROOT) {
         let Some(e) = doc.element(n) else { continue };
@@ -83,16 +87,17 @@ fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, Stri
             continue;
         }
         let ty = e.attr("type").map(|t| t.trim().to_ascii_lowercase());
-        if ty.as_deref() == Some("module") || !oxide_js::is_classic_script(ty.as_deref()) {
+        let module = ty.as_deref() == Some("module");
+        if !module && (!oxide_js::is_classic_script(ty.as_deref()) || e.attr("nomodule").is_some()) {
             continue;
         }
         match e.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
             Some(src) => {
                 if let Ok(u) = base.join(src) {
-                    out.push((n, Some(u), String::new()));
+                    out.push((n, Some(u), String::new(), module));
                 }
             }
-            None => out.push((n, None, doc.text_content(n))),
+            None => out.push((n, None, doc.text_content(n), module)),
         }
     }
     out
@@ -103,16 +108,17 @@ async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, top: &Url) -
     let found = collect_scripts(doc, base);
     let mut set = tokio::task::JoinSet::new();
     let mut out: Vec<Option<PageScript>> = vec![None; found.len()];
-    for (i, (node, url, inline)) in found.into_iter().enumerate() {
+    for (i, (node, url, inline, module)) in found.into_iter().enumerate() {
         match url {
-            None => out[i] = Some(PageScript { node, name: "inline".into(), source: Ok(inline) }),
+            None => out[i] = Some(PageScript { node, name: "inline".into(), source: Ok(inline), module, external: false }),
             Some(u) => {
                 let net = net.clone();
                 let top = top.clone();
                 set.spawn(async move {
                     let name = u.to_string();
-                    let source = fetch_script_text(&net, u, &top).await;
-                    (i, PageScript { node, name, source })
+                    let source =
+                        if module { crate::script::fetch_module(&net, &u, &top).await } else { fetch_script_text(&net, u, &top).await };
+                    (i, PageScript { node, name, source, module, external: true })
                 });
             }
         }

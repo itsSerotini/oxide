@@ -200,3 +200,21 @@ fn a_busy_but_live_page_is_left_alone() {
     assert!(updates > 3, "the page kept running ({updates} updates)");
     assert!(alive(pid));
 }
+
+#[test]
+fn modules_load_in_a_renderer_process() {
+    let mut loader = process_loader();
+    let tab = TabId(1);
+    let html = "<title>t</title>
+         <script type=module>
+           import { v } from 'data:text/javascript,export const v = 7';
+           const m = await import('data:text/javascript,export default 9');
+           document.title = 'm' + v + m.default;
+         </script>";
+    loader.start(tab, 1, data_url(html), MediaContext::default());
+    let title = wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. } if page.title.as_deref() != Some("t") => page.title.clone(),
+        _ => None,
+    });
+    assert_eq!(title, "m79");
+}

@@ -493,3 +493,131 @@ fn geometry_comes_from_the_browsers_layout() {
     });
     assert_eq!(scroll, Some((0.0, 2000.0)));
 }
+
+// ---------------------------------------------------------------------------------------
+// ES modules
+
+fn module_requests(r: &mut Runtime) -> Vec<String> {
+    let mut urls: Vec<String> =
+        r.take_requests().into_iter().filter_map(|q| if let HostRequest::LoadModule { url } = q { Some(url) } else { None }).collect();
+    urls.sort();
+    urls
+}
+
+#[test]
+fn module_graph_loads_in_rounds_and_runs_in_order() {
+    let mut r = rt("<body><script type=module id=m></script></body>");
+    let m = find(&r, "m");
+    r.eval("window.log = []").unwrap();
+    r.run_module(
+        Some(m),
+        None,
+        Ok("import { a } from './a.js'; import b from '/lib/b.js'; log.push('main:' + a + b + ':' + import.meta.url);".into()),
+    );
+    // Inline module scripts resolve against the document; siblings are requested together.
+    assert_eq!(module_requests(&mut r), ["https://example.test/dir/a.js", "https://example.test/lib/b.js"]);
+    assert!(r.modules_pending());
+    // A later parser-inserted module waits for the first, even when it's ready sooner.
+    r.run_module(None, Some("https://example.test/dir/c.js"), Ok("log.push('c')".into()));
+    assert_eq!(r.eval("log.join()").unwrap(), "");
+
+    r.module_loaded("https://example.test/lib/b.js", Ok("export default 'B'; log.push('b:' + import.meta.url);".into()));
+    r.module_loaded("https://example.test/dir/a.js", Ok("export { a } from './deep/d.js'; log.push('a');".into()));
+    // The next level is discovered only now.
+    assert_eq!(module_requests(&mut r), ["https://example.test/dir/deep/d.js"]);
+    assert_eq!(r.eval("log.join()").unwrap(), "");
+    r.module_loaded("https://example.test/dir/deep/d.js", Ok("export const a = 'A';".into()));
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+    assert!(!r.modules_pending());
+    assert_eq!(r.eval("log.join()").unwrap(), "a,b:https://example.test/lib/b.js,main:AB:https://example.test/dir/page.html,c");
+}
+
+#[test]
+fn modules_are_singletons_and_share_state() {
+    let mut r = rt("<body></body>");
+    r.eval("window.runs = 0").unwrap();
+    r.run_module(None, Some("https://example.test/x.js"), Ok("import { n } from './shared.js'; window.x = n;".into()));
+    r.run_module(None, Some("https://example.test/y.js"), Ok("import { n, bump } from './shared.js'; bump(); window.y = n;".into()));
+    // One request for the shared module, though two graphs import it.
+    assert_eq!(module_requests(&mut r), ["https://example.test/shared.js"]);
+    r.module_loaded("https://example.test/shared.js", Ok("runs++; export let n = 1; export function bump() { n++; }".into()));
+    assert_eq!(r.eval("[runs, x, y].join()").unwrap(), "1,1,2");
+}
+
+#[test]
+fn module_errors_are_reported() {
+    let mut r = rt("<body></body>");
+    r.run_module(None, None, Ok("import 'lodash';".into()));
+    assert!(errors(&mut r).iter().any(|e| e.contains("Failed to resolve module specifier \"lodash\"")));
+    r.run_module(None, None, Ok("import './missing.js';".into()));
+    r.module_loaded("https://example.test/dir/missing.js", Err("HTTP 404".into()));
+    assert!(errors(&mut r).iter().any(|e| e.contains("HTTP 404")));
+    r.run_module(None, None, Ok("export const = 1;".into()));
+    assert_eq!(errors(&mut r).len(), 1, "syntax errors are reported");
+    r.run_module(None, None, Ok("throw new Error('boom')".into()));
+    assert!(errors(&mut r).iter().any(|e| e.contains("boom")));
+    // Nothing is left waiting after failures.
+    assert!(!r.modules_pending());
+}
+
+#[test]
+fn import_maps_resolve_bare_specifiers() {
+    let mut r =
+        rt(r#"<body><script type=importmap>{"imports": {"vue": "/vendor/vue.js", "lib/": "https://cdn.test/lib/"}}</script></body>"#);
+    r.run_module(None, None, Ok("import vue from 'vue'; import u from 'lib/util/x.js'; window.got = vue + u;".into()));
+    assert_eq!(module_requests(&mut r), ["https://cdn.test/lib/util/x.js", "https://example.test/vendor/vue.js"]);
+    r.module_loaded("https://example.test/vendor/vue.js", Ok("export default 'V'".into()));
+    r.module_loaded("https://cdn.test/lib/util/x.js", Ok("export default 'U'".into()));
+    assert_eq!(r.eval("got").unwrap(), "VU");
+}
+
+struct Fetcher(std::sync::Mutex<Vec<String>>);
+
+impl crate::ModuleFetcher for Fetcher {
+    fn fetch_module(&self, url: &Url) -> Result<String, String> {
+        self.0.lock().unwrap().push(url.to_string());
+        match url.path() {
+            "/dir/dyn.js" => Ok("import { k } from './k.js'; export const v = 'dyn' + k;".into()),
+            "/dir/k.js" => Ok("export const k = 'K';".into()),
+            _ => Err("HTTP 404".into()),
+        }
+    }
+}
+
+#[test]
+fn dynamic_import_fetches_through_the_host() {
+    let mut r = rt("<body></body>");
+    let f = std::sync::Arc::new(Fetcher(Default::default()));
+    r.set_module_fetcher(f.clone());
+    r.run_script(
+        None,
+        "import('./dyn.js').then(m => { window.got = m.v; }); import('./nope.js').catch(e => { window.err = String(e); });",
+        "t",
+    );
+    assert_eq!(r.eval("got").unwrap(), "dynK");
+    assert!(r.eval("err").unwrap().contains("HTTP 404"));
+    // Already loaded modules aren't fetched again.
+    r.run_script(None, "import('./dyn.js').then(m => { window.again = m.v; });", "t");
+    assert_eq!(r.eval("again").unwrap(), "dynK");
+    assert_eq!(f.0.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn inserted_scripts_run() {
+    let mut r = rt("<body></body>");
+    r.run_script(
+        None,
+        "window.log = [];
+         const a = document.createElement('script'); a.textContent = 'log.push(1)'; document.body.appendChild(a);
+         const m = document.createElement('script'); m.type = 'module'; m.textContent = 'log.push(2)'; document.body.appendChild(m);
+         const x = document.createElement('script'); x.type = 'module'; x.src = 'ext.js'; x.onload = () => log.push('loaded'); document.body.appendChild(x);
+         const n = document.createElement('script'); n.noModule = true; n.setAttribute('nomodule', ''); n.textContent = 'log.push(3)'; document.body.appendChild(n);
+         document.body.insertAdjacentHTML('beforeend', '<script>log.push(4)</script>');
+         const d = document.createElement('div'); d.innerHTML = '<script>log.push(5)</script>'; document.body.appendChild(d);",
+        "t",
+    );
+    assert_eq!(module_requests(&mut r), ["https://example.test/dir/ext.js"]);
+    r.module_loaded("https://example.test/dir/ext.js", Ok("log.push('ext')".into()));
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+    assert_eq!(r.eval("log.join()").unwrap(), "1,2,ext,loaded");
+}

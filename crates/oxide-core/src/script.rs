@@ -67,8 +67,8 @@ impl PageSender {
         match self {
             PageSender::Thread(tx) => match msg {
                 ToPage::Host(m) => tx.send(m).is_ok(),
-                // Thread renderers read cookies directly and never get an Init over the wire.
-                ToPage::Cookie(_) | ToPage::Init(_) => true,
+                // Thread renderers read cookies and sync modules directly and never get an Init over the wire.
+                ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Init(_) => true,
             },
             PageSender::Process(stdin) => {
                 let mut w = stdin.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,7 +151,8 @@ enum BrokerMsg {
 struct ThreadLink {
     tx: Mutex<Sender<BrokerMsg>>,
     net: NetClient,
-    origin: url::Origin,
+    rt: tokio::runtime::Handle,
+    top: Url,
 }
 
 impl Link for ThreadLink {
@@ -160,7 +161,11 @@ impl Link for ThreadLink {
     }
 
     fn get_cookie(&self, url: &Url) -> String {
-        if url.origin() == self.origin { self.net.document_cookie(url) } else { String::new() }
+        if url.origin() == self.top.origin() { self.net.document_cookie(url) } else { String::new() }
+    }
+
+    fn load_module(&self, url: &Url) -> Result<String, String> {
+        self.rt.block_on(fetch_module(&self.net, url, &self.top))
     }
 }
 
@@ -190,7 +195,7 @@ pub fn spawn(
     let (to_page, child) = match mode {
         RendererMode::Thread => {
             let (host_tx, host_rx) = channel();
-            let link = Arc::new(ThreadLink { tx: Mutex::new(broker_tx.clone()), net: net.clone(), origin: page.url.origin() });
+            let link = Arc::new(ThreadLink { tx: Mutex::new(broker_tx.clone()), net: net.clone(), rt: rt.clone(), top: page.url.clone() });
             std::thread::Builder::new()
                 .name(format!("oxide-js-{}", tab.0))
                 // Deeply recursive scripts need room; Boa also enforces a recursion limit.
@@ -458,6 +463,25 @@ impl Broker {
                     tx.send(ToPage::Host(HostMsg::ScriptLoaded(node, url, r)));
                 });
             }
+            // Modules are fetched in CORS mode, so a renderer can't read a cross-origin
+            // resource through them that the server didn't share.
+            FromPage::LoadModule { url } => {
+                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone());
+                self.rt.spawn(async move {
+                    let r = match Url::parse(&url) {
+                        Ok(u) => fetch_module(&net, &u, &top).await,
+                        Err(e) => Err(e.to_string()),
+                    };
+                    tx.send(ToPage::Host(HostMsg::ModuleLoaded(url, r)));
+                });
+            }
+            FromPage::LoadModuleSync(url) => {
+                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone());
+                self.rt.spawn(async move {
+                    let r = fetch_module(&net, &url, &top).await;
+                    tx.send(ToPage::Module(url, r));
+                });
+            }
             // A renderer only ever gets its own page's cookies.
             FromPage::GetCookie(url) => {
                 let c = if self.same_origin(&url) { self.net.document_cookie(&url) } else { String::new() };
@@ -619,6 +643,52 @@ fn check_update(
 
 /// The fields `js_fetch` needs (the renderer sends them as an IPC `FetchRequest`).
 type JsFetch = FetchRequest;
+
+/// Fetches a module script the way browsers do: in CORS mode (cookies only for the
+/// page's own origin), and only if it's served as JavaScript.
+pub(crate) async fn fetch_module(net: &NetClient, url: &Url, top: &Url) -> Result<String, String> {
+    let req = FetchRequest {
+        url: url.to_string(),
+        method: "GET".into(),
+        body: None,
+        headers: Vec::new(),
+        mode: "cors".into(),
+        credentials: "same-origin".into(),
+    };
+    let r = js_fetch(net, req, top).await?;
+    if !(200..300).contains(&r.status) {
+        return Err(format!("HTTP {}", r.status));
+    }
+    let mime = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str()).unwrap_or("");
+    let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if !is_javascript_mime(&essence) {
+        return Err(format!("refused to run a module served as \"{essence}\" (modules must be JavaScript)"));
+    }
+    Ok(r.body)
+}
+
+/// JavaScript MIME type essences (MIME Sniffing §4.6).
+fn is_javascript_mime(essence: &str) -> bool {
+    matches!(
+        essence,
+        "text/javascript"
+            | "application/javascript"
+            | "application/ecmascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
+}
 
 /// Headers a page may send cross-origin without a preflight (Fetch §2.2.2, simplified).
 fn cors_safelisted(name: &str, value: &str) -> bool {
