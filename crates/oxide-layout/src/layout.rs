@@ -1081,6 +1081,8 @@ impl<'t> Ctx<'t, '_> {
         let mut n = pieces.len();
         let mut first_line = true;
         let mut bgs: Vec<Item> = Vec::new();
+        // Outlines of inline elements (focus rings) go over the text.
+        let mut rings: Vec<Item> = Vec::new();
         let mut texts: Vec<Item> = Vec::new();
         // Inline spans open across line boundaries: (style, start x on current line).
         let mut open_spans: Vec<Arc<ComputedStyle>> = Vec::new();
@@ -1347,7 +1349,7 @@ impl<'t> Ctx<'t, '_> {
                         flush(&mut run, &mut texts, self.m);
                         if let Some(pos) = span_starts.iter().rposition(|(s, _)| Arc::ptr_eq(s, style)) {
                             let (ss, sx) = span_starts.remove(pos);
-                            span_rect(&ss, sx, x + pw, baseline, off, &mut bgs);
+                            span_rect(&ss, sx, x + pw, baseline, off, &mut bgs, &mut rings);
                         }
                         if let Some(pos) = open_spans.iter().rposition(|s| Arc::ptr_eq(s, style)) {
                             open_spans.remove(pos);
@@ -1360,7 +1362,7 @@ impl<'t> Ctx<'t, '_> {
             flush(&mut run, &mut texts, self.m);
             // Spans still open at the end of the line paint up to here.
             for (ss, sx) in span_starts {
-                span_rect(&ss, sx, x, baseline, off, &mut bgs);
+                span_rect(&ss, sx, x, baseline, off, &mut bgs, &mut rings);
             }
             y += line_h;
             first_line = false;
@@ -1368,6 +1370,7 @@ impl<'t> Ctx<'t, '_> {
         // Backgrounds of inline elements go under all text.
         frag.items.extend(bgs);
         frag.items.extend(texts);
+        frag.items.extend(rings);
         (y, first_baseline)
     }
 
@@ -2015,11 +2018,13 @@ impl<'t> Ctx<'t, '_> {
     }
 }
 
-/// Background/border rectangle of an inline element's span on one line.
-fn span_rect(s: &ComputedStyle, x0: f32, x1: f32, baseline: f32, off: (f32, f32), out: &mut Vec<Item>) {
+/// Background/border rectangle of an inline element's span on one line, and its
+/// outline (the focus ring of a focused link, say), which paints over the text.
+fn span_rect(s: &ComputedStyle, x0: f32, x1: f32, baseline: f32, off: (f32, f32), out: &mut Vec<Item>, over: &mut Vec<Item>) {
     let bg = s.background();
     let has_border = s.border_width.top > 0.0 || s.border_width.bottom > 0.0;
-    if bg.a == 0 && !has_border {
+    let outline = !matches!(s.outline_style, BorderStyle::None | BorderStyle::Hidden) && s.outline_width > 0.0;
+    if bg.a == 0 && !has_border && !outline {
         return;
     }
     let top = baseline - s.font_size * 0.92 - s.padding.top.px - s.border_width.top;
@@ -2043,6 +2048,13 @@ fn span_rect(s: &ComputedStyle, x0: f32, x1: f32, baseline: f32, off: (f32, f32)
                 radius,
             },
         });
+    }
+    if outline && r.w > 0.0 {
+        let d = s.outline_offset + s.outline_width;
+        let c = s.resolve_color(s.outline_color);
+        let ring = Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d);
+        let radius = radius.map(|x| if x > 0.0 { x + d.max(0.0) } else { x });
+        over.push(Item::Border { rect: ring, paint: BorderPaint { widths: [s.outline_width; 4], colors: [c; 4], radius } });
     }
 }
 
@@ -2558,5 +2570,20 @@ mod tests {
         });
         // 5px characters: "el" from 5px to 15px.
         assert_eq!(sel.map(|r| (r.x - text_x, r.w)), Some((5.0, 10.0)));
+    }
+
+    #[test]
+    fn focused_inline_elements_get_a_ring_on_each_line() {
+        let doc = oxide_html::parse("<body style='margin:0;font-size:10px;width:60px'>go <a id=l href=#>to the next page</a></body>");
+        let l =
+            doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some("l"))).unwrap();
+        let state = oxide_css::ElementState { focus: Some(l), focus_visible: true, ..Default::default() };
+        let styles = compute_styles(&doc, &[], &StyleContext { state, ..Default::default() });
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let ring = |i: &PaintItem| matches!(i, PaintItem::Border { paint, .. } if paint.colors[0] == Rgba::rgb(0xD96B43));
+        let rings: Vec<usize> = d.items.iter().enumerate().filter(|(_, i)| ring(i)).map(|(k, _)| k).collect();
+        assert_eq!(rings.len(), 2, "the link wraps onto two lines");
+        let last_text = d.items.iter().rposition(|i| matches!(i, PaintItem::Text { .. })).unwrap();
+        assert!(rings.iter().all(|&k| k > last_text), "rings paint over the text");
     }
 }
