@@ -166,7 +166,12 @@ fn parse_complex(input: &[CV]) -> Option<Selector> {
     let mut i = 0;
     let toks = input;
 
-    let flush = |cur: &mut Compound, has: &mut bool, compounds: &mut Vec<Compound>, combinators: &mut Vec<Combinator>, pending: &mut Option<Combinator>| -> Option<()> {
+    let flush = |cur: &mut Compound,
+                 has: &mut bool,
+                 compounds: &mut Vec<Compound>,
+                 combinators: &mut Vec<Combinator>,
+                 pending: &mut Option<Combinator>|
+     -> Option<()> {
         if *has {
             if !compounds.is_empty() {
                 combinators.push(pending.take().unwrap_or(Combinator::Descendant));
@@ -354,11 +359,9 @@ fn parse_pseudo_class(name: &str) -> Option<Pseudo> {
         "read-only" => Pseudo::ReadOnly,
         "read-write" => Pseudo::ReadWrite,
         // Valid but not tracked: never match.
-        "visited" | "target" | "target-within"
-        | "checked-within" | "invalid" | "valid"
-        | "placeholder-shown" | "default" | "indeterminate" | "defined" | "fullscreen" | "modal" | "open"
-        | "popover-open" | "autofill" | "user-invalid" | "user-valid" | "in-range" | "out-of-range" | "playing"
-        | "paused" | "scope" => Pseudo::Never,
+        "visited" | "target" | "target-within" | "checked-within" | "invalid" | "valid" | "placeholder-shown" | "default"
+        | "indeterminate" | "defined" | "fullscreen" | "modal" | "open" | "popover-open" | "autofill" | "user-invalid" | "user-valid"
+        | "in-range" | "out-of-range" | "playing" | "paused" | "scope" => Pseudo::Never,
         _ => return None,
     })
 }
@@ -459,7 +462,8 @@ impl ElementState {
             if a == b {
                 return;
             }
-            let chain = |n: Option<NodeId>| -> Vec<NodeId> { n.map(|n| std::iter::once(n).chain(doc.ancestors(n)).collect()).unwrap_or_default() };
+            let chain =
+                |n: Option<NodeId>| -> Vec<NodeId> { n.map(|n| std::iter::once(n).chain(doc.ancestors(n)).collect()).unwrap_or_default() };
             let (ca, cb) = (chain(a), chain(b));
             out.extend(ca.iter().filter(|n| !cb.contains(n)));
             out.extend(cb.iter().filter(|n| !ca.contains(n)));
@@ -564,11 +568,7 @@ fn attr_matches(a: &AttrSelector, value: Option<&str>) -> bool {
         }
         AttrOp::Substring => {
             !want.is_empty()
-                && if a.case_insensitive {
-                    v.to_ascii_lowercase().contains(&want.to_ascii_lowercase())
-                } else {
-                    v.contains(want)
-                }
+                && if a.case_insensitive { v.to_ascii_lowercase().contains(&want.to_ascii_lowercase()) } else { v.contains(want) }
         }
     }
 }
@@ -648,9 +648,7 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
             _ => false,
         }),
         Pseudo::AnyLink => matches!(&*e.name, "a" | "area") && e.attr("href").is_some(),
-        Pseudo::Checked => {
-            (&*e.name == "input" && e.attr("checked").is_some()) || (&*e.name == "option" && e.attr("selected").is_some())
-        }
+        Pseudo::Checked => (&*e.name == "input" && e.attr("checked").is_some()) || (&*e.name == "option" && e.attr("selected").is_some()),
         Pseudo::Disabled => is_form_control(&e.name) && e.attr("disabled").is_some(),
         Pseudo::Enabled => is_form_control(&e.name) && e.attr("disabled").is_none(),
         Pseudo::Hover => state.hover.is_some_and(|h| doc.is_inclusive_ancestor(el, h)),

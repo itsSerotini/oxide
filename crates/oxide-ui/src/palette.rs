@@ -102,9 +102,7 @@ impl Palette {
             self.selected_all = false;
         } else if word {
             let trimmed = self.query.trim_end().len();
-            let cut = self.query[..trimmed]
-                .rfind(|c: char| c.is_whitespace() || c == '/' || c == '.')
-                .map_or(0, |i| i + 1);
+            let cut = self.query[..trimmed].rfind(|c: char| c.is_whitespace() || c == '/' || c == '.').map_or(0, |i| i + 1);
             self.query.truncate(cut);
         } else {
             self.query.pop();
@@ -167,10 +165,7 @@ impl Palette {
         }
 
         let push = |items: &mut Vec<Item>, item: Item, primary: &str, secondary: &str, bias: i32| {
-            let s = fuzzy::score(q, primary)
-                .into_iter()
-                .chain(fuzzy::score(q, secondary).map(|s| s - 12))
-                .max();
+            let s = fuzzy::score(q, primary).into_iter().chain(fuzzy::score(q, secondary).map(|s| s - 12)).max();
             if let Some(s) = s {
                 items.push(Item { score: s + bias, ..item });
             }
@@ -197,10 +192,7 @@ impl Palette {
                 if q.is_empty() { 30 } else { 12 },
             );
         }
-        let commands = Command::PALETTE
-            .iter()
-            .copied()
-            .chain((0..browser.workspaces.len()).map(Command::SwitchWorkspace));
+        let commands = Command::PALETTE.iter().copied().chain((0..browser.workspaces.len()).map(Command::SwitchWorkspace));
         for c in commands {
             let title = match c {
                 Command::SwitchWorkspace(i) => format!("Switch to {}", browser.workspaces[i].name),
@@ -210,24 +202,13 @@ impl Palette {
             let key = title.clone();
             push(
                 &mut self.items,
-                Item {
-                    icon: c.icon(),
-                    title,
-                    detail,
-                    detail_is_url: false,
-                    kind: "Command",
-                    action: PaletteAction::Run(c),
-                    score: 0,
-                },
+                Item { icon: c.icon(), title, detail, detail_is_url: false, kind: "Command", action: PaletteAction::Run(c), score: 0 },
                 &key,
                 "",
                 if q.is_empty() { 10 } else { 6 },
             );
         }
-        for (list, kind, icon) in [
-            (&browser.bookmarks, "Bookmark", Icon::Bookmark),
-            (&browser.history, "History", Icon::History),
-        ] {
+        for (list, kind, icon) in [(&browser.bookmarks, "Bookmark", Icon::Bookmark), (&browser.history, "History", Icon::History)] {
             for h in list.iter() {
                 push(
                     &mut self.items,

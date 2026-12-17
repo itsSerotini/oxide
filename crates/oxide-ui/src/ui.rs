@@ -173,9 +173,10 @@ impl<'a> Ui<'a> {
             self.state.active = None;
         }
         if let Some(f) = self.state.focus
-            && !self.focus_order.contains(&f) {
-                self.state.focus = None;
-            }
+            && !self.focus_order.contains(&f)
+        {
+            self.state.focus = None;
+        }
         self.state.focus_order = std::mem::take(&mut self.focus_order);
         let animating = self.state.anim.take_active();
         let over_drag = self.input.mouse.is_some_and(|m| self.drag_regions.iter().any(|r| r.contains(m)));
@@ -322,15 +323,7 @@ impl<'a> Ui<'a> {
 
     /// Single-line text vertically centred in `r`. Text wider than `r` is clipped and faded
     /// out over `fade_bg` (the colour behind it) instead of being cut mid-glyph.
-    pub fn label(
-        &mut self,
-        style: &TextStyle,
-        s: &str,
-        r: Rect,
-        color: Color,
-        align: Align,
-        fade_bg: Option<Color>,
-    ) -> TextMetrics {
+    pub fn label(&mut self, style: &TextStyle, s: &str, r: Rect, color: Color, align: Align, fade_bg: Option<Color>) -> TextMetrics {
         if s.is_empty() || r.w <= 0.0 {
             return TextMetrics::default();
         }
@@ -345,12 +338,11 @@ impl<'a> Ui<'a> {
         let x = if overflow { r.x } else { x };
         let prev = self.push_clip(r);
         self.text_at(style, s, x, y, color);
-        if overflow
-            && let Some(bg) = fade_bg {
-                let f = self.theme.tokens.size.fade_mask.min(r.w);
-                let mask = Rect::new(r.right() - f, r.y, f, r.h);
-                self.quad_over(Quad::rect(mask, bg.with_alpha(0.0)).gradient_h(bg));
-            }
+        if overflow && let Some(bg) = fade_bg {
+            let f = self.theme.tokens.size.fade_mask.min(r.w);
+            let mask = Rect::new(r.right() - f, r.y, f, r.h);
+            self.quad_over(Quad::rect(mask, bg.with_alpha(0.0)).gradient_h(bg));
+        }
         self.restore_clip(prev);
         m
     }
@@ -359,12 +351,7 @@ impl<'a> Ui<'a> {
     pub fn icon(&mut self, icon: Icon, r: Rect, color: Color, opacity: f32, bg: Color) {
         let t = &self.theme.tokens.icon;
         let size = if icon.is_caption() { t.size * 0.75 } else { r.w.min(r.h).min(t.size) };
-        let box_ = Rect::new(
-            (r.x + (r.w - size) * 0.5).round(),
-            (r.y + (r.h - size) * 0.5).round(),
-            size,
-            size,
-        );
+        let box_ = Rect::new((r.x + (r.w - size) * 0.5).round(), (r.y + (r.h - size) * 0.5).round(), size, size);
         let stroke = if icon.is_caption() { 1.0 } else { t.stroke * (size / t.size).max(0.75) };
         let c = if bg.a >= 0.99 { bg.over(color.fade(opacity)) } else { color.fade(opacity) };
         let clip = self.clip;

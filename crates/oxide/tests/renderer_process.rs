@@ -13,10 +13,7 @@ use oxide_html::{Document, NodeId};
 use url::Url;
 
 fn data_url(html: &str) -> Url {
-    let enc: String = html
-        .bytes()
-        .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect();
+    let enc: String = html.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     Url::parse(&format!("data:text/html,{enc}")).unwrap()
 }
 
@@ -45,7 +42,11 @@ fn process_loader() -> Loader {
 
 /// Watchdog timings short enough for tests (the app uses 2 s / 10 s / 30 s).
 fn fast_watchdog() -> WatchdogConfig {
-    WatchdogConfig { interval: Duration::from_millis(100), unresponsive_after: Duration::from_millis(600), kill_after: Duration::from_millis(2000) }
+    WatchdogConfig {
+        interval: Duration::from_millis(100),
+        unresponsive_after: Duration::from_millis(600),
+        kill_after: Duration::from_millis(2000),
+    }
 }
 
 /// Loads a page whose script never yields, and waits until it's reported unresponsive.

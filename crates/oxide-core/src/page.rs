@@ -204,10 +204,14 @@ fn collect_sheets(doc: &Document, base: &Url, media: &MediaContext) -> Vec<Sheet
                 let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
                 let is_sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");
                 let alternate = rel.split_ascii_whitespace().any(|r| r == "alternate");
-                if is_sheet && !alternate && e.attr("disabled").is_none() && media_matches(e.attr("media"), media)
-                    && let Some(u) = e.attr("href").and_then(|h| base.join(h.trim()).ok()) {
-                        out.push(SheetSource::Link(u));
-                    }
+                if is_sheet
+                    && !alternate
+                    && e.attr("disabled").is_none()
+                    && media_matches(e.attr("media"), media)
+                    && let Some(u) = e.attr("href").and_then(|h| base.join(h.trim()).ok())
+                {
+                    out.push(SheetSource::Link(u));
+                }
             }
             _ => {}
         }
@@ -257,11 +261,7 @@ fn fetch_sheet(
         .unwrap_or_default();
         let mut out = Fetched { sheets: Vec::new(), bytes, failures: 0 };
         if depth < MAX_IMPORT_DEPTH {
-            let imports: Vec<Url> = sheet
-                .imports()
-                .filter(|(_, m)| m.matches(&media))
-                .filter_map(|(u, _)| resp.url.join(u).ok())
-                .collect();
+            let imports: Vec<Url> = sheet.imports().filter(|(_, m)| m.matches(&media)).filter_map(|(u, _)| resp.url.join(u).ok()).collect();
             let mut set = tokio::task::JoinSet::new();
             for (i, u) in imports.into_iter().enumerate() {
                 let fut = fetch_sheet(net.clone(), u, top.clone(), media, depth + 1);
@@ -329,7 +329,8 @@ pub async fn load_page_with(
     stats.redirects = resp.redirects;
     let content_type = resp.content_type().unwrap_or("text/html").to_string();
     let ct = content_type.to_ascii_lowercase();
-    let is_text = ct.starts_with("text/plain") || ct.starts_with("text/css") || ct.starts_with("application/json") || ct.contains("javascript");
+    let is_text =
+        ct.starts_with("text/plain") || ct.starts_with("text/css") || ct.starts_with("application/json") || ct.contains("javascript");
     if !resp.is_html() && !is_text {
         return Err(PageError::UnsupportedContent(content_type.split(';').next().unwrap_or("").trim().to_string()));
     }
@@ -459,11 +460,8 @@ pub async fn load_page_with(
 
 /// Loads a page on a private runtime, for the CLI and tests.
 pub fn load_blocking(url: Url, media: MediaContext) -> Result<Page, PageError> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(2)
-        .build()
-        .map_err(|e| NetError::Http(e.to_string()))?;
+    let rt =
+        tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().map_err(|e| NetError::Http(e.to_string()))?;
     rt.block_on(async {
         let net = NetClient::new(oxide_net::HttpsMode::HttpsOnly);
         load_page(&net, url, media, Arc::new(|_| {})).await
@@ -599,9 +597,10 @@ fn absolutize(sheet: &mut Stylesheet, base: &Url) {
                 ComponentValue::Function { name, args } if name == "url" => {
                     for a in args.iter_mut() {
                         if let ComponentValue::Token(Token::String(u)) = a
-                            && let Ok(abs) = base.join(u) {
-                                *u = abs.to_string();
-                            }
+                            && let Ok(abs) = base.join(u)
+                        {
+                            *u = abs.to_string();
+                        }
                     }
                 }
                 ComponentValue::Function { args, .. } => values(args, base),

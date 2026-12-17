@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxide_css::style::{
-    Alignment, BorderStyle, BoxSizing, Clear, Display, FlexDirection, FlexWrap, Float, ListStylePosition,
-    ListStyleType, Overflow, Position, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
+    Alignment, BorderStyle, BoxSizing, Clear, Display, FlexDirection, FlexWrap, Float, ListStylePosition, ListStyleType, Overflow,
+    Position, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
 };
 use oxide_css::values::{LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba};
 use oxide_css::{ComputedStyle, Styles};
@@ -61,14 +61,7 @@ pub fn layout_document_with(
     stats.box_time = t.elapsed();
 
     let t = Instant::now();
-    let mut ctx = Ctx {
-        m,
-        doc,
-        form,
-        intrinsic: HashMap::new(),
-        pieces: HashMap::new(),
-        abs: Vec::new(),
-    };
+    let mut ctx = Ctx { m, doc, form, intrinsic: HashMap::new(), pieces: HashMap::new(), abs: Vec::new() };
     ctx.abs.push(AbsFrame { owner: std::ptr::null(), pending: Vec::new() });
     let mut bfc = Bfc::default();
     let m_root = margins(&root.style, viewport_w);
@@ -86,9 +79,7 @@ pub fn layout_document_with(
 
     // Canvas background: the root's, else the body's (CSS Backgrounds §2.11.2).
     let body = root.children.iter().find(|c| c.node.and_then(|n| doc.element(n)).is_some_and(|e| &*e.name == "body"));
-    let canvas = Some(root.style.background())
-        .filter(|c| c.a > 0)
-        .or_else(|| body.map(|b| b.style.background()).filter(|c| c.a > 0));
+    let canvas = Some(root.style.background()).filter(|c| c.a > 0).or_else(|| body.map(|b| b.style.background()).filter(|c| c.a > 0));
     if canvas.is_some() && frag.background.as_ref().map(|b| b.color) == canvas {
         frag.background = None;
     }
@@ -186,11 +177,7 @@ fn clamp_width(s: &ComputedStyle, w: f32, cb_w: f32) -> f32 {
 /// A definite length if it doesn't depend on an unknown percentage base.
 fn definite(l: LPA, base: Option<f32>) -> Option<f32> {
     let l = l.lp()?;
-    if l.percent != 0.0 {
-        Some(l.resolve(base?))
-    } else {
-        Some(l.px)
-    }
+    if l.percent != 0.0 { Some(l.resolve(base?)) } else { Some(l.px) }
 }
 
 fn collapse(a: f32, b: f32) -> f32 {
@@ -211,8 +198,16 @@ fn establishes_bfc(b: &LayoutBox) -> bool {
         || s.overflow_y != Overflow::Visible
         || matches!(
             s.display,
-            Display::FlowRoot | Display::InlineBlock | Display::TableCell | Display::TableCaption | Display::Flex | Display::InlineFlex
-                | Display::Grid | Display::InlineGrid | Display::Table | Display::InlineTable
+            Display::FlowRoot
+                | Display::InlineBlock
+                | Display::TableCell
+                | Display::TableCaption
+                | Display::Flex
+                | Display::InlineFlex
+                | Display::Grid
+                | Display::InlineGrid
+                | Display::Table
+                | Display::InlineTable
         )
         || matches!(b.kind, BoxKind::Flex | BoxKind::Table | BoxKind::TableCell | BoxKind::Replaced(_))
 }
@@ -485,7 +480,8 @@ impl<'t> Ctx<'t, '_> {
         let mut content_h = match &b.kind {
             BoxKind::Block | BoxKind::TableRow | BoxKind::TableCell => {
                 let can_collapse_bottom = !new_bfc && bd.b + pd.b == 0.0 && spec_h.is_none();
-                let (h, carried) = self.block_children(b, content_w, spec_h, bfc, content_origin, off, absorb_top, can_collapse_bottom, &mut frag);
+                let (h, carried) =
+                    self.block_children(b, content_w, spec_h, bfc, content_origin, off, absorb_top, can_collapse_bottom, &mut frag);
                 frag.collapsed_bottom = carried;
                 h
             }
@@ -523,9 +519,19 @@ impl<'t> Ctx<'t, '_> {
                             frag.items.push(Item::Rect { rect, color: accent, radius });
                             if *radio {
                                 let d = size * 0.32;
-                                frag.items.push(Item::Rect { rect: Rect::new(rect.x + d, rect.y + d, size - 2.0 * d, size - 2.0 * d), color: white, radius: size });
+                                frag.items.push(Item::Rect {
+                                    rect: Rect::new(rect.x + d, rect.y + d, size - 2.0 * d, size - 2.0 * d),
+                                    color: white,
+                                    radius: size,
+                                });
                             } else {
-                                let font = FontSpec { size: size * 0.85, line_height: size, weight: 700, italic: false, ..FontSpec::from_style(s) };
+                                let font = FontSpec {
+                                    size: size * 0.85,
+                                    line_height: size,
+                                    weight: 700,
+                                    italic: false,
+                                    ..FontSpec::from_style(s)
+                                };
                                 let tw = self.m.width("✓", &font);
                                 frag.items.push(Item::Text {
                                     x: rect.x + (size - tw) / 2.0,
@@ -648,11 +654,14 @@ impl<'t> Ctx<'t, '_> {
     fn collapsed_top(&self, b: &LayoutBox, cb_w: f32) -> f32 {
         let s = &b.style;
         let mut m = margins(s, cb_w).t;
-        if !establishes_bfc(b) && border(s).t + padding(s, cb_w).t == 0.0 && matches!(b.kind, BoxKind::Block)
+        if !establishes_bfc(b)
+            && border(s).t + padding(s, cb_w).t == 0.0
+            && matches!(b.kind, BoxKind::Block)
             && let Some(first) = b.children.iter().find(|c| !c.is_out_of_flow() && !c.is_float())
-                && (!matches!(first.kind, BoxKind::Inline(_)) || first.node.is_some()) {
-                    m = collapse(m, self.collapsed_top(first, cb_w));
-                }
+            && (!matches!(first.kind, BoxKind::Inline(_)) || first.node.is_some())
+        {
+            m = collapse(m, self.collapsed_top(first, cb_w));
+        }
         m
     }
 
@@ -728,16 +737,13 @@ impl<'t> Ctx<'t, '_> {
             y += f.rect.h;
             pending = collapse(mg.b, f.collapsed_bottom.unwrap_or(0.0));
             if frag.baseline.is_none()
-                && let Some(bl) = f.baseline {
-                    frag.baseline = Some(f.rect.y + bl);
-                }
+                && let Some(bl) = f.baseline
+            {
+                frag.baseline = Some(f.rect.y + bl);
+            }
             frag.children.push(f);
         }
-        if carry_bottom {
-            (y, Some(pending))
-        } else {
-            (y + pending, None)
-        }
+        if carry_bottom { (y, Some(pending)) } else { (y + pending, None) }
     }
 
     fn float(&mut self, child: &'t LayoutBox, content_w: f32, bfc: &mut Bfc, origin: (f32, f32), y: f32, off: (f32, f32)) -> Fragment {
@@ -793,9 +799,10 @@ impl<'t> Ctx<'t, '_> {
         };
         let mut f = self.block(b, cb.w, Some(cb.h), &mut Bfc::default(), (0.0, 0.0), Some(w), false);
         if s.height.is_auto()
-            && let (Some(t), Some(bo)) = (t, bo) {
-                f.rect.h = (cb.h - t - bo - mg.t - mg.b).max(f.rect.h);
-            }
+            && let (Some(t), Some(bo)) = (t, bo)
+        {
+            f.rect.h = (cb.h - t - bo - mg.t - mg.b).max(f.rect.h);
+        }
         f.rect.x = match (l, r) {
             (Some(l), _) => cb.x + l + mg.l,
             (None, Some(r)) => cb.x + cb.w - r - mg.r - f.rect.w,
@@ -847,7 +854,21 @@ impl<'t> Ctx<'t, '_> {
         };
         let roman = |n: i64, upper: bool| {
             let mut n = n.clamp(1, 3999);
-            let table = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")];
+            let table = [
+                (1000, "m"),
+                (900, "cm"),
+                (500, "d"),
+                (400, "cd"),
+                (100, "c"),
+                (90, "xc"),
+                (50, "l"),
+                (40, "xl"),
+                (10, "x"),
+                (9, "ix"),
+                (5, "v"),
+                (4, "iv"),
+                (1, "i"),
+            ];
             let mut s = String::new();
             for (v, r) in table {
                 while n >= v {
@@ -932,7 +953,13 @@ impl<'t> Ctx<'t, '_> {
                                 if ch == ' ' {
                                     if !word.is_empty() {
                                         let w = self.m.width(&word, &font);
-                                        out.push(Piece::Word { text: std::mem::take(&mut word), w, style: style.clone(), link: *link, deco: d });
+                                        out.push(Piece::Word {
+                                            text: std::mem::take(&mut word),
+                                            w,
+                                            style: style.clone(),
+                                            link: *link,
+                                            deco: d,
+                                        });
                                     }
                                     out.push(Piece::Space { w: space_w, style: style.clone(), link: *link, breakable, deco: d });
                                 } else {
@@ -1027,7 +1054,9 @@ impl<'t> Ctx<'t, '_> {
 
         while i < n {
             // Skip collapsible spaces at the start of a line.
-            while i < n && matches!(&pieces[i], Piece::Space { style, .. } if !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces)) {
+            while i < n
+                && matches!(&pieces[i], Piece::Space { style, .. } if !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces))
+            {
                 i += 1;
             }
             if i >= n {
@@ -1069,14 +1098,17 @@ impl<'t> Ctx<'t, '_> {
                 if is_atomic && wraps && !line.is_empty() {
                     last_break = Some(line.len());
                 }
-                if w + pw > avail + 0.01 && !line.is_empty() && !is_space
-                    && let Some(bp) = last_break {
-                        if bp < line.len() {
-                            i = line[bp].0;
-                            line.truncate(bp);
-                        }
-                        break;
+                if w + pw > avail + 0.01
+                    && !line.is_empty()
+                    && !is_space
+                    && let Some(bp) = last_break
+                {
+                    if bp < line.len() {
+                        i = line[bp].0;
+                        line.truncate(bp);
                     }
+                    break;
+                }
                 line.push((i, pw));
                 w += pw;
                 if let Piece::Space { breakable: true, .. } = pieces[i] {
@@ -1089,7 +1121,8 @@ impl<'t> Ctx<'t, '_> {
             }
             // Trailing collapsible spaces don't count.
             while let Some(&(pi, pw)) = line.last() {
-                if matches!(&pieces[pi], Piece::Space { style, .. } if !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces)) {
+                if matches!(&pieces[pi], Piece::Space { style, .. } if !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces))
+                {
                     line.pop();
                     w -= pw;
                 } else {
@@ -1189,18 +1222,16 @@ impl<'t> Ctx<'t, '_> {
             };
             for &(pi, pw) in &line {
                 match &pieces[pi] {
-                    Piece::Word { text, style, link, deco, .. } => {
-                        match &mut run {
-                            Some((t, _, rw, rs, rl, _)) if Arc::ptr_eq(rs, style) && rl == link => {
-                                t.push_str(text);
-                                *rw += pw;
-                            }
-                            _ => {
-                                flush(&mut run, &mut texts, self.m);
-                                run = Some((text.clone(), x, pw, style.clone(), *link, *deco));
-                            }
+                    Piece::Word { text, style, link, deco, .. } => match &mut run {
+                        Some((t, _, rw, rs, rl, _)) if Arc::ptr_eq(rs, style) && rl == link => {
+                            t.push_str(text);
+                            *rw += pw;
                         }
-                    }
+                        _ => {
+                            flush(&mut run, &mut texts, self.m);
+                            run = Some((text.clone(), x, pw, style.clone(), *link, *deco));
+                        }
+                    },
                     Piece::Space { style, link, deco, .. } => match &mut run {
                         Some((t, _, rw, rs, rl, _)) if Arc::ptr_eq(rs, style) && rl == link => {
                             t.push(' ');
@@ -1339,7 +1370,8 @@ impl<'t> Ctx<'t, '_> {
                 if free > 0.0 {
                     let grow: f32 = its[range.clone()].iter().map(|i| i.b.style.flex_grow).sum();
                     for it in &mut its[range.clone()] {
-                        it.target = if grow > 0.0 { (it.hyp + free * it.b.style.flex_grow / grow.max(1.0).max(grow)).min(it.max) } else { it.hyp };
+                        it.target =
+                            if grow > 0.0 { (it.hyp + free * it.b.style.flex_grow / grow.max(1.0).max(grow)).min(it.max) } else { it.hyp };
                         if grow > 0.0 && grow < 1.0 {
                             it.target = (it.hyp + free * it.b.style.flex_grow).min(it.max);
                         }
@@ -1347,7 +1379,8 @@ impl<'t> Ctx<'t, '_> {
                 } else if free < 0.0 {
                     let scaled: f32 = its[range.clone()].iter().map(|i| i.b.style.flex_shrink * i.hyp).sum();
                     for it in &mut its[range.clone()] {
-                        it.target = if scaled > 0.0 { (it.hyp + free * it.b.style.flex_shrink * it.hyp / scaled).max(it.min) } else { it.hyp };
+                        it.target =
+                            if scaled > 0.0 { (it.hyp + free * it.b.style.flex_shrink * it.hyp / scaled).max(it.min) } else { it.hyp };
                     }
                 }
                 // Lay out items at their main sizes.
@@ -1358,10 +1391,9 @@ impl<'t> Ctx<'t, '_> {
                     cross = cross.max(f.rect.h + it.mg.t + it.mg.b);
                     frags.push(f);
                 }
-                if single_line
-                    && let Some(h) = spec_h {
-                        cross = h;
-                    }
+                if single_line && let Some(h) = spec_h {
+                    cross = h;
+                }
                 // Main-axis placement: auto margins first, then justify-content.
                 let used: f32 = frags.iter().zip(&its[range.clone()]).map(|(f, i)| f.rect.w + i.mg.l + i.mg.r).sum::<f32>() + gaps;
                 let mut free = (content_w - used).max(0.0);
@@ -1419,7 +1451,8 @@ impl<'t> Ctx<'t, '_> {
                     Alignment::Auto => s.align_items,
                     a => a,
                 };
-                let stretch = matches!(align, Alignment::Normal | Alignment::Stretch) && c.style.width.is_auto() && !mg.auto_l && !mg.auto_r;
+                let stretch =
+                    matches!(align, Alignment::Normal | Alignment::Stretch) && c.style.width.is_auto() && !mg.auto_l && !mg.auto_r;
                 let w = if stretch {
                     (content_w - mg.l - mg.r).max(0.0)
                 } else {
@@ -1485,7 +1518,13 @@ impl<'t> Ctx<'t, '_> {
         let mut rows: Vec<(&LayoutBox, Vec<&LayoutBox>)> = Vec::new();
         let mut captions = Vec::new();
         let mut implicit: Vec<&LayoutBox> = Vec::new();
-        fn collect<'a>(bx: &'a LayoutBox, rows: &mut Vec<(&'a LayoutBox, Vec<&'a LayoutBox>)>, captions: &mut Vec<&'a LayoutBox>, implicit: &mut Vec<&'a LayoutBox>, table: &'a LayoutBox) {
+        fn collect<'a>(
+            bx: &'a LayoutBox,
+            rows: &mut Vec<(&'a LayoutBox, Vec<&'a LayoutBox>)>,
+            captions: &mut Vec<&'a LayoutBox>,
+            implicit: &mut Vec<&'a LayoutBox>,
+            table: &'a LayoutBox,
+        ) {
             for c in &bx.children {
                 match (&c.kind, c.style.display) {
                     (BoxKind::TableRow, _) => {
@@ -1639,7 +1678,11 @@ impl<'t> Ctx<'t, '_> {
             if !std::ptr::eq(*row, b) {
                 let bg = row.style.background();
                 if bg.a > 0 {
-                    frag.items.push(Item::Rect { rect: Rect::new(off.0 + spacing, off.1 + y, content_w - 2.0 * spacing, row_h), color: bg, radius: 0.0 });
+                    frag.items.push(Item::Rect {
+                        rect: Rect::new(off.0 + spacing, off.1 + y, content_w - 2.0 * spacing, row_h),
+                        color: bg,
+                        radius: 0.0,
+                    });
                 }
             }
             for (mut f, c) in fr.into_iter().zip(cells.iter()) {
@@ -1833,7 +1876,9 @@ mod tests {
 
     #[test]
     fn hit_testing_resolves_text_to_its_inline_element() {
-        let doc = oxide_html::parse("<body style='margin:0;font-size:10px;line-height:20px'><p style='margin:0'>aa <span id=s>bb</span></p></body>");
+        let doc = oxide_html::parse(
+            "<body style='margin:0;font-size:10px;line-height:20px'><p style='margin:0'>aa <span id=s>bb</span></p></body>",
+        );
         let styles = compute_styles(&doc, &[], &StyleContext::default());
         let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
         let span = doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| &*e.name == "span")).unwrap();
@@ -1849,7 +1894,9 @@ mod tests {
         let doc = oxide_html::parse(
             "<body style='margin:0;font-size:10px'><input id=q value=default style='font-size:10px;padding:0;border:0'><input id=p type=password style='font-size:10px'></body>",
         );
-        let id = |s: &str| doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(s))).unwrap();
+        let id = |s: &str| {
+            doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(s))).unwrap()
+        };
         let (q, p) = (id("q"), id("p"));
         let mut form = FormState::default();
         form.values.insert(q, "hello".into());
@@ -1869,7 +1916,10 @@ mod tests {
         });
         assert_eq!(caret.map(|r| r.x - t[0].1), Some(10.0));
         // :focus-visible draws the UA focus ring (a text field focused by click counts).
-        let ring = d.items.iter().any(|i| matches!(i, PaintItem::Border { paint, .. } if paint.widths == [2.0; 4] && paint.colors[0] == Rgba::rgb(0xD96B43)));
+        let ring = d
+            .items
+            .iter()
+            .any(|i| matches!(i, PaintItem::Border { paint, .. } if paint.widths == [2.0; 4] && paint.colors[0] == Rgba::rgb(0xD96B43)));
         assert!(ring, "focus ring drawn");
     }
 
@@ -1967,7 +2017,9 @@ mod tests {
     fn flex_row_grow_and_center() {
         let d = lay(
             "<div class=f><div class=a>a</div><div class=b>b</div></div>",
-            &format!("{RESET} .f {{ display: flex; height: 100px; align-items: center }} .a {{ width: 50px }} .b {{ flex: 1; background: blue }}"),
+            &format!(
+                "{RESET} .f {{ display: flex; height: 100px; align-items: center }} .a {{ width: 50px }} .b {{ flex: 1; background: blue }}"
+            ),
             400.0,
         );
         let r = rects(&d);
@@ -2007,7 +2059,9 @@ mod tests {
     fn absolute_and_hidden_overflow() {
         let d = lay(
             "<div class=r><span class=a>abs</span>x</div><div class=sr>secret text</div>",
-            &format!("{RESET} .r {{ position: relative; height: 50px }} .a {{ position: absolute; right: 0; top: 10px }} .sr {{ width: 1px; height: 1px; overflow: hidden }}"),
+            &format!(
+                "{RESET} .r {{ position: relative; height: 50px }} .a {{ position: absolute; right: 0; top: 10px }} .sr {{ width: 1px; height: 1px; overflow: hidden }}"
+            ),
             300.0,
         );
         let t = texts(&d);
@@ -2030,17 +2084,35 @@ mod tests {
 
     #[test]
     fn images_use_intrinsic_size_and_keep_aspect_ratio() {
-        let doc = oxide_html::parse("<body style='margin:0'><img src=a.png><img src=b.png style='max-width:100px'><div class=m></div></body>");
+        let doc =
+            oxide_html::parse("<body style='margin:0'><img src=a.png><img src=b.png style='max-width:100px'><div class=m></div></body>");
         let sheet = parse_stylesheet(".m { width: 16px; height: 16px; background-color: red; mask-image: url(i.svg) }");
         let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
         let sizes = |_n: NodeId| Some((200.0, 100.0));
         let d = layout_document(&doc, &styles, 800.0, 600.0, &mut FixedMeasurer, &sizes).0;
-        let imgs: Vec<Rect> = d.items.iter().filter_map(|i| match i { PaintItem::Image { rect, .. } => Some(*rect), _ => None }).collect();
+        let imgs: Vec<Rect> = d
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                PaintItem::Image { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
         assert_eq!((imgs[0].w, imgs[0].h), (200.0, 100.0));
         assert_eq!((imgs[1].w, imgs[1].h), (100.0, 50.0));
-        let mask = d.items.iter().find_map(|i| match i { PaintItem::BackgroundImage { image, .. } => Some(image.clone()), _ => None }).unwrap();
+        let mask = d
+            .items
+            .iter()
+            .find_map(|i| match i {
+                PaintItem::BackgroundImage { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .unwrap();
         assert_eq!(mask.mask, Some(Rgba::rgb(0xff0000)));
-        assert!(!d.items.iter().any(|i| matches!(i, PaintItem::Rect { rect, .. } if rect.w == 16.0)), "masked colour is not painted directly");
+        assert!(
+            !d.items.iter().any(|i| matches!(i, PaintItem::Rect { rect, .. } if rect.w == 16.0)),
+            "masked colour is not painted directly"
+        );
     }
 
     #[test]

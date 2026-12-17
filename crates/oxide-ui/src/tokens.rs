@@ -126,17 +126,7 @@ pub struct Spacing {
 impl Spacing {
     pub const GRID: f32 = 4.0;
 
-    pub const DEFAULT: Spacing = Spacing {
-        s1: 4.0,
-        s2: 8.0,
-        s3: 12.0,
-        s4: 16.0,
-        s5: 20.0,
-        s6: 24.0,
-        s8: 32.0,
-        s10: 40.0,
-        s12: 48.0,
-    };
+    pub const DEFAULT: Spacing = Spacing { s1: 4.0, s2: 8.0, s3: 12.0, s4: 16.0, s5: 20.0, s6: 24.0, s8: 32.0, s10: 40.0, s12: 48.0 };
 
     /// Snaps a free value (e.g. a dragged sidebar width) onto the grid.
     pub fn snap(v: f32) -> f32 {
@@ -267,8 +257,7 @@ pub struct Iconography {
 }
 
 impl Iconography {
-    pub const DEFAULT: Iconography =
-        Iconography { size: 16.0, small: 12.0, stroke: 1.5, rest_opacity: 0.7, hover_opacity: 1.0 };
+    pub const DEFAULT: Iconography = Iconography { size: 16.0, small: 12.0, stroke: 1.5, rest_opacity: 0.7, hover_opacity: 1.0 };
 }
 
 /// Interaction state deltas, applied uniformly by every widget.
@@ -285,8 +274,7 @@ pub struct States {
 }
 
 impl States {
-    pub const DEFAULT: States =
-        States { hover: 0.04, pressed: -0.02, pressed_scale: 0.98, dimmed: 0.45 };
+    pub const DEFAULT: States = States { hover: 0.04, pressed: -0.02, pressed_scale: 0.98, dimmed: 0.45 };
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -305,14 +293,8 @@ pub struct Motion {
 }
 
 impl Motion {
-    pub const DEFAULT: Motion = Motion {
-        curve: CubicBezier::EASE_OUT_EXPO_LIKE,
-        fast: 0.120,
-        base: 0.160,
-        slow: 0.180,
-        scroll: 0.180,
-        caret_blink: 0.530,
-    };
+    pub const DEFAULT: Motion =
+        Motion { curve: CubicBezier::EASE_OUT_EXPO_LIKE, fast: 0.120, base: 0.160, slow: 0.180, scroll: 0.180, caret_blink: 0.530 };
 }
 
 /// Every token for one appearance.
@@ -381,10 +363,24 @@ mod tests {
     fn component_sizes_sit_on_the_4px_grid() {
         let s = Sizes::DEFAULT;
         for v in [
-            s.titlebar, s.tab, s.group_header, s.omnibox, s.icon_button, s.essential,
-            s.sidebar_default, s.sidebar_min, s.sidebar_max, s.sidebar_footer, s.caption_button,
-            s.viewport_inset, s.palette_width, s.palette_input, s.palette_row, s.fade_mask,
-            s.tree_indent, s.resize_grip,
+            s.titlebar,
+            s.tab,
+            s.group_header,
+            s.omnibox,
+            s.icon_button,
+            s.essential,
+            s.sidebar_default,
+            s.sidebar_min,
+            s.sidebar_max,
+            s.sidebar_footer,
+            s.caption_button,
+            s.viewport_inset,
+            s.palette_width,
+            s.palette_input,
+            s.palette_row,
+            s.fade_mask,
+            s.tree_indent,
+            s.resize_grip,
         ] {
             assert!(on_grid(v), "{v} is off the 4px grid");
         }

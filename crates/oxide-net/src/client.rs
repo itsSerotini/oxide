@@ -23,11 +23,8 @@ const MAX_BODY: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
 const DISK_CACHE_BUDGET: u64 = 256 * 1024 * 1024;
-pub const USER_AGENT: &str = concat!(
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/",
-    env!("CARGO_PKG_VERSION"),
-    " (+https://github.com/oxide-browser)"
-);
+pub const USER_AGENT: &str =
+    concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/", env!("CARGO_PKG_VERSION"), " (+https://github.com/oxide-browser)");
 
 /// What a request is for; drives `Accept` and cookie policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,11 +65,29 @@ pub struct Request {
 
 impl Request {
     pub fn document(url: Url) -> Self {
-        Self { url, destination: Destination::Document, top_level: None, method: Method::GET, body: None, headers: Vec::new(), browser_headers: Vec::new(), credentials: true }
+        Self {
+            url,
+            destination: Destination::Document,
+            top_level: None,
+            method: Method::GET,
+            body: None,
+            headers: Vec::new(),
+            browser_headers: Vec::new(),
+            credentials: true,
+        }
     }
 
     pub fn subresource(url: Url, destination: Destination, top_level: &Url) -> Self {
-        Self { url, destination, top_level: Some(top_level.clone()), method: Method::GET, body: None, headers: Vec::new(), browser_headers: Vec::new(), credentials: true }
+        Self {
+            url,
+            destination,
+            top_level: Some(top_level.clone()),
+            method: Method::GET,
+            body: None,
+            headers: Vec::new(),
+            browser_headers: Vec::new(),
+            credentials: true,
+        }
     }
 
     /// Sets the method and body (e.g. a POST form or `fetch` with a body).
@@ -92,9 +107,27 @@ fn forbidden_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     matches!(
         n.as_str(),
-        "accept-charset" | "accept-encoding" | "access-control-request-headers" | "access-control-request-method"
-            | "connection" | "content-length" | "cookie" | "cookie2" | "date" | "dnt" | "expect" | "host"
-            | "keep-alive" | "origin" | "referer" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "user-agent" | "via"
+        "accept-charset"
+            | "accept-encoding"
+            | "access-control-request-headers"
+            | "access-control-request-method"
+            | "connection"
+            | "content-length"
+            | "cookie"
+            | "cookie2"
+            | "date"
+            | "dnt"
+            | "expect"
+            | "host"
+            | "keep-alive"
+            | "origin"
+            | "referer"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "user-agent"
+            | "via"
     ) || n.starts_with("proxy-")
         || n.starts_with("sec-")
 }
@@ -106,13 +139,10 @@ fn decode_body(encoding: &str, body: Bytes) -> Result<Bytes, NetError> {
     let r = match encoding.trim().to_ascii_lowercase().as_str() {
         "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(&body[..]).take(MAX_BODY as u64 + 1).read_to_end(&mut out),
         // "deflate" is zlib-wrapped by the spec, but some servers send raw deflate.
-        "deflate" => flate2::read::ZlibDecoder::new(&body[..])
-            .take(MAX_BODY as u64 + 1)
-            .read_to_end(&mut out)
-            .or_else(|_| {
-                out.clear();
-                flate2::read::DeflateDecoder::new(&body[..]).take(MAX_BODY as u64 + 1).read_to_end(&mut out)
-            }),
+        "deflate" => flate2::read::ZlibDecoder::new(&body[..]).take(MAX_BODY as u64 + 1).read_to_end(&mut out).or_else(|_| {
+            out.clear();
+            flate2::read::DeflateDecoder::new(&body[..]).take(MAX_BODY as u64 + 1).read_to_end(&mut out)
+        }),
         "br" => brotli_decompressor::Decompressor::new(&body[..], 64 * 1024).take(MAX_BODY as u64 + 1).read_to_end(&mut out),
         "identity" | "" => return Ok(body),
         _ => return Ok(body),
@@ -208,10 +238,8 @@ impl NetClient {
             .enable_http1()
             .enable_http2()
             .wrap_connector(http);
-        let client = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
-            .build(https);
+        let client =
+            Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(90)).pool_max_idle_per_host(8).build(https);
         Self {
             inner: Arc::new(Inner {
                 client,
@@ -295,19 +323,20 @@ impl NetClient {
             // Only GET is cached; other methods always hit the network.
             let cached = if method == Method::GET { self.inner.cache.lock().get(&key) } else { None };
             if let Some(c) = &cached
-                && c.is_fresh(Instant::now()) {
-                    progress(c.body.len() as u64, Some(c.body.len() as u64));
-                    return Ok(Response {
-                        url,
-                        status: StatusCode::from_u16(c.status).unwrap_or(StatusCode::OK),
-                        headers: c.headers.clone(),
-                        body: c.body.clone(),
-                        from_cache: true,
-                        redirects,
-                        version: http::Version::HTTP_11,
-                        elapsed: start.elapsed(),
-                    });
-                }
+                && c.is_fresh(Instant::now())
+            {
+                progress(c.body.len() as u64, Some(c.body.len() as u64));
+                return Ok(Response {
+                    url,
+                    status: StatusCode::from_u16(c.status).unwrap_or(StatusCode::OK),
+                    headers: c.headers.clone(),
+                    body: c.body.clone(),
+                    from_cache: true,
+                    redirects,
+                    version: http::Version::HTTP_11,
+                    elapsed: start.elapsed(),
+                });
+            }
 
             let mut builder = http::Request::builder()
                 .method(method.clone())
@@ -342,9 +371,8 @@ impl NetClient {
                     builder = builder.header(header::IF_MODIFIED_SINCE, lm);
                 }
             }
-            let http_req = builder
-                .body(Full::new(body_bytes.clone().unwrap_or_default()))
-                .map_err(|e| NetError::InvalidUrl(e.to_string()))?;
+            let http_req =
+                builder.body(Full::new(body_bytes.clone().unwrap_or_default())).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
             let resp = self.inner.client.request(http_req).await.map_err(|e| match classify(&url, e) {
                 NetError::Connect(_) | NetError::Tls(_) | NetError::Http(_) if upgraded => {
                     NetError::HttpsOnly(url.host_str().unwrap_or_default().to_string())
@@ -383,26 +411,23 @@ impl NetClient {
             }
 
             if parts.status == StatusCode::NOT_MODIFIED
-                && let Some(c) = cached {
-                    self.inner.cache.lock().refresh(&key, &parts.headers);
-                    progress(c.body.len() as u64, Some(c.body.len() as u64));
-                    return Ok(Response {
-                        url,
-                        status: StatusCode::OK,
-                        headers: c.headers,
-                        body: c.body,
-                        from_cache: true,
-                        redirects,
-                        version: parts.version,
-                        elapsed: start.elapsed(),
-                    });
-                }
+                && let Some(c) = cached
+            {
+                self.inner.cache.lock().refresh(&key, &parts.headers);
+                progress(c.body.len() as u64, Some(c.body.len() as u64));
+                return Ok(Response {
+                    url,
+                    status: StatusCode::OK,
+                    headers: c.headers,
+                    body: c.body,
+                    from_cache: true,
+                    redirects,
+                    version: parts.version,
+                    elapsed: start.elapsed(),
+                });
+            }
 
-            let total = parts
-                .headers
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok());
+            let total = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
             let mut buf = BytesMut::with_capacity(total.unwrap_or(16 * 1024).min(MAX_BODY as u64) as usize);
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|e| NetError::Http(e.to_string()))?;

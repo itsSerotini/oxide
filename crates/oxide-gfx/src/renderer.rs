@@ -41,9 +41,7 @@ pub struct Gfx {
 impl Gfx {
     pub async fn new(window: Arc<Window>) -> Result<Self> {
         let size = window.inner_size();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-            Box::new(window.clone()),
-        ));
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(window.clone())));
         let surface = instance.create_surface(window.clone()).context("create surface")?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -57,10 +55,7 @@ impl Gfx {
         let adapter_info = adapter.get_info();
         tracing::info!(name = %adapter_info.name, backend = ?adapter_info.backend, "GPU adapter");
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("oxide device"),
-                ..Default::default()
-            })
+            .request_device(&wgpu::DeviceDescriptor { label: Some("oxide device"), ..Default::default() })
             .await
             .context("request device")?;
 
@@ -195,12 +190,7 @@ impl Gfx {
         self.images.prepare(&self.device, &self.queue, scene.layers().iter().flat_map(|l| l.images.iter().map(|(_, d)| d)));
 
         while self.text_renderers.len() < scene.layers().len() {
-            self.text_renderers.push(TextRenderer::new(
-                &mut self.atlas,
-                &self.device,
-                wgpu::MultisampleState::default(),
-                None,
-            ));
+            self.text_renderers.push(TextRenderer::new(&mut self.atlas, &self.device, wgpu::MultisampleState::default(), None));
         }
         for (i, layer) in scene.layers().iter().enumerate() {
             stats.texts += layer.text.len();
@@ -218,9 +208,7 @@ impl Gfx {
 
         let _encode = tracing::trace_span!("gfx.encode").entered();
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("oxide frame") });
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("oxide frame") });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("oxide main pass"),
@@ -228,10 +216,7 @@ impl Gfx {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear.to_wgpu()),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear.to_wgpu()), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -252,11 +237,10 @@ impl Gfx {
                 }
                 self.quads.draw(&mut pass, cursor..under.end);
                 if !layer.text.is_empty()
-                    && let Err(err) =
-                        self.text_renderers[i].render(&self.atlas, &self.viewport, &mut pass)
-                    {
-                        tracing::warn!(?err, "text render failed");
-                    }
+                    && let Err(err) = self.text_renderers[i].render(&self.atlas, &self.viewport, &mut pass)
+                {
+                    tracing::warn!(?err, "text render failed");
+                }
                 self.quads.draw(&mut pass, over);
             }
         }

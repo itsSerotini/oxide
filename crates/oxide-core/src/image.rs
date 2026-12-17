@@ -103,11 +103,7 @@ pub fn decode(bytes: &[u8], content_type: Option<&str>, url: &str) -> Option<Dec
     }
     let img = image::load_from_memory(bytes).ok()?;
     let (w, h) = (img.width(), img.height());
-    let img = if w > MAX_DIM || h > MAX_DIM {
-        img.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Triangle)
-    } else {
-        img
-    };
+    let img = if w > MAX_DIM || h > MAX_DIM { img.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Triangle) } else { img };
     let mut rgba = img.to_rgba8();
     let (rw, rh) = rgba.dimensions();
     premultiply(&mut rgba);
@@ -184,9 +180,12 @@ pub fn data_url(url: &str) -> Option<(Vec<u8>, String)> {
 /// The URL an `<img>` displays: `src`, else the first `srcset` candidate.
 pub fn img_source(doc: &Document, n: NodeId, base: &Url) -> Option<Url> {
     let e = doc.element(n)?;
-    let src = e.attr("src").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
-        e.attr("srcset").and_then(|s| s.split(',').next()).and_then(|c| c.split_whitespace().next()).map(str::to_string)
-    })?;
+    let src = e
+        .attr("src")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| e.attr("srcset").and_then(|s| s.split(',').next()).and_then(|c| c.split_whitespace().next()).map(str::to_string))?;
     base.join(&src).ok()
 }
 
@@ -206,9 +205,10 @@ pub fn image_urls(page: &Page) -> Vec<Url> {
             continue;
         }
         if &*e.name == "img"
-            && let Some(u) = img_source(doc, n, &page.base) {
-                push(u, &mut out);
-            }
+            && let Some(u) = img_source(doc, n, &page.base)
+        {
+            push(u, &mut out);
+        }
         for u in [&s.background_image, &s.mask_image].into_iter().flatten() {
             if let Ok(u) = page.base.join(u) {
                 push(u, &mut out);

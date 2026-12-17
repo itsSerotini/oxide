@@ -19,22 +19,54 @@ use crate::watchdog::WatchdogConfig;
 
 #[derive(Debug)]
 pub enum LoadEvent {
-    Progress { tab: TabId, nav: u64, progress: f32 },
-    Done { tab: TabId, nav: u64, result: Result<Arc<Page>, PageError> },
+    Progress {
+        tab: TabId,
+        nav: u64,
+        progress: f32,
+    },
+    Done {
+        tab: TabId,
+        nav: u64,
+        result: Result<Arc<Page>, PageError>,
+    },
     /// More of the page's images have been decoded.
-    ImagesUpdated { tab: TabId, nav: u64 },
+    ImagesUpdated {
+        tab: TabId,
+        nav: u64,
+    },
     /// Scripts changed the DOM: a restyled snapshot replaces the tab's page.
-    Updated { tab: TabId, nav: u64, page: Arc<Page> },
+    Updated {
+        tab: TabId,
+        nav: u64,
+        page: Arc<Page>,
+    },
     /// A script (or a link click it handled) asked to navigate the tab.
-    Navigate { tab: TabId, nav: u64, url: String, post: Option<crate::PostBody> },
+    Navigate {
+        tab: TabId,
+        nav: u64,
+        url: String,
+        post: Option<crate::PostBody>,
+    },
     /// The page's renderer process died: the tab shows a crash page.
-    Crashed { tab: TabId, nav: u64, reason: String },
+    Crashed {
+        tab: TabId,
+        nav: u64,
+        reason: String,
+    },
     /// The page's renderer stopped answering (`true`) or answers again (`false`); see
     /// [`crate::watchdog`]. The UI offers to wait or to stop it.
-    Unresponsive { tab: TabId, nav: u64, unresponsive: bool },
+    Unresponsive {
+        tab: TabId,
+        nav: u64,
+        unresponsive: bool,
+    },
     /// The renderer was stopped because it hung: by the watchdog, or `by_user` choosing
     /// *Stop*. The tab shows the stopped page.
-    Hung { tab: TabId, nav: u64, by_user: bool },
+    Hung {
+        tab: TabId,
+        nav: u64,
+        by_user: bool,
+    },
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -155,11 +187,12 @@ impl Loader {
                 let (itx, iwake) = (tx.clone(), wake.clone());
                 let notify = move || {
                     if let Ok(mut l) = last.lock()
-                        && l.elapsed() >= std::time::Duration::from_millis(50) {
-                            *l = std::time::Instant::now();
-                            let _ = itx.send(LoadEvent::ImagesUpdated { tab, nav });
-                            iwake();
-                        }
+                        && l.elapsed() >= std::time::Duration::from_millis(50)
+                    {
+                        *l = std::time::Instant::now();
+                        let _ = itx.send(LoadEvent::ImagesUpdated { tab, nav });
+                        iwake();
+                    }
                 };
                 crate::image::load_images(&net, page, Arc::new(notify)).await;
                 let _ = tx.send(LoadEvent::ImagesUpdated { tab, nav });

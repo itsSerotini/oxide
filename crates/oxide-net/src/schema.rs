@@ -58,10 +58,8 @@ pub fn migrate(conn: &mut Connection, db: &'static str, migrations: &[&str]) -> 
 mod tests {
     use super::*;
 
-    const MIGRATIONS: &[&str] = &[
-        "CREATE TABLE IF NOT EXISTS t (a INTEGER NOT NULL);",
-        "ALTER TABLE t ADD COLUMN b TEXT NOT NULL DEFAULT 'x';",
-    ];
+    const MIGRATIONS: &[&str] =
+        &["CREATE TABLE IF NOT EXISTS t (a INTEGER NOT NULL);", "ALTER TABLE t ADD COLUMN b TEXT NOT NULL DEFAULT 'x';"];
 
     #[test]
     fn fresh_database_reaches_the_latest_version() {
@@ -109,8 +107,7 @@ mod tests {
         let broken = [MIGRATIONS[0], "CREATE TABLE u (x); THIS IS NOT SQL;"];
         assert!(migrate(&mut conn, "test.db", &broken).is_err());
         assert_eq!(version(&conn).unwrap(), 1);
-        let u_exists: i64 =
-            conn.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'u'", [], |r| r.get(0)).unwrap();
+        let u_exists: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'u'", [], |r| r.get(0)).unwrap();
         assert_eq!(u_exists, 0, "the half-applied migration was rolled back");
     }
 }

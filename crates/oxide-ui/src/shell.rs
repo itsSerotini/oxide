@@ -44,16 +44,31 @@ pub enum Action {
     Window(WindowAction),
     SidebarWidth(f32),
     /// Follow a link (resolved URL) in a tab, or in a new tab.
-    Navigate { tab: TabId, url: String, new_tab: bool },
+    Navigate {
+        tab: TabId,
+        url: String,
+        new_tab: bool,
+    },
     /// Pointer activity over a page (hit-tested element; `None`: no element). Routed to
     /// the page thread by `app.rs`.
-    PageInput { tab: TabId, event: PageEvent },
+    PageInput {
+        tab: TabId,
+        event: PageEvent,
+    },
     /// A click inside a page: dispatched to the page's scripts if it has any (handled in
     /// `app.rs`, which owns the loader), otherwise a plain link follow.
-    PageClick { tab: TabId, node: Option<oxide_html::NodeId>, link: Option<String>, new_tab: bool },
+    PageClick {
+        tab: TabId,
+        node: Option<oxide_html::NodeId>,
+        link: Option<String>,
+        new_tab: bool,
+    },
     /// The user's answer to an unresponsive page: stop it, or keep waiting. Routed to the
     /// page's broker by `app.rs`.
-    PageHang { tab: TabId, stop: bool },
+    PageHang {
+        tab: TabId,
+        stop: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -128,9 +143,7 @@ impl Shell {
     }
 
     pub fn is_bookmarked(&self) -> bool {
-        self.browser
-            .active_tab()
-            .is_some_and(|t| self.browser.bookmarks.iter().any(|b| b.url == t.url()))
+        self.browser.active_tab().is_some_and(|t| self.browser.bookmarks.iter().any(|b| b.url == t.url()))
     }
 
     /// Applies an action; returns a window action for the event loop if one is needed.
@@ -253,8 +266,7 @@ impl Shell {
             Command::ToggleSplit => self.browser.toggle_split(),
             Command::ToggleTheme => {
                 let cur = self.theme().mode;
-                self.theme_override =
-                    Some(if cur == ThemeMode::Dark { ThemeMode::Light } else { ThemeMode::Dark });
+                self.theme_override = Some(if cur == ThemeMode::Dark { ThemeMode::Light } else { ThemeMode::Dark });
             }
             Command::FollowSystemTheme => self.theme_override = None,
             Command::OpenDesignSystem => self.open_internal("oxide://tokens"),

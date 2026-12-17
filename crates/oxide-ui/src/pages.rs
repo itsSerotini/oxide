@@ -6,9 +6,9 @@ use oxide_core::page::PageError;
 use oxide_core::{LoadState, Tab, host_of};
 use oxide_gfx::{Color, Point, Quad, Rect};
 
+use crate::commands::Command;
 use crate::icons::Icon;
 use crate::motion::CubicBezier;
-use crate::commands::Command;
 use crate::shell::{Action, Shell};
 use crate::tokens::{Palette, Theme, ThemeMode};
 use crate::ui::{Align, Ui, id};
@@ -92,8 +92,22 @@ fn unresponsive_bar(ui: &mut Ui, tab: &Tab, frame: Rect, actions: &mut Vec<Actio
     let text_x = icon.right() + tk.space.s3;
     let buttons_w = stop_w + wait_w + tk.space.s2 + tk.space.s2;
     let text_w = (bar.right() - buttons_w - tk.space.s2 - text_x).max(0.0);
-    ui.label(&title, "This page isn't responding", Rect::new(text_x, bar.y + tk.space.s1, text_w, title.line_height), p.text_primary, Align::Start, Some(p.bg_elevated));
-    ui.label(&meta, "A script is keeping it busy.", Rect::new(text_x, bar.y + tk.space.s1 + title.line_height + 2.0, text_w, meta.line_height), p.text_secondary, Align::Start, Some(p.bg_elevated));
+    ui.label(
+        &title,
+        "This page isn't responding",
+        Rect::new(text_x, bar.y + tk.space.s1, text_w, title.line_height),
+        p.text_primary,
+        Align::Start,
+        Some(p.bg_elevated),
+    );
+    ui.label(
+        &meta,
+        "A script is keeping it busy.",
+        Rect::new(text_x, bar.y + tk.space.s1 + title.line_height + 2.0, text_w, meta.line_height),
+        p.text_secondary,
+        Align::Start,
+        Some(p.bg_elevated),
+    );
 
     let bh = tk.space.s8;
     let by = bar.center().y - bh * 0.5;
@@ -135,9 +149,23 @@ fn hibernated(ui: &mut Ui, tab: &Tab, frame: Rect, actions: &mut Vec<Action>) ->
     let ir = Rect::new(c.x - 12.0, c.y - tk.space.s12, 24.0, 24.0);
     ui.icon(Icon::Moon, ir, p.text_primary, tk.icon.rest_opacity, p.bg_canvas);
     let style = tk.type_.title;
-    ui.label(&style, "This tab is hibernating", Rect::new(frame.x, c.y - tk.space.s4, frame.w, tk.space.s5), p.text_primary, Align::Center, None);
+    ui.label(
+        &style,
+        "This tab is hibernating",
+        Rect::new(frame.x, c.y - tk.space.s4, frame.w, tk.space.s5),
+        p.text_primary,
+        Align::Center,
+        None,
+    );
     let meta = tk.type_.meta;
-    ui.label(&meta, "Its renderer was discarded to save memory. Click to wake it.", Rect::new(frame.x, c.y + tk.space.s2, frame.w, tk.space.s5), p.text_secondary, Align::Center, None);
+    ui.label(
+        &meta,
+        "Its renderer was discarded to save memory. Click to wake it.",
+        Rect::new(frame.x, c.y + tk.space.s2, frame.w, tk.space.s5),
+        p.text_secondary,
+        Align::Center,
+        None,
+    );
     if resp.clicked {
         actions.push(Action::Activate(tab.id));
     }
@@ -194,13 +222,7 @@ fn placeholder(ui: &mut Ui, tab: &Tab, frame: Rect) -> f32 {
     ui.label(&heading, host, Rect::new(x, y, col_w, heading.line_height), p.text_primary, Align::Start, Some(p.bg_canvas));
     y += heading.line_height + tk.space.s2;
     let body = tk.type_.body.wrapped(col_w);
-    let m = ui.text_at(
-        &body,
-        "This tab hasn't been loaded yet. Press Ctrl R to load it.",
-        x,
-        y,
-        p.text_secondary,
-    );
+    let m = ui.text_at(&body, "This tab hasn't been loaded yet. Press Ctrl R to load it.", x, y, p.text_secondary);
     y += m.height + tk.space.s4;
     // Policy chip.
     let meta = tk.type_.meta;
@@ -265,7 +287,14 @@ fn section(ui: &mut Ui, title: &str, note: &str, x: f32, y: &mut f32, w: f32) {
     let hw = ui.measure(&heading, title).width;
     ui.label(&heading, title, Rect::new(x, *y, hw + 1.0, heading.line_height), p.text_primary, Align::Start, None);
     let meta = tk.type_.meta;
-    ui.label(&meta, note, Rect::new(x + hw + tk.space.s3, *y + 6.0, w - hw - tk.space.s3, 16.0), p.text_tertiary, Align::Start, Some(p.bg_canvas));
+    ui.label(
+        &meta,
+        note,
+        Rect::new(x + hw + tk.space.s3, *y + 6.0, w - hw - tk.space.s3, 16.0),
+        p.text_tertiary,
+        Align::Start,
+        Some(p.bg_canvas),
+    );
     *y += heading.line_height + tk.space.s4;
 }
 
@@ -304,15 +333,10 @@ fn design_system(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
     let gap = tk.space.s3;
     let sw = ((col_w - 4.0 * gap) / 5.0).floor();
     let sh = 72.0 + tk.space.s10;
-    for (i, (name, c)) in [
-        ("canvas", p.bg_canvas),
-        ("sidebar", p.bg_sidebar),
-        ("surface", p.bg_surface),
-        ("elevated", p.bg_elevated),
-        ("hover", p.bg_hover),
-    ]
-    .into_iter()
-    .enumerate()
+    for (i, (name, c)) in
+        [("canvas", p.bg_canvas), ("sidebar", p.bg_sidebar), ("surface", p.bg_surface), ("elevated", p.bg_elevated), ("hover", p.bg_hover)]
+            .into_iter()
+            .enumerate()
     {
         swatch(ui, Rect::new(x + i as f32 * (sw + gap), y, sw, sh), c, name, &hex(c));
     }
@@ -380,14 +404,10 @@ fn design_system(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
     // Interaction states.
     section(ui, "States", "hover +4% luminance · pressed −2% and 0.98 scale · focus 2px ring", x, &mut y, col_w);
     let theme: Theme = ui.theme;
-    for (i, (name, hov, press, focus)) in [
-        ("default", 0.0, 0.0, false),
-        ("hover", 1.0, 0.0, false),
-        ("pressed", 1.0, 1.0, false),
-        ("focus-visible", 0.0, 0.0, true),
-    ]
-    .into_iter()
-    .enumerate()
+    for (i, (name, hov, press, focus)) in
+        [("default", 0.0, 0.0, false), ("hover", 1.0, 0.0, false), ("pressed", 1.0, 1.0, false), ("focus-visible", 0.0, 0.0, true)]
+            .into_iter()
+            .enumerate()
     {
         let w4 = ((col_w - 3.0 * gap) / 4.0).floor();
         let r = Rect::new(x + i as f32 * (w4 + gap), y, w4, 36.0);
@@ -460,7 +480,14 @@ fn design_system(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
         let op = tk.icon.rest_opacity + (tk.icon.hover_opacity - tk.icon.rest_opacity) * resp.hover_t;
         ui.icon(icon, Rect::new(cell.x, cell.y + tk.space.s2, cell.w, 24.0), p.text_primary, op, bg);
         let badge = tk.type_.badge;
-        ui.label(&badge, icon.name(), Rect::new(cell.x + tk.space.s1, cell.y + 32.0, cell.w - tk.space.s2, 16.0), p.text_tertiary, Align::Center, Some(bg));
+        ui.label(
+            &badge,
+            icon.name(),
+            Rect::new(cell.x + tk.space.s1, cell.y + 32.0, cell.w - tk.space.s2, 16.0),
+            p.text_tertiary,
+            Align::Center,
+            Some(bg),
+        );
     }
     y += (Icon::ALL.len().div_ceil(cols)) as f32 * 64.0;
 

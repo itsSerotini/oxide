@@ -52,12 +52,7 @@ impl Quad {
     /// A round-capped stroke from `a` to `b`.
     pub fn segment(a: Point, b: Point, width: f32, color: Color) -> Self {
         let pad = width;
-        let r = Rect::new(
-            a.x.min(b.x) - pad,
-            a.y.min(b.y) - pad,
-            (a.x - b.x).abs() + 2.0 * pad,
-            (a.y - b.y).abs() + 2.0 * pad,
-        );
+        let r = Rect::new(a.x.min(b.x) - pad, a.y.min(b.y) - pad, (a.x - b.x).abs() + 2.0 * pad, (a.y - b.y).abs() + 2.0 * pad);
         let mut q = Self::base(r, color, KIND_SEGMENT);
         q.params[3] = width;
         q.line = [a.x, a.y, b.x, b.y];

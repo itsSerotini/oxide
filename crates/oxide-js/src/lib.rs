@@ -38,8 +38,13 @@ pub fn is_classic_script(ty: Option<&str>) -> bool {
         None => true,
         Some(t) => matches!(
             t.as_str(),
-            "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript"
-                | "application/x-javascript" | "text/jscript" | "module"
+            "" | "text/javascript"
+                | "application/javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+                | "text/jscript"
+                | "module"
         ),
     }
 }
@@ -79,9 +84,10 @@ impl Runtime {
             Err(_) => return,
         };
         if let Some(f) = f.as_callable()
-            && let Err(e) = f.call(&JsValue::undefined(), args, &mut self.ctx) {
-                self.report(&format!("Uncaught {e}"));
-            }
+            && let Err(e) = f.call(&JsValue::undefined(), args, &mut self.ctx)
+        {
+            self.report(&format!("Uncaught {e}"));
+        }
         self.run_jobs();
     }
 

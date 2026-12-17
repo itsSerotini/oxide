@@ -65,11 +65,7 @@ fn push_decoded(out: &mut String, s: &str, in_attribute: bool) {
 }
 
 fn normalize_newlines(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.contains('\r') {
-        std::borrow::Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(s)
-    }
+    if s.contains('\r') { std::borrow::Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n")) } else { std::borrow::Cow::Borrowed(s) }
 }
 
 impl<'a> Tokenizer<'a> {
@@ -87,9 +83,7 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn starts_with_ci(&self, at: usize, pat: &str) -> bool {
-        self.bytes()
-            .get(at..at + pat.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(pat.as_bytes()))
+        self.bytes().get(at..at + pat.len()).is_some_and(|s| s.eq_ignore_ascii_case(pat.as_bytes()))
     }
 
     fn text(&self, raw: &str, decode: bool) -> Token {
@@ -127,11 +121,7 @@ impl<'a> Tokenizer<'a> {
             self.pos += 1;
         }
         let raw = &self.src[start..self.pos];
-        if raw.bytes().any(|c| c.is_ascii_uppercase()) {
-            Atom::from(raw.to_ascii_lowercase())
-        } else {
-            Atom::from(raw)
-        }
+        if raw.bytes().any(|c| c.is_ascii_uppercase()) { Atom::from(raw.to_ascii_lowercase()) } else { Atom::from(raw) }
     }
 
     fn skip_ws(&mut self) {

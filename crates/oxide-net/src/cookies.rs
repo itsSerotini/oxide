@@ -75,8 +75,7 @@ fn domain_matches(host: &str, domain: &str) -> bool {
 }
 
 fn path_matches(req: &str, cookie: &str) -> bool {
-    req == cookie
-        || (req.starts_with(cookie) && (cookie.ends_with('/') || req[cookie.len()..].starts_with('/')))
+    req == cookie || (req.starts_with(cookie) && (cookie.ends_with('/') || req[cookie.len()..].starts_with('/')))
 }
 
 impl CookieJar {
@@ -123,9 +122,8 @@ impl CookieJar {
             expires,
             partition: site_of(top_level),
         };
-        self.cookies.retain(|o| {
-            !(o.name == stored.name && o.domain == stored.domain && o.path == stored.path && o.partition == stored.partition)
-        });
+        self.cookies
+            .retain(|o| !(o.name == stored.name && o.domain == stored.domain && o.path == stored.path && o.partition == stored.partition));
         let live = stored.expires.is_none_or(|e| e > Instant::now());
         self.persist(&stored, live);
         if live {
@@ -155,7 +153,8 @@ impl CookieJar {
             }
         };
         let mut cookies = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT name, value, domain, host_only, path, secure, http_only, same_site, expires, partition FROM cookies")
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT name, value, domain, host_only, path, secure, http_only, same_site, expires, partition FROM cookies")
             && let Ok(rows) = stmt.query_map([], |r| {
                 Ok(StoredCookie {
                     name: r.get(0)?,
@@ -228,8 +227,9 @@ impl CookieJar {
             return;
         }
         let partition = site_of(url);
-        let clobbers_http_only =
-            self.cookies.iter().any(|o| o.http_only && o.name == c.name() && o.partition == partition && domain_matches(url.host_str().unwrap_or_default(), &o.domain));
+        let clobbers_http_only = self.cookies.iter().any(|o| {
+            o.http_only && o.name == c.name() && o.partition == partition && domain_matches(url.host_str().unwrap_or_default(), &o.domain)
+        });
         if !clobbers_http_only {
             self.set_from_header(url, url, value);
         }
@@ -307,11 +307,7 @@ mod tests {
         let conn = rusqlite::Connection::open(db).unwrap();
         conn.execute_batch(MIGRATIONS[0]).unwrap();
         let far = crate::cache::unix_ms(std::time::SystemTime::now()) + 3_600_000;
-        conn.execute(
-            "INSERT INTO cookies VALUES ('old', '1', 'site.example', 1, '/', 0, 0, 'Lax', ?1, 'site.example')",
-            [far],
-        )
-        .unwrap();
+        conn.execute("INSERT INTO cookies VALUES ('old', '1', 'site.example', 1, '/', 0, 0, 'Lax', ?1, 'site.example')", [far]).unwrap();
         assert_eq!(schema::version(&conn).unwrap(), 0);
     }
 

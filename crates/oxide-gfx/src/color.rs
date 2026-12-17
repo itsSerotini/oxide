@@ -21,12 +21,7 @@ impl Color {
 
     /// `0xRRGGBB`, fully opaque.
     pub const fn hex(rgb: u32) -> Self {
-        Self::rgba(
-            ((rgb >> 16) & 0xff) as f32 / 255.0,
-            ((rgb >> 8) & 0xff) as f32 / 255.0,
-            (rgb & 0xff) as f32 / 255.0,
-            1.0,
-        )
+        Self::rgba(((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0, (rgb & 0xff) as f32 / 255.0, 1.0)
     }
 
     pub const fn with_alpha(self, a: f32) -> Self {
@@ -61,11 +56,7 @@ impl Color {
 
     /// Shifts luminance by `amount` (−1..1) towards white or black.
     pub fn shade(self, amount: f32) -> Self {
-        if amount >= 0.0 {
-            self.mix(Color::WHITE.with_alpha(self.a), amount)
-        } else {
-            self.mix(Color::BLACK.with_alpha(self.a), -amount)
-        }
+        if amount >= 0.0 { self.mix(Color::WHITE.with_alpha(self.a), amount) } else { self.mix(Color::BLACK.with_alpha(self.a), -amount) }
     }
 
     pub fn to_array(self) -> [f32; 4] {

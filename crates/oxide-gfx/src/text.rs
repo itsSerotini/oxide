@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use glyphon::{
-    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds,
-    TextRenderer, Viewport, Weight, Wrap,
+    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
+    Weight, Wrap,
 };
 
 use crate::TextItem;
@@ -113,10 +113,7 @@ impl TextSystem {
             }
         }
         let pick = |wanted: &[&str], fallback: &str| -> String {
-            wanted
-                .iter()
-                .find_map(|n| installed.get(&n.to_lowercase()).cloned())
-                .unwrap_or_else(|| fallback.to_string())
+            wanted.iter().find_map(|n| installed.get(&n.to_lowercase()).cloned()).unwrap_or_else(|| fallback.to_string())
         };
         let ui_family = pick(UI_FAMILIES, "sans-serif");
         let mono_family = pick(MONO_FAMILIES, "monospace");
@@ -165,9 +162,7 @@ impl TextSystem {
                     .installed
                     .get(&lower)
                     .cloned()
-                    .or_else(|| {
-                        ALIASES.iter().find(|(a, _)| *a == lower).and_then(|(_, t)| self.installed.get(&t.to_lowercase()).cloned())
-                    })
+                    .or_else(|| ALIASES.iter().find(|(a, _)| *a == lower).and_then(|(_, t)| self.installed.get(&t.to_lowercase()).cloned()))
                     .map(FamilyName::Named),
             };
             if f.is_some() {
@@ -261,10 +256,7 @@ impl TextSystem {
         if let Some(e) = self.entries.get(&key) {
             return e.metrics;
         }
-        let mut buffer = self
-            .scratch
-            .take()
-            .unwrap_or_else(|| Buffer::new(&mut self.font_system, Metrics::new(16.0, 20.0)));
+        let mut buffer = self.scratch.take().unwrap_or_else(|| Buffer::new(&mut self.font_system, Metrics::new(16.0, 20.0)));
         let m = self.shape_into(&mut buffer, style, text);
         self.scratch = Some(buffer);
         if self.widths.len() > 200_000 {
@@ -304,9 +296,7 @@ impl TextSystem {
                 custom_glyphs: &[],
             })
         });
-        if let Err(err) =
-            renderer.prepare(device, queue, &mut self.font_system, atlas, viewport, areas, &mut self.swash)
-        {
+        if let Err(err) = renderer.prepare(device, queue, &mut self.font_system, atlas, viewport, areas, &mut self.swash) {
             tracing::warn!(?err, "text prepare failed");
         }
     }

@@ -116,9 +116,7 @@ impl<'a> Tokenizer<'a> {
 
     fn starts_ident(&self, off: usize) -> bool {
         match self.at(off) {
-            Some(b'-') => {
-                self.at(off + 1).is_some_and(|c| is_name_start(c) || c == b'-') || self.valid_escape(off + 1)
-            }
+            Some(b'-') => self.at(off + 1).is_some_and(|c| is_name_start(c) || c == b'-') || self.valid_escape(off + 1),
             Some(c) if is_name_start(c) => true,
             Some(b'\\') => self.valid_escape(off),
             _ => false,

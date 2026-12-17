@@ -47,10 +47,7 @@ fn dom_building_and_queries() {
     );
     assert_eq!(errors(&mut r), Vec::<String>::new());
     assert!(r.take_dirty());
-    assert_eq!(
-        body_html(&r),
-        r#"<ul id="list">!<li class="a" data-x="1">one</li><li class="b">two</li></ul>"#
-    );
+    assert_eq!(body_html(&r), r#"<ul id="list">!<li class="a" data-x="1">one</li><li class="b">two</li></ul>"#);
     assert_eq!(r.eval("String(__count) + document.title").unwrap(), "2Changed");
     assert_eq!(r.eval("document.querySelector('li') === document.querySelectorAll('li')[0]").unwrap(), "true");
 }
@@ -256,11 +253,9 @@ fn cancelled_keydown_inserts_nothing() {
 
 #[test]
 fn checkboxes_radios_and_labels() {
-    let mut r = rt(
-        "<body><input type=checkbox id=c><label id=l for=c>check</label>
+    let mut r = rt("<body><input type=checkbox id=c><label id=l for=c>check</label>
          <input type=radio name=g id=r1 checked><input type=radio name=g id=r2>
-         <input type=checkbox id=locked onclick='return false'></body>",
-    );
+         <input type=checkbox id=locked onclick='return false'></body>");
     r.dispatch_click(find(&r, "c"));
     assert_eq!(r.eval("document.getElementById('c').checked").unwrap(), "true");
     r.dispatch_click(find(&r, "l"));
@@ -273,20 +268,15 @@ fn checkboxes_radios_and_labels() {
 
 #[test]
 fn forms_submit_with_get_and_post() {
-    let mut r = rt(
-        "<body><form id=f action=/search><input name=q id=q><input type=checkbox name=x value=1 checked>
+    let mut r = rt("<body><form id=f action=/search><input name=q id=q><input type=checkbox name=x value=1 checked>
          <select name=s><option value=a>A<option value=b selected>B</select><button id=go name=btn value=go>Go</button></form>
          <form id=p method=post action=/login><input name=user id=u><input type=password name=pw value='a&b c'></form>
-         <form id=m method=post enctype=multipart/form-data action=/up><input name=note value=hi></form></body>",
-    );
+         <form id=m method=post enctype=multipart/form-data action=/up><input name=note value=hi></form></body>");
     let q = find(&r, "q");
     r.dispatch_click(q);
     type_text(&mut r, "rust lang");
     r.key_down(&key("Enter"));
-    assert_eq!(
-        r.take_requests(),
-        vec![HostRequest::Navigate("https://example.test/search?q=rust+lang&x=1&s=b&btn=go".into())]
-    );
+    assert_eq!(r.take_requests(), vec![HostRequest::Navigate("https://example.test/search?q=rust+lang&x=1&s=b&btn=go".into())]);
     // POST forms submit a urlencoded body.
     let u = find(&r, "u");
     r.dispatch_click(u);
@@ -353,7 +343,9 @@ fn fetch_sends_bodies_headers_and_modes() {
     let fetches: Vec<_> = reqs
         .iter()
         .filter_map(|q| match q {
-            HostRequest::Fetch { url, method, body, headers, mode, credentials, .. } => Some((url.clone(), method.clone(), body.clone(), headers.clone(), mode.clone(), credentials.clone())),
+            HostRequest::Fetch { url, method, body, headers, mode, credentials, .. } => {
+                Some((url.clone(), method.clone(), body.clone(), headers.clone(), mode.clone(), credentials.clone()))
+            }
             _ => None,
         })
         .collect();

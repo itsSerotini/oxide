@@ -10,10 +10,7 @@ use smallvec::SmallVec;
 use crate::dom::{Atom, Attr, Document, ElementData, NodeData, NodeId};
 
 fn is_void(n: &str) -> bool {
-    matches!(
-        n,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr"
-    )
+    matches!(n, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
 }
 
 impl Document {

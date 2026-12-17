@@ -26,10 +26,13 @@ fn windows_icon() {
         let mut pm = tiny_skia::Pixmap::new(px, px).expect("pixmap");
         resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
         // tiny-skia is premultiplied; ICO wants straight alpha.
-        pm.pixels().iter().flat_map(|p| {
-            let c = p.demultiply();
-            [c.red(), c.green(), c.blue(), c.alpha()]
-        }).collect()
+        pm.pixels()
+            .iter()
+            .flat_map(|p| {
+                let c = p.demultiply();
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            })
+            .collect()
     };
     let frames: Vec<IcoFrame> = [16u32, 20, 24, 32, 40, 48, 64, 256]
         .iter()

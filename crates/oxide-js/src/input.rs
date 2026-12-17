@@ -122,9 +122,8 @@ impl Runtime {
             None => true,
         };
         if proceed && button == 0 {
-            let target = with(|st| {
-                node.and_then(|n| std::iter::once(n).chain(st.doc.ancestors(n)).find(|&a| form::is_focusable(&st.doc, a)))
-            });
+            let target =
+                with(|st| node.and_then(|n| std::iter::once(n).chain(st.doc.ancestors(n)).find(|&a| form::is_focusable(&st.doc, a))));
             // Clicking the focused field keeps its caret.
             if target.is_none() || target != with(|st| st.form.focus) {
                 self.focus(target, false);
@@ -163,7 +162,11 @@ impl Runtime {
                 .descendants(Document::ROOT)
                 .filter(|&n| {
                     form::is_focusable(doc, n)
-                        && !doc.element(n).and_then(|e| e.attr("tabindex")).and_then(|t| t.trim().parse::<i32>().ok()).is_some_and(|t| t < 0)
+                        && !doc
+                            .element(n)
+                            .and_then(|e| e.attr("tabindex"))
+                            .and_then(|t| t.trim().parse::<i32>().ok())
+                            .is_some_and(|t| t < 0)
                 })
                 .collect();
             if all.is_empty() {
@@ -223,8 +226,18 @@ impl Runtime {
         let Some(f) = focus else { return };
         let (tag, ty) = with(|st| tag_and_type(&st.doc, f));
         let activates = match k.key.as_str() {
-            "Enter" => tag == "a" || tag == "area" || tag == "summary" || (tag == "button") || (tag == "input" && matches!(ty.as_str(), "submit" | "button" | "reset" | "image")),
-            " " => tag == "button" || tag == "summary" || (tag == "input" && matches!(ty.as_str(), "checkbox" | "radio" | "submit" | "button" | "reset")),
+            "Enter" => {
+                tag == "a"
+                    || tag == "area"
+                    || tag == "summary"
+                    || (tag == "button")
+                    || (tag == "input" && matches!(ty.as_str(), "submit" | "button" | "reset" | "image"))
+            }
+            " " => {
+                tag == "button"
+                    || tag == "summary"
+                    || (tag == "input" && matches!(ty.as_str(), "checkbox" | "radio" | "submit" | "button" | "reset"))
+            }
             _ => false,
         };
         if activates {

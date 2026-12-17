@@ -25,6 +25,7 @@ pub use oxide_js::{KeyInput, Modifiers};
 use oxide_net::{Destination, NetClient, Request};
 use url::Url;
 
+use crate::TabId;
 pub use crate::ipc::HostMsg;
 use crate::ipc::{FetchRequest, FromPage, PageInit, ToPage, read_frame, write_frame};
 use crate::loader::{LoadEvent, Waker};
@@ -32,7 +33,6 @@ use crate::page::{Page, fetch_script_text};
 use crate::renderer::{Link, run_page};
 use crate::sandbox::Job;
 use crate::watchdog::{WatchAction, Watchdog, WatchdogConfig};
-use crate::TabId;
 
 /// Where pages run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,7 +442,13 @@ impl Broker {
     }
 
     /// Restyles and sends a new page snapshot to the UI if anything visible changed.
-    fn publish(&mut self, document: Option<Arc<oxide_html::Document>>, url: Url, state: oxide_css::ElementState, form: oxide_html::FormState) {
+    fn publish(
+        &mut self,
+        document: Option<Arc<oxide_html::Document>>,
+        url: Url,
+        state: oxide_css::ElementState,
+        form: oxide_html::FormState,
+    ) {
         let t = Instant::now();
         let p = self.page.clone();
         // `history.pushState` may change the URL, never the origin.
@@ -492,7 +498,6 @@ impl Broker {
 
 /// The fields `js_fetch` needs (the renderer sends them as an IPC `FetchRequest`).
 type JsFetch = FetchRequest;
-
 
 /// Headers a page may send cross-origin without a preflight (Fetch §2.2.2, simplified).
 fn cors_safelisted(name: &str, value: &str) -> bool {
@@ -561,7 +566,8 @@ async fn js_fetch(net: &NetClient, req: JsFetch, top: &Url) -> Result<FetchRespo
     if !same_origin && !opaque && !simple {
         let mut pre = Request::subresource(url.clone(), Destination::Script, top).with_body(oxide_net::Method::OPTIONS, None, None);
         pre.credentials = false;
-        let unsafe_headers: Vec<String> = req.headers.iter().filter(|(k, v)| !cors_safelisted(k, v)).map(|(k, _)| k.to_ascii_lowercase()).collect();
+        let unsafe_headers: Vec<String> =
+            req.headers.iter().filter(|(k, v)| !cors_safelisted(k, v)).map(|(k, _)| k.to_ascii_lowercase()).collect();
         pre.browser_headers.push(("origin".into(), origin.clone()));
         pre.browser_headers.push(("access-control-request-method".into(), method.to_string()));
         if !unsafe_headers.is_empty() {
@@ -571,14 +577,17 @@ async fn js_fetch(net: &NetClient, req: JsFetch, top: &Url) -> Result<FetchRespo
             .await
             .map_err(|_| "preflight timeout".to_string())?
             .map_err(|e| e.to_string())?;
-        let list = |name: &str| -> Vec<String> { header(&r, name).unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect() };
+        let list = |name: &str| -> Vec<String> {
+            header(&r, name).unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+        };
         let methods = list("access-control-allow-methods");
         let allowed_headers = list("access-control-allow-headers");
         let wildcard = !credentials;
         let method_ok = matches!(method.as_str(), "GET" | "HEAD" | "POST")
             || methods.iter().any(|m| m.eq_ignore_ascii_case(method.as_str()))
             || (wildcard && methods.iter().any(|m| m == "*"));
-        let headers_ok = unsafe_headers.iter().all(|h| allowed_headers.contains(h) || (wildcard && allowed_headers.iter().any(|a| a == "*")));
+        let headers_ok =
+            unsafe_headers.iter().all(|h| allowed_headers.contains(h) || (wildcard && allowed_headers.iter().any(|a| a == "*")));
         if !r.status.is_success() || !cors_allows(&r, &origin, credentials) || !method_ok || !headers_ok {
             return Err(format!("CORS preflight for {url} was not approved"));
         }
@@ -599,10 +608,14 @@ async fn js_fetch(net: &NetClient, req: JsFetch, top: &Url) -> Result<FetchRespo
         return Err(format!("CORS: {url} did not allow access from {origin}"));
     }
     // Cross-origin responses expose only safelisted headers and those the server lists.
-    let exposed: Vec<String> = header(&r, "access-control-expose-headers").unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
+    let exposed: Vec<String> =
+        header(&r, "access-control-expose-headers").unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
     let visible = |k: &str| {
         same_origin
-            || matches!(k, "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma")
+            || matches!(
+                k,
+                "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma"
+            )
             || exposed.iter().any(|e| e == k || (e == "*" && !credentials))
     };
     Ok(FetchResponse {

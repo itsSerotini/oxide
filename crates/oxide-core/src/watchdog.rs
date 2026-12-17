@@ -113,7 +113,11 @@ mod tests {
     use super::*;
 
     fn cfg() -> WatchdogConfig {
-        WatchdogConfig { interval: Duration::from_secs(2), unresponsive_after: Duration::from_secs(10), kill_after: Duration::from_secs(30) }
+        WatchdogConfig {
+            interval: Duration::from_secs(2),
+            unresponsive_after: Duration::from_secs(10),
+            kill_after: Duration::from_secs(30),
+        }
     }
 
     fn secs(t0: Instant, s: u64) -> Instant {

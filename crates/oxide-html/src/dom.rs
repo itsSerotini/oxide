@@ -143,14 +143,7 @@ impl Document {
     /// Creates a detached node.
     pub fn create(&mut self, data: NodeData) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(Node {
-            parent: None,
-            first_child: None,
-            last_child: None,
-            prev_sibling: None,
-            next_sibling: None,
-            data,
-        });
+        self.nodes.push(Node { parent: None, first_child: None, last_child: None, prev_sibling: None, next_sibling: None, data });
         id
     }
 
@@ -172,10 +165,11 @@ impl Document {
     /// Appends text, merging with a preceding text node.
     pub fn append_text(&mut self, parent: NodeId, text: &str) {
         if let Some(last) = self.nodes[parent.index()].last_child
-            && let NodeData::Text(t) = &mut self.nodes[last.index()].data {
-                t.push_str(text);
-                return;
-            }
+            && let NodeData::Text(t) = &mut self.nodes[last.index()].data
+        {
+            t.push_str(text);
+            return;
+        }
         let id = self.create(NodeData::Text(text.to_string()));
         self.append(parent, id);
     }
@@ -198,13 +192,11 @@ impl Document {
     }
 
     pub fn prev_element_sibling(&self, id: NodeId) -> Option<NodeId> {
-        std::iter::successors(self.node(id).prev_sibling, |&s| self.node(s).prev_sibling)
-            .find(|&s| self.node(s).is_element())
+        std::iter::successors(self.node(id).prev_sibling, |&s| self.node(s).prev_sibling).find(|&s| self.node(s).is_element())
     }
 
     pub fn next_element_sibling(&self, id: NodeId) -> Option<NodeId> {
-        std::iter::successors(self.node(id).next_sibling, |&s| self.node(s).next_sibling)
-            .find(|&s| self.node(s).is_element())
+        std::iter::successors(self.node(id).next_sibling, |&s| self.node(s).next_sibling).find(|&s| self.node(s).is_element())
     }
 
     /// The `<html>` element.

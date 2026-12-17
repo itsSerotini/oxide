@@ -20,15 +20,15 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
-        AdjustTokenPrivileges, CreateWellKnownSid, GetTokenInformation, SID_AND_ATTRIBUTES, SetTokenInformation,
-        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WinLowLabelSid,
+        AdjustTokenPrivileges, CreateWellKnownSid, GetTokenInformation, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WinLowLabelSid,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
         JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
-        JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -74,7 +74,12 @@ mod imp {
                         | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
                         | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
                 };
-                let ok2 = SetInformationJobObject(h, JobObjectBasicUIRestrictions, &ui as *const _ as *const _, std::mem::size_of_val(&ui) as u32);
+                let ok2 = SetInformationJobObject(
+                    h,
+                    JobObjectBasicUIRestrictions,
+                    &ui as *const _ as *const _,
+                    std::mem::size_of_val(&ui) as u32,
+                );
                 if ok == 0 || ok2 == 0 {
                     tracing::warn!("couldn't configure the renderer job object fully");
                 }
@@ -110,7 +115,8 @@ mod imp {
             let mut sid = [0u8; 64];
             let mut sid_len = sid.len() as u32;
             if CreateWellKnownSid(WinLowLabelSid, std::ptr::null_mut(), sid.as_mut_ptr() as *mut _, &mut sid_len) != 0 {
-                let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid.as_mut_ptr() as *mut _, Attributes: SE_GROUP_INTEGRITY } };
+                let label =
+                    TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid.as_mut_ptr() as *mut _, Attributes: SE_GROUP_INTEGRITY } };
                 let size = std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32 + sid_len;
                 if SetTokenInformation(token, TokenIntegrityLevel, &label as *const _ as *const _, size) != 0 {
                     report.low_integrity = current_integrity_rid(token) == Some(0x1000);

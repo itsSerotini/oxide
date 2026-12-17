@@ -7,15 +7,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use oxide_core::Browser;
+use oxide_core::TabId;
+use oxide_core::loader::Loader;
+use oxide_core::profile::Profile;
 use oxide_gfx::{Gfx, Point, Scene};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use oxide_core::TabId;
-use oxide_core::Browser;
-use oxide_core::loader::Loader;
-use oxide_core::profile::Profile;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
@@ -103,11 +103,7 @@ impl App {
         {
             use winit::platform::macos::WindowAttributesExtMacOS;
             // Keep the native traffic lights; content extends underneath the titlebar.
-            attrs = attrs
-                .with_decorations(true)
-                .with_titlebar_transparent(true)
-                .with_title_hidden(true)
-                .with_fullsize_content_view(true);
+            attrs = attrs.with_decorations(true).with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
         let gfx = pollster::block_on(Gfx::new(window.clone()))?;
@@ -620,9 +616,7 @@ impl WindowState {
             (Key::Named(NamedKey::F11), _) => Some(Command::ToggleZen),
             (_, Some(KeyCode::KeyS)) if ctrl && alt => Some(Command::ToggleZen),
             (Key::Named(NamedKey::F5), _) => Some(Command::Reload),
-            (Key::Named(NamedKey::Tab), _) if ctrl => {
-                Some(if shift { Command::PrevTab } else { Command::NextTab })
-            }
+            (Key::Named(NamedKey::Tab), _) if ctrl => Some(if shift { Command::PrevTab } else { Command::NextTab }),
             (Key::Named(NamedKey::ArrowLeft), _) if alt => Some(Command::Back),
             (Key::Named(NamedKey::ArrowRight), _) if alt => Some(Command::Forward),
             (_, Some(KeyCode::Backslash)) if ctrl => Some(Command::ToggleSplit),

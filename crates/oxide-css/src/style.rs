@@ -15,13 +15,10 @@ use oxide_html::{Atom, Document, NodeId};
 use rayon::prelude::*;
 use smallvec::SmallVec;
 
-
 use crate::parser::{ComponentValue as CV, Declaration, Rule, Stylesheet, parse_style_attribute, parse_stylesheet};
 use crate::selector::{ElementState, PseudoElement, Selector};
 use crate::tokenizer::Token;
-use crate::values::{
-    self, ColorValue, LengthContext, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, keyword, significant,
-};
+use crate::values::{self, ColorValue, LengthContext, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, keyword, significant};
 
 // ---------------------------------------------------------------------------------------
 // Computed values
@@ -429,9 +426,23 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
 fn is_inherited(name: &str) -> bool {
     matches!(
         name,
-        "visibility" | "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "line-height"
-            | "text-align" | "text-transform" | "text-indent" | "white-space" | "letter-spacing" | "word-spacing"
-            | "list-style-type" | "list-style-position" | "border-spacing" | "cursor"
+        "visibility"
+            | "color"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "line-height"
+            | "text-align"
+            | "text-transform"
+            | "text-indent"
+            | "white-space"
+            | "letter-spacing"
+            | "word-spacing"
+            | "list-style-type"
+            | "list-style-position"
+            | "border-spacing"
+            | "cursor"
     )
 }
 
@@ -482,11 +493,8 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
     };
     if let Some(w) = wide {
         let kw = vec![CV::Token(Token::Ident(w.into()))];
-        let names: Vec<String> = if longhands.is_empty() {
-            border_longhands(name)
-        } else {
-            longhands.iter().map(|s| s.to_string()).collect()
-        };
+        let names: Vec<String> =
+            if longhands.is_empty() { border_longhands(name) } else { longhands.iter().map(|s| s.to_string()).collect() };
         return Some(names.into_iter().map(|n| (n, kw.clone())).collect());
     }
     let sig: Vec<&CV> = significant(v).collect();
@@ -496,8 +504,7 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             let [t, r, b, l] = sides_expand(v)?;
             longhands.iter().map(|s| s.to_string()).zip([t, r, b, l]).collect()
         }
-        "margin-block" | "margin-inline" | "padding-block" | "padding-inline" | "overflow" | "gap" | "grid-gap"
-        | "place-content" => {
+        "margin-block" | "margin-inline" | "padding-block" | "padding-inline" | "overflow" | "gap" | "grid-gap" | "place-content" => {
             let (a, b) = match sig.as_slice() {
                 [a] => (pair(a), pair(a)),
                 [a, b] => (pair(a), pair(b)),
@@ -541,10 +548,7 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
                     }
                 }
             }
-            out.push((
-                "text-decoration-line".into(),
-                if lines.is_empty() { vec![CV::Token(Token::Ident("none".into()))] } else { lines },
-            ));
+            out.push(("text-decoration-line".into(), if lines.is_empty() { vec![CV::Token(Token::Ident("none".into()))] } else { lines }));
             out
         }
         "background" | "mask" => {
@@ -580,14 +584,24 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
                     // Gradients are valid images that aren't painted yet.
                     CV::Function { name, .. } if name.ends_with("gradient") || name == "image-set" => {}
                     CV::Token(Token::Delim('/')) => after_slash = true,
-                    CV::Token(Token::Dimension(..) | Token::Percentage(_) | Token::Number(_)) if take =>
-                    {
-                        if after_slash { size.push(c.clone()) } else { position.push(c.clone()) }
+                    CV::Token(Token::Dimension(..) | Token::Percentage(_) | Token::Number(_)) if take => {
+                        if after_slash {
+                            size.push(c.clone())
+                        } else {
+                            position.push(c.clone())
+                        }
                     }
                     CV::Function { name, .. } if take && matches!(name.as_str(), "calc" | "min" | "max" | "clamp") => {
-                        if after_slash { size.push(c.clone()) } else { position.push(c.clone()) }
+                        if after_slash {
+                            size.push(c.clone())
+                        } else {
+                            position.push(c.clone())
+                        }
                     }
-                    _ if c.ident().is_some_and(|k| matches!(k.to_ascii_lowercase().as_str(), "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round")) => {
+                    _ if c.ident().is_some_and(|k| {
+                        matches!(k.to_ascii_lowercase().as_str(), "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round")
+                    }) =>
+                    {
                         if take {
                             repeat.push(c.clone());
                         }
@@ -597,7 +611,10 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
                             size.push(c.clone());
                         }
                     }
-                    _ if c.ident().is_some_and(|k| matches!(k.to_ascii_lowercase().as_str(), "left" | "right" | "top" | "bottom" | "center")) => {
+                    _ if c
+                        .ident()
+                        .is_some_and(|k| matches!(k.to_ascii_lowercase().as_str(), "left" | "right" | "top" | "bottom" | "center")) =>
+                    {
                         if take {
                             if after_slash { size.push(c.clone()) } else { position.push(c.clone()) }
                         }
@@ -636,12 +653,8 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "flex" => {
             let num = |c: &CV| matches!(c, CV::Token(Token::Number(_)));
             let (g, s, b): (Vec<CV>, Vec<CV>, Vec<CV>) = match sig.as_slice() {
-                [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("none")) => {
-                    (num_cv(0.0), num_cv(0.0), ident_cv("auto"))
-                }
-                [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("auto")) => {
-                    (num_cv(1.0), num_cv(1.0), ident_cv("auto"))
-                }
+                [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("none")) => (num_cv(0.0), num_cv(0.0), ident_cv("auto")),
+                [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("auto")) => (num_cv(1.0), num_cv(1.0), ident_cv("auto")),
                 [g] if num(g) => (pair(g), num_cv(1.0), num_cv(0.0)),
                 [b] => (num_cv(1.0), num_cv(1.0), pair(b)),
                 [g, s] if num(g) && num(s) => (pair(g), pair(s), num_cv(0.0)),
@@ -710,10 +723,7 @@ fn border_longhands(name: &str) -> Vec<String> {
         Some(side) => vec![side],
         None => SIDES.to_vec(),
     };
-    sides
-        .iter()
-        .flat_map(|s| ["width", "style", "color"].map(|p| format!("border-{s}-{p}")))
-        .collect()
+    sides.iter().flat_map(|s| ["width", "style", "color"].map(|p| format!("border-{s}-{p}"))).collect()
 }
 
 fn num_cv(n: f32) -> Vec<CV> {
@@ -729,9 +739,10 @@ fn font_shorthand(v: &[CV]) -> Option<Vec<(String, Vec<CV>)>> {
     let sig: Vec<&CV> = significant(v).collect();
     // System fonts (`font: menu`) — map to inherit-ish defaults.
     if let [k] = sig.as_slice()
-        && k.ident().is_some() {
-            return Some(Vec::new());
-        }
+        && k.ident().is_some()
+    {
+        return Some(Vec::new());
+    }
     let mut out = vec![
         ("font-style".to_string(), ident_cv("normal")),
         ("font-weight".to_string(), ident_cv("normal")),
@@ -747,11 +758,14 @@ fn font_shorthand(v: &[CV]) -> Option<Vec<(String, Vec<CV>)>> {
             Some("normal" | "small-caps") => {}
             _ => {
                 if let CV::Token(Token::Number(n)) = c
-                    && *n >= 1.0 && *n <= 1000.0 && i + 1 < sig.len() {
-                        out[1].1 = vec![c.clone()];
-                        i += 1;
-                        continue;
-                    }
+                    && *n >= 1.0
+                    && *n <= 1000.0
+                    && i + 1 < sig.len()
+                {
+                    out[1].1 = vec![c.clone()];
+                    i += 1;
+                    continue;
+                }
                 break;
             }
         }
@@ -764,11 +778,8 @@ fn font_shorthand(v: &[CV]) -> Option<Vec<(String, Vec<CV>)>> {
         out[2].1 = vec![(*sig.get(i + 1)?).clone()];
         i += 2;
     }
-    let family: Vec<CV> = v
-        .iter()
-        .skip_while(|c| !std::ptr::eq(*c, sig.get(i).copied().unwrap_or(&CV::Token(Token::Whitespace))))
-        .cloned()
-        .collect();
+    let family: Vec<CV> =
+        v.iter().skip_while(|c| !std::ptr::eq(*c, sig.get(i).copied().unwrap_or(&CV::Token(Token::Whitespace)))).cloned().collect();
     if family.is_empty() {
         return None;
     }
@@ -891,16 +902,22 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
     match name {
         "display" => set!(s.display, display(v)),
         "position" => set!(s.position, kw_enum(v, Position::parse)),
-        "float" => set!(s.float, kw_enum(v, |k| Float::parse(match k { "inline-start" => "left", "inline-end" => "right", k => k }))),
+        "float" => set!(
+            s.float,
+            kw_enum(v, |k| Float::parse(match k {
+                "inline-start" => "left",
+                "inline-end" => "right",
+                k => k,
+            }))
+        ),
         "clear" => set!(s.clear, kw_enum(v, Clear::parse)),
         "top" => set!(s.inset.top, lpa(v)),
         "right" => set!(s.inset.right, lpa(v)),
         "bottom" => set!(s.inset.bottom, lpa(v)),
         "left" => set!(s.inset.left, lpa(v)),
-        "z-index" => set!(
-            s.z_index,
-            if keyword(v).as_deref() == Some("auto") { Some(None) } else { values::number(v).map(|n| Some(n as i32)) }
-        ),
+        "z-index" => {
+            set!(s.z_index, if keyword(v).as_deref() == Some("auto") { Some(None) } else { values::number(v).map(|n| Some(n as i32)) })
+        }
         "box-sizing" => set!(s.box_sizing, kw_enum(v, BoxSizing::parse)),
         "width" | "inline-size" => set!(s.width, sizing(v, ctx)),
         "height" | "block-size" => set!(s.height, sizing(v, ctx)),
@@ -954,7 +971,10 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             set!(s.font_size, size.filter(|s| *s >= 0.0))
         }
         "font-weight" => set!(s.font_weight, font_weight(v, parent.font_weight)),
-        "font-style" => set!(s.font_style, values::significant(v).next().and_then(|c| c.ident()).and_then(|k| FontStyle::parse(&k.to_ascii_lowercase()))),
+        "font-style" => set!(
+            s.font_style,
+            values::significant(v).next().and_then(|c| c.ident()).and_then(|k| FontStyle::parse(&k.to_ascii_lowercase()))
+        ),
         "line-height" => set!(
             s.line_height,
             match values::single(v) {
@@ -981,11 +1001,14 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "text-decoration-color" => set!(s.text_decoration_color, values::color(v)),
         "text-transform" => set!(s.text_transform, kw_enum(v, TextTransform::parse)),
         "text-indent" => set!(s.text_indent, lp(v)),
-        "white-space" | "white-space-collapse" => set!(s.white_space, kw_enum(v, |k| WhiteSpace::parse(match k {
-            "preserve" => "pre-wrap",
-            "collapse" => "normal",
-            k => k,
-        }))),
+        "white-space" | "white-space-collapse" => set!(
+            s.white_space,
+            kw_enum(v, |k| WhiteSpace::parse(match k {
+                "preserve" => "pre-wrap",
+                "collapse" => "normal",
+                k => k,
+            }))
+        ),
         "letter-spacing" => set!(
             s.letter_spacing,
             if keyword(v).as_deref() == Some("normal") { Some(0.0) } else { values::single(v).and_then(|c| values::length_px(c, ctx)) }
@@ -997,8 +1020,12 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "vertical-align" => set!(s.vertical_align, kw_enum(v, VerticalAlign::parse)),
         "outline-width" => set!(s.outline_width, border_width(v, ctx)),
         // `auto` is the UA's focus ring style: drawn solid.
-        "outline-style" => set!(s.outline_style, kw_enum(v, |k| if k == "auto" { Some(BorderStyle::Solid) } else { BorderStyle::parse(k) })),
-        "outline-color" => set!(s.outline_color, if keyword(v).as_deref() == Some("invert") { Some(ColorValue::CurrentColor) } else { values::color(v) }),
+        "outline-style" => {
+            set!(s.outline_style, kw_enum(v, |k| if k == "auto" { Some(BorderStyle::Solid) } else { BorderStyle::parse(k) }))
+        }
+        "outline-color" => {
+            set!(s.outline_color, if keyword(v).as_deref() == Some("invert") { Some(ColorValue::CurrentColor) } else { values::color(v) })
+        }
         "outline-offset" => set!(s.outline_offset, values::single(v).and_then(|c| values::length_px(c, ctx))),
         // `cursor: url(x.cur), pointer`: the keyword fallback is what we can show.
         "cursor" => set!(s.cursor, significant(v).filter_map(|c| c.ident()).last().and_then(|k| Cursor::parse(&k.to_ascii_lowercase()))),
@@ -1065,25 +1092,27 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         }
         n => {
             if let Some(rest) = n.strip_prefix("margin-")
-                && let Some(i) = side_index(rest) {
-                    return match lpa(v) {
-                        Some(x) => {
-                            s.margin.set(i, x);
-                            true
-                        }
-                        None => false,
-                    };
-                }
+                && let Some(i) = side_index(rest)
+            {
+                return match lpa(v) {
+                    Some(x) => {
+                        s.margin.set(i, x);
+                        true
+                    }
+                    None => false,
+                };
+            }
             if let Some(rest) = n.strip_prefix("padding-")
-                && let Some(i) = side_index(rest) {
-                    return match lp(v).filter(|l| l.px >= 0.0 && l.percent >= 0.0) {
-                        Some(x) => {
-                            s.padding.set(i, x);
-                            true
-                        }
-                        None => false,
-                    };
-                }
+                && let Some(i) = side_index(rest)
+            {
+                return match lp(v).filter(|l| l.px >= 0.0 && l.percent >= 0.0) {
+                    Some(x) => {
+                        s.padding.set(i, x);
+                        true
+                    }
+                    None => false,
+                };
+            }
             if let Some(rest) = n.strip_prefix("border-") {
                 let mut parts = rest.splitn(2, '-');
                 let side = parts.next().unwrap_or("");
@@ -1181,14 +1210,12 @@ pub enum Origin {
     Author,
 }
 
-#[derive(Debug, Clone, Copy)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct StyleContext {
     /// Hover/active/focus state used for dynamic pseudo-classes.
     pub state: crate::selector::ElementState,
     pub media: crate::media::MediaContext,
 }
-
 
 #[derive(Clone, Copy)]
 struct IndexedRule<'a> {
@@ -1269,9 +1296,10 @@ impl<'a> RuleIndex<'a> {
             }
         };
         if let Some(id) = &e.id
-            && let Some(l) = self.by_id.get(id) {
-                push(l);
-            }
+            && let Some(l) = self.by_id.get(id)
+        {
+            push(l);
+        }
         for c in &e.classes {
             if let Some(l) = self.by_class.get(c) {
                 push(l);
@@ -1416,7 +1444,13 @@ struct Matched<'a> {
 
 /// Computes styles for every element. `author` sheets are in cascade order (imports
 /// already spliced in before the sheet that imports them).
-fn build_index<'a>(doc: &Document, author: &[&'a Stylesheet], ctx: &StyleContext, pseudo: Option<PseudoElement>, only_state: bool) -> RuleIndex<'a> {
+fn build_index<'a>(
+    doc: &Document,
+    author: &[&'a Stylesheet],
+    ctx: &StyleContext,
+    pseudo: Option<PseudoElement>,
+    only_state: bool,
+) -> RuleIndex<'a> {
     let mut index = RuleIndex { pseudo, only_state, ..Default::default() };
     let mut order = 0;
     index.add_sheet(ua_sheet(), Origin::UserAgent, ctx, &mut order);
@@ -1457,7 +1491,9 @@ pub fn restyle_for_state(doc: &Document, author: &[&Stylesheet], ctx: &StyleCont
             let (mut a, mut b) = (SmallVec::new(), SmallVec::new());
             index.candidates(doc, &old, el, &mut a);
             index.candidates(doc, &new, el, &mut b);
-            let key = |v: &SmallVec<[IndexedRule; 32]>| v.iter().map(|r| (r.order, r.selector as *const Selector as usize)).collect::<SmallVec<[_; 8]>>();
+            let key = |v: &SmallVec<[IndexedRule; 32]>| {
+                v.iter().map(|r| (r.order, r.selector as *const Selector as usize)).collect::<SmallVec<[_; 8]>>()
+            };
             key(&a) != key(&b)
         })
     };
@@ -1484,7 +1520,8 @@ pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleConte
         return 0;
     }
     // Drop roots inside other roots; they're restyled with their ancestor.
-    let mut tops: Vec<NodeId> = roots.iter().copied().filter(|&r| !roots.iter().any(|&o| o != r && doc.is_inclusive_ancestor(o, r))).collect();
+    let mut tops: Vec<NodeId> =
+        roots.iter().copied().filter(|&r| !roots.iter().any(|&o| o != r && doc.is_inclusive_ancestor(o, r))).collect();
     tops.sort();
     tops.dedup();
     let index = build_index(doc, author, ctx, None, false);
@@ -1773,9 +1810,10 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Declaration> {
     };
     let is_cell = matches!(name, "td" | "th");
     if matches!(name, "body" | "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot")
-        && let Some(v) = e.attr("bgcolor") {
-            add("background-color", &color(v));
-        }
+        && let Some(v) = e.attr("bgcolor")
+    {
+        add("background-color", &color(v));
+    }
     if matches!(name, "table" | "td" | "th" | "img" | "col" | "hr" | "iframe" | "canvas" | "video" | "object" | "embed" | "svg" | "input") {
         if let Some(w) = e.attr("width").and_then(dim) {
             add("width", &w);
@@ -1806,9 +1844,10 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Declaration> {
         }
     }
     if matches!(name, "td" | "th" | "tr" | "tbody" | "thead" | "tfoot")
-        && let Some(v) = e.attr("valign") {
-            add("vertical-align", v.trim());
-        }
+        && let Some(v) = e.attr("valign")
+    {
+        add("vertical-align", v.trim());
+    }
     if is_cell && e.attr("nowrap").is_some() {
         add("white-space", "nowrap");
     }
@@ -2019,9 +2058,28 @@ fn bg_position(v: &[CV], ctx: &LengthContext) -> Option<(LP, LP)> {
 fn is_background_keyword(k: &str) -> bool {
     matches!(
         k.to_ascii_lowercase().as_str(),
-        "none" | "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round" | "top" | "bottom" | "left"
-            | "right" | "center" | "cover" | "contain" | "auto" | "fixed" | "scroll" | "local" | "border-box"
-            | "padding-box" | "content-box" | "text"
+        "none"
+            | "repeat"
+            | "no-repeat"
+            | "repeat-x"
+            | "repeat-y"
+            | "space"
+            | "round"
+            | "top"
+            | "bottom"
+            | "left"
+            | "right"
+            | "center"
+            | "cover"
+            | "contain"
+            | "auto"
+            | "fixed"
+            | "scroll"
+            | "local"
+            | "border-box"
+            | "padding-box"
+            | "content-box"
+            | "text"
     )
 }
 
@@ -2038,10 +2096,7 @@ mod tests {
     }
 
     fn by_id<'a>(doc: &Document, st: &'a Styles, id: &str) -> &'a ComputedStyle {
-        let n = doc
-            .descendants(Document::ROOT)
-            .find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id)))
-            .unwrap();
+        let n = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap();
         st.get(n).unwrap()
     }
 
@@ -2206,7 +2261,11 @@ mod tests {
             let full = compute_styles(&doc, &[&sheet], &ctx);
             for n in doc.descendants(Document::ROOT).filter(|&n| doc.element(n).is_some()) {
                 let (a, b) = (styles.get(n).unwrap(), full.get(n).unwrap());
-                assert_eq!((a.color, a.background(), a.text_decoration_line), (b.color, b.background(), b.text_decoration_line), "{state:?} {n:?}");
+                assert_eq!(
+                    (a.color, a.background(), a.text_decoration_line),
+                    (b.color, b.background(), b.text_decoration_line),
+                    "{state:?} {n:?}"
+                );
                 assert_eq!(styles.after(n).is_some(), full.after(n).is_some(), "{state:?} ::after {n:?}");
             }
         }

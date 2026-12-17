@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use oxide_core::page::Page;
 use oxide_core::TabId;
-use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_core::image::{DecodedImage, img_source};
+use oxide_core::page::Page;
 use oxide_css::style::{BgSize, Cursor};
 use oxide_gfx::ImageDraw;
+use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_html::NodeId;
 use oxide_layout::display::BgImage;
 use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, TextMeasurer};
@@ -91,14 +91,24 @@ pub struct CachedLayout {
 }
 
 /// Lays out `page` for `width`, reusing the previous result when nothing changed.
-pub fn layout_for(cache: &mut HashMap<TabId, CachedLayout>, tab: TabId, page: &Arc<Page>, width: f32, height: f32, text: &mut TextSystem) -> Arc<DisplayList> {
+pub fn layout_for(
+    cache: &mut HashMap<TabId, CachedLayout>,
+    tab: TabId,
+    page: &Arc<Page>,
+    width: f32,
+    height: f32,
+    text: &mut TextSystem,
+) -> Arc<DisplayList> {
     let key = Arc::as_ptr(page) as usize;
     let width = width.floor();
     let images = page.images.version();
     if let Some(c) = cache.get(&tab)
-        && c.page == key && c.width == width && c.images == images {
-            return c.list.clone();
-        }
+        && c.page == key
+        && c.width == width
+        && c.images == images
+    {
+        return c.list.clone();
+    }
     let t = Instant::now();
     let mut m = PageMeasurer::new(text);
     let sizes = |n: NodeId| node_image(page, n).map(|i| (i.width, i.height));
@@ -124,15 +134,7 @@ fn color(c: oxide_css::values::Rgba) -> Color {
 
 /// Paints the display list into `frame`, scrolled by `scroll`. Returns the content height.
 #[allow(clippy::too_many_arguments)]
-pub fn paint(
-    ui: &mut Ui,
-    tab: TabId,
-    page: &Page,
-    list: &DisplayList,
-    frame: Rect,
-    scroll: f32,
-    actions: &mut Vec<Action>,
-) -> f32 {
+pub fn paint(ui: &mut Ui, tab: TabId, page: &Page, list: &DisplayList, frame: Rect, scroll: f32, actions: &mut Vec<Action>) -> f32 {
     let canvas = list.background.map_or(Color::WHITE, color);
     ui.fill(frame, Color::rgba(canvas.r, canvas.g, canvas.b, 1.0), 0.0);
 
@@ -142,9 +144,10 @@ pub fn paint(
     let mut roles: HashMap<usize, FontRole> = HashMap::new();
     for item in &list.items {
         if let Some((y0, y1)) = item.y_range()
-            && (y1 < top || y0 > bottom) {
-                continue;
-            }
+            && (y1 < top || y0 > bottom)
+        {
+            continue;
+        }
         match item {
             PaintItem::Rect { rect, color: c, radius } => {
                 let (x, y) = to_screen(rect.x, rect.y);
@@ -219,11 +222,8 @@ pub fn paint(
 
     // Links: pointer cursor, status pill with the target, click to follow.
     let resp = ui.interact(id(("page", tab)), frame, false);
-    let hovered_link = ui
-        .input
-        .mouse
-        .filter(|m| frame.contains(*m) && resp.hovered)
-        .and_then(|m| list.link_at(m.x - frame.x, m.y - frame.y + scroll));
+    let hovered_link =
+        ui.input.mouse.filter(|m| frame.contains(*m) && resp.hovered).and_then(|m| list.link_at(m.x - frame.x, m.y - frame.y + scroll));
     let mut link_url = None;
     if let Some(node) = hovered_link {
         ui.cursor = CursorKind::Pointer;
@@ -327,16 +327,10 @@ fn paint_background(ui: &mut Ui, img: &DecodedImage, area: Rect, layer: &BgImage
     // Percentages position the tile's own point at the box's point.
     let ox = area.x + layer.position.0.resolve(area.w - tw);
     let oy = area.y + layer.position.1.resolve(area.h - th);
-    let (x0, x1, u0, u1) = if layer.repeat.0 {
-        (area.x, area.right(), (area.x - ox) / tw, (area.right() - ox) / tw)
-    } else {
-        (ox, ox + tw, 0.0, 1.0)
-    };
-    let (y0, y1, v0, v1) = if layer.repeat.1 {
-        (area.y, area.bottom(), (area.y - oy) / th, (area.bottom() - oy) / th)
-    } else {
-        (oy, oy + th, 0.0, 1.0)
-    };
+    let (x0, x1, u0, u1) =
+        if layer.repeat.0 { (area.x, area.right(), (area.x - ox) / tw, (area.right() - ox) / tw) } else { (ox, ox + tw, 0.0, 1.0) };
+    let (y0, y1, v0, v1) =
+        if layer.repeat.1 { (area.y, area.bottom(), (area.y - oy) / th, (area.bottom() - oy) / th) } else { (oy, oy + th, 0.0, 1.0) };
     let dest = Rect::new(x0, y0, x1 - x0, y1 - y0);
     let prev = ui.push_clip(area);
     let mask = layer.mask.map(color);

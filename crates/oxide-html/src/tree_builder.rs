@@ -18,8 +18,24 @@ enum Mode {
 fn is_void(n: &str) -> bool {
     matches!(
         n,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param"
-            | "source" | "track" | "wbr" | "basefont" | "bgsound" | "frame" | "keygen"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+            | "basefont"
+            | "bgsound"
+            | "frame"
+            | "keygen"
     )
 }
 
@@ -31,10 +47,47 @@ fn is_head_element(n: &str) -> bool {
 fn closes_p(n: &str) -> bool {
     matches!(
         n,
-        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl"
-            | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-            | "header" | "hgroup" | "hr" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "listing" | "section"
-            | "summary" | "table" | "ul" | "li" | "dd" | "dt" | "plaintext" | "xmp" | "search"
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "listing"
+            | "section"
+            | "summary"
+            | "table"
+            | "ul"
+            | "li"
+            | "dd"
+            | "dt"
+            | "plaintext"
+            | "xmp"
+            | "search"
     )
 }
 
@@ -43,11 +96,48 @@ fn is_special(n: &str) -> bool {
     closes_p(n)
         || matches!(
             n,
-            "applet" | "area" | "base" | "basefont" | "bgsound" | "body" | "br" | "button" | "caption" | "col"
-                | "colgroup" | "embed" | "frame" | "frameset" | "head" | "html" | "iframe" | "img" | "input"
-                | "link" | "marquee" | "meta" | "noembed" | "noframes" | "noscript" | "object" | "param" | "script"
-                | "select" | "source" | "style" | "tbody" | "td" | "template" | "textarea" | "tfoot" | "th"
-                | "thead" | "title" | "tr" | "track" | "wbr"
+            "applet"
+                | "area"
+                | "base"
+                | "basefont"
+                | "bgsound"
+                | "body"
+                | "br"
+                | "button"
+                | "caption"
+                | "col"
+                | "colgroup"
+                | "embed"
+                | "frame"
+                | "frameset"
+                | "head"
+                | "html"
+                | "iframe"
+                | "img"
+                | "input"
+                | "link"
+                | "marquee"
+                | "meta"
+                | "noembed"
+                | "noframes"
+                | "noscript"
+                | "object"
+                | "param"
+                | "script"
+                | "select"
+                | "source"
+                | "style"
+                | "tbody"
+                | "td"
+                | "template"
+                | "textarea"
+                | "tfoot"
+                | "th"
+                | "thead"
+                | "title"
+                | "tr"
+                | "track"
+                | "wbr"
         )
 }
 
@@ -69,10 +159,7 @@ enum Scope {
 }
 
 fn scope_boundary(n: &str, scope: Scope) -> bool {
-    let base = matches!(
-        n,
-        "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "template" | "svg" | "math"
-    );
+    let base = matches!(n, "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "template" | "svg" | "math");
     match scope {
         Scope::Default => base,
         Scope::ListItem => base || matches!(n, "ol" | "ul"),
@@ -101,7 +188,15 @@ impl Default for TreeBuilder {
 
 impl TreeBuilder {
     pub fn new() -> Self {
-        Self { doc: Document::new(), mode: Mode::BeforeHtml, stack: Vec::with_capacity(64), head: None, body: None, foreign: 0, reopened_head: false }
+        Self {
+            doc: Document::new(),
+            mode: Mode::BeforeHtml,
+            stack: Vec::with_capacity(64),
+            head: None,
+            body: None,
+            foreign: 0,
+            reopened_head: false,
+        }
     }
 
     pub fn run(mut self, tokens: Tokenizer<'_>) -> Document {
@@ -282,13 +377,14 @@ impl TreeBuilder {
                 self.ensure_html();
                 // Merge attributes onto the existing <html>.
                 if let Some(&html) = self.stack.first()
-                    && let NodeData::Element(e) = &mut self.doc.node_mut(html).data {
-                        for a in attrs {
-                            if e.attr(&a.name).is_none() {
-                                e.attrs.push(a);
-                            }
+                    && let NodeData::Element(e) = &mut self.doc.node_mut(html).data
+                {
+                    for a in attrs {
+                        if e.attr(&a.name).is_none() {
+                            e.attrs.push(a);
                         }
                     }
+                }
                 return;
             }
             "head" => {
@@ -310,13 +406,14 @@ impl TreeBuilder {
                     self.body = Some(body);
                     self.mode = Mode::InBody;
                 } else if let Some(b) = self.body
-                    && let NodeData::Element(e) = &mut self.doc.node_mut(b).data {
-                        for a in attrs {
-                            if e.attr(&a.name).is_none() {
-                                e.attrs.push(a);
-                            }
+                    && let NodeData::Element(e) = &mut self.doc.node_mut(b).data
+                {
+                    for a in attrs {
+                        if e.attr(&a.name).is_none() {
+                            e.attrs.push(a);
                         }
                     }
+                }
                 return;
             }
             "frameset" => return,
@@ -327,10 +424,9 @@ impl TreeBuilder {
             self.ensure_head();
             // After </head>, head elements still go into the head element.
             let reopened = self.mode == Mode::AfterHead;
-            if reopened
-                && let Some(h) = self.head {
-                    self.stack.push(h);
-                }
+            if reopened && let Some(h) = self.head {
+                self.stack.push(h);
+            }
             let void = is_void(n);
             let raw = matches!(n, "title" | "style" | "script" | "noscript" | "template");
             self.insert(name, attrs, !void);
@@ -351,9 +447,10 @@ impl TreeBuilder {
         if self.mode == Mode::AfterBody {
             self.mode = Mode::InBody;
             if let Some(b) = self.body
-                && !self.stack.contains(&b) {
-                    self.stack.push(b);
-                }
+                && !self.stack.contains(&b)
+            {
+                self.stack.push(b);
+            }
         }
 
         if self.foreign > 0 {

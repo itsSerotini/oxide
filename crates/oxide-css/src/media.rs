@@ -58,15 +58,16 @@ fn query(q: &[CV], ctx: &MediaContext) -> bool {
     // Optional media type.
     let mut result = true;
     if let Some(t) = q.get(i).and_then(CV::ident)
-        && !t.eq_ignore_ascii_case("not") {
-            result = matches!(t.to_ascii_lowercase().as_str(), "all" | "screen");
+        && !t.eq_ignore_ascii_case("not")
+    {
+        result = matches!(t.to_ascii_lowercase().as_str(), "all" | "screen");
+        i += 1;
+        if q.get(i).is_some_and(|c| ident_is(c, "and")) {
             i += 1;
-            if q.get(i).is_some_and(|c| ident_is(c, "and")) {
-                i += 1;
-            } else if i < q.len() {
-                return false; // garbage after the type
-            }
+        } else if i < q.len() {
+            return false; // garbage after the type
         }
+    }
     if i < q.len() {
         result = result && condition(&q[i..], ctx).unwrap_or(false);
     }
@@ -245,11 +246,12 @@ fn split_range(f: &[CV]) -> Vec<Part> {
             other => {
                 // Ratio values: `16/9`.
                 if let (Some(CV::Token(Token::Delim('/'))), Some(b)) = (f.get(i + 1), f.get(i + 2))
-                    && let (Some(a), Some(b)) = (value(other), value(b)) {
-                        out.push(Part::Value(a / b.max(f32::EPSILON)));
-                        i += 3;
-                        continue;
-                    }
+                    && let (Some(a), Some(b)) = (value(other), value(b))
+                {
+                    out.push(Part::Value(a / b.max(f32::EPSILON)));
+                    i += 3;
+                    continue;
+                }
                 match value(other) {
                     Some(v) => out.push(Part::Value(v)),
                     None => return Vec::new(),

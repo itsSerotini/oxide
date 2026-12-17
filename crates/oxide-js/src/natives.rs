@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsResult, JsString, JsValue, NativeFunction, js_string};
+use oxide_css::ElementState;
 use oxide_css::media::{MediaContext, MediaList};
 use oxide_css::parser::parse_values;
 use oxide_css::selector::{Selector, parse_list};
-use oxide_css::ElementState;
 use oxide_html::{Document, FormState, NodeData, NodeId};
 use url::Url;
 
@@ -28,15 +28,7 @@ pub enum HostRequest {
     /// `fetch()` / XHR: answer with [`crate::Runtime::complete_fetch`]. `mode` and
     /// `credentials` are the Fetch API's (`cors`/`no-cors`/`same-origin`,
     /// `omit`/`same-origin`/`include`); the host enforces CORS.
-    Fetch {
-        id: u32,
-        url: String,
-        method: String,
-        body: Option<Vec<u8>>,
-        headers: Vec<(String, String)>,
-        mode: String,
-        credentials: String,
-    },
+    Fetch { id: u32, url: String, method: String, body: Option<Vec<u8>>, headers: Vec<(String, String)>, mode: String, credentials: String },
     /// A `<script src>` was inserted: answer with [`crate::Runtime::run_loaded_script`].
     LoadScript { node: NodeId, url: String },
 }
@@ -331,10 +323,27 @@ fn record_attr(st: &mut State, id: NodeId, name: &str) {
     }
 }
 
-fn record_children(st: &mut State, target: NodeId, added: Vec<NodeId>, removed: Vec<NodeId>, previous: Option<NodeId>, next: Option<NodeId>) {
+fn record_children(
+    st: &mut State,
+    target: NodeId,
+    added: Vec<NodeId>,
+    removed: Vec<NodeId>,
+    previous: Option<NodeId>,
+    next: Option<NodeId>,
+) {
     if st.observing && (!added.is_empty() || !removed.is_empty()) {
         let path = path_of(&st.doc, target);
-        st.mutations.push(MutationRecord { kind: "childList", target, added, removed, attribute: None, old_value: None, previous, next, path });
+        st.mutations.push(MutationRecord {
+            kind: "childList",
+            target,
+            added,
+            removed,
+            attribute: None,
+            old_value: None,
+            previous,
+            next,
+            path,
+        });
     }
 }
 
@@ -553,9 +562,8 @@ fn matches(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
 
 fn by_id(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let want = str_arg(a, 0, ctx)?;
-    let found = with(|st| {
-        st.doc.descendants(Document::ROOT).find(|&n| st.doc.element(n).is_some_and(|e| e.id.as_deref() == Some(want.as_str())))
-    });
+    let found =
+        with(|st| st.doc.descendants(Document::ROOT).find(|&n| st.doc.element(n).is_some_and(|e| e.id.as_deref() == Some(want.as_str()))));
     Ok(id_val(found))
 }
 

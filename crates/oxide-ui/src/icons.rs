@@ -41,11 +41,34 @@ pub enum Icon {
 
 impl Icon {
     pub const ALL: &[Icon] = &[
-        Icon::ArrowLeft, Icon::ArrowRight, Icon::RotateCw, Icon::PanelLeft, Icon::Plus, Icon::X,
-        Icon::Search, Icon::Lock, Icon::LockOpen, Icon::Globe, Icon::Star, Icon::Columns,
-        Icon::Settings, Icon::Sun, Icon::Moon, Icon::Volume, Icon::VolumeOff, Icon::More,
-        Icon::Layers, Icon::ChevronRight, Icon::ChevronDown, Icon::History, Icon::Bookmark,
-        Icon::Maximize, Icon::Copy, Icon::Shield, Icon::Command, Icon::CornerDownLeft,
+        Icon::ArrowLeft,
+        Icon::ArrowRight,
+        Icon::RotateCw,
+        Icon::PanelLeft,
+        Icon::Plus,
+        Icon::X,
+        Icon::Search,
+        Icon::Lock,
+        Icon::LockOpen,
+        Icon::Globe,
+        Icon::Star,
+        Icon::Columns,
+        Icon::Settings,
+        Icon::Sun,
+        Icon::Moon,
+        Icon::Volume,
+        Icon::VolumeOff,
+        Icon::More,
+        Icon::Layers,
+        Icon::ChevronRight,
+        Icon::ChevronDown,
+        Icon::History,
+        Icon::Bookmark,
+        Icon::Maximize,
+        Icon::Copy,
+        Icon::Shield,
+        Icon::Command,
+        Icon::CornerDownLeft,
     ];
 
     pub fn name(self) -> &'static str {
@@ -271,9 +294,9 @@ fn strokes(icon: Icon) -> Vec<(Point, Point)> {
             p.rrect(9.0, 9.0, 21.0, 21.0, 2.0);
             p.line(&[(6.0, 15.0), (5.0, 15.0), (3.0, 13.0), (3.0, 5.0), (5.0, 3.0), (13.0, 3.0), (15.0, 5.0), (15.0, 6.0)]);
         }
-        Icon::Shield => p.closed(&[
-            (12.0, 21.5), (7.0, 18.5), (4.5, 14.0), (4.5, 5.5), (12.0, 2.5), (19.5, 5.5), (19.5, 14.0), (17.0, 18.5),
-        ]),
+        Icon::Shield => {
+            p.closed(&[(12.0, 21.5), (7.0, 18.5), (4.5, 14.0), (4.5, 5.5), (12.0, 2.5), (19.5, 5.5), (19.5, 14.0), (17.0, 18.5)])
+        }
         Icon::Command => {
             p.line(&[(9.0, 6.0), (9.0, 18.0)]);
             p.line(&[(15.0, 6.0), (15.0, 18.0)]);

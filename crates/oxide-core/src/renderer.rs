@@ -111,7 +111,9 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
     for req in rt.take_requests() {
         link.send(match req {
             HostRequest::Navigate(url) => FromPage::Navigate { url, post: None },
-            HostRequest::Submit { url, content_type, body } => FromPage::Navigate { url, post: Some(crate::PostBody { content_type, body }) },
+            HostRequest::Submit { url, content_type, body } => {
+                FromPage::Navigate { url, post: Some(crate::PostBody { content_type, body }) }
+            }
             HostRequest::Fetch { id, url, method, body, headers, mode, credentials } => {
                 FromPage::Fetch { id, request: FetchRequest { url, method, body, headers, mode, credentials } }
             }

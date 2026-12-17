@@ -129,11 +129,8 @@ impl HttpCache {
         if status != 200 {
             return false;
         }
-        let cc = headers
-            .get_all(http::header::CACHE_CONTROL)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .fold(CacheControl::default(), |acc, v| {
+        let cc =
+            headers.get_all(http::header::CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok()).fold(CacheControl::default(), |acc, v| {
                 let c = CacheControl::parse(v);
                 CacheControl {
                     no_store: acc.no_store || c.no_store,

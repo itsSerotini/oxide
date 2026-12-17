@@ -227,9 +227,29 @@ fn title_and_ids() {
 #[test]
 fn never_panics_on_garbage() {
     for s in [
-        "", "<", "</", "<!", "<!-", "<!--", "&", "&#", "&#x", "<a", "<a b", "<a b=", "<a b='", "</a",
-        "<table><td>", "</p></p></li>", "<html><html><body><body>", "<select><option>a<option>b",
-        "<p><table><p></table>", "\u{FEFF}<p>bom", "<!DOCTYPE", "<![CDATA[x", "<?xml?>",
+        "",
+        "<",
+        "</",
+        "<!",
+        "<!-",
+        "<!--",
+        "&",
+        "&#",
+        "&#x",
+        "<a",
+        "<a b",
+        "<a b=",
+        "<a b='",
+        "</a",
+        "<table><td>",
+        "</p></p></li>",
+        "<html><html><body><body>",
+        "<select><option>a<option>b",
+        "<p><table><p></table>",
+        "\u{FEFF}<p>bom",
+        "<!DOCTYPE",
+        "<![CDATA[x",
+        "<?xml?>",
     ] {
         let _ = parse(s).dump();
     }

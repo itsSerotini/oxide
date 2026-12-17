@@ -7,9 +7,15 @@ use crate::tokenizer::{Token, Tokenizer};
 #[derive(Debug, Clone, PartialEq)]
 pub enum ComponentValue {
     Token(Token),
-    Function { name: String, args: Vec<ComponentValue> },
+    Function {
+        name: String,
+        args: Vec<ComponentValue>,
+    },
     /// A `[]`, `()` or `{}` block.
-    Block { open: char, contents: Vec<ComponentValue> },
+    Block {
+        open: char,
+        contents: Vec<ComponentValue>,
+    },
 }
 
 impl ComponentValue {

@@ -152,7 +152,9 @@ impl Profile {
             return Ok(false);
         }
         let tx = self.conn.transaction()?;
-        tx.execute_batch("DELETE FROM session_meta; DELETE FROM session_workspaces; DELETE FROM session_groups; DELETE FROM session_tabs;")?;
+        tx.execute_batch(
+            "DELETE FROM session_meta; DELETE FROM session_workspaces; DELETE FROM session_groups; DELETE FROM session_tabs;",
+        )?;
         tx.execute("INSERT INTO session_meta (key, value) VALUES ('active_workspace', ?1)", [session.active_workspace as i64])?;
         let put_tab = |ws: i64, pos: usize, t: &SessionTab| {
             tx.execute(
@@ -302,13 +304,8 @@ mod tests {
     fn write_unversioned_profile(dir: &Path) {
         let conn = Connection::open(dir.join("browser.db")).unwrap();
         conn.execute_batch(MIGRATIONS[0]).unwrap();
-        conn.execute(
-            "INSERT INTO history (url, title, visits, last_visit) VALUES ('https://old.example/', 'Old', 3, 1000)",
-            [],
-        )
-        .unwrap();
-        conn.execute("INSERT INTO bookmarks (url, title, added) VALUES ('https://old.example/', 'Old', 1000)", [])
-            .unwrap();
+        conn.execute("INSERT INTO history (url, title, visits, last_visit) VALUES ('https://old.example/', 'Old', 3, 1000)", []).unwrap();
+        conn.execute("INSERT INTO bookmarks (url, title, added) VALUES ('https://old.example/', 'Old', 1000)", []).unwrap();
         assert_eq!(schema::version(&conn).unwrap(), 0);
     }
 

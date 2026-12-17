@@ -27,7 +27,10 @@ pub enum HostMsg {
     PointerUp(Option<NodeId>, u16),
     /// A completed click on an element (already hit-tested by the UI).
     Click(NodeId),
-    Key { down: bool, key: KeyInput },
+    Key {
+        down: bool,
+        key: KeyInput,
+    },
     /// Text to insert into the focused field (paste).
     Text(String),
     Resize(f32, f32),
@@ -83,15 +86,32 @@ pub enum FromPage {
     Ready(SandboxReport),
     /// The page changed: a new DOM (after mutations) and/or new interaction state. The
     /// browser restyles and lays it out.
-    Update { document: Option<Arc<Document>>, url: Url, state: ElementState, form: FormState },
-    Navigate { url: String, post: Option<PostBody> },
-    Fetch { id: u32, request: FetchRequest },
-    LoadScript { node: NodeId, url: String },
+    Update {
+        document: Option<Arc<Document>>,
+        url: Url,
+        state: ElementState,
+        form: FormState,
+    },
+    Navigate {
+        url: String,
+        post: Option<PostBody>,
+    },
+    Fetch {
+        id: u32,
+        request: FetchRequest,
+    },
+    LoadScript {
+        node: NodeId,
+        url: String,
+    },
     /// `document.cookie` read: the browser answers with [`ToPage::Cookie`].
     GetCookie(Url),
     SetCookie(Url, String),
     Log(LogLevel, String),
-    ScriptsRan { count: usize, ms: u64 },
+    ScriptsRan {
+        count: usize,
+        ms: u64,
+    },
     /// The answer to [`HostMsg::Ping`].
     Pong(u64),
 }

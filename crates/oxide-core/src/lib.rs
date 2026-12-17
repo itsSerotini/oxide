@@ -6,9 +6,9 @@
 //! loader moves into sandboxed renderer processes behind IPC.
 
 pub mod image;
+pub mod ipc;
 pub mod loader;
 pub mod page;
-pub mod ipc;
 pub mod profile;
 pub mod renderer;
 pub mod sandbox;
@@ -36,7 +36,11 @@ pub const HIBERNATE_AFTER: Duration = Duration::from_secs(10 * 60);
 pub enum LoadState {
     /// Not loaded: lazy session restore, hibernated, or an internal page.
     Unloaded,
-    Loading { nav: u64, started: Instant, progress: f32 },
+    Loading {
+        nav: u64,
+        started: Instant,
+        progress: f32,
+    },
     Loaded(Arc<Page>),
     Failed(PageError),
 }
@@ -184,17 +188,11 @@ pub fn resolve_input(input: &str) -> String {
     if s.contains("://") || s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
         return s.to_string();
     }
-    let looks_like_host = !s.contains(' ')
-        && s.contains('.')
-        && !s.starts_with('.')
-        && !s.ends_with('.');
+    let looks_like_host = !s.contains(' ') && s.contains('.') && !s.starts_with('.') && !s.ends_with('.');
     if looks_like_host {
         format!("https://{s}")
     } else {
-        let q: String = s
-            .chars()
-            .map(|c| if c == ' ' { '+' } else { c })
-            .collect();
+        let q: String = s.chars().map(|c| if c == ' ' { '+' } else { c }).collect();
         format!("https://duckduckgo.com/?q={q}")
     }
 }
@@ -215,24 +213,13 @@ impl Browser {
             changes: Vec::new(),
             unresponsive: HashMap::new(),
         };
-        for url in [
-            "https://github.com",
-            "https://mail.proton.me",
-            "https://calendar.google.com",
-            "https://open.spotify.com",
-        ] {
+        for url in ["https://github.com", "https://mail.proton.me", "https://calendar.google.com", "https://open.spotify.com"] {
             let t = b.make_tab(url);
             b.essentials.push(t);
         }
         b.essentials[3].audible = true;
 
-        let mut personal = Workspace {
-            name: "Personal".into(),
-            tabs: Vec::new(),
-            groups: Vec::new(),
-            active: None,
-            split: None,
-        };
+        let mut personal = Workspace { name: "Personal".into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None };
         let docs = GroupId(b.bump());
         personal.groups.push(TabGroup { id: docs, name: "Rust docs".into(), collapsed: false });
         for (url, group) in [
@@ -251,26 +238,14 @@ impl Browser {
         personal.tabs[6].hibernated = true;
         personal.active = Some(personal.tabs[0].id);
 
-        let mut work = Workspace {
-            name: "Work".into(),
-            tabs: Vec::new(),
-            groups: Vec::new(),
-            active: None,
-            split: None,
-        };
+        let mut work = Workspace { name: "Work".into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None };
         for url in ["https://linear.app", "https://www.figma.com", "https://vercel.com/dashboard"] {
             let t = b.make_tab(url);
             work.tabs.push(t);
         }
         work.active = Some(work.tabs[0].id);
 
-        let mut research = Workspace {
-            name: "Research".into(),
-            tabs: Vec::new(),
-            groups: Vec::new(),
-            active: None,
-            split: None,
-        };
+        let mut research = Workspace { name: "Research".into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None };
         let t = b.make_tab("https://arxiv.org/list/cs.PL/recent");
         research.active = Some(t.id);
         research.tabs.push(t);
@@ -318,10 +293,7 @@ impl Browser {
 
     /// Finds a tab in any workspace (load results can arrive after a workspace switch).
     fn tab_mut_any(&mut self, id: TabId) -> Option<&mut Tab> {
-        self.essentials
-            .iter_mut()
-            .chain(self.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()))
-            .find(|t| t.id == id)
+        self.essentials.iter_mut().chain(self.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut())).find(|t| t.id == id)
     }
 
     /// Queues a load of the tab's current URL (internal pages render natively).
@@ -419,11 +391,7 @@ impl Browser {
                 if self.tab_mut_any(tab).is_none_or(|t| t.nav != nav) {
                     return false;
                 }
-                if unresponsive {
-                    self.unresponsive.insert(tab, nav).is_none()
-                } else {
-                    self.unresponsive.remove(&tab).is_some()
-                }
+                if unresponsive { self.unresponsive.insert(tab, nav).is_none() } else { self.unresponsive.remove(&tab).is_some() }
             }
             LoadEvent::Hung { tab, nav, by_user } => {
                 let Some(t) = self.tab_mut_any(tab) else { return false };
@@ -468,11 +436,7 @@ impl Browser {
     /// Whether any visible tab is loading (drives the progress animation).
     pub fn is_loading(&self) -> bool {
         let ws = self.workspace();
-        [ws.active, ws.split]
-            .into_iter()
-            .flatten()
-            .filter_map(|id| self.tab(id))
-            .any(|t| matches!(t.load, LoadState::Loading { .. }))
+        [ws.active, ws.split].into_iter().flatten().filter_map(|id| self.tab(id)).any(|t| matches!(t.load, LoadState::Loading { .. }))
     }
 
     pub fn workspace(&self) -> &Workspace {
@@ -484,18 +448,12 @@ impl Browser {
     }
 
     pub fn tab(&self, id: TabId) -> Option<&Tab> {
-        self.essentials
-            .iter()
-            .chain(self.workspace().tabs.iter())
-            .find(|t| t.id == id)
+        self.essentials.iter().chain(self.workspace().tabs.iter()).find(|t| t.id == id)
     }
 
     pub fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
         let ws = self.active_workspace;
-        self.essentials
-            .iter_mut()
-            .chain(self.workspaces[ws].tabs.iter_mut())
-            .find(|t| t.id == id)
+        self.essentials.iter_mut().chain(self.workspaces[ws].tabs.iter_mut()).find(|t| t.id == id)
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {
@@ -525,10 +483,7 @@ impl Browser {
         let mut tab = self.make_tab(url);
         let id = tab.id;
         let ws = self.workspace_mut();
-        let at = ws
-            .active
-            .and_then(|a| ws.tabs.iter().position(|t| t.id == a))
-            .map_or(ws.tabs.len(), |i| i + 1);
+        let at = ws.active.and_then(|a| ws.tabs.iter().position(|t| t.id == a)).map_or(ws.tabs.len(), |i| i + 1);
         // Inherit the group so tree-style ordering stays intact.
         tab.group = ws.tabs.get(at.wrapping_sub(1)).and_then(|t| t.group);
         ws.tabs.insert(at.min(ws.tabs.len()), tab);
@@ -553,9 +508,7 @@ impl Browser {
             ws.split = None;
         }
         if ws.active == Some(id) {
-            ws.active = ws.split.take().or_else(|| {
-                ws.tabs.get(i).or_else(|| ws.tabs.get(i.wrapping_sub(1))).map(|t| t.id)
-            });
+            ws.active = ws.split.take().or_else(|| ws.tabs.get(i).or_else(|| ws.tabs.get(i.wrapping_sub(1))).map(|t| t.id));
         }
     }
 

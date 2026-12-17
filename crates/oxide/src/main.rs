@@ -17,8 +17,7 @@ fn main() -> anyhow::Result<()> {
     }
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_env("OXIDE_LOG")
-                .unwrap_or_else(|_| EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn,naga=warn")),
+            EnvFilter::try_from_env("OXIDE_LOG").unwrap_or_else(|_| EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn,naga=warn")),
         )
         .with_target(false)
         .init();
@@ -56,7 +55,11 @@ fn main() -> anyhow::Result<()> {
 
 /// Loads through the real loader and script thread; returns the page after scripts
 /// settle (no DOM snapshot for `settle`).
-fn load_with_scripts(url: url::Url, media: oxide_css::media::MediaContext, click: Option<&str>) -> anyhow::Result<std::sync::Arc<oxide_core::page::Page>> {
+fn load_with_scripts(
+    url: url::Url,
+    media: oxide_css::media::MediaContext,
+    click: Option<&str>,
+) -> anyhow::Result<std::sync::Arc<oxide_core::page::Page>> {
     use oxide_core::loader::{LoadEvent, Loader};
     use std::time::{Duration, Instant};
     let mut loader = Loader::new(oxide_net::HttpsMode::HttpsOnly, std::sync::Arc::new(|| {}))?;
@@ -90,7 +93,8 @@ fn load_with_scripts(url: url::Url, media: oxide_css::media::MediaContext, click
     let page = page.ok_or_else(|| anyhow::anyhow!("timed out"))?;
     // `--click <selector>`: click the first match and report what the page does.
     if let Some(sel) = click {
-        let list = oxide_css::selector::parse_list(&oxide_css::parser::parse_values(sel)).ok_or_else(|| anyhow::anyhow!("invalid selector"))?;
+        let list =
+            oxide_css::selector::parse_list(&oxide_css::parser::parse_values(sel)).ok_or_else(|| anyhow::anyhow!("invalid selector"))?;
         let doc = &page.document;
         let node = doc
             .descendants(oxide_html::Document::ROOT)
@@ -129,14 +133,8 @@ fn dump(input: &str, width: f32, lines: usize, js: bool, click: Option<&str>) ->
         s.stylesheet_failures,
         if s.from_cache { ", cached" } else { "" }
     );
-    println!(
-        "tree:   {} nodes, {} elements, {} style rules, {} selector matches",
-        s.nodes, s.elements, s.style_rules, s.selectors_matched
-    );
-    println!(
-        "time:   fetch {:?} · parse {:?} · css {:?} · style {:?} · total {:?}",
-        s.fetch, s.parse, s.subresources, s.style, s.total
-    );
+    println!("tree:   {} nodes, {} elements, {} style rules, {} selector matches", s.nodes, s.elements, s.style_rules, s.selectors_matched);
+    println!("time:   fetch {:?} · parse {:?} · css {:?} · style {:?} · total {:?}", s.fetch, s.parse, s.subresources, s.style, s.total);
     // Layout with the real font stack (CPU only). The second run shows warm-cache cost.
     let mut text = oxide_gfx::TextSystem::new();
     for pass in ["cold", "warm"] {
@@ -156,13 +154,19 @@ fn dump(input: &str, width: f32, lines: usize, js: bool, click: Option<&str>) ->
         if let (Some(sel), "warm") = (click, pass) {
             let doc = &page.document;
             let parsed = oxide_css::selector::parse_list(&oxide_css::parser::parse_values(sel)).unwrap_or_default();
-            let target = doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some() && parsed.iter().any(|s| s.matches(doc, n)));
+            let target =
+                doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some() && parsed.iter().any(|s| s.matches(doc, n)));
             if let Some((r, _)) = target.and_then(|t| list.hits.iter().find(|(_, n)| *n == t)) {
                 let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
                 let hit = list.hit_at(x, y);
                 let describe = |n: oxide_html::NodeId| {
                     doc.element(n).map_or("?".to_string(), |e| {
-                        format!("<{}{}{}>", e.name, e.id.as_ref().map(|i| format!("#{i}")).unwrap_or_default(), e.classes.iter().map(|c| format!(".{c}")).collect::<String>())
+                        format!(
+                            "<{}{}{}>",
+                            e.name,
+                            e.id.as_ref().map(|i| format!("#{i}")).unwrap_or_default(),
+                            e.classes.iter().map(|c| format!(".{c}")).collect::<String>()
+                        )
                     })
                 };
                 println!("hit test at ({x:.0}, {y:.0}): {:?} {}", hit, hit.map(describe).unwrap_or_default());

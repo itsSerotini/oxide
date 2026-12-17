@@ -1,14 +1,16 @@
 //! Character-encoding detection (BOM → Content-Type → `<meta>` prescan → UTF-8).
 
-use encoding_rs::{Encoding, UTF_8};
 #[cfg(test)]
 use encoding_rs::WINDOWS_1252;
+use encoding_rs::{Encoding, UTF_8};
 
 /// Extracts `charset=` from a Content-Type value.
 pub fn charset_from_content_type(ct: &str) -> Option<&'static Encoding> {
     ct.split(';').skip(1).find_map(|p| {
         let (k, v) = p.split_once('=')?;
-        k.trim().eq_ignore_ascii_case("charset").then(|| v.trim().trim_matches(['"', '\'']))
+        k.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| v.trim().trim_matches(['"', '\'']))
             .and_then(|label| Encoding::for_label(label.as_bytes()))
     })
 }
@@ -72,10 +74,7 @@ mod tests {
     #[test]
     fn meta_prescan() {
         assert_eq!(prescan_meta(b"<html><head><meta charset=\"windows-1252\">"), Some(WINDOWS_1252));
-        assert_eq!(
-            prescan_meta(b"<meta http-equiv=Content-Type content='text/html; charset=utf-8'>"),
-            Some(UTF_8)
-        );
+        assert_eq!(prescan_meta(b"<meta http-equiv=Content-Type content='text/html; charset=utf-8'>"), Some(UTF_8));
     }
 
     #[test]

@@ -106,10 +106,7 @@ mod tests {
         let c = NetClient::new(HttpsMode::HttpsOnly);
         let u = c.upgrade(Url::parse("http://example.com:80/a").unwrap()).unwrap();
         assert_eq!(u.as_str(), "https://example.com/a");
-        assert!(matches!(
-            c.upgrade(Url::parse("ftp://x.org").unwrap()),
-            Err(NetError::UnsupportedScheme(_))
-        ));
+        assert!(matches!(c.upgrade(Url::parse("ftp://x.org").unwrap()), Err(NetError::UnsupportedScheme(_))));
     }
 
     /// Hits the real network; run with `cargo test -p oxide-net -- --ignored`.
@@ -117,10 +114,7 @@ mod tests {
     #[ignore]
     async fn fetches_example_com_over_https() {
         let c = NetClient::new(HttpsMode::HttpsOnly);
-        let r = c
-            .fetch(Request::document(Url::parse("http://example.com/").unwrap()), &|_, _| {})
-            .await
-            .unwrap();
+        let r = c.fetch(Request::document(Url::parse("http://example.com/").unwrap()), &|_, _| {}).await.unwrap();
         assert_eq!(r.url.scheme(), "https");
         assert!(r.status.is_success());
         assert!(r.text().contains("Example Domain"));

@@ -3,20 +3,17 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use oxide_core::TabId;
 use oxide_core::loader::{LoadEvent, Loader};
 use oxide_core::page::Page;
 use oxide_core::script::HostMsg;
-use oxide_core::TabId;
 use oxide_css::media::MediaContext;
 use oxide_html::{Document, NodeId};
 use oxide_net::HttpsMode;
 use url::Url;
 
 fn data_url(html: &str) -> Url {
-    let enc: String = html
-        .bytes()
-        .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect();
+    let enc: String = html.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     Url::parse(&format!("data:text/html,{enc}")).unwrap()
 }
 

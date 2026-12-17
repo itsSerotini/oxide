@@ -6,10 +6,10 @@ use oxide_gfx::{Color, Quad, Rect};
 
 use crate::commands::Command;
 use crate::icons::Icon;
+use crate::pages;
 use crate::palette::Target;
 use crate::shell::{Action, Shell, WindowAction};
 use crate::ui::{Align, CursorKind, Ui, id};
-use crate::pages;
 
 pub const LAYER_BASE: usize = 0;
 pub const LAYER_OVERLAY: usize = 1;
@@ -336,9 +336,7 @@ fn tab_list(ui: &mut Ui, shell: &Shell, list: Rect, actions: &mut Vec<Action>) -
         if rr.bottom() >= list.y && rr.y <= list.bottom() {
             match *row {
                 Row::Group { id: g, name, collapsed, count } => group_row(ui, g, name, collapsed, count, rr, actions),
-                Row::Tab { tab, depth, last_in_group } => {
-                    tab_row(ui, shell, tab, depth, last_in_group, rr, actions)
-                }
+                Row::Tab { tab, depth, last_in_group } => tab_row(ui, shell, tab, depth, last_in_group, rr, actions),
                 Row::NewTab => new_tab_row(ui, rr, actions),
             }
         }
@@ -421,11 +419,7 @@ fn tab_row(ui: &mut Ui, shell: &Shell, tab: &Tab, depth: u8, last: bool, r: Rect
     let resp = ui.interact(id(("tab", tab.id)), r, true);
     let bg = p.bg_sidebar;
 
-    let fill = if is_active {
-        p.bg_elevated
-    } else {
-        bg.mix(ui.theme.interactive_fill(bg, 1.0, resp.press_t), resp.hover_t)
-    };
+    let fill = if is_active { p.bg_elevated } else { bg.mix(ui.theme.interactive_fill(bg, 1.0, resp.press_t), resp.hover_t) };
     if is_active || in_split {
         ui.panel(r, fill, tk.radius.md, p.border);
     } else {
@@ -630,11 +624,7 @@ fn viewport(ui: &mut Ui, shell: &mut Shell, area: Rect, radius: f32, framed: f32
             continue;
         }
         let focused = tab_id == active;
-        let border = if is_split && focused {
-            p.accent.fade(0.6)
-        } else {
-            p.border.fade(framed.max(if is_split { 1.0 } else { 0.0 }))
-        };
+        let border = if is_split && focused { p.accent.fade(0.6) } else { p.border.fade(framed.max(if is_split { 1.0 } else { 0.0 })) };
         ui.quad(Quad::rect(frame, p.bg_canvas).radius(radius).border(tk.size.hairline, border));
         if framed < 0.99 && !is_split {
             ui.hairline_h(frame.x, frame.y, frame.w, p.border.fade(1.0 - framed));
@@ -702,11 +692,7 @@ fn palette(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Act
     }
 
     let rows_visible = palette_visible_rows(h, &tk).min(pal.items.len());
-    let list_h = if rows_visible > 0 {
-        tk.size.hairline + tk.space.s2 * 2.0 + rows_visible as f32 * tk.size.palette_row
-    } else {
-        0.0
-    };
+    let list_h = if rows_visible > 0 { tk.size.hairline + tk.space.s2 * 2.0 + rows_visible as f32 * tk.size.palette_row } else { 0.0 };
     let footer_h = tk.space.s8;
     let pw = tk.size.palette_width.min(w - tk.space.s12);
     let ph = tk.size.palette_input + list_h + footer_h;

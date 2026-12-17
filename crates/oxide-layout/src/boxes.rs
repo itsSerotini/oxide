@@ -20,13 +20,28 @@ pub enum Replaced {
 
 #[derive(Debug)]
 pub enum InlineItem {
-    Text { text: String, style: Arc<ComputedStyle>, link: Hit },
+    Text {
+        text: String,
+        style: Arc<ComputedStyle>,
+        link: Hit,
+    },
     /// Start of an inline element (its left padding/border/margin, background span).
-    Start { style: Arc<ComputedStyle>, node: NodeId },
-    End { style: Arc<ComputedStyle>, node: NodeId },
+    Start {
+        style: Arc<ComputedStyle>,
+        node: NodeId,
+    },
+    End {
+        style: Arc<ComputedStyle>,
+        node: NodeId,
+    },
     /// An atomic inline: inline-block, inline-flex, inline-table or a replaced element.
-    Atomic { lbox: Box<LayoutBox>, link: Option<NodeId> },
-    Break { style: Arc<ComputedStyle> },
+    Atomic {
+        lbox: Box<LayoutBox>,
+        link: Option<NodeId>,
+    },
+    Break {
+        style: Arc<ComputedStyle>,
+    },
 }
 
 #[derive(Debug)]
@@ -286,7 +301,11 @@ impl<'a> Builder<'a> {
     fn child(&self, parent: NodeId, c: NodeId, parent_style: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {
         match &self.doc.node(c).data {
             NodeData::Text(t) => {
-                out.push(Child::Inline(InlineItem::Text { text: t.clone(), style: parent_style.clone(), link: Hit { link, node: Some(parent) } }));
+                out.push(Child::Inline(InlineItem::Text {
+                    text: t.clone(),
+                    style: parent_style.clone(),
+                    link: Hit { link, node: Some(parent) },
+                }));
             }
             NodeData::Element(e) => {
                 let Some(style) = self.style(c) else { return };
@@ -299,7 +318,11 @@ impl<'a> Builder<'a> {
                         }
                     }
                     _ if &*e.name == "br" => out.push(Child::Inline(InlineItem::Break { style })),
-                    Display::Inline if !self.is_replaced(c) && style.float == Float::None && !matches!(style.position, Position::Absolute | Position::Fixed) => {
+                    Display::Inline
+                        if !self.is_replaced(c)
+                            && style.float == Float::None
+                            && !matches!(style.position, Position::Absolute | Position::Fixed) =>
+                    {
                         let kids = self.children(c, &style, elink);
                         if kids.iter().all(|k| matches!(k, Child::Inline(_))) {
                             out.push(Child::Inline(InlineItem::Start { style: style.clone(), node: c }));
@@ -310,7 +333,10 @@ impl<'a> Builder<'a> {
                             out.push(Child::Block(b));
                         }
                     }
-                    d if d.is_inline_level() && style.float == Float::None && !matches!(style.position, Position::Absolute | Position::Fixed) => {
+                    d if d.is_inline_level()
+                        && style.float == Float::None
+                        && !matches!(style.position, Position::Absolute | Position::Fixed) =>
+                    {
                         if let Some(b) = self.element(c, link) {
                             out.push(Child::Inline(InlineItem::Atomic { lbox: Box::new(b), link: elink }));
                         }
@@ -394,10 +420,7 @@ fn has_content(items: &[InlineItem]) -> bool {
         }
         InlineItem::Atomic { .. } | InlineItem::Break { .. } => true,
         InlineItem::Start { style, .. } => {
-            style.background().a > 0
-                || style.border_width.left > 0.0
-                || style.padding.left.px > 0.0
-                || style.padding.right.px > 0.0
+            style.background().a > 0 || style.border_width.left > 0.0 || style.padding.left.px > 0.0 || style.padding.right.px > 0.0
         }
         InlineItem::End { .. } => false,
     })

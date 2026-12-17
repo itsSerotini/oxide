@@ -55,12 +55,24 @@ pub enum Item {
         decoration_color: Rgba,
         link: Hit,
     },
-    Rect { rect: Rect, color: Rgba, radius: f32 },
-    Border { rect: Rect, paint: BorderPaint },
+    Rect {
+        rect: Rect,
+        color: Rgba,
+        radius: f32,
+    },
+    Border {
+        rect: Rect,
+        paint: BorderPaint,
+    },
     /// An `<img>`; the painter looks up its decoded image by element.
-    Image { rect: Rect, node: NodeId },
+    Image {
+        rect: Rect,
+        node: NodeId,
+    },
     /// An embedded object that isn't rendered (video, iframe…).
-    Placeholder { rect: Rect },
+    Placeholder {
+        rect: Rect,
+    },
 }
 
 impl Item {
@@ -129,13 +141,36 @@ impl Fragment {
 /// What the painter draws, in page coordinates.
 #[derive(Debug, Clone)]
 pub enum PaintItem {
-    Rect { rect: Rect, color: Rgba, radius: f32 },
-    Border { rect: Rect, paint: BorderPaint },
-    Text { x: f32, y: f32, width: f32, text: String, font: FontSpec, color: Rgba, baseline: f32 },
-    Placeholder { rect: Rect },
-    Image { rect: Rect, node: NodeId },
+    Rect {
+        rect: Rect,
+        color: Rgba,
+        radius: f32,
+    },
+    Border {
+        rect: Rect,
+        paint: BorderPaint,
+    },
+    Text {
+        x: f32,
+        y: f32,
+        width: f32,
+        text: String,
+        font: FontSpec,
+        color: Rgba,
+        baseline: f32,
+    },
+    Placeholder {
+        rect: Rect,
+    },
+    Image {
+        rect: Rect,
+        node: NodeId,
+    },
     /// A background (or mask) image painted over `rect`, the box's border box.
-    BackgroundImage { rect: Rect, image: BgImage },
+    BackgroundImage {
+        rect: Rect,
+        image: BgImage,
+    },
     PushClip(Rect),
     PopClip,
 }
@@ -148,9 +183,7 @@ impl PaintItem {
             | PaintItem::Border { rect, .. }
             | PaintItem::Placeholder { rect }
             | PaintItem::Image { rect, .. }
-            | PaintItem::BackgroundImage { rect, .. } => {
-                Some((rect.y, rect.bottom()))
-            }
+            | PaintItem::BackgroundImage { rect, .. } => Some((rect.y, rect.bottom())),
             PaintItem::Text { y, font, .. } => Some((*y, y + font.line_height.max(font.size * 1.3))),
             _ => None,
         }
@@ -223,13 +256,19 @@ impl Flattener {
             }
         }
         if let Some(link) = f.link
-            && f.node == Some(link) && r.w > 0.0 && r.h > 0.0 {
-                self.out.links.push((r, link));
-            }
+            && f.node == Some(link)
+            && r.w > 0.0
+            && r.h > 0.0
+        {
+            self.out.links.push((r, link));
+        }
         if let Some(n) = f.node
-            && f.visible && r.w > 0.0 && r.h > 0.0 {
-                self.out.hits.push((r, n));
-            }
+            && f.visible
+            && r.w > 0.0
+            && r.h > 0.0
+        {
+            self.out.hits.push((r, n));
+        }
         let clipped = f.clip.map(|c| c.translate(x, y));
         if let Some(c) = clipped {
             self.out.items.push(PaintItem::PushClip(c));
@@ -305,9 +344,7 @@ impl Flattener {
             Item::Rect { rect, color, radius } => {
                 self.out.items.push(PaintItem::Rect { rect: rect.translate(x, y), color: fade(*color, opacity), radius: *radius })
             }
-            Item::Border { rect, paint } => {
-                self.out.items.push(PaintItem::Border { rect: rect.translate(x, y), paint: paint.clone() })
-            }
+            Item::Border { rect, paint } => self.out.items.push(PaintItem::Border { rect: rect.translate(x, y), paint: paint.clone() }),
             Item::Placeholder { rect } => self.out.items.push(PaintItem::Placeholder { rect: rect.translate(x, y) }),
             Item::Image { rect, node } => self.out.items.push(PaintItem::Image { rect: rect.translate(x, y), node: *node }),
         }
