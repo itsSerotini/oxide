@@ -8,7 +8,9 @@
 pub mod app;
 pub mod brand;
 pub mod chrome;
+pub mod clear_data;
 pub mod commands;
+pub mod devtools;
 pub mod fuzzy;
 pub mod icons;
 pub mod motion;
@@ -18,6 +20,7 @@ pub mod shell;
 pub mod tokens;
 pub mod ui;
 pub mod webview;
+pub mod widgets;
 
-pub use app::{run, run_with};
+pub use app::{run, run_with, run_with_options};
 pub use tokens::{DesignTokens, Theme, ThemeMode};

@@ -69,6 +69,10 @@ pub enum Action {
         tab: TabId,
         stop: bool,
     },
+    /// Clear the chosen browsing data (`app.rs` owns the profile and the network).
+    ClearData(crate::clear_data::ClearData),
+    /// A DevTools request that needs the page's renderer or the loader (`app.rs`).
+    DevTools(crate::devtools::DevToolsAction),
 }
 
 #[derive(Debug, Default)]
@@ -110,6 +114,8 @@ pub struct Shell {
     pub perf: Perf,
     /// macOS keeps native traffic lights in the sidebar's top-left corner.
     pub native_traffic_lights: bool,
+    pub clear_data: crate::clear_data::ClearDataSheet,
+    pub devtools: crate::devtools::DevTools,
 }
 
 impl Shell {
@@ -135,6 +141,8 @@ impl Shell {
             maximized: false,
             perf: Perf::default(),
             native_traffic_lights: cfg!(target_os = "macos"),
+            clear_data: Default::default(),
+            devtools: Default::default(),
         }
     }
 
@@ -185,7 +193,7 @@ impl Shell {
             }
             Action::Window(w) => return Some(w),
             // Routed by `app.rs` before reaching the shell.
-            Action::PageClick { .. } | Action::PageInput { .. } | Action::PageHang { .. } => {}
+            Action::PageClick { .. } | Action::PageInput { .. } | Action::PageHang { .. } | Action::ClearData(_) | Action::DevTools(_) => {}
             Action::Navigate { tab, url, new_tab } => {
                 if new_tab {
                     self.browser.open_tab(&url);
@@ -271,6 +279,9 @@ impl Shell {
             Command::FollowSystemTheme => self.theme_override = None,
             Command::OpenDesignSystem => self.open_internal("oxide://tokens"),
             Command::About => self.open_internal("oxide://about"),
+            Command::ClearBrowsingData => self.clear_data.open = true,
+            Command::ToggleDevTools => self.devtools.toggle(),
+            Command::PickElement => self.devtools.toggle_picker(),
             Command::SwitchWorkspace(i) => {
                 self.browser.switch_workspace(i);
                 self.list_scroll = 0.0;

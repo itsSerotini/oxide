@@ -21,6 +21,9 @@ pub enum Command {
     OpenAddress,
     OpenDesignSystem,
     About,
+    ClearBrowsingData,
+    ToggleDevTools,
+    PickElement,
     SwitchWorkspace(usize),
 }
 
@@ -41,6 +44,9 @@ impl Command {
         Command::Back,
         Command::Forward,
         Command::About,
+        Command::ClearBrowsingData,
+        Command::ToggleDevTools,
+        Command::PickElement,
     ];
 
     pub fn title(self) -> &'static str {
@@ -62,6 +68,9 @@ impl Command {
             Command::OpenAddress => "Open Address",
             Command::OpenDesignSystem => "Open Design System",
             Command::About => "About Oxide",
+            Command::ClearBrowsingData => "Clear Browsing Data…",
+            Command::ToggleDevTools => "Toggle Developer Tools",
+            Command::PickElement => "Inspect Element",
             Command::SwitchWorkspace(_) => "Switch Workspace",
         }
     }
@@ -79,6 +88,9 @@ impl Command {
             Command::ToggleZen => "Ctrl Alt S",
             Command::ToggleSplit => "Ctrl \\",
             Command::OpenAddress => "Ctrl L",
+            Command::ClearBrowsingData => "Ctrl Shift Del",
+            Command::ToggleDevTools => "F12",
+            Command::PickElement => "Ctrl Shift C",
             Command::SwitchWorkspace(0) => "Alt 1",
             Command::SwitchWorkspace(1) => "Alt 2",
             Command::SwitchWorkspace(2) => "Alt 3",
@@ -105,6 +117,9 @@ impl Command {
             Command::OpenAddress => Icon::Search,
             Command::OpenDesignSystem => Icon::Layers,
             Command::About => Icon::Shield,
+            Command::ClearBrowsingData => Icon::Trash,
+            Command::ToggleDevTools => Icon::Code,
+            Command::PickElement => Icon::Crosshair,
             Command::SwitchWorkspace(_) => Icon::Layers,
         }
     }

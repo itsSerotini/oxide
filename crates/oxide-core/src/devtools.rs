@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use oxide_js::LogLevel;
+pub use oxide_js::LogLevel;
 use oxide_net::{NetObserver, NetRecord};
 use parking_lot::Mutex;
 

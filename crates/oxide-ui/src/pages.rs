@@ -527,7 +527,10 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
     match &tab.load {
         LoadState::Loaded(page) => {
             let list = crate::webview::layout_for(&mut shell.layouts, tab.id, page, frame.w, frame.h, ui.text);
-            crate::webview::paint(ui, tab.id, page, &list, frame, scroll, actions)
+            let first_action = actions.len();
+            let height = crate::webview::paint(ui, tab.id, page, &list, frame, scroll, actions);
+            crate::devtools::page_overlay(ui, shell, tab.id, page, &list, frame, scroll, actions, first_action);
+            height
         }
         LoadState::Failed(err) => error_page(ui, tab, err, frame, actions),
         LoadState::Loading { .. } => frame.h,

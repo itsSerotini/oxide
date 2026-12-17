@@ -3,7 +3,7 @@
 
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: oxide [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>]";
+const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>]";
 
 fn main() -> anyhow::Result<()> {
     // A renderer process (started by the browser): its own minimal entry point.
@@ -22,9 +22,11 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let devtools = args.iter().any(|a| a == "--devtools");
+    args.retain(|a| a != "--devtools");
     if !args.iter().any(|a| a.starts_with("--") || a == "-h") {
-        return oxide_ui::run_with(args);
+        return oxide_ui::run_with_options(args, devtools);
     }
     let mut url = None;
     let mut width = 1280.0;

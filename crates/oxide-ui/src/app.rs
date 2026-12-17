@@ -33,8 +33,13 @@ pub fn run() -> Result<()> {
 
 /// Like [`run`], opening each of `urls` (omnibox input is accepted) in a new tab.
 pub fn run_with(urls: Vec<String>) -> Result<()> {
+    run_with_options(urls, false)
+}
+
+/// Like [`run_with`]; `devtools` opens DevTools at startup (`oxide --devtools`).
+pub fn run_with_options(urls: Vec<String>, devtools: bool) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
-    let mut app = App { win: None, error: None, proxy: event_loop.create_proxy(), startup_urls: urls };
+    let mut app = App { win: None, error: None, proxy: event_loop.create_proxy(), startup_urls: urls, startup_devtools: devtools };
     event_loop.run_app(&mut app)?;
     match app.error.take() {
         Some(e) => Err(e),
@@ -51,6 +56,7 @@ struct App {
     error: Option<anyhow::Error>,
     proxy: EventLoopProxy<Wake>,
     startup_urls: Vec<String>,
+    startup_devtools: bool,
 }
 
 struct WindowState {
@@ -122,6 +128,7 @@ impl App {
         let browser = profile.as_mut().map_or_else(Browser::with_demo_session, Profile::load_browser);
         let mut shell = Shell::with_browser(theme_from(window.theme()), browser);
         shell.maximized = window.is_maximized();
+        shell.devtools.open = self.startup_devtools;
         for u in self.startup_urls.drain(..) {
             shell.browser.open_tab(&oxide_core::resolve_input(&u));
         }
@@ -269,6 +276,11 @@ impl WindowState {
 
         let build_start = Instant::now();
         let pressed_this_frame = self.input.pressed;
+        // DevTools reads the active tab's console and network log.
+        self.shell.devtools.log = match (self.shell.devtools.open, self.shell.browser.active_tab()) {
+            (true, Some(t)) => self.loader.devtools_log(t.id),
+            _ => None,
+        };
         let mut actions = Vec::new();
         let outcome = {
             let mut ui = Ui::new(&mut self.scene, &mut self.gfx.text, theme, &self.input, &mut self.ui_state, now);
@@ -340,6 +352,38 @@ impl WindowState {
         for r in requests {
             self.loader.start_with(r.tab, r.nav, r.url, r.post, media);
         }
+    }
+
+    /// Carries out the "Clear browsing data" sheet's choice.
+    fn clear_browsing_data(&mut self, choice: crate::clear_data::ClearData) {
+        let since = choice.range.since(std::time::SystemTime::now());
+        if choice.history {
+            match self.profile.as_mut() {
+                Some(profile) => {
+                    // Record pending visits first, so the range covers them too.
+                    let mut changes = self.shell.browser.take_profile_changes();
+                    changes.push(oxide_core::ProfileChange::ClearHistory { since });
+                    if let Err(e) = profile.apply(&changes) {
+                        tracing::warn!(error = %e, "couldn't clear history");
+                    }
+                    self.shell.browser.history = profile.history().unwrap_or_default();
+                }
+                // Without a profile there are no visit times: clear it all.
+                None => self.shell.browser.clear_history(),
+            }
+        }
+        let net = self.loader.net();
+        if choice.cache {
+            match since {
+                Some(t) => net.clear_cache_since(t),
+                None => net.clear_cache(),
+            }
+        }
+        if choice.cookies {
+            net.clear_cookies();
+        }
+        self.shell.palette.invalidate();
+        tracing::info!(?choice, "browsing data cleared");
     }
 
     /// Records history/bookmark changes right away, and saves the open session at most
@@ -433,6 +477,22 @@ impl WindowState {
     fn apply(&mut self, action: Action, event_loop: &ActiveEventLoop) {
         // Page clicks need the loader (script threads), which the shell doesn't own.
         let action = match action {
+            Action::ClearData(choice) => {
+                self.clear_browsing_data(choice);
+                return;
+            }
+            Action::DevTools(crate::devtools::DevToolsAction::Eval { tab, source }) => {
+                if !self.loader.eval(tab, &source)
+                    && let Some(log) = self.loader.devtools_log(tab)
+                {
+                    log.lock().console(
+                        oxide_core::devtools::LogLevel::Error,
+                        oxide_core::devtools::ConsoleSource::Browser,
+                        "This page isn't running, so there is nothing to evaluate in.",
+                    );
+                }
+                return;
+            }
             Action::PageHang { tab, stop } => {
                 if stop {
                     self.loader.stop(tab);
@@ -525,6 +585,7 @@ impl WindowState {
                 CursorKind::Default => CursorIcon::Default,
                 CursorKind::Text => CursorIcon::Text,
                 CursorKind::ResizeEw => CursorIcon::EwResize,
+                CursorKind::ResizeNs => CursorIcon::NsResize,
                 CursorKind::Pointer => CursorIcon::Pointer,
             },
         };
@@ -612,7 +673,57 @@ impl WindowState {
             return;
         }
 
+        // The clear-data sheet is modal: Esc closes it, and keys never reach the page.
+        if self.shell.clear_data.open {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => self.shell.clear_data.open = false,
+                Key::Named(NamedKey::Tab) => self.ui_state.cycle_focus(shift),
+                Key::Named(NamedKey::Enter | NamedKey::Space) if self.ui_state.focus_visible => self.input.activate = true,
+                _ => {}
+            }
+            return;
+        }
+
+        // Typing into the DevTools console.
+        if self.shell.devtools.input_focused {
+            let dt = &mut self.shell.devtools;
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => dt.input_focused = false,
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(a) = crate::devtools::submit_input(&mut self.shell) {
+                        self.apply(a, event_loop);
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if ctrl {
+                        let keep = dt.input.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                        dt.input.truncate(keep);
+                    } else {
+                        dt.input.pop();
+                    }
+                }
+                Key::Named(NamedKey::ArrowUp) => dt.recall(true),
+                Key::Named(NamedKey::ArrowDown) => dt.recall(false),
+                Key::Named(NamedKey::F12) => dt.toggle(),
+                _ if !ctrl && !alt || (ctrl && alt) => {
+                    if let Some(text) = &event.text {
+                        dt.input.extend(text.chars().filter(|c| !c.is_control()));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.shell.devtools.picking && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+            self.shell.devtools.picking = false;
+            return;
+        }
+
         let cmd = match (&event.logical_key, physical) {
+            (Key::Named(NamedKey::F12), _) => Some(Command::ToggleDevTools),
+            (_, Some(KeyCode::KeyI)) if ctrl && shift && !alt => Some(Command::ToggleDevTools),
+            (_, Some(KeyCode::KeyC)) if ctrl && shift && !alt => Some(Command::PickElement),
+            (Key::Named(NamedKey::Delete), _) if ctrl && shift => Some(Command::ClearBrowsingData),
             (Key::Named(NamedKey::F11), _) => Some(Command::ToggleZen),
             (_, Some(KeyCode::KeyS)) if ctrl && alt => Some(Command::ToggleZen),
             (Key::Named(NamedKey::F5), _) => Some(Command::Reload),

@@ -31,9 +31,15 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
 
     ui.set_layer(LAYER_BASE);
 
-    // Viewport frame(s).
+    // Viewport frame(s), with DevTools docked underneath when open.
     let area = Rect::new(sidebar_w, top_h, w - sidebar_w - inset, h - top_h - inset);
-    viewport(ui, shell, area, radius, framed, actions);
+    crate::devtools::begin_frame(shell);
+    let dock_t = ui.animate(id("devtools"), if shell.devtools.open { 1.0 } else { 0.0 }, tk.motion.base);
+    let (page_area, dock) = crate::devtools::split(&shell.devtools, area, dock_t, tk.space.s1);
+    if let Some(dock) = dock {
+        crate::devtools::draw(ui, shell, dock, tk.radius.md * framed.max(0.5), actions);
+    }
+    viewport(ui, shell, page_area, radius, framed, actions);
 
     if top_h > 0.5 {
         top_bar(ui, shell, Rect::new(sidebar_w, top_h - tk.size.titlebar, w - sidebar_w, tk.size.titlebar), sb_t, actions);
@@ -44,6 +50,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
 
     ui.set_layer(LAYER_OVERLAY);
     palette(ui, shell, w, h, actions);
+    crate::clear_data::draw(ui, shell, w, h, actions);
     ui.set_layer(LAYER_BASE);
 }
 

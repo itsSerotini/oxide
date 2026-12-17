@@ -60,6 +60,7 @@ pub enum CursorKind {
     Default,
     Text,
     ResizeEw,
+    ResizeNs,
     Pointer,
 }
 

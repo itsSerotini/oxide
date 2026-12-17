@@ -33,6 +33,10 @@ pub enum Icon {
     Shield,
     Command,
     CornerDownLeft,
+    Check,
+    Trash,
+    Code,
+    Crosshair,
     WinMinimize,
     WinMaximize,
     WinRestore,
@@ -69,6 +73,10 @@ impl Icon {
         Icon::Shield,
         Icon::Command,
         Icon::CornerDownLeft,
+        Icon::Check,
+        Icon::Trash,
+        Icon::Code,
+        Icon::Crosshair,
     ];
 
     pub fn name(self) -> &'static str {
@@ -100,6 +108,10 @@ impl Icon {
             Icon::Copy => "copy",
             Icon::Shield => "shield",
             Icon::Command => "command",
+            Icon::Check => "check",
+            Icon::Trash => "trash",
+            Icon::Code => "code",
+            Icon::Crosshair => "crosshair",
             Icon::CornerDownLeft => "corner-down-left",
             Icon::WinMinimize => "win-minimize",
             Icon::WinMaximize => "win-maximize",
@@ -278,6 +290,26 @@ fn strokes(icon: Icon) -> Vec<(Point, Point)> {
         }
         Icon::ChevronRight => p.line(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]),
         Icon::ChevronDown => p.line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
+        Icon::Check => p.line(&[(5.0, 12.5), (10.0, 17.5), (19.0, 7.0)]),
+        Icon::Trash => {
+            p.line(&[(4.0, 7.0), (20.0, 7.0)]);
+            p.line(&[(9.0, 7.0), (9.0, 4.0), (15.0, 4.0), (15.0, 7.0)]);
+            p.line(&[(6.0, 7.0), (7.0, 20.0), (17.0, 20.0), (18.0, 7.0)]);
+            p.line(&[(10.0, 11.0), (10.0, 16.0)]);
+            p.line(&[(14.0, 11.0), (14.0, 16.0)]);
+        }
+        Icon::Code => {
+            p.line(&[(8.0, 7.0), (3.0, 12.0), (8.0, 17.0)]);
+            p.line(&[(16.0, 7.0), (21.0, 12.0), (16.0, 17.0)]);
+            p.line(&[(13.5, 5.0), (10.5, 19.0)]);
+        }
+        Icon::Crosshair => {
+            p.circle(12.0, 12.0, 7.0);
+            p.line(&[(12.0, 2.0), (12.0, 7.0)]);
+            p.line(&[(12.0, 17.0), (12.0, 22.0)]);
+            p.line(&[(2.0, 12.0), (7.0, 12.0)]);
+            p.line(&[(17.0, 12.0), (22.0, 12.0)]);
+        }
         Icon::History => {
             p.arc(12.0, 12.0, 9.0, -150.0, 180.0);
             p.line(&[(3.0, 6.5), (3.6, 10.5), (7.5, 10.0)]);
