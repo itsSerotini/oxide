@@ -54,6 +54,9 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     let mut rt = Runtime::new((*init.document).clone(), init.url.clone(), init.viewport);
     rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));
     rt.set_module_fetcher(Arc::new(ModuleBridge(link.clone())));
+    if init.framed {
+        rt.set_framed(true);
+    }
 
     // Classic scripts in document order, then module scripts (deferred, also in
     // document order once their imports have loaded).
@@ -150,6 +153,12 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
         HostMsg::ModuleLoaded(url, r) => rt.module_loaded(&url, r),
+        HostMsg::Message { data, origin, source } => rt.deliver_message(&data, &origin, source.filter(known)),
+        HostMsg::FrameLoaded(node) => {
+            if known(&node) {
+                rt.fire(node, "load");
+            }
+        }
         // Answered in `run_page`, which owns the link.
         HostMsg::Layout { boxes, width, height } => rt.set_layout(boxes, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
@@ -173,6 +182,7 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
             }
             HostRequest::LoadScript { node, url } => FromPage::LoadScript { node, url },
             HostRequest::LoadModule { url } => FromPage::LoadModule { url },
+            HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
             HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
         });
     }

@@ -25,7 +25,7 @@ use url::Url;
 
 pub use input::{KeyInput, Modifiers};
 pub use modules::ModuleFetcher;
-pub use natives::{CookieStore, HostRequest, LogLevel};
+pub use natives::{CookieStore, HostRequest, LogLevel, MessageTarget};
 
 const PRELUDE: &str = include_str!("prelude.js");
 
@@ -258,6 +258,19 @@ impl Runtime {
     pub fn module_loaded(&mut self, url: &str, source: Result<String, String>) {
         self.modules.arrived(url, source, &mut self.ctx);
         self.drive_modules();
+    }
+
+    /// The page is shown in an `<iframe>`: `parent` and `top` become other windows.
+    pub fn set_framed(&mut self, framed: bool) {
+        self.call_global("__oxide_setFramed", &[JsValue::from(framed)]);
+    }
+
+    /// A `postMessage` from another window (see [`MessageTarget`]): `data` is JSON,
+    /// `origin` the sender's (as the browser knows it), `source` the `<iframe>` element
+    /// it came through (`None`: from the parent or an ancestor).
+    pub fn deliver_message(&mut self, data: &str, origin: &str, source: Option<NodeId>) {
+        let src = source.map_or(JsValue::null(), |n| JsValue::from(n.0 as f64));
+        self.call_global("__oxide_message", &[JsValue::from(JsString::from(data)), JsValue::from(JsString::from(origin)), src]);
     }
 
     /// Whether parser-inserted module scripts are still waiting for their imports.

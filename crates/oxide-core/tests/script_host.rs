@@ -313,3 +313,71 @@ fn dynamic_import_loads_through_the_broker() {
     });
     assert_eq!(snap.title.as_deref(), Some("got9"));
 }
+
+/// Runs a tab with its frames the way the UI does: frame events go through the tree,
+/// a tab page that arrives or changes syncs its frames. Returns once `done` accepts
+/// the tab's page, or panics after 10 s.
+fn run_frames(
+    loader: &mut Loader,
+    frames: &mut oxide_core::frames::FrameTree,
+    tab: TabId,
+    page: Arc<Page>,
+    mut done: impl FnMut(&Page, &oxide_core::frames::FrameTree) -> bool,
+) -> Arc<Page> {
+    let mut current = page;
+    frames.sync(tab, 1, &current, loader);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if done(&current, frames) {
+            return current;
+        }
+        assert!(Instant::now() < deadline, "timed out; frames: {:?}", frames.all().map(|f| (&f.load, f.node)).collect::<Vec<_>>());
+        for ev in loader.drain() {
+            let tab_page = current.clone();
+            let page_of = move |t: TabId| (t == tab).then(|| (1, tab_page.clone()));
+            if let Some(LoadEvent::Updated { tab: t, page, .. }) = frames.dispatch(ev, loader, &page_of)
+                && t == tab
+            {
+                current = page;
+                frames.sync(tab, 1, &current, loader);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn iframes_load_in_their_own_context_and_talk_through_post_message() {
+    let (mut loader, tab, page) = load(
+        r#"<title>t</title>
+         <script>
+           window.got = [];
+           addEventListener('message', (e) => {
+             got.push(e.data + '@' + e.origin + (e.source === document.getElementById('f').contentWindow ? ':child' : ':?'));
+             if (e.data === 'hello') e.source.postMessage('ping', '*');
+             document.title = got.join(' ');
+           });
+         </script>
+         <iframe id=f srcdoc="<script>
+             parent.postMessage('hello', '*');
+             parent.postMessage('secret', 'https://example.com');
+             addEventListener('message', (e) => { if (e.source === parent) parent.postMessage(e.data + 'pong', '*'); });
+           </script>"></iframe>"#,
+    );
+    let mut frames = oxide_core::frames::FrameTree::default();
+    let done = run_frames(&mut loader, &mut frames, tab, page, |p, _| p.title.as_deref() == Some("hello@null:child pingpong@null:child"));
+    let f = by_id(&done.document, "f");
+    let frame = frames.frame_at(tab, 1, f).expect("the iframe has a frame");
+    assert!(oxide_core::frames::is_frame(frame.id));
+    assert!(frame.page().is_some_and(|p| p.url.scheme() == "data"));
+}
+
+#[test]
+fn removing_an_iframe_closes_its_frame_and_onload_fires() {
+    let (mut loader, tab, page) = load(
+        "<title>t</title><iframe id=f srcdoc='<p>child</p>'></iframe>
+         <script>document.getElementById('f').onload = () => { document.getElementById('f').remove(); document.title = 'loaded'; };</script>",
+    );
+    let mut frames = oxide_core::frames::FrameTree::default();
+    run_frames(&mut loader, &mut frames, tab, page, |p, f| p.title.as_deref() == Some("loaded") && f.all().count() == 0);
+}

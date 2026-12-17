@@ -33,9 +33,22 @@ pub enum HostRequest {
     LoadScript { node: NodeId, url: String },
     /// A module a module graph imports: answer with [`crate::Runtime::module_loaded`].
     LoadModule { url: String },
+    /// `postMessage` to another window: the browser routes it and checks the origin.
+    PostMessage { target: MessageTarget, data: String, target_origin: String },
     /// `scrollTo` / `scrollIntoView`: scroll the page so its top-left is at this page
     /// position (CSS px).
     Scroll { x: f32, y: f32 },
+}
+
+/// Which window a cross-window `postMessage` is for, seen from the sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MessageTarget {
+    /// `window.parent` (the window itself when it isn't framed).
+    Parent,
+    /// `window.top`.
+    Top,
+    /// The window an `<iframe>` element of this document shows.
+    Child(NodeId),
 }
 
 /// Script access to the cookie jar (`document.cookie`), provided by the host.
@@ -751,6 +764,24 @@ fn scroll_to(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue>
     Ok(JsValue::undefined())
 }
 
+/// `postMessage(kind, child, data, targetOrigin)`: `kind` is `parent`, `top` or `child` (then
+/// `child` is the `<iframe>` element's id); `data` is already serialized.
+fn post_message(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let kind = str_arg(a, 0, ctx)?;
+    let target = match kind.as_str() {
+        "parent" => MessageTarget::Parent,
+        "top" => MessageTarget::Top,
+        _ => match id_arg(a, 1) {
+            Some(n) => MessageTarget::Child(n),
+            None => return Ok(JsValue::undefined()),
+        },
+    };
+    let data = str_arg(a, 2, ctx)?;
+    let target_origin = str_arg(a, 3, ctx)?;
+    with(|st| st.requests.push(HostRequest::PostMessage { target, data, target_origin }));
+    Ok(JsValue::undefined())
+}
+
 fn match_media(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let q = str_arg(a, 0, ctx)?;
     let (w, h) = with(|st| st.viewport);
@@ -927,6 +958,7 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("rect", rect, 1),
         ("scrollState", scroll_state, 0),
         ("scrollTo", scroll_to, 2),
+        ("postMessage", post_message, 4),
         ("matchMedia", match_media, 1),
         ("now", now, 0),
         ("setTimer", set_timer, 2),

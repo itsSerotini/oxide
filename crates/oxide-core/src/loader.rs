@@ -75,6 +75,15 @@ pub enum LoadEvent {
         nav: u64,
         by_user: bool,
     },
+    /// The page posted a message to another window; [`crate::frames::FrameTree::route_message`]
+    /// delivers it.
+    PostMessage {
+        tab: TabId,
+        nav: u64,
+        target: oxide_js::MessageTarget,
+        data: String,
+        target_origin: String,
+    },
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -194,6 +203,16 @@ impl Loader {
 
     /// Starts a load; `post` makes it a POST form submission.
     pub fn start_with(&mut self, tab: TabId, nav: u64, url: Url, post: Option<crate::PostBody>, media: MediaContext) {
+        self.start_inner(tab, nav, url, post, None, media);
+    }
+
+    /// Loads a frame: `id` is the frame's own id (see [`crate::frames`]), and its
+    /// requests and cookies are partitioned by `top`, the top-level page's URL.
+    pub fn start_frame(&mut self, id: TabId, nav: u64, url: Url, top: Url, media: MediaContext) {
+        self.start_inner(id, nav, url, None, Some(top), media);
+    }
+
+    fn start_inner(&mut self, tab: TabId, nav: u64, url: Url, post: Option<crate::PostBody>, top: Option<Url>, media: MediaContext) {
         self.cancel(tab);
         // DevTools starts a fresh log with every navigation; the load task records its
         // requests (document, styles, images) into it.
@@ -215,7 +234,7 @@ impl Loader {
         });
         tracing::debug!(%url, ?tab, nav, "load start");
         let handle = self.rt.spawn(async move {
-            let result = crate::page::load_page_with(&net, url, post, media, progress).await.map(Arc::new);
+            let result = crate::page::load_page_with(&net, url, post, top, media, progress).await.map(Arc::new);
             let page = result.as_ref().ok().cloned();
             let _ = tx.send(LoadEvent::Done { tab, nav, result });
             wake();

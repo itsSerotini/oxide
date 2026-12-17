@@ -1,0 +1,383 @@
+//! Iframes: nested browsing contexts.
+//!
+//! Each `<iframe>` gets its own [`Frame`]: a document loaded and run like a tab's, with
+//! its own renderer (so a cross-origin frame runs in its own sandboxed process) and its
+//! own id from a range tabs never use ([`is_frame`]). The loader, the layout cache and
+//! the UI's scroll state are keyed by that id, so a frame reuses the tab machinery;
+//! only [`FrameTree`] knows where each frame sits.
+//!
+//! - **Placement:** frames are keyed by their parent (a tab or a frame), the parent's
+//!   navigation, and the `<iframe>` element. [`FrameTree::sync`] runs whenever a parent
+//!   page arrives or changes: new iframes start loading, iframes whose `src` changed
+//!   navigate, and frames whose element is gone are closed with their descendants.
+//! - **Partitioning:** a frame's requests and cookies are partitioned by the tab's
+//!   site (`Page::top`), never by the frame's own.
+//! - **Navigation:** a frame that navigates (a link, `location`) loads in place.
+//! - **Messages:** `postMessage` between frames goes through the browser
+//!   ([`FrameTree::route_message`]), which checks the target origin and tells the
+//!   receiver the sender's real origin; a renderer can't claim another one.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use oxide_css::media::MediaContext;
+use oxide_html::{Document, NodeId};
+use oxide_js::MessageTarget;
+use url::Url;
+
+use crate::TabId;
+use crate::loader::{LoadEvent, Loader};
+use crate::page::{Page, PageError};
+use crate::script::HostMsg;
+
+/// Frame ids start here; tab ids stay far below.
+pub const FRAME_ID_BASE: u64 = 1 << 48;
+
+/// Nesting limit (a page framing itself must not recurse forever).
+pub const MAX_DEPTH: u8 = 4;
+
+/// Frames per document at most.
+pub const MAX_FRAMES_PER_PAGE: usize = 16;
+
+/// Whether `id` names a frame rather than a tab.
+pub fn is_frame(id: TabId) -> bool {
+    id.0 >= FRAME_ID_BASE
+}
+
+#[derive(Debug, Clone)]
+pub enum FrameLoad {
+    Loading,
+    Loaded(Arc<Page>),
+    Failed(PageError),
+}
+
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub id: TabId,
+    /// The tab or frame whose document holds the `<iframe>`.
+    pub parent: TabId,
+    /// The parent's navigation the `<iframe>` belongs to.
+    pub parent_nav: u64,
+    /// The `<iframe>` element in the parent's document.
+    pub node: NodeId,
+    /// The tab at the top of the tree.
+    pub root: TabId,
+    /// What the element asks for (`src` resolved, or a `srcdoc` document).
+    src: Url,
+    pub nav: u64,
+    pub load: FrameLoad,
+    depth: u8,
+}
+
+impl Frame {
+    pub fn page(&self) -> Option<&Arc<Page>> {
+        match &self.load {
+            FrameLoad::Loaded(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// Every frame of every tab.
+#[derive(Default)]
+pub struct FrameTree {
+    frames: HashMap<TabId, Frame>,
+    /// (parent, parent navigation, iframe element) → frame.
+    by_element: HashMap<(TabId, u64, NodeId), TabId>,
+    next_id: u64,
+    next_nav: u64,
+}
+
+/// What an `<iframe>` element asks to show, or `None` for nothing (`javascript:`, …).
+pub fn iframe_source(doc: &Document, node: NodeId, base: &Url) -> Option<Url> {
+    let e = doc.element(node)?;
+    if let Some(html) = e.attr("srcdoc") {
+        // A srcdoc document is inline HTML. It's loaded as a `data:` URL, so it gets an
+        // opaque origin rather than its parent's (a known simplification).
+        let enc: String =
+            html.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        return Url::parse(&format!("data:text/html;charset=utf-8,{enc}")).ok();
+    }
+    let src = e.attr("src").map(str::trim).unwrap_or("");
+    let url = if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
+        Url::parse("data:text/html,").ok()?
+    } else {
+        base.join(src).ok()?
+    };
+    matches!(url.scheme(), "http" | "https" | "data").then_some(url)
+}
+
+impl FrameTree {
+    pub fn get(&self, id: TabId) -> Option<&Frame> {
+        self.frames.get(&id)
+    }
+
+    /// The frame an `<iframe>` element of `parent` (at its navigation `nav`) shows.
+    pub fn frame_at(&self, parent: TabId, nav: u64, node: NodeId) -> Option<&Frame> {
+        self.by_element.get(&(parent, nav, node)).and_then(|id| self.frames.get(id))
+    }
+
+    /// Every frame, for tests and DevTools.
+    pub fn all(&self) -> impl Iterator<Item = &Frame> {
+        self.frames.values()
+    }
+
+    fn depth_of(&self, id: TabId) -> u8 {
+        self.frames.get(&id).map_or(0, |f| f.depth)
+    }
+
+    fn root_of(&self, id: TabId) -> TabId {
+        self.frames.get(&id).map_or(id, |f| f.root)
+    }
+
+    /// Brings `parent`'s frames in line with its page: starts loads for new iframes,
+    /// navigates ones whose source changed and closes ones that are gone.
+    pub fn sync(&mut self, parent: TabId, parent_nav: u64, page: &Page, loader: &mut Loader) {
+        let depth = self.depth_of(parent) + 1;
+        let mut wanted: Vec<(NodeId, Url)> = Vec::new();
+        if depth <= MAX_DEPTH {
+            let doc = &page.document;
+            for n in doc.descendants(Document::ROOT) {
+                if wanted.len() >= MAX_FRAMES_PER_PAGE {
+                    break;
+                }
+                if doc.element(n).is_some_and(|e| &*e.name == "iframe")
+                    && let Some(url) = iframe_source(doc, n, &page.base)
+                {
+                    wanted.push((n, url));
+                }
+            }
+        }
+        // Close frames of this parent that are gone, or belong to an older navigation.
+        let stale: Vec<TabId> = self
+            .frames
+            .values()
+            .filter(|f| f.parent == parent && (f.parent_nav != parent_nav || !wanted.iter().any(|(n, _)| *n == f.node)))
+            .map(|f| f.id)
+            .collect();
+        for id in stale {
+            self.close(id, loader);
+        }
+        let media = MediaContext { width: 300.0, height: 150.0, ..page.media };
+        let root = self.root_of(parent);
+        for (node, src) in wanted {
+            match self.by_element.get(&(parent, parent_nav, node)).copied() {
+                Some(id) => {
+                    let f = self.frames.get_mut(&id).expect("indexed frames exist");
+                    if f.src != src {
+                        f.src = src.clone();
+                        self.next_nav += 1;
+                        f.nav = self.next_nav;
+                        f.load = FrameLoad::Loading;
+                        loader.start_frame(id, f.nav, src, page.top.clone(), media);
+                    }
+                }
+                None => {
+                    self.next_id += 1;
+                    self.next_nav += 1;
+                    let id = TabId(FRAME_ID_BASE + self.next_id);
+                    let nav = self.next_nav;
+                    tracing::debug!(frame = id.0, %src, "frame load");
+                    loader.start_frame(id, nav, src.clone(), page.top.clone(), media);
+                    self.frames.insert(id, Frame { id, parent, parent_nav, node, root, src, nav, load: FrameLoad::Loading, depth });
+                    self.by_element.insert((parent, parent_nav, node), id);
+                }
+            }
+        }
+    }
+
+    /// Closes a frame and its descendants (stopping their loads and renderers).
+    pub fn close(&mut self, id: TabId, loader: &mut Loader) {
+        let children: Vec<TabId> = self.frames.values().filter(|f| f.parent == id).map(|f| f.id).collect();
+        for c in children {
+            self.close(c, loader);
+        }
+        if let Some(f) = self.frames.remove(&id) {
+            self.by_element.remove(&(f.parent, f.parent_nav, f.node));
+            loader.cancel(id);
+        }
+    }
+
+    /// Closes every frame whose tab is no longer live.
+    pub fn retain_tabs(&mut self, live: impl Fn(TabId) -> bool, loader: &mut Loader) {
+        let dead: Vec<TabId> = self.frames.values().filter(|f| !is_frame(f.parent) && !live(f.parent)).map(|f| f.id).collect();
+        for id in dead {
+            self.close(id, loader);
+        }
+    }
+
+    /// Loads `url` in a frame (a link or script in it navigated).
+    pub fn navigate(&mut self, id: TabId, url: Url, loader: &mut Loader) {
+        let top = self.frames.get(&id).and_then(|f| f.page().map(|p| p.top.clone()));
+        let Some(f) = self.frames.get_mut(&id) else { return };
+        if !matches!(url.scheme(), "http" | "https" | "data") {
+            return;
+        }
+        self.next_nav += 1;
+        f.nav = self.next_nav;
+        f.load = FrameLoad::Loading;
+        let top = top.unwrap_or_else(|| url.clone());
+        loader.start_frame(id, f.nav, url, top, MediaContext { width: 300.0, height: 150.0, ..Default::default() });
+    }
+
+    /// Applies a loader event if it's about a frame. Events for tabs (and frame scroll
+    /// requests, which the UI applies) are returned untouched. `parent_msg` collects
+    /// messages for parents: a frame finished loading (`load` at its element).
+    pub fn apply(&mut self, ev: LoadEvent, loader: &mut Loader) -> Option<LoadEvent> {
+        let (tab, nav) = match &ev {
+            LoadEvent::Progress { tab, nav, .. }
+            | LoadEvent::Done { tab, nav, .. }
+            | LoadEvent::ImagesUpdated { tab, nav }
+            | LoadEvent::Updated { tab, nav, .. }
+            | LoadEvent::Navigate { tab, nav, .. }
+            | LoadEvent::Crashed { tab, nav, .. }
+            | LoadEvent::Unresponsive { tab, nav, .. }
+            | LoadEvent::ScrollTo { tab, nav, .. }
+            | LoadEvent::Hung { tab, nav, .. }
+            | LoadEvent::PostMessage { tab, nav, .. } => (*tab, *nav),
+        };
+        if !is_frame(tab) {
+            return Some(ev);
+        }
+        let current = self.frames.get(&tab).is_some_and(|f| f.nav == nav);
+        if !current {
+            return None;
+        }
+        match ev {
+            LoadEvent::Done { result, .. } => {
+                let f = self.frames.get_mut(&tab).expect("checked");
+                let (parent, node) = (f.parent, f.node);
+                match result {
+                    Ok(page) => {
+                        f.load = FrameLoad::Loaded(page.clone());
+                        loader.send(parent, HostMsg::FrameLoaded(node));
+                        self.sync(tab, nav, &page, loader);
+                    }
+                    Err(e) => f.load = FrameLoad::Failed(e),
+                }
+                None
+            }
+            LoadEvent::Updated { page, .. } => {
+                let f = self.frames.get_mut(&tab).expect("checked");
+                f.load = FrameLoad::Loaded(page.clone());
+                self.sync(tab, nav, &page, loader);
+                None
+            }
+            LoadEvent::Navigate { url, .. } => {
+                // POST navigations in frames load as GET (frames keep no history).
+                let base = self.frames.get(&tab).and_then(|f| f.page().map(|p| p.url.clone()));
+                if let Some(u) = base.and_then(|b| b.join(&url).ok()).or_else(|| Url::parse(&url).ok()) {
+                    self.navigate(tab, u, loader);
+                }
+                None
+            }
+            LoadEvent::Crashed { reason, .. } => {
+                if let Some(f) = self.frames.get_mut(&tab) {
+                    f.load = FrameLoad::Failed(PageError::Crashed(reason));
+                }
+                None
+            }
+            LoadEvent::Hung { .. } => {
+                if let Some(f) = self.frames.get_mut(&tab) {
+                    f.load = FrameLoad::Failed(PageError::Stopped("This frame stopped responding".into()));
+                }
+                None
+            }
+            // The UI scrolls frames like tabs; messages are routed with the tab's.
+            e @ (LoadEvent::ScrollTo { .. } | LoadEvent::PostMessage { .. }) => Some(e),
+            LoadEvent::Progress { .. } | LoadEvent::ImagesUpdated { .. } | LoadEvent::Unresponsive { .. } => None,
+        }
+    }
+
+    /// Handles a loader event for the UI: frame events update the tree, messages are
+    /// delivered, and what's left (tab events, scroll requests of current pages) is
+    /// returned. `page_of` gives a tab's navigation and page.
+    pub fn dispatch(
+        &mut self,
+        ev: LoadEvent,
+        loader: &mut Loader,
+        page_of: &dyn Fn(TabId) -> Option<(u64, Arc<Page>)>,
+    ) -> Option<LoadEvent> {
+        let ev = self.apply(ev, loader)?;
+        match ev {
+            LoadEvent::PostMessage { tab, nav, target, data, target_origin } => {
+                if let Some((dest, msg)) = self.route_message(tab, nav, target, data, &target_origin, page_of) {
+                    loader.send(dest, msg);
+                }
+                None
+            }
+            e => Some(e),
+        }
+    }
+
+    /// Where a `postMessage` from `sender` goes: the receiving tab or frame and the
+    /// message for it, carrying the sender's real origin. `None` if the target doesn't
+    /// exist, isn't loaded, or doesn't match `target_origin`. `page_of` finds a tab's
+    /// page (frames' pages are known here).
+    pub fn route_message(
+        &self,
+        sender: TabId,
+        sender_nav: u64,
+        target: MessageTarget,
+        data: String,
+        target_origin: &str,
+        page_of: &dyn Fn(TabId) -> Option<(u64, Arc<Page>)>,
+    ) -> Option<(TabId, HostMsg)> {
+        let page = |id: TabId| match self.frames.get(&id) {
+            Some(f) => f.page().map(|p| (f.nav, p.clone())),
+            None => page_of(id),
+        };
+        let (nav, sender_page) = page(sender)?;
+        if nav != sender_nav {
+            return None;
+        }
+        // The receiver, and the sender as the receiver sees it (`None`: its parent or
+        // an ancestor; `Some(n)`: the frame shown by its `<iframe>` element `n`).
+        let (dest, source) = match target {
+            MessageTarget::Parent => match self.frames.get(&sender) {
+                Some(f) => (f.parent, Some(f.node)),
+                None => (sender, None),
+            },
+            MessageTarget::Top => {
+                let mut cur = sender;
+                let mut via = None;
+                while let Some(f) = self.frames.get(&cur) {
+                    via = Some(f.node);
+                    cur = f.parent;
+                }
+                (cur, via)
+            }
+            MessageTarget::Child(node) => (self.by_element.get(&(sender, nav, node)).copied()?, None),
+        };
+        let (_, dest_page) = page(dest)?;
+        let origin = sender_page.url.origin().ascii_serialization();
+        let allowed = match target_origin {
+            "*" => true,
+            "/" => sender_page.url.origin() == dest_page.url.origin(),
+            o => Url::parse(o).is_ok_and(|u| u.origin() == dest_page.url.origin()),
+        };
+        allowed.then_some((dest, HostMsg::Message { data, origin, source }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iframe_sources() {
+        let doc = oxide_html::parse(
+            r#"<iframe id=a src="b.html"></iframe><iframe id=b></iframe><iframe id=c srcdoc="<p>x"></iframe><iframe id=d src="javascript:void 0"></iframe>"#,
+        );
+        let base = Url::parse("https://example.test/dir/page.html").unwrap();
+        let src = |id: &str| {
+            let n = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap();
+            iframe_source(&doc, n, &base).map(|u| u.to_string())
+        };
+        assert_eq!(src("a").as_deref(), Some("https://example.test/dir/b.html"));
+        assert_eq!(src("b").as_deref(), Some("data:text/html,"), "no src: about:blank");
+        assert_eq!(src("c").as_deref(), Some("data:text/html;charset=utf-8,%3Cp%3Ex"));
+        assert_eq!(src("d"), None, "javascript: URLs load nothing");
+        assert!(is_frame(TabId(FRAME_ID_BASE + 1)) && !is_frame(TabId(7)));
+    }
+}

@@ -132,6 +132,11 @@ pub struct Shell {
     pub layouts: HashMap<TabId, crate::webview::CachedLayout>,
     /// Lays pages out off the UI thread (`None` in tests: layout runs inline).
     pub layout_worker: Option<crate::webview::LayoutWorker>,
+    /// Every tab's iframes (nested browsing contexts, see `oxide_core::frames`).
+    pub frames: oxide_core::frames::FrameTree,
+    /// Where each tab's frames were drawn last frame (on screen, clipped), outermost
+    /// first: the wheel goes to the innermost one under the pointer.
+    pub frame_rects: HashMap<TabId, Vec<(TabId, oxide_gfx::Rect)>>,
     pub list_scroll: f32,
     pub sidebar_drag: Option<(f32, f32)>,
     pub maximized: bool,
@@ -162,6 +167,8 @@ impl Shell {
             element_scroll: HashMap::new(),
             layouts: HashMap::new(),
             layout_worker: None,
+            frames: Default::default(),
+            frame_rects: HashMap::new(),
             list_scroll: 0.0,
             sidebar_drag: None,
             maximized: false,

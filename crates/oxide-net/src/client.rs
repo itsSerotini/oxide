@@ -313,6 +313,17 @@ impl NetClient {
         self.inner.cookies.lock().set_from_script(url, value);
     }
 
+    /// `document.cookie` for a page at `url` shown in the top-level page at `top`
+    /// (a frame: its cookies are partitioned by the top-level site).
+    pub fn document_cookie_in(&self, url: &Url, top: &Url) -> String {
+        self.inner.cookies.lock().script_cookies_in(url, top)
+    }
+
+    /// `document.cookie = value` on a page at `url` shown in the page at `top`.
+    pub fn set_document_cookie_in(&self, url: &Url, top: &Url, value: &str) {
+        self.inner.cookies.lock().set_from_script_in(url, top, value);
+    }
+
     /// Applies the HTTPS policy to a URL before it hits the network.
     pub fn upgrade(&self, mut url: Url) -> Result<Url, NetError> {
         match url.scheme() {

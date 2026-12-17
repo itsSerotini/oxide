@@ -208,7 +208,7 @@ pub async fn load_fonts(net: &NetClient, page: Arc<Page>, notify: Arc<dyn Fn() +
     let mut set = tokio::task::JoinSet::new();
     for face in faces.into_iter().take(MAX_FONTS) {
         let Ok(url) = page.base.join(&face.url) else { continue };
-        let (net, top) = (net.clone(), page.url.clone());
+        let (net, top) = (net.clone(), page.top.clone());
         set.spawn(async move {
             let resp = net.fetch(Request::subresource(url.clone(), Destination::Style, &top), &|_, _| {}).await.ok()?;
             if !resp.status.is_success() {

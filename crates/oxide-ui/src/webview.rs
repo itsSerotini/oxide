@@ -246,7 +246,17 @@ fn color(c: oxide_css::values::Rgba) -> Color {
     Color::rgba(c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a as f32 / 255.0)
 }
 
+/// An `<iframe>` box met while painting: its frame's page is drawn there afterwards.
+pub struct Embed {
+    pub node: NodeId,
+    /// The iframe's content box on screen.
+    pub rect: Rect,
+    /// The clip in effect where it was painted.
+    pub clip: Rect,
+}
+
 /// Paints the display list into `frame`, scrolled by `scroll`. Returns the content height.
+/// `<iframe>` boxes are not painted here but listed in `embeds`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint(
     ui: &mut Ui,
@@ -257,6 +267,7 @@ pub fn paint(
     scroll: f32,
     element_scroll: &dyn Fn(&Scroller) -> f32,
     actions: &mut Vec<Action>,
+    embeds: &mut Vec<Embed>,
 ) -> f32 {
     let canvas = list.background.map_or(Color::WHITE, color);
     ui.fill(frame, Color::rgba(canvas.r, canvas.g, canvas.b, 1.0), 0.0);
@@ -318,6 +329,10 @@ pub fn paint(
             PaintItem::Image { rect, node } => {
                 let (x, y) = to_screen(rect.x, rect.y);
                 let r = Rect::new(x, y, rect.w, rect.h);
+                if page.document.element(*node).is_some_and(|e| &*e.name == "iframe") {
+                    embeds.push(Embed { node: *node, rect: r, clip: ui.clip() });
+                    continue;
+                }
                 match node_image(page, *node) {
                     Some(img) => ui.image(draw(&img, r, [0.0, 0.0, 1.0, 1.0], 0.0, None)),
                     // Still loading (or broken): a quiet placeholder of the right size.

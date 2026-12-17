@@ -10,8 +10,9 @@ use crate::display::Hit;
 
 #[derive(Debug)]
 pub enum Replaced {
-    /// `<img>`, `<video>`, `<canvas>`, `<iframe>`…: painted as a placeholder for now.
-    Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, is_img: bool },
+    /// `<img>`, `<video>`, `<canvas>`, `<iframe>`…. With `by_node`, the browser paints the
+    /// element's content (an image, a frame); the others are placeholders.
+    Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, by_node: bool },
     /// Form controls showing a line of text.
     Control { text: String, placeholder: bool, width: f32 },
     /// A checkbox or radio button (13×13), drawn natively.
@@ -202,15 +203,16 @@ impl<'a> Builder<'a> {
                 let intrinsic = (self.sizes)(n);
                 let (iw, ih) = intrinsic.unwrap_or((0.0, 0.0));
                 let (width, height) = size(iw, ih);
-                Replaced::Image { width, height, intrinsic, node: n, is_img: true }
+                Replaced::Image { width, height, intrinsic, node: n, by_node: true }
             }
             "svg" => {
                 let (width, height) = size(0.0, 0.0);
-                Replaced::Image { width, height, intrinsic: None, node: n, is_img: false }
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: false }
             }
             "video" | "canvas" | "iframe" | "embed" | "object" => {
                 let (width, height) = size(300.0, 150.0);
-                Replaced::Image { width, height, intrinsic: None, node: n, is_img: false }
+                let by_node = matches!(&*e.name, "iframe" | "canvas");
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node }
             }
             "input" => {
                 let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();

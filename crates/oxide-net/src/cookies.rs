@@ -263,22 +263,32 @@ impl CookieJar {
     /// `document.cookie` for a top-level page at `url`: like the request header, minus
     /// `HttpOnly` cookies.
     pub fn script_cookies(&mut self, url: &Url) -> String {
-        self.matching(url, url, false).unwrap_or_default()
+        self.script_cookies_in(url, url)
+    }
+
+    /// `document.cookie` for a page at `url` inside the top-level page at `top`.
+    pub fn script_cookies_in(&mut self, url: &Url, top: &Url) -> String {
+        self.matching(url, top, false).unwrap_or_default()
     }
 
     /// `document.cookie = "…"` from a page at `url`. Scripts can't create `HttpOnly`
     /// cookies or overwrite existing ones.
     pub fn set_from_script(&mut self, url: &Url, value: &str) {
+        self.set_from_script_in(url, url, value)
+    }
+
+    /// `document.cookie = "…"` from a page at `url` inside the top-level page at `top`.
+    pub fn set_from_script_in(&mut self, url: &Url, top: &Url, value: &str) {
         let Ok(c) = Cookie::parse(value.to_string()) else { return };
         if c.http_only().unwrap_or(false) {
             return;
         }
-        let partition = site_of(url);
+        let partition = site_of(top);
         let clobbers_http_only = self.cookies.iter().any(|o| {
             o.http_only && o.name == c.name() && o.partition == partition && domain_matches(url.host_str().unwrap_or_default(), &o.domain)
         });
         if !clobbers_http_only {
-            self.set_from_header(url, url, value);
+            self.set_from_header(url, top, value);
         }
     }
 
@@ -515,5 +525,17 @@ mod tests {
         jar.set_from_header(&page, &page, "a=1");
         jar.set_from_header(&page, &page, "a=1; Max-Age=0");
         assert!(jar.is_empty());
+    }
+
+    #[test]
+    fn frame_script_cookies_are_partitioned_by_the_top_level_site() {
+        let mut jar = CookieJar::default();
+        let widget = u("https://widget.example/frame");
+        let (a, b) = (u("https://a.test/"), u("https://b.test/"));
+        jar.set_from_script_in(&widget, &a, "id=1; SameSite=None; Secure");
+        assert_eq!(jar.script_cookies_in(&widget, &a), "id=1");
+        // The same frame inside another site doesn't see it, nor does the widget itself.
+        assert_eq!(jar.script_cookies_in(&widget, &b), "");
+        assert_eq!(jar.script_cookies(&widget), "");
     }
 }

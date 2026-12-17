@@ -241,7 +241,7 @@ pub async fn load_images(net: &NetClient, page: Arc<Page>, on_update: Arc<dyn Fn
                     None => return,
                 }
             } else {
-                let req = Request::subresource(url.clone(), Destination::Image, &page.url);
+                let req = Request::subresource(url.clone(), Destination::Image, &page.top);
                 match net.fetch(req, &|_, _| {}).await {
                     Ok(r) if r.status.is_success() => (r.body.to_vec(), r.content_type().map(str::to_string)),
                     Ok(r) => {

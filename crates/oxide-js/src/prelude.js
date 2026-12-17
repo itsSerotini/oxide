@@ -1369,7 +1369,7 @@
   // ---------------------------------------------------------------- window
   const document = wrap(0);
   Object.assign(global, {
-    window: global, self: global, top: global, parent: global, frames: global, opener: null, frameElement: null,
+    window: global, self: global, frames: global, opener: null, frameElement: null,
     document, Node, Element, CharacterData, Text, Comment, Document, DocumentFragment, EventTarget, Event, CustomEvent,
     UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, ProgressEvent, DOMException,
     URL, URLSearchParams, Headers, Request, Response, XMLHttpRequest, Storage, DOMParser,
@@ -1418,6 +1418,52 @@
   });
   Object.defineProperty(global, 'innerWidth', { get: () => O.viewport()[0], configurable: true });
   Object.defineProperty(global, 'innerHeight', { get: () => O.viewport()[1], configurable: true });
+
+  // ---------------------------------------------------------------- frames
+  // Other windows (a parent, child iframes) run in other renderers: all that reaches
+  // them is postMessage, which the browser routes and origin-checks. The receiver
+  // learns the sender's real origin from the browser.
+  class RemoteWindow {
+    constructor(kind, el) { this._kind = kind; this._el = el || null; }
+    postMessage(data, targetOrigin) {
+      const t = typeof targetOrigin === 'object' && targetOrigin ? targetOrigin.targetOrigin : targetOrigin;
+      const json = JSON.stringify(cloneMessage(data) ?? null);
+      O.postMessage(this._kind, this._el ? this._el.__id : null, json === undefined ? 'null' : json, t == null ? '/' : String(t));
+    }
+    get closed() { return false; }
+    get window() { return this; }
+    get self() { return this; }
+    get location() { throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError'); }
+    get document() { throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError'); }
+    focus() {}
+    blur() {}
+  }
+  let framed = false;
+  const parentWindow = new RemoteWindow('parent');
+  const topWindow = new RemoteWindow('top');
+  global.__oxide_setFramed = (f) => { framed = !!f; };
+  Object.defineProperty(global, 'parent', { get: () => (framed ? parentWindow : global), configurable: true });
+  Object.defineProperty(global, 'top', { get: () => (framed ? topWindow : global), configurable: true });
+  const childWindows = new WeakMap();
+  function contentWindowOf(el) {
+    let w = childWindows.get(el);
+    if (!w) { w = new RemoteWindow('child', el); childWindows.set(el, w); }
+    return w;
+  }
+  Object.defineProperty(Element.prototype, 'contentWindow', {
+    get() { return this.localName === 'iframe' ? (this.isConnected ? contentWindowOf(this) : null) : undefined; },
+    configurable: true,
+  });
+  Object.defineProperty(Element.prototype, 'contentDocument', {
+    get() { return this.localName === 'iframe' ? null : undefined; },
+    configurable: true,
+  });
+  global.__oxide_message = (data, origin, source) => {
+    let v = null;
+    try { v = JSON.parse(data); } catch (_) {}
+    const src = source === null || source === undefined ? (framed ? parentWindow : global) : contentWindowOf(wrap(source));
+    dispatch(global, new MessageEvent('message', { data: v, origin, source: src }));
+  };
   for (const [name, i] of [['scrollX', 0], ['scrollY', 1], ['pageXOffset', 0], ['pageYOffset', 1]]) {
     Object.defineProperty(global, name, { get: () => O.scrollState()[i], configurable: true });
   }

@@ -53,6 +53,16 @@ pub enum HostMsg {
     },
     /// The page is scrolled to this position (CSS px).
     Scroll(f32, f32),
+    /// A `postMessage` from another window. `origin` is the sender's, as the browser
+    /// knows it; `source` is `None` for the parent (or an ancestor) and the `<iframe>`
+    /// element for a child frame.
+    Message {
+        data: String,
+        origin: String,
+        source: Option<NodeId>,
+    },
+    /// The frame an `<iframe>` element shows finished loading (`load` at the element).
+    FrameLoaded(NodeId),
     /// Run code typed into the DevTools console; the renderer answers with
     /// [`FromPage::EvalResult`].
     Eval(String),
@@ -62,6 +72,8 @@ pub enum HostMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageInit {
     pub url: Url,
+    /// The page is shown in an `<iframe>` (`window.parent` is another window).
+    pub framed: bool,
     pub document: Arc<Document>,
     pub viewport: (f32, f32),
     pub scripts: Arc<Vec<PageScript>>,
@@ -147,6 +159,12 @@ pub enum FromPage {
     },
     /// The value of a [`HostMsg::Eval`] (`Err`: what it threw).
     EvalResult(Result<String, String>),
+    /// `postMessage` to another window: routed (and origin-checked) by the browser.
+    PostMessage {
+        target: oxide_js::MessageTarget,
+        data: String,
+        target_origin: String,
+    },
 }
 
 /// Frames larger than this are refused (a corrupt or hostile length prefix).

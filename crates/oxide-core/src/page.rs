@@ -42,6 +42,9 @@ pub struct PageStats {
 #[derive(Clone)]
 pub struct Page {
     pub url: Url,
+    /// The top-level page's URL: requests and cookies are partitioned by its site.
+    /// The page's own URL, except in frames.
+    pub top: Url,
     /// Base URL for relative references (`<base href>` or the document URL).
     pub base: Url,
     pub status: u16,
@@ -104,7 +107,7 @@ fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, Stri
 }
 
 /// Fetches external scripts concurrently; results stay in document order.
-async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, top: &Url) -> Vec<PageScript> {
+async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, page: &Url, top: &Url) -> Vec<PageScript> {
     let found = collect_scripts(doc, base);
     let mut set = tokio::task::JoinSet::new();
     let mut out: Vec<Option<PageScript>> = vec![None; found.len()];
@@ -114,10 +117,14 @@ async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, top: &Url) -
             Some(u) => {
                 let net = net.clone();
                 let top = top.clone();
+                let page = page.clone();
                 set.spawn(async move {
                     let name = u.to_string();
-                    let source =
-                        if module { crate::script::fetch_module(&net, &u, &top).await } else { fetch_script_text(&net, u, &top).await };
+                    let source = if module {
+                        crate::script::fetch_module(&net, &u, &page, &top).await
+                    } else {
+                        fetch_script_text(&net, u, &top).await
+                    };
                     (i, PageScript { node, name, source, module, external: true })
                 });
             }
@@ -324,14 +331,16 @@ pub async fn load_page(
     media: MediaContext,
     progress: Arc<dyn Fn(f32) + Send + Sync>,
 ) -> Result<Page, PageError> {
-    load_page_with(net, url, None, media, progress).await
+    load_page_with(net, url, None, None, media, progress).await
 }
 
-/// Like [`load_page`]; `post` sends the document request as a POST form submission.
+/// Like [`load_page`]; `post` sends the document request as a POST form submission,
+/// and `top` loads it as a frame of the top-level page at that URL.
 pub async fn load_page_with(
     net: &NetClient,
     url: Url,
     post: Option<crate::PostBody>,
+    top: Option<Url>,
     media: MediaContext,
     progress: Arc<dyn Fn(f32) + Send + Sync>,
 ) -> Result<Page, PageError> {
@@ -347,6 +356,7 @@ pub async fn load_page_with(
         oxide_net::Response::synthetic(url, &mime, bytes)
     } else {
         let mut req = Request::document(url);
+        req.top_level = top.clone();
         if let Some(p) = post {
             req = req.with_body(oxide_net::Method::POST, Some(p.body.into()), Some(&p.content_type));
         }
@@ -372,6 +382,7 @@ pub async fn load_page_with(
         return Err(PageError::UnsupportedContent(content_type.split(';').next().unwrap_or("").trim().to_string()));
     }
     let final_url = resp.url.clone();
+    let top = top.unwrap_or_else(|| final_url.clone());
     let status = resp.status.as_u16();
     let http_version = http_version_of(&resp);
 
@@ -406,7 +417,7 @@ pub async fn load_page_with(
         match s {
             SheetSource::Inline(css, cond) => inline.push((i, css, cond)),
             SheetSource::Link(u, cond) => {
-                let fut = fetch_sheet(net.clone(), u, final_url.clone(), media, cond, 0);
+                let fut = fetch_sheet(net.clone(), u, top.clone(), media, cond, 0);
                 set.spawn(async move { (i, fut.await) });
             }
         }
@@ -443,7 +454,7 @@ pub async fn load_page_with(
     stats.style_rules = sheets.iter().map(Stylesheet::style_rule_count).sum();
 
     // Scripts are fetched now and run later on the tab's script thread.
-    let scripts = Arc::new(fetch_scripts(net, &document, &base, &final_url).await);
+    let scripts = Arc::new(fetch_scripts(net, &document, &base, &final_url, &top).await);
 
     // 4. Cascade (rayon inside, so keep it off the async workers).
     progress(0.92);
@@ -480,6 +491,7 @@ pub async fn load_page_with(
 
     Ok(Page {
         url: final_url,
+        top,
         base,
         images: Arc::new(ImageStore::default()),
         fonts: Default::default(),

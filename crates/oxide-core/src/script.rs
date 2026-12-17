@@ -152,6 +152,7 @@ struct ThreadLink {
     tx: Mutex<Sender<BrokerMsg>>,
     net: NetClient,
     rt: tokio::runtime::Handle,
+    page: Url,
     top: Url,
 }
 
@@ -161,11 +162,11 @@ impl Link for ThreadLink {
     }
 
     fn get_cookie(&self, url: &Url) -> String {
-        if url.origin() == self.top.origin() { self.net.document_cookie(url) } else { String::new() }
+        if url.origin() == self.page.origin() { self.net.document_cookie_in(url, &self.top) } else { String::new() }
     }
 
     fn load_module(&self, url: &Url) -> Result<String, String> {
-        self.rt.block_on(fetch_module(&self.net, url, &self.top))
+        self.rt.block_on(fetch_module(&self.net, url, &self.page, &self.top))
     }
 }
 
@@ -186,6 +187,7 @@ pub fn spawn(
 ) -> Option<ScriptHandle> {
     let init = PageInit {
         url: page.url.clone(),
+        framed: crate::frames::is_frame(tab),
         document: page.document.clone(),
         viewport: (page.media.width, page.media.height),
         scripts: page.scripts.clone(),
@@ -195,7 +197,13 @@ pub fn spawn(
     let (to_page, child) = match mode {
         RendererMode::Thread => {
             let (host_tx, host_rx) = channel();
-            let link = Arc::new(ThreadLink { tx: Mutex::new(broker_tx.clone()), net: net.clone(), rt: rt.clone(), top: page.url.clone() });
+            let link = Arc::new(ThreadLink {
+                tx: Mutex::new(broker_tx.clone()),
+                net: net.clone(),
+                rt: rt.clone(),
+                page: page.url.clone(),
+                top: page.top.clone(),
+            });
             std::thread::Builder::new()
                 .name(format!("oxide-js-{}", tab.0))
                 // Deeply recursive scripts need room; Boa also enforces a recursion limit.
@@ -439,10 +447,10 @@ impl Broker {
                 (self.wake)();
             }
             FromPage::Fetch { id, request } => {
-                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone());
+                let (net, tx, page, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone(), self.page.top.clone());
                 let (log, wake) = (self.log.clone(), self.wake.clone());
                 self.rt.spawn(async move {
-                    let r = js_fetch(&net, request, &top).await;
+                    let r = js_fetch(&net, request, &page, &top).await;
                     // Requests the same-origin policy blocked, as browsers report them.
                     if let (Err(e), Some(log)) = (&r, &log)
                         && e.contains("CORS")
@@ -454,7 +462,7 @@ impl Broker {
                 });
             }
             FromPage::LoadScript { node, url } => {
-                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone());
+                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.top.clone());
                 self.rt.spawn(async move {
                     let r = match Url::parse(&url) {
                         Ok(u) => fetch_script_text(&net, u, &top).await,
@@ -466,30 +474,30 @@ impl Broker {
             // Modules are fetched in CORS mode, so a renderer can't read a cross-origin
             // resource through them that the server didn't share.
             FromPage::LoadModule { url } => {
-                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone());
+                let (net, tx, page, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone(), self.page.top.clone());
                 self.rt.spawn(async move {
                     let r = match Url::parse(&url) {
-                        Ok(u) => fetch_module(&net, &u, &top).await,
+                        Ok(u) => fetch_module(&net, &u, &page, &top).await,
                         Err(e) => Err(e.to_string()),
                     };
                     tx.send(ToPage::Host(HostMsg::ModuleLoaded(url, r)));
                 });
             }
             FromPage::LoadModuleSync(url) => {
-                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone());
+                let (net, tx, page, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone(), self.page.top.clone());
                 self.rt.spawn(async move {
-                    let r = fetch_module(&net, &url, &top).await;
+                    let r = fetch_module(&net, &url, &page, &top).await;
                     tx.send(ToPage::Module(url, r));
                 });
             }
             // A renderer only ever gets its own page's cookies.
             FromPage::GetCookie(url) => {
-                let c = if self.same_origin(&url) { self.net.document_cookie(&url) } else { String::new() };
+                let c = if self.same_origin(&url) { self.net.document_cookie_in(&url, &self.page.top) } else { String::new() };
                 self.to_page.send(ToPage::Cookie(c));
             }
             FromPage::SetCookie(url, value) => {
                 if self.same_origin(&url) {
-                    self.net.set_document_cookie(&url, &value);
+                    self.net.set_document_cookie_in(&url, &self.page.top, &value);
                 }
             }
             FromPage::Log(level, msg) => {
@@ -515,6 +523,13 @@ impl Broker {
                 }
             }
             FromPage::Pong(_) => unreachable!("pongs are handled in run_batch()"),
+            FromPage::PostMessage { target, data, target_origin } => {
+                // Untrusted: the browser decides who receives it, and with which origin.
+                if data.len() <= 16 << 20 && target_origin.len() <= 2048 {
+                    let _ = self.events.send(LoadEvent::PostMessage { tab: self.tab, nav: self.nav, target, data, target_origin });
+                    (self.wake)();
+                }
+            }
             FromPage::EvalResult(r) => {
                 if let Some(log) = &self.log {
                     match r {
@@ -593,6 +608,7 @@ impl Broker {
         let visible = restyled != Some(0) || form != *p.form || url != p.url;
         let snapshot = Arc::new(Page {
             url,
+            top: p.top.clone(),
             base: p.base.clone(),
             status: p.status,
             http_version: p.http_version,
@@ -646,7 +662,7 @@ type JsFetch = FetchRequest;
 
 /// Fetches a module script the way browsers do: in CORS mode (cookies only for the
 /// page's own origin), and only if it's served as JavaScript.
-pub(crate) async fn fetch_module(net: &NetClient, url: &Url, top: &Url) -> Result<String, String> {
+pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, top: &Url) -> Result<String, String> {
     let req = FetchRequest {
         url: url.to_string(),
         method: "GET".into(),
@@ -655,7 +671,7 @@ pub(crate) async fn fetch_module(net: &NetClient, url: &Url, top: &Url) -> Resul
         mode: "cors".into(),
         credentials: "same-origin".into(),
     };
-    let r = js_fetch(net, req, top).await?;
+    let r = js_fetch(net, req, page, top).await?;
     if !(200..300).contains(&r.status) {
         return Err(format!("HTTP {}", r.status));
     }
@@ -721,7 +737,7 @@ fn cors_allows(r: &oxide_net::Response, origin: &str, credentials: bool) -> bool
 ///   need an approving `OPTIONS` preflight unless they're "simple", and their responses
 ///   are only exposed with a matching `Access-Control-Allow-Origin`;
 /// - `no-cors` requests get an opaque response (status 0, no body or headers).
-async fn js_fetch(net: &NetClient, req: JsFetch, top: &Url) -> Result<FetchResponse, String> {
+async fn js_fetch(net: &NetClient, req: JsFetch, page: &Url, top: &Url) -> Result<FetchResponse, String> {
     let url = Url::parse(&req.url).map_err(|e| e.to_string())?;
     if url.scheme() == "data" {
         let (b, mime) = crate::image::data_url(url.as_str()).ok_or("invalid data: URL")?;
@@ -737,8 +753,8 @@ async fn js_fetch(net: &NetClient, req: JsFetch, top: &Url) -> Result<FetchRespo
         return Err(format!("{}: URL scheme is not supported", url.scheme()));
     }
     let method = oxide_net::Method::from_bytes(req.method.as_bytes()).map_err(|_| format!("invalid method {}", req.method))?;
-    let origin = top.origin().ascii_serialization();
-    let same_origin = url.origin() == top.origin();
+    let origin = page.origin().ascii_serialization();
+    let same_origin = url.origin() == page.origin();
     if !same_origin && req.mode == "same-origin" {
         return Err("cross-origin request in same-origin mode".into());
     }

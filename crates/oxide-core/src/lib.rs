@@ -7,6 +7,7 @@
 
 pub mod devtools;
 pub mod fonts;
+pub mod frames;
 pub mod image;
 pub mod ipc;
 pub mod loader;
@@ -396,7 +397,8 @@ impl Browser {
                 if unresponsive { self.unresponsive.insert(tab, nav).is_none() } else { self.unresponsive.remove(&tab).is_some() }
             }
             // Scrolling belongs to the window (`app.rs` handles it).
-            LoadEvent::ScrollTo { .. } => false,
+            // Handled by the UI (it owns scrolling and the frame tree).
+            LoadEvent::ScrollTo { .. } | LoadEvent::PostMessage { .. } => false,
             LoadEvent::Hung { tab, nav, by_user } => {
                 let Some(t) = self.tab_mut_any(tab) else { return false };
                 if t.nav != nav {

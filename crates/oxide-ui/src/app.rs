@@ -196,15 +196,44 @@ impl ApplicationHandler<Wake> for App {
             w.window.request_redraw();
         }
         for ev in w.loader.drain() {
+            use oxide_core::loader::LoadEvent;
+            // Frames update their own tree; messages between windows are delivered there.
+            let browser = &w.shell.browser;
+            let page_of = |t: oxide_core::TabId| match browser.tab(t).map(|t| (t.nav, &t.load)) {
+                Some((nav, oxide_core::LoadState::Loaded(p))) => Some((nav, p.clone())),
+                _ => None,
+            };
+            let is_frame_event =
+                matches!(&ev, LoadEvent::Done { tab, .. } | LoadEvent::Updated { tab, .. } if oxide_core::frames::is_frame(*tab));
+            let Some(ev) = w.shell.frames.dispatch(ev, &mut w.loader, &page_of) else {
+                changed |= is_frame_event;
+                continue;
+            };
             // A page asked to scroll (`scrollTo`, `scrollIntoView`): the window owns scrolling.
-            if let oxide_core::loader::LoadEvent::ScrollTo { tab, nav, y, .. } = ev {
-                if w.shell.browser.tab(tab).is_some_and(|t| t.nav == nav) {
+            if let LoadEvent::ScrollTo { tab, nav, y, .. } = ev {
+                let current = match w.shell.frames.get(tab) {
+                    Some(f) => f.nav == nav,
+                    None => w.shell.browser.tab(tab).is_some_and(|t| t.nav == nav),
+                };
+                if current {
                     w.shell.page_scroll.insert(tab, y);
                     changed = true;
                 }
                 continue;
             }
+            // A tab's page arrived or changed: its iframes follow.
+            let synced = match &ev {
+                LoadEvent::Done { tab, .. } | LoadEvent::Updated { tab, .. } => Some(*tab),
+                _ => None,
+            };
             changed |= w.shell.browser.apply_load_event(ev);
+            if let Some(tab) = synced
+                && let Some(t) = w.shell.browser.tab(tab)
+                && let oxide_core::LoadState::Loaded(page) = &t.load
+            {
+                let (nav, page) = (t.nav, page.clone());
+                w.shell.frames.sync(tab, nav, &page, &mut w.loader);
+            }
         }
         if changed {
             w.shell.palette.invalidate();
@@ -371,7 +400,10 @@ impl WindowState {
             .filter(|t| matches!(t.load, oxide_core::LoadState::Loading { .. } | oxide_core::LoadState::Loaded(_)))
             .map(|t| t.id)
             .collect();
-        self.loader.retain(|t| live.contains(&t));
+        // Frames of closed, hibernated or failed tabs go first; live frames stay loaded.
+        self.shell.frames.retain_tabs(|t| live.contains(&t), &mut self.loader);
+        let frames = &self.shell.frames;
+        self.loader.retain(|t| live.contains(&t) || frames.get(t).is_some());
 
         let requests = self.shell.browser.take_load_requests();
         if requests.is_empty() {
@@ -586,6 +618,16 @@ impl WindowState {
                 } else {
                     return;
                 }
+            }
+            a => a,
+        };
+        // A link followed inside a frame loads in that frame.
+        let action = match action {
+            Action::Navigate { tab, url, new_tab: false } if oxide_core::frames::is_frame(tab) => {
+                if let Ok(u) = oxide_net::Url::parse(&url) {
+                    self.shell.frames.navigate(tab, u, &mut self.loader);
+                }
+                return;
             }
             a => a,
         };

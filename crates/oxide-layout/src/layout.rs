@@ -558,7 +558,7 @@ impl<'t> Ctx<'t, '_> {
                 let scaled = matches!(r, Replaced::Image { .. }) && rw > 0.0 && (content_w - rw).abs() > 0.5;
                 let h = spec_h.unwrap_or(if scaled { rh * content_w / rw } else { rh });
                 match r {
-                    Replaced::Image { is_img: true, node, .. } => {
+                    Replaced::Image { by_node: true, node, .. } => {
                         frag.items.push(Item::Image { rect: Rect::new(off.0, off.1, content_w, h), node: *node });
                     }
                     Replaced::Image { .. } if content_w >= 8.0 && h >= 8.0 => {
