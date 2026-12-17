@@ -1,6 +1,6 @@
-# Oxide — Handoff after Phase 5 persistence and process isolation
+# Oxide — Handoff after Phase 5
 
-> Phase 4 is in §6; Phase 5 so far (persistence, disk cache, process isolation) is in §6b; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
 Audited 2026-12-16 against the working tree. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree. Everything below was checked in the
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **162 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **177 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 25 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 23 + 5 (page thread) · ui 14 · js 18 · oxide (bin) 5 (renderer processes) |
+| Tests per crate | net 32 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 25 + 6 (page thread) · ui 18 · js 19 · oxide (bin) 5 (renderer processes) |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -705,7 +705,7 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
 
 ---
 
-## 6b. Phase 5 (in progress): persistence, disk cache and process isolation
+## 6b. Phase 5: persistence, process isolation and tooling
 
 - **`oxide-core/src/profile.rs`:** `Profile::default_dir()` (`OXIDE_PROFILE`, else `%LOCALAPPDATA%\Oxide\Profile` or the XDG data dir) and `Profile::open(dir)`, which opens `browser.db`. Tables:
   - `history(url PK, title, visits, last_visit)`
@@ -736,7 +736,7 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
 - **IPC** (`ipc.rs`):
   - `ToPage { Init, Host(HostMsg), Cookie }`.
   - `FromPage { Ready(SandboxReport), Update { document?, url, state, form }, Navigate, Fetch, LoadScript, GetCookie, SetCookie, Log, ScriptsRan }`.
-  - Frames are a `u32` length plus `bincode`, capped at 512 MB. DOM, form, element-state, key and fetch types derive serde.
+  - Frames are a `u32` length plus `postcard`, capped at 512 MB. DOM, form, element-state, key and fetch types derive serde.
 - **Browser side** (`script.rs`):
   - `spawn(..., &RendererMode, Option<&Job>)` starts either a thread (`ThreadLink`) or a process (`launch`: `CREATE_NO_WINDOW`, assigned to the job, `Init` written to stdin, a reader thread feeding the broker).
   - The `Broker` thread coalesces updates, restyles (`compute_styles` / `restyle_for_state`) and publishes `LoadEvent::Updated`. It also performs fetches (CORS) and script loads, answers cookie requests only for the page's origin, ignores cross-origin URL changes, and turns an unexpected exit into `LoadEvent::Crashed`.
@@ -753,11 +753,33 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
   - The broker now wakes at least every 500 ms and ends when `closing` is set, since `ScriptHandle` holds a sender to it for *Wait*/*Stop*.
 - **Tests:** `crates/oxide/tests/renderer_process.rs` runs the real binary. It covers a DOM change and hover over IPC, crash detection after `taskkill`, renderer replacement on navigation, no renderers left after the loader drops, and hang detection: report then kill, *Wait* then *Stop*, and no false alarm for a page that blocks 200 ms at a time.
 
+**Cookies, cache and IPC hardening (after hang detection):**
+- **Cookie sites** use the public-suffix list (`psl` crate, compiled in): `cookies.rs::site_of` returns the registrable domain, so `a.co.uk` and `b.co.uk` are separate partitions and `alice.github.io` is its own site. A `Domain` attribute naming a public suffix is refused unless it is the host itself (then the cookie is host-only). `cookies.db` v2 (a `Migration::Code` step) recomputes stored partitions and drops cookies set for a public suffix.
+- **`Vary`**: the client builds its request headers before the cache lookup (`client.rs`, `outgoing`). `HttpCache::get_for` / `store_for` record the request headers a response's `Vary` names and only answer matching requests. One variant is kept per URL, and `Vary: *` is never stored. `Cache/http.db` v2 adds a `vary` column and drops pre-`Vary` entries whose responses vary.
+- **Migrations** can be SQL (`Migration::Sql`) or Rust (`Migration::Code`, for changes SQL can't express).
+- **IPC** frames are `postcard` (bincode 1.x was unmaintained). `read_frame` allocates only as bytes arrive and refuses trailing bytes. A test feeds it 20,000 mutated or random frames.
+- **Loop limit:** Boa's loop-iteration limit is `oxide_js::LOOP_ITERATION_LIMIT` (2^28, about 20 s). It ends runaway loops in renderer *threads*, which the watchdog can't kill. `try/catch` can't swallow it.
+
+**Clear browsing data** (`oxide-ui/src/clear_data.rs`, palette or `Ctrl+Shift+Del`):
+- A modal sheet with a time range and three checkboxes: history, cookies and cached files.
+- `Action::ClearData` → `WindowState::clear_browsing_data` (`app.rs`). History uses `ProfileChange::ClearHistory { since }`, and the in-memory list is then reloaded from the profile. The cache uses `NetClient::clear_cache_since`. Cookies have no creation time, so they are always cleared in full, and the sheet says so.
+
+**DevTools** (`oxide-core/src/devtools.rs` for data, `oxide-ui/src/devtools.rs` for UI; `F12`, `Ctrl+Shift+I`, `oxide --devtools`):
+- **Data:**
+  - Each tab has a `TabLog` (console entries and `NetRecord`s, 1,000 of each at most) in `Loader.logs`. It starts fresh with each navigation.
+  - The tab's load task and broker use `NetClient::with_observer`, so every request they make (document, styles, images, scripts, `fetch`) is recorded. `data:` URLs don't go through the client, so they aren't listed.
+  - The broker appends `FromPage::Log`, `FromPage::EvalResult` and requests blocked by CORS.
+- **Eval:** the UI calls `Loader::eval(tab, src)`, which logs the input and sends `HostMsg::Eval`. The renderer runs `Runtime::eval_console`, flushes the console, and answers `FromPage::EvalResult`. This is the only DevTools message the renderer sees.
+- **UI:**
+  - A dock under the viewport (`devtools::split`, resizable from its top edge) with Elements, Console and Network panels.
+  - **Elements** walks `Page.document` (the tree rows are rebuilt each frame from the expanded set) and shows `devtools::computed_rows(Page.styles[node])` plus the box from `DisplayList.hits`.
+  - **The picker** (`Ctrl+Shift+C`) runs in `devtools::page_overlay`, which `pages::web` calls after painting. It withdraws that frame's page actions, so the page gets no input while picking, and it outlines the hovered or selected element on the overlay layer.
+  - **Console** keys (typing, Enter, Up/Down history, Esc) are handled in `app.rs::on_key` while `devtools.input_focused`.
+  - **Network** shows status, method, name, type, size, time and a waterfall measured from the navigation's start.
+- **Limits:** the console shows values with Boa's `display()`, with no object inspection. There's no style editing. The tree is read-only.
+
 - **Remaining for Phase 5:**
-  - network-level sandboxing; sandbox on non-Windows
-  - docked DevTools
-  - UI to clear browsing data
-  - a public-suffix list for cookie sites
+  - sandboxing on macOS and Linux, and an AppContainer token on Windows (renderers already have no network of their own: the broker makes every request)
 
 ---
 
@@ -834,41 +856,28 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Written after `ca42360` (Phase 5: process isolation). The order below is a recommendation, most valuable first.
+Updated after Phase 5 was finished (DevTools, clearing data, cookie and cache fixes). [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item. The next phase is **Phase 6: layout fidelity and responsiveness**, in this order:
 
 ### 8.1 Next steps
 
-1. **Docked DevTools: the last Phase 5 item.**
-   - Build it on the browser side, so the renderer stays unaware of it. The per-tab `Broker` (`crates/oxide-core/src/script.rs`) already holds the latest `Page` (DOM, styles, form state).
-   - Data sources:
-     - **DOM tree and computed styles:** read `Page.document` / `Page.styles` for the selected `NodeId`.
-     - **Console:** `FromPage::Log` reaches the broker. Keep a per-tab ring buffer instead of only logging through `tracing`.
-     - **Network log:** add an observer hook in `NetClient::fetch_inner` (method, URL, status, bytes, timing, `from_cache`, CORS result).
-   - **Element picker:** use `DisplayList::hit_at`, which the UI already uses for clicks.
-   - **Layout:** a third pane next to split view, following the design tokens (§3.1).
-2. **Clear-browsing-data UI.** `Browser::clear_history`, `NetClient::clear_cache` and `NetClient::clear_cookies` already exist. Add a command-palette entry or a settings sheet.
-3. ✅ **Renderer hang detection** (done; see "Hang detection" in §6b). Still open: a renderer *thread* (single-process mode) can't be killed, so a hung one keeps spinning. A Boa loop-iteration limit would be the backstop there.
-4. **Geometry APIs from real layout.**
+1. **Responsive re-evaluation.** On window resize, recompute `MediaContext`, send `HostMsg::Resize`, and restyle only if a media query or `vw`/`vh` result changes.
+2. **Geometry APIs from real layout.**
    - `getBoundingClientRect` and `offset*` return 0, which breaks menus, carousels, lazy loaders and sticky headers.
-   - Layout runs in the UI, so the UI must send layout results (box rects by `NodeId`) back to the renderer after each layout. Reads stay synchronous against the last layout.
-5. **CSS rendering gaps:** transforms, gradients, `box-shadow`, inline `<svg>`, `@font-face` web fonts and real Grid (currently laid out as flexbox). Together these cover most "looks broken" reports.
-6. **Platform features:**
-   - **ES modules:** a module loader over `FromPage::LoadScript`.
-   - **Iframes:** a nested document, ideally its own renderer. Google's captcha needs these.
-   - **Custom elements and Shadow DOM:** YouTube's Polymer bootstrap needs these.
-7. **Input:** text selection, clipboard (`HostMsg::Text` exists for paste), IME, a `<select>` popup, multi-line `<textarea>` rendering, keyboard page scrolling, caret placement by click, and focus rings on inline elements.
-8. **Performance:**
-   - Off-thread layout: the first layout of Wikipedia takes about 90 ms on the UI thread.
-   - Incremental restyle after DOM mutations: every DOM update currently recomputes the whole cascade (about 35 ms on Wikipedia, now on the broker thread).
-   - Parsing of very large CSS: YouTube's 3.8 MB takes about 2 s.
-   - Boa interpreter speed.
-9. **Smaller items:**
-   - a public-suffix list for cookie sites (`cookies.rs::site_of` uses the last two labels)
-   - `Vary` support in the HTTP cache
-   - a CORS preflight cache
-   - binary-exact `fetch` bodies (responses cross as text)
-   - sandbox restrictions on macOS and Linux
-   - session saves closer than every 2 s
+   - After each layout, the UI should send box rects by `NodeId` back to the renderer (`ToPage::Layout`), bounded to nodes the page asked about. Reads stay synchronous against the last layout.
+3. **Off-thread layout.** The first layout of Wikipedia takes about 90 ms on the UI thread. Lay out on a per-tab thread and keep painting the last `DisplayList` until the new one is ready. This also makes item 2 cheap.
+4. **Paint features:** `box-shadow`, gradients, all four `border-radius` corners, `opacity` groups, then 2D `transform` (paint and hit testing).
+5. **`@font-face`** web fonts, registered per page.
+6. **CSS Grid** (explicit tracks, `fr`, `repeat()`, named areas, auto-placement). It is laid out as flexbox today.
+7. **Smaller layout gaps:** `text-align: justify`, `overflow-wrap`/`word-break`, `rowspan`, `border-collapse`, `align-content`, scroll containers.
+
+After Phase 6, see NEXT_STEPS Milestones 3–5: ES modules, iframes, custom elements and Shadow DOM, text selection and clipboard, performance work, HTTP/3, the content blocker and WPT.
+
+**Small items still open:**
+- **Validate documents from renderers.** The broker restyles a `Document` that came over IPC without checking its tree invariants (parent and child ids in range, no cycles). A compromised renderer could make the broker panic, and release builds abort on panic. Validate on receipt.
+- **CORS preflight cache.**
+- **Binary-exact `fetch` bodies.** Responses cross as text.
+- **Cookie creation times.** These would let "Clear browsing data" honour the time range for cookies.
+- **More frequent session saves.** Today the session is saved at most every 2 s.
 
 ### 8.2 Attention points (gotchas)
 
@@ -885,16 +894,21 @@ Written after `ca42360` (Phase 5: process isolation). The order below is a recom
 - **Test coverage of the two modes.** `oxide-core` tests use single-process (thread) mode. Only `crates/oxide/tests/renderer_process.rs` exercises real processes, because it needs the `oxide` binary through `CARGO_BIN_EXE_oxide`. Run both after touching `ipc.rs`, `renderer.rs`, `script.rs` or `sandbox.rs`.
 - **Release build is GUI-subsystem.** `oxide.exe` has no console, so stdout and stderr aren't visible when launched by double-click. Renderer pipes still work. Use `--dump` or a debug build for logs.
 
+**DevTools and debugging**
+- **`oxide --devtools`** opens DevTools at startup, which is handy when testing the UI without a keyboard.
+- **Logs are per navigation.** A tab's DevTools log is replaced by `Loader::start_with`. Code that wants to log for a tab should get it with `Loader::devtools_log(tab)` at the time, not keep an old one.
+- **Picker input.** While the picker is on, `devtools::page_overlay` truncates the page's actions for that frame. A new page-input path added in `webview::paint` is withdrawn automatically. One added elsewhere must check `shell.devtools.picking` itself.
+
 **Profile and persistence**
 - **Profile location.** It defaults to `%LOCALAPPDATA%\Oxide\Profile`. When launched from the Claude desktop app, `%LOCALAPPDATA%` may be virtualised to the app's private copy. Set `OXIDE_PROFILE` to a fixed folder when the session must be shared between launches.
-- **Schema versioning.** `browser.db`, `cookies.db` and `Cache/http.db` keep their version in `PRAGMA user_version`, applied by `oxide_net::schema::migrate` from each store's `MIGRATIONS` list (`profile.rs`, `cookies.rs`, `cache.rs`).
+- **Schema versioning.** `browser.db`, `cookies.db` (v2) and `Cache/http.db` (v2) keep their version in `PRAGMA user_version`, applied by `oxide_net::schema::migrate` from each store's `MIGRATIONS` list (`profile.rs`, `cookies.rs`, `cache.rs`). A step is SQL or Rust (`Migration::Code`).
   - To change a table, **append** a migration. Never edit one that has shipped.
   - Migration 1 is the pre-versioning schema (`IF NOT EXISTS`), so profiles from before versioning (version 0) upgrade in place.
   - A database newer than the build is refused untouched: the profile and cookie jar fall back to memory and the disk cache is disabled for that run.
 - **Save timing.** The session is saved at most every 2 s and on a clean close; a crash or kill loses the last couple of seconds. History and bookmarks are written immediately.
 
 **Web compatibility**
-- **The HTTP cache ignores `Vary`.** A response that varies by header could be served to a request it doesn't match. Fix this before widening what gets cached.
+- **`Vary` keeps one variant per URL.** Requests that alternate between variants (for example a document and an image at one URL) refetch each time. Store several variants if that shows up in practice.
 - **`restyle_for_state` (incremental hover/focus restyle)** doesn't cover state selectors that reach siblings (`a:hover + b`). Those need a full `compute_styles`.
 - **Google search** answers Oxide with a 429 bot-check page whose reCAPTCHA lives in an iframe. Don't try to disguise Oxide (user-agent spoofing) or otherwise get around bot detection. The legitimate path is iframe support, so the user can solve the captcha.
 - **Debugging pages headless:**

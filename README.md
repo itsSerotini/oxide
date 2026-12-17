@@ -31,8 +31,8 @@ What is implemented today, by subsystem.
 - HTTP/1.1 and HTTP/2 over `hyper`, negotiated with ALPN; TLS via `rustls` with the `aws-lc-rs` provider and post-quantum key exchange (X25519MLKEM768) where the server supports it.
 - HTTPS-Only mode by default: `http://` URLs and redirects are upgraded.
 - Redirects (up to 20), timeouts, a 32 MiB body cap, streaming progress, and gzip/deflate/brotli decoding.
-- HTTP cache with revalidation (`ETag`, `Last-Modified`): a 64 MiB in-memory LRU backed by a 256 MB on-disk tier.
-- Cookie jar partitioned by top-level site, with `SameSite`, `Secure`, `HttpOnly` and persistent cookies.
+- HTTP cache with revalidation (`ETag`, `Last-Modified`) and `Vary`: a 64 MiB in-memory LRU backed by a 256 MB on-disk tier.
+- Cookie jar partitioned by top-level site (registrable domain from the public-suffix list), with `SameSite`, `Secure`, `HttpOnly` and persistent cookies; cookies for a public suffix are refused.
 - CORS for script requests, including preflights and credentialed requests.
 - Charset detection: BOM, `Content-Type`, `<meta>` prescan, then UTF-8.
 
@@ -62,15 +62,16 @@ What is implemented today, by subsystem.
 - Pointer, focus and keyboard events routed to the page; editable text fields, checkboxes, radios, labels and GET/POST form submission.
 
 **Process isolation and persistence**
-- Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `bincode` frames. Networking, cookies, styling, layout and painting stay in the browser process.
-- On Windows, renderers drop their privileges, run at Low integrity and sit in a job object with memory and UI limits. A crashed renderer shows a recovery page without affecting other tabs.
-- A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists) and persistent cookies. The previous session is restored on start.
+- Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `postcard` frames, which the browser decodes as untrusted input. Networking, cookies, styling, layout and painting stay in the browser process.
+- On Windows, renderers drop their privileges, run at Low integrity and sit in a job object with memory and UI limits. A crashed renderer shows a recovery page without affecting other tabs; a hung one is flagged after 10 s (Wait / Stop page) and stopped after 30 s.
+- A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists) and persistent cookies. The previous session is restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies.
 
 **Browser UI** (`oxide-ui`)
 - Collapsible, resizable sidebar with navigation controls, omnibox, pinned essentials, workspaces and tree-style tab groups.
 - Floating command palette (`Ctrl+K` / `Ctrl+L`) with fuzzy search over open tabs, commands, workspaces, bookmarks and history; text that isn't a URL is searched on DuckDuckGo.
 - Split view, zen (fullscreen) mode, dark and light themes, background-tab hibernation after 10 minutes.
 - Internal pages: `oxide://newtab`, `oxide://about`, and `oxide://tokens`, a live specimen of the design system.
+- Docked DevTools (`F12`): an Elements panel with the DOM tree, computed styles and an element picker; a Console that shows the page's output and runs JavaScript in it; and a Network panel with a waterfall. `oxide --devtools` opens it at startup.
 
 ## Architecture
 
@@ -165,6 +166,9 @@ On Windows, a running `oxide.exe` locks the binary and makes builds of the `oxid
 | `Ctrl+Alt+S` / `F11` | Zen mode (fullscreen, chrome hidden) |
 | `Alt+1` – `Alt+3` | Switch workspace |
 | `Tab` / `Shift+Tab`, `Enter` / `Space` | Move keyboard focus through the chrome, activate |
+| `F12` / `Ctrl+Shift+I` | Toggle DevTools |
+| `Ctrl+Shift+C` | Inspect an element (DevTools picker) |
+| `Ctrl+Shift+Del` | Clear browsing data |
 | `Esc` | Leave zen mode, clear focus |
 | `Ctrl+click` on a link | Open in a new tab |
 
@@ -176,17 +180,17 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phase 2 — Networking and parsing:** HTTP/1.1 and HTTP/2 with TLS, HTTPS-Only, cache, cookies, HTML5 parsing, CSS parsing and the cascade.
 - [x] **Phase 3 — Layout and painting:** block, inline, float, flex, table and positioned layout, display list, GPU painting, images, links.
 - [x] **Phase 4 — JavaScript and interaction:** Boa runtime, per-tab event loop, DOM bindings, pointer/keyboard/focus events, form controls and submission, CORS.
-- [ ] **Phase 5 — Isolation, persistence and tooling** *(in progress)*
+- [x] **Phase 5 — Isolation, persistence and tooling** *(sandboxing beyond Windows still open)*
   - [x] Renderer processes with IPC and crash recovery
   - [x] Windows sandbox (Low integrity, dropped privileges, job object)
   - [x] SQLite profile: history, bookmarks, session restore, persistent cookies
   - [x] Disk-backed HTTP cache
-  - [ ] Docked DevTools (DOM tree, computed styles, console, network log)
-  - [ ] UI for clearing browsing data
+  - [x] Docked DevTools (DOM tree, computed styles, element picker, console, network log)
+  - [x] UI for clearing browsing data
   - [x] Renderer hang detection
   - [ ] Sandboxing on macOS and Linux, and at the network level
 
-Beyond Phase 5, the main open areas are geometry APIs backed by real layout (`getBoundingClientRect`), CSS transforms, `box-shadow`, web fonts and Grid, ES modules, iframes, custom elements and Shadow DOM, text selection and clipboard, and moving layout off the UI thread.
+Next is **Phase 6: layout fidelity and responsiveness** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)). The main open areas are geometry APIs backed by real layout (`getBoundingClientRect`), CSS transforms, `box-shadow`, web fonts and Grid, ES modules, iframes, custom elements and Shadow DOM, text selection and clipboard, and moving layout off the UI thread.
 
 ## Known limitations
 
@@ -196,7 +200,7 @@ A non-exhaustive list; [`HANDOFF.md`](HANDOFF.md) documents the current state in
 - **Layout:** no `text-align: justify`, `rowspan`, `border-collapse`, scroll containers inside the page, inline SVG or iframe contents; media queries and viewport units are not re-evaluated on resize.
 - **JavaScript:** ES modules are skipped; geometry APIs return 0; no `document.write`, custom elements, Shadow DOM or WebSockets; canvas is a no-op stub.
 - **Input:** no text selection, clipboard, IME or `<select>` popup; text fields are single-line.
-- **Network:** no HTTP/3, no content blocking, no public-suffix list for cookie partitioning; the HTTP cache ignores `Vary`.
+- **Network:** no HTTP/3 and no content blocking; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** see [Platform status](#prerequisites) above.
 
 ## Contributing

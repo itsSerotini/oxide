@@ -2,6 +2,8 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
+> **Status (2026-12-17):** Milestones 0 and 1 are done, except 1.6 (sandboxing on macOS and Linux). **Next: Milestone 2, Phase 6.** Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+
 ## Where the project stands
 
 - Phases 1–4 are done. Phase 5 has renderer processes, the Windows sandbox, the SQLite profile and the disk cache. Still missing from Phase 5: DevTools, a clear-browsing-data UI, and sandboxing on other platforms. (Hang detection was added after this plan was written.)
@@ -27,12 +29,12 @@ Small, low-risk work that protects everything after it.
 | # | Task | Done when |
 |---|---|---|
 | 0.1 | ✅ **CI** (`.github/workflows/ci.yml`): `windows-latest` runs `cargo clippy --workspace --all-targets -D warnings` and `cargo test --workspace`, including `crates/oxide/tests/renderer_process.rs`. A non-blocking `ubuntu-latest` `cargo check` job catches platform-specific build breaks early. | A PR shows green checks; a deliberate clippy warning fails the job. |
-| 0.1b | **rustfmt**: the code has never been formatted with rustfmt (about 1,000 diffs at default settings, about 250 at `max_width = 140`). Agree on a `rustfmt.toml`, reformat in one standalone commit, then add `cargo fmt --check` to CI. | `cargo fmt --check` passes in CI. |
+| 0.1b | ✅ **rustfmt** (done: `rustfmt.toml` with `max_width = 140`, the workspace reformatted, `cargo fmt --check` in CI): the code has never been formatted with rustfmt (about 1,000 diffs at default settings, about 250 at `max_width = 140`). Agree on a `rustfmt.toml`, reformat in one standalone commit, then add `cargo fmt --check` to CI. | `cargo fmt --check` passes in CI. |
 | 0.2 | ✅ **MSRV**: 1.88 didn't build (Boa 0.22 needs 1.91; resvg, rusqlite and cosmic-text need 1.89). `rust-version` is now 1.91, and CI checks it by reading the value from `Cargo.toml`. | The declared MSRV is checked in CI. |
 | 0.3 | ✅ **Schema versioning**: `oxide_net::schema::migrate` with `PRAGMA user_version` and an append-only `MIGRATIONS` list per DB. Tests cover v0 (pre-versioning) fixtures, refusal of too-new databases, and rollback. | A profile created by today's build opens after a schema change. |
-| 0.4 | **IPC serialization**: move `ipc.rs` from bincode 1 to `bincode 2` (serde mode) or `postcard`. Add a fuzz-style test that feeds random and truncated frames to the broker's decoder and expects an error, never a panic. | The renderer-process tests pass and the malformed-frame test passes. |
-| 0.5 | **Dependency pins**: `ipc-channel` was replaced by the custom stdin/stdout framing, so remove it. `cssparser` is unused: decide whether to use it (see 4.3) or remove it. Mark the pins that are still deliberately planned (`quinn`, `h3`, `adblock`, `publicsuffix`). | Every `[workspace.dependencies]` entry is used or commented with the milestone that will use it. |
-| 0.6 | **HANDOFF accuracy**: rewrite the stale lines in §2, §3.6 and §5 (or mark them as Phase 3 history), and point §8 to this file. | No section contradicts another. |
+| 0.4 | ✅ **IPC serialization** (done: `postcard`, plus a 20,000-frame hostile-input test): move `ipc.rs` from bincode 1 to `bincode 2` (serde mode) or `postcard`. Add a fuzz-style test that feeds random and truncated frames to the broker's decoder and expects an error, never a panic. | The renderer-process tests pass and the malformed-frame test passes. |
+| 0.5 | ✅ **Dependency pins** (done: `ipc-channel`, `cssparser` and `crossbeam-channel` removed; `publicsuffix` replaced by `psl`): `ipc-channel` was replaced by the custom stdin/stdout framing, so remove it. `cssparser` is unused: decide whether to use it (see 4.3) or remove it. Mark the pins that are still deliberately planned (`quinn`, `h3`, `adblock`, `publicsuffix`). | Every `[workspace.dependencies]` entry is used or commented with the milestone that will use it. |
+| 0.6 | ✅ **HANDOFF accuracy**: rewrite the stale lines in §2, §3.6 and §5 (or mark them as Phase 3 history), and point §8 to this file. | No section contradicts another. |
 
 ## Milestone 1 — Finish Phase 5 (≈2–3 weeks)
 
@@ -41,24 +43,24 @@ Do the correctness and security items first because they're small. DevTools is t
 ### 1.1 ✅ Renderer hang detection (security/robustness, small)
 - Done: ping/pong watchdog (`oxide-core/src/watchdog.rs`). After 10 s a "This page isn't responding — Wait / Stop page" bar appears. After 30 s, or on Stop, the renderer is killed and the tab shows "This page stopped responding". Process tests cover kill, Wait/Stop and no false alarms. Details are in HANDOFF §6b.
 - The bar is shown for any unresponsive tab, background tabs included (they're only visible when selected). The 30 s auto-stop applies to all of them.
-- **Still open:** a hung renderer *thread* (`OXIDE_SINGLE_PROCESS`) can't be killed. Add a Boa loop-iteration limit as a backstop, set high enough not to break real sites.
+- ✅ Backstop for renderer *threads* (`OXIDE_SINGLE_PROCESS`), which can't be killed: Boa's loop-iteration limit of 2^28 (about 20 s) ends runaway loops.
 
-### 1.2 Cookie site correctness: public-suffix list (security)
-- Replace `site_of` with an eTLD+1 lookup via `publicsuffix` and an embedded list snapshot.
+### 1.2 ✅ Cookie site correctness: public-suffix list (security)
+- Replace `site_of` with an eTLD+1 lookup via the public-suffix list (done with the `psl` crate, compiled in; `cookies.db` v2 recomputes stored partitions).
 - Reject `Domain=` attributes that name a public suffix.
 - **Tests:** `a.co.uk` and `b.co.uk` get separate partitions; a cookie with `Domain=co.uk` is rejected; `github.io` subdomains are isolated.
 - Changing the partition key changes `cookies.db` contents, so do this **after 0.3**.
 
-### 1.3 `Vary` in the HTTP cache (correctness)
+### 1.3 ✅ `Vary` in the HTTP cache (correctness)
 - Store the request headers named by `Vary` with each entry and match on them. Treat `Vary: *` as uncacheable.
 - Needs a schema change in `Cache/http.db`, so do it after 0.3.
 
-### 1.4 Clear browsing data
+### 1.4 ✅ Clear browsing data
 - Add a command-palette entry ("Clear browsing data…") that opens a small sheet: a time range (last hour, day, all) and checkboxes for history, cookies and cache.
 - It wires up the `Browser::clear_history`, `NetClient::clear_cache` and `NetClient::clear_cookies` methods, which already exist. Time ranges need `WHERE last_visit >= ?` variants.
 - Styled from tokens only; the focus ring and primary button use the accent.
 
-### 1.5 Docked DevTools (the main Phase 5 deliverable)
+### 1.5 ✅ Docked DevTools (the main Phase 5 deliverable)
 Build it in vertical slices, each one shippable on its own:
 1. **Plumbing (no UI):**
    - A per-tab console ring buffer in the `Broker`, filled from `FromPage::Log`.
@@ -77,6 +79,8 @@ Build it in vertical slices, each one shippable on its own:
 - Network-level sandboxing is already structurally true: renderers have no sockets of their own and the broker fetches everything. Document it, and on Windows add an AppContainer token so the renderer can't open sockets.
 
 **Phase 5 exit:** every README Phase 5 box is ticked except possibly 1.6, which then moves to its own line item.
+
+**Found while hardening the IPC (0.4):** the broker restyles a `Document` received from a renderer without checking its tree invariants. A compromised renderer could make it panic, and release builds abort on panic. Validate documents on receipt; this is small and belongs before Phase 6 work that adds more renderer→browser messages.
 
 ## Milestone 2 — Phase 6: Layout fidelity & responsiveness (≈4–6 weeks)
 
@@ -134,6 +138,6 @@ These are in `original-prompt.md` and not built yet:
 
 1. ✅ **`ci-and-schema`:** 0.1 + 0.2 + 0.3 (CI, MSRV, `user_version` migrations). Unblocks 1.2 and 1.3 safely. The rustfmt pass (0.1b) is a separate PR.
 2. ✅ **`renderer-watchdog`:** 1.1 hang detection, with the `while(true)` process test.
-3. **`cookie-psl-and-vary`:** 1.2 + 1.3, the two correctness fixes that need the migrations from PR 1.
+3. ✅ **`cookie-psl-and-vary`:** 1.2 + 1.3, the two correctness fixes that need the migrations from PR 1. (Done on `finish-phase5`, together with 0.1b, 0.4–0.6, 1.4 and 1.5.)
 
 After those, start DevTools slice 1 (plumbing). Follow the repository workflow throughout: work on a branch, fast-forward `main` after approval, and add no attribution lines to commits.
