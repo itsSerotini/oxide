@@ -20,10 +20,21 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     // Smooth, clamped page scrolling.
     let content_h = shell.page_height.get(&tab.id).copied().unwrap_or(frame.h);
     let max_scroll = (content_h - frame.h).max(0.0);
-    let target = shell.page_scroll.entry(tab.id).or_insert(0.0);
-    if ui.input.mouse.is_some_and(|m| frame.contains(m)) && ui.input.scroll != 0.0 && !shell.palette.open {
-        *target += ui.input.scroll;
+    let mut wheel = if ui.input.mouse.is_some_and(|m| frame.contains(m)) && !shell.palette.open { ui.input.scroll } else { 0.0 };
+    // Scroll containers under the pointer take the wheel first (as laid out last frame).
+    if wheel != 0.0
+        && let (Some(m), Some(c)) = (ui.input.mouse, shell.layouts.get(&tab.id))
+    {
+        let page_y = shell.page_scroll.get(&tab.id).copied().unwrap_or(0.0);
+        let offsets = &shell.element_scroll;
+        let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(tab.id, n)).copied()).unwrap_or(0.0);
+        if let Some((node, next)) = crate::webview::wheel_target(&c.list, m.x - frame.x, m.y - frame.y + page_y, wheel, &off) {
+            shell.element_scroll.insert((tab.id, node), next);
+            wheel = 0.0;
+        }
     }
+    let target = shell.page_scroll.entry(tab.id).or_insert(0.0);
+    *target += wheel;
     *target = target.clamp(0.0, max_scroll);
     let target = *target;
     let scroll = ui.animate(id(("page.scroll", tab.id)), target, tk.motion.scroll).round();
@@ -545,7 +556,9 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
             actions.push(Action::PageScroll { tab: tab.id, nav: tab.nav, x: 0.0, y: scroll });
             // Everything the page emits from here on is withdrawn while the picker is on.
             let first_action = actions.len();
-            let height = crate::webview::paint(ui, tab.id, page, &list, frame, scroll, actions);
+            let offsets = &shell.element_scroll;
+            let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(tab.id, n)).copied()).unwrap_or(0.0);
+            let height = crate::webview::paint(ui, tab.id, page, &list, frame, scroll, &off, actions);
             crate::devtools::page_overlay(ui, shell, tab.id, page, &list, frame, scroll, actions, first_action);
             height
         }

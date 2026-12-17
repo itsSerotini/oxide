@@ -103,6 +103,7 @@ impl Xf {
             }
             PaintItem::Gradient { rect, .. } => *rect = self.rect(*rect),
             PaintItem::PushClip(r) => *r = self.rect(*r),
+            PaintItem::PushScroll(r, _) => *r = self.rect(*r),
             PaintItem::PopClip => {}
         }
     }
@@ -186,6 +187,8 @@ pub struct Fragment {
     pub transform: Option<(oxide_css::paint::Transform, (LP, LP))>,
     /// Clip descendants to the padding box (`overflow` other than visible).
     pub clip: Option<Rect>,
+    /// The clip scrolls its content (`overflow-y: auto | scroll`).
+    pub scrollable: bool,
     pub positioned: bool,
     pub z: i32,
     pub opacity: f32,
@@ -266,6 +269,8 @@ pub enum PaintItem {
         color: Rgba,
     },
     PushClip(Rect),
+    /// A clip that also scrolls its contents by scroller `.1`'s offset (ended by `PopClip`).
+    PushScroll(Rect, usize),
     PopClip,
 }
 
@@ -292,13 +297,92 @@ pub struct DisplayList {
     pub links: Vec<(Rect, NodeId)>,
     /// Element regions in paint order, for hit testing (later entries are on top).
     pub hits: Vec<(Rect, NodeId)>,
+    /// The scroll container each link and hit region is inside (parallel to `links` and
+    /// `hits`), if any.
+    pub link_scrollers: Vec<Option<usize>>,
+    pub hit_scrollers: Vec<Option<usize>>,
+    /// Scroll containers (`overflow: auto | scroll`), outer ones first.
+    pub scrollers: Vec<Scroller>,
     pub width: f32,
     pub height: f32,
     /// The canvas background (propagated from the root or body element).
     pub background: Option<Rgba>,
 }
 
+/// A scroll container: its clip (padding box, page coordinates, unscrolled), how far its
+/// content reaches, and the scroller it sits in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scroller {
+    pub node: Option<NodeId>,
+    pub clip: Rect,
+    pub content_bottom: f32,
+    pub parent: Option<usize>,
+}
+
+impl Scroller {
+    /// How far it can scroll.
+    pub fn max_offset(&self) -> f32 {
+        (self.content_bottom - self.clip.bottom()).max(0.0)
+    }
+}
+
 impl DisplayList {
+    /// The total offset applied to content inside scroller `i` (its own and its ancestors').
+    pub fn scroll_offset(&self, i: Option<usize>, offset: &dyn Fn(&Scroller) -> f32) -> f32 {
+        let mut total = 0.0;
+        let mut cur = i;
+        while let Some(k) = cur {
+            let s = &self.scrollers[k];
+            total += offset(s).clamp(0.0, s.max_offset());
+            cur = s.parent;
+        }
+        total
+    }
+
+    /// Whether a page point is visible through scroller `i`'s clip (and its ancestors').
+    fn inside(&self, i: Option<usize>, x: f32, y: f32, offset: &dyn Fn(&Scroller) -> f32) -> bool {
+        let mut cur = i;
+        while let Some(k) = cur {
+            let s = &self.scrollers[k];
+            let c = s.clip.translate(0.0, -self.scroll_offset(s.parent, offset));
+            if !c.contains(x, y) {
+                return false;
+            }
+            cur = s.parent;
+        }
+        true
+    }
+
+    /// [`DisplayList::hit_at`] with scroll containers scrolled by `offset`.
+    pub fn hit_at_scrolled(&self, x: f32, y: f32, offset: &dyn Fn(&Scroller) -> f32) -> Option<NodeId> {
+        self.hits.iter().enumerate().rev().find_map(|(k, (r, n))| {
+            let sc = self.hit_scrollers.get(k).copied().flatten();
+            let dy = self.scroll_offset(sc, offset);
+            (r.translate(0.0, -dy).contains(x, y) && self.inside(sc, x, y, offset)).then_some(*n)
+        })
+    }
+
+    /// [`DisplayList::link_at`] with scroll containers scrolled by `offset`.
+    pub fn link_at_scrolled(&self, x: f32, y: f32, offset: &dyn Fn(&Scroller) -> f32) -> Option<NodeId> {
+        self.links.iter().enumerate().rev().find_map(|(k, (r, n))| {
+            let sc = self.link_scrollers.get(k).copied().flatten();
+            let dy = self.scroll_offset(sc, offset);
+            (r.translate(0.0, -dy).contains(x, y) && self.inside(sc, x, y, offset)).then_some(*n)
+        })
+    }
+
+    /// The innermost scroll container under a page point, then its ancestors.
+    pub fn scrollers_at(&self, x: f32, y: f32, offset: &dyn Fn(&Scroller) -> f32) -> Vec<usize> {
+        let inner = (0..self.scrollers.len()).rev().find(|&i| self.inside(Some(i), x, y, offset));
+        let mut out = Vec::new();
+        let mut cur = inner;
+        while let Some(k) = cur {
+            out.push(k);
+            cur = self.scrollers[k].parent;
+        }
+        out
+    }
+
     /// The link under a page-coordinate point, topmost first.
     pub fn link_at(&self, x: f32, y: f32) -> Option<NodeId> {
         self.links.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, n)| *n)
@@ -327,11 +411,23 @@ type Deferred<'f> = (&'f Fragment, (f32, f32), f32, Vec<Xf>);
 
 struct Flattener {
     out: DisplayList,
+    /// The scroll containers being painted into, innermost last.
+    scroll_stack: Vec<usize>,
 }
 
 impl Flattener {
     /// Paints `f` at `origin` (its parent's border-box origin in page coordinates).
     /// Positioned descendants are collected into `deferred` with their origins.
+    fn hit(&mut self, r: Rect, n: NodeId) {
+        self.out.hits.push((r, n));
+        self.out.hit_scrollers.push(self.scroll_stack.last().copied());
+    }
+
+    fn link(&mut self, r: Rect, n: NodeId) {
+        self.out.links.push((r, n));
+        self.out.link_scrollers.push(self.scroll_stack.last().copied());
+    }
+
     fn mark(&self) -> (usize, usize, usize) {
         (self.out.items.len(), self.out.hits.len(), self.out.links.len())
     }
@@ -394,19 +490,36 @@ impl Flattener {
             && r.w > 0.0
             && r.h > 0.0
         {
-            self.out.links.push((r, link));
+            self.link(r, link);
         }
         if let Some(n) = f.node
             && f.visible
             && r.w > 0.0
             && r.h > 0.0
         {
-            self.out.hits.push((r, n));
+            self.hit(r, n);
         }
         let clipped = f.clip.map(|c| c.translate(x, y));
-        if let Some(c) = clipped {
-            self.out.items.push(PaintItem::PushClip(c));
-        }
+        // `overflow: auto | scroll` clips become scroll containers.
+        let scroller = match clipped {
+            Some(c) if f.scrollable => {
+                let idx = self.out.scrollers.len();
+                self.out.scrollers.push(Scroller {
+                    node: f.node,
+                    clip: c,
+                    content_bottom: c.bottom(),
+                    parent: self.scroll_stack.last().copied(),
+                });
+                self.out.items.push(PaintItem::PushScroll(c, idx));
+                self.scroll_stack.push(idx);
+                Some((idx, self.out.items.len(), self.out.hits.len()))
+            }
+            Some(c) => {
+                self.out.items.push(PaintItem::PushClip(c));
+                None
+            }
+            None => None,
+        };
         if f.visible {
             for it in &f.items {
                 self.item(it, x, y, opacity);
@@ -418,6 +531,14 @@ impl Flattener {
             } else {
                 self.paint(c, (x, y), opacity, &child_chain, deferred);
             }
+        }
+        if let Some((idx, from, hits_from)) = scroller {
+            // How far the content reaches: the bottom of everything painted or hittable inside.
+            let painted = self.out.items[from..].iter().filter_map(PaintItem::y_range).map(|(_, b)| b);
+            let bottom = painted.chain(self.out.hits[hits_from..].iter().map(|(r, _)| r.bottom())).fold(0.0f32, f32::max);
+            let s = &mut self.out.scrollers[idx];
+            s.content_bottom = s.content_bottom.max(bottom);
+            self.scroll_stack.pop();
         }
         if clipped.is_some() {
             self.out.items.push(PaintItem::PopClip);
@@ -474,10 +595,10 @@ impl Flattener {
                 }
                 let r = Rect::new(ax, ay, *width, font.line_height);
                 if let Some(l) = link.link {
-                    self.out.links.push((r, l));
+                    self.link(r, l);
                 }
                 if let Some(n) = link.node {
-                    self.out.hits.push((r, n));
+                    self.hit(r, n);
                 }
             }
             Item::Rect { rect, color, radius } => {
@@ -508,12 +629,31 @@ impl Flattener {
 }
 
 pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba>) -> DisplayList {
-    let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() } };
+    let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() }, scroll_stack: Vec::new() };
     let mut deferred = Vec::new();
     fl.paint(root, (0.0, 0.0), 1.0, &[], &mut deferred);
     fl.paint_positioned(deferred);
     // The scrollable height covers overflowing content (e.g. `html { height: 100% }`).
-    let bottom = fl.out.items.iter().filter_map(PaintItem::y_range).map(|(_, b)| b).fold(0.0, f32::max);
+    // Content inside clips (and scroll containers) only counts up to the clip.
+    let mut depth = 0usize;
+    let mut bottom = 0.0f32;
+    for it in &fl.out.items {
+        match it {
+            PaintItem::PushClip(r) | PaintItem::PushScroll(r, _) => {
+                if depth == 0 {
+                    bottom = bottom.max(r.bottom());
+                }
+                depth += 1;
+            }
+            PaintItem::PopClip => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                if let Some((_, b)) = it.y_range() {
+                    bottom = bottom.max(b);
+                }
+            }
+            _ => {}
+        }
+    }
     fl.out.height = fl.out.height.max(bottom);
     fl.out
 }

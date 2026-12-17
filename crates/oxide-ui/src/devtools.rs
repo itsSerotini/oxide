@@ -812,7 +812,9 @@ pub fn page_overlay(
         actions.truncate(first_action);
         ui.cursor = CursorKind::Default;
         if let Some(m) = ui.input.mouse.filter(|m| frame.contains(*m)) {
-            let node = list.hit_at(m.x - frame.x, m.y - frame.y + scroll);
+            let offsets = &shell.element_scroll;
+            let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(tab, n)).copied()).unwrap_or(0.0);
+            let node = list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, &off);
             dt.hovered = node;
             if ui.input.pressed
                 && let Some(n) = node

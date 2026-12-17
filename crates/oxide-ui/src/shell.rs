@@ -126,6 +126,8 @@ pub struct Shell {
     pub palette: Palette,
     pub page_scroll: HashMap<TabId, f32>,
     pub page_height: HashMap<TabId, f32>,
+    /// Scroll offsets of scroll containers inside pages, per tab and element.
+    pub element_scroll: HashMap<(TabId, oxide_html::NodeId), f32>,
     /// Page layouts, cached per tab and viewport width.
     pub layouts: HashMap<TabId, crate::webview::CachedLayout>,
     /// Lays pages out off the UI thread (`None` in tests: layout runs inline).
@@ -157,6 +159,7 @@ impl Shell {
             palette: Palette::default(),
             page_scroll: HashMap::new(),
             page_height: HashMap::new(),
+            element_scroll: HashMap::new(),
             layouts: HashMap::new(),
             layout_worker: None,
             list_scroll: 0.0,

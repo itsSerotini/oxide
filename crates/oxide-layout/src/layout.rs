@@ -672,6 +672,7 @@ impl<'t> Ctx<'t, '_> {
 
         if clip_content || s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible {
             frag.clip = Some(Rect::new(bd.l, bd.t, bb_w - bd.h(), frag.rect.h - bd.v()));
+            frag.scrollable = matches!(s.overflow_y, Overflow::Auto | Overflow::Scroll);
         }
         if s.display == Display::ListItem {
             self.marker(b, &mut frag, off);
@@ -2246,6 +2247,30 @@ mod tests {
         let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
         let b = boxes_by_id(&doc, &d);
         assert_eq!((b["a"].y, b["b"].y), (0.0, 80.0), "the second line moves to the bottom");
+    }
+
+    #[test]
+    fn scroll_containers_scroll_their_content_and_hits() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div id=s style='height:100px;overflow:auto'>\
+             <div id=a style='height:80px'></div><div id=b style='height:3000px'></div></div></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let id = |s: &str| {
+            doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(s))).unwrap()
+        };
+        assert_eq!(d.scrollers.len(), 1);
+        let sc = &d.scrollers[0];
+        assert_eq!((sc.node, sc.clip.h, sc.content_bottom, sc.max_offset()), (Some(id("s")), 100.0, 3080.0, 2980.0));
+        assert_eq!(d.height, 600.0, "hidden content doesn't stretch the page past the viewport");
+        let none = |_: &crate::display::Scroller| 0.0;
+        assert_eq!(d.hit_at_scrolled(10.0, 50.0, &none), Some(id("a")));
+        // Scrolled by 100px, the point at y=50 shows b (which starts at 80).
+        let scrolled = |_: &crate::display::Scroller| 100.0;
+        assert_eq!(d.hit_at_scrolled(10.0, 50.0, &scrolled), Some(id("b")));
+        // Below the scroller, its content can't be hit.
+        assert_ne!(d.hit_at_scrolled(10.0, 150.0, &scrolled), Some(id("b")));
     }
 
     #[test]
