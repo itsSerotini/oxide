@@ -8,7 +8,7 @@ description = "Browser-process state and the page-loading pipeline (net → HTML
 
 [dependencies]
 serde.workspace = true
-bincode.workspace = true
+postcard.workspace = true
 oxide-net.workspace = true
 oxide-html.workspace = true
 oxide-css.workspace = true

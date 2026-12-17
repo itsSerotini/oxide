@@ -3,7 +3,10 @@
 //! The renderer owns the page's DOM and JavaScript; the browser owns the network, the
 //! cookie jar, styling, layout and painting. In single-process mode the same messages
 //! travel over in-memory channels; in multi-process mode they're length-prefixed
-//! `bincode` frames over the renderer's stdin/stdout.
+//! `postcard` frames over the renderer's stdin/stdout.
+//!
+//! The browser treats every frame from a renderer as hostile: decoding never panics,
+//! a frame is only allocated as its bytes arrive, and trailing bytes are an error.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -120,7 +123,7 @@ pub enum FromPage {
 const MAX_FRAME: u32 = 512 * 1024 * 1024;
 
 pub fn write_frame<T: Serialize>(w: &mut impl Write, msg: &T) -> std::io::Result<()> {
-    let bytes = bincode::serialize(msg).map_err(std::io::Error::other)?;
+    let bytes = postcard::to_stdvec(msg).map_err(std::io::Error::other)?;
     let len = u32::try_from(bytes.len()).map_err(|_| std::io::Error::other("frame too large"))?;
     w.write_all(&len.to_le_bytes())?;
     w.write_all(&bytes)?;
@@ -139,9 +142,22 @@ pub fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut impl Read) -> std::io::R
     if len > MAX_FRAME {
         return Err(std::io::Error::other(format!("frame of {len} bytes refused")));
     }
-    let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf)?;
-    bincode::deserialize(&buf).map(Some).map_err(std::io::Error::other)
+    // Grow with the data actually sent, so a large length prefix alone allocates nothing.
+    let mut buf = Vec::new();
+    r.take(u64::from(len)).read_to_end(&mut buf)?;
+    if buf.len() != len as usize {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated frame"));
+    }
+    decode(&buf).map(Some)
+}
+
+/// Decodes one frame body; the whole body must be one message.
+fn decode<T: for<'de> Deserialize<'de>>(buf: &[u8]) -> std::io::Result<T> {
+    let (msg, rest) = postcard::take_from_bytes(buf).map_err(std::io::Error::other)?;
+    if !rest.is_empty() {
+        return Err(std::io::Error::other(format!("{} unexpected bytes after the message", rest.len())));
+    }
+    Ok(msg)
 }
 
 #[cfg(test)]
@@ -169,5 +185,90 @@ mod tests {
         // A hostile length prefix is refused, not allocated.
         let mut bad = &[0xff, 0xff, 0xff, 0xff][..];
         assert!(read_frame::<FromPage>(&mut bad).is_err());
+    }
+
+    /// A tiny deterministic PRNG (xorshift64*), so failures reproduce.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn framed(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Whatever a compromised renderer sends, the browser's decoder returns an error
+    /// or a message: it never panics and never trusts a length it wasn't given bytes for.
+    #[test]
+    fn hostile_frames_are_rejected_without_panicking() {
+        let doc = Arc::new(oxide_html::parse("<ul><li class=a>one<li>two</ul><script>x()</script>"));
+        let samples = [
+            FromPage::Update {
+                document: Some(doc),
+                url: Url::parse("https://example.test/a?b#c").unwrap(),
+                state: ElementState { hover: Some(NodeId(4)), ..Default::default() },
+                form: FormState::default(),
+            },
+            FromPage::Fetch {
+                id: 7,
+                request: FetchRequest {
+                    url: "https://api.example.test/".into(),
+                    method: "POST".into(),
+                    body: Some(vec![1, 2, 3]),
+                    headers: vec![("x-a".into(), "b".into())],
+                    mode: "cors".into(),
+                    credentials: "include".into(),
+                },
+            },
+            FromPage::Log(LogLevel::Error, "boom".into()),
+            FromPage::Pong(u64::MAX),
+        ];
+        let valid: Vec<Vec<u8>> = samples.iter().map(|m| postcard::to_stdvec(m).unwrap()).collect();
+        let mut rng = Rng(0x0DDB_1A5E_5BAD_5EED);
+        let mut accepted = 0;
+        for round in 0..20_000 {
+            let base = &valid[round % valid.len()];
+            let mut body = base.clone();
+            match rng.below(4) {
+                // Flip a few bytes.
+                0 => {
+                    for _ in 0..1 + rng.below(4) {
+                        let i = rng.below(body.len());
+                        body[i] ^= 1 << rng.below(8);
+                    }
+                }
+                // Truncate.
+                1 => body.truncate(rng.below(body.len())),
+                // Append junk.
+                2 => body.extend((0..1 + rng.below(8)).map(|_| rng.next() as u8)),
+                // Pure noise.
+                _ => body = (0..rng.below(64)).map(|_| rng.next() as u8).collect(),
+            }
+            let frame = framed(&body);
+            if let Ok(Some(_)) = read_frame::<FromPage>(&mut &frame[..]) {
+                accepted += 1;
+            }
+            // A length prefix that promises more than is sent is an error, not a hang.
+            let mut short = framed(&body);
+            short[..4].copy_from_slice(&(body.len() as u32 + 1 + rng.below(1 << 20) as u32).to_le_bytes());
+            assert!(read_frame::<FromPage>(&mut &short[..]).is_err());
+        }
+        // Some mutations still decode (flipping a byte inside a string is a valid message);
+        // the point is that none panicked.
+        assert!(accepted < 20_000);
+        // Trailing bytes after a valid message are refused.
+        let mut extra = valid[2].clone();
+        extra.push(0);
+        assert!(read_frame::<FromPage>(&mut &framed(&extra)[..]).is_err());
     }
 }
