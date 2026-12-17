@@ -5,6 +5,7 @@
 //! [`loader::LoadEvent`]s come back through [`Browser::apply_load_event`]. In Phase 5 the
 //! loader moves into sandboxed renderer processes behind IPC.
 
+pub mod devtools;
 pub mod image;
 pub mod ipc;
 pub mod loader;

@@ -13,6 +13,7 @@ use tokio::task::AbortHandle;
 use url::Url;
 
 use crate::TabId;
+use crate::devtools::{ConsoleSource, SharedLog, TabLog};
 use crate::page::{Page, PageError};
 use crate::script::{HostMsg, ScriptHandle};
 use crate::watchdog::WatchdogConfig;
@@ -84,6 +85,8 @@ pub struct Loader {
     /// Sandbox job holding every renderer process (created on first use).
     job: Option<crate::sandbox::Job>,
     watchdog: WatchdogConfig,
+    /// DevTools' console and network log, per tab.
+    logs: HashMap<TabId, SharedLog>,
 }
 
 impl Loader {
@@ -115,6 +118,7 @@ impl Loader {
             renderer: crate::script::RendererMode::Thread,
             job: None,
             watchdog: WatchdogConfig::default(),
+            logs: HashMap::new(),
         })
     }
 
@@ -128,6 +132,22 @@ impl Loader {
         if let Some(h) = self.hosts.get(&tab) {
             h.wait();
         }
+    }
+
+    /// The tab's DevTools log (console output and requests since it navigated).
+    pub fn devtools_log(&self, tab: TabId) -> Option<SharedLog> {
+        self.logs.get(&tab).cloned()
+    }
+
+    /// Runs `source` in the tab's page, as typed into the DevTools console. The input
+    /// and, when it arrives, its value appear in the tab's log. False if the tab has no
+    /// live page.
+    pub fn eval(&self, tab: TabId, source: &str) -> bool {
+        let Some(host) = self.hosts.get(&tab) else { return false };
+        if let Some(log) = self.logs.get(&tab) {
+            log.lock().console(oxide_js::LogLevel::Log, ConsoleSource::Input, source);
+        }
+        host.send(HostMsg::Eval(source.to_string()))
     }
 
     /// The user's answer to an unresponsive page: stop it.
@@ -161,7 +181,11 @@ impl Loader {
     /// Starts a load; `post` makes it a POST form submission.
     pub fn start_with(&mut self, tab: TabId, nav: u64, url: Url, post: Option<crate::PostBody>, media: MediaContext) {
         self.cancel(tab);
-        let net = self.net.clone();
+        // DevTools starts a fresh log with every navigation; the load task records its
+        // requests (document, styles, images) into it.
+        let log = TabLog::shared();
+        let net = self.net.with_observer(crate::devtools::observer(&log));
+        self.logs.insert(tab, log);
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         let progress_tx = tx.clone();
@@ -208,6 +232,7 @@ impl Loader {
         }
         // Dropping the handle ends the tab's script thread.
         self.hosts.remove(&tab);
+        self.logs.remove(&tab);
     }
 
     /// Sends a message to the tab's script thread. False if the page runs no scripts.
@@ -243,17 +268,20 @@ impl Loader {
             if let LoadEvent::Done { tab, nav, result } = e {
                 self.hosts.remove(tab);
                 if let Ok(page) = result {
+                    let log = self.logs.get(tab).cloned();
+                    let net = log.as_ref().map_or_else(|| self.net.clone(), |l| self.net.with_observer(crate::devtools::observer(l)));
                     let host = crate::script::spawn(
                         page.clone(),
                         *tab,
                         *nav,
                         self.tx.clone(),
                         self.wake.clone(),
-                        self.net.clone(),
+                        net,
                         self.rt.handle().clone(),
                         &self.renderer,
                         self.job.as_ref(),
                         self.watchdog,
+                        log,
                     );
                     if let Some(h) = host {
                         self.hosts.insert(*tab, h);

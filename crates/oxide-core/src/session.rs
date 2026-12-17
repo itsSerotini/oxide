@@ -13,8 +13,8 @@ pub enum ProfileChange {
     Visit(HistoryEntry),
     /// A bookmark was added (`true`) or removed.
     Bookmark(HistoryEntry, bool),
-    /// Browsing history was cleared.
-    ClearHistory,
+    /// Browsing history was cleared: visits since this time (`None`: all of it).
+    ClearHistory { since: Option<std::time::SystemTime> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +164,7 @@ impl Browser {
 
     pub fn clear_history(&mut self) {
         self.history.clear();
-        self.changes.push(ProfileChange::ClearHistory);
+        self.changes.push(ProfileChange::ClearHistory { since: None });
     }
 
     /// The id a restored tab got (tests and the UI's first frame).

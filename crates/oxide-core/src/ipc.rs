@@ -42,6 +42,9 @@ pub enum HostMsg {
     /// Liveness probe from the broker's watchdog. The page loop answers with
     /// [`FromPage::Pong`] between tasks, so a script stuck in a loop never answers.
     Ping(u64),
+    /// Run code typed into the DevTools console; the renderer answers with
+    /// [`FromPage::EvalResult`].
+    Eval(String),
 }
 
 /// What a renderer starts with: the parsed page and its scripts.
@@ -117,6 +120,8 @@ pub enum FromPage {
     },
     /// The answer to [`HostMsg::Ping`].
     Pong(u64),
+    /// The value of a [`HostMsg::Eval`] (`Err`: what it threw).
+    EvalResult(Result<String, String>),
 }
 
 /// Frames larger than this are refused (a corrupt or hostile length prefix).

@@ -128,6 +128,17 @@ impl Runtime {
         }
     }
 
+    /// Evaluates code typed into the DevTools console at global scope and returns its
+    /// value as text (`Err`: what it threw). Promise jobs it queued run afterwards.
+    pub fn eval_console(&mut self, source: &str) -> Result<String, String> {
+        let out = match self.ctx.eval(Source::from_bytes(source)) {
+            Ok(v) => Ok(v.display().to_string()),
+            Err(e) => Err(format!("Uncaught {e}")),
+        };
+        self.run_jobs();
+        out
+    }
+
     /// Runs a classic script; errors are reported to the console, never propagated.
     pub fn run_script(&mut self, node: Option<NodeId>, source: &str, name: &str) {
         let id = node.map_or(JsValue::null(), |n| JsValue::from(n.0 as f64));

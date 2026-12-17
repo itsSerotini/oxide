@@ -26,6 +26,7 @@ use oxide_net::{Destination, NetClient, Request};
 use url::Url;
 
 use crate::TabId;
+use crate::devtools::{ConsoleSource, SharedLog};
 pub use crate::ipc::HostMsg;
 use crate::ipc::{FetchRequest, FromPage, PageInit, ToPage, read_frame, write_frame};
 use crate::loader::{LoadEvent, Waker};
@@ -168,6 +169,7 @@ pub fn spawn(
     mode: &RendererMode,
     job: Option<&Job>,
     watchdog: WatchdogConfig,
+    log: Option<SharedLog>,
 ) -> Option<ScriptHandle> {
     let init = PageInit {
         url: page.url.clone(),
@@ -206,6 +208,7 @@ pub fn spawn(
         started: Instant::now(),
         watchdog: Watchdog::new(watchdog),
         closing: closing.clone(),
+        log,
     };
     std::thread::Builder::new().name(format!("oxide-broker-{}", tab.0)).spawn(move || broker.run(broker_rx)).ok()?;
     Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing })
@@ -284,6 +287,8 @@ struct Broker {
     watchdog: Watchdog,
     /// Set when the browser closed the page on purpose.
     closing: Arc<AtomicBool>,
+    /// The tab's DevTools log (console output, blocked requests).
+    log: Option<SharedLog>,
 }
 
 impl Broker {
@@ -404,8 +409,16 @@ impl Broker {
             }
             FromPage::Fetch { id, request } => {
                 let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone());
+                let (log, wake) = (self.log.clone(), self.wake.clone());
                 self.rt.spawn(async move {
                     let r = js_fetch(&net, request, &top).await;
+                    // Requests the same-origin policy blocked, as browsers report them.
+                    if let (Err(e), Some(log)) = (&r, &log)
+                        && e.contains("CORS")
+                    {
+                        log.lock().console(LogLevel::Error, ConsoleSource::Browser, e);
+                        wake();
+                    }
                     tx.send(ToPage::Host(HostMsg::FetchDone(id, r)));
                 });
             }
@@ -429,15 +442,30 @@ impl Broker {
                     self.net.set_document_cookie(&url, &value);
                 }
             }
-            FromPage::Log(level, msg) => match level {
-                LogLevel::Error => tracing::warn!(target: "js", url = %self.page.url, "{msg}"),
-                LogLevel::Warn => tracing::info!(target: "js", "{msg}"),
-                LogLevel::Log | LogLevel::Debug => tracing::debug!(target: "js", "{msg}"),
-            },
+            FromPage::Log(level, msg) => {
+                match level {
+                    LogLevel::Error => tracing::warn!(target: "js", url = %self.page.url, "{msg}"),
+                    LogLevel::Warn => tracing::info!(target: "js", "{msg}"),
+                    LogLevel::Log | LogLevel::Debug => tracing::debug!(target: "js", "{msg}"),
+                }
+                if let Some(log) = &self.log {
+                    log.lock().console(level, ConsoleSource::Page, &msg);
+                    (self.wake)();
+                }
+            }
             FromPage::ScriptsRan { count, ms } => {
                 tracing::info!(url = %self.page.url, scripts = count, ms, "scripts ran");
             }
             FromPage::Pong(_) => unreachable!("pongs are handled in run_batch()"),
+            FromPage::EvalResult(r) => {
+                if let Some(log) = &self.log {
+                    match r {
+                        Ok(v) => log.lock().console(LogLevel::Log, ConsoleSource::Result, &v),
+                        Err(e) => log.lock().console(LogLevel::Error, ConsoleSource::Result, &e),
+                    }
+                }
+                (self.wake)();
+            }
         }
     }
 

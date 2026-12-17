@@ -139,8 +139,9 @@ impl Profile {
                 ProfileChange::Bookmark(e, false) => {
                     tx.execute("DELETE FROM bookmarks WHERE url = ?1", [&e.url])?;
                 }
-                ProfileChange::ClearHistory => {
-                    tx.execute("DELETE FROM history", [])?;
+                ProfileChange::ClearHistory { since } => {
+                    let since = since.map_or(i64::MIN, |t| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64));
+                    tx.execute("DELETE FROM history WHERE last_visit >= ?1", [since])?;
                 }
             }
         }

@@ -228,6 +228,17 @@ impl HttpCache {
         }
     }
 
+    /// Drops entries stored (or revalidated) at or after `since`, in memory and on disk.
+    pub fn clear_since(&mut self, since: SystemTime) {
+        let age = SystemTime::now().duration_since(since).unwrap_or_default();
+        let cutoff = Instant::now().checked_sub(age);
+        self.entries.retain(|_, e| cutoff.is_some_and(|c| e.stored_at < c));
+        self.bytes = self.entries.values().map(|e| e.body.len()).sum();
+        if let Some(d) = &self.disk {
+            let _ = d.conn.execute("DELETE FROM entries WHERE stored_at >= ?1", [unix_ms(since)]);
+        }
+    }
+
     fn evict(&mut self) {
         while self.bytes > self.budget {
             let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) else {

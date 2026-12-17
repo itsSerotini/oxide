@@ -155,3 +155,52 @@ fn hover_restyles_without_cloning_the_dom_and_typing_updates_values() {
     });
     assert_eq!(url, "https://example.test/search?q=hi");
 }
+
+/// Polls the tab's DevTools log until `done` holds.
+fn wait_log(loader: &mut Loader, tab: TabId, mut done: impl FnMut(&oxide_core::devtools::TabLog) -> bool) {
+    let log = loader.devtools_log(tab).expect("every loading tab has a log");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        loader.drain();
+        if done(&log.lock()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out; console: {:?}", log.lock().console);
+}
+
+#[test]
+fn devtools_log_collects_console_output_eval_results_and_requests() {
+    use oxide_core::devtools::ConsoleSource;
+    use oxide_js::LogLevel;
+    // The image is on a reserved name that never resolves: its request is logged as failed.
+    let (mut loader, tab, _page) = load(
+        "<p id=p>hi</p><img src='https://devtools-test.invalid/x.png'><script>console.log('hello', 1 + 1); console.error('bad')</script>",
+    );
+    wait_log(&mut loader, tab, |l| l.console.len() >= 2 && !l.network.is_empty());
+    {
+        let log = loader.devtools_log(tab).unwrap();
+        let log = log.lock();
+        assert_eq!(log.console[0].text, "hello 2");
+        assert_eq!((log.console[1].level, log.console[1].source), (LogLevel::Error, ConsoleSource::Page));
+        let img = &log.network[0];
+        assert!(img.url.contains("devtools-test.invalid"), "{img:?}");
+        assert_eq!((img.status, img.error.is_some()), (None, true), "{img:?}");
+    }
+    // The console evaluates in the page.
+    assert!(loader.eval(tab, "document.getElementById('p').textContent = 'changed'; 6 * 7"));
+    wait_log(&mut loader, tab, |l| l.console.iter().any(|e| e.source == ConsoleSource::Result));
+    let log = loader.devtools_log(tab).unwrap();
+    let entries: Vec<_> = log.lock().console.iter().map(|e| (e.source, e.text.clone())).collect();
+    assert!(entries.contains(&(ConsoleSource::Input, "document.getElementById('p').textContent = 'changed'; 6 * 7".into())));
+    assert!(entries.contains(&(ConsoleSource::Result, "42".into())), "{entries:?}");
+    assert!(loader.eval(tab, "document.getElementById('p').textContent"));
+    wait_log(&mut loader, tab, |l| l.console.back().is_some_and(|e| e.source == ConsoleSource::Result && e.text == "\"changed\""));
+    // Errors come back as errors.
+    assert!(loader.eval(tab, "nope()"));
+    wait_log(&mut loader, tab, |l| l.console.iter().any(|e| e.source == ConsoleSource::Result && e.level == LogLevel::Error));
+    // A new navigation starts a fresh log.
+    loader.start(tab, 2, data_url("<p>two</p>"), MediaContext::default());
+    assert!(loader.devtools_log(tab).unwrap().lock().console.is_empty());
+}

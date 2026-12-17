@@ -206,9 +206,29 @@ impl Response {
 /// Download progress: bytes so far and the total if `Content-Length` was sent.
 pub type Progress<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
 
+/// One finished request, as DevTools' network log shows it.
+#[derive(Debug, Clone)]
+pub struct NetRecord {
+    pub method: String,
+    /// The final URL (after redirects) when the request succeeded, else the one asked for.
+    pub url: String,
+    pub destination: Destination,
+    pub status: Option<u16>,
+    pub bytes: usize,
+    pub started: Instant,
+    pub elapsed: Duration,
+    pub from_cache: bool,
+    pub error: Option<String>,
+}
+
+/// Receives a [`NetRecord`] for every request made through a client that has it.
+pub type NetObserver = Arc<dyn Fn(NetRecord) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct NetClient {
     inner: Arc<Inner>,
+    /// Per-tab request log (DevTools); clones made with [`NetClient::with_observer`].
+    observer: Option<NetObserver>,
 }
 
 struct Inner {
@@ -250,7 +270,14 @@ impl NetClient {
                 cookies: Mutex::new(profile.map_or_else(CookieJar::default, |dir| CookieJar::open(&dir.join("cookies.db")))),
                 mode,
             }),
+            observer: None,
         }
+    }
+
+    /// The same client (connections, cache, cookies), reporting every request it makes
+    /// to `observer`.
+    pub fn with_observer(&self, observer: NetObserver) -> Self {
+        Self { inner: self.inner.clone(), observer: Some(observer) }
     }
 
     pub fn https_mode(&self) -> HttpsMode {
@@ -264,6 +291,11 @@ impl NetClient {
     /// Clears the HTTP cache (memory and disk).
     pub fn clear_cache(&self) {
         self.inner.cache.lock().clear();
+    }
+
+    /// Clears what the HTTP cache stored at or after `since` (memory and disk).
+    pub fn clear_cache_since(&self, since: std::time::SystemTime) {
+        self.inner.cache.lock().clear_since(since);
     }
 
     /// Removes every cookie (memory and disk).
@@ -302,10 +334,26 @@ impl NetClient {
     /// A request with redirects, cache (GET only), cookies, decompression and an
     /// overall timeout.
     pub async fn fetch(&self, req: Request, progress: Progress<'_>) -> Result<Response, NetError> {
-        match tokio::time::timeout(TIMEOUT, self.fetch_inner(req, progress)).await {
+        let asked = self.observer.as_ref().map(|_| (req.method.to_string(), req.url.to_string(), req.destination, Instant::now()));
+        let result = match tokio::time::timeout(TIMEOUT, self.fetch_inner(req, progress)).await {
             Ok(r) => r,
             Err(_) => Err(NetError::Timeout),
+        };
+        if let (Some(observer), Some((method, url, destination, started))) = (&self.observer, asked) {
+            let ok = result.as_ref().ok();
+            observer(NetRecord {
+                method,
+                url: ok.map_or(url, |r| r.url.to_string()),
+                destination,
+                status: ok.map(|r| r.status.as_u16()),
+                bytes: ok.map_or(0, |r| r.body.len()),
+                started,
+                elapsed: started.elapsed(),
+                from_cache: ok.is_some_and(|r| r.from_cache),
+                error: result.as_ref().err().map(ToString::to_string),
+            });
         }
+        result
     }
 
     async fn fetch_inner(&self, req: Request, progress: Progress<'_>) -> Result<Response, NetError> {

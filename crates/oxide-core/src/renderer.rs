@@ -77,6 +77,12 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
             match m {
                 // Answered from the page loop itself: only a loop that gets here is alive.
                 HostMsg::Ping(seq) => link.send(FromPage::Pong(seq)),
+                HostMsg::Eval(src) => {
+                    let r = rt.eval_console(&src);
+                    // Output the code produced (console.log in it) comes before its value.
+                    service(&mut rt, &*link);
+                    link.send(FromPage::EvalResult(r));
+                }
                 m => handle(&mut rt, m),
             }
         }
@@ -99,7 +105,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
         // Answered in `run_page`, which owns the link.
-        HostMsg::Ping(_) => {}
+        HostMsg::Ping(_) | HostMsg::Eval(_) => {}
     }
 }
 
