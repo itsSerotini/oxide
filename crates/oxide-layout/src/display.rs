@@ -33,6 +33,81 @@ pub struct BgImage {
     pub radius: Radii,
 }
 
+/// An outer `box-shadow` layer, resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowPaint {
+    pub x: f32,
+    pub y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Rgba,
+}
+
+/// A gradient background with its colours resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradientPaint {
+    pub shape: oxide_css::paint::GradientShape,
+    pub stops: Vec<(Rgba, Option<LP>)>,
+    pub repeating: bool,
+    pub radius: Radii,
+}
+
+/// Scale and translation in page coordinates: `p ' = p * s + t`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Xf {
+    pub sx: f32,
+    pub sy: f32,
+    pub tx: f32,
+    pub ty: f32,
+}
+
+impl Xf {
+    pub fn rect(&self, r: Rect) -> Rect {
+        let (x0, y0) = (r.x * self.sx + self.tx, r.y * self.sy + self.ty);
+        let (x1, y1) = (r.right() * self.sx + self.tx, r.bottom() * self.sy + self.ty);
+        Rect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
+    }
+
+    fn item(&self, it: &mut PaintItem) {
+        let s = (self.sx.abs() + self.sy.abs()) * 0.5;
+        match it {
+            PaintItem::Rect { rect, radius, .. } => {
+                *rect = self.rect(*rect);
+                *radius = radius.map(|r| r * s);
+            }
+            PaintItem::Border { rect, paint } => {
+                *rect = self.rect(*rect);
+                paint.widths = paint.widths.map(|w| w * s);
+                paint.radius = paint.radius.map(|r| r * s);
+            }
+            PaintItem::Shadow { rect, radius, blur, .. } => {
+                *rect = self.rect(*rect);
+                *radius = radius.map(|r| r * s);
+                *blur *= s;
+            }
+            PaintItem::Text { x, y, width, font, baseline, .. } => {
+                *x = *x * self.sx + self.tx;
+                *y = *y * self.sy + self.ty;
+                *width *= self.sx.abs();
+                if (self.sy - 1.0).abs() > 1e-4 {
+                    let mut f = font.clone();
+                    f.size *= self.sy.abs();
+                    f.line_height *= self.sy.abs();
+                    f.letter_spacing *= self.sx.abs();
+                    *font = f;
+                    *baseline *= self.sy.abs();
+                }
+            }
+            PaintItem::Placeholder { rect } | PaintItem::Image { rect, .. } | PaintItem::BackgroundImage { rect, .. } => {
+                *rect = self.rect(*rect)
+            }
+            PaintItem::Gradient { rect, .. } => *rect = self.rect(*rect),
+            PaintItem::PushClip(r) => *r = self.rect(*r),
+            PaintItem::PopClip => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BorderPaint {
     /// top, right, bottom, left
@@ -105,6 +180,10 @@ pub struct Fragment {
     /// `outline`, drawn outside the border box (offset by `.1`) after the content.
     pub outline: Option<(BorderPaint, f32)>,
     pub background_image: Option<BgImage>,
+    pub gradient: Option<Arc<GradientPaint>>,
+    pub shadows: Vec<ShadowPaint>,
+    /// `transform` and its origin, resolved against the border box when painting.
+    pub transform: Option<(oxide_css::paint::Transform, (LP, LP))>,
     /// Clip descendants to the padding box (`overflow` other than visible).
     pub clip: Option<Rect>,
     pub positioned: bool,
@@ -174,6 +253,18 @@ pub enum PaintItem {
         rect: Rect,
         image: BgImage,
     },
+    /// A gradient background over `rect` (the border box).
+    Gradient {
+        rect: Rect,
+        paint: Arc<GradientPaint>,
+    },
+    /// A blurred outer box shadow (drawn under the box).
+    Shadow {
+        rect: Rect,
+        radius: Radii,
+        blur: f32,
+        color: Rgba,
+    },
     PushClip(Rect),
     PopClip,
 }
@@ -186,7 +277,9 @@ impl PaintItem {
             | PaintItem::Border { rect, .. }
             | PaintItem::Placeholder { rect }
             | PaintItem::Image { rect, .. }
-            | PaintItem::BackgroundImage { rect, .. } => Some((rect.y, rect.bottom())),
+            | PaintItem::BackgroundImage { rect, .. }
+            | PaintItem::Gradient { rect, .. } => Some((rect.y, rect.bottom())),
+            PaintItem::Shadow { rect, blur, .. } => Some((rect.y - blur, rect.bottom() + blur)),
             PaintItem::Text { y, font, .. } => Some((*y, y + font.line_height.max(font.size * 1.3))),
             _ => None,
         }
@@ -228,6 +321,10 @@ fn fade(c: Rgba, opacity: f32) -> Rgba {
     Rgba { a: (c.a as f32 * opacity).round() as u8, ..c }
 }
 
+/// A positioned fragment painted after its stacking context: its parent origin, opacity,
+/// and the transforms of the ancestors it escapes (outermost first).
+type Deferred<'f> = (&'f Fragment, (f32, f32), f32, Vec<Xf>);
+
 struct Flattener {
     out: DisplayList,
 }
@@ -235,7 +332,24 @@ struct Flattener {
 impl Flattener {
     /// Paints `f` at `origin` (its parent's border-box origin in page coordinates).
     /// Positioned descendants are collected into `deferred` with their origins.
-    fn paint<'f>(&mut self, f: &'f Fragment, origin: (f32, f32), opacity: f32, deferred: &mut Vec<(&'f Fragment, (f32, f32), f32)>) {
+    fn mark(&self) -> (usize, usize, usize) {
+        (self.out.items.len(), self.out.hits.len(), self.out.links.len())
+    }
+
+    /// Applies `xf` to everything painted since `from`.
+    fn transform_since(&mut self, from: (usize, usize, usize), xf: &Xf) {
+        for it in &mut self.out.items[from.0..] {
+            xf.item(it);
+        }
+        for (r, _) in &mut self.out.hits[from.1..] {
+            *r = xf.rect(*r);
+        }
+        for (r, _) in &mut self.out.links[from.2..] {
+            *r = xf.rect(*r);
+        }
+    }
+
+    fn paint<'f>(&mut self, f: &'f Fragment, origin: (f32, f32), opacity: f32, chain: &[Xf], deferred: &mut Vec<Deferred<'f>>) {
         let x = origin.0 + f.rect.x + f.rel.0;
         let y = origin.1 + f.rect.y + f.rel.1;
         let opacity = opacity * f.opacity;
@@ -243,9 +357,26 @@ impl Flattener {
             return;
         }
         let r = Rect::new(x, y, f.rect.w, f.rect.h);
+        let start = self.mark();
+        // This box's transform, about its origin, applied to everything it paints.
+        let xf = f.transform.map(|(t, (ox, oy))| {
+            let (px, py) = (x + ox.resolve(r.w), y + oy.resolve(r.h));
+            Xf { sx: t.sx, sy: t.sy, tx: px * (1.0 - t.sx) + t.tx.resolve(r.w), ty: py * (1.0 - t.sy) + t.ty.resolve(r.h) }
+        });
+        let child_chain: Vec<Xf> = chain.iter().copied().chain(xf).collect();
         if f.visible {
+            // The first shadow is on top.
+            for s in f.shadows.iter().rev() {
+                let rect = Rect::new(r.x + s.x - s.spread, r.y + s.y - s.spread, r.w + 2.0 * s.spread, r.h + 2.0 * s.spread);
+                let base = f.background.as_ref().map_or_else(|| f.border.as_ref().map_or([0.0; 4], |b| b.radius), |b| b.radius);
+                let radius = base.map(|v| if v > 0.0 { (v + s.spread).max(0.0) } else { 0.0 });
+                self.out.items.push(PaintItem::Shadow { rect, radius, blur: s.blur, color: fade(s.color, opacity) });
+            }
             if let Some(bg) = &f.background {
                 self.out.items.push(PaintItem::Rect { rect: r, color: fade(bg.color, opacity), radius: bg.radius });
+            }
+            if let Some(g) = &f.gradient {
+                self.out.items.push(PaintItem::Gradient { rect: r, paint: g.clone() });
             }
             if let Some(img) = &f.background_image {
                 self.out.items.push(PaintItem::BackgroundImage { rect: r, image: img.clone() });
@@ -283,9 +414,9 @@ impl Flattener {
         }
         for c in &f.children {
             if c.positioned {
-                deferred.push((c, (x, y), opacity));
+                deferred.push((c, (x, y), opacity, child_chain.clone()));
             } else {
-                self.paint(c, (x, y), opacity, deferred);
+                self.paint(c, (x, y), opacity, &child_chain, deferred);
             }
         }
         if clipped.is_some() {
@@ -306,6 +437,9 @@ impl Flattener {
             }
             let rect = Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d);
             self.out.items.push(PaintItem::Border { rect, paint });
+        }
+        if let Some(xf) = xf {
+            self.transform_since(start, &xf);
         }
     }
 
@@ -355,12 +489,17 @@ impl Flattener {
         }
     }
 
-    fn paint_positioned(&mut self, mut list: Vec<(&Fragment, (f32, f32), f32)>) {
+    fn paint_positioned(&mut self, mut list: Vec<Deferred<'_>>) {
         // Negative z first, then z = 0 / auto, then positive, each in tree order.
-        list.sort_by_key(|(f, _, _)| f.z);
-        for (f, origin, opacity) in list {
+        list.sort_by_key(|(f, _, _, _)| f.z);
+        for (f, origin, opacity, chain) in list {
             let mut nested = Vec::new();
-            self.paint(f, origin, opacity, &mut nested);
+            let start = self.mark();
+            self.paint(f, origin, opacity, &chain, &mut nested);
+            // Transforms of the ancestors it escaped, innermost first.
+            for xf in chain.iter().rev() {
+                self.transform_since(start, xf);
+            }
             if !nested.is_empty() {
                 self.paint_positioned(nested);
             }
@@ -371,7 +510,7 @@ impl Flattener {
 pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba>) -> DisplayList {
     let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() } };
     let mut deferred = Vec::new();
-    fl.paint(root, (0.0, 0.0), 1.0, &mut deferred);
+    fl.paint(root, (0.0, 0.0), 1.0, &[], &mut deferred);
     fl.paint_positioned(deferred);
     // The scrollable height covers overflowing content (e.g. `html { height: 100% }`).
     let bottom = fl.out.items.iter().filter_map(PaintItem::y_range).map(|(_, b)| b).fold(0.0, f32::max);

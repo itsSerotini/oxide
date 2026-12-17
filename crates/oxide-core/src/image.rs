@@ -209,7 +209,7 @@ pub fn image_urls(page: &Page) -> Vec<Url> {
         {
             push(u, &mut out);
         }
-        for u in [&s.background_image, &s.mask_image].into_iter().flatten() {
+        for u in [&s.background_image, &s.mask_image].into_iter().flatten().filter_map(|i| i.url()) {
             if let Ok(u) = page.base.join(u) {
                 push(u, &mut out);
             }

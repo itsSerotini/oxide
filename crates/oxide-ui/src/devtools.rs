@@ -567,7 +567,14 @@ pub fn computed_rows(s: &ComputedStyle) -> Vec<(String, String)> {
         ("z-index", s.z_index.map_or_else(|| "auto".into(), |z| z.to_string())),
     ];
     if s.background_image.is_some() {
-        rows.push(("background-image", s.background_image.as_deref().map_or_else(String::new, |u| format!("url({u})"))));
+        rows.push((
+            "background-image",
+            match &s.background_image {
+                Some(oxide_css::paint::ImageSource::Url(u)) => format!("url({u})"),
+                Some(oxide_css::paint::ImageSource::Gradient(_)) => "gradient".into(),
+                None => String::new(),
+            },
+        ));
     }
     if matches!(format!("{:?}", s.display).as_str(), "Flex" | "InlineFlex" | "Grid" | "InlineGrid") {
         rows.push(("flex-direction", kebab(&s.flex_direction)));

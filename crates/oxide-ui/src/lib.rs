@@ -12,6 +12,7 @@ pub mod clear_data;
 pub mod commands;
 pub mod devtools;
 pub mod fuzzy;
+pub mod gradient;
 pub mod icons;
 pub mod motion;
 pub mod pages;

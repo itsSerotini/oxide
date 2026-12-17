@@ -216,17 +216,22 @@ pub struct ComputedStyle {
 
     pub color: Rgba,
     pub background_color: ColorValue,
-    pub background_image: Option<Arc<str>>,
+    pub background_image: Option<crate::paint::ImageSource>,
     pub background_size: BgSize,
     /// (x, y) offsets of the image within the box.
     pub background_position: (LP, LP),
     /// (repeat-x, repeat-y)
     pub background_repeat: (bool, bool),
     /// `mask-image`: the image's alpha masks the element's background colour.
-    pub mask_image: Option<Arc<str>>,
+    pub mask_image: Option<crate::paint::ImageSource>,
     pub mask_size: BgSize,
     pub mask_position: (LP, LP),
     pub mask_repeat: (bool, bool),
+    /// `box-shadow` layers, outermost first (empty: none).
+    pub box_shadow: Arc<[crate::paint::Shadow]>,
+    /// `transform`, reduced to scale and translation; and its origin.
+    pub transform: Option<crate::paint::Transform>,
+    pub transform_origin: (LP, LP),
 
     pub font_family: Arc<Vec<String>>,
     pub font_size: f32,
@@ -307,6 +312,9 @@ impl ComputedStyle {
             mask_size: BgSize::Auto,
             mask_position: (LP::ZERO, LP::ZERO),
             mask_repeat: (true, true),
+            box_shadow: Arc::from([]),
+            transform: None,
+            transform_origin: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }),
             font_family: Arc::new(vec!["serif".into()]),
             font_size: 16.0,
             font_weight: 400,
@@ -410,6 +418,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "background-size" => background_size, "background-position" => background_position,
         "background-repeat" => background_repeat, "mask-image" => mask_image, "mask-size" => mask_size,
         "mask-position" => mask_position, "mask-repeat" => mask_repeat,
+        "box-shadow" => box_shadow, "transform" => transform, "transform-origin" => transform_origin,
         "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight, "font-style" => font_style,
         "line-height" => line_height, "text-align" => text_align, "text-decoration-line" => text_decoration_line,
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
@@ -581,8 +590,13 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
                             image = Some(pair(c));
                         }
                     }
-                    // Gradients are valid images that aren't painted yet.
-                    CV::Function { name, .. } if name.ends_with("gradient") || name == "image-set" => {}
+                    CV::Function { name, .. } if name.ends_with("gradient") => {
+                        if image.is_none() {
+                            image = Some(pair(c));
+                        }
+                    }
+                    // image-set() is valid but not shown.
+                    CV::Function { name, .. } if name == "image-set" => {}
                     CV::Token(Token::Delim('/')) => after_slash = true,
                     CV::Token(Token::Dimension(..) | Token::Percentage(_) | Token::Number(_)) if take => {
                         if after_slash {
@@ -948,11 +962,14 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             })
         ),
         "background-color" => set!(s.background_color, values::color(v)),
-        "background-image" => set!(s.background_image, image_url(v)),
+        "background-image" => set!(s.background_image, crate::paint::image_source(v, ctx)),
         "background-size" => set!(s.background_size, bg_size(v, ctx)),
         "background-position" => set!(s.background_position, bg_position(v, ctx)),
         "background-repeat" => set!(s.background_repeat, bg_repeat(v)),
-        "mask-image" => set!(s.mask_image, image_url(v)),
+        "mask-image" => set!(s.mask_image, crate::paint::image_source(v, ctx)),
+        "box-shadow" => set!(s.box_shadow, crate::paint::box_shadow(v, ctx)),
+        "transform" => set!(s.transform, crate::paint::transform(v, ctx)),
+        "transform-origin" => set!(s.transform_origin, crate::paint::transform_origin(v, ctx)),
         "mask-size" => set!(s.mask_size, bg_size(v, ctx)),
         "mask-position" => set!(s.mask_position, bg_position(v, ctx)),
         "mask-repeat" => set!(s.mask_repeat, bg_repeat(v)),
@@ -1959,21 +1976,6 @@ fn unprefix(name: &str) -> &str {
 }
 
 /// The first layer of an image list: a URL, or `None` for `none`/gradients.
-fn image_url(v: &[CV]) -> Option<Option<Arc<str>>> {
-    let first = v.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
-    match values::single(first) {
-        Some(CV::Token(Token::Url(u))) => Some(Some(Arc::from(u.as_str()))),
-        Some(CV::Function { name, args }) if name == "url" => match significant(args).next() {
-            Some(CV::Token(Token::String(u))) => Some(Some(Arc::from(u.as_str()))),
-            _ => None,
-        },
-        Some(c) if c.ident().is_some_and(|i| i.eq_ignore_ascii_case("none")) => Some(None),
-        // Gradients and image-set() are valid but not painted yet.
-        Some(CV::Function { .. }) => Some(None),
-        _ => None,
-    }
-}
-
 fn bg_size(v: &[CV], ctx: &LengthContext) -> Option<BgSize> {
     let first = v.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
     let parts: Vec<&CV> = significant(first).collect();
@@ -2177,7 +2179,7 @@ mod tests {
         assert_eq!(a.border_width.left, 0.0);
         assert_eq!(a.resolve_color(a.border_color.top), Rgba::rgb(0xff0000));
         assert_eq!(a.background(), Rgba::rgb(0x0000ff));
-        assert_eq!(a.background_image.as_deref(), Some("x.png"));
+        assert_eq!(a.background_image.as_ref().and_then(|i| i.url()).map(|u| &**u), Some("x.png"));
         assert_eq!(a.font_size, 12.0);
         assert_eq!(a.font_weight, 700);
         assert_eq!(a.font_style, FontStyle::Italic);
@@ -2217,14 +2219,14 @@ mod tests {
              #b { -webkit-mask-image: url(m.svg); mask-size: contain; mask-position: center; mask-repeat: no-repeat }",
         );
         let a = by_id(&d, &s, "a");
-        assert_eq!(a.background_image.as_deref(), Some("i.png"));
+        assert_eq!(a.background_image.as_ref().and_then(|i| i.url()).map(|u| &**u), Some("i.png"));
         assert_eq!(a.background_repeat, (false, false));
         assert_eq!(a.background_position.0, LP { px: -4.0, percent: 100.0 });
         assert_eq!(a.background_position.1, LP { px: 0.0, percent: 50.0 });
         assert_eq!(a.background_size, BgSize::Explicit(LPA::Lp(LP::px(16.0)), LPA::Auto));
         assert_eq!(a.background(), Rgba::rgb(0xeeeeee));
         let b = by_id(&d, &s, "b");
-        assert_eq!(b.mask_image.as_deref(), Some("m.svg"));
+        assert_eq!(b.mask_image.as_ref().and_then(|i| i.url()).map(|u| &**u), Some("m.svg"));
         assert_eq!(b.mask_size, BgSize::Contain);
         assert_eq!(b.mask_repeat, (false, false));
     }

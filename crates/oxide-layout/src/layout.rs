@@ -252,7 +252,24 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
     }
     f.visible = s.visibility == Visibility::Visible;
     f.opacity = s.opacity;
-    if let Some(url) = &s.mask_image {
+    use oxide_css::paint::ImageSource;
+    // Outer shadows (inset ones aren't painted).
+    f.shadows = s
+        .box_shadow
+        .iter()
+        .filter(|sh| !sh.inset)
+        .map(|sh| crate::display::ShadowPaint { x: sh.x, y: sh.y, blur: sh.blur, spread: sh.spread, color: s.resolve_color(sh.color) })
+        .collect();
+    f.transform = s.transform.filter(|t| *t != oxide_css::paint::Transform::IDENTITY).map(|t| (t, s.transform_origin));
+    if let Some(ImageSource::Gradient(g)) = &s.background_image {
+        f.gradient = Some(Arc::new(crate::display::GradientPaint {
+            shape: g.shape.clone(),
+            stops: g.stops.iter().map(|st| (s.resolve_color(st.color), st.position)).collect(),
+            repeating: g.repeating,
+            radius,
+        }));
+    }
+    if let Some(ImageSource::Url(url)) = &s.mask_image {
         // Masked boxes show their background colour only through the mask.
         let color = f.background.take().map(|b| b.color).unwrap_or(s.color);
         f.background_image = Some(BgImage {
@@ -263,7 +280,7 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
             mask: Some(color),
             radius,
         });
-    } else if let Some(url) = &s.background_image {
+    } else if let Some(ImageSource::Url(url)) = &s.background_image {
         f.background_image = Some(BgImage {
             url: url.clone(),
             size: s.background_size,
@@ -1878,6 +1895,32 @@ mod tests {
     use crate::text::FixedMeasurer;
     use oxide_css::{StyleContext, compute_styles, parse_stylesheet};
     use oxide_html::NodeId;
+
+    #[test]
+    fn transforms_shadows_gradients_and_corner_radii_reach_the_display_list() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div id=a style='width:100px;height:50px;transform:translate(10px, 20px) scale(2);transform-origin:0 0;\
+             box-shadow:0 4px 8px red;background:linear-gradient(to right, red, blue);border-radius:1px 2px 3px 4px'>x</div></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let a =
+            doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some("a"))).unwrap();
+        // Scaled 2x about the top-left, then moved by (10, 20): the box covers 10..210 x 20..120.
+        let hit = d.hits.iter().find(|(_, n)| *n == a).map(|(r, _)| *r).unwrap();
+        assert_eq!((hit.x, hit.y, hit.w, hit.h), (10.0, 20.0, 200.0, 100.0));
+        assert_eq!(d.hit_at(150.0, 100.0), Some(a), "hit testing follows the transform");
+        let shadow = d.items.iter().find_map(|i| match i {
+            PaintItem::Shadow { rect, blur, .. } => Some((*rect, *blur)),
+            _ => None,
+        });
+        assert_eq!(shadow.map(|(r, b)| (r.y, r.h, b)), Some((28.0, 100.0, 16.0)), "offset, size and blur scale too");
+        let grad = d.items.iter().find_map(|i| match i {
+            PaintItem::Gradient { rect, paint } => Some((*rect, paint.radius)),
+            _ => None,
+        });
+        assert_eq!(grad.map(|(r, rad)| (r.w, rad)), Some((200.0, [1.0, 2.0, 3.0, 4.0])));
+    }
 
     #[test]
     fn hit_testing_resolves_text_to_its_inline_element() {

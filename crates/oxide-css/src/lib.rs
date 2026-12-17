@@ -10,6 +10,7 @@
 
 pub mod dependence;
 pub mod media;
+pub mod paint;
 pub mod parser;
 pub mod selector;
 pub mod style;

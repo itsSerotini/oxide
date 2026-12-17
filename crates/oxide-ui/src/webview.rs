@@ -307,6 +307,26 @@ pub fn paint(ui: &mut Ui, tab: TabId, page: &Page, list: &DisplayList, frame: Re
                     paint_background(ui, &img, r, image);
                 }
             }
+            PaintItem::Shadow { rect, radius, blur, color: c } => {
+                let (x, y) = to_screen(rect.x, rect.y);
+                ui.quad(Quad::shadow(Rect::new(x, y, rect.w, rect.h), 0.0, blur.max(0.5), color(*c)).radii(*radius));
+            }
+            PaintItem::Gradient { rect, paint } => {
+                let (x, y) = to_screen(rect.x, rect.y);
+                let (id, pixels, (tw, th)) = crate::gradient::texture(paint, rect.w, rect.h);
+                ui.image(ImageDraw {
+                    id,
+                    width: tw,
+                    height: th,
+                    pixels,
+                    rect: Rect::new(x, y, rect.w, rect.h),
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    clip: Rect::EVERYTHING,
+                    radius: paint.radius[0],
+                    opacity: 1.0,
+                    mask: None,
+                });
+            }
             PaintItem::PushClip(rect) => {
                 let (x, y) = to_screen(rect.x, rect.y);
                 clips.push(ui.push_clip(Rect::new(x, y, rect.w, rect.h)));
