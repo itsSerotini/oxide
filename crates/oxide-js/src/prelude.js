@@ -821,6 +821,8 @@
     decode(input) {
       const b = input === undefined ? new Uint8Array(0) : toBytes(input);
       if (!b) throw new TypeError('TextDecoder.decode: expected a buffer');
+      // The common case decodes natively (much faster than the loop below).
+      if (!this.fatal && !this.ignoreBOM) return O.decodeUtf8(b);
       let s = '', i = 0;
       if (!this.ignoreBOM && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3;
       const bad = () => { if (this.fatal) throw new TypeError('The encoded data was not valid UTF-8'); s += '�'; };
@@ -943,22 +945,30 @@
     text() { const b = extractBody(this._body); return Promise.resolve(b ? (b.text ?? new TextDecoder().decode(b.bytes)) : ''); }
     json() { return this.text().then(JSON.parse); }
   }
+  // A body is { text } or { bytes } (from extractBody); responses keep bytes exact.
+  const bodyText = (b) => (b.text !== undefined ? b.text : O.decodeUtf8(b.bytes));
+  const bodyBytes = (b) => (b.bytes !== undefined ? b.bytes : new TextEncoder().encode(b.text));
   class Response {
-    constructor(body = '', init = {}) {
-      this._body = body === null || body === undefined ? '' : body instanceof Blob ? new TextDecoder().decode(body._bytes) : String(body);
+    constructor(body = null, init = {}) {
+      const b = extractBody(body) || { text: '' };
+      Object.defineProperty(this, '_body', { value: b });
       this.status = init.status ?? 200; this.statusText = init.statusText ?? '';
       this.ok = this.status >= 200 && this.status < 300; this.headers = new Headers(init.headers); this.url = init.url || '';
+      if (b.type && body !== null && !(body instanceof Uint8Array) && !this.headers.has('content-type')) this.headers.set('content-type', b.type);
       this.redirected = false; this.type = init.type || 'basic'; this.bodyUsed = false;
     }
     _use() { if (this.bodyUsed) return Promise.reject(new TypeError('Body has already been consumed.')); this.bodyUsed = true; return Promise.resolve(this._body); }
-    text() { return this._use(); }
-    json() { return this._use().then((t) => JSON.parse(t)); }
-    // Bodies arrive as decoded text, so binary responses aren't byte-exact yet.
-    arrayBuffer() { return this._use().then((t) => new TextEncoder().encode(t).buffer); }
-    bytes() { return this._use().then((t) => new TextEncoder().encode(t)); }
-    blob() { return this._use().then((t) => new Blob([t], { type: this.headers.get('content-type') || '' })); }
-    formData() { return this._use().then((t) => { const f = new FormData(); for (const [k, v] of new URLSearchParams(t)) f.append(k, v); return f; }); }
-    clone() { return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, type: this.type }); }
+    text() { return this._use().then(bodyText); }
+    json() { return this.text().then((t) => JSON.parse(t)); }
+    arrayBuffer() { return this._use().then((b) => bodyBytes(b).slice().buffer); }
+    bytes() { return this._use().then((b) => bodyBytes(b).slice()); }
+    blob() { return this._use().then((b) => new Blob([bodyBytes(b)], { type: this.headers.get('content-type') || '' })); }
+    formData() { return this.text().then((t) => { const f = new FormData(); for (const [k, v] of new URLSearchParams(t)) f.append(k, v); return f; }); }
+    clone() {
+      if (this.bodyUsed) throw new TypeError('Body has already been consumed.');
+      const b = this._body;
+      return new Response(b.bytes !== undefined ? b.bytes.slice() : b.text, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, type: this.type });
+    }
     static json(data, init = {}) { const h = new Headers(init.headers); if (!h.has('content-type')) h.set('content-type', 'application/json'); return new Response(JSON.stringify(data), { ...init, headers: h }); }
     static error() { return new Response('', { status: 0, type: 'error' }); }
     static redirect(url, status = 302) { return new Response('', { status, headers: { location: String(url) } }); }
@@ -1019,13 +1029,14 @@
         if (this._aborted) return;
         this.status = r.status; this.statusText = r.statusText; this.responseURL = r.url; this._headers = r.headers;
         this._set(2);
-        return r.text().then((t) => {
-          this.responseText = t;
+        return r.bytes().then((bytes) => {
           const rt = this.responseType;
-          this.response = rt === 'json' ? (() => { try { return JSON.parse(t); } catch (_) { return null; } })()
-            : rt === 'arraybuffer' ? new TextEncoder().encode(t).buffer
-            : rt === 'blob' ? new Blob([t], { type: r.headers.get('content-type') || '' })
-            : rt === 'document' ? new DOMParser().parseFromString(t, 'text/html') : t;
+          const text = () => O.decodeUtf8(bytes);
+          if (rt === '' || rt === 'text') this.responseText = text();
+          this.response = rt === 'json' ? (() => { try { return JSON.parse(text()); } catch (_) { return null; } })()
+            : rt === 'arraybuffer' ? bytes.buffer
+            : rt === 'blob' ? new Blob([bytes], { type: r.headers.get('content-type') || '' })
+            : rt === 'document' ? new DOMParser().parseFromString(text(), 'text/html') : this.responseText;
           this._set(4);
           this.dispatchEvent(new ProgressEvent('load'));
           this.dispatchEvent(new ProgressEvent('loadend'));

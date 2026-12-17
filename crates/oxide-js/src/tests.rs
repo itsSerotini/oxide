@@ -123,7 +123,7 @@ fn promises_and_fetch_round_trip() {
     let reqs = r.take_requests();
     let HostRequest::Fetch { id, url, method, .. } = &reqs[0] else { panic!("{reqs:?}") };
     assert_eq!((url.as_str(), method.as_str()), ("https://example.test/api", "GET"));
-    r.complete_fetch(*id, Ok(FetchResponse { status: 200, body: r#"{"msg":"hi"}"#.into(), ..Default::default() }));
+    r.complete_fetch(*id, Ok(FetchResponse { status: 200, body: br#"{"msg":"hi"}"#.to_vec(), ..Default::default() }));
     assert_eq!(r.eval("document.title").unwrap(), "hi");
 }
 
@@ -919,4 +919,27 @@ fn ime_compositions_show_then_commit() {
         r.eval("log.join()").unwrap(),
         "compositionstart:,compositionupdate:ni,compositionupdate:你,compositionend:你,input:你,compositionstart:,compositionupdate:x,compositionend:"
     );
+}
+
+#[test]
+fn fetch_and_xhr_bodies_are_byte_exact() {
+    let mut r = rt("<body></body>");
+    r.run_script(
+        None,
+        "window.out = {};
+         fetch('/bin').then((res) => res.arrayBuffer()).then((b) => { const a = new Uint8Array(b); out.bin = a.length + ':' + a[0] + ',' + a[128] + ',' + a[255]; });
+         fetch('/text').then((res) => res.text()).then((t) => { out.text = t; });
+         const x = new XMLHttpRequest(); x.responseType = 'arraybuffer'; x.open('GET', '/bin');
+         x.onload = () => { out.xhr = new Uint8Array(x.response)[200]; }; x.send();
+         fetch('/bin').then((res) => res.blob()).then((b) => { out.blob = b.size; });",
+        "t",
+    );
+    let bin: Vec<u8> = (0..=255).collect();
+    for q in r.take_requests() {
+        let HostRequest::Fetch { id, url, .. } = q else { continue };
+        let body = if url.ends_with("/text") { "héllo ✓".as_bytes().to_vec() } else { bin.clone() };
+        r.complete_fetch(id, Ok(FetchResponse { status: 200, body, ..Default::default() }));
+    }
+    assert_eq!(r.eval("[out.bin, out.text, out.xhr, out.blob].join('|')").unwrap(), "256:0,128,255|héllo ✓|200|256");
+    assert_eq!(r.eval("new TextDecoder().decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x61, 0xFF]))").unwrap(), "a\u{FFFD}");
 }

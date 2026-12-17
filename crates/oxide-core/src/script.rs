@@ -693,7 +693,7 @@ pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, top: &U
     if !is_javascript_mime(&essence) {
         return Err(format!("refused to run a module served as \"{essence}\" (modules must be JavaScript)"));
     }
-    Ok(r.body)
+    Ok(String::from_utf8_lossy(&r.body).into_owned())
 }
 
 /// JavaScript MIME type essences (MIME Sniffing §4.6).
@@ -758,7 +758,7 @@ async fn js_fetch(net: &NetClient, req: JsFetch, page: &Url, top: &Url) -> Resul
             status: 200,
             status_text: "OK".into(),
             url: url.to_string(),
-            body: String::from_utf8_lossy(&b).into_owned(),
+            body: b.to_vec(),
             headers: vec![("content-type".into(), mime)],
         });
     }
@@ -822,7 +822,7 @@ async fn js_fetch(net: &NetClient, req: JsFetch, page: &Url, top: &Url) -> Resul
     let fetch = net.fetch(request, &|_, _| {});
     let r = tokio::time::timeout(Duration::from_secs(30), fetch).await.map_err(|_| "timeout".to_string())?.map_err(|e| e.to_string())?;
     if opaque {
-        return Ok(FetchResponse { status: 0, status_text: String::new(), url: String::new(), body: String::new(), headers: Vec::new() });
+        return Ok(FetchResponse { status: 0, status_text: String::new(), url: String::new(), body: Vec::new(), headers: Vec::new() });
     }
     if !same_origin && !cors_allows(&r, &origin, credentials) {
         return Err(format!("CORS: {url} did not allow access from {origin}"));
@@ -842,7 +842,7 @@ async fn js_fetch(net: &NetClient, req: JsFetch, page: &Url, top: &Url) -> Resul
         status: r.status.as_u16(),
         status_text: r.status.canonical_reason().unwrap_or("").to_string(),
         url: r.url.to_string(),
-        body: r.text(),
+        body: r.body.to_vec(),
         headers: r
             .headers
             .iter()

@@ -58,7 +58,8 @@ pub struct FetchResponse {
     pub status: u16,
     pub status_text: String,
     pub url: String,
-    pub body: String,
+    /// The body's bytes, exactly as received (after content decoding).
+    pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
 }
 
@@ -208,6 +209,11 @@ impl Runtime {
             Ok(r) => {
                 let flat: Vec<JsValue> = r.headers.iter().flat_map(|(k, v)| [s(k), s(v)]).collect();
                 let headers = boa_engine::object::builtins::JsArray::from_iter(flat, &mut self.ctx);
+                // Bytes cross into the page as a Uint8Array, so binary bodies stay exact.
+                let body: JsValue = match boa_engine::object::builtins::JsUint8Array::from_iter(r.body, &mut self.ctx) {
+                    Ok(a) => a.into(),
+                    Err(_) => JsValue::null(),
+                };
                 self.call_global(
                     "__oxide_fetchDone",
                     &[
@@ -216,7 +222,7 @@ impl Runtime {
                         JsValue::from(r.status as f64),
                         s(&r.status_text),
                         s(&r.url),
-                        s(&r.body),
+                        body,
                         headers.into(),
                     ],
                 );

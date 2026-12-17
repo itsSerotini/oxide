@@ -876,6 +876,15 @@ fn scroll_to(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue>
     Ok(JsValue::undefined())
 }
 
+/// `decodeUtf8(bytes)`: a Uint8Array as UTF-8 text (invalid sequences become U+FFFD; a
+/// leading byte-order mark is dropped). Fast path for `Response.text()` and friends.
+fn decode_utf8(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(obj) = a.first().and_then(JsValue::as_object) else { return Ok(s("")) };
+    let bytes = boa_engine::object::builtins::JsUint8Array::from_object(obj.clone())?.to_vec(ctx)?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    Ok(s(&String::from_utf8_lossy(bytes)))
+}
+
 /// `postMessage(kind, child, data, targetOrigin)`: `kind` is `parent`, `top` or `child` (then
 /// `child` is the `<iframe>` element's id); `data` is already serialized.
 fn post_message(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -1078,6 +1087,7 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("scrollState", scroll_state, 0),
         ("scrollTo", scroll_to, 2),
         ("postMessage", post_message, 4),
+        ("decodeUtf8", decode_utf8, 1),
         ("matchMedia", match_media, 1),
         ("now", now, 0),
         ("setTimer", set_timer, 2),
