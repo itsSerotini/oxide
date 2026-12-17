@@ -187,10 +187,14 @@ pub fn spawn(
     job: Option<&Job>,
     watchdog: WatchdogConfig,
     log: Option<SharedLog>,
+    storage: Arc<crate::storage::LocalStorage>,
 ) -> Option<ScriptHandle> {
+    // The page's `localStorage`, by the origin the browser knows it has.
+    let storage_key = crate::storage::StorageKey::for_page(&page.url, &page.top);
     let init = PageInit {
         url: page.url.clone(),
         framed: crate::frames::is_frame(tab),
+        local_storage: storage_key.as_ref().map(|k| storage.items(k)),
         document: page.document.clone(),
         viewport: (page.media.width, page.media.height),
         scripts: page.scripts.clone(),
@@ -234,7 +238,20 @@ pub fn spawn(
         closing: closing.clone(),
         log,
         viewport_units: None,
+        storage: storage.clone(),
+        storage_key: storage_key.clone(),
+        storage_id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
     };
+    if let Some(key) = storage_key {
+        let tx = broker.to_page.clone();
+        storage.subscribe(
+            broker.storage_id,
+            key,
+            Box::new(move |c| {
+                tx.send(ToPage::Host(HostMsg::StorageChanged(c)));
+            }),
+        );
+    }
     std::thread::Builder::new().name(format!("oxide-broker-{}", tab.0)).spawn(move || broker.run(broker_rx)).ok()?;
     Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing })
 }
@@ -316,6 +333,19 @@ struct Broker {
     log: Option<SharedLog>,
     /// Whether the current document's styles use viewport units, keyed by document.
     viewport_units: Option<(usize, bool)>,
+    storage: Arc<crate::storage::LocalStorage>,
+    /// Whose `localStorage` the page uses (`None`: an opaque origin).
+    storage_key: Option<crate::storage::StorageKey>,
+    /// This broker's subscription to storage changes.
+    storage_id: u64,
+}
+
+static NEXT_STORAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        self.storage.unsubscribe(self.storage_id);
+    }
 }
 
 impl Broker {
@@ -526,6 +556,19 @@ impl Broker {
                 }
             }
             FromPage::Pong(_) => unreachable!("pongs are handled in run_batch()"),
+            FromPage::Storage { key, value } => {
+                // Untrusted: applied to the page's own origin, within its quota.
+                if let Some(sk) = &self.storage_key {
+                    let op = match (key, value) {
+                        (Some(k), Some(v)) => crate::storage::StorageOp::Set(k, v),
+                        (Some(k), None) => crate::storage::StorageOp::Remove(k),
+                        (None, _) => crate::storage::StorageOp::Clear,
+                    };
+                    if !self.storage.apply(sk, op, self.storage_id, self.page.url.as_str()) {
+                        tracing::debug!(tab = self.tab.0, "localStorage write over quota refused");
+                    }
+                }
+            }
             FromPage::OpenSelect(node) => {
                 let _ = self.events.send(LoadEvent::OpenSelect { tab: self.tab, nav: self.nav, node });
                 (self.wake)();

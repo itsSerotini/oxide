@@ -37,6 +37,8 @@ pub enum HostRequest {
     Copy(String),
     /// Show the option popup of this `<select>` (opened from the keyboard).
     OpenSelect(NodeId),
+    /// A `localStorage` change to persist: (`None` key: `clear()`; `None` value: removal).
+    Storage { key: Option<String>, value: Option<String> },
     /// `postMessage` to another window: the browser routes it and checks the origin.
     PostMessage { target: MessageTarget, data: String, target_origin: String },
     /// `scrollTo` / `scrollIntoView`: scroll the page so its top-left is at this page
@@ -111,6 +113,10 @@ pub(crate) struct State {
     /// Custom-element-named elements whose connection changed: (element, connected).
     /// The prelude runs `connectedCallback`/`disconnectedCallback` (and upgrades) from it.
     pub ce_reactions: Vec<(NodeId, bool)>,
+    /// This origin's `localStorage` items, in insertion order, and whether the browser
+    /// persists them (opaque origins keep them in memory).
+    pub local_storage: Vec<(String, String)>,
+    pub local_storage_persists: bool,
     /// Hover/active/focus state for `:hover` etc. (`estate.focus` mirrors `form.focus`).
     pub estate: ElementState,
     /// Typed values, focus and caret.
@@ -152,6 +158,8 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             started_scripts: Default::default(),
             inserted_scripts: Vec::new(),
             ce_reactions: Vec::new(),
+            local_storage: Vec::new(),
+            local_storage_persists: false,
             estate: ElementState::default(),
             form: FormState::default(),
             focus_value: None,
@@ -876,6 +884,68 @@ fn scroll_to(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue>
     Ok(JsValue::undefined())
 }
 
+/// Local storage per origin: `lsGet(key)`, `lsKeys()`, `lsSet(key, value)` (false when over
+/// the quota), `lsRemove(key)`, `lsClear()`. Writes are also sent to the browser.
+fn ls_get(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let k = str_arg(a, 0, ctx)?;
+    Ok(with(|st| st.local_storage.iter().find(|(ik, _)| *ik == k).map_or(JsValue::null(), |(_, v)| s(v))))
+}
+
+fn ls_keys(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let keys: Vec<JsValue> = with(|st| st.local_storage.iter().map(|(k, _)| s(k)).collect());
+    Ok(JsArray::from_iter(keys, ctx).into())
+}
+
+/// Quota per origin in UTF-16 code units (the browser enforces the same).
+const LOCAL_STORAGE_QUOTA: usize = 5 * 1024 * 1024;
+
+fn ls_set(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (k, v) = (str_arg(a, 0, ctx)?, str_arg(a, 1, ctx)?);
+    let units = |x: &str| x.encode_utf16().count();
+    Ok(JsValue::from(with(|st| {
+        let pos = st.local_storage.iter().position(|(ik, _)| *ik == k);
+        let used: usize = st.local_storage.iter().map(|(a, b)| units(a) + units(b)).sum();
+        let freed = pos.map_or(0, |i| units(&st.local_storage[i].0) + units(&st.local_storage[i].1));
+        if used - freed + units(&k) + units(&v) > LOCAL_STORAGE_QUOTA {
+            return false;
+        }
+        match pos {
+            Some(i) if st.local_storage[i].1 == v => return true,
+            Some(i) => st.local_storage[i].1 = v.clone(),
+            None => st.local_storage.push((k.clone(), v.clone())),
+        }
+        if st.local_storage_persists {
+            st.requests.push(HostRequest::Storage { key: Some(k), value: Some(v) });
+        }
+        true
+    })))
+}
+
+fn ls_remove(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let k = str_arg(a, 0, ctx)?;
+    with(|st| {
+        if let Some(i) = st.local_storage.iter().position(|(ik, _)| *ik == k) {
+            st.local_storage.remove(i);
+            if st.local_storage_persists {
+                st.requests.push(HostRequest::Storage { key: Some(k), value: None });
+            }
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
+fn ls_clear(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    with(|st| {
+        if !st.local_storage.is_empty() {
+            st.local_storage.clear();
+            if st.local_storage_persists {
+                st.requests.push(HostRequest::Storage { key: None, value: None });
+            }
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
 /// `decodeUtf8(bytes)`: a Uint8Array as UTF-8 text (invalid sequences become U+FFFD; a
 /// leading byte-order mark is dropped). Fast path for `Response.text()` and friends.
 fn decode_utf8(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -1088,6 +1158,11 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("scrollTo", scroll_to, 2),
         ("postMessage", post_message, 4),
         ("decodeUtf8", decode_utf8, 1),
+        ("lsGet", ls_get, 1),
+        ("lsKeys", ls_keys, 0),
+        ("lsSet", ls_set, 2),
+        ("lsRemove", ls_remove, 1),
+        ("lsClear", ls_clear, 0),
         ("matchMedia", match_media, 1),
         ("now", now, 0),
         ("setTimer", set_timer, 2),

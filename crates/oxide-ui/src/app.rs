@@ -473,6 +473,7 @@ impl WindowState {
         }
         if choice.cookies {
             net.clear_cookies();
+            self.loader.clear_site_data();
         }
         self.shell.palette.invalidate();
         tracing::info!(?choice, "browsing data cleared");

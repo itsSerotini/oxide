@@ -381,3 +381,61 @@ fn removing_an_iframe_closes_its_frame_and_onload_fires() {
     let mut frames = oxide_core::frames::FrameTree::default();
     run_frames(&mut loader, &mut frames, tab, page, |p, f| p.title.as_deref() == Some("loaded") && f.all().count() == 0);
 }
+
+#[test]
+fn local_storage_is_shared_by_an_origins_pages_and_announced() {
+    use oxide_core::script::{RendererMode, spawn};
+    use oxide_core::storage::{LocalStorage, StorageKey};
+    let (_loader, _tab, page) = load(
+        "<title>t</title><script>
+           window.addEventListener('storage', (e) => { document.title = 'heard ' + e.key + '=' + e.newValue; });
+           document.title = 'start ' + localStorage.getItem('k');
+           if (location.hash === '#writer') localStorage.setItem('k', 'v2');
+         </script>",
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let net = {
+        let _g = rt.enter();
+        oxide_net::NetClient::new(HttpsMode::HttpsOnly)
+    };
+    let storage = LocalStorage::open(None);
+    let origin = Url::parse("https://a.test/").unwrap();
+    let key = StorageKey::for_page(&origin, &origin).unwrap();
+    storage.apply(&key, oxide_core::storage::StorageOp::Set("k".into(), "v1".into()), 0, "setup");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let start = |tab: u64, url: &str| {
+        let p = Arc::new(Page { url: Url::parse(url).unwrap(), top: Url::parse(url).unwrap(), ..(*page).clone() });
+        spawn(
+            p,
+            TabId(tab),
+            1,
+            tx.clone(),
+            Arc::new(|| {}),
+            net.clone(),
+            rt.handle().clone(),
+            &RendererMode::Thread,
+            None,
+            Default::default(),
+            None,
+            storage.clone(),
+        )
+        .unwrap()
+    };
+    let titles = |want: &[(u64, &str)]| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen: std::collections::HashMap<u64, String> = Default::default();
+        while !want.iter().all(|(t, w)| seen.get(t).map(String::as_str) == Some(*w)) {
+            assert!(Instant::now() < deadline, "timed out: {seen:?}");
+            if let Ok(LoadEvent::Updated { tab, page, .. }) = rx.recv_timeout(Duration::from_millis(50)) {
+                seen.insert(tab.0, page.title.clone().unwrap_or_default());
+            }
+        }
+    };
+    let _reader = start(1, "https://a.test/r");
+    titles(&[(1, "start v1")]);
+    let _writer = start(2, "https://a.test/w#writer");
+    titles(&[(2, "start v1"), (1, "heard k=v2")]);
+    assert_eq!(storage.items(&key), [("k".to_string(), "v2".to_string())], "the write reached the store");
+    let _other = start(3, "https://b.test/");
+    titles(&[(3, "start null")]);
+}

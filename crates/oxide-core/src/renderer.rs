@@ -57,6 +57,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     if init.framed {
         rt.set_framed(true);
     }
+    rt.set_local_storage(init.local_storage.clone().unwrap_or_default(), init.local_storage.is_some());
 
     // Classic scripts in document order, then module scripts (deferred, also in
     // document order once their imports have loaded).
@@ -150,6 +151,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::Key { down: false, key } => rt.key_up(&key),
         HostMsg::Text(t) => rt.commit_text(&t),
         HostMsg::Composition(t) => rt.set_composition(t),
+        HostMsg::StorageChanged(c) => rt.storage_changed(c.key, c.old, c.new, &c.url),
         HostMsg::Paste(t) => rt.paste(&t),
         HostMsg::SelectOption { node, index } => {
             if known(&node) {
@@ -196,6 +198,7 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
             HostRequest::LoadModule { url } => FromPage::LoadModule { url },
             HostRequest::Copy(text) => FromPage::Copy(text),
             HostRequest::OpenSelect(node) => FromPage::OpenSelect(node),
+            HostRequest::Storage { key, value } => FromPage::Storage { key, value },
             HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
             HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
         });

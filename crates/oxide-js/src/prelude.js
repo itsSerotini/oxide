@@ -1525,15 +1525,51 @@
   }
 
   // ---------------------------------------------------------------- misc web APIs
+  // Web storage. `localStorage` lives in the browser (per origin, persisted): the native
+  // copy answers reads at once and writes go back to the browser. `sessionStorage`
+  // stays in this page. Both are Proxies, so `localStorage.key = 'v'` works too.
+  const storageBackend = new WeakMap();
   class Storage {
-    constructor() { Object.defineProperty(this, '_m', { value: new Map() }); }
-    getItem(k) { return this._m.has(String(k)) ? this._m.get(String(k)) : null; }
-    setItem(k, v) { this._m.set(String(k), String(v)); }
-    removeItem(k) { this._m.delete(String(k)); }
-    clear() { this._m.clear(); }
-    key(i) { return [...this._m.keys()][i] ?? null; }
-    get length() { return this._m.size; }
+    getItem(k) { return storageBackend.get(this).get(String(k)); }
+    setItem(k, v) {
+      if (!storageBackend.get(this).set(String(k), String(v)))
+        throw new DOMException(`Setting the value of '${k}' exceeded the quota.`, 'QuotaExceededError');
+    }
+    removeItem(k) { storageBackend.get(this).remove(String(k)); }
+    clear() { storageBackend.get(this).clear(); }
+    key(i) { return storageBackend.get(this).keys()[i] ?? null; }
+    get length() { return storageBackend.get(this).keys().length; }
   }
+  function makeStorage(backend) {
+    const target = Object.create(Storage.prototype);
+    storageBackend.set(target, backend);
+    const own = (p) => typeof p === 'string' && !(p in Storage.prototype) && backend.get(p) !== null;
+    const proxy = new Proxy(target, {
+      get(t, p) { return own(p) ? backend.get(p) : Reflect.get(t, p, proxy); },
+      set(t, p, v) { if (typeof p === 'symbol' || p in Storage.prototype) return Reflect.set(t, p, v); t.setItem(p, v); return true; },
+      has(t, p) { return own(p) || p in t; },
+      deleteProperty(t, p) { if (own(p)) backend.remove(p); return true; },
+      ownKeys() { return backend.keys(); },
+      getOwnPropertyDescriptor(t, p) { return own(p) ? { value: backend.get(p), writable: true, enumerable: true, configurable: true } : undefined; },
+    });
+    storageBackend.set(proxy, backend);
+    return proxy;
+  }
+  const localStorageArea = makeStorage({
+    get: (k) => O.lsGet(k), set: (k, v) => O.lsSet(k, v), remove: (k) => O.lsRemove(k), clear: () => O.lsClear(), keys: () => O.lsKeys(),
+  });
+  const sessionMap = new Map();
+  const sessionStorageArea = makeStorage({
+    get: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+    set: (k, v) => { sessionMap.set(k, v); return true; },
+    remove: (k) => sessionMap.delete(k), clear: () => sessionMap.clear(), keys: () => [...sessionMap.keys()],
+  });
+  class StorageEvent extends Event {
+    constructor(t, i = {}) { super(t, i); this.key = i.key ?? null; this.oldValue = i.oldValue ?? null; this.newValue = i.newValue ?? null; this.url = i.url ?? ''; this.storageArea = i.storageArea ?? null; }
+  }
+  global.__oxide_storageEvent = (key, oldValue, newValue, url) => {
+    dispatch(global, trusted(new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: localStorageArea })));
+  };
   class Observer { constructor(cb) { this._cb = cb; } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
   // Intersection with the viewport, from the browser's layout. Before the first layout
   // (headless runs) everything counts as visible, so lazy loaders still do their work.
@@ -1598,7 +1634,7 @@
     TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
     MessageChannel, MessagePort, MessageEvent, BroadcastChannel, Image, Audio, Option, MutationRecord,
     MutationObserver, ResizeObserver: Observer, PerformanceObserver: Observer, IntersectionObserver,
-    localStorage: new Storage(), sessionStorage: new Storage(),
+    localStorage: localStorageArea, sessionStorage: sessionStorageArea, StorageEvent,
     navigator: {
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
       vendor: '', language: 'en-US', languages: ['en-US', 'en'], onLine: true, cookieEnabled: true, hardwareConcurrency: 4,

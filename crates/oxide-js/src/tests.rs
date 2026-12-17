@@ -943,3 +943,39 @@ fn fetch_and_xhr_bodies_are_byte_exact() {
     assert_eq!(r.eval("[out.bin, out.text, out.xhr, out.blob].join('|')").unwrap(), "256:0,128,255|héllo ✓|200|256");
     assert_eq!(r.eval("new TextDecoder().decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x61, 0xFF]))").unwrap(), "a\u{FFFD}");
 }
+
+#[test]
+fn local_storage_is_synchronous_and_reports_writes() {
+    let mut r = rt("<body></body>");
+    r.set_local_storage(vec![("theme".into(), "dark".into())], true);
+    r.run_script(
+        None,
+        "window.log = [];
+         addEventListener('storage', (e) => log.push(`${e.key}:${e.oldValue}>${e.newValue}@${e.url}:${e.storageArea === localStorage}`));
+         log.push(localStorage.getItem('theme'), localStorage.theme, localStorage.length);
+         localStorage.setItem('a', 1);
+         localStorage.b = 'two';
+         delete localStorage.theme;
+         log.push(Object.keys(localStorage).join('+'), localStorage.key(1), 'a' in localStorage, localStorage.missing);
+         try { localStorage.setItem('huge', 'x'.repeat(6 * 1024 * 1024)); } catch (e) { log.push(e.name); }
+         sessionStorage.setItem('s', 'only here');
+         log.push(localStorage.getItem('s'), sessionStorage.getItem('s'));",
+        "t",
+    );
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+    let writes: Vec<HostRequest> = r.take_requests().into_iter().filter(|q| matches!(q, HostRequest::Storage { .. })).collect();
+    assert_eq!(
+        writes,
+        vec![
+            HostRequest::Storage { key: Some("a".into()), value: Some("1".into()) },
+            HostRequest::Storage { key: Some("b".into()), value: Some("two".into()) },
+            HostRequest::Storage { key: Some("theme".into()), value: None },
+        ]
+    );
+    r.storage_changed(Some("a".into()), Some("1".into()), Some("9".into()), "https://example.test/other");
+    assert_eq!(r.eval("localStorage.a").unwrap(), "9");
+    assert_eq!(
+        r.eval("log.join('|')").unwrap(),
+        "dark|dark|1|a+b|b|true||QuotaExceededError||only here|a:1>9@https://example.test/other:true"
+    );
+}

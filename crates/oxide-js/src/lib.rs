@@ -279,6 +279,30 @@ impl Runtime {
         self.call_global("__oxide_message", &[JsValue::from(JsString::from(data)), JsValue::from(JsString::from(origin)), src]);
     }
 
+    /// The origin's `localStorage` items at startup; with `persists`, writes become
+    /// [`HostRequest::Storage`] requests (opaque origins keep their storage in memory).
+    pub fn set_local_storage(&mut self, items: Vec<(String, String)>, persists: bool) {
+        natives::with(|st| {
+            st.local_storage = items;
+            st.local_storage_persists = persists;
+        });
+    }
+
+    /// Another page of this origin changed `localStorage` (`key` `None`: it cleared it):
+    /// the change applies here, and the page gets a `storage` event.
+    pub fn storage_changed(&mut self, key: Option<String>, old: Option<String>, new: Option<String>, url: &str) {
+        natives::with(|st| match (&key, &new) {
+            (None, _) => st.local_storage.clear(),
+            (Some(k), Some(v)) => match st.local_storage.iter().position(|(ik, _)| ik == k) {
+                Some(i) => st.local_storage[i].1 = v.clone(),
+                None => st.local_storage.push((k.clone(), v.clone())),
+            },
+            (Some(k), None) => st.local_storage.retain(|(ik, _)| ik != k),
+        });
+        let s = |v: Option<String>| v.map_or(JsValue::null(), |v| JsValue::from(JsString::from(v.as_str())));
+        self.call_global("__oxide_storageEvent", &[s(key), s(old), s(new), JsValue::from(JsString::from(url))]);
+    }
+
     /// Whether parser-inserted module scripts are still waiting for their imports.
     pub fn modules_pending(&self) -> bool {
         self.modules.ordered_pending()

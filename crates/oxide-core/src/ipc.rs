@@ -36,6 +36,8 @@ pub enum HostMsg {
     },
     /// Text to insert into the focused field (committed IME text).
     Text(String),
+    /// Another page of the origin changed `localStorage`.
+    StorageChanged(crate::storage::StorageChange),
     /// The input method's composition (IME pre-edit text; `None`: it ended).
     Composition(Option<String>),
     /// Clipboard text the user pasted (Ctrl+V): a `paste` event, then an insertion.
@@ -89,6 +91,8 @@ pub struct PageInit {
     pub url: Url,
     /// The page is shown in an `<iframe>` (`window.parent` is another window).
     pub framed: bool,
+    /// The origin's `localStorage` items (`None`: an opaque origin, which gets none).
+    pub local_storage: Option<Vec<(String, String)>>,
     pub document: Arc<Document>,
     pub viewport: (f32, f32),
     pub scripts: Arc<Vec<PageScript>>,
@@ -178,6 +182,11 @@ pub enum FromPage {
     Copy(String),
     /// Show the option popup of this `<select>` (opened from the keyboard).
     OpenSelect(NodeId),
+    /// A `localStorage` write (`None` key: `clear()`; `None` value: removal).
+    Storage {
+        key: Option<String>,
+        value: Option<String>,
+    },
     /// `postMessage` to another window: routed (and origin-checked) by the browser.
     PostMessage {
         target: oxide_js::MessageTarget,

@@ -116,6 +116,8 @@ pub struct Loader {
     watchdog: WatchdogConfig,
     /// DevTools' console and network log, per tab.
     logs: HashMap<TabId, SharedLog>,
+    /// Every origin's `localStorage` (persisted in the profile).
+    storage: Arc<crate::storage::LocalStorage>,
 }
 
 impl Loader {
@@ -135,6 +137,7 @@ impl Loader {
             let _guard = rt.enter();
             NetClient::with_storage(mode, profile)
         };
+        let storage = crate::storage::LocalStorage::open(profile.map(|p| p.join("Local Storage.db")).as_deref());
         let (tx, rx) = channel();
         Ok(Self {
             rt,
@@ -148,6 +151,7 @@ impl Loader {
             job: None,
             watchdog: WatchdogConfig::default(),
             logs: HashMap::new(),
+            storage,
         })
     }
 
@@ -204,6 +208,11 @@ impl Loader {
     /// The renderer process id of a tab's page (multi-process mode).
     pub fn renderer_pid(&self, tab: TabId) -> Option<u32> {
         self.hosts.get(&tab).and_then(|h| h.pid())
+    }
+
+    /// Deletes every site's `localStorage` ("Clear browsing data", with cookies).
+    pub fn clear_site_data(&self) {
+        self.storage.clear_all();
     }
 
     pub fn net(&self) -> &NetClient {
@@ -330,6 +339,7 @@ impl Loader {
                         self.job.as_ref(),
                         self.watchdog,
                         log,
+                        self.storage.clone(),
                     );
                     if let Some(h) = host {
                         self.hosts.insert(*tab, h);
