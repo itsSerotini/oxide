@@ -38,6 +38,24 @@ pub enum HostMsg {
     Text(String),
     /// Another page of the origin changed `localStorage`.
     StorageChanged(crate::storage::StorageChange),
+    /// WebSocket `id` connected (the subprotocol and extensions the server agreed to).
+    WsOpened {
+        id: u32,
+        protocol: String,
+        extensions: String,
+    },
+    WsMessage {
+        id: u32,
+        data: oxide_js::WsData,
+    },
+    /// WebSocket `id` closed (`error`: it failed or broke off).
+    WsClosed {
+        id: u32,
+        code: u16,
+        reason: String,
+        clean: bool,
+        error: bool,
+    },
     /// The input method's composition (IME pre-edit text; `None`: it ended).
     Composition(Option<String>),
     /// Clipboard text the user pasted (Ctrl+V): a `paste` event, then an insertion.
@@ -186,6 +204,22 @@ pub enum FromPage {
     Storage {
         key: Option<String>,
         value: Option<String>,
+    },
+    /// `new WebSocket(url, protocols)`: the browser connects and answers with
+    /// [`HostMsg::WsOpened`] or [`HostMsg::WsClosed`].
+    WsOpen {
+        id: u32,
+        url: String,
+        protocols: Vec<String>,
+    },
+    WsSend {
+        id: u32,
+        data: oxide_js::WsData,
+    },
+    WsClose {
+        id: u32,
+        code: Option<u16>,
+        reason: String,
     },
     /// `postMessage` to another window: routed (and origin-checked) by the browser.
     PostMessage {

@@ -1624,6 +1624,76 @@
     return o;
   };
 
+  // ---------------------------------------------------------------- WebSocket
+  // The browser owns the socket; messages cross as strings and Uint8Arrays.
+  const sockets = new Map();
+  class CloseEvent extends Event {
+    constructor(t, i = {}) { super(t, i); this.wasClean = !!i.wasClean; this.code = i.code ?? 0; this.reason = i.reason ?? ''; }
+  }
+  class WebSocket extends EventTarget {
+    constructor(url, protocols) {
+      super();
+      const bad = (m) => new DOMException(`Failed to construct 'WebSocket': ${m}`, 'SyntaxError');
+      let u;
+      try { u = new URL(String(url), location.href); } catch (_) { throw bad(`The URL '${url}' is invalid.`); }
+      if (u.protocol === 'http:') u.protocol = 'ws:';
+      else if (u.protocol === 'https:') u.protocol = 'wss:';
+      if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw bad(`The URL's scheme must be either 'http', 'https', 'ws', or 'wss'.`);
+      if (u.hash) throw bad('The URL contains a fragment identifier.');
+      const list = protocols === undefined ? [] : typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
+      if (new Set(list).size !== list.length) throw bad('The subprotocol list contains a duplicate.');
+      if (list.some((p) => !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p))) throw bad('A subprotocol is invalid.');
+      this.url = u.href; this.protocol = ''; this.extensions = ''; this.readyState = 0; this.bufferedAmount = 0; this.binaryType = 'blob';
+      Object.defineProperty(this, '_id', { value: O.wsOpen(this.url, list) });
+      sockets.set(this._id, this);
+    }
+    send(data) {
+      if (this.readyState === 0) throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
+      if (this.readyState !== 1) return;
+      if (typeof data === 'string') { O.wsSend(this._id, data); return; }
+      const b = data instanceof Blob ? data._bytes : toBytes(data);
+      if (b) O.wsSend(this._id, b instanceof Uint8Array ? b.slice() : new Uint8Array(b));
+      else O.wsSend(this._id, String(data));
+    }
+    close(code, reason) {
+      if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999))
+        throw new DOMException(`Failed to execute 'close' on 'WebSocket': The code must be either 1000, or between 3000 and 4999. ${code} is neither.`, 'InvalidAccessError');
+      reason = reason === undefined ? '' : String(reason);
+      if (new TextEncoder().encode(reason).length > 123) throw new DOMException("Failed to execute 'close' on 'WebSocket': The close reason must not be greater than 123 UTF-8 bytes.", 'SyntaxError');
+      if (this.readyState >= 2) return;
+      this.readyState = 2;
+      O.wsClose(this._id, code === undefined ? -1 : code, reason);
+    }
+  }
+  for (const [k, v] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED', 3]]) {
+    Object.defineProperty(WebSocket, k, { value: v });
+    Object.defineProperty(WebSocket.prototype, k, { value: v });
+  }
+  for (const t of ['open', 'message', 'error', 'close']) {
+    Object.defineProperty(WebSocket.prototype, 'on' + t, {
+      get() { const m = handlerProps.get(this); return (m && m.get(t)) || null; },
+      set(fn) { let m = handlerProps.get(this); if (!m) { m = new Map(); handlerProps.set(this, m); } m.set(t, fn); },
+      configurable: true,
+    });
+  }
+  global.__oxide_ws = (id, kind, a, b, c, d) => {
+    const ws = sockets.get(id);
+    if (!ws) return;
+    if (kind === 'open') {
+      ws.readyState = 1; ws.protocol = a; ws.extensions = b;
+      dispatch(ws, trusted(new Event('open')));
+    } else if (kind === 'message') {
+      if (ws.readyState !== 1) return;
+      const data = typeof a === 'string' ? a : ws.binaryType === 'arraybuffer' ? a.buffer : new Blob([a]);
+      dispatch(ws, trusted(new MessageEvent('message', { data, origin: new URL(ws.url).origin })));
+    } else if (kind === 'close') {
+      sockets.delete(id);
+      ws.readyState = 3;
+      if (d) dispatch(ws, trusted(new Event('error')));
+      dispatch(ws, trusted(new CloseEvent('close', { wasClean: !!c, code: a, reason: b })));
+    }
+  };
+
   // ---------------------------------------------------------------- window
   const document = wrap(0);
   Object.assign(global, {
@@ -1632,7 +1702,7 @@
     UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, ProgressEvent, DOMException,
     URL, URLSearchParams, Headers, Request, Response, XMLHttpRequest, Storage, DOMParser,
     TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
-    MessageChannel, MessagePort, MessageEvent, BroadcastChannel, Image, Audio, Option, MutationRecord,
+    MessageChannel, MessagePort, MessageEvent, BroadcastChannel, WebSocket, CloseEvent, Image, Audio, Option, MutationRecord,
     MutationObserver, ResizeObserver: Observer, PerformanceObserver: Observer, IntersectionObserver,
     localStorage: localStorageArea, sessionStorage: sessionStorageArea, StorageEvent,
     navigator: {

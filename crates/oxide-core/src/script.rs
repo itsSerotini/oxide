@@ -241,6 +241,7 @@ pub fn spawn(
         storage: storage.clone(),
         storage_key: storage_key.clone(),
         storage_id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
+        sockets: Default::default(),
     };
     if let Some(key) = storage_key {
         let tx = broker.to_page.clone();
@@ -338,6 +339,8 @@ struct Broker {
     storage_key: Option<crate::storage::StorageKey>,
     /// This broker's subscription to storage changes.
     storage_id: u64,
+    /// The page's open WebSockets: what to send on each.
+    sockets: std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<oxide_net::websocket::Outgoing>>,
 }
 
 static NEXT_STORAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -458,6 +461,53 @@ impl Broker {
         true
     }
 
+    /// Opens a page's WebSocket on the shared runtime. At most 255 per page; ids are
+    /// the page's own and only name its sockets.
+    fn ws_open(&mut self, id: u32, url: String, protocols: Vec<String>) {
+        use oxide_net::websocket::Incoming;
+        let to_page = self.to_page.clone();
+        let closed = move |code: u16, clean: bool, error: bool| {
+            to_page.send(ToPage::Host(HostMsg::WsClosed { id, code, reason: String::new(), clean, error }));
+        };
+        self.sockets.retain(|_, tx| !tx.is_closed());
+        if self.sockets.contains_key(&id) || self.sockets.len() >= 255 || protocols.len() > 64 {
+            closed(1006, false, true);
+            return;
+        }
+        let Ok(url) = Url::parse(&url) else {
+            closed(1006, false, true);
+            return;
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.sockets.insert(id, tx);
+        let (net, to_page, top) = (self.net.clone(), self.to_page.clone(), self.page.top.clone());
+        let origin = self.page.url.origin().ascii_serialization();
+        let (log, wake) = (self.log.clone(), self.wake.clone());
+        self.rt.spawn(async move {
+            let conn = match net.websocket(&url, &protocols, &origin, &top).await {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(log) = &log {
+                        log.lock().console(LogLevel::Error, ConsoleSource::Browser, &format!("WebSocket connection to {url} failed: {e}"));
+                        wake();
+                    }
+                    to_page.send(ToPage::Host(HostMsg::WsClosed { id, code: 1006, reason: String::new(), clean: false, error: true }));
+                    return;
+                }
+            };
+            to_page.send(ToPage::Host(HostMsg::WsOpened { id, protocol: conn.protocol.clone(), extensions: conn.extensions.clone() }));
+            conn.pump(rx, |msg| {
+                let host = match msg {
+                    Incoming::Text(t) => HostMsg::WsMessage { id, data: oxide_js::WsData::Text(t) },
+                    Incoming::Binary(b) => HostMsg::WsMessage { id, data: oxide_js::WsData::Binary(b) },
+                    Incoming::Closed { code, reason, clean } => HostMsg::WsClosed { id, code, reason, clean, error: !clean },
+                };
+                to_page.send(ToPage::Host(host));
+            })
+            .await;
+        });
+    }
+
     fn same_origin(&self, url: &Url) -> bool {
         url.origin() == self.page.url.origin()
     }
@@ -556,6 +606,26 @@ impl Broker {
                 }
             }
             FromPage::Pong(_) => unreachable!("pongs are handled in run_batch()"),
+            FromPage::WsOpen { id, url, protocols } => self.ws_open(id, url, protocols),
+            FromPage::WsSend { id, data } => {
+                use oxide_net::websocket::{MAX_MESSAGE, Outgoing};
+                let msg = match data {
+                    oxide_js::WsData::Text(t) if t.len() <= MAX_MESSAGE => Outgoing::Text(t),
+                    oxide_js::WsData::Binary(b) if b.len() <= MAX_MESSAGE => Outgoing::Binary(b),
+                    // Too big: close the socket with "message too big", as a server would.
+                    _ => Outgoing::Close(Some(1009), String::new()),
+                };
+                if let Some(tx) = self.sockets.get(&id) {
+                    let _ = tx.send(msg);
+                }
+            }
+            FromPage::WsClose { id, code, reason } => {
+                let code = code.filter(|c| *c == 1000 || (3000..=4999).contains(c));
+                let reason: String = reason.chars().take(123).collect();
+                if let Some(tx) = self.sockets.get(&id) {
+                    let _ = tx.send(oxide_net::websocket::Outgoing::Close(code, reason));
+                }
+            }
             FromPage::Storage { key, value } => {
                 // Untrusted: applied to the page's own origin, within its quota.
                 if let Some(sk) = &self.storage_key {

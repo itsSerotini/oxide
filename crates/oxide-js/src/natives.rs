@@ -24,26 +24,77 @@ pub enum HostRequest {
     /// Navigate the tab (a link click, `location.href = …`).
     Navigate(String),
     /// Navigate with a POST body (a `method=post` form submission).
-    Submit { url: String, content_type: String, body: Vec<u8> },
+    Submit {
+        url: String,
+        content_type: String,
+        body: Vec<u8>,
+    },
     /// `fetch()` / XHR: answer with [`crate::Runtime::complete_fetch`]. `mode` and
     /// `credentials` are the Fetch API's (`cors`/`no-cors`/`same-origin`,
     /// `omit`/`same-origin`/`include`); the host enforces CORS.
-    Fetch { id: u32, url: String, method: String, body: Option<Vec<u8>>, headers: Vec<(String, String)>, mode: String, credentials: String },
+    Fetch {
+        id: u32,
+        url: String,
+        method: String,
+        body: Option<Vec<u8>>,
+        headers: Vec<(String, String)>,
+        mode: String,
+        credentials: String,
+    },
     /// A `<script src>` was inserted: answer with [`crate::Runtime::run_loaded_script`].
-    LoadScript { node: NodeId, url: String },
+    LoadScript {
+        node: NodeId,
+        url: String,
+    },
     /// A module a module graph imports: answer with [`crate::Runtime::module_loaded`].
-    LoadModule { url: String },
+    LoadModule {
+        url: String,
+    },
     /// Put text on the clipboard (the user copied or cut a selection).
     Copy(String),
     /// Show the option popup of this `<select>` (opened from the keyboard).
     OpenSelect(NodeId),
     /// A `localStorage` change to persist: (`None` key: `clear()`; `None` value: removal).
-    Storage { key: Option<String>, value: Option<String> },
+    Storage {
+        key: Option<String>,
+        value: Option<String>,
+    },
+    /// `new WebSocket(url, protocols)`: answer with [`crate::Runtime::ws_opened`], then
+    /// messages and finally [`crate::Runtime::ws_closed`].
+    WsOpen {
+        id: u32,
+        url: String,
+        protocols: Vec<String>,
+    },
+    WsSend {
+        id: u32,
+        data: WsData,
+    },
+    /// `close(code, reason)` (`code` `None`: no code given).
+    WsClose {
+        id: u32,
+        code: Option<u16>,
+        reason: String,
+    },
     /// `postMessage` to another window: the browser routes it and checks the origin.
-    PostMessage { target: MessageTarget, data: String, target_origin: String },
+    PostMessage {
+        target: MessageTarget,
+        data: String,
+        target_origin: String,
+    },
     /// `scrollTo` / `scrollIntoView`: scroll the page so its top-left is at this page
     /// position (CSS px).
-    Scroll { x: f32, y: f32 },
+    Scroll {
+        x: f32,
+        y: f32,
+    },
+}
+
+/// A WebSocket message.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WsData {
+    Text(String),
+    Binary(Vec<u8>),
 }
 
 /// Which window a cross-window `postMessage` is for, seen from the sender.
@@ -117,6 +168,7 @@ pub(crate) struct State {
     /// persists them (opaque origins keep them in memory).
     pub local_storage: Vec<(String, String)>,
     pub local_storage_persists: bool,
+    next_socket: u32,
     /// Hover/active/focus state for `:hover` etc. (`estate.focus` mirrors `form.focus`).
     pub estate: ElementState,
     /// Typed values, focus and caret.
@@ -160,6 +212,7 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             ce_reactions: Vec::new(),
             local_storage: Vec::new(),
             local_storage_persists: false,
+            next_socket: 1,
             estate: ElementState::default(),
             form: FormState::default(),
             focus_value: None,
@@ -946,6 +999,45 @@ fn ls_clear(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::undefined())
 }
 
+/// `wsOpen(url, protocols)` → the socket's id.
+fn ws_open(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let url = str_arg(a, 0, ctx)?;
+    let mut protocols = Vec::new();
+    if let Some(list) = a.get(1).and_then(JsValue::as_object) {
+        let list = JsArray::from_object(list.clone())?;
+        for i in 0..list.length(ctx)? {
+            protocols.push(list.get(i, ctx)?.to_string(ctx)?.to_std_string_escaped());
+        }
+    }
+    Ok(JsValue::from(with(|st| {
+        let id = st.next_socket;
+        st.next_socket += 1;
+        st.requests.push(HostRequest::WsOpen { id, url, protocols });
+        id
+    })))
+}
+
+/// `wsSend(id, data)`: a string is a text message, a Uint8Array a binary one.
+fn ws_send(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = a.first().map_or(Ok(0.0), |v| v.to_number(ctx))? as u32;
+    let data = match a.get(1).and_then(JsValue::as_object) {
+        Some(o) => WsData::Binary(boa_engine::object::builtins::JsUint8Array::from_object(o.clone())?.to_vec(ctx)?),
+        None => WsData::Text(str_arg(a, 1, ctx)?),
+    };
+    with(|st| st.requests.push(HostRequest::WsSend { id, data }));
+    Ok(JsValue::undefined())
+}
+
+/// `wsClose(id, code, reason)` (`code` -1: none).
+fn ws_close(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = a.first().map_or(Ok(0.0), |v| v.to_number(ctx))? as u32;
+    let code = a.get(1).map_or(Ok(-1.0), |v| v.to_number(ctx))?;
+    let reason = str_arg(a, 2, ctx)?;
+    let code = (0.0..=65535.0).contains(&code).then_some(code as u16);
+    with(|st| st.requests.push(HostRequest::WsClose { id, code, reason }));
+    Ok(JsValue::undefined())
+}
+
 /// `decodeUtf8(bytes)`: a Uint8Array as UTF-8 text (invalid sequences become U+FFFD; a
 /// leading byte-order mark is dropped). Fast path for `Response.text()` and friends.
 fn decode_utf8(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -1163,6 +1255,9 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("lsSet", ls_set, 2),
         ("lsRemove", ls_remove, 1),
         ("lsClear", ls_clear, 0),
+        ("wsOpen", ws_open, 2),
+        ("wsSend", ws_send, 2),
+        ("wsClose", ws_close, 3),
         ("matchMedia", match_media, 1),
         ("now", now, 0),
         ("setTimer", set_timer, 2),

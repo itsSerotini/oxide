@@ -979,3 +979,42 @@ fn local_storage_is_synchronous_and_reports_writes() {
         "dark|dark|1|a+b|b|true||QuotaExceededError||only here|a:1>9@https://example.test/other:true"
     );
 }
+
+#[test]
+fn websockets_open_exchange_and_close() {
+    let mut r = rt("<body></body>");
+    r.run_script(
+        None,
+        "window.log = [];
+         const ws = new WebSocket('wss://chat.test/room', ['v2', 'v1']);
+         try { ws.send('early'); } catch (e) { log.push(e.name); }
+         ws.binaryType = 'arraybuffer';
+         ws.onopen = () => { log.push('open:' + ws.protocol + ':' + ws.readyState); ws.send('hi'); ws.send(new Uint8Array([1, 2, 3])); };
+         ws.addEventListener('message', (e) => log.push(typeof e.data === 'string' ? 'text:' + e.data : 'bin:' + new Uint8Array(e.data).join('-')));
+         ws.onclose = (e) => log.push(`close:${e.code}:${e.reason}:${e.wasClean}:${ws.readyState}`);
+         for (const bad of ['ftp://x.test/', 'wss://x.test/#frag']) { try { new WebSocket(bad); } catch (e) { log.push(e.name); } }
+         try { ws.close(1001); } catch (e) { log.push(e.name); }",
+        "t",
+    );
+    let reqs = r.take_requests();
+    assert!(reqs.contains(&HostRequest::WsOpen { id: 1, url: "wss://chat.test/room".into(), protocols: vec!["v2".into(), "v1".into()] }));
+    r.ws_opened(1, "v1", "");
+    let sent: Vec<HostRequest> = r.take_requests().into_iter().filter(|q| matches!(q, HostRequest::WsSend { .. })).collect();
+    assert_eq!(
+        sent,
+        vec![
+            HostRequest::WsSend { id: 1, data: crate::WsData::Text("hi".into()) },
+            HostRequest::WsSend { id: 1, data: crate::WsData::Binary(vec![1, 2, 3]) },
+        ]
+    );
+    r.ws_message(1, crate::WsData::Text("hello".into()));
+    r.ws_message(1, crate::WsData::Binary(vec![9, 8]));
+    r.eval("ws.close(4000, 'bye')").unwrap();
+    assert!(r.take_requests().contains(&HostRequest::WsClose { id: 1, code: Some(4000), reason: "bye".into() }));
+    r.ws_closed(1, 4000, "bye", true, false);
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+    assert_eq!(
+        r.eval("log.join('|')").unwrap(),
+        "InvalidStateError|SyntaxError|SyntaxError|InvalidAccessError|open:v1:1|text:hello|bin:9-8|close:4000:bye:true:3"
+    );
+}

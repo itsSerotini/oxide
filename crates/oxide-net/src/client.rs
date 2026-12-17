@@ -324,6 +324,16 @@ impl NetClient {
         self.inner.cookies.lock().set_from_script_in(url, top, value);
     }
 
+    /// The `Cookie` header for a request to `url` from a page under `top`.
+    pub(crate) fn cookie_header(&self, url: &Url, top: &Url) -> Option<String> {
+        self.inner.cookies.lock().header_for(url, top)
+    }
+
+    /// Stores a `Set-Cookie` header of a response to `url` (from a page under `top`).
+    pub(crate) fn store_cookie(&self, url: &Url, top: &Url, header: &str) {
+        self.inner.cookies.lock().set_from_header(url, top, header);
+    }
+
     /// Applies the HTTPS policy to a URL before it hits the network.
     pub fn upgrade(&self, mut url: Url) -> Result<Url, NetError> {
         match url.scheme() {

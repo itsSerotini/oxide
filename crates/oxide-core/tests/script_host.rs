@@ -439,3 +439,71 @@ fn local_storage_is_shared_by_an_origins_pages_and_announced() {
     let _other = start(3, "https://b.test/");
     titles(&[(3, "start null")]);
 }
+
+#[test]
+fn websockets_run_through_the_broker() {
+    use futures_util::{SinkExt, StreamExt};
+    use oxide_core::script::{RendererMode, spawn};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
+    // An echo server (the `load` helper's own renderer connects too, and fails: its
+    // client is HTTPS-only).
+    rt.spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                while let Some(Ok(m)) = ws.next().await {
+                    if (m.is_text() || m.is_binary()) && ws.send(m).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let (_loader, _tab, page) = load(&format!(
+        "<title>t</title><script>
+           const ws = new WebSocket('ws://{addr}/echo');
+           ws.binaryType = 'arraybuffer';
+           const got = [];
+           ws.onopen = () => {{ ws.send('ping'); ws.send(new Uint8Array([0, 200, 255])); }};
+           ws.onmessage = (e) => {{
+             got.push(typeof e.data === 'string' ? e.data : new Uint8Array(e.data).join(','));
+             if (got.length === 2) {{ document.title = got.join('|'); ws.close(); }}
+           }};
+           ws.onclose = (e) => {{ document.title += ' closed ' + e.code; }};
+         </script>"
+    ));
+    let net = {
+        let _g = rt.enter();
+        oxide_net::NetClient::new(HttpsMode::Permissive)
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let url = Url::parse(&format!("http://{addr}/page")).unwrap();
+    let p = Arc::new(Page { url: url.clone(), top: url, ..(*page).clone() });
+    let storage = oxide_core::storage::LocalStorage::open(None);
+    let _h = spawn(
+        p,
+        TabId(1),
+        1,
+        tx,
+        Arc::new(|| {}),
+        net,
+        rt.handle().clone(),
+        &RendererMode::Thread,
+        None,
+        Default::default(),
+        None,
+        storage,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "timed out");
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            // close() without a code: the echoed close frame has none either (1005).
+            Ok(LoadEvent::Updated { page, .. }) if page.title.as_deref() == Some("ping|0,200,255 closed 1005") => break,
+            _ => {}
+        }
+    }
+}

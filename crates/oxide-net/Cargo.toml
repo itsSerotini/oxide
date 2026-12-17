@@ -7,10 +7,14 @@ license.workspace = true
 description = "Async HTTP/1.1 + HTTP/2 over rustls, HTTPS-Only, RFC 9111 memory cache, partitioned cookies."
 
 [dependencies]
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "sync", "macros", "net"] }
 hyper.workspace = true
 hyper-util.workspace = true
 hyper-rustls.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+webpki-roots.workspace = true
 rustls.workspace = true
 http-body-util.workspace = true
 flate2.workspace = true

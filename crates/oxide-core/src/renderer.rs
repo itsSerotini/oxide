@@ -152,6 +152,9 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::Text(t) => rt.commit_text(&t),
         HostMsg::Composition(t) => rt.set_composition(t),
         HostMsg::StorageChanged(c) => rt.storage_changed(c.key, c.old, c.new, &c.url),
+        HostMsg::WsOpened { id, protocol, extensions } => rt.ws_opened(id, &protocol, &extensions),
+        HostMsg::WsMessage { id, data } => rt.ws_message(id, data),
+        HostMsg::WsClosed { id, code, reason, clean, error } => rt.ws_closed(id, code, &reason, clean, error),
         HostMsg::Paste(t) => rt.paste(&t),
         HostMsg::SelectOption { node, index } => {
             if known(&node) {
@@ -199,6 +202,9 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
             HostRequest::Copy(text) => FromPage::Copy(text),
             HostRequest::OpenSelect(node) => FromPage::OpenSelect(node),
             HostRequest::Storage { key, value } => FromPage::Storage { key, value },
+            HostRequest::WsOpen { id, url, protocols } => FromPage::WsOpen { id, url, protocols },
+            HostRequest::WsSend { id, data } => FromPage::WsSend { id, data },
+            HostRequest::WsClose { id, code, reason } => FromPage::WsClose { id, code, reason },
             HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
             HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
         });

@@ -25,7 +25,7 @@ use url::Url;
 
 pub use input::{KeyInput, Modifiers};
 pub use modules::ModuleFetcher;
-pub use natives::{CookieStore, HostRequest, LogLevel, MessageTarget};
+pub use natives::{CookieStore, HostRequest, LogLevel, MessageTarget, WsData};
 
 const PRELUDE: &str = include_str!("prelude.js");
 
@@ -301,6 +301,39 @@ impl Runtime {
         });
         let s = |v: Option<String>| v.map_or(JsValue::null(), |v| JsValue::from(JsString::from(v.as_str())));
         self.call_global("__oxide_storageEvent", &[s(key), s(old), s(new), JsValue::from(JsString::from(url))]);
+    }
+
+    /// WebSocket `id` connected: `open`, with the subprotocol and extensions agreed.
+    pub fn ws_opened(&mut self, id: u32, protocol: &str, extensions: &str) {
+        let s = |v: &str| JsValue::from(JsString::from(v));
+        self.call_global("__oxide_ws", &[JsValue::from(id), s("open"), s(protocol), s(extensions)]);
+    }
+
+    /// A message arrived on WebSocket `id`.
+    pub fn ws_message(&mut self, id: u32, data: WsData) {
+        let data: JsValue = match data {
+            WsData::Text(t) => JsValue::from(JsString::from(t.as_str())),
+            WsData::Binary(b) => match boa_engine::object::builtins::JsUint8Array::from_iter(b, &mut self.ctx) {
+                Ok(a) => a.into(),
+                Err(_) => return,
+            },
+        };
+        self.call_global("__oxide_ws", &[JsValue::from(id), JsValue::from(js_string!("message")), data]);
+    }
+
+    /// WebSocket `id` closed (`error`: it failed, or closed uncleanly).
+    pub fn ws_closed(&mut self, id: u32, code: u16, reason: &str, clean: bool, error: bool) {
+        self.call_global(
+            "__oxide_ws",
+            &[
+                JsValue::from(id),
+                JsValue::from(js_string!("close")),
+                JsValue::from(code),
+                JsValue::from(JsString::from(reason)),
+                JsValue::from(clean),
+                JsValue::from(error),
+            ],
+        );
     }
 
     /// Whether parser-inserted module scripts are still waiting for their imports.

@@ -12,6 +12,7 @@ pub mod charset;
 mod client;
 pub mod cookies;
 pub mod schema;
+pub mod websocket;
 
 pub use client::{Destination, NetClient, NetObserver, NetRecord, Progress, Request, Response, USER_AGENT};
 pub use http::{HeaderName, Method};
