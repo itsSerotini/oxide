@@ -120,6 +120,87 @@ impl Document {
         Self { nodes, has_doctype: false }
     }
 
+    /// Checks the tree invariants every reader relies on: ids in range, parent, child
+    /// and sibling links that agree with each other, and no cycles. A document from a
+    /// renderer process is untrusted and must pass this before the browser walks it.
+    pub fn validate(&self) -> Result<(), String> {
+        let n = self.nodes.len();
+        let ok = |id: Option<NodeId>| id.is_none_or(|i| i.index() < n);
+        let root = self.nodes.first().ok_or("no nodes")?;
+        if !matches!(root.data, NodeData::Document) || root.parent.is_some() || root.prev_sibling.is_some() || root.next_sibling.is_some() {
+            return Err("node 0 is not a detached document node".into());
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            let me = NodeId(i as u32);
+            if ![node.parent, node.first_child, node.last_child, node.prev_sibling, node.next_sibling].into_iter().all(ok) {
+                return Err(format!("node {i} links outside the document"));
+            }
+            if node.first_child.is_some() != node.last_child.is_some() {
+                return Err(format!("node {i} has only one end of its child list"));
+            }
+            if let Some(c) = node.first_child {
+                let c = &self.nodes[c.index()];
+                if c.parent != Some(me) || c.prev_sibling.is_some() {
+                    return Err(format!("node {i}'s first child doesn't point back"));
+                }
+            }
+            if let Some(c) = node.last_child {
+                let c = &self.nodes[c.index()];
+                if c.parent != Some(me) || c.next_sibling.is_some() {
+                    return Err(format!("node {i}'s last child doesn't point back"));
+                }
+            }
+            if let Some(s) = node.next_sibling {
+                let s = &self.nodes[s.index()];
+                if s.prev_sibling != Some(me) || s.parent != node.parent {
+                    return Err(format!("node {i}'s next sibling doesn't point back"));
+                }
+            }
+            if let Some(s) = node.prev_sibling {
+                let s = &self.nodes[s.index()];
+                if s.next_sibling != Some(me) || s.parent != node.parent {
+                    return Err(format!("node {i}'s previous sibling doesn't point back"));
+                }
+            }
+            if node.parent.is_some() && node.prev_sibling.is_none() && self.nodes[node.parent.unwrap().index()].first_child != Some(me) {
+                return Err(format!("node {i} is a first child its parent doesn't list"));
+            }
+        }
+        // No cycles: every parent chain ends, and every child list ends at its last child.
+        let mut state = vec![0u8; n]; // 0 unseen, 1 on the current chain, 2 known to end
+        for start in 0..n {
+            let mut chain = Vec::new();
+            let mut cur = Some(start);
+            while let Some(i) = cur {
+                match state[i] {
+                    2 => break,
+                    1 => return Err(format!("node {i} is its own ancestor")),
+                    _ => {}
+                }
+                state[i] = 1;
+                chain.push(i);
+                cur = self.nodes[i].parent.map(NodeId::index);
+            }
+            for i in chain {
+                state[i] = 2;
+            }
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            let (mut c, mut steps) = (node.first_child, 0);
+            while let Some(id) = c {
+                steps += 1;
+                if steps > n {
+                    return Err(format!("node {i}'s child list loops"));
+                }
+                if self.nodes[id.index()].next_sibling.is_none() && node.last_child != Some(id) {
+                    return Err(format!("node {i}'s child list ends before its last child"));
+                }
+                c = self.nodes[id.index()].next_sibling;
+            }
+        }
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -308,5 +389,63 @@ impl Iterator for Descendants<'_> {
             }
         };
         Some(n)
+    }
+}
+
+#[cfg(test)]
+mod validate_tests {
+    use super::*;
+
+    fn doc() -> Document {
+        crate::parse("<!DOCTYPE html><ul id=l><li>one<li>two</ul><p>text<!-- c --></p>")
+    }
+
+    fn li(d: &Document) -> NodeId {
+        d.descendants(Document::ROOT).find(|&n| d.element(n).is_some_and(|e| &*e.name == "li")).unwrap()
+    }
+
+    #[test]
+    fn parsed_and_mutated_documents_are_valid() {
+        let mut d = doc();
+        assert_eq!(d.validate(), Ok(()));
+        let ul = d.node(li(&d)).parent.unwrap();
+        d.set_inner_html(ul, "<li>a</li><li>b<b>c</b></li>");
+        let first = li(&d);
+        d.detach(first);
+        assert_eq!(d.validate(), Ok(()), "detached subtrees are fine");
+    }
+
+    #[test]
+    fn broken_documents_are_refused() {
+        let corrupt: [fn(&mut Document); 7] = [
+            |d| d.nodes.clear(),
+            |d| d.nodes[1].parent = Some(NodeId(9999)),
+            |d| {
+                let l = li(d);
+                d.nodes[l.index()].parent = Some(l);
+            },
+            |d| {
+                // A parent cycle between two elements.
+                let l = li(d);
+                let ul = d.nodes[l.index()].parent.unwrap();
+                d.nodes[ul.index()].parent = Some(l);
+            },
+            |d| {
+                // A sibling loop.
+                let l = li(d);
+                let next = d.nodes[l.index()].next_sibling.unwrap();
+                d.nodes[next.index()].next_sibling = Some(l);
+            },
+            |d| d.nodes[0].data = NodeData::Text("x".into()),
+            |d| {
+                let l = li(d);
+                d.nodes[l.index()].prev_sibling = Some(NodeId(0));
+            },
+        ];
+        for (i, f) in corrupt.iter().enumerate() {
+            let mut d = doc();
+            f(&mut d);
+            assert!(d.validate().is_err(), "corruption {i} went unnoticed");
+        }
     }
 }

@@ -348,6 +348,16 @@ impl Broker {
             match m {
                 BrokerMsg::Page(FromPage::Update { document, url, state, form }) => {
                     let doc = document.or_else(|| pending.take().and_then(|p| p.0));
+                    // Untrusted input: a renderer that sends a broken page is stopped
+                    // before anything walks it.
+                    let against = doc.as_deref().unwrap_or(&self.page.document);
+                    if let Err(e) = check_update(doc.as_deref(), against, &state, &form) {
+                        tracing::warn!(tab = self.tab.0, url = %self.page.url, "renderer sent an invalid page: {e}");
+                        let reason = format!("the renderer sent an invalid page ({e})");
+                        let _ = self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
+                        (self.wake)();
+                        return false;
+                    }
                     pending = Some((doc, url, state, form));
                 }
                 BrokerMsg::Page(FromPage::Pong(seq)) => {
@@ -524,6 +534,28 @@ impl Broker {
     }
 }
 
+/// Checks a renderer's update before the broker uses it: a new document must be a
+/// well-formed tree, and every node the interaction and form state name must exist in
+/// the document the update applies to (`against`).
+fn check_update(
+    document: Option<&oxide_html::Document>,
+    against: &oxide_html::Document,
+    state: &oxide_css::ElementState,
+    form: &oxide_html::FormState,
+) -> Result<(), String> {
+    if let Some(d) = document {
+        d.validate()?;
+    }
+    let n = against.len();
+    let ids = [state.hover, state.active, state.focus, form.focus].into_iter().flatten().chain(form.values.keys().copied());
+    for id in ids {
+        if id.index() >= n {
+            return Err(format!("state names node {} of {n}", id.0));
+        }
+    }
+    Ok(())
+}
+
 /// The fields `js_fetch` needs (the renderer sends them as an IPC `FetchRequest`).
 type JsFetch = FetchRequest;
 
@@ -663,6 +695,19 @@ async fn js_fetch(net: &NetClient, req: JsFetch, top: &Url) -> Result<FetchRespo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_updates_are_checked() {
+        let doc = oxide_html::parse("<p>a</p>");
+        let (state, form) = (oxide_css::ElementState::default(), oxide_html::FormState::default());
+        assert_eq!(check_update(Some(&doc), &doc, &state, &form), Ok(()));
+        let far = oxide_html::NodeId(doc.len() as u32 + 5);
+        let hover = oxide_css::ElementState { hover: Some(far), ..Default::default() };
+        assert!(check_update(None, &doc, &hover, &form).is_err(), "hover names a node that doesn't exist");
+        let mut typed = oxide_html::FormState::default();
+        typed.values.insert(far, "x".into());
+        assert!(check_update(None, &doc, &state, &typed).is_err());
+    }
 
     fn resp(headers: &[(&str, &str)]) -> oxide_net::Response {
         let mut r = oxide_net::Response::synthetic(Url::parse("https://api.example.org/x").unwrap(), "text/plain", Vec::new());
