@@ -213,6 +213,13 @@ impl ApplicationHandler<Wake> for App {
                 changed |= is_frame_event;
                 continue;
             };
+            if let LoadEvent::OpenSelect { tab, nav, node } = ev {
+                if w.shell.page_of(tab).is_some_and(|(n, _)| n == nav) {
+                    w.shell.apply(Action::OpenSelect { tab, node }, Instant::now());
+                    changed = true;
+                }
+                continue;
+            }
             // A copy or cut in the page: onto the clipboard if the user just asked for one.
             if let LoadEvent::Copy { tab, text, .. } = ev {
                 if w.copy_request.is_some_and(|(t, at)| t == tab && at.elapsed() < Duration::from_secs(2)) {
@@ -630,7 +637,18 @@ impl WindowState {
                 }
                 return;
             }
+            Action::SelectOption { tab, node, index } => {
+                self.loader.send(tab, oxide_core::script::HostMsg::SelectOption { node, index });
+                self.shell.select = None;
+                return;
+            }
             Action::PageClick { tab, node, link, new_tab } => {
+                // A click on a `<select>` opens its popup (the page still gets the click).
+                if let Some(n) = node
+                    && self.shell.page_of(tab).is_some_and(|(_, p)| p.document.element(n).is_some_and(|e| &*e.name == "select"))
+                {
+                    self.shell.apply(Action::OpenSelect { tab, node: n }, Instant::now());
+                }
                 // Ctrl/Cmd-click opens the link in a new tab without running page scripts.
                 if new_tab && link.is_some() {
                     Action::Navigate { tab, url: link.unwrap_or_default(), new_tab: true }
@@ -807,6 +825,22 @@ impl WindowState {
                         }
                     }
                 }
+                _ => {}
+            }
+            return;
+        }
+
+        // An open select popup takes the keys.
+        if let Some(pop) = self.shell.select.as_mut() {
+            match &event.logical_key {
+                Key::Named(NamedKey::ArrowDown) => pop.step(1),
+                Key::Named(NamedKey::ArrowUp) => pop.step(-1),
+                Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                    if let Some(a) = pop.choose() {
+                        self.apply(a, event_loop);
+                    }
+                }
+                Key::Named(NamedKey::Escape | NamedKey::Tab) => self.shell.select = None,
                 _ => {}
             }
             return;

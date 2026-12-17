@@ -523,6 +523,10 @@ impl Broker {
                 }
             }
             FromPage::Pong(_) => unreachable!("pongs are handled in run_batch()"),
+            FromPage::OpenSelect(node) => {
+                let _ = self.events.send(LoadEvent::OpenSelect { tab: self.tab, nav: self.nav, node });
+                (self.wake)();
+            }
             FromPage::Copy(text) => {
                 if text.len() <= 16 << 20 {
                     let _ = self.events.send(LoadEvent::Copy { tab: self.tab, nav: self.nav, text });

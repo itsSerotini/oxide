@@ -66,6 +66,18 @@ pub enum Action {
         link: Option<String>,
         new_tab: bool,
     },
+    /// Show the popup of a page's `<select>`.
+    OpenSelect {
+        tab: TabId,
+        node: oxide_html::NodeId,
+    },
+    /// The user picked an option in a select popup (routed to the page by `app.rs`).
+    SelectOption {
+        tab: TabId,
+        node: oxide_html::NodeId,
+        index: usize,
+    },
+    CloseSelect,
     /// The user's answer to an unresponsive page: stop it, or keep waiting. Routed to the
     /// page's broker by `app.rs`.
     PageHang {
@@ -142,6 +154,10 @@ pub struct Shell {
     pub frame_rects: HashMap<TabId, Vec<(TabId, oxide_gfx::Rect)>>,
     /// Text selected with the pointer, per tab or frame.
     pub selections: HashMap<TabId, crate::webview::TextSelection>,
+    /// The open `<select>` popup, if any.
+    pub select: Option<crate::select_popup::SelectPopup>,
+    /// Where each page (tab or frame) was drawn this frame, and its scroll.
+    pub views: HashMap<TabId, (oxide_gfx::Rect, f32)>,
     pub list_scroll: f32,
     pub sidebar_drag: Option<(f32, f32)>,
     pub maximized: bool,
@@ -175,6 +191,8 @@ impl Shell {
             frames: Default::default(),
             frame_rects: HashMap::new(),
             selections: HashMap::new(),
+            select: None,
+            views: HashMap::new(),
             list_scroll: 0.0,
             sidebar_drag: None,
             maximized: false,
@@ -194,6 +212,17 @@ impl Shell {
     }
 
     /// Applies an action; returns a window action for the event loop if one is needed.
+    /// The navigation and page shown in a tab or frame.
+    pub fn page_of(&self, id: TabId) -> Option<(u64, std::sync::Arc<oxide_core::page::Page>)> {
+        if let Some(f) = self.frames.get(id) {
+            return f.page().map(|p| (f.nav, p.clone()));
+        }
+        match &self.browser.tab(id)?.load {
+            oxide_core::LoadState::Loaded(p) => Some((self.browser.tab(id)?.nav, p.clone())),
+            _ => None,
+        }
+    }
+
     pub fn apply(&mut self, action: Action, now: Instant) -> Option<WindowAction> {
         let active = self.browser.workspace().active;
         match action {
@@ -239,7 +268,12 @@ impl Shell {
             | Action::PageGeometry { .. }
             | Action::PageScroll { .. }
             | Action::ClearData(_)
+            | Action::SelectOption { .. }
             | Action::DevTools(_) => {}
+            Action::OpenSelect { tab, node } => {
+                self.select = self.page_of(tab).and_then(|(_, p)| crate::select_popup::open(&p, tab, node));
+            }
+            Action::CloseSelect => self.select = None,
             Action::Navigate { tab, url, new_tab } => {
                 if new_tab {
                     self.browser.open_tab(&url);

@@ -457,7 +457,12 @@
       }
       O.setAttr(this.__id, 'value', String(v));
     }
-    get selectedIndex() { return this.querySelectorAll('option').findIndex((o) => o.hasAttribute('selected')); }
+    get selectedIndex() {
+      const opts = this.querySelectorAll('option');
+      const i = opts.findIndex((o) => o.hasAttribute('selected'));
+      // A single-choice select shows its first option when none is marked.
+      return i < 0 && opts.length && !this.hasAttribute('multiple') ? 0 : i;
+    }
     set selectedIndex(i) { this.querySelectorAll('option').forEach((o, j) => o.toggleAttribute('selected', j === i)); }
     get checked() { return this.hasAttribute('checked'); }
     set checked(v) { this.toggleAttribute('checked', !!v); }
@@ -1904,6 +1909,29 @@
     ev.charCode = type === 'keypress' && key.length === 1 ? key.charCodeAt(0) : 0;
     return dispatch(el, ev);
   };
+  // The user picked option `index` of a select (from its popup, or with Up/Down):
+  // it becomes the selected one, with `input` and `change` if that changed anything.
+  global.__oxide_selectOption = (id, index) => {
+    const sel = wrap(id);
+    if (!sel || sel.tagName !== 'SELECT' || sel.hasAttribute('disabled')) return;
+    const opts = sel.querySelectorAll('option');
+    const o = opts[index];
+    if (!o || o.hasAttribute('disabled') || (o.parentElement && o.parentElement.tagName === 'OPTGROUP' && o.parentElement.hasAttribute('disabled'))) return;
+    if (sel.selectedIndex === index && o.hasAttribute('selected')) return;
+    opts.forEach((x, j) => x.toggleAttribute('selected', j === index));
+    dispatch(sel, trusted(new Event('input', { bubbles: true, composed: true })));
+    dispatch(sel, trusted(new Event('change', { bubbles: true })));
+  };
+  // Up/Down on a focused select: the previous or next enabled option.
+  global.__oxide_selectStep = (id, dir) => {
+    const sel = wrap(id);
+    if (!sel || sel.tagName !== 'SELECT') return;
+    const opts = sel.querySelectorAll('option');
+    for (let i = sel.selectedIndex + dir; i >= 0 && i < opts.length; i += dir) {
+      if (!opts[i].hasAttribute('disabled')) { __oxide_selectOption(id, i); return; }
+    }
+  };
+
   // `copy` / `cut` at the focused element: listeners can cancel it or replace the
   // data (`clipboardData.setData`). Returns the text to put on the clipboard, or null.
   global.__oxide_clipboard = (kind, id, text) => {

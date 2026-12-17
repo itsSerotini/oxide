@@ -239,13 +239,13 @@ impl<'a> Builder<'a> {
                 Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: rows.min(1000) }
             }
             "select" => {
-                let first = self
-                    .doc
-                    .descendants(n)
-                    .find(|&c| self.doc.element(c).is_some_and(|o| &*o.name == "option"))
-                    .map(|o| self.doc.text_content(o).trim().to_string())
-                    .unwrap_or_default();
-                Replaced::Control { text: first, placeholder: false, width: 0.0, rows: 0 }
+                // The selected option (or the first), with a marker that it opens.
+                let options: Vec<NodeId> =
+                    self.doc.descendants(n).filter(|&c| self.doc.element(c).is_some_and(|o| &*o.name == "option")).collect();
+                let shown =
+                    options.iter().find(|&&o| self.doc.element(o).is_some_and(|e| e.attr("selected").is_some())).or(options.first());
+                let label = shown.map(|&o| self.doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                Replaced::Control { text: format!("{label}  \u{25BE}"), placeholder: false, width: 0.0, rows: 0 }
             }
             _ => return None,
         })

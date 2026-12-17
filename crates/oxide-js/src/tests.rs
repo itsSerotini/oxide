@@ -832,3 +832,26 @@ fn paste_fires_an_event_then_inserts() {
     assert_eq!(r.eval("document.getElementById('t').value").unwrap(), "one\ntwo", "a cancelled paste inserts nothing");
     assert_eq!(r.eval("log.join()").unwrap(), "paste:x\r\ny,insertFromPaste,paste:one\r\ntwo,insertFromPaste,paste:blocked");
 }
+
+#[test]
+fn selects_change_by_popup_choice_and_arrow_keys() {
+    let mut r = rt("<body><select id=s><option>a<option disabled>b<option value=cv>c</select></body>");
+    r.run_script(
+        None,
+        "window.log = []; const s = document.getElementById('s'); s.addEventListener('change', () => log.push(s.value));",
+        "t",
+    );
+    let s = find(&r, "s");
+    assert_eq!(r.eval("s.selectedIndex").unwrap(), "0", "the first option is shown when none is selected");
+    r.select_option(s, 2);
+    r.select_option(s, 2); // no change, no event
+    r.select_option(s, 1); // disabled: ignored
+    assert_eq!(r.eval("s.value + ':' + s.selectedIndex").unwrap(), "cv:2");
+    r.dispatch_click(s);
+    r.key_down(&key("ArrowUp"));
+    assert_eq!(r.eval("s.selectedIndex").unwrap(), "0", "Up skips the disabled option");
+    r.take_requests();
+    r.key_down(&key(" "));
+    assert_eq!(r.take_requests(), vec![HostRequest::OpenSelect(s)], "Space asks the browser for the popup");
+    assert_eq!(r.eval("log.join()").unwrap(), "cv,a");
+}

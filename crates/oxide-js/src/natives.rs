@@ -35,6 +35,8 @@ pub enum HostRequest {
     LoadModule { url: String },
     /// Put text on the clipboard (the user copied or cut a selection).
     Copy(String),
+    /// Show the option popup of this `<select>` (opened from the keyboard).
+    OpenSelect(NodeId),
     /// `postMessage` to another window: the browser routes it and checks the origin.
     PostMessage { target: MessageTarget, data: String, target_origin: String },
     /// `scrollTo` / `scrollIntoView`: scroll the page so its top-left is at this page

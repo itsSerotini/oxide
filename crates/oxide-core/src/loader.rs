@@ -82,6 +82,12 @@ pub enum LoadEvent {
         nav: u64,
         text: String,
     },
+    /// The page asks to show a `<select>`'s popup (the user opened it from the keyboard).
+    OpenSelect {
+        tab: TabId,
+        nav: u64,
+        node: oxide_html::NodeId,
+    },
     /// The page posted a message to another window; [`crate::frames::FrameTree::route_message`]
     /// delivers it.
     PostMessage {

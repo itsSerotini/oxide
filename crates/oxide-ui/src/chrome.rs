@@ -32,6 +32,8 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     ui.set_layer(LAYER_BASE);
 
     // Viewport frame(s), with DevTools docked underneath when open.
+    // Pages record where they're drawn as they paint (select popups anchor to them).
+    shell.views.clear();
     let area = Rect::new(sidebar_w, top_h, w - sidebar_w - inset, h - top_h - inset);
     crate::devtools::begin_frame(shell);
     let dock_t = ui.animate(id("devtools"), if shell.devtools.open { 1.0 } else { 0.0 }, tk.motion.base);
@@ -49,6 +51,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     }
 
     ui.set_layer(LAYER_OVERLAY);
+    crate::select_popup::draw(ui, shell, w, h, actions);
     palette(ui, shell, w, h, actions);
     crate::clear_data::draw(ui, shell, w, h, actions);
     ui.set_layer(LAYER_BASE);

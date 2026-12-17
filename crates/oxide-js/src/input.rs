@@ -252,6 +252,16 @@ impl Runtime {
         }
         let Some(f) = focus else { return };
         let (tag, ty) = with(|st| tag_and_type(&st.doc, f));
+        if tag == "select" {
+            match k.key.as_str() {
+                "ArrowDown" | "ArrowUp" if k.mods.alt => with(|st| st.requests.push(crate::HostRequest::OpenSelect(f))),
+                "ArrowDown" => self.call_global("__oxide_selectStep", &[id(Some(f)), JsValue::from(1)]),
+                "ArrowUp" => self.call_global("__oxide_selectStep", &[id(Some(f)), JsValue::from(-1)]),
+                " " | "Enter" | "F4" => with(|st| st.requests.push(crate::HostRequest::OpenSelect(f))),
+                _ => {}
+            }
+            return;
+        }
         let activates = match k.key.as_str() {
             "Enter" => {
                 tag == "a"
@@ -306,6 +316,11 @@ impl Runtime {
             chars.splice(a..b, ins.iter().copied());
             Some((kind, Some(text.to_string()), a + ins.len()))
         });
+    }
+
+    /// The user picked option `index` (among all its `<option>`s) of a `<select>`.
+    pub fn select_option(&mut self, node: NodeId, index: usize) {
+        self.call_global("__oxide_selectOption", &[id(Some(node)), JsValue::from(index as f64)]);
     }
 
     /// Puts the caret in the focused text field `node` (a click there). With `extend`

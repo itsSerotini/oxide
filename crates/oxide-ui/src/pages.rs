@@ -20,7 +20,11 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     // Smooth, clamped page scrolling.
     let content_h = shell.page_height.get(&tab.id).copied().unwrap_or(frame.h);
     let max_scroll = (content_h - frame.h).max(0.0);
-    let mut wheel = if ui.input.mouse.is_some_and(|m| frame.contains(m)) && !shell.palette.open { ui.input.scroll } else { 0.0 };
+    let mut wheel = if ui.input.mouse.is_some_and(|m| frame.contains(m)) && !shell.palette.open && shell.select.is_none() {
+        ui.input.scroll
+    } else {
+        0.0
+    };
     // Frames under the pointer take the wheel first (as drawn last frame), then scroll
     // containers (as laid out last frame).
     if wheel != 0.0
@@ -566,6 +570,7 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
             let offsets = &shell.element_scroll;
             let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(tab.id, n)).copied()).unwrap_or(0.0);
             let mut embeds = Vec::new();
+            shell.views.insert(tab.id, (frame, scroll));
             let selection = shell.selections.entry(tab.id).or_default();
             let height = crate::webview::paint(ui, tab.id, page, &list, frame, scroll, &off, actions, &mut embeds, selection);
             let mut rects = Vec::new();
@@ -618,6 +623,7 @@ fn frames(
                         let offsets = &shell.element_scroll;
                         let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(id, n)).copied()).unwrap_or(0.0);
                         let mut inner = Vec::new();
+                        shell.views.insert(id, (e.rect, scroll));
                         let selection = shell.selections.entry(id).or_default();
                         let h = crate::webview::paint(ui, id, &page, &list, e.rect, scroll, &off, actions, &mut inner, selection);
                         shell.page_height.insert(id, h);

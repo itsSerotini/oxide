@@ -17,6 +17,7 @@ pub mod icons;
 pub mod motion;
 pub mod pages;
 pub mod palette;
+pub mod select_popup;
 pub mod shell;
 pub mod tokens;
 pub mod ui;

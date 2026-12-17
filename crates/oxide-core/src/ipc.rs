@@ -38,6 +38,11 @@ pub enum HostMsg {
     Text(String),
     /// Clipboard text the user pasted (Ctrl+V): a `paste` event, then an insertion.
     Paste(String),
+    /// The user picked option `index` (among all its options) in a `<select>`'s popup.
+    SelectOption {
+        node: NodeId,
+        index: usize,
+    },
     /// A click (or drag, with `extend`) in the focused text field put the caret here.
     Caret {
         node: NodeId,
@@ -169,6 +174,8 @@ pub enum FromPage {
     EvalResult(Result<String, String>),
     /// The user copied or cut text in the page: put it on the clipboard.
     Copy(String),
+    /// Show the option popup of this `<select>` (opened from the keyboard).
+    OpenSelect(NodeId),
     /// `postMessage` to another window: routed (and origin-checked) by the browser.
     PostMessage {
         target: oxide_js::MessageTarget,

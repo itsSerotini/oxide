@@ -150,6 +150,11 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::Key { down: false, key } => rt.key_up(&key),
         HostMsg::Text(t) => rt.insert_text(&t),
         HostMsg::Paste(t) => rt.paste(&t),
+        HostMsg::SelectOption { node, index } => {
+            if known(&node) {
+                rt.select_option(node, index);
+            }
+        }
         HostMsg::Caret { node, caret, extend } => {
             if known(&node) {
                 rt.set_caret(node, caret, extend);
@@ -189,6 +194,7 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
             HostRequest::LoadScript { node, url } => FromPage::LoadScript { node, url },
             HostRequest::LoadModule { url } => FromPage::LoadModule { url },
             HostRequest::Copy(text) => FromPage::Copy(text),
+            HostRequest::OpenSelect(node) => FromPage::OpenSelect(node),
             HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
             HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
         });
