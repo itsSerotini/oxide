@@ -262,6 +262,20 @@ pub struct ComputedStyle {
     pub align_items: Alignment,
     pub align_self: Alignment,
     pub align_content: Alignment,
+    pub justify_items: Alignment,
+    pub justify_self: Alignment,
+    // Grid containers and items.
+    pub grid_template_columns: Arc<[crate::grid::TrackEntry]>,
+    pub grid_template_rows: Arc<[crate::grid::TrackEntry]>,
+    pub grid_template_areas: Option<Arc<crate::grid::GridAreas>>,
+    pub grid_auto_columns: Arc<[crate::grid::Track]>,
+    pub grid_auto_rows: Arc<[crate::grid::Track]>,
+    /// `grid-auto-flow: column` (else row).
+    pub grid_auto_flow_column: bool,
+    pub grid_row_start: crate::grid::GridLine,
+    pub grid_row_end: crate::grid::GridLine,
+    pub grid_column_start: crate::grid::GridLine,
+    pub grid_column_end: crate::grid::GridLine,
     pub row_gap: LP,
     pub column_gap: LP,
 
@@ -342,6 +356,18 @@ impl ComputedStyle {
             align_items: Alignment::Normal,
             align_self: Alignment::Auto,
             align_content: Alignment::Normal,
+            justify_items: Alignment::Normal,
+            justify_self: Alignment::Auto,
+            grid_template_columns: Arc::from([]),
+            grid_template_rows: Arc::from([]),
+            grid_template_areas: None,
+            grid_auto_columns: Arc::from([crate::grid::Track::AUTO]),
+            grid_auto_rows: Arc::from([crate::grid::Track::AUTO]),
+            grid_auto_flow_column: false,
+            grid_row_start: crate::grid::GridLine::Auto,
+            grid_row_end: crate::grid::GridLine::Auto,
+            grid_column_start: crate::grid::GridLine::Auto,
+            grid_column_end: crate::grid::GridLine::Auto,
             row_gap: LP::ZERO,
             column_gap: LP::ZERO,
             custom: Arc::new(HashMap::new()),
@@ -428,7 +454,11 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "outline-color" => outline_color, "outline-offset" => outline_offset, "cursor" => cursor,
         "flex-direction" => flex_direction, "flex-wrap" => flex_wrap, "flex-grow" => flex_grow, "flex-shrink" => flex_shrink,
         "flex-basis" => flex_basis, "order" => order, "justify-content" => justify_content, "align-items" => align_items,
-        "align-self" => align_self, "align-content" => align_content, "row-gap" => row_gap, "column-gap" => column_gap, "content" => content,
+        "align-self" => align_self, "align-content" => align_content, "justify-items" => justify_items, "justify-self" => justify_self,
+        "grid-template-columns" => grid_template_columns, "grid-template-rows" => grid_template_rows,
+        "grid-template-areas" => grid_template_areas, "grid-auto-columns" => grid_auto_columns, "grid-auto-rows" => grid_auto_rows,
+        "grid-auto-flow" => grid_auto_flow_column, "grid-row-start" => grid_row_start, "grid-row-end" => grid_row_end,
+        "grid-column-start" => grid_column_start, "grid-column-end" => grid_column_end, "row-gap" => row_gap, "column-gap" => column_gap, "content" => content,
     )
 }
 
@@ -484,6 +514,12 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "border-color" => &["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
         "overflow" => &["overflow-x", "overflow-y"],
         "gap" | "grid-gap" => &["row-gap", "column-gap"],
+        "grid-row-gap" => &["row-gap"],
+        "grid-column-gap" => &["column-gap"],
+        "grid-row" => &["grid-row-start", "grid-row-end"],
+        "grid-column" => &["grid-column-start", "grid-column-end"],
+        "grid-area" => &["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"],
+        "place-self" => &["align-self", "justify-self"],
         "flex-flow" => &["flex-direction", "flex-wrap"],
         "list-style" => &["list-style-type", "list-style-position"],
         "text-decoration" => &["text-decoration-line", "text-decoration-color"],
@@ -491,7 +527,7 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "mask" => &["mask-image", "mask-position", "mask-size", "mask-repeat"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
         "font" => &["font-style", "font-weight", "font-size", "line-height", "font-family"],
-        "place-items" => &["align-items"],
+        "place-items" => &["align-items", "justify-items"],
         "place-content" => &["align-content", "justify-content"],
         "margin-block" => &["margin-top", "margin-bottom"],
         "margin-inline" => &["margin-left", "margin-right"],
@@ -521,7 +557,37 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             };
             vec![(longhands[0].into(), a), (longhands[1].into(), b)]
         }
-        "place-items" => vec![("align-items".into(), sig.first().map(|a| pair(a))?)],
+        "place-items" | "place-self" => {
+            let a = pair(sig.first()?);
+            let b = sig.get(1).map_or_else(|| a.clone(), |b| pair(b));
+            vec![(longhands[0].into(), a), (longhands[1].into(), b)]
+        }
+        "grid-row-gap" | "grid-column-gap" => vec![(longhands[0].into(), v.to_vec())],
+        "grid-row" | "grid-column" | "grid-area" => {
+            // Slash-separated; a missing end repeats a named start, else is `auto`.
+            let parts = crate::grid::slash_parts(v);
+            let mut out: Vec<(String, Vec<CV>)> = Vec::new();
+            for (i, lh) in longhands.iter().enumerate() {
+                let value: Vec<CV> = match parts.get(i) {
+                    Some(p) if !p.is_empty() => p.iter().map(|c| (*c).clone()).collect(),
+                    _ => {
+                        // The value this one mirrors: start for ends; row-start for column-start.
+                        let src = if longhands.len() == 4 && i == 1 { 0 } else { i.saturating_sub(longhands.len() / 2) };
+                        match out.get(src).map(|(_, v)| v).filter(|_| src < i) {
+                            Some(p)
+                                if p.len() == 1
+                                    && p[0].ident().is_some_and(|k| !k.eq_ignore_ascii_case("auto") && !k.eq_ignore_ascii_case("span")) =>
+                            {
+                                vec![p[0].clone()]
+                            }
+                            _ => vec![CV::Token(Token::Ident("auto".into()))],
+                        }
+                    }
+                };
+                out.push((lh.to_string(), value));
+            }
+            out
+        }
         "flex-flow" => {
             let mut out = Vec::new();
             for c in sig {
@@ -1065,6 +1131,25 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "align-items" => set!(s.align_items, alignment(v)),
         "align-self" => set!(s.align_self, alignment(v)),
         "align-content" => set!(s.align_content, alignment(v)),
+        "justify-items" => set!(s.justify_items, alignment(v)),
+        "justify-self" => set!(s.justify_self, alignment(v)),
+        "grid-template-columns" => set!(s.grid_template_columns, crate::grid::track_list(v, ctx)),
+        "grid-template-rows" => set!(s.grid_template_rows, crate::grid::track_list(v, ctx)),
+        "grid-template-areas" => set!(s.grid_template_areas, crate::grid::template_areas(v)),
+        "grid-auto-columns" => set!(s.grid_auto_columns, crate::grid::auto_tracks(v, ctx)),
+        "grid-auto-rows" => set!(s.grid_auto_rows, crate::grid::auto_tracks(v, ctx)),
+        "grid-auto-flow" => set!(
+            s.grid_auto_flow_column,
+            significant(v)
+                .map(|c| c.ident().map(str::to_ascii_lowercase))
+                .collect::<Option<Vec<_>>>()
+                .filter(|k| !k.is_empty() && k.iter().all(|k| matches!(k.as_str(), "row" | "column" | "dense")))
+                .map(|k| k.iter().any(|k| k == "column"))
+        ),
+        "grid-row-start" => set!(s.grid_row_start, crate::grid::grid_line(&significant(v).collect::<Vec<_>>())),
+        "grid-row-end" => set!(s.grid_row_end, crate::grid::grid_line(&significant(v).collect::<Vec<_>>())),
+        "grid-column-start" => set!(s.grid_column_start, crate::grid::grid_line(&significant(v).collect::<Vec<_>>())),
+        "grid-column-end" => set!(s.grid_column_end, crate::grid::grid_line(&significant(v).collect::<Vec<_>>())),
         "row-gap" => set!(s.row_gap, if keyword(v).as_deref() == Some("normal") { Some(LP::ZERO) } else { lp(v) }),
         "column-gap" => set!(s.column_gap, if keyword(v).as_deref() == Some("normal") { Some(LP::ZERO) } else { lp(v) }),
         "content" => {
@@ -2209,6 +2294,26 @@ mod tests {
     fn invalid_background_shorthand_is_ignored() {
         let (d, s) = styles("<div id=a>x</div>", "#a { background: #f00 } #a { background: frobnicate(1) #00f }");
         assert_eq!(by_id(&d, &s, "a").background(), Rgba::rgb(0xff0000));
+    }
+
+    #[test]
+    fn grid_shorthands_expand() {
+        use crate::grid::GridLine;
+        let doc = oxide_html::parse(
+            "<div id=a style='grid-area: main; place-items: center end'></div><div id=b style='grid-row: 2 / span 3; grid-column: 1'></div>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let get = |id: &str| {
+            let n = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap();
+            styles.get(n).unwrap().clone()
+        };
+        let a = get("a");
+        let main = GridLine::Name("main".into());
+        assert_eq!([&a.grid_row_start, &a.grid_column_start, &a.grid_row_end, &a.grid_column_end], [&main, &main, &main, &main]);
+        assert_eq!((a.align_items, a.justify_items), (Alignment::Center, Alignment::End));
+        let b = get("b");
+        assert_eq!((b.grid_row_start.clone(), b.grid_row_end.clone()), (GridLine::Line(2), GridLine::Span(3)));
+        assert_eq!((b.grid_column_start.clone(), b.grid_column_end.clone()), (GridLine::Line(1), GridLine::Auto));
     }
 
     #[test]

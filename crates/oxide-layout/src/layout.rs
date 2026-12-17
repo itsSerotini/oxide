@@ -20,6 +20,8 @@ use crate::boxes::{self, BoxKind, InlineItem, LayoutBox, Replaced};
 use crate::display::{self, Background, BgImage, BorderPaint, DisplayList, Fragment, Hit, Item};
 use crate::text::{FontSpec, TextMeasurer};
 
+mod grid;
+
 #[derive(Debug, Clone, Default)]
 pub struct LayoutStats {
     pub boxes: usize,
@@ -512,6 +514,7 @@ impl<'t> Ctx<'t, '_> {
                 frag.baseline = base;
                 h
             }
+            BoxKind::Flex if grid::is_grid(b) => self.grid(b, content_w, spec_h, off, &mut frag),
             BoxKind::Flex => self.flex(b, content_w, spec_h, off, &mut frag),
             BoxKind::Table => {
                 let (w, h) = self.table(b, cb_w, content_w, forced_w.is_some() || s.width.lp().is_some(), off, &mut frag);
@@ -1772,6 +1775,20 @@ impl<'t> Ctx<'t, '_> {
                     }
                     (mn, mx)
                 }
+                BoxKind::Flex if grid::is_grid(b) => {
+                    // Approximation: as many columns as the template has (one if none),
+                    // each as wide as the widest item.
+                    let k = grid::explicit_columns(s).max(1);
+                    let (mut mn, mut mx) = (0.0f32, 0.0f32);
+                    for c in b.children.iter().filter(|c| !c.is_out_of_flow()) {
+                        let (cmn, cmx) = self.intrinsic(c);
+                        let m = margins(&c.style, 0.0);
+                        mn = mn.max(cmn + m.l + m.r);
+                        mx = mx.max(cmx + m.l + m.r);
+                    }
+                    let gaps = s.column_gap.px * (k - 1) as f32;
+                    (mn * k as f32 + gaps, mx * k as f32 + gaps)
+                }
                 BoxKind::Flex => {
                     let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
                     let gap = s.column_gap.px;
@@ -1920,6 +1937,54 @@ mod tests {
             _ => None,
         });
         assert_eq!(grad.map(|(r, rad)| (r.w, rad)), Some((200.0, [1.0, 2.0, 3.0, 4.0])));
+    }
+
+    fn boxes_by_id(doc: &oxide_html::Document, d: &DisplayList) -> HashMap<String, Rect> {
+        let mut out = HashMap::new();
+        for (r, n) in &d.hits {
+            if let Some(id) = doc.element(*n).and_then(|e| e.id.as_deref()) {
+                out.entry(id.to_string()).or_insert(*r);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn grid_template_areas_and_fr_tracks() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div style='display:grid; grid-template-columns: 100px 1fr; grid-template-rows: 30px auto 20px;\
+             grid-template-areas: \"head head\" \"nav main\" \"foot foot\"; gap: 10px'>\
+             <div id=h style='grid-area: head'></div><div id=n style='grid-area: nav'></div>\
+             <div id=m style='grid-area: main; height: 50px'></div><div id=f style='grid-area: foot'></div></div></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 410.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let b = boxes_by_id(&doc, &d);
+        let r = |id: &str| (b[id].x, b[id].y, b[id].w, b[id].h);
+        assert_eq!(r("h"), (0.0, 0.0, 410.0, 30.0), "head spans both columns");
+        assert_eq!(r("n"), (0.0, 40.0, 100.0, 50.0), "nav stretches to the row main sets");
+        assert_eq!(r("m"), (110.0, 40.0, 300.0, 50.0), "1fr takes the rest");
+        assert_eq!(r("f"), (0.0, 100.0, 410.0, 20.0));
+    }
+
+    #[test]
+    fn grid_auto_placement_with_auto_fill_and_spans() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div style='display:grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); grid-auto-rows: 40px'>\
+             <div id=a></div><div id=b style='grid-column: span 2'></div><div id=c></div><div id=d></div>\
+             <div id=e style='grid-column: -2; grid-row: 1'></div></div></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 350.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let b = boxes_by_id(&doc, &d);
+        let at = |id: &str| (b[id].x.round(), b[id].y, b[id].w.round());
+        // Three 116.67px columns fit in 350px; `e` takes the last column of row 1 first.
+        assert_eq!(at("e"), (233.0, 0.0, 117.0));
+        assert_eq!(at("a"), (0.0, 0.0, 117.0));
+        assert_eq!(at("b"), (0.0, 40.0, 233.0), "the 2-column item doesn't fit in row 1's gap");
+        // Sparse placement never goes back: the hole left in row 1 stays empty.
+        assert_eq!(at("c"), (233.0, 40.0, 117.0));
+        assert_eq!(at("d"), (0.0, 80.0, 117.0), "an implicit third row");
     }
 
     #[test]

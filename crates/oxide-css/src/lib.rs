@@ -9,6 +9,7 @@
 //!   origin/importance ordering, inheritance, custom properties, computed values.
 
 pub mod dependence;
+pub mod grid;
 pub mod media;
 pub mod paint;
 pub mod parser;
