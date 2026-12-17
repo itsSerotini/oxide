@@ -320,8 +320,36 @@ impl NetClient {
         loop {
             let top = req.top_level.clone().unwrap_or_else(|| url.clone());
             let key = cache_key(&url);
+            // The request's headers, built before the cache lookup so `Vary` can see them.
+            let mut outgoing = http::HeaderMap::new();
+            outgoing.insert(header::USER_AGENT, http::HeaderValue::from_static(USER_AGENT));
+            outgoing.insert(header::ACCEPT, http::HeaderValue::from_static(req.destination.accept()));
+            outgoing.insert(header::ACCEPT_LANGUAGE, http::HeaderValue::from_static("en-US,en;q=0.9"));
+            outgoing.insert(header::ACCEPT_ENCODING, http::HeaderValue::from_static("gzip, deflate, br"));
+            for (k, v) in &extra {
+                let Ok(value) = http::HeaderValue::from_str(v) else { continue };
+                if k.eq_ignore_ascii_case("accept") {
+                    // A page-set Accept replaces the destination default.
+                    outgoing.insert(header::ACCEPT, value);
+                } else if !forbidden_header(k)
+                    && let Ok(name) = http::HeaderName::from_bytes(k.as_bytes())
+                {
+                    outgoing.append(name, value);
+                }
+            }
+            for (k, v) in &req.browser_headers {
+                if let (Ok(name), Ok(value)) = (http::HeaderName::from_bytes(k.as_bytes()), http::HeaderValue::from_str(v)) {
+                    outgoing.append(name, value);
+                }
+            }
+            if req.credentials
+                && let Some(c) = self.inner.cookies.lock().header_for(&url, &top)
+                && let Ok(value) = http::HeaderValue::from_str(&c)
+            {
+                outgoing.insert(header::COOKIE, value);
+            }
             // Only GET is cached; other methods always hit the network.
-            let cached = if method == Method::GET { self.inner.cache.lock().get(&key) } else { None };
+            let cached = if method == Method::GET { self.inner.cache.lock().get_for(&key, &outgoing) } else { None };
             if let Some(c) = &cached
                 && c.is_fresh(Instant::now())
             {
@@ -338,30 +366,9 @@ impl NetClient {
                 });
             }
 
-            let mut builder = http::Request::builder()
-                .method(method.clone())
-                .uri(url.as_str())
-                .header(header::USER_AGENT, USER_AGENT)
-                .header(header::ACCEPT, req.destination.accept())
-                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-                .header(header::ACCEPT_ENCODING, "gzip, deflate, br");
-            for (k, v) in &extra {
-                if !forbidden_header(k) && !k.eq_ignore_ascii_case("accept") {
-                    builder = builder.header(k.as_str(), v.as_str());
-                } else if k.eq_ignore_ascii_case("accept") {
-                    // A page-set Accept replaces the destination default.
-                    if let Some(h) = builder.headers_mut() {
-                        h.insert(header::ACCEPT, http::HeaderValue::from_str(v).unwrap_or(http::HeaderValue::from_static("*/*")));
-                    }
-                }
-            }
-            for (k, v) in &req.browser_headers {
-                builder = builder.header(k.as_str(), v.as_str());
-            }
-            if req.credentials
-                && let Some(c) = self.inner.cookies.lock().header_for(&url, &top)
-            {
-                builder = builder.header(header::COOKIE, c);
+            let mut builder = http::Request::builder().method(method.clone()).uri(url.as_str());
+            if let Some(h) = builder.headers_mut() {
+                *h = outgoing.clone();
             }
             if let Some(c) = cached.as_ref().filter(|c| c.has_validators()) {
                 if let Some(etag) = &c.etag {
@@ -450,7 +457,7 @@ impl NetClient {
                 parts.headers.remove(header::CONTENT_LENGTH);
             }
             if method == Method::GET {
-                self.inner.cache.lock().store(&key, parts.status.as_u16(), &parts.headers, &body);
+                self.inner.cache.lock().store_for(&key, parts.status.as_u16(), &parts.headers, &body, &outgoing);
             }
             tracing::debug!(
                 status = %parts.status,

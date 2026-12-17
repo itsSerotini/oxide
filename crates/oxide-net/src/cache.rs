@@ -3,6 +3,8 @@
 //! Stores successful GET responses unless `no-store`; serves them while fresh per
 //! `max-age`; revalidates stale or `no-cache` entries with `If-None-Match` /
 //! `If-Modified-Since`. Evicts least-recently-used entries past a byte budget.
+//! Honours `Vary`: an entry remembers the request headers it names and only answers a
+//! request that matches them (one variant per URL; `Vary: *` is never stored).
 //! A disk tier ([`DiskCache`], SQLite) keyed the same way keeps entries across restarts.
 
 use std::collections::HashMap;
@@ -32,6 +34,12 @@ const MIGRATIONS: &[Migration] = &[
      );
      CREATE INDEX IF NOT EXISTS entries_lru ON entries(last_used);",
     ),
+    // v2: `Vary` support. Responses stored before it ignored `Vary`, so any of them that
+    // vary may belong to another request: drop those.
+    Migration::Sql(
+        "ALTER TABLE entries ADD COLUMN vary TEXT;
+         DELETE FROM entries WHERE (char(10) || headers) LIKE '%' || char(10) || 'vary: %';",
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -44,6 +52,9 @@ pub struct CacheEntry {
     pub no_cache: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// The request headers the response's `Vary` names, as they were when it was stored
+    /// (`None` for a header the request didn't have). Empty: the response doesn't vary.
+    pub vary: Vec<(String, Option<String>)>,
     last_used: u64,
 }
 
@@ -110,14 +121,28 @@ impl HttpCache {
         Self { disk, ..Self::new(budget) }
     }
 
+    /// [`HttpCache::get_for`] a request with no headers.
     pub fn get(&mut self, url: &str) -> Option<CacheEntry> {
+        self.get_for(url, &HeaderMap::new())
+    }
+
+    /// The stored response for `url`, if its `Vary` headers match `request`'s. Only one
+    /// variant is kept per URL: a mismatch is a miss, and storing the new response
+    /// replaces the old one.
+    pub fn get_for(&mut self, url: &str, request: &HeaderMap) -> Option<CacheEntry> {
         self.clock += 1;
         let clock = self.clock;
         if let Some(e) = self.entries.get_mut(url) {
+            if !vary_matches(&e.vary, request) {
+                return None;
+            }
             e.last_used = clock;
             return Some(e.clone());
         }
         let mut e = self.disk.as_ref()?.get(url)?;
+        if !vary_matches(&e.vary, request) {
+            return None;
+        }
         e.last_used = clock;
         // Promote to memory (without writing back to disk).
         self.bytes += e.body.len();
@@ -128,9 +153,16 @@ impl HttpCache {
 
     /// Stores a response if its headers allow it. Returns whether it was stored.
     pub fn store(&mut self, url: &str, status: u16, headers: &HeaderMap, body: &Bytes) -> bool {
+        self.store_for(url, status, headers, body, &HeaderMap::new())
+    }
+
+    /// Stores the response to `request` if its headers allow it, recording the request
+    /// headers its `Vary` names. `Vary: *` is never stored.
+    pub fn store_for(&mut self, url: &str, status: u16, headers: &HeaderMap, body: &Bytes, request: &HeaderMap) -> bool {
         if status != 200 {
             return false;
         }
+        let Some(vary) = vary_snapshot(headers, request) else { return false };
         let cc =
             headers.get_all(http::header::CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok()).fold(CacheControl::default(), |acc, v| {
                 let c = CacheControl::parse(v);
@@ -159,6 +191,7 @@ impl HttpCache {
             no_cache: cc.no_cache,
             etag,
             last_modified,
+            vary,
             last_used: self.clock,
         };
         if let Some(d) = &self.disk {
@@ -215,6 +248,60 @@ impl HttpCache {
     }
 }
 
+/// The request headers a response's `Vary` names, with their values in `request`.
+/// `None` for `Vary: *` (never reusable, so never stored). Names are lower-case and
+/// sorted so equal sets compare equal.
+fn vary_snapshot(response: &HeaderMap, request: &HeaderMap) -> Option<Vec<(String, Option<String>)>> {
+    let mut names: Vec<String> = response
+        .get_all(http::header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.iter().any(|n| n == "*") {
+        return None;
+    }
+    names.sort();
+    names.dedup();
+    Some(names.into_iter().map(|n| (n.clone(), request_value(request, &n))).collect())
+}
+
+/// A request header's value as one string (repeated headers joined by `, `).
+fn request_value(request: &HeaderMap, name: &str) -> Option<String> {
+    let values: Vec<&str> = request.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// Whether a stored response may answer `request` (RFC 9111 §4.1). Values are compared
+/// exactly; that only ever costs a miss.
+fn vary_matches(vary: &[(String, Option<String>)], request: &HeaderMap) -> bool {
+    vary.iter().all(|(name, value)| request_value(request, name) == *value)
+}
+
+/// One line per header: `name` alone when the request lacked it, else `name\x1fvalue`.
+/// Header values can contain neither `\n` nor `\x1f`.
+fn encode_vary(vary: &[(String, Option<String>)]) -> String {
+    vary.iter()
+        .map(|(n, v)| match v {
+            Some(v) => format!("{n}\x1f{v}"),
+            None => n.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn decode_vary(s: &str) -> Vec<(String, Option<String>)> {
+    s.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| match l.split_once('\x1f') {
+            Some((n, v)) => (n.to_string(), Some(v.to_string())),
+            None => (l.to_string(), None),
+        })
+        .collect()
+}
+
 /// Milliseconds since the Unix epoch (wall clock, for persisted timestamps).
 pub(crate) fn unix_ms(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
@@ -243,7 +330,7 @@ impl DiskCache {
         let row = self
             .conn
             .query_row(
-                "SELECT status, headers, body, stored_at, max_age, no_cache, etag, last_modified FROM entries WHERE key = ?1",
+                "SELECT status, headers, body, stored_at, max_age, no_cache, etag, last_modified, vary FROM entries WHERE key = ?1",
                 [key],
                 |r| {
                     Ok((
@@ -255,11 +342,12 @@ impl DiskCache {
                         r.get::<_, bool>(5)?,
                         r.get::<_, Option<String>>(6)?,
                         r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
                     ))
                 },
             )
             .ok()?;
-        let (status, headers, body, stored, max_age, no_cache, etag, last_modified) = row;
+        let (status, headers, body, stored, max_age, no_cache, etag, last_modified, vary) = row;
         let _ = self.conn.execute("UPDATE entries SET last_used = ?1 WHERE key = ?2", rusqlite::params![unix_ms(now), key]);
         let mut map = HeaderMap::new();
         for line in headers.lines() {
@@ -285,6 +373,7 @@ impl DiskCache {
             no_cache,
             etag,
             last_modified,
+            vary: vary.as_deref().map(decode_vary).unwrap_or_default(),
             last_used: 0,
         })
     }
@@ -293,8 +382,8 @@ impl DiskCache {
         let headers: String = e.headers.iter().filter_map(|(k, v)| Some(format!("{k}: {}\n", v.to_str().ok()?))).collect();
         let now = unix_ms(SystemTime::now());
         let r = self.conn.execute(
-            "INSERT OR REPLACE INTO entries (key, status, headers, body, stored_at, max_age, no_cache, etag, last_modified, last_used)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5)",
+            "INSERT OR REPLACE INTO entries (key, status, headers, body, stored_at, max_age, no_cache, etag, last_modified, last_used, vary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5, ?10)",
             rusqlite::params![
                 key,
                 e.status as i64,
@@ -304,7 +393,8 @@ impl DiskCache {
                 e.max_age.map(|d| d.as_secs() as i64),
                 e.no_cache,
                 e.etag,
-                e.last_modified
+                e.last_modified,
+                (!e.vary.is_empty()).then(|| encode_vary(&e.vary))
             ],
         );
         if let Err(err) = r {
@@ -367,19 +457,73 @@ mod tests {
     fn unversioned_disk_cache_is_migrated_with_its_entries() {
         let dir = temp_dir("cache-v0");
         let db = dir.join("http.db");
-        let h = headers(&[("cache-control", "max-age=3600"), ("content-type", "text/css")]);
+        std::fs::create_dir_all(&dir).unwrap();
         {
-            let mut c = HttpCache::with_disk(1 << 20, &db, 10_000);
-            assert!(c.store("https://a.test/old.css", 200, &h, &Bytes::from_static(b"p{}")));
+            // A pre-versioning database: the v1 table, user_version 0, two entries, one of
+            // which varies (and so may belong to another request).
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            MIGRATIONS[0].apply(&conn).unwrap();
+            let now = unix_ms(SystemTime::now());
+            let row = "INSERT INTO entries VALUES (?1, 200, ?2, X'707B7D', ?3, 3600, 0, NULL, NULL, ?3)";
+            conn.execute(row, rusqlite::params!["https://a.test/old.css", "content-type: text/css\n", now]).unwrap();
+            conn.execute(row, rusqlite::params!["https://a.test/v.css", "content-type: text/css\nvary: accept\n", now]).unwrap();
+            assert_eq!(schema::version(&conn).unwrap(), 0);
         }
-        // Make it look like a pre-versioning database.
-        rusqlite::Connection::open(&db).unwrap().execute_batch("PRAGMA user_version = 0").unwrap();
         let disk = DiskCache::open(&db, 10_000).unwrap();
         assert_eq!(schema::version(&disk.conn).unwrap() as usize, MIGRATIONS.len());
         assert_eq!(&disk.get("https://a.test/old.css").expect("entry kept").body[..], b"p{}");
+        assert!(disk.get("https://a.test/v.css").is_none(), "a varying entry from before Vary support is dropped");
         drop(disk);
         rusqlite::Connection::open(&db).unwrap().execute_batch("PRAGMA user_version = 999").unwrap();
         assert!(matches!(DiskCache::open(&db, 10_000), Err(SchemaError::TooNew { found: 999, .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn req(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        headers(pairs)
+    }
+
+    #[test]
+    fn vary_selects_the_matching_request() {
+        let mut c = HttpCache::new(1 << 20);
+        let h = headers(&[("cache-control", "max-age=60"), ("vary", "Accept, Cookie")]);
+        let (img, doc) = (req(&[("accept", "image/*")]), req(&[("accept", "text/html")]));
+        assert!(c.store_for("https://a/x", 200, &h, &Bytes::from_static(b"png"), &img));
+        assert_eq!(&c.get_for("https://a/x", &img).unwrap().body[..], b"png");
+        assert!(c.get_for("https://a/x", &doc).is_none(), "another Accept is a miss");
+        let logged_in = req(&[("accept", "image/*"), ("cookie", "id=1")]);
+        assert!(c.get_for("https://a/x", &logged_in).is_none(), "a Cookie the response didn't see is a miss");
+        // The newer variant replaces the old one.
+        assert!(c.store_for("https://a/x", 200, &h, &Bytes::from_static(b"<p>"), &doc));
+        assert_eq!(&c.get_for("https://a/x", &doc).unwrap().body[..], b"<p>");
+        assert!(c.get_for("https://a/x", &img).is_none());
+        // Responses that don't vary match any request.
+        assert!(c.store_for("https://a/y", 200, &headers(&[("cache-control", "max-age=60")]), &Bytes::from_static(b"y"), &img));
+        assert!(c.get_for("https://a/y", &doc).is_some());
+    }
+
+    #[test]
+    fn vary_star_is_never_stored() {
+        let mut c = HttpCache::new(1 << 20);
+        let h = headers(&[("cache-control", "max-age=60"), ("vary", "*")]);
+        assert!(!c.store_for("https://a/x", 200, &h, &Bytes::from_static(b"x"), &HeaderMap::new()));
+        assert!(c.get("https://a/x").is_none());
+    }
+
+    #[test]
+    fn vary_survives_a_restart() {
+        let dir = temp_dir("cache-vary");
+        let db = dir.join("http.db");
+        let h = headers(&[("cache-control", "max-age=3600"), ("vary", "accept-encoding, Origin")]);
+        let gzip = req(&[("accept-encoding", "gzip"), ("origin", "https://site.test")]);
+        {
+            let mut c = HttpCache::with_disk(1 << 20, &db, 100_000);
+            assert!(c.store_for("https://a.test/v", 200, &h, &Bytes::from_static(b"v"), &gzip));
+        }
+        let mut c = HttpCache::with_disk(1 << 20, &db, 100_000);
+        assert!(c.get_for("https://a.test/v", &req(&[("accept-encoding", "gzip")])).is_none(), "missing Origin");
+        assert_eq!(&c.get_for("https://a.test/v", &gzip).expect("restored with its Vary").body[..], b"v");
+        drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
