@@ -1,0 +1,98 @@
+//! What a cascade depends on besides the document: media query results and viewport
+//! units. The browser compares these before and after a viewport change, and re-runs
+//! the cascade only if one of them changed.
+
+use oxide_html::Document;
+
+use crate::media::MediaContext;
+use crate::parser::{ComponentValue, Declaration, Rule, Stylesheet, parse_style_attribute};
+use crate::tokenizer::Token;
+
+/// The result of every media condition the cascade over `sheets` evaluates (sheet
+/// conditions and `@media` rules, the user-agent sheet's included), in a fixed order.
+/// Two contexts give equal vectors exactly when they select the same rules.
+pub fn media_results(sheets: &[&Stylesheet], ctx: &MediaContext) -> Vec<bool> {
+    fn walk(rules: &[Rule], ctx: &MediaContext, out: &mut Vec<bool>) {
+        for r in rules {
+            match r {
+                Rule::Media { media, rules } => {
+                    out.push(media.matches(ctx));
+                    walk(rules, ctx, out);
+                }
+                Rule::Import { media, .. } => out.push(media.matches(ctx)),
+                Rule::Style(_) => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for s in crate::style::user_agent_sheets().iter().chain(sheets) {
+        out.extend(s.conditions.iter().map(|m| m.matches(ctx)));
+        walk(&s.rules, ctx, &mut out);
+    }
+    out
+}
+
+/// Whether any declaration in `sheets`, or any `style` attribute in `doc`, uses a
+/// viewport unit (`vw`, `vh`, `vmin`, `vmax`, `vi`, `vb` and their `s`/`l`/`d` forms):
+/// then every viewport size change changes computed values.
+pub fn uses_viewport_units(sheets: &[&Stylesheet], doc: &Document) -> bool {
+    fn in_values(values: &[ComponentValue]) -> bool {
+        values.iter().any(|v| match v {
+            ComponentValue::Token(Token::Dimension(_, unit)) => is_viewport_unit(unit),
+            ComponentValue::Function { args, .. } => in_values(args),
+            ComponentValue::Block { contents, .. } => in_values(contents),
+            ComponentValue::Token(_) => false,
+        })
+    }
+    fn in_decls(decls: &[Declaration]) -> bool {
+        decls.iter().any(|d| in_values(&d.value))
+    }
+    fn in_rules(rules: &[Rule]) -> bool {
+        rules.iter().any(|r| match r {
+            Rule::Style(s) => in_decls(&s.declarations),
+            Rule::Media { rules, .. } => in_rules(rules),
+            Rule::Import { .. } => false,
+        })
+    }
+    sheets.iter().any(|s| in_rules(&s.rules))
+        || doc.descendants(Document::ROOT).filter_map(|n| doc.element(n)?.attr("style")).any(|s| in_decls(&parse_style_attribute(s)))
+}
+
+fn is_viewport_unit(unit: &str) -> bool {
+    let u = unit.to_ascii_lowercase();
+    let base = u.strip_prefix(['s', 'l', 'd']).filter(|b| b.starts_with('v')).unwrap_or(&u);
+    matches!(base, "vw" | "vh" | "vmin" | "vmax" | "vi" | "vb")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse_stylesheet;
+
+    fn ctx(width: f32) -> MediaContext {
+        MediaContext { width, height: 800.0, ..Default::default() }
+    }
+
+    #[test]
+    fn media_results_change_only_across_breakpoints() {
+        let mut s = parse_stylesheet("p{color:red} @media (max-width: 600px) { p{color:blue} @media (min-width: 400px) {b{}} }");
+        let small = media_results(&[&s], &ctx(500.0));
+        assert_eq!(small, media_results(&[&s], &ctx(550.0)), "same side of every breakpoint");
+        assert_ne!(small, media_results(&[&s], &ctx(700.0)));
+        assert_ne!(small, media_results(&[&s], &ctx(300.0)), "nested queries count");
+        // A sheet-level condition (from <link media>) counts too.
+        s.conditions.push(crate::media::MediaList::parse(&crate::parser::parse_values("(min-width: 1000px)")));
+        assert_ne!(media_results(&[&s], &ctx(900.0)), media_results(&[&s], &ctx(1100.0)));
+    }
+
+    #[test]
+    fn viewport_units_are_found_anywhere() {
+        let plain = oxide_html::parse("<p style='width: 10px'>x</p>");
+        assert!(!uses_viewport_units(&[&parse_stylesheet("p{width:50%;margin:1em}")], &plain));
+        assert!(uses_viewport_units(&[&parse_stylesheet("@media screen { p{height:calc(100dvh - 2em)} }")], &plain));
+        assert!(uses_viewport_units(&[&parse_stylesheet(":root{--w: 5vmin}")], &plain));
+        let inline = oxide_html::parse("<p style='width: 50vw'>x</p>");
+        assert!(uses_viewport_units(&[], &inline));
+        assert!(!is_viewport_unit("px") && !is_viewport_unit("deg") && is_viewport_unit("SVH"));
+    }
+}

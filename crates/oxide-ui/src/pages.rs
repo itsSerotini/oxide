@@ -527,6 +527,11 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
     match &tab.load {
         LoadState::Loaded(page) => {
             let list = crate::webview::layout_for(&mut shell.layouts, tab.id, page, frame.w, frame.h, ui.text);
+            // Media queries and viewport units follow the size the page is shown at.
+            let (vw, vh) = (frame.w.round(), frame.h.round());
+            if (page.media.width, page.media.height) != (vw, vh) {
+                actions.push(Action::PageViewport { tab: tab.id, nav: tab.nav, width: vw, height: vh });
+            }
             let first_action = actions.len();
             let height = crate::webview::paint(ui, tab.id, page, &list, frame, scroll, actions);
             crate::devtools::page_overlay(ui, shell, tab.id, page, &list, frame, scroll, actions, first_action);

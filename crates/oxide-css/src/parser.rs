@@ -82,6 +82,9 @@ pub enum Rule {
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
+    /// Media conditions the whole sheet applies under (a `<link media>` or `<style media>`,
+    /// and the `@import` lists that led to it). All must match.
+    pub conditions: Vec<MediaList>,
 }
 
 impl Stylesheet {
@@ -91,6 +94,12 @@ impl Stylesheet {
             Rule::Import { url, media } => Some((url.as_str(), media)),
             _ => None,
         })
+    }
+
+    /// Whether the sheet applies in `ctx` (its own conditions; `@media` rules inside it
+    /// are evaluated per rule).
+    pub fn applies(&self, ctx: &crate::media::MediaContext) -> bool {
+        self.conditions.iter().all(|m| m.matches(ctx))
     }
 
     pub fn style_rule_count(&self) -> usize {
@@ -306,7 +315,7 @@ fn declaration(item: &[ComponentValue]) -> Option<Declaration> {
 }
 
 pub fn parse_stylesheet(src: &str) -> Stylesheet {
-    Stylesheet { rules: Parser::new(src).rules(true) }
+    Stylesheet { rules: Parser::new(src).rules(true), conditions: Vec::new() }
 }
 
 /// Parses the contents of a `style="…"` attribute.

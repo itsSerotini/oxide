@@ -104,6 +104,12 @@ impl ScriptHandle {
         let _ = self.broker.send(BrokerMsg::Stop);
     }
 
+    /// The viewport the page is shown in: the broker re-runs the cascade if a media
+    /// query or viewport unit now resolves differently, and tells the renderer.
+    pub fn set_viewport(&self, media: oxide_css::media::MediaContext) {
+        let _ = self.broker.send(BrokerMsg::Viewport(media));
+    }
+
     /// The navigation whose page this renderer runs.
     pub fn nav(&self) -> u64 {
         self.nav
@@ -137,6 +143,8 @@ enum BrokerMsg {
     /// The user's answer to an unresponsive page.
     Wait,
     Stop,
+    /// The page's viewport changed size (or another media feature changed).
+    Viewport(oxide_css::media::MediaContext),
 }
 
 /// A renderer thread's link: cookies straight from the jar, messages over a channel.
@@ -209,6 +217,7 @@ pub fn spawn(
         watchdog: Watchdog::new(watchdog),
         closing: closing.clone(),
         log,
+        viewport_units: None,
     };
     std::thread::Builder::new().name(format!("oxide-broker-{}", tab.0)).spawn(move || broker.run(broker_rx)).ok()?;
     Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing })
@@ -289,6 +298,8 @@ struct Broker {
     closing: Arc<AtomicBool>,
     /// The tab's DevTools log (console output, blocked requests).
     log: Option<SharedLog>,
+    /// Whether the current document's styles use viewport units, keyed by document.
+    viewport_units: Option<(usize, bool)>,
 }
 
 impl Broker {
@@ -344,6 +355,7 @@ impl Broker {
         let mut batch = vec![first];
         batch.extend(rx.try_iter());
         let mut pending: Option<(Option<Arc<oxide_html::Document>>, Url, oxide_css::ElementState, oxide_html::FormState)> = None;
+        let mut viewport = None;
         for m in batch {
             match m {
                 BrokerMsg::Page(FromPage::Update { document, url, state, form }) => {
@@ -372,6 +384,7 @@ impl Broker {
                     }
                     self.handle(other);
                 }
+                BrokerMsg::Viewport(m) => viewport = Some(m),
                 BrokerMsg::Wait => {
                     if self.watchdog.wait(Instant::now()) {
                         self.report_unresponsive(false);
@@ -392,6 +405,9 @@ impl Broker {
         }
         if let Some((d, u, s, f)) = pending.take() {
             self.publish(d, u, s, f);
+        }
+        if let Some(m) = viewport {
+            self.resize(m);
         }
         true
     }
@@ -477,6 +493,42 @@ impl Broker {
                 (self.wake)();
             }
         }
+    }
+
+    /// A new viewport: the renderer learns the size (`innerWidth`, `matchMedia`), and the
+    /// cascade re-runs only if a media condition or a viewport unit resolves differently.
+    fn resize(&mut self, media: oxide_css::media::MediaContext) {
+        let p = self.page.clone();
+        if p.media == media {
+            return;
+        }
+        self.to_page.send(ToPage::Host(HostMsg::Resize(media.width, media.height)));
+        let refs: Vec<&Stylesheet> = p.sheets.iter().collect();
+        let size_changed = (p.media.width, p.media.height) != (media.width, media.height);
+        let doc_key = Arc::as_ptr(&p.document) as usize;
+        let vp_units = match self.viewport_units {
+            Some((k, v)) if k == doc_key => v,
+            _ => {
+                let v = oxide_css::dependence::uses_viewport_units(&refs, &p.document);
+                self.viewport_units = Some((doc_key, v));
+                v
+            }
+        };
+        let restyle = (size_changed && vp_units)
+            || oxide_css::dependence::media_results(&refs, &p.media) != oxide_css::dependence::media_results(&refs, &media);
+        if !restyle {
+            // Nothing visible changes; later restyles use the new media.
+            self.page = Arc::new(Page { media, ..(*p).clone() });
+            return;
+        }
+        let t = Instant::now();
+        let ctx = StyleContext { media, state: p.styles.state };
+        let styles = Arc::new(compute_styles(&p.document, &refs, &ctx));
+        let snapshot = Arc::new(Page { media, styles, scripts: Arc::new(Vec::new()), ..(*p).clone() });
+        self.page = snapshot.clone();
+        tracing::debug!(tab = self.tab.0, width = media.width, ms = t.elapsed().as_secs_f32() * 1000.0, "restyled for the viewport");
+        let _ = self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
+        (self.wake)();
     }
 
     /// Restyles and sends a new page snapshot to the UI if anything visible changed.

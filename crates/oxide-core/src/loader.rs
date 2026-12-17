@@ -150,6 +150,13 @@ impl Loader {
         host.send(HostMsg::Eval(source.to_string()))
     }
 
+    /// The size the tab's page is shown at; media queries and viewport units follow it.
+    pub fn set_viewport(&self, tab: TabId, media: MediaContext) {
+        if let Some(h) = self.hosts.get(&tab) {
+            h.set_viewport(media);
+        }
+    }
+
     /// The user's answer to an unresponsive page: stop it.
     pub fn stop(&self, tab: TabId) {
         if let Some(h) = self.hosts.get(&tab) {

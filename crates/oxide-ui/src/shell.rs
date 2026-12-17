@@ -69,6 +69,13 @@ pub enum Action {
         tab: TabId,
         stop: bool,
     },
+    /// A page is shown at a new size (CSS px); `app.rs` tells its broker.
+    PageViewport {
+        tab: TabId,
+        nav: u64,
+        width: f32,
+        height: f32,
+    },
     /// Clear the chosen browsing data (`app.rs` owns the profile and the network).
     ClearData(crate::clear_data::ClearData),
     /// A DevTools request that needs the page's renderer or the loader (`app.rs`).
@@ -193,7 +200,12 @@ impl Shell {
             }
             Action::Window(w) => return Some(w),
             // Routed by `app.rs` before reaching the shell.
-            Action::PageClick { .. } | Action::PageInput { .. } | Action::PageHang { .. } | Action::ClearData(_) | Action::DevTools(_) => {}
+            Action::PageClick { .. }
+            | Action::PageInput { .. }
+            | Action::PageHang { .. }
+            | Action::PageViewport { .. }
+            | Action::ClearData(_)
+            | Action::DevTools(_) => {}
             Action::Navigate { tab, url, new_tab } => {
                 if new_tab {
                     self.browser.open_tab(&url);

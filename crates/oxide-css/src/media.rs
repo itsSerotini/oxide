@@ -27,6 +27,11 @@ pub struct MediaList {
 }
 
 impl MediaList {
+    /// No queries: matches everything (an `@import` without a media list).
+    pub fn is_empty(&self) -> bool {
+        self.queries.is_empty()
+    }
+
     pub fn parse(prelude: &[CV]) -> Self {
         let queries = prelude
             .split(|c| matches!(c, CV::Token(Token::Comma)))

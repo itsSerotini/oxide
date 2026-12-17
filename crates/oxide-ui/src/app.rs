@@ -81,6 +81,9 @@ struct WindowState {
     /// Where history, bookmarks and the session are saved (`None`: memory only).
     profile: Option<Profile>,
     last_save: Instant,
+    /// The viewport size last sent to each tab's broker, and the latest one shown.
+    viewports: std::collections::HashMap<oxide_core::TabId, (u64, f32, f32)>,
+    last_viewport: Option<(f32, f32)>,
 }
 
 fn theme_from(t: Option<winit::window::Theme>) -> ThemeMode {
@@ -160,6 +163,8 @@ impl App {
             page_hover: None,
             page_focus: None,
             profile,
+            viewports: Default::default(),
+            last_viewport: None,
             last_save: Instant::now(),
             next_blink: None,
             loader,
@@ -347,8 +352,11 @@ impl WindowState {
             return;
         }
         let (w, h) = self.gfx.logical_size();
-        let viewport_w = (w - if self.shell.sidebar_open && !self.shell.zen { self.shell.sidebar_width } else { 0.0 }).max(320.0);
-        let media = oxide_css::media::MediaContext { width: viewport_w, height: h, ..Default::default() };
+        // New loads start at the size pages were last shown at (a guess before the first frame).
+        let (width, height) = self.last_viewport.unwrap_or_else(|| {
+            ((w - if self.shell.sidebar_open && !self.shell.zen { self.shell.sidebar_width } else { 0.0 }).max(320.0), h)
+        });
+        let media = oxide_css::media::MediaContext { width, height, ..Default::default() };
         for r in requests {
             self.loader.start_with(r.tab, r.nav, r.url, r.post, media);
         }
@@ -477,6 +485,15 @@ impl WindowState {
     fn apply(&mut self, action: Action, event_loop: &ActiveEventLoop) {
         // Page clicks need the loader (script threads), which the shell doesn't own.
         let action = match action {
+            Action::PageViewport { tab, nav, width, height } => {
+                // Once per page and size: the page reports its old media until restyled.
+                if self.viewports.insert(tab, (nav, width, height)) != Some((nav, width, height)) {
+                    let media = oxide_css::media::MediaContext { width, height, ..Default::default() };
+                    self.loader.set_viewport(tab, media);
+                }
+                self.last_viewport = Some((width, height));
+                return;
+            }
             Action::ClearData(choice) => {
                 self.clear_browsing_data(choice);
                 return;

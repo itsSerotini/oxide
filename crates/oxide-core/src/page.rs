@@ -39,6 +39,7 @@ pub struct PageStats {
 }
 
 /// A loaded document with computed styles. Layout and paint consume this in Phase 3.
+#[derive(Clone)]
 pub struct Page {
     pub url: Url,
     /// Base URL for relative references (`<base href>` or the document URL).
@@ -178,9 +179,10 @@ fn http_version_of(r: &oxide_net::Response) -> &'static str {
 }
 
 /// Where a stylesheet comes from, in document order.
+/// Each with the media conditions it applies under (kept, so a resize can re-evaluate them).
 enum SheetSource {
-    Inline(String),
-    Link(Url),
+    Inline(String, Vec<MediaList>),
+    Link(Url, Vec<MediaList>),
 }
 
 fn base_url(doc: &Document, url: &Url) -> Url {
@@ -190,8 +192,20 @@ fn base_url(doc: &Document, url: &Url) -> Url {
         .unwrap_or_else(|| url.clone())
 }
 
-fn media_matches(media: Option<&str>, ctx: &MediaContext) -> bool {
-    media.is_none_or(|m| MediaList::parse(&parse_values(m)).matches(ctx))
+/// Whether a media list could match on a screen of some size: sheets that can't
+/// (`media=print`) aren't fetched at all; the rest are kept with their condition.
+fn could_match(list: &MediaList, ctx: &MediaContext) -> bool {
+    let sizes = [(ctx.width, ctx.height), (320.0, 568.0), (3840.0, 2160.0)];
+    sizes.iter().any(|&(width, height)| list.matches(&MediaContext { width, height, ..*ctx }))
+}
+
+/// An element's `media` attribute as conditions (`None`: it can never match).
+fn media_conditions(media: Option<&str>, ctx: &MediaContext) -> Option<Vec<MediaList>> {
+    match media.map(|m| MediaList::parse(&parse_values(m))) {
+        None => Some(Vec::new()),
+        Some(list) if could_match(&list, ctx) => Some(vec![list]),
+        Some(_) => None,
+    }
 }
 
 fn collect_sheets(doc: &Document, base: &Url, media: &MediaContext) -> Vec<SheetSource> {
@@ -199,7 +213,11 @@ fn collect_sheets(doc: &Document, base: &Url, media: &MediaContext) -> Vec<Sheet
     for n in doc.descendants(Document::ROOT) {
         let Some(e) = doc.element(n) else { continue };
         match &*e.name {
-            "style" if media_matches(e.attr("media"), media) => out.push(SheetSource::Inline(doc.text_content(n))),
+            "style" => {
+                if let Some(cond) = media_conditions(e.attr("media"), media) {
+                    out.push(SheetSource::Inline(doc.text_content(n), cond));
+                }
+            }
             "link" => {
                 let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
                 let is_sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");
@@ -207,10 +225,10 @@ fn collect_sheets(doc: &Document, base: &Url, media: &MediaContext) -> Vec<Sheet
                 if is_sheet
                     && !alternate
                     && e.attr("disabled").is_none()
-                    && media_matches(e.attr("media"), media)
+                    && let Some(cond) = media_conditions(e.attr("media"), media)
                     && let Some(u) = e.attr("href").and_then(|h| base.join(h.trim()).ok())
                 {
-                    out.push(SheetSource::Link(u));
+                    out.push(SheetSource::Link(u, cond));
                 }
             }
             _ => {}
@@ -234,6 +252,7 @@ fn fetch_sheet(
     url: Url,
     top: Url,
     media: MediaContext,
+    conditions: Vec<MediaList>,
     depth: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Fetched> + Send>> {
     Box::pin(async move {
@@ -261,10 +280,18 @@ fn fetch_sheet(
         .unwrap_or_default();
         let mut out = Fetched { sheets: Vec::new(), bytes, failures: 0 };
         if depth < MAX_IMPORT_DEPTH {
-            let imports: Vec<Url> = sheet.imports().filter(|(_, m)| m.matches(&media)).filter_map(|(u, _)| resp.url.join(u).ok()).collect();
+            let imports: Vec<(Url, MediaList)> = sheet
+                .imports()
+                .filter(|(_, m)| could_match(m, &media))
+                .filter_map(|(u, m)| Some((resp.url.join(u).ok()?, m.clone())))
+                .collect();
             let mut set = tokio::task::JoinSet::new();
-            for (i, u) in imports.into_iter().enumerate() {
-                let fut = fetch_sheet(net.clone(), u, top.clone(), media, depth + 1);
+            for (i, (u, m)) in imports.into_iter().enumerate() {
+                let mut cond = conditions.clone();
+                if !m.is_empty() {
+                    cond.push(m);
+                }
+                let fut = fetch_sheet(net.clone(), u, top.clone(), media, cond, depth + 1);
                 set.spawn(async move { (i, fut.await) });
             }
             let mut results: Vec<(usize, Fetched)> = set.join_all().await;
@@ -275,6 +302,8 @@ fn fetch_sheet(
                 out.failures += f.failures;
             }
         }
+        let mut sheet = sheet;
+        sheet.conditions = conditions;
         out.sheets.push(sheet);
         out
     })
@@ -364,12 +393,12 @@ pub async fn load_page_with(
     let base = base_url(&document, &final_url);
     let sources = collect_sheets(&document, &base, &media);
     let mut set = tokio::task::JoinSet::new();
-    let mut inline: Vec<(usize, String)> = Vec::new();
+    let mut inline: Vec<(usize, String, Vec<MediaList>)> = Vec::new();
     for (i, s) in sources.into_iter().enumerate() {
         match s {
-            SheetSource::Inline(css) => inline.push((i, css)),
-            SheetSource::Link(u) => {
-                let fut = fetch_sheet(net.clone(), u, final_url.clone(), media, 0);
+            SheetSource::Inline(css, cond) => inline.push((i, css, cond)),
+            SheetSource::Link(u, cond) => {
+                let fut = fetch_sheet(net.clone(), u, final_url.clone(), media, cond, 0);
                 set.spawn(async move { (i, fut.await) });
             }
         }
@@ -382,11 +411,12 @@ pub async fn load_page_with(
         }
         progress(0.7 + 0.2 * fetched.len() as f32 / total_links as f32);
     }
-    for (i, css) in inline {
+    for (i, css, cond) in inline {
         let b = base.clone();
         let sheet = tokio::task::spawn_blocking(move || {
             let mut s = parse_stylesheet(&css);
             absolutize(&mut s, &b);
+            s.conditions = cond;
             s
         })
         .await

@@ -1398,6 +1398,11 @@ fn quirks_sheet() -> &'static Stylesheet {
     Q.get_or_init(|| parse_stylesheet(QUIRKS_CSS))
 }
 
+/// The sheets the cascade adds before author sheets (for [`crate::dependence`]).
+pub(crate) fn user_agent_sheets() -> [&'static Stylesheet; 2] {
+    [ua_sheet(), quirks_sheet()]
+}
+
 /// Per-node computed styles plus cascade statistics.
 #[derive(Clone)]
 pub struct Styles {
@@ -1458,6 +1463,9 @@ fn build_index<'a>(
         index.add_sheet(quirks_sheet(), Origin::UserAgent, ctx, &mut order);
     }
     for s in author {
+        if !s.applies(&ctx.media) {
+            continue;
+        }
         index.add_sheet(s, Origin::Author, ctx, &mut order);
     }
     index

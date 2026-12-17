@@ -215,3 +215,41 @@ fn devtools_log_collects_console_output_eval_results_and_requests() {
     loader.start(tab, 2, data_url("<p>two</p>"), MediaContext::default());
     assert!(loader.devtools_log(tab).unwrap().lock().console.is_empty());
 }
+
+#[test]
+fn media_queries_and_viewport_units_follow_the_viewport() {
+    use oxide_css::values::Rgba;
+    let (mut loader, tab, page) = load(
+        "<style>@media (max-width: 500px) { #a { color: rgb(255, 0, 0) } } #w { width: 50vw }</style>
+         <style media='(max-width: 500px)'>#b { color: rgb(0, 0, 255) }</style>
+         <p id=a>a</p><p id=b>b</p><div id=w>w</div>",
+    );
+    let (a, b, w) = (by_id(&page.document, "a"), by_id(&page.document, "b"), by_id(&page.document, "w"));
+    let wide = page.media;
+    assert!(wide.width > 500.0);
+    assert_eq!(page.styles.get(a).unwrap().color, Rgba::rgb(0x000000));
+    assert_eq!(page.styles.get(b).unwrap().color, Rgba::rgb(0x000000), "the media=… sheet is kept but doesn't apply");
+
+    loader.set_viewport(tab, MediaContext { width: 400.0, height: 300.0, ..wide });
+    let narrow = updated(&mut loader);
+    assert_eq!(narrow.media.width, 400.0);
+    assert_eq!(narrow.styles.get(a).unwrap().color, Rgba::rgb(0xff0000), "@media now matches");
+    assert_eq!(narrow.styles.get(b).unwrap().color, Rgba::rgb(0x0000ff), "and so does the sheet's media");
+    assert_eq!(narrow.styles.get(w).unwrap().width.to_string(), "200px", "vw follows the width");
+    assert!(Arc::ptr_eq(&narrow.document, &page.document), "a resize doesn't touch the DOM");
+
+    // Back to wide: everything reverts.
+    loader.set_viewport(tab, wide);
+    let back = updated(&mut loader);
+    assert_eq!(back.styles.get(a).unwrap().color, Rgba::rgb(0x000000));
+    assert_eq!(back.styles.get(w).unwrap().width.to_string(), format!("{}px", wide.width / 2.0));
+}
+
+#[test]
+fn resizing_a_page_that_doesnt_depend_on_the_viewport_restyles_nothing() {
+    let (mut loader, tab, page) = load("<style>p { color: red; width: 50% }</style><p>x</p>");
+    loader.set_viewport(tab, MediaContext { width: 333.0, height: 222.0, ..page.media });
+    std::thread::sleep(Duration::from_millis(400));
+    let updates = loader.drain().into_iter().filter(|e| matches!(e, LoadEvent::Updated { .. })).count();
+    assert_eq!(updates, 0, "no media query or viewport unit changed");
+}
