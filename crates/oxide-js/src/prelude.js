@@ -1909,6 +1909,13 @@
     ev.charCode = type === 'keypress' && key.length === 1 ? key.charCodeAt(0) : 0;
     return dispatch(el, ev);
   };
+  // IME composition events at the focused field.
+  global.__oxide_composition = (kind, id, data) => {
+    const ev = trusted(new Event(kind, { bubbles: true, cancelable: kind === 'compositionstart', composed: true }));
+    ev.data = data;
+    ev.locale = '';
+    dispatch(id === null ? document : wrap(id), ev);
+  };
   // The user picked option `index` of a select (from its popup, or with Up/Down):
   // it becomes the selected one, with `input` and `change` if that changed anything.
   global.__oxide_selectOption = (id, index) => {

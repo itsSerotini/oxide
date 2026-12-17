@@ -891,3 +891,32 @@ fn keys_scroll_the_page_unless_a_field_or_the_page_takes_them() {
     r.key_down(&key("End"));
     assert!(scrolls(&mut r).is_empty());
 }
+
+#[test]
+fn ime_compositions_show_then_commit() {
+    let mut r = rt("<body><input id=q value=ab></body>");
+    r.run_script(
+        None,
+        "window.log = []; for (const t of ['compositionstart', 'compositionupdate', 'compositionend', 'input'])
+           document.addEventListener(t, (e) => log.push(t + ':' + (e.data ?? '')));",
+        "t",
+    );
+    let q = find(&r, "q");
+    r.dispatch_click(q);
+    r.set_caret(q, 1, false);
+    r.set_composition(Some("ni".into()));
+    r.set_composition(Some("你".into()));
+    assert_eq!(r.form_state().preedit.as_deref(), Some("你"));
+    assert_eq!(r.eval("document.getElementById('q').value").unwrap(), "ab", "composing doesn't change the value");
+    r.commit_text("你");
+    assert_eq!(r.form_state().preedit, None);
+    assert_eq!(r.eval("document.getElementById('q').value").unwrap(), "a你b");
+    // A composition cancelled without committing leaves the value alone.
+    r.set_composition(Some("x".into()));
+    r.set_composition(None);
+    assert_eq!(r.eval("document.getElementById('q').value").unwrap(), "a你b");
+    assert_eq!(
+        r.eval("log.join()").unwrap(),
+        "compositionstart:,compositionupdate:ni,compositionupdate:你,compositionend:你,input:你,compositionstart:,compositionupdate:x,compositionend:"
+    );
+}

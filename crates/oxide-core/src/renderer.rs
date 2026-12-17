@@ -148,7 +148,8 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::Click(node) => rt.click(node),
         HostMsg::Key { down: true, key } => rt.key_down(&key),
         HostMsg::Key { down: false, key } => rt.key_up(&key),
-        HostMsg::Text(t) => rt.insert_text(&t),
+        HostMsg::Text(t) => rt.commit_text(&t),
+        HostMsg::Composition(t) => rt.set_composition(t),
         HostMsg::Paste(t) => rt.paste(&t),
         HostMsg::SelectOption { node, index } => {
             if known(&node) {

@@ -72,11 +72,27 @@ impl Ctx<'_, '_> {
         let font = FontSpec::from_style(s);
         let lh = font.line_height;
         let base = self.m.baseline(&font);
+        let field = b.node.filter(|&n| oxide_html::form::is_text_field(self.doc, n));
+        // An IME composition shows at the caret (underlined), and the caret after it.
+        let preedit = field.filter(|&n| self.form.focus == Some(n)).and(self.form.preedit.as_deref()).filter(|p| !p.is_empty());
+        let mut composed = None;
+        let owned;
+        let (text, placeholder) = match preedit {
+            Some(p) => {
+                let mut chars: Vec<char> = if placeholder { Vec::new() } else { text.chars().collect() };
+                let c = self.form.caret.min(chars.len());
+                let n = p.chars().count();
+                chars.splice(c..c, p.chars());
+                composed = Some((c, c + n));
+                owned = chars.into_iter().collect::<String>();
+                (owned.as_str(), false)
+            }
+            None => (text, placeholder),
+        };
         let mut color = s.color;
         if placeholder {
             color.a /= 2;
         }
-        let field = b.node.filter(|&n| oxide_html::form::is_text_field(self.doc, n));
         let mut widths: HashMap<char, f32> = HashMap::new();
         let m = &mut *self.m;
         let mut char_w = |c: char| *widths.entry(c).or_insert_with(|| m.width(c.encode_utf8(&mut [0; 4]), &font));
@@ -98,7 +114,11 @@ impl Ctx<'_, '_> {
             .collect();
 
         // The caret (focused field only) and the scroll that keeps it in view.
-        let caret = field.and_then(|n| self.form.caret_in(n)).map(|c| if placeholder { 0 } else { c });
+        let caret = field.and_then(|n| self.form.caret_in(n)).map(|c| match composed {
+            Some((_, end)) => end,
+            None if placeholder => 0,
+            None => c,
+        });
         let caret_pos = caret.map(|c| {
             let li = lines.iter().rposition(|(start, _)| *start <= c).unwrap_or(0);
             let col = (c - lines[li].0).min(xs[li].len() - 1);
@@ -156,6 +176,18 @@ impl Ctx<'_, '_> {
                 decoration_color: color,
                 link: Hit { link: b.link, node: b.node },
             });
+        }
+        // The composition's underline.
+        if let Some((a, z)) = composed {
+            for (i, (start, t)) in lines.iter().enumerate() {
+                let end = start + t.chars().count();
+                let (from, to) = (a.max(*start), z.min(end));
+                if from < to {
+                    let (x0, x1) = (xs[i][from - start], xs[i][to - start]);
+                    let y = top + i as f32 * lh + base + (font.size * 0.12).max(1.0);
+                    frag.items.push(Item::Rect { rect: Rect::new(left + x0, y.round(), x1 - x0, 1.0), color: s.color, radius: [0.0; 4] });
+                }
+            }
         }
         if let Some((li, cx)) = caret_pos {
             let mut caret_color = s.color;

@@ -81,6 +81,9 @@ struct WindowState {
     /// The page the user last asked to copy or cut in, and when: a page's clipboard
     /// write is only honoured right after one.
     copy_request: Option<(TabId, Instant)>,
+    /// Whether the input method is on (a page's text field has focus), and where its
+    /// window was last placed (the caret, in logical px).
+    ime: Option<(TabId, oxide_gfx::Rect)>,
     /// Where history, bookmarks and the session are saved (`None`: memory only).
     profile: Option<Profile>,
     last_save: Instant,
@@ -176,6 +179,7 @@ impl App {
             page_hover: None,
             page_focus: None,
             copy_request: None,
+            ime: None,
             profile,
             viewports: Default::default(),
             last_viewport: None,
@@ -333,6 +337,7 @@ impl ApplicationHandler<Wake> for App {
                     w.page_key(&event, false);
                 }
             }
+            WindowEvent::Ime(ime) => w.on_ime(ime),
             WindowEvent::Focused(_) | WindowEvent::Occluded(false) => w.window.request_redraw(),
             _ => {}
         }
@@ -396,6 +401,7 @@ impl WindowState {
         self.dispatch_loads();
         self.persist(false);
         self.update_cursor();
+        self.update_ime();
 
         // Caret blink is the only timer; everything else is event- or animation-driven.
         self.next_blink = self.shell.palette.open.then(|| {
@@ -705,6 +711,52 @@ impl WindowState {
     fn logical(&self, p: PhysicalPosition<f64>) -> Point {
         let s = self.gfx.scale();
         Point::new(p.x as f32 / s, p.y as f32 / s)
+    }
+
+    /// Turns the input method on while a page's text field (not a password) has the
+    /// keyboard, and keeps its window at the field's caret.
+    fn update_ime(&mut self) {
+        let target = self.key_target().filter(|_| !self.shell.palette.open && self.ui_state.focus.is_none()).and_then(|tab| {
+            let (_, page) = self.shell.page_of(tab)?;
+            let f = page
+                .form
+                .focus
+                .filter(|&f| oxide_html::form::is_text_field(&page.document, f) && !oxide_html::form::is_password(&page.document, f))?;
+            let (frame, scroll) = *self.shell.views.get(&tab)?;
+            let field = self.shell.layouts.get(&tab)?.list.field(f).cloned()?;
+            let caret = page.form.caret + page.form.preedit.as_ref().map_or(0, |p| p.chars().count());
+            let r = field.caret_rect(caret).unwrap_or(field.rect);
+            Some((tab, oxide_gfx::Rect::new(frame.x + r.x, frame.y + r.y - scroll, 1.0, r.h)))
+        });
+        if target.map(|t| t.0) != self.ime.map(|t| t.0) {
+            self.window.set_ime_allowed(target.is_some());
+        }
+        if let Some((_, r)) = target
+            && self.ime.is_none_or(|(_, old)| old != r)
+        {
+            self.window.set_ime_cursor_area(winit::dpi::LogicalPosition::new(r.x, r.y), LogicalSize::new(r.w, r.h));
+        }
+        self.ime = target;
+    }
+
+    /// Input method events go to the page that has the keyboard: the composition shows
+    /// in its field, and committed text is inserted.
+    fn on_ime(&mut self, ime: winit::event::Ime) {
+        use oxide_core::script::HostMsg;
+        let Some((tab, _)) = self.ime else { return };
+        match ime {
+            winit::event::Ime::Preedit(text, _) => {
+                self.loader.send(tab, HostMsg::Composition((!text.is_empty()).then_some(text)));
+            }
+            winit::event::Ime::Commit(text) => {
+                self.loader.send(tab, HostMsg::Text(text));
+            }
+            winit::event::Ime::Disabled => {
+                self.loader.send(tab, HostMsg::Composition(None));
+            }
+            winit::event::Ime::Enabled => {}
+        }
+        self.window.request_redraw();
     }
 
     fn on_cursor(&mut self, position: PhysicalPosition<f64>) {

@@ -136,6 +136,9 @@ impl Drop for ScriptHandle {
 }
 
 /// What reaches the broker thread.
+// Page messages dominate and are moved through a channel one at a time: boxing them would
+// cost an allocation each for nothing.
+#[allow(clippy::large_enum_variant)]
 enum BrokerMsg {
     Page(FromPage),
     /// The renderer process ended without being asked to.

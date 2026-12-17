@@ -18,6 +18,10 @@ pub struct FormState {
     /// The other end of the focused field's selection (`None`: nothing selected).
     #[serde(default)]
     pub anchor: Option<usize>,
+    /// Text being composed with an input method (IME), shown at the caret until it's
+    /// committed.
+    #[serde(default)]
+    pub preedit: Option<String>,
 }
 
 impl FormState {

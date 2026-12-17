@@ -1145,6 +1145,7 @@ impl State {
         self.focus_value = node.filter(|&n| oxide_html::form::is_text_field(&self.doc, n)).map(|n| self.form.value(&self.doc, n));
         self.form.caret = self.focus_value.as_ref().map_or(0, |v| v.chars().count());
         self.form.anchor = None;
+        self.form.preedit = None;
         self.interaction_dirty = true;
     }
 

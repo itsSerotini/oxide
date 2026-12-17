@@ -2586,4 +2586,32 @@ mod tests {
         let last_text = d.items.iter().rposition(|i| matches!(i, PaintItem::Text { .. })).unwrap();
         assert!(rings.iter().all(|&k| k > last_text), "rings paint over the text");
     }
+
+    #[test]
+    fn ime_compositions_show_underlined_at_the_caret() {
+        let doc = oxide_html::parse("<body style='margin:0'><input id=q style='font-size:10px;padding:0;border:0'></body>");
+        let q =
+            doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some("q"))).unwrap();
+        let mut form = FormState::default();
+        form.values.insert(q, "ab".into());
+        form.focus = Some(q);
+        form.caret = 1;
+        form.preedit = Some("xyz".into());
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document_with(&doc, &styles, &form, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let t = texts(&d);
+        assert_eq!(t[0].0, "axyzb", "the composition shows at the caret");
+        let rects: Vec<Rect> = d
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                PaintItem::Rect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        let underline = rects.iter().find(|r| r.h == 1.0 && r.w > 1.0).expect("an underline");
+        assert_eq!((underline.x - t[0].1, underline.w), (5.0, 15.0), "under the three composed characters");
+        let caret = rects.iter().find(|r| r.w == 1.0 && r.h > 1.0).expect("a caret");
+        assert_eq!(caret.x - t[0].1, 20.0, "the caret follows the composition");
+    }
 }

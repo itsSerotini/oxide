@@ -355,6 +355,37 @@ impl Runtime {
         });
     }
 
+    /// The input method's composition changed (`None`: it ended without committing).
+    /// The text shows at the caret of the focused field; `compositionstart` /
+    /// `compositionupdate` fire on the way.
+    pub fn set_composition(&mut self, text: Option<String>) {
+        let Some(f) = with(|st| st.form.focus.filter(|&f| form::is_text_field(&st.doc, f))) else { return };
+        let text = text.filter(|t| !t.is_empty());
+        let old = with(|st| std::mem::replace(&mut st.form.preedit, text.clone()));
+        with(|st| st.interaction_dirty = true);
+        match (old.is_some(), &text) {
+            (false, Some(t)) => {
+                self.call_global("__oxide_composition", &[js_str("compositionstart"), id(Some(f)), js_str("")]);
+                self.call_global("__oxide_composition", &[js_str("compositionupdate"), id(Some(f)), js_str(t)]);
+            }
+            (true, Some(t)) => self.call_global("__oxide_composition", &[js_str("compositionupdate"), id(Some(f)), js_str(t)]),
+            (true, None) => self.call_global("__oxide_composition", &[js_str("compositionend"), id(Some(f)), js_str("")]),
+            (false, None) => {}
+        }
+    }
+
+    /// Text committed by an input method (or another text source): ends a composition
+    /// in progress (`compositionend`), then inserts the text.
+    pub fn commit_text(&mut self, text: &str) {
+        let composing = with(|st| st.form.preedit.take().is_some());
+        if composing {
+            with(|st| st.interaction_dirty = true);
+            let f = with(|st| st.form.focus);
+            self.call_global("__oxide_composition", &[js_str("compositionend"), id(f), js_str(text)]);
+        }
+        self.insert_text(text);
+    }
+
     /// The user picked option `index` (among all its `<option>`s) of a `<select>`.
     pub fn select_option(&mut self, node: NodeId, index: usize) {
         self.call_global("__oxide_selectOption", &[id(Some(node)), JsValue::from(index as f64)]);

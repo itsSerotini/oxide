@@ -36,6 +36,8 @@ pub enum HostMsg {
     },
     /// Text to insert into the focused field (committed IME text).
     Text(String),
+    /// The input method's composition (IME pre-edit text; `None`: it ended).
+    Composition(Option<String>),
     /// Clipboard text the user pasted (Ctrl+V): a `paste` event, then an insertion.
     Paste(String),
     /// The user picked option `index` (among all its options) in a `<select>`'s popup.
