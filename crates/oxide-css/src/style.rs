@@ -244,6 +244,11 @@ pub struct ComputedStyle {
     pub text_transform: TextTransform,
     pub text_indent: LP,
     pub white_space: WhiteSpace,
+    /// `overflow-wrap: break-word | anywhere` (or `word-wrap`): a word too long for its
+    /// line may break anywhere.
+    pub overflow_wrap: bool,
+    /// `word-break: break-all`: words may break between any two characters.
+    pub word_break_all: bool,
     pub letter_spacing: f32,
     pub word_spacing: f32,
     pub vertical_align: VerticalAlign,
@@ -340,6 +345,8 @@ impl ComputedStyle {
             text_transform: TextTransform::None,
             text_indent: LP::ZERO,
             white_space: WhiteSpace::Normal,
+            overflow_wrap: false,
+            word_break_all: false,
             letter_spacing: 0.0,
             word_spacing: 0.0,
             vertical_align: VerticalAlign::Baseline,
@@ -448,7 +455,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight, "font-style" => font_style,
         "line-height" => line_height, "text-align" => text_align, "text-decoration-line" => text_decoration_line,
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
-        "white-space" => white_space, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
+        "white-space" => white_space, "overflow-wrap" => overflow_wrap, "word-wrap" => overflow_wrap, "word-break" => word_break_all, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
         "vertical-align" => vertical_align, "list-style-type" => list_style_type, "list-style-position" => list_style_position,
         "border-spacing" => border_spacing, "outline-width" => outline_width, "outline-style" => outline_style,
         "outline-color" => outline_color, "outline-offset" => outline_offset, "cursor" => cursor,
@@ -466,6 +473,9 @@ fn is_inherited(name: &str) -> bool {
     matches!(
         name,
         "visibility"
+            | "overflow-wrap"
+            | "word-wrap"
+            | "word-break"
             | "color"
             | "font-family"
             | "font-size"
@@ -1084,6 +1094,27 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "text-decoration-color" => set!(s.text_decoration_color, values::color(v)),
         "text-transform" => set!(s.text_transform, kw_enum(v, TextTransform::parse)),
         "text-indent" => set!(s.text_indent, lp(v)),
+        "overflow-wrap" | "word-wrap" => set!(
+            s.overflow_wrap,
+            match keyword(v).as_deref() {
+                Some("normal") => Some(false),
+                Some("break-word" | "anywhere") => Some(true),
+                _ => None,
+            }
+        ),
+        "word-break" => set!(
+            s.word_break_all,
+            match keyword(v).as_deref() {
+                Some("normal" | "keep-all" | "auto-phrase") => Some(false),
+                Some("break-all") => Some(true),
+                // Deprecated: behaves like `overflow-wrap: anywhere`.
+                Some("break-word") => {
+                    s.overflow_wrap = true;
+                    Some(false)
+                }
+                _ => None,
+            }
+        ),
         "white-space" | "white-space-collapse" => set!(
             s.white_space,
             kw_enum(v, |k| WhiteSpace::parse(match k {

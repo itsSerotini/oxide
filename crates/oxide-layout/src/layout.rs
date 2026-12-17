@@ -373,12 +373,34 @@ impl Bfc {
 
 #[derive(Debug, Clone)]
 enum Piece {
-    Word { text: String, w: f32, style: Arc<ComputedStyle>, link: Hit, deco: (u8, Rgba) },
-    Space { w: f32, style: Arc<ComputedStyle>, link: Hit, breakable: bool, deco: (u8, Rgba) },
+    Word {
+        text: String,
+        w: f32,
+        style: Arc<ComputedStyle>,
+        link: Hit,
+        deco: (u8, Rgba),
+    },
+    Space {
+        w: f32,
+        style: Arc<ComputedStyle>,
+        link: Hit,
+        breakable: bool,
+        deco: (u8, Rgba),
+    },
     Break,
-    Atomic { idx: usize },
-    Start { style: Arc<ComputedStyle>, w: f32 },
-    End { style: Arc<ComputedStyle>, w: f32 },
+    /// A zero-width break opportunity inside a word (`word-break: break-all`).
+    Soft,
+    Atomic {
+        idx: usize,
+    },
+    Start {
+        style: Arc<ComputedStyle>,
+        w: f32,
+    },
+    End {
+        style: Arc<ComputedStyle>,
+        w: f32,
+    },
 }
 
 fn transform(text: &str, t: TextTransform, at_word_start: &mut bool) -> String {
@@ -1004,7 +1026,17 @@ impl<'t> Ctx<'t, '_> {
                                     last_space = true;
                                 }
                                 first = false;
-                                if !word.is_empty() {
+                                if !word.is_empty() && style.word_break_all && breakable {
+                                    for (ci, ch) in word.chars().enumerate() {
+                                        if ci > 0 {
+                                            out.push(Piece::Soft);
+                                        }
+                                        let text = ch.to_string();
+                                        let w = self.m.width(&text, &font);
+                                        out.push(Piece::Word { text, w, style: style.clone(), link: *link, deco: d });
+                                    }
+                                    last_space = false;
+                                } else if !word.is_empty() {
                                     let w = self.m.width(word, &font);
                                     out.push(Piece::Word { text: word.to_string(), w, style: style.clone(), link: *link, deco: d });
                                     last_space = false;
@@ -1058,7 +1090,9 @@ impl<'t> Ctx<'t, '_> {
         frag: &mut Fragment,
     ) -> (f32, Option<f32>) {
         let s = &*b.style;
-        let pieces = self.pieces(b, items);
+        let shared = self.pieces(b, items);
+        // Copied only if `overflow-wrap` has to split a word.
+        let mut pieces: std::borrow::Cow<'_, Vec<Piece>> = std::borrow::Cow::Borrowed(&*shared);
         let strut = FontSpec::from_style(s);
         let strut_a = self.m.baseline(&strut);
         let strut_d = strut.line_height - strut_a;
@@ -1070,7 +1104,7 @@ impl<'t> Ctx<'t, '_> {
         let mut y = 0.0f32;
         let mut first_baseline = None;
         let mut i = 0;
-        let n = pieces.len();
+        let mut n = pieces.len();
         let mut first_line = true;
         let mut bgs: Vec<Item> = Vec::new();
         let mut texts: Vec<Item> = Vec::new();
@@ -1103,6 +1137,7 @@ impl<'t> Ctx<'t, '_> {
                         break;
                     }
                     Piece::Word { w, .. } | Piece::Space { w, .. } | Piece::Start { w, .. } | Piece::End { w, .. } => *w,
+                    Piece::Soft => 0.0,
                     Piece::Atomic { idx, .. } => {
                         let idx = *idx;
                         atomics.entry(idx).or_insert_with(|| {
@@ -1117,6 +1152,34 @@ impl<'t> Ctx<'t, '_> {
                         f.rect.w + mg.l + mg.r
                     }
                 };
+                // `overflow-wrap`: a word too long for a line of its own is split where it
+                // stops fitting.
+                if line.is_empty()
+                    && wraps
+                    && pw > avail + 0.01
+                    && let Piece::Word { text, style, link, deco, .. } = &pieces[i]
+                    && style.overflow_wrap
+                    && text.chars().count() > 1
+                {
+                    let (text, style, link, deco) = (text.clone(), style.clone(), *link, *deco);
+                    let font = FontSpec::from_style(&style);
+                    let bounds: Vec<usize> = text.char_indices().map(|(b, _)| b).skip(1).collect();
+                    // The longest prefix that fits (at least one character).
+                    let (mut lo, mut hi) = (0usize, bounds.len() - 1);
+                    while lo < hi {
+                        let mid = (lo + hi).div_ceil(2);
+                        if self.m.width(&text[..bounds[mid]], &font) <= avail { lo = mid } else { hi = mid - 1 }
+                    }
+                    let cut = bounds[lo];
+                    let (head, tail) = (text[..cut].to_string(), text[cut..].to_string());
+                    let (hw, tw) = (self.m.width(&head, &font), self.m.width(&tail, &font));
+                    let v = pieces.to_mut();
+                    v[i] = Piece::Word { text: head, w: hw, style: style.clone(), link, deco };
+                    v.insert(i + 1, Piece::Soft);
+                    v.insert(i + 2, Piece::Word { text: tail, w: tw, style, link, deco });
+                    n = v.len();
+                    continue;
+                }
                 let is_space = matches!(pieces[i], Piece::Space { .. });
                 // Atomic inlines are soft wrap opportunities on both sides (UAX #14 class ID).
                 let is_atomic = matches!(pieces[i], Piece::Atomic { .. });
@@ -1137,6 +1200,9 @@ impl<'t> Ctx<'t, '_> {
                 line.push((i, pw));
                 w += pw;
                 if let Piece::Space { breakable: true, .. } = pieces[i] {
+                    last_break = Some(line.len());
+                }
+                if matches!(pieces[i], Piece::Soft) && wraps {
                     last_break = Some(line.len());
                 }
                 if is_atomic && wraps {
@@ -1192,7 +1258,7 @@ impl<'t> Ctx<'t, '_> {
                             }
                         }
                     }
-                    Piece::Break => (0.0, 0.0),
+                    Piece::Break | Piece::Soft => (0.0, 0.0),
                 };
                 max_a = max_a.max(a);
                 max_d = max_d.max(d);
@@ -1209,6 +1275,14 @@ impl<'t> Ctx<'t, '_> {
                 _ => 0.0,
             }
             .max(0.0);
+            // `justify`: every line but the last (and those ending in a forced break) gets
+            // the free space spread over its breakable spaces.
+            let justify_extra = if s.text_align == TextAlign::Justify && !forced && i < n && wraps {
+                let spaces = line.iter().filter(|(pi, _)| matches!(pieces[*pi], Piece::Space { breakable: true, .. })).count();
+                if spaces > 0 { ((avail - w) / spaces as f32).max(0.0) } else { 0.0 }
+            } else {
+                0.0
+            };
             let mut x = lx0 + line_indent + align;
 
             // Spans continuing from the previous line start at the line's left edge.
@@ -1257,6 +1331,11 @@ impl<'t> Ctx<'t, '_> {
                             run = Some((text.clone(), x, pw, style.clone(), *link, *deco));
                         }
                     },
+                    // Justified spaces end the run, so each word is placed on its own.
+                    Piece::Space { breakable: true, .. } if justify_extra > 0.0 => {
+                        flush(&mut run, &mut texts, self.m);
+                        x += justify_extra;
+                    }
                     Piece::Space { style, link, deco, .. } => match &mut run {
                         Some((t, _, rw, rs, rl, _)) if Arc::ptr_eq(rs, style) && rl == link => {
                             t.push(' ');
@@ -1300,7 +1379,7 @@ impl<'t> Ctx<'t, '_> {
                             open_spans.remove(pos);
                         }
                     }
-                    Piece::Break => {}
+                    Piece::Break | Piece::Soft => {}
                 }
                 x += pw;
             }
@@ -1840,6 +1919,7 @@ impl<'t> Ctx<'t, '_> {
             let (w, breakable) = match p {
                 Piece::Word { w, .. } | Piece::Start { w, .. } | Piece::End { w, .. } => (*w, false),
                 Piece::Space { w, breakable, .. } => (*w, *breakable),
+                Piece::Soft => (0.0, wraps),
                 Piece::Atomic { idx, .. } => {
                     let ab = atomic_box(items, *idx);
                     let m = margins(&ab.style, 0.0);
@@ -1985,6 +2065,51 @@ mod tests {
         // Sparse placement never goes back: the hole left in row 1 stays empty.
         assert_eq!(at("c"), (233.0, 40.0, 117.0));
         assert_eq!(at("d"), (0.0, 80.0, 117.0), "an implicit third row");
+    }
+
+    fn text_lines(d: &DisplayList) -> Vec<(f32, f32, String)> {
+        d.items
+            .iter()
+            .filter_map(|i| match i {
+                PaintItem::Text { x, y, text, .. } => Some((*x, *y, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn justify_spreads_words_except_on_the_last_line() {
+        // 5px per character: "aa bb cc" is 40px and " dd" doesn't fit in the 50px box.
+        let doc = oxide_html::parse(
+            "<body style='margin:0;font-size:10px;line-height:10px'><p style='margin:0;width:50px;text-align:justify'>aa bb cc dd ee</p></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let t = text_lines(&d);
+        // Line 1 gets 10px over its two spaces: words at 0, 20, 40.
+        assert_eq!(t[0], (0.0, 0.0, "aa".to_string()));
+        assert_eq!(t[1], (20.0, 0.0, "bb".to_string()));
+        assert_eq!(t[2], (40.0, 0.0, "cc".to_string()));
+        // The last line is left-aligned, as one run.
+        assert_eq!(t[3], (0.0, 10.0, "dd ee".to_string()));
+    }
+
+    #[test]
+    fn long_words_break_with_overflow_wrap_and_word_break() {
+        let layout = |style: &str| {
+            let doc = oxide_html::parse(&format!(
+                "<body style='margin:0;font-size:10px;line-height:10px'><p style='margin:0;width:30px;{style}'>ab abcdefghij</p></body>"
+            ));
+            let styles = compute_styles(&doc, &[], &StyleContext::default());
+            text_lines(&layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0)
+        };
+        let texts = |t: Vec<(f32, f32, String)>| t.into_iter().map(|(_, y, s)| (y, s)).collect::<Vec<_>>();
+        // Normal: the long word overflows on its own line.
+        assert_eq!(texts(layout("")), vec![(0.0, "ab".into()), (10.0, "abcdefghij".into())]);
+        // overflow-wrap: it moves to its own line, then splits where it stops fitting (6 chars).
+        assert_eq!(texts(layout("overflow-wrap:break-word")), vec![(0.0, "ab".into()), (10.0, "abcdef".into()), (20.0, "ghij".into())]);
+        // word-break: break-all fills each line, breaking anywhere.
+        assert_eq!(texts(layout("word-break:break-all")), vec![(0.0, "ab abc".into()), (10.0, "defghi".into()), (20.0, "j".into())]);
     }
 
     #[test]
