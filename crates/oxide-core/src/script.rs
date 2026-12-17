@@ -482,6 +482,14 @@ impl Broker {
             FromPage::ScriptsRan { count, ms } => {
                 tracing::info!(url = %self.page.url, scripts = count, ms, "scripts ran");
             }
+            FromPage::ScrollTo { x, y } => {
+                // Untrusted: only finite, non-negative positions.
+                if x.is_finite() && y.is_finite() {
+                    let (x, y) = (x.max(0.0), y.max(0.0));
+                    let _ = self.events.send(LoadEvent::ScrollTo { tab: self.tab, nav: self.nav, x, y });
+                    (self.wake)();
+                }
+            }
             FromPage::Pong(_) => unreachable!("pongs are handled in run_batch()"),
             FromPage::EvalResult(r) => {
                 if let Some(log) = &self.log {

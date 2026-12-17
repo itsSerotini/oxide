@@ -84,6 +84,9 @@ struct WindowState {
     /// The viewport size last sent to each tab's broker, and the latest one shown.
     viewports: std::collections::HashMap<oxide_core::TabId, (u64, f32, f32)>,
     last_viewport: Option<(f32, f32)>,
+    /// The layout and scroll position last sent to each tab's page.
+    geometry_sent: std::collections::HashMap<oxide_core::TabId, (u64, usize)>,
+    scroll_sent: std::collections::HashMap<oxide_core::TabId, (u64, i64, i64)>,
 }
 
 fn theme_from(t: Option<winit::window::Theme>) -> ThemeMode {
@@ -165,6 +168,8 @@ impl App {
             profile,
             viewports: Default::default(),
             last_viewport: None,
+            geometry_sent: Default::default(),
+            scroll_sent: Default::default(),
             last_save: Instant::now(),
             next_blink: None,
             loader,
@@ -178,6 +183,14 @@ impl ApplicationHandler<Wake> for App {
         let Some(w) = self.win.as_mut() else { return };
         let mut changed = false;
         for ev in w.loader.drain() {
+            // A page asked to scroll (`scrollTo`, `scrollIntoView`): the window owns scrolling.
+            if let oxide_core::loader::LoadEvent::ScrollTo { tab, nav, y, .. } = ev {
+                if w.shell.browser.tab(tab).is_some_and(|t| t.nav == nav) {
+                    w.shell.page_scroll.insert(tab, y);
+                    changed = true;
+                }
+                continue;
+            }
             changed |= w.shell.browser.apply_load_event(ev);
         }
         if changed {
@@ -485,6 +498,34 @@ impl WindowState {
     fn apply(&mut self, action: Action, event_loop: &ActiveEventLoop) {
         // Page clicks need the loader (script threads), which the shell doesn't own.
         let action = match action {
+            Action::PageGeometry { tab, nav, list: crate::shell::LayoutRef(list) } => {
+                // Once per layout: each element's border box (the union of its regions).
+                let key = (nav, std::sync::Arc::as_ptr(&list) as usize);
+                if self.geometry_sent.insert(tab, key) != Some(key) {
+                    let mut boxes: std::collections::HashMap<oxide_html::NodeId, [f32; 4]> = std::collections::HashMap::new();
+                    for (r, n) in &list.hits {
+                        boxes
+                            .entry(*n)
+                            .and_modify(|b| {
+                                let (x0, y0) = (b[0].min(r.x), b[1].min(r.y));
+                                let (x1, y1) = ((b[0] + b[2]).max(r.x + r.w), (b[1] + b[3]).max(r.y + r.h));
+                                *b = [x0, y0, x1 - x0, y1 - y0];
+                            })
+                            .or_insert([r.x, r.y, r.w, r.h]);
+                    }
+                    let msg =
+                        oxide_core::script::HostMsg::Layout { boxes: boxes.into_iter().collect(), width: list.width, height: list.height };
+                    self.loader.send(tab, msg);
+                }
+                return;
+            }
+            Action::PageScroll { tab, nav, x, y } => {
+                let key = (nav, x.round() as i64, y.round() as i64);
+                if self.scroll_sent.insert(tab, key) != Some(key) {
+                    self.loader.send(tab, oxide_core::script::HostMsg::Scroll(x.round(), y.round()));
+                }
+                return;
+            }
             Action::PageViewport { tab, nav, width, height } => {
                 // Once per page and size: the page reports its old media until restyled.
                 if self.viewports.insert(tab, (nav, width, height)) != Some((nav, width, height)) {

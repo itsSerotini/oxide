@@ -69,6 +69,19 @@ pub enum Action {
         tab: TabId,
         stop: bool,
     },
+    /// A page was laid out (`app.rs` sends its boxes to the page, once per layout).
+    PageGeometry {
+        tab: TabId,
+        nav: u64,
+        list: LayoutRef,
+    },
+    /// A page's scroll position (CSS px), sent to the page when it changes.
+    PageScroll {
+        tab: TabId,
+        nav: u64,
+        x: f32,
+        y: f32,
+    },
     /// A page is shown at a new size (CSS px); `app.rs` tells its broker.
     PageViewport {
         tab: TabId,
@@ -204,6 +217,8 @@ impl Shell {
             | Action::PageInput { .. }
             | Action::PageHang { .. }
             | Action::PageViewport { .. }
+            | Action::PageGeometry { .. }
+            | Action::PageScroll { .. }
             | Action::ClearData(_)
             | Action::DevTools(_) => {}
             Action::Navigate { tab, url, new_tab } => {
@@ -311,5 +326,21 @@ impl Shell {
                 self.browser.open_tab(url);
             }
         }
+    }
+}
+
+/// A page's display list, compared by identity (one per layout).
+#[derive(Clone)]
+pub struct LayoutRef(pub std::sync::Arc<oxide_layout::display::DisplayList>);
+
+impl PartialEq for LayoutRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for LayoutRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LayoutRef({} items)", self.0.items.len())
     }
 }

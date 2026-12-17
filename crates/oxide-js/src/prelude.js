@@ -314,6 +314,10 @@
   function rect() {
     return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() { return this; } };
   }
+  function mkRect(x, y, w, h) {
+    return { x, y, width: w, height: h, top: y, left: x, right: x + w, bottom: y + h, toJSON() { return this; } };
+  }
+  const isRootEl = (el) => el === document.documentElement || el === document.body;
 
   function nextElement(id, dir) {
     for (let s = dir > 0 ? O.next(id) : O.prev(id); s !== null; s = dir > 0 ? O.next(s) : O.prev(s))
@@ -475,14 +479,44 @@
     set defaultValue(v) { if (this.tagName === 'TEXTAREA') this.textContent = String(v); else this.setAttribute('value', String(v)); }
     get defaultChecked() { return this.hasAttribute('checked'); }
     get labels() { return this.id ? document.querySelectorAll('label[for="' + this.id + '"]') : []; }
-    scrollIntoView() {} scrollTo() {} scrollBy() {} scroll() {}
-    getBoundingClientRect() { return rect(); }
-    getClientRects() { return []; }
-    get offsetWidth() { return 0; } get offsetHeight() { return 0; } get offsetTop() { return 0; } get offsetLeft() { return 0; }
-    get offsetParent() { return null; }
-    get clientWidth() { return 0; } get clientHeight() { return 0; } get clientTop() { return 0; } get clientLeft() { return 0; }
-    get scrollWidth() { return 0; } get scrollHeight() { return 0; }
-    get scrollTop() { return 0; } set scrollTop(_) {} get scrollLeft() { return 0; } set scrollLeft(_) {}
+    // Geometry comes from the browser's last layout (page coordinates) and scroll.
+    scrollIntoView(arg) {
+      const r = O.rect(this.__id);
+      if (!r) return;
+      const s = O.scrollState();
+      const block = arg === false ? 'end' : (arg && typeof arg === 'object' && arg.block) || 'start';
+      let y = r[1];
+      if (block === 'center') y = r[1] - (innerHeight - r[3]) / 2;
+      else if (block === 'end') y = r[1] + r[3] - innerHeight;
+      else if (block === 'nearest') y = r[1] < s[1] ? r[1] : r[1] + r[3] > s[1] + innerHeight ? r[1] + r[3] - innerHeight : s[1];
+      O.scrollTo(s[0], Math.max(0, Math.min(y, Math.max(0, s[3] - innerHeight))));
+    }
+    scrollTo(x, y) { if (isRootEl(this)) global.scrollTo(x, y); }
+    scroll(x, y) { this.scrollTo(x, y); }
+    scrollBy(x, y) { if (isRootEl(this)) global.scrollBy(x, y); }
+    getBoundingClientRect() {
+      const r = O.rect(this.__id);
+      if (!r) return rect();
+      const s = O.scrollState();
+      return mkRect(r[0] - s[0], r[1] - s[1], r[2], r[3]);
+    }
+    getClientRects() { return O.rect(this.__id) ? [this.getBoundingClientRect()] : []; }
+    get offsetWidth() { const r = O.rect(this.__id); return r ? Math.round(r[2]) : 0; }
+    get offsetHeight() { const r = O.rect(this.__id); return r ? Math.round(r[3]) : 0; }
+    // No computed styles in the page: positioned ancestors aren't known, so the
+    // offset parent is the body (exact for the common unpositioned case).
+    get offsetParent() { return !O.rect(this.__id) || isRootEl(this) ? null : document.body; }
+    get offsetTop() { const r = O.rect(this.__id); return r && this.offsetParent ? Math.round(r[1]) : 0; }
+    get offsetLeft() { const r = O.rect(this.__id); return r && this.offsetParent ? Math.round(r[0]) : 0; }
+    get clientWidth() { if (this === document.documentElement) return innerWidth; const r = O.rect(this.__id); return r ? Math.round(r[2]) : 0; }
+    get clientHeight() { if (this === document.documentElement) return innerHeight; const r = O.rect(this.__id); return r ? Math.round(r[3]) : 0; }
+    get clientTop() { return 0; } get clientLeft() { return 0; }
+    get scrollWidth() { if (isRootEl(this)) return Math.max(innerWidth, Math.round(O.scrollState()[2])); return this.clientWidth; }
+    get scrollHeight() { if (isRootEl(this)) return Math.max(innerHeight, Math.round(O.scrollState()[3])); return this.clientHeight; }
+    get scrollTop() { return isRootEl(this) ? O.scrollState()[1] : 0; }
+    set scrollTop(v) { if (isRootEl(this)) global.scrollTo(O.scrollState()[0], v); }
+    get scrollLeft() { return isRootEl(this) ? O.scrollState()[0] : 0; }
+    set scrollLeft(v) { if (isRootEl(this)) global.scrollTo(v, O.scrollState()[1]); }
     attachShadow() { return this; }
     // <canvas>: a 2D context that accepts drawing calls but paints nothing (no canvas
     // rendering yet), so feature checks and colour parsing don't throw. No WebGL.
@@ -1279,10 +1313,42 @@
     get length() { return this._m.size; }
   }
   class Observer { constructor(cb) { this._cb = cb; } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
-  class IntersectionObserver extends Observer {
-    // Everything is reported visible once, so lazy loaders do their work.
-    observe(el) { setTimeout(() => this._cb([{ target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: rect(), intersectionRect: rect(), rootBounds: null, time: O.now() }], this), 0); }
+  // Intersection with the viewport, from the browser's layout. Before the first layout
+  // (headless runs) everything counts as visible, so lazy loaders still do their work.
+  const intersectionObservers = new Set();
+  class IntersectionObserver {
+    constructor(cb, opts) {
+      this._cb = cb; this._targets = new Map(); this.root = null;
+      this.rootMargin = (opts && opts.rootMargin) || '0px'; this.thresholds = [].concat((opts && opts.threshold) || 0);
+      intersectionObservers.add(this);
+    }
+    observe(el) { if (!this._targets.has(el)) { this._targets.set(el, undefined); setTimeout(() => this._check(), 0); } }
+    unobserve(el) { this._targets.delete(el); }
+    disconnect() { this._targets.clear(); intersectionObservers.delete(this); }
+    takeRecords() { return []; }
+    _check() {
+      const s = O.scrollState(); const laidOut = s[2] > 0 || s[3] > 0;
+      const m = parseFloat(this.rootMargin) || 0; const vw = innerWidth, vh = innerHeight;
+      const entries = [];
+      for (const [el, was] of this._targets) {
+        const r = laidOut ? O.rect(el.__id) : null;
+        let hit = !laidOut, ratio = hit ? 1 : 0, br = rect(), ir = rect();
+        if (r) {
+          const x = r[0] - s[0], y = r[1] - s[1];
+          br = mkRect(x, y, r[2], r[3]);
+          const x0 = Math.max(x, -m), y0 = Math.max(y, -m), x1 = Math.min(x + r[2], vw + m), y1 = Math.min(y + r[3], vh + m);
+          hit = x1 >= x0 && y1 >= y0;
+          if (hit) { ir = mkRect(x0, y0, x1 - x0, y1 - y0); const area = r[2] * r[3]; ratio = area > 0 ? ((x1 - x0) * (y1 - y0)) / area : 1; }
+        }
+        if (was !== hit) {
+          this._targets.set(el, hit);
+          entries.push({ target: el, isIntersecting: hit, intersectionRatio: ratio, boundingClientRect: br, intersectionRect: ir, rootBounds: mkRect(0, 0, vw, vh), time: O.now() });
+        }
+      }
+      if (entries.length) this._cb(entries, this);
+    }
   }
+  const recheckIntersections = () => { for (const o of intersectionObservers) o._check(); };
   const b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   global.btoa = (s) => {
     s = String(s); let o = '';
@@ -1319,14 +1385,24 @@
       serviceWorker: undefined, mediaDevices: undefined,
     },
     screen: { get width() { return O.viewport()[0]; }, get height() { return O.viewport()[1]; }, get availWidth() { return O.viewport()[0]; }, get availHeight() { return O.viewport()[1]; }, colorDepth: 24, pixelDepth: 24 },
-    devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, isSecureContext: true, origin: '',
+    devicePixelRatio: 1, isSecureContext: true, origin: '',
     performance: { now: () => O.now(), timeOrigin: Date.now(), mark() {}, measure() {}, getEntriesByType: () => [], getEntriesByName: () => [] },
     crypto: {
       getRandomValues(a) { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; },
       randomUUID() { return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => { const r = (Math.random() * 16) | 0; return (c === 'x' ? r : (r & 3) | 8).toString(16); }); },
     },
     structuredClone: (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))),
-    scrollTo() {}, scrollBy() {}, scroll() {}, focus() {}, blur() {}, print() {}, stop() {},
+    scrollTo(x, y) {
+      if (x && typeof x === 'object') { const s = O.scrollState(); y = x.top ?? s[1]; x = x.left ?? s[0]; }
+      O.scrollTo(Number(x) || 0, Number(y) || 0);
+    },
+    scroll(x, y) { this.scrollTo(x, y); },
+    scrollBy(x, y) {
+      const s = O.scrollState();
+      if (x && typeof x === 'object') { y = x.top ?? 0; x = x.left ?? 0; }
+      O.scrollTo(s[0] + (Number(x) || 0), s[1] + (Number(y) || 0));
+    },
+    focus() {}, blur() {}, print() {}, stop() {},
     // Same-window messaging (no frames yet): delivered to this window as a task.
     postMessage(data, targetOrigin) {
       const origin = location.origin;
@@ -1342,6 +1418,9 @@
   });
   Object.defineProperty(global, 'innerWidth', { get: () => O.viewport()[0], configurable: true });
   Object.defineProperty(global, 'innerHeight', { get: () => O.viewport()[1], configurable: true });
+  for (const [name, i] of [['scrollX', 0], ['scrollY', 1], ['pageXOffset', 0], ['pageYOffset', 1]]) {
+    Object.defineProperty(global, name, { get: () => O.scrollState()[i], configurable: true });
+  }
   Object.defineProperty(global, 'outerWidth', { get: () => O.viewport()[0], configurable: true });
   Object.defineProperty(global, 'outerHeight', { get: () => O.viewport()[1], configurable: true });
   Object.defineProperty(global, 'origin', { get: () => location.origin, configurable: true });
@@ -1607,6 +1686,8 @@
     if (stage === 'complete') { dispatch(global, new Event('load')); dispatch(global, new Event('pageshow')); }
   };
   global.__oxide_resize = () => dispatch(global, new Event('resize'));
+  global.__oxide_geometry = () => recheckIntersections();
+  global.__oxide_scrolled = () => { dispatch(document, new Event('scroll')); dispatch(global, new Event('scroll')); recheckIntersections(); };
   global.__oxide_fetchDone = (id, ok, status, statusText, url, body, headers) => {
     const p = pending.get(id);
     if (!p) return;

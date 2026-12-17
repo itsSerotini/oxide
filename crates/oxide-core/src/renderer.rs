@@ -105,6 +105,8 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
         // Answered in `run_page`, which owns the link.
+        HostMsg::Layout { boxes, width, height } => rt.set_layout(boxes, (width, height)),
+        HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
         HostMsg::Ping(_) | HostMsg::Eval(_) => {}
     }
 }
@@ -124,6 +126,7 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
                 FromPage::Fetch { id, request: FetchRequest { url, method, body, headers, mode, credentials } }
             }
             HostRequest::LoadScript { node, url } => FromPage::LoadScript { node, url },
+            HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
         });
     }
 }

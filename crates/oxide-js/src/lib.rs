@@ -258,6 +258,24 @@ impl Runtime {
         natives::with(|st| st.viewport = (w, h));
         self.call_global("__oxide_resize", &[]);
     }
+
+    /// The browser laid the page out: each element's border box (page coordinates) and
+    /// the page size. Geometry APIs answer from this until the next layout.
+    pub fn set_layout(&mut self, boxes: impl IntoIterator<Item = (NodeId, [f32; 4])>, page: (f32, f32)) {
+        natives::with(|st| {
+            st.geometry = boxes.into_iter().collect();
+            st.page_size = page;
+        });
+        self.call_global("__oxide_geometry", &[]);
+    }
+
+    /// The page was scrolled (by the user or after a `scrollTo`): fires `scroll`.
+    pub fn set_scroll(&mut self, x: f32, y: f32) {
+        let changed = natives::with(|st| std::mem::replace(&mut st.scroll, (x, y)) != (x, y));
+        if changed {
+            self.call_global("__oxide_scrolled", &[]);
+        }
+    }
 }
 
 impl Drop for Runtime {

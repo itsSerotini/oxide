@@ -253,3 +253,30 @@ fn resizing_a_page_that_doesnt_depend_on_the_viewport_restyles_nothing() {
     let updates = loader.drain().into_iter().filter(|e| matches!(e, LoadEvent::Updated { .. })).count();
     assert_eq!(updates, 0, "no media query or viewport unit changed");
 }
+
+#[test]
+fn pages_see_layout_geometry_and_can_scroll_the_window() {
+    let (mut loader, tab, page) =
+        load("<div id=box>box</div><script>addEventListener('scroll', () => document.title = 'scrolled ' + scrollY)</script>");
+    let b = by_id(&page.document, "box");
+    loader.send(tab, HostMsg::Layout { boxes: vec![(b, [8.0, 900.0, 120.0, 40.0])], width: 1024.0, height: 2000.0 });
+    loader.send(tab, HostMsg::Scroll(0.0, 100.0));
+    wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. } if page.title.as_deref() == Some("scrolled 100") => Some(()),
+        _ => None,
+    });
+    // The page reads real geometry and asks the browser to scroll.
+    loader.eval(
+        tab,
+        "const r = document.getElementById('box').getBoundingClientRect(); document.title = r.top + ',' + r.width; scrollTo(0, 850)",
+    );
+    let (y, nav) = wait(&mut loader, |e| match e {
+        LoadEvent::ScrollTo { y, nav, .. } => Some((*y, *nav)),
+        _ => None,
+    });
+    assert_eq!((y, nav), (850.0, 1));
+    wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. } if page.title.as_deref() == Some("800,120") => Some(()),
+        _ => None,
+    });
+}

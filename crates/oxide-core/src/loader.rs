@@ -61,6 +61,13 @@ pub enum LoadEvent {
         nav: u64,
         unresponsive: bool,
     },
+    /// The page asked to be scrolled to this position (`scrollTo`, `scrollIntoView`).
+    ScrollTo {
+        tab: TabId,
+        nav: u64,
+        x: f32,
+        y: f32,
+    },
     /// The renderer was stopped because it hung: by the watchdog, or `by_user` choosing
     /// *Stop*. The tab shows the stopped page.
     Hung {

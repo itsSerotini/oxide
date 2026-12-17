@@ -42,6 +42,15 @@ pub enum HostMsg {
     /// Liveness probe from the broker's watchdog. The page loop answers with
     /// [`FromPage::Pong`] between tasks, so a script stuck in a loop never answers.
     Ping(u64),
+    /// The browser laid the page out: each element's border box `[x, y, w, h]` in page
+    /// coordinates, and the page size. Geometry APIs answer from it.
+    Layout {
+        boxes: Vec<(NodeId, [f32; 4])>,
+        width: f32,
+        height: f32,
+    },
+    /// The page is scrolled to this position (CSS px).
+    Scroll(f32, f32),
     /// Run code typed into the DevTools console; the renderer answers with
     /// [`FromPage::EvalResult`].
     Eval(String),
@@ -120,6 +129,11 @@ pub enum FromPage {
     },
     /// The answer to [`HostMsg::Ping`].
     Pong(u64),
+    /// `scrollTo` / `scrollIntoView`: scroll the page to this position (CSS px).
+    ScrollTo {
+        x: f32,
+        y: f32,
+    },
     /// The value of a [`HostMsg::Eval`] (`Err`: what it threw).
     EvalResult(Result<String, String>),
 }

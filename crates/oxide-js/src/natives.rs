@@ -31,6 +31,9 @@ pub enum HostRequest {
     Fetch { id: u32, url: String, method: String, body: Option<Vec<u8>>, headers: Vec<(String, String)>, mode: String, credentials: String },
     /// A `<script src>` was inserted: answer with [`crate::Runtime::run_loaded_script`].
     LoadScript { node: NodeId, url: String },
+    /// `scrollTo` / `scrollIntoView`: scroll the page so its top-left is at this page
+    /// position (CSS px).
+    Scroll { x: f32, y: f32 },
 }
 
 /// Script access to the cookie jar (`document.cookie`), provided by the host.
@@ -96,6 +99,11 @@ pub(crate) struct State {
     /// Some `MutationObserver` is observing: record DOM changes.
     pub observing: bool,
     pub mutations: Vec<MutationRecord>,
+    /// Border boxes from the browser's last layout, in page coordinates.
+    pub geometry: std::collections::HashMap<NodeId, [f32; 4]>,
+    /// The laid-out page's size and the current scroll position.
+    pub page_size: (f32, f32),
+    pub scroll: (f32, f32),
 }
 
 thread_local! {
@@ -124,6 +132,9 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             cookies: None,
             observing: false,
             mutations: Vec::new(),
+            geometry: Default::default(),
+            page_size: (0.0, 0.0),
+            scroll: (0.0, 0.0),
         })
     });
 }
@@ -667,6 +678,35 @@ fn viewport(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
     Ok(JsArray::from_iter([JsValue::from(w as f64), JsValue::from(h as f64)], ctx).into())
 }
 
+/// `rect(id)`: the element's border box `[x, y, w, h]` in page coordinates from the last
+/// layout, or `null` if it has no box.
+fn rect(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = NodeId(a.first().map_or(Ok(0.0), |v| v.to_number(ctx))? as u32);
+    match with(|st| st.geometry.get(&id).copied()) {
+        Some(r) => Ok(JsArray::from_iter(r.iter().map(|v| JsValue::from(*v as f64)), ctx).into()),
+        None => Ok(JsValue::null()),
+    }
+}
+
+/// `[scrollX, scrollY, pageWidth, pageHeight]`.
+fn scroll_state(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let ((x, y), (w, h)) = with(|st| (st.scroll, st.page_size));
+    Ok(JsArray::from_iter([x, y, w, h].map(|v| JsValue::from(v as f64)), ctx).into())
+}
+
+/// `scrollTo(x, y)`: asks the browser to scroll the page.
+fn scroll_to(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x = a.first().map_or(Ok(0.0), |v| v.to_number(ctx))? as f32;
+    let y = a.get(1).map_or(Ok(0.0), |v| v.to_number(ctx))? as f32;
+    let (x, y) = (if x.is_finite() { x.max(0.0) } else { 0.0 }, if y.is_finite() { y.max(0.0) } else { 0.0 });
+    with(|st| {
+        st.requests.retain(|r| !matches!(r, HostRequest::Scroll { .. }));
+        st.requests.push(HostRequest::Scroll { x, y });
+        st.scroll = (x, y);
+    });
+    Ok(JsValue::undefined())
+}
+
 fn match_media(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let q = str_arg(a, 0, ctx)?;
     let (w, h) = with(|st| st.viewport);
@@ -840,6 +880,9 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("navigate", navigate, 1),
         ("setUrl", set_url, 1),
         ("viewport", viewport, 0),
+        ("rect", rect, 1),
+        ("scrollState", scroll_state, 0),
+        ("scrollTo", scroll_to, 2),
         ("matchMedia", match_media, 1),
         ("now", now, 0),
         ("setTimer", set_timer, 2),

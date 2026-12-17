@@ -532,6 +532,10 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
             if (page.media.width, page.media.height) != (vw, vh) {
                 actions.push(Action::PageViewport { tab: tab.id, nav: tab.nav, width: vw, height: vh });
             }
+            // The page's geometry APIs answer from this layout and scroll position.
+            actions.push(Action::PageGeometry { tab: tab.id, nav: tab.nav, list: crate::shell::LayoutRef(list.clone()) });
+            actions.push(Action::PageScroll { tab: tab.id, nav: tab.nav, x: 0.0, y: scroll });
+            // Everything the page emits from here on is withdrawn while the picker is on.
             let first_action = actions.len();
             let height = crate::webview::paint(ui, tab.id, page, &list, frame, scroll, actions);
             crate::devtools::page_overlay(ui, shell, tab.id, page, &list, frame, scroll, actions, first_action);

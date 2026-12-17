@@ -450,3 +450,46 @@ fn runaway_loops_hit_the_iteration_limit_and_later_scripts_still_run() {
     assert!(errors(&mut r).is_empty());
     assert!(body_html(&r).contains("12497500"), "{}", body_html(&r));
 }
+
+#[test]
+fn geometry_comes_from_the_browsers_layout() {
+    let mut r = rt("<body><div id=a>a</div><div id=far>far</div><span id=none></span></body>");
+    let (a, far) = (find(&r, "a"), find(&r, "far"));
+    // Before any layout: no boxes, and observers count everything as visible.
+    r.run_script(
+        None,
+        "window.seen = []; new IntersectionObserver((es) => es.forEach(e => seen.push(e.target.id + ':' + e.isIntersecting))).observe(document.getElementById('far'));
+         document.title = String(document.getElementById('a').getBoundingClientRect().width);",
+        "t.js",
+    );
+    r.run_timers(Instant::now() + Duration::from_millis(5));
+    assert_eq!(r.with_document(|d| d.title()), Some("0".into()));
+
+    r.set_layout([(a, [8.0, 10.0, 300.0, 20.0]), (far, [8.0, 2000.0, 300.0, 20.0])], (1024.0, 3000.0));
+    r.run_script(
+        None,
+        "const a = document.getElementById('a'); const b = a.getBoundingClientRect();
+         document.title = [b.x, b.y, b.width, b.height, a.offsetWidth, a.offsetTop, document.getElementById('none').offsetHeight,
+           document.documentElement.scrollHeight, seen.join()].join(' ');",
+        "t.js",
+    );
+    assert_eq!(r.with_document(|d| d.title()), Some("8 10 300 20 300 10 0 3000 far:true,far:false".into()));
+
+    // Scrolling moves client rects and fires `scroll`; the far element comes into view.
+    r.run_script(None, "window.scrolls = 0; addEventListener('scroll', () => scrolls++);", "t.js");
+    r.set_scroll(0.0, 1500.0);
+    r.run_script(
+        None,
+        "document.title = [document.getElementById('a').getBoundingClientRect().top, scrollY, scrolls, seen.join()].join(' ');",
+        "t.js",
+    );
+    assert_eq!(r.with_document(|d| d.title()), Some("-1490 1500 1 far:true,far:false,far:true".into()));
+
+    // scrollTo / scrollIntoView ask the browser to scroll.
+    r.run_script(None, "document.getElementById('far').scrollIntoView()", "t.js");
+    let scroll = r.take_requests().into_iter().find_map(|q| match q {
+        HostRequest::Scroll { x, y } => Some((x, y)),
+        _ => None,
+    });
+    assert_eq!(scroll, Some((0.0, 2000.0)));
+}
