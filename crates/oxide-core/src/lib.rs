@@ -180,7 +180,8 @@ pub fn host_of(url: &str) -> &str {
 /// HTTPS policy), assumes https for bare hosts, and sends anything else to search.
 pub fn resolve_input(input: &str) -> String {
     let s = input.trim();
-    if s.contains("://") {
+    // `data:` URLs have no `//`, so they'd otherwise be taken for a host name.
+    if s.contains("://") || s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
         return s.to_string();
     }
     let looks_like_host = !s.contains(' ')
@@ -659,6 +660,7 @@ mod tests {
         assert_eq!(resolve_input("http://a.org/x"), "http://a.org/x");
         assert_eq!(resolve_input("rust wgpu"), "https://duckduckgo.com/?q=rust+wgpu");
         assert_eq!(resolve_input("oxide://tokens"), "oxide://tokens");
+        assert_eq!(resolve_input("data:text/html,<p>hi</p>"), "data:text/html,<p>hi</p>");
     }
 
     #[test]
