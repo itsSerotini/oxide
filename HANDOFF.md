@@ -65,12 +65,13 @@ oxide/
     ├── oxide/        src/main.rs                          # binary `oxide`: tracing init, CLI (--dump), launches UI
     ├── oxide-ui/     src/{app,chrome,commands,fuzzy,icons,motion,pages,palette,shell,tokens,ui,webview}.rs
     ├── oxide-gfx/    src/{color,geom,image,quad,renderer,scene,text}.rs + quad.wgsl, image.wgsl
-    ├── oxide-core/   src/{lib,loader,page,image}.rs       # browser model + page pipeline + image loading
-    ├── oxide-net/    src/{lib,client,cache,cookies,charset}.rs
-    ├── oxide-html/   src/{lib,dom,tokenizer,tree_builder,entities}.rs, tests/tree.rs
+    ├── oxide-core/   src/{lib,loader,page,image,script,renderer,ipc,sandbox,watchdog,profile,session,devtools}.rs
+    │                                                      # browser model, page pipeline, broker, renderer processes, profile
+    ├── oxide-net/    src/{lib,client,cache,cookies,charset,schema}.rs
+    ├── oxide-html/   src/{lib,dom,tokenizer,tree_builder,entities,mutate,form}.rs, tests/tree.rs
     ├── oxide-css/    src/{lib,tokenizer,parser,selector,media,values,style}.rs
     ├── oxide-layout/ src/{lib,boxes,layout,display,text}.rs
-    └── oxide-js/     src/lib.rs                           # stub: ScriptEngine trait only
+    └── oxide-js/     src/{lib,natives,input}.rs + prelude.js   # Boa runtime, DOM bindings, input
 ```
 
 | Crate | Responsibility | Key deps (versions from root `Cargo.toml`) | Internal deps |
@@ -78,21 +79,19 @@ oxide/
 | `oxide` (bin) | entry point, CLI | tracing-subscriber 0.3, anyhow, url | ui, core, css, gfx, layout |
 | `oxide-ui` | window, event loop, chrome, palette, page view, design tokens | winit 0.30.13, pollster 0.4 | core, gfx, css, net, layout, html |
 | `oxide-gfx` | wgpu renderer: SDF quads, text (glyphon), images | wgpu 30.0.2, glyphon 0.12 (cosmic-text 0.19), bytemuck | — |
-| `oxide-core` | `Browser` model (tabs/workspaces/history), load pipeline, `Loader` (Tokio), image fetch/decode | tokio 1.54, image 0.25 (png/jpeg/gif/webp/ico/bmp), resvg 0.51, base64 0.22, percent-encoding | net, html, css |
-| `oxide-net` | HTTP client, TLS, cache, cookies, charset | hyper 1.13, hyper-util 0.1.22, hyper-rustls 0.27 (aws-lc-rs, http1+http2, webpki-roots), rustls 0.23 (`prefer-post-quantum`), url, cookie 0.18, encoding_rs, parking_lot | — |
+| `oxide-core` | `Browser` model (tabs/workspaces/history), load pipeline, `Loader` (Tokio), image fetch/decode, broker + renderer processes (IPC, sandbox, watchdog), SQLite profile, DevTools data | tokio 1.54, image 0.25 (png/jpeg/gif/webp/ico/bmp), resvg 0.51, base64 0.22, percent-encoding, serde + postcard (IPC), rusqlite 0.44, windows-sys | net, html, css, js |
+| `oxide-net` | HTTP client, TLS, memory + disk cache, persistent partitioned cookies, charset, schema migrations | hyper 1.13, hyper-util 0.1.22, hyper-rustls 0.27 (aws-lc-rs, http1+http2, webpki-roots), rustls 0.23 (`prefer-post-quantum`), url, cookie 0.18, psl, encoding_rs, flate2, brotli-decompressor, rusqlite, parking_lot | — |
 | `oxide-html` | tokenizer, tree builder, arena DOM | string_cache 0.8, smallvec 1.15 | — |
 | `oxide-css` | CSS syntax, selectors, media queries, values, cascade | rayon 1.12, smallvec | html |
 | `oxide-layout` | box tree, layout algorithms, display list | — | html, css |
-| `oxide-js` | stub (`ScriptEngine` trait) | — | — |
+| `oxide-js` | Boa runtime, event loop primitives, DOM bindings (`natives.rs` + `prelude.js`), input | boa_engine 0.22 | html, css |
 
-These are pinned in the root `Cargo.toml` but **not used by any crate yet** (they cost nothing until used):
-- `boa_engine 0.22` (JavaScript)
-- `rusqlite 0.44` (bundled SQLite)
-- `ipc-channel 0.23`
+Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is commented with the NEXT_STEPS milestone that will use it; they cost nothing until used):
 - `quinn 0.11`, `h3 0.0.9` and `h3-quinn` (HTTP/3)
-- `adblock 0.13`, `publicsuffix 2.3`
-- `cssparser 0.38`
-- `bumpalo`, `indexmap`, `crossbeam-channel`, `lru`, `unicode-segmentation`
+- `adblock 0.13` (content blocker)
+- `bumpalo`, `indexmap`, `lru`, `unicode-segmentation`
+
+> Sections 3.1–3.6 below describe the Phase 3 pipeline. Where a later phase changed something, the change is in §6 (Phase 4) or §6b (Phase 5), and the Phase 3 text says so.
 
 ---
 
@@ -473,7 +472,7 @@ These are pinned in the root `Cargo.toml` but **not used by any crate yet** (the
 - Tabs load lazily on first activation.
 - `apply_load_event` drops stale events by comparing `nav`.
 - `tick()` hibernates background tabs after `HIBERNATE_AFTER` (10 min): it drops the `Page` and keeps the history.
-- `Browser::with_demo_session()` seeds the demo tabs. **Nothing is persisted** (no SQLite yet).
+- `Browser::with_demo_session()` seeds the demo tabs on first run. Since Phase 5 the session, history and bookmarks persist in SQLite (§6b).
 - Helpers: `resolve_input` (URLs as typed; bare hosts get https; everything else goes to DuckDuckGo search), `host_of`, `title_for_url`.
 
 **Load pipeline** (`page.rs`):
@@ -502,7 +501,7 @@ These are pinned in the root `Cargo.toml` but **not used by any crate yet** (the
 
 **JavaScript:** implemented in Phase 4. See §6. `Page` also gained `sheets`, `media` and `scripts` (`PageScript { node, name, source }`), and `images` is now an `Arc<ImageStore>` so snapshots share it.
 
-**IPC / multi-process: none.** There are no renderer processes, sandboxing or `ipc-channel` use. The page pipeline runs in-process on Tokio and blocking threads, and the `Page` is shared with the UI thread via `Arc`.
+**IPC / multi-process:** added in Phase 5 (§6b). Loading, parsing and styling still run in the browser process on Tokio and blocking threads, and the `Page` is shared with the UI thread via `Arc`; each page's DOM and scripts run in a sandboxed renderer process.
 
 ---
 
@@ -546,20 +545,15 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
 
 ## 5. Known limitations, stubs & technical debt
 
-- **Markers:** there is no `todo!()` or `unimplemented!()`. Four `unreachable!()` calls guard invariants:
-  - `crates/oxide-html/src/tree_builder.rs:233`
-  - `crates/oxide-layout/src/boxes.rs:162` and `:327`
-  - `crates/oxide-layout/src/layout.rs:395`
-- **JS:** none. `<script>` is ignored, `<noscript>` content is rendered (scripting is treated as disabled), and the `scripting: none` media feature is true.
-- **Interactivity:**
-  - Only link clicks reach the page; there are no page-level mouse or keyboard events.
-  - `:hover`, `:focus` and `:active` never match.
-  - Forms are drawn as static boxes: you can't type in them or submit them.
-  - No text selection, find-in-page, fragment (`#anchor`) scrolling or `target=_blank` handling. Middle-click doesn't open a tab.
-- **DOM:** immutable after parsing (no removal or reparent API; `NodeId`s are dense and append-only). `Page` is immutable inside an `Arc`.
+*This list was written after Phase 3; items fixed later are marked. Current JS and input gaps are in §6 ("Phase 4 gaps").*
+
+- **Markers:** there is no `todo!()` or `unimplemented!()`. A few `unreachable!()` calls guard invariants (`rg 'unreachable!'` lists them).
+- **JS:** *fixed in Phase 4* (Boa, §6).
+- **Interactivity:** pointer, keyboard, focus, `:hover`/`:focus`/`:active` and form editing *were added in Phase 4*. Still missing: text selection, find-in-page, fragment (`#anchor`) scrolling, `target=_blank` handling, middle-click to open a tab.
+- **DOM:** *mutable since Phase 4* (`mutate.rs`). `NodeId`s stay append-only (detached nodes remain in the arena), and each published `Page` snapshot is immutable inside an `Arc`.
 - **HTML parser gaps:** adoption agency/formatting reconstruction, foster parenting, `<template>` contents, foreign-content rules, the full entity table, quirks/limited-quirks detection (only "has a doctype").
 - **CSS gaps:**
-  - Missing features: Grid layout (falls back to flex), transforms, transitions/animations, gradients, box-shadow, text-shadow, outline, filters, `@font-face` (no web fonts), multiple background layers.
+  - Missing features: Grid layout (falls back to flex), transforms, transitions/animations, gradients, box-shadow, text-shadow, filters, `@font-face` (no web fonts), multiple background layers.
   - Missing properties: `background-origin`/`clip`/`attachment`, `object-fit`, `aspect-ratio`, `columns`, `writing-mode`/`direction` (no RTL).
   - Partial or missing pseudo-classes: `:has()`, `:lang()`, `:nth-child(… of S)`.
   - `@supports` is always applied and `light-dark()` always takes the light value.
@@ -580,11 +574,11 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
   - Cascade and layout are full recomputations (no incremental restyle or relayout).
 - **Responsiveness:** media queries and `vw`/`vh` are evaluated once per load, not on resize.
 - **Network:**
-  - Missing: HTTP/3, response compression, DNS prefetch, a disk cache, `Vary`/`Expires`, a content blocker, the public-suffix list (cookie site = last two labels), persistent cookies.
-  - No `Referer`, `Origin`, or `Sec-Fetch-*` headers.
+  - Missing: HTTP/3, DNS prefetch, a content blocker. (Compression, the disk cache, `Vary`, `Expires` on cookies, persistent cookies and the public-suffix list were added later.)
+  - No `Referer` or `Sec-Fetch-*` headers (`Origin` is sent for CORS since Phase 4).
   - The user agent advertises Windows unconditionally.
-- **Platform:** the macOS window attributes (`app.rs`) were never compiled; Linux is untested. The window has no app icon (§7). There's no installer or bundling.
-- **Persistence:** none (history, bookmarks, session and cookies are lost on exit).
+- **Platform:** the macOS window attributes (`app.rs`) were never compiled; Linux is untested. There's no installer or bundling. (The app icon was added; §7.)
+- **Persistence:** *added in Phase 5* (§6b).
 - **Tooling gotchas** (Windows):
   - A running `target/debug/oxide.exe` locks the binary, so `cargo build` fails with "Access is denied"; kill the process first.
   - Commands that hit the network should be given timeouts.
