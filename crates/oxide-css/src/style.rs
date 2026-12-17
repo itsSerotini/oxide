@@ -256,6 +256,8 @@ pub struct ComputedStyle {
     pub list_style_position: ListStylePosition,
     /// Horizontal `border-spacing` between table cells, in px.
     pub border_spacing: f32,
+    /// `border-collapse: collapse`.
+    pub border_collapse: bool,
 
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
@@ -353,6 +355,7 @@ impl ComputedStyle {
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
             border_spacing: 0.0,
+            border_collapse: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Nowrap,
             flex_grow: 0.0,
@@ -397,11 +400,14 @@ impl ComputedStyle {
             text_transform: parent.text_transform,
             text_indent: parent.text_indent,
             white_space: parent.white_space,
+            overflow_wrap: parent.overflow_wrap,
+            word_break_all: parent.word_break_all,
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             list_style_type: parent.list_style_type,
             list_style_position: parent.list_style_position,
             border_spacing: parent.border_spacing,
+            border_collapse: parent.border_collapse,
             custom: parent.custom.clone(),
             ..Self::initial()
         }
@@ -457,7 +463,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
         "white-space" => white_space, "overflow-wrap" => overflow_wrap, "word-wrap" => overflow_wrap, "word-break" => word_break_all, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
         "vertical-align" => vertical_align, "list-style-type" => list_style_type, "list-style-position" => list_style_position,
-        "border-spacing" => border_spacing, "outline-width" => outline_width, "outline-style" => outline_style,
+        "border-spacing" => border_spacing, "border-collapse" => border_collapse, "outline-width" => outline_width, "outline-style" => outline_style,
         "outline-color" => outline_color, "outline-offset" => outline_offset, "cursor" => cursor,
         "flex-direction" => flex_direction, "flex-wrap" => flex_wrap, "flex-grow" => flex_grow, "flex-shrink" => flex_shrink,
         "flex-basis" => flex_basis, "order" => order, "justify-content" => justify_content, "align-items" => align_items,
@@ -491,6 +497,7 @@ fn is_inherited(name: &str) -> bool {
             | "list-style-type"
             | "list-style-position"
             | "border-spacing"
+            | "border-collapse"
             | "cursor"
     )
 }
@@ -1145,6 +1152,14 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "cursor" => set!(s.cursor, significant(v).filter_map(|c| c.ident()).last().and_then(|k| Cursor::parse(&k.to_ascii_lowercase()))),
         "list-style-type" => set!(s.list_style_type, kw_enum(v, ListStyleType::parse)),
         "list-style-position" => set!(s.list_style_position, kw_enum(v, ListStylePosition::parse)),
+        "border-collapse" => set!(
+            s.border_collapse,
+            match keyword(v).as_deref() {
+                Some("collapse") => Some(true),
+                Some("separate") => Some(false),
+                _ => None,
+            }
+        ),
         "border-spacing" => set!(s.border_spacing, significant(v).next().and_then(|c| values::length_px(c, ctx)).filter(|w| *w >= 0.0)),
         "flex-direction" => set!(s.flex_direction, kw_enum(v, FlexDirection::parse)),
         "flex-wrap" => set!(s.flex_wrap, kw_enum(v, FlexWrap::parse)),

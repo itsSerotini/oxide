@@ -428,6 +428,15 @@ fn transform(text: &str, t: TextTransform, at_word_start: &mut bool) -> String {
     }
 }
 
+/// A table cell placed on the table grid.
+struct Slot<'t> {
+    cell: &'t LayoutBox,
+    row: usize,
+    col: usize,
+    colspan: usize,
+    rowspan: usize,
+}
+
 struct AbsPending<'t> {
     b: &'t LayoutBox,
     sx: f32,
@@ -1466,6 +1475,8 @@ impl<'t> Ctx<'t, '_> {
             }
             let single_line = lines.len() == 1;
             let mut y = 0.0;
+            // Each line's children (by index in `frag.children`), for `align-content`.
+            let mut line_children: Vec<std::ops::Range<usize>> = Vec::new();
             for (li, range) in lines.iter().enumerate() {
                 let gaps = col_gap * (range.len().saturating_sub(1)) as f32;
                 let sum: f32 = its[range.clone()].iter().map(|i| i.hyp + i.mg.l + i.mg.r).sum();
@@ -1539,10 +1550,33 @@ impl<'t> Ctx<'t, '_> {
                         frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
                     }
                 }
+                let first_child = frag.children.len();
                 frag.children.extend(frags);
+                line_children.push(first_child..frag.children.len());
                 y += cross;
                 if li + 1 < lines.len() {
                     y += row_gap;
+                }
+            }
+            // align-content: distribute a definite height's free space among the lines.
+            if let Some(h) = spec_h
+                && line_children.len() > 1
+                && h > y
+            {
+                let (free, k) = (h - y, line_children.len() as f32);
+                let (start, between) = match s.align_content {
+                    Alignment::Center => (free / 2.0, 0.0),
+                    Alignment::FlexEnd | Alignment::End => (free, 0.0),
+                    Alignment::SpaceBetween => (0.0, free / (k - 1.0)),
+                    Alignment::SpaceAround => (free / (2.0 * k), free / k),
+                    Alignment::SpaceEvenly => (free / (k + 1.0), free / (k + 1.0)),
+                    _ => (0.0, 0.0),
+                };
+                for (li, range) in line_children.into_iter().enumerate() {
+                    let dy = start + between * li as f32;
+                    for c in &mut frag.children[range] {
+                        c.rect.y += dy;
+                    }
                 }
             }
             y
@@ -1663,30 +1697,67 @@ impl<'t> Ctx<'t, '_> {
             .clamp(1, 1000)
     }
 
+    /// `rowspan` (0 means "to the end of the table").
+    fn rowspan(&self, cell: &LayoutBox) -> usize {
+        cell.node
+            .and_then(|n| self.doc.element(n))
+            .and_then(|e| e.attr("rowspan"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .min(65534)
+    }
+
+    /// Places cells on the table grid: each takes the first column not covered by a
+    /// `rowspan` from a row above. Returns the slots and the column count.
+    fn table_slots(&self, rows: &[(&'t LayoutBox, Vec<&'t LayoutBox>)]) -> (Vec<Slot<'t>>, usize) {
+        let nrows = rows.len();
+        let mut taken: std::collections::HashSet<(usize, usize)> = Default::default();
+        let mut slots = Vec::new();
+        let mut ncols = 0;
+        for (r, (_, cells)) in rows.iter().enumerate() {
+            let mut col = 0;
+            for &cell in cells {
+                while taken.contains(&(r, col)) {
+                    col += 1;
+                }
+                let colspan = self.colspan(cell);
+                let rowspan = match self.rowspan(cell) {
+                    0 => nrows - r,
+                    n => n.min(nrows - r),
+                }
+                .max(1);
+                for rr in r..r + rowspan {
+                    for cc in col..col + colspan {
+                        taken.insert((rr, cc));
+                    }
+                }
+                slots.push(Slot { cell, row: r, col, colspan, rowspan });
+                col += colspan;
+                ncols = ncols.max(col);
+            }
+        }
+        (slots, ncols)
+    }
+
     /// Column min/max widths (border-box, without spacing).
-    fn table_columns(&mut self, rows: &[(&'t LayoutBox, Vec<&'t LayoutBox>)]) -> (Vec<f32>, Vec<f32>) {
-        let ncols = rows.iter().map(|(_, cells)| cells.iter().map(|c| self.colspan(c)).sum::<usize>()).max().unwrap_or(0);
+    fn table_columns(&mut self, slots: &[Slot<'t>], ncols: usize) -> (Vec<f32>, Vec<f32>) {
         let mut mins = vec![0.0f32; ncols];
         let mut maxs = vec![0.0f32; ncols];
         let mut spanning = Vec::new();
-        for (_, cells) in rows {
-            let mut col = 0;
-            for c in cells {
-                let span = self.colspan(c);
-                let (mut mn, mut mx) = self.intrinsic(c);
-                if let Some(w) = c.style.width.lp().filter(|w| w.percent == 0.0) {
-                    let w = border_box_width(&c.style, w, 0.0);
-                    // A fixed cell width is a floor for both, as in browsers.
-                    mn = mn.max(w.min(mn.max(w)));
-                    mx = w.max(mn);
-                }
-                if span == 1 {
-                    mins[col] = mins[col].max(mn);
-                    maxs[col] = maxs[col].max(mx);
-                } else {
-                    spanning.push((col, span, mn, mx));
-                }
-                col += span;
+        for sl in slots {
+            let c = sl.cell;
+            let (mut mn, mut mx) = self.intrinsic(c);
+            if let Some(w) = c.style.width.lp().filter(|w| w.percent == 0.0) {
+                let w = border_box_width(&c.style, w, 0.0);
+                // A fixed cell width is a floor for both, as in browsers.
+                mn = mn.max(w.min(mn.max(w)));
+                mx = w.max(mn);
+            }
+            if sl.colspan == 1 {
+                mins[sl.col] = mins[sl.col].max(mn);
+                maxs[sl.col] = maxs[sl.col].max(mx);
+            } else {
+                spanning.push((sl.col, sl.colspan, mn, mx));
             }
         }
         for (col, span, mn, mx) in spanning {
@@ -1715,9 +1786,11 @@ impl<'t> Ctx<'t, '_> {
     fn table(&mut self, b: &'t LayoutBox, cb_w: f32, avail_w: f32, width_fixed: bool, off: (f32, f32), frag: &mut Fragment) -> (f32, f32) {
         let s = &*b.style;
         let (rows, captions) = Self::table_rows(b);
-        let spacing = s.border_spacing;
-        let (mins, maxs) = self.table_columns(&rows);
-        let ncols = mins.len();
+        // Collapsed borders: no spacing, and neighbouring cells share one border.
+        let collapse = s.border_collapse;
+        let spacing = if collapse { 0.0 } else { s.border_spacing };
+        let (slots, ncols) = self.table_slots(&rows);
+        let (mins, maxs) = self.table_columns(&slots, ncols);
         let spacing_total = spacing * (ncols as f32 + 1.0);
         let sum_min: f32 = mins.iter().sum();
         let sum_max: f32 = maxs.iter().sum();
@@ -1759,53 +1832,74 @@ impl<'t> Ctx<'t, '_> {
             cx += c + spacing;
         }
         col_x.push(cx);
-        for (row, cells) in &rows {
-            let mut fr: Vec<Fragment> = Vec::new();
-            let mut row_h = definite(row.style.height, None).unwrap_or(0.0);
-            let mut col = 0;
-            for c in cells {
-                let span = self.colspan(c).min(ncols.saturating_sub(col)).max(1);
-                if col >= ncols {
-                    break;
-                }
-                let end = (col + span).min(ncols);
-                let w = cols[col..end].iter().sum::<f32>() + spacing * (end - col - 1) as f32;
-                let mut f = self.block(c, content_w, None, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
-                if let Some(h) = definite(c.style.height, None) {
-                    f.rect.h = f.rect.h.max(border_box_height(&c.style, h, content_w));
-                }
-                f.rect.x = off.0 + col_x[col];
-                row_h = row_h.max(f.rect.h);
-                fr.push(f);
-                col = end;
+
+        // Cells at their column widths.
+        let mut cell_frags: Vec<Fragment> = Vec::with_capacity(slots.len());
+        for sl in &slots {
+            let end = (sl.col + sl.colspan).min(ncols);
+            let w = cols[sl.col..end].iter().sum::<f32>() + spacing * (end - sl.col).saturating_sub(1) as f32;
+            let mut f = self.block(sl.cell, content_w, None, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
+            if let Some(h) = definite(sl.cell.style.height, None) {
+                f.rect.h = f.rect.h.max(border_box_height(&sl.cell.style, h, content_w));
             }
+            if collapse && let Some(bd) = &mut f.border {
+                // The cell above / to the left already drew the shared border.
+                if sl.row > 0 {
+                    bd.widths[0] = 0.0;
+                }
+                if sl.col > 0 {
+                    bd.widths[3] = 0.0;
+                }
+            }
+            cell_frags.push(f);
+        }
+        // Row heights: single-row cells first, then spanning cells extend their last row.
+        let mut row_h: Vec<f32> = rows.iter().map(|(row, _)| definite(row.style.height, None).unwrap_or(0.0)).collect();
+        for (sl, f) in slots.iter().zip(&cell_frags) {
+            if sl.rowspan == 1 {
+                row_h[sl.row] = row_h[sl.row].max(f.rect.h);
+            }
+        }
+        for (sl, f) in slots.iter().zip(&cell_frags) {
+            if sl.rowspan > 1 {
+                let rows_end = sl.row + sl.rowspan;
+                let have: f32 = row_h[sl.row..rows_end].iter().sum::<f32>() + spacing * (sl.rowspan - 1) as f32;
+                if f.rect.h > have {
+                    row_h[rows_end - 1] += f.rect.h - have;
+                }
+            }
+        }
+        let mut row_y = Vec::with_capacity(rows.len());
+        for (r, (row, _)) in rows.iter().enumerate() {
+            row_y.push(y);
             if !std::ptr::eq(*row, b) {
                 let bg = row.style.background();
                 if bg.a > 0 {
                     frag.items.push(Item::Rect {
-                        rect: Rect::new(off.0 + spacing, off.1 + y, content_w - 2.0 * spacing, row_h),
+                        rect: Rect::new(off.0 + spacing, off.1 + y, content_w - 2.0 * spacing, row_h[r]),
                         color: bg,
                         radius: [0.0; 4],
                     });
                 }
             }
-            for (mut f, c) in fr.into_iter().zip(cells.iter()) {
-                let extra = row_h - f.rect.h;
-                let dy = match c.style.vertical_align {
-                    VerticalAlign::Top | VerticalAlign::TextTop => 0.0,
-                    VerticalAlign::Bottom | VerticalAlign::TextBottom => extra,
-                    VerticalAlign::Baseline => 0.0,
-                    _ => extra / 2.0,
-                };
-                f.shift_content(dy);
-                f.rect.h = row_h;
-                f.rect.y = off.1 + y;
-                if frag.baseline.is_none() {
-                    frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
-                }
-                frag.children.push(f);
+            y += row_h[r] + spacing;
+        }
+        for (sl, mut f) in slots.iter().zip(cell_frags) {
+            let h = row_h[sl.row..sl.row + sl.rowspan].iter().sum::<f32>() + spacing * (sl.rowspan - 1) as f32;
+            let extra = h - f.rect.h;
+            let dy = match sl.cell.style.vertical_align {
+                VerticalAlign::Top | VerticalAlign::TextTop | VerticalAlign::Baseline => 0.0,
+                VerticalAlign::Bottom | VerticalAlign::TextBottom => extra,
+                _ => extra / 2.0,
+            };
+            f.shift_content(dy);
+            f.rect.h = h;
+            f.rect.x = off.0 + col_x[sl.col];
+            f.rect.y = off.1 + row_y[sl.row];
+            if frag.baseline.is_none() {
+                frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
             }
-            y += row_h + spacing;
+            frag.children.push(f);
         }
         (content_w, y)
     }
@@ -1896,8 +1990,10 @@ impl<'t> Ctx<'t, '_> {
                 }
                 BoxKind::Table => {
                     let (rows, _) = Self::table_rows(b);
-                    let (mins, maxs) = self.table_columns(&rows);
-                    let sp = s.border_spacing * (mins.len() as f32 + 1.0);
+                    let (slots, ncols) = self.table_slots(&rows);
+                    let (mins, maxs) = self.table_columns(&slots, ncols);
+                    let spacing = if s.border_collapse { 0.0 } else { s.border_spacing };
+                    let sp = spacing * (mins.len() as f32 + 1.0);
                     (mins.iter().sum::<f32>() + sp, maxs.iter().sum::<f32>() + sp)
                 }
             };
@@ -2098,7 +2194,7 @@ mod tests {
     fn long_words_break_with_overflow_wrap_and_word_break() {
         let layout = |style: &str| {
             let doc = oxide_html::parse(&format!(
-                "<body style='margin:0;font-size:10px;line-height:10px'><p style='margin:0;width:30px;{style}'>ab abcdefghij</p></body>"
+                "<body style='margin:0;font-size:10px;line-height:10px'><div style='{style}'><p style='margin:0;width:30px'>ab abcdefghij</p></div></body>"
             ));
             let styles = compute_styles(&doc, &[], &StyleContext::default());
             text_lines(&layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0)
@@ -2110,6 +2206,46 @@ mod tests {
         assert_eq!(texts(layout("overflow-wrap:break-word")), vec![(0.0, "ab".into()), (10.0, "abcdef".into()), (20.0, "ghij".into())]);
         // word-break: break-all fills each line, breaking anywhere.
         assert_eq!(texts(layout("word-break:break-all")), vec![(0.0, "ab abc".into()), (10.0, "defghi".into()), (20.0, "j".into())]);
+    }
+
+    #[test]
+    fn rowspan_pushes_later_cells_aside_and_collapse_shares_borders() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><table style='border-spacing:0'>\
+             <tr><td id=a rowspan=2 style='padding:0;width:40px;height:50px'></td><td id=b style='padding:0;width:30px;height:10px'></td></tr>\
+             <tr><td id=c style='padding:0;width:30px;height:10px'></td></tr></table>\
+             <table id=t style='border-collapse:collapse;border-spacing:9px'><tr>\
+             <td id=x style='padding:0;width:20px;border:2px solid red'></td><td id=y style='padding:0;width:20px;border:2px solid red'></td></tr></table></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let b = boxes_by_id(&doc, &d);
+        let r = |id: &str| (b[id].x, b[id].y, b[id].w, b[id].h);
+        assert_eq!(r("a"), (0.0, 0.0, 40.0, 50.0));
+        assert_eq!(r("b").0, 40.0);
+        assert_eq!((r("c").0, r("c").1), (40.0, 10.0), "c skips the column a still covers");
+        // b's row stays 10px; the rest of a's height goes to the second row.
+        assert_eq!(r("c").3, 40.0);
+        // Collapsed: no spacing, and y draws no left border of its own.
+        assert_eq!(r("y").0 - r("x").0, r("x").2, "cells touch");
+        let y_left_borders = d
+            .items
+            .iter()
+            .filter(|i| matches!(i, PaintItem::Border { rect, paint } if rect.x == b["y"].x && paint.widths[3] > 0.0))
+            .count();
+        assert_eq!(y_left_borders, 0);
+    }
+
+    #[test]
+    fn flex_align_content_spreads_wrapped_lines() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div style='display:flex;flex-wrap:wrap;width:100px;height:100px;align-content:space-between'>\
+             <div id=a style='width:60px;height:20px'></div><div id=b style='width:60px;height:20px'></div></div></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let b = boxes_by_id(&doc, &d);
+        assert_eq!((b["a"].y, b["b"].y), (0.0, 80.0), "the second line moves to the bottom");
     }
 
     #[test]
