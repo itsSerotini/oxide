@@ -437,6 +437,14 @@ impl WindowState {
     fn apply(&mut self, action: Action, event_loop: &ActiveEventLoop) {
         // Page clicks need the loader (script threads), which the shell doesn't own.
         let action = match action {
+            Action::PageHang { tab, stop } => {
+                if stop {
+                    self.loader.stop(tab);
+                } else {
+                    self.loader.wait_for(tab);
+                }
+                return;
+            }
             Action::PageClick { tab, node, link, new_tab } => {
                 // Ctrl/Cmd-click opens the link in a new tab without running page scripts.
                 if new_tab && link.is_some() {

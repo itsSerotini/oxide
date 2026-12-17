@@ -14,9 +14,11 @@ pub mod renderer;
 pub mod sandbox;
 pub mod script;
 pub mod session;
+pub mod watchdog;
 
 pub use session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -153,6 +155,8 @@ pub struct Browser {
     pending: Vec<LoadRequest>,
     /// History and bookmark changes for the profile store.
     changes: Vec<session::ProfileChange>,
+    /// Tabs whose renderer stopped answering, with the navigation it was running.
+    unresponsive: HashMap<TabId, u64>,
 }
 
 /// A title for a URL until the page itself provides one.
@@ -208,6 +212,7 @@ impl Browser {
             next_nav: 1,
             pending: Vec::new(),
             changes: Vec::new(),
+            unresponsive: HashMap::new(),
         };
         for url in [
             "https://github.com",
@@ -352,6 +357,16 @@ impl Browser {
         }
     }
 
+    /// Whether the tab's page stopped responding (and is still the page it was running).
+    pub fn is_unresponsive(&self, id: TabId) -> bool {
+        let Some(&nav) = self.unresponsive.get(&id) else { return false };
+        self.essentials
+            .iter()
+            .chain(self.workspaces.iter().flat_map(|w| w.tabs.iter()))
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.nav == nav && matches!(t.load, LoadState::Loaded(_)))
+    }
+
     /// Navigations queued since the last call, for the UI to hand to its loader.
     pub fn take_load_requests(&mut self) -> Vec<LoadRequest> {
         std::mem::take(&mut self.pending)
@@ -397,6 +412,29 @@ impl Browser {
                 t.load = LoadState::Failed(PageError::Crashed(format!(
                     "The process running this page stopped ({reason}). Reload to try again."
                 )));
+                true
+            }
+            LoadEvent::Unresponsive { tab, nav, unresponsive } => {
+                if self.tab_mut_any(tab).is_none_or(|t| t.nav != nav) {
+                    return false;
+                }
+                if unresponsive {
+                    self.unresponsive.insert(tab, nav).is_none()
+                } else {
+                    self.unresponsive.remove(&tab).is_some()
+                }
+            }
+            LoadEvent::Hung { tab, nav, by_user } => {
+                let Some(t) = self.tab_mut_any(tab) else { return false };
+                if t.nav != nav {
+                    return false;
+                }
+                t.load = LoadState::Failed(PageError::Stopped(if by_user {
+                    "You stopped this page because a script kept it busy. Reload to try again.".into()
+                } else {
+                    "A script on this page kept it busy for too long, so Oxide stopped it. Reload to try again.".into()
+                }));
+                self.unresponsive.remove(&tab);
                 true
             }
             LoadEvent::Done { tab, nav, result } => {
@@ -694,5 +732,31 @@ mod load_tests {
         assert_eq!(b.take_load_requests().len(), 1);
         b.activate(hn);
         assert!(b.take_load_requests().is_empty(), "already loading");
+    }
+
+    #[test]
+    fn unresponsive_pages_are_flagged_per_navigation_and_stopped() {
+        let mut b = Browser::with_demo_session();
+        let id = b.open_tab("data:text/html,<p>hi</p>");
+        let nav = b.take_load_requests()[0].nav;
+        let url = url::Url::parse("data:text/html,<p>hi</p>").unwrap();
+        let page = Arc::new(page::load_blocking(url, oxide_css::media::MediaContext::default()).unwrap());
+        assert!(b.apply_load_event(LoadEvent::Done { tab: id, nav, result: Ok(page) }));
+
+        assert!(!b.apply_load_event(LoadEvent::Unresponsive { tab: id, nav: nav + 99, unresponsive: true }), "stale");
+        assert!(!b.is_unresponsive(id));
+        assert!(b.apply_load_event(LoadEvent::Unresponsive { tab: id, nav, unresponsive: true }));
+        assert!(b.is_unresponsive(id));
+        assert!(b.apply_load_event(LoadEvent::Unresponsive { tab: id, nav, unresponsive: false }));
+        assert!(!b.is_unresponsive(id));
+
+        // Flagged, then a new navigation: the old flag no longer applies.
+        assert!(b.apply_load_event(LoadEvent::Unresponsive { tab: id, nav, unresponsive: true }));
+        assert!(b.apply_load_event(LoadEvent::Hung { tab: id, nav, by_user: true }));
+        assert!(!b.is_unresponsive(id));
+        let tab = b.tab(id).unwrap();
+        assert!(matches!(&tab.load, LoadState::Failed(e @ PageError::Stopped(_)) if e.title() == "This page stopped responding"));
+        b.reload(id);
+        assert!(!b.is_unresponsive(id));
     }
 }

@@ -33,6 +33,9 @@ pub enum HostMsg {
     Resize(f32, f32),
     FetchDone(u32, Result<FetchResponse, String>),
     ScriptLoaded(NodeId, String, Result<String, String>),
+    /// Liveness probe from the broker's watchdog. The page loop answers with
+    /// [`FromPage::Pong`] between tasks, so a script stuck in a loop never answers.
+    Ping(u64),
 }
 
 /// What a renderer starts with: the parsed page and its scripts.
@@ -89,6 +92,8 @@ pub enum FromPage {
     SetCookie(Url, String),
     Log(LogLevel, String),
     ScriptsRan { count: usize, ms: u64 },
+    /// The answer to [`HostMsg::Ping`].
+    Pong(u64),
 }
 
 /// Frames larger than this are refused (a corrupt or hostile length prefix).

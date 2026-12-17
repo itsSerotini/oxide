@@ -95,6 +95,7 @@ impl Browser {
             next_nav: 1,
             pending: Vec::new(),
             changes: Vec::new(),
+            unresponsive: Default::default(),
         };
         let restore = |b: &mut Browser, s: &SessionTab, groups: &[GroupId]| -> Option<Tab> {
             if s.history.is_empty() {

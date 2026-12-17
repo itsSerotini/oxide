@@ -51,6 +51,9 @@ pub enum Action {
     /// A click inside a page: dispatched to the page's scripts if it has any (handled in
     /// `app.rs`, which owns the loader), otherwise a plain link follow.
     PageClick { tab: TabId, node: Option<oxide_html::NodeId>, link: Option<String>, new_tab: bool },
+    /// The user's answer to an unresponsive page: stop it, or keep waiting. Routed to the
+    /// page's broker by `app.rs`.
+    PageHang { tab: TabId, stop: bool },
 }
 
 #[derive(Debug, Default)]
@@ -169,7 +172,7 @@ impl Shell {
             }
             Action::Window(w) => return Some(w),
             // Routed by `app.rs` before reaching the shell.
-            Action::PageClick { .. } | Action::PageInput { .. } => {}
+            Action::PageClick { .. } | Action::PageInput { .. } | Action::PageHang { .. } => {}
             Action::Navigate { tab, url, new_tab } => {
                 if new_tab {
                     self.browser.open_tab(&url);

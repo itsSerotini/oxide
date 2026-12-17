@@ -7,14 +7,15 @@
 //! - performs the renderer's fetches and script loads on the shared Tokio runtime,
 //!   enforcing CORS, and answers cookie reads, only ever for the page's own origin;
 //! - turns script navigations into [`LoadEvent::Navigate`];
-//! - reports a renderer that exits unexpectedly as [`LoadEvent::Crashed`].
+//! - reports a renderer that exits unexpectedly as [`LoadEvent::Crashed`];
+//! - pings the renderer and reports or stops one that hangs ([`crate::watchdog`]).
 //!
 //! Dropping the [`ScriptHandle`] closes the renderer.
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,7 @@ use crate::loader::{LoadEvent, Waker};
 use crate::page::{Page, fetch_script_text};
 use crate::renderer::{Link, run_page};
 use crate::sandbox::Job;
+use crate::watchdog::{WatchAction, Watchdog, WatchdogConfig};
 use crate::TabId;
 
 /// Where pages run.
@@ -78,6 +80,10 @@ impl PageSender {
 /// Owned by the loader; dropping it closes the page's renderer.
 pub struct ScriptHandle {
     to_page: PageSender,
+    /// The broker's inbox, for the user's answer to an unresponsive page.
+    broker: Sender<BrokerMsg>,
+    /// The navigation whose page this renderer runs.
+    nav: u64,
     child: Option<std::process::Child>,
     closing: Arc<AtomicBool>,
 }
@@ -85,6 +91,21 @@ pub struct ScriptHandle {
 impl ScriptHandle {
     pub fn send(&self, msg: HostMsg) -> bool {
         self.to_page.send(ToPage::Host(msg))
+    }
+
+    /// The user chose to wait for an unresponsive page: the watchdog's clocks restart.
+    pub fn wait(&self) {
+        let _ = self.broker.send(BrokerMsg::Wait);
+    }
+
+    /// The user chose to stop an unresponsive page.
+    pub fn stop(&self) {
+        let _ = self.broker.send(BrokerMsg::Stop);
+    }
+
+    /// The navigation whose page this renderer runs.
+    pub fn nav(&self) -> u64 {
+        self.nav
     }
 
     /// The renderer's process id (multi-process mode).
@@ -112,6 +133,9 @@ enum BrokerMsg {
     Page(FromPage),
     /// The renderer process ended without being asked to.
     Exited(String),
+    /// The user's answer to an unresponsive page.
+    Wait,
+    Stop,
 }
 
 /// A renderer thread's link: cookies straight from the jar, messages over a channel.
@@ -143,6 +167,7 @@ pub fn spawn(
     rt: tokio::runtime::Handle,
     mode: &RendererMode,
     job: Option<&Job>,
+    watchdog: WatchdogConfig,
 ) -> Option<ScriptHandle> {
     let init = PageInit {
         url: page.url.clone(),
@@ -155,7 +180,7 @@ pub fn spawn(
     let (to_page, child) = match mode {
         RendererMode::Thread => {
             let (host_tx, host_rx) = channel();
-            let link = Arc::new(ThreadLink { tx: Mutex::new(broker_tx), net: net.clone(), origin: page.url.origin() });
+            let link = Arc::new(ThreadLink { tx: Mutex::new(broker_tx.clone()), net: net.clone(), origin: page.url.origin() });
             std::thread::Builder::new()
                 .name(format!("oxide-js-{}", tab.0))
                 // Deeply recursive scripts need room; Boa also enforces a recursion limit.
@@ -165,13 +190,25 @@ pub fn spawn(
             (PageSender::Thread(host_tx), None)
         }
         RendererMode::Process { exe } => {
-            let (sender, child) = launch(exe, &init, tab, broker_tx, closing.clone(), job)?;
+            let (sender, child) = launch(exe, &init, tab, broker_tx.clone(), closing.clone(), job)?;
             (sender, Some(child))
         }
     };
-    let broker = Broker { tab, nav, page, events, wake, net, rt, to_page: to_page.clone(), started: Instant::now() };
+    let broker = Broker {
+        tab,
+        nav,
+        page,
+        events,
+        wake,
+        net,
+        rt,
+        to_page: to_page.clone(),
+        started: Instant::now(),
+        watchdog: Watchdog::new(watchdog),
+        closing: closing.clone(),
+    };
     std::thread::Builder::new().name(format!("oxide-broker-{}", tab.0)).spawn(move || broker.run(broker_rx)).ok()?;
-    Some(ScriptHandle { to_page, child, closing })
+    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing })
 }
 
 /// Starts `exe --renderer`, sends it the page and pumps its messages to the broker.
@@ -244,39 +281,104 @@ struct Broker {
     rt: tokio::runtime::Handle,
     to_page: PageSender,
     started: Instant,
+    watchdog: Watchdog,
+    /// Set when the browser closed the page on purpose.
+    closing: Arc<AtomicBool>,
 }
 
 impl Broker {
     fn run(mut self, rx: Receiver<BrokerMsg>) {
-        while let Ok(first) = rx.recv() {
-            // Coalesce: of a burst of updates only the last DOM and state matter.
-            let mut batch = vec![first];
-            batch.extend(rx.try_iter());
-            let mut pending: Option<(Option<Arc<oxide_html::Document>>, Url, oxide_css::ElementState, oxide_html::FormState)> = None;
-            for m in batch {
-                match m {
-                    BrokerMsg::Page(FromPage::Update { document, url, state, form }) => {
-                        let doc = document.or_else(|| pending.take().and_then(|p| p.0));
-                        pending = Some((doc, url, state, form));
-                    }
-                    BrokerMsg::Page(other) => {
-                        if let Some((d, u, s, f)) = pending.take() {
-                            self.publish(d, u, s, f);
-                        }
-                        self.handle(other);
-                    }
-                    BrokerMsg::Exited(reason) => {
-                        tracing::warn!(tab = self.tab.0, url = %self.page.url, "{reason}");
-                        let _ = self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
-                        (self.wake)();
-                        return;
-                    }
+        loop {
+            // Wake up at least every watchdog tick, messages or not.
+            let first = match rx.recv_timeout(self.watchdog.poll_interval()) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            if self.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(first) = first
+                && !self.run_batch(first, &rx)
+            {
+                return;
+            }
+            match self.watchdog.tick(Instant::now()) {
+                WatchAction::None => {}
+                WatchAction::Ping(seq) => {
+                    self.to_page.send(ToPage::Host(HostMsg::Ping(seq)));
+                }
+                WatchAction::Unresponsive => {
+                    tracing::warn!(tab = self.tab.0, url = %self.page.url, "page stopped responding");
+                    self.report_unresponsive(true);
+                }
+                WatchAction::Kill => {
+                    tracing::warn!(tab = self.tab.0, url = %self.page.url, "stopping a page that stopped responding");
+                    self.stop_hung(false);
+                    return;
                 }
             }
-            if let Some((d, u, s, f)) = pending.take() {
-                self.publish(d, u, s, f);
+        }
+    }
+
+    fn report_unresponsive(&self, unresponsive: bool) {
+        let _ = self.events.send(LoadEvent::Unresponsive { tab: self.tab, nav: self.nav, unresponsive });
+        (self.wake)();
+    }
+
+    /// Reports the page as stopped; the UI then drops the [`ScriptHandle`], which kills
+    /// the renderer process. (A renderer thread can't be killed: it's left to finish.)
+    fn stop_hung(&self, by_user: bool) {
+        let _ = self.events.send(LoadEvent::Hung { tab: self.tab, nav: self.nav, by_user });
+        (self.wake)();
+    }
+
+    /// Handles a burst of messages. Returns false when the broker should end.
+    fn run_batch(&mut self, first: BrokerMsg, rx: &Receiver<BrokerMsg>) -> bool {
+        // Coalesce: of a burst of updates only the last DOM and state matter.
+        let mut batch = vec![first];
+        batch.extend(rx.try_iter());
+        let mut pending: Option<(Option<Arc<oxide_html::Document>>, Url, oxide_css::ElementState, oxide_html::FormState)> = None;
+        for m in batch {
+            match m {
+                BrokerMsg::Page(FromPage::Update { document, url, state, form }) => {
+                    let doc = document.or_else(|| pending.take().and_then(|p| p.0));
+                    pending = Some((doc, url, state, form));
+                }
+                BrokerMsg::Page(FromPage::Pong(seq)) => {
+                    if self.watchdog.pong(seq) {
+                        tracing::info!(tab = self.tab.0, "page is responding again");
+                        self.report_unresponsive(false);
+                    }
+                }
+                BrokerMsg::Page(other) => {
+                    if let Some((d, u, s, f)) = pending.take() {
+                        self.publish(d, u, s, f);
+                    }
+                    self.handle(other);
+                }
+                BrokerMsg::Wait => {
+                    if self.watchdog.wait(Instant::now()) {
+                        self.report_unresponsive(false);
+                    }
+                }
+                BrokerMsg::Stop => {
+                    tracing::info!(tab = self.tab.0, url = %self.page.url, "page stopped by the user");
+                    self.stop_hung(true);
+                    return false;
+                }
+                BrokerMsg::Exited(reason) => {
+                    tracing::warn!(tab = self.tab.0, url = %self.page.url, "{reason}");
+                    let _ = self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
+                    (self.wake)();
+                    return false;
+                }
             }
         }
+        if let Some((d, u, s, f)) = pending.take() {
+            self.publish(d, u, s, f);
+        }
+        true
     }
 
     fn same_origin(&self, url: &Url) -> bool {
@@ -335,6 +437,7 @@ impl Broker {
             FromPage::ScriptsRan { count, ms } => {
                 tracing::info!(url = %self.page.url, scripts = count, ms, "scripts ran");
             }
+            FromPage::Pong(_) => unreachable!("pongs are handled in run_batch()"),
         }
     }
 

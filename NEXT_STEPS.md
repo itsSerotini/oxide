@@ -4,7 +4,7 @@ Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml
 
 ## Where the project stands
 
-- Phases 1–4 are done. Phase 5 has renderer processes, the Windows sandbox, the SQLite profile and the disk cache. Still missing from Phase 5: DevTools, a clear-browsing-data UI, hang detection, and sandboxing on other platforms.
+- Phases 1–4 are done. Phase 5 has renderer processes, the Windows sandbox, the SQLite profile and the disk cache. Still missing from Phase 5: DevTools, a clear-browsing-data UI, and sandboxing on other platforms. (Hang detection was added after this plan was written.)
 - About 24k lines in 9 crates. `cargo test --workspace` was re-run for this plan: **143 passed, 0 failed, 1 ignored**, matching HANDOFF §1.
 - **Confirmed in code** (not just in the docs):
   - The HTTP cache ignores `Vary` (`oxide-net/src/cache.rs`).
@@ -38,11 +38,10 @@ Small, low-risk work that protects everything after it.
 
 Do the correctness and security items first because they're small. DevTools is the biggest item, and it makes every later compatibility fix faster to diagnose.
 
-### 1.1 Renderer hang detection (security/robustness, small)
-- The broker sends a `ToPage::Ping(seq)` every 2 s. The renderer answers `FromPage::Pong(seq)` from its event loop, between jobs.
-- If no answer arrives within 10 s while the tab is in the foreground, show a "Page unresponsive — Wait / Stop" bar. If no answer arrives within 30 s, or the user chooses Stop, kill the child and reuse the `LoadEvent::Crashed` path.
-- Backstop: Boa `RuntimeLimits` (loop iteration and recursion) set high enough not to break real sites.
-- **Test:** `renderer_process.rs` loads `while(true){}` and expects `Crashed` (or the hung state) within the timeout.
+### 1.1 ✅ Renderer hang detection (security/robustness, small)
+- Done: ping/pong watchdog (`oxide-core/src/watchdog.rs`). After 10 s a "This page isn't responding — Wait / Stop page" bar appears. After 30 s, or on Stop, the renderer is killed and the tab shows "This page stopped responding". Process tests cover kill, Wait/Stop and no false alarms. Details are in HANDOFF §6b.
+- The bar is shown for any unresponsive tab, background tabs included (they're only visible when selected). The 30 s auto-stop applies to all of them.
+- **Still open:** a hung renderer *thread* (`OXIDE_SINGLE_PROCESS`) can't be killed. Add a Boa loop-iteration limit as a backstop, set high enough not to break real sites.
 
 ### 1.2 Cookie site correctness: public-suffix list (security)
 - Replace `site_of` with an eTLD+1 lookup via `publicsuffix` and an embedded list snapshot.
@@ -134,7 +133,7 @@ These are in `original-prompt.md` and not built yet:
 ## Recommended next three PRs
 
 1. ✅ **`ci-and-schema`:** 0.1 + 0.2 + 0.3 (CI, MSRV, `user_version` migrations). Unblocks 1.2 and 1.3 safely. The rustfmt pass (0.1b) is a separate PR.
-2. **`renderer-watchdog`:** 1.1 hang detection, with the `while(true)` process test.
+2. ✅ **`renderer-watchdog`:** 1.1 hang detection, with the `while(true)` process test.
 3. **`cookie-psl-and-vary`:** 1.2 + 1.3, the two correctness fixes that need the migrations from PR 1.
 
 After those, start DevTools slice 1 (plumbing). Follow the repository workflow throughout: work on a branch, fast-forward `main` after approval, and add no attribution lines to commits.

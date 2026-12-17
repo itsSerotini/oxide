@@ -15,6 +15,7 @@ use url::Url;
 use crate::TabId;
 use crate::page::{Page, PageError};
 use crate::script::{HostMsg, ScriptHandle};
+use crate::watchdog::WatchdogConfig;
 
 #[derive(Debug)]
 pub enum LoadEvent {
@@ -28,6 +29,12 @@ pub enum LoadEvent {
     Navigate { tab: TabId, nav: u64, url: String, post: Option<crate::PostBody> },
     /// The page's renderer process died: the tab shows a crash page.
     Crashed { tab: TabId, nav: u64, reason: String },
+    /// The page's renderer stopped answering (`true`) or answers again (`false`); see
+    /// [`crate::watchdog`]. The UI offers to wait or to stop it.
+    Unresponsive { tab: TabId, nav: u64, unresponsive: bool },
+    /// The renderer was stopped because it hung: by the watchdog, or `by_user` choosing
+    /// *Stop*. The tab shows the stopped page.
+    Hung { tab: TabId, nav: u64, by_user: bool },
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -44,6 +51,7 @@ pub struct Loader {
     renderer: crate::script::RendererMode,
     /// Sandbox job holding every renderer process (created on first use).
     job: Option<crate::sandbox::Job>,
+    watchdog: WatchdogConfig,
 }
 
 impl Loader {
@@ -64,7 +72,37 @@ impl Loader {
             NetClient::with_storage(mode, profile)
         };
         let (tx, rx) = channel();
-        Ok(Self { rt, net, tx, rx, wake, tasks: HashMap::new(), hosts: HashMap::new(), renderer: crate::script::RendererMode::Thread, job: None })
+        Ok(Self {
+            rt,
+            net,
+            tx,
+            rx,
+            wake,
+            tasks: HashMap::new(),
+            hosts: HashMap::new(),
+            renderer: crate::script::RendererMode::Thread,
+            job: None,
+            watchdog: WatchdogConfig::default(),
+        })
+    }
+
+    /// Hang-detection timings for renderers started from now on.
+    pub fn set_watchdog(&mut self, config: WatchdogConfig) {
+        self.watchdog = config;
+    }
+
+    /// The user's answer to an unresponsive page: keep waiting for it.
+    pub fn wait_for(&self, tab: TabId) {
+        if let Some(h) = self.hosts.get(&tab) {
+            h.wait();
+        }
+    }
+
+    /// The user's answer to an unresponsive page: stop it.
+    pub fn stop(&self, tab: TabId) {
+        if let Some(h) = self.hosts.get(&tab) {
+            h.stop();
+        }
     }
 
     /// Runs pages in sandboxed renderer processes (`exe --renderer`) instead of threads.
@@ -163,6 +201,12 @@ impl Loader {
         // Tasks stay registered after `Done`: they keep loading images until replaced.
         let events: Vec<LoadEvent> = self.rx.try_iter().collect();
         for e in &events {
+            // A hung renderer is stopped right away: dropping its handle kills the process.
+            if let LoadEvent::Hung { tab, nav, .. } = e
+                && self.hosts.get(tab).is_some_and(|h| h.nav() == *nav)
+            {
+                self.hosts.remove(tab);
+            }
             if let LoadEvent::Done { tab, nav, result } = e {
                 self.hosts.remove(tab);
                 if let Ok(page) = result {
@@ -176,6 +220,7 @@ impl Loader {
                         self.rt.handle().clone(),
                         &self.renderer,
                         self.job.as_ref(),
+                        self.watchdog,
                     );
                     if let Some(h) = host {
                         self.hosts.insert(*tab, h);

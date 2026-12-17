@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree. Everything below was checked in the
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **153 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **162 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 25 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 17 + 5 (page thread) · ui 14 · js 18 · oxide (bin) 2 (renderer processes) |
+| Tests per crate | net 25 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 23 + 5 (page thread) · ui 14 · js 18 · oxide (bin) 5 (renderer processes) |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -751,10 +751,16 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
   - `Job`: kill on close, die on unhandled exception, a 4 GB per-process memory limit, and UI limits (desktop, display settings, exit Windows, global atoms, handles, clipboard read/write, system parameters).
   - `lower_current_process()`: `AdjustTokenPrivileges(DisableAll)`, integrity set to `WinLowLabelSid`, and a probe write to `%TEMP%` that must fail.
 - **Modes:** `Loader::set_renderer(RendererMode::default_for_app())` uses processes unless `OXIDE_SINGLE_PROCESS` is set; `Loader::renderer_pid(tab)` reports a tab's renderer. A crash shows `PageError::Crashed` with "Try again".
-- **Tests:** `crates/oxide/tests/renderer_process.rs` runs the real binary. It covers a DOM change and hover over IPC, crash detection after `taskkill`, renderer replacement on navigation, and no renderers left after the loader drops.
+- **Hang detection** (`watchdog.rs`, driven by the broker):
+  - The broker sends `HostMsg::Ping(seq)`, one at a time, every 2 s. The renderer's page loop answers `FromPage::Pong(seq)` between tasks, so a script stuck in a loop never answers. Pongs for any other `seq` are ignored.
+  - After 10 s without an answer the broker sends `LoadEvent::Unresponsive { unresponsive: true }`. `Browser::is_unresponsive` then makes `pages.rs` draw a floating bar on the overlay layer with *Wait* and *Stop page* (`Action::PageHang` → `Loader::wait_for` / `Loader::stop`). A late pong withdraws it.
+  - *Wait* restarts both clocks. After 30 s, or on *Stop*, the broker sends `LoadEvent::Hung`. The loader drops that tab's `ScriptHandle`, which kills the process, and the tab shows `PageError::Stopped` ("This page stopped responding").
+  - Timings come from `WatchdogConfig` (`Loader::set_watchdog`); tests shorten them.
+  - The broker now wakes at least every 500 ms and ends when `closing` is set, since `ScriptHandle` holds a sender to it for *Wait*/*Stop*.
+- **Tests:** `crates/oxide/tests/renderer_process.rs` runs the real binary. It covers a DOM change and hover over IPC, crash detection after `taskkill`, renderer replacement on navigation, no renderers left after the loader drops, and hang detection: report then kill, *Wait* then *Stop*, and no false alarm for a page that blocks 200 ms at a time.
 
 - **Remaining for Phase 5:**
-  - renderer hang detection; network-level sandboxing; sandbox on non-Windows
+  - network-level sandboxing; sandbox on non-Windows
   - docked DevTools
   - UI to clear browsing data
   - a public-suffix list for cookie sites
@@ -847,9 +853,7 @@ Written after `ca42360` (Phase 5: process isolation). The order below is a recom
    - **Element picker:** use `DisplayList::hit_at`, which the UI already uses for clicks.
    - **Layout:** a third pane next to split view, following the design tokens (§3.1).
 2. **Clear-browsing-data UI.** `Browser::clear_history`, `NetClient::clear_cache` and `NetClient::clear_cookies` already exist. Add a command-palette entry or a settings sheet.
-3. **Renderer hang detection.** A renderer stuck in a script loop is never killed. Options:
-   - The broker pings and expects `ScriptsRan` or a heartbeat within N seconds, then kills the child and shows the crash page.
-   - Boa's runtime limits (loop iteration and recursion) as a backstop.
+3. ✅ **Renderer hang detection** (done; see "Hang detection" in §6b). Still open: a renderer *thread* (single-process mode) can't be killed, so a hung one keeps spinning. A Boa loop-iteration limit would be the backstop there.
 4. **Geometry APIs from real layout.**
    - `getBoundingClientRect` and `offset*` return 0, which breaks menus, carousels, lazy loaders and sticky headers.
    - Layout runs in the UI, so the UI must send layout results (box rects by `NodeId`) back to the renderer after each layout. Reads stay synchronous against the last layout.

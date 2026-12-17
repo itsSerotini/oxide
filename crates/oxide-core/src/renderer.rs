@@ -74,7 +74,11 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
         let mut batch: Vec<HostMsg> = msg.into_iter().collect();
         batch.extend(rx.try_iter());
         for m in batch {
-            handle(&mut rt, m);
+            match m {
+                // Answered from the page loop itself: only a loop that gets here is alive.
+                HostMsg::Ping(seq) => link.send(FromPage::Pong(seq)),
+                m => handle(&mut rt, m),
+            }
         }
         rt.run_timers(Instant::now());
         service(&mut rt, &*link);
@@ -94,6 +98,8 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::Resize(w, h) => rt.set_viewport(w, h),
         HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
+        // Answered in `run_page`, which owns the link.
+        HostMsg::Ping(_) => {}
     }
 }
 

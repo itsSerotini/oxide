@@ -43,6 +43,11 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     };
     shell.page_height.insert(tab.id, height);
 
+    // A page whose script won't yield: offer to wait or stop it.
+    if shell.browser.is_unresponsive(tab.id) {
+        unresponsive_bar(ui, tab, frame, actions);
+    }
+
     // Scrollbar: appears only when content overflows.
     if height > frame.h + 1.0 {
         let track = frame.inset(tk.space.s1);
@@ -59,6 +64,67 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         ui.fill(Rect::new(frame.x + radius, frame.y, w, tk.size.progress), p.accent, tk.radius.full);
         ui.wants_redraw = true;
     }
+}
+
+/// A floating bar over a page that stopped responding: *Wait* restarts the watchdog's
+/// clocks, *Stop page* ends the renderer. Drawn on the overlay layer so page text can't
+/// paint over it, and registered after the page so it wins hit testing.
+fn unresponsive_bar(ui: &mut Ui, tab: &Tab, frame: Rect, actions: &mut Vec<Action>) {
+    let tk = ui.theme.tokens;
+    let p = *ui.theme.p();
+    ui.set_layer(crate::chrome::LAYER_OVERLAY);
+
+    let title = tk.type_.title;
+    let meta = tk.type_.meta;
+    let (stop_label, wait_label) = ("Stop page", "Wait");
+    let stop_w = (ui.measure(&title, stop_label).width + tk.space.s8).ceil();
+    let wait_w = (ui.measure(&title, wait_label).width + tk.space.s8).ceil();
+    let w = (frame.w - 2.0 * tk.space.s4).min(560.0);
+    let h = tk.space.s12;
+    let bar = Rect::new((frame.center().x - w * 0.5).round(), frame.y + tk.space.s4, w, h);
+    ui.quad(Quad::shadow(bar.translate(0.0, 2.0), tk.radius.md, 12.0, p.shadow));
+    ui.panel(bar, p.bg_elevated, tk.radius.md, p.border_strong);
+    // Swallow pointer input over the bar so it doesn't reach the page underneath.
+    ui.interact(id(("hang.bar", tab.id)), bar, false);
+
+    let icon = Rect::new(bar.x + tk.space.s4, bar.center().y - tk.icon.size * 0.5, tk.icon.size, tk.icon.size);
+    ui.icon(Icon::History, icon, p.text_primary, tk.icon.rest_opacity, p.bg_elevated);
+    let text_x = icon.right() + tk.space.s3;
+    let buttons_w = stop_w + wait_w + tk.space.s2 + tk.space.s2;
+    let text_w = (bar.right() - buttons_w - tk.space.s2 - text_x).max(0.0);
+    ui.label(&title, "This page isn't responding", Rect::new(text_x, bar.y + tk.space.s1, text_w, title.line_height), p.text_primary, Align::Start, Some(p.bg_elevated));
+    ui.label(&meta, "A script is keeping it busy.", Rect::new(text_x, bar.y + tk.space.s1 + title.line_height + 2.0, text_w, meta.line_height), p.text_secondary, Align::Start, Some(p.bg_elevated));
+
+    let bh = tk.space.s8;
+    let by = bar.center().y - bh * 0.5;
+    let stop_r = Rect::new(bar.right() - tk.space.s2 - stop_w, by, stop_w, bh);
+    let wait_r = Rect::new(stop_r.x - tk.space.s2 - wait_w, by, wait_w, bh);
+
+    // Secondary: keep waiting.
+    let resp = ui.interact(id(("hang.wait", tab.id)), wait_r, true);
+    let fill = ui.theme.interactive_fill(p.bg_surface, resp.hover_t, resp.press_t);
+    ui.panel(wait_r.scale_center(1.0 - (1.0 - tk.state.pressed_scale) * resp.press_t), fill, tk.radius.md, p.border_strong);
+    ui.label(&title, wait_label, wait_r, p.text_primary, Align::Center, None);
+    if resp.focused {
+        ui.focus_ring(wait_r, tk.radius.md);
+    }
+    if resp.clicked {
+        actions.push(Action::PageHang { tab: tab.id, stop: false });
+    }
+
+    // Primary: stop the page (the accent's job).
+    let resp = ui.interact(id(("hang.stop", tab.id)), stop_r, true);
+    let fill = p.accent.shade(if ui.theme.mode == ThemeMode::Dark { 0.06 } else { -0.06 } * resp.hover_t);
+    ui.fill(stop_r.scale_center(1.0 - (1.0 - tk.state.pressed_scale) * resp.press_t), fill, tk.radius.md);
+    ui.label(&title, stop_label, stop_r, p.on_accent, Align::Center, None);
+    if resp.focused {
+        ui.focus_ring(stop_r, tk.radius.md);
+    }
+    if resp.clicked {
+        actions.push(Action::PageHang { tab: tab.id, stop: true });
+    }
+
+    ui.set_layer(crate::chrome::LAYER_BASE);
 }
 
 fn hibernated(ui: &mut Ui, tab: &Tab, frame: Rect, actions: &mut Vec<Action>) -> f32 {
@@ -451,6 +517,7 @@ fn error_page(ui: &mut Ui, tab: &Tab, err: &PageError, frame: Rect, actions: &mu
     let icon = match err {
         PageError::Net(oxide_net::NetError::Tls(_)) => Icon::Shield,
         PageError::Crashed(_) => Icon::RotateCw,
+        PageError::Stopped(_) => Icon::History,
         _ => Icon::Globe,
     };
     ui.icon(icon, Rect::new(x, y, 24.0, 24.0), p.text_primary, tk.icon.rest_opacity, p.bg_canvas);

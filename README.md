@@ -183,7 +183,7 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
   - [x] Disk-backed HTTP cache
   - [ ] Docked DevTools (DOM tree, computed styles, console, network log)
   - [ ] UI for clearing browsing data
-  - [ ] Renderer hang detection
+  - [x] Renderer hang detection
   - [ ] Sandboxing on macOS and Linux, and at the network level
 
 Beyond Phase 5, the main open areas are geometry APIs backed by real layout (`getBoundingClientRect`), CSS transforms, `box-shadow`, web fonts and Grid, ES modules, iframes, custom elements and Shadow DOM, text selection and clipboard, and moving layout off the UI thread.

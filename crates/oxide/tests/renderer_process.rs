@@ -7,6 +7,7 @@ use oxide_core::TabId;
 use oxide_core::loader::{LoadEvent, Loader};
 use oxide_core::page::Page;
 use oxide_core::script::{HostMsg, RendererMode};
+use oxide_core::watchdog::WatchdogConfig;
 use oxide_css::media::MediaContext;
 use oxide_html::{Document, NodeId};
 use url::Url;
@@ -40,6 +41,21 @@ fn process_loader() -> Loader {
     let mut loader = Loader::new(oxide_net::HttpsMode::HttpsOnly, Arc::new(|| {})).unwrap();
     loader.set_renderer(RendererMode::Process { exe: env!("CARGO_BIN_EXE_oxide").into() });
     loader
+}
+
+/// Watchdog timings short enough for tests (the app uses 2 s / 10 s / 30 s).
+fn fast_watchdog() -> WatchdogConfig {
+    WatchdogConfig { interval: Duration::from_millis(100), unresponsive_after: Duration::from_millis(600), kill_after: Duration::from_millis(2000) }
+}
+
+/// Loads a page whose script never yields, and waits until it's reported unresponsive.
+fn hung_page(loader: &mut Loader, tab: TabId) -> u32 {
+    loader.set_watchdog(fast_watchdog());
+    loader.start(tab, 1, data_url("<p>busy</p><script>while (true) {}</script>"), MediaContext::default());
+    wait(loader, |e| matches!(e, LoadEvent::Done { result: Ok(_), .. }).then_some(()));
+    let pid = loader.renderer_pid(tab).expect("a renderer process");
+    wait(loader, |e| matches!(e, LoadEvent::Unresponsive { tab: t, unresponsive: true, .. } if *t == tab).then_some(()));
+    pid
 }
 
 fn alive(pid: u32) -> bool {
@@ -108,4 +124,66 @@ fn renderers_die_with_the_browser_and_on_navigation() {
     drop(loader);
     std::thread::sleep(Duration::from_millis(500));
     assert!(!alive(second), "renderers don't outlive the browser");
+}
+
+#[test]
+#[cfg(windows)]
+fn a_hung_renderer_is_reported_then_killed() {
+    let mut loader = process_loader();
+    let tab = TabId(3);
+    let pid = hung_page(&mut loader, tab);
+    assert!(alive(pid), "only reported so far");
+    let by_user = wait(&mut loader, |e| match e {
+        LoadEvent::Hung { tab: t, by_user, .. } if *t == tab => Some(*by_user),
+        _ => None,
+    });
+    assert!(!by_user, "stopped by the watchdog");
+    assert_eq!(loader.renderer_pid(tab), None, "the loader dropped the renderer");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!alive(pid), "the hung process was killed");
+}
+
+#[test]
+#[cfg(windows)]
+fn the_user_can_wait_for_or_stop_a_hung_page() {
+    let mut loader = process_loader();
+    let tab = TabId(4);
+    let pid = hung_page(&mut loader, tab);
+    // Wait: the report is withdrawn and the clocks restart, so it's reported again later.
+    loader.wait_for(tab);
+    wait(&mut loader, |e| matches!(e, LoadEvent::Unresponsive { unresponsive: false, .. }).then_some(()));
+    wait(&mut loader, |e| matches!(e, LoadEvent::Unresponsive { unresponsive: true, .. }).then_some(()));
+    // Stop: ended at once, before the watchdog would have.
+    loader.stop(tab);
+    let by_user = wait(&mut loader, |e| match e {
+        LoadEvent::Hung { by_user, .. } => Some(*by_user),
+        _ => None,
+    });
+    assert!(by_user);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!alive(pid));
+}
+
+#[test]
+#[cfg(windows)]
+fn a_busy_but_live_page_is_left_alone() {
+    let mut loader = process_loader();
+    loader.set_watchdog(fast_watchdog());
+    let tab = TabId(5);
+    // Each timer blocks for 200 ms, well under the 600 ms threshold, then yields.
+    let busy = "<p id=n>0</p><script>let n = 0; setInterval(() => { const t = Date.now(); while (Date.now() - t < 200) {} document.getElementById('n').textContent = ++n; }, 10)</script>";
+    loader.start(tab, 1, data_url(busy), MediaContext::default());
+    wait(&mut loader, |e| matches!(e, LoadEvent::Done { result: Ok(_), .. }).then_some(()));
+    let pid = loader.renderer_pid(tab).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut updates = 0;
+    while Instant::now() < until {
+        for e in loader.drain() {
+            assert!(!matches!(e, LoadEvent::Unresponsive { .. } | LoadEvent::Hung { .. }), "false alarm: {e:?}");
+            updates += matches!(e, LoadEvent::Updated { .. }) as u32;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(updates > 3, "the page kept running ({updates} updates)");
+    assert!(alive(pid));
 }

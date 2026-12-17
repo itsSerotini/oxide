@@ -150,6 +150,9 @@ pub enum PageError {
     /// The page's renderer process died (a crash, or killed for using too much memory).
     #[error("{0}")]
     Crashed(String),
+    /// The renderer was stopped because a script kept it busy (by the watchdog or the user).
+    #[error("{0}")]
+    Stopped(String),
     #[error("Oxide can't display `{0}` content yet")]
     UnsupportedContent(String),
 }
@@ -160,6 +163,7 @@ impl PageError {
             PageError::Net(e) => e.title(),
             PageError::UnsupportedContent(_) => "Can't display this file",
             PageError::Crashed(_) => "This page crashed",
+            PageError::Stopped(_) => "This page stopped responding",
         }
     }
 }
