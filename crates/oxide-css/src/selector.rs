@@ -14,6 +14,8 @@ pub enum Combinator {
     Child,
     NextSibling,
     SubsequentSibling,
+    /// `X::slotted(Y)`: from a slotted element (Y) to the slot it's assigned to (X).
+    Slotted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +67,8 @@ pub enum Pseudo {
     Optional,
     ReadOnly,
     ReadWrite,
+    /// `:host` / `:host(sel)`: a shadow host, from its shadow tree's styles.
+    Host(Option<Vec<Selector>>),
     /// Recognised but unsupported (`:visited`, `:has()`…): never matches.
     Never,
 }
@@ -123,6 +127,7 @@ impl Compound {
         for p in &self.pseudos {
             s += match p {
                 Pseudo::Not(l) | Pseudo::Is(l) => max_spec(l),
+                Pseudo::Host(Some(l)) => B + max_spec(l),
                 Pseudo::Where(_) => 0,
                 _ => B,
             };
@@ -163,6 +168,7 @@ fn parse_complex(input: &[CV]) -> Option<Selector> {
     let mut has_cur = false;
     let mut pending: Option<Combinator> = None;
     let mut pseudo_element = None;
+    let mut slotted = false;
     let mut i = 0;
     let toks = input;
 
@@ -252,6 +258,22 @@ fn parse_complex(input: &[CV]) -> Option<Selector> {
                         }
                         has_cur = true;
                     }
+                    CV::Function { name, args } if double && pseudo_element.is_none() && name.eq_ignore_ascii_case("slotted") => {
+                        // `X::slotted(Y)` matches Y elements assigned to a slot matching X:
+                        // X becomes a compound reached through the `Slotted` combinator.
+                        let arg = parse_complex(trim(args))?;
+                        if arg.compounds.len() != 1 || arg.pseudo_element.is_some() {
+                            return None;
+                        }
+                        if !has_cur {
+                            has_cur = true;
+                        }
+                        flush(&mut cur, &mut has_cur, &mut compounds, &mut combinators, &mut pending)?;
+                        pending = Some(Combinator::Slotted);
+                        cur = arg.compounds[0].clone();
+                        has_cur = true;
+                        slotted = true;
+                    }
                     CV::Function { name, args } if !double && pseudo_element.is_none() => {
                         cur.pseudos.push(parse_pseudo_fn(&name.to_ascii_lowercase(), args)?);
                         has_cur = true;
@@ -277,7 +299,7 @@ fn parse_complex(input: &[CV]) -> Option<Selector> {
     compounds.reverse();
     combinators.reverse();
     let mut specificity: u32 = compounds.iter().map(Compound::specificity).sum();
-    if pseudo_element.is_some() {
+    if pseudo_element.is_some() || slotted {
         specificity += C;
     }
     Some(Selector { compounds: compounds.into(), combinators: combinators.into(), specificity, pseudo_element })
@@ -358,6 +380,7 @@ fn parse_pseudo_class(name: &str) -> Option<Pseudo> {
         "optional" => Pseudo::Optional,
         "read-only" => Pseudo::ReadOnly,
         "read-write" => Pseudo::ReadWrite,
+        "host" => Pseudo::Host(None),
         // Valid but not tracked: never match.
         "visited" | "target" | "target-within" | "checked-within" | "invalid" | "valid" | "placeholder-shown" | "default"
         | "indeterminate" | "defined" | "fullscreen" | "modal" | "open" | "popover-open" | "autofill" | "user-invalid" | "user-valid"
@@ -387,7 +410,8 @@ fn parse_pseudo_fn(name: &str, args: &[CV]) -> Option<Pseudo> {
             let (a, b) = parse_nth(args)?;
             Pseudo::NthLastOfType(a, b)
         }
-        "has" | "lang" | "dir" | "host" | "host-context" | "state" => Pseudo::Never,
+        "host" => Pseudo::Host(Some(parse_list(trim(args))?)),
+        "has" | "lang" | "dir" | "host-context" | "state" => Pseudo::Never,
         _ => return None,
     })
 }
@@ -436,6 +460,16 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
     }
     let diff = index - b;
     diff % a == 0 && diff / a >= 0
+}
+
+/// The parent an ancestor combinator steps to: a shadow tree's top elements step to
+/// their host (so `:host .x` works); the shadow root stand-in itself is skipped.
+fn match_parent(doc: &Document, el: NodeId) -> Option<NodeId> {
+    let p = doc.node(el).parent?;
+    if let Some(h) = doc.shadow_host(p) {
+        return Some(h);
+    }
+    doc.node(p).is_element().then_some(p)
 }
 
 /// Dynamic element state behind `:hover`, `:active`, `:focus`, `:focus-within` and
@@ -522,17 +556,18 @@ impl Selector {
             return true;
         }
         match self.combinators[idx] {
-            Combinator::Child => doc.parent_element(el).is_some_and(|p| self.match_from(idx + 1, doc, state, p)),
+            Combinator::Child => match_parent(doc, el).is_some_and(|p| self.match_from(idx + 1, doc, state, p)),
             Combinator::Descendant => {
-                let mut cur = doc.parent_element(el);
+                let mut cur = match_parent(doc, el);
                 while let Some(p) = cur {
                     if self.match_from(idx + 1, doc, state, p) {
                         return true;
                     }
-                    cur = doc.parent_element(p);
+                    cur = match_parent(doc, p);
                 }
                 false
             }
+            Combinator::Slotted => doc.assigned_slot(el).is_some_and(|s| self.match_from(idx + 1, doc, state, s)),
             Combinator::NextSibling => doc.prev_element_sibling(el).is_some_and(|s| self.match_from(idx + 1, doc, state, s)),
             Combinator::SubsequentSibling => {
                 let mut cur = doc.prev_element_sibling(el);
@@ -651,11 +686,12 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
         Pseudo::Checked => (&*e.name == "input" && e.attr("checked").is_some()) || (&*e.name == "option" && e.attr("selected").is_some()),
         Pseudo::Disabled => is_form_control(&e.name) && e.attr("disabled").is_some(),
         Pseudo::Enabled => is_form_control(&e.name) && e.attr("disabled").is_none(),
-        Pseudo::Hover => state.hover.is_some_and(|h| doc.is_inclusive_ancestor(el, h)),
-        Pseudo::Active => state.active.is_some_and(|a| doc.is_inclusive_ancestor(el, a)),
+        Pseudo::Hover => state.hover.is_some_and(|h| doc.is_host_including_ancestor(el, h)),
+        Pseudo::Active => state.active.is_some_and(|a| doc.is_host_including_ancestor(el, a)),
         Pseudo::Focus => state.focus == Some(el),
         Pseudo::FocusVisible => state.focus == Some(el) && (state.focus_visible || is_text_field(e)),
-        Pseudo::FocusWithin => state.focus.is_some_and(|f| doc.is_inclusive_ancestor(el, f)),
+        Pseudo::FocusWithin => state.focus.is_some_and(|f| doc.is_host_including_ancestor(el, f)),
+        Pseudo::Host(arg) => doc.shadow_root(el).is_some() && arg.as_ref().is_none_or(|l| l.iter().any(|s| s.matches_in(doc, state, el))),
         Pseudo::Required => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_some(),
         Pseudo::Optional => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_none(),
         Pseudo::ReadWrite => {

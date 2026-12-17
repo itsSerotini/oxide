@@ -1356,6 +1356,9 @@ fn has_var(v: &[CV]) -> bool {
 pub enum Origin {
     UserAgent,
     Author,
+    /// An author rule from a shadow tree, applied to its host (`:host`) or to a
+    /// slotted element (`::slotted`).
+    Shadow,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1470,6 +1473,7 @@ html, address, blockquote, body, center, dialog, div, figure, figcaption, footer
 legend, listing, main, p, plaintext, pre, search, xmp, article, aside, h1, h2, h3, h4, h5, h6, hgroup,
 nav, section, dir, dd, dl, dt, menu, ol, ul, details, summary, fieldset, optgroup, address { display: block; }
 head, link, meta, script, style, title, template, noscript, area, base, basefont, datalist, param, rp, [hidden] { display: none; }
+slot { display: contents; }
 li { display: list-item; }
 table { display: table; border-spacing: 2px; border-collapse: separate; box-sizing: border-box; }
 caption { display: table-caption; text-align: center; }
@@ -1619,6 +1623,116 @@ fn build_index<'a>(
     index
 }
 
+/// The stylesheets of each shadow tree: its `<style>` elements, parsed (and cached, as
+/// every instance of a component usually carries the same styles).
+fn shadow_sheets(doc: &Document) -> Vec<(NodeId, Vec<Arc<Stylesheet>>)> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Stylesheet>>>> = OnceLock::new();
+    if !doc.has_shadow_roots() {
+        return Vec::new();
+    }
+    let cache = CACHE.get_or_init(Default::default);
+    let mut out = Vec::new();
+    for host in doc.shadow_hosts().collect::<std::collections::BTreeSet<_>>() {
+        let Some(root) = doc.shadow_root(host) else { continue };
+        let mut sheets = Vec::new();
+        for n in doc.descendants(root) {
+            if doc.element(n).is_some_and(|e| &*e.name == "style") {
+                let text = doc.text_content(n);
+                let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if c.len() > 512 {
+                    c.clear();
+                }
+                let sheet = c.entry(text).or_insert_with_key(|t| Arc::new(crate::parser::parse_stylesheet(t))).clone();
+                sheets.push(sheet);
+            }
+        }
+        out.push((root, sheets));
+    }
+    out
+}
+
+/// Rule indexes for every tree scope: the document's, and one per distinct set of
+/// shadow-tree stylesheets (shared by every shadow root that has those sheets).
+struct Scopes<'a> {
+    doc: [RuleIndex<'a>; 3],
+    shared: Vec<[RuleIndex<'a>; 3]>,
+    /// Shadow root → its entry in `shared`.
+    shadows: HashMap<NodeId, usize>,
+}
+
+const PSEUDOS: [Option<PseudoElement>; 3] = [None, Some(PseudoElement::Before), Some(PseudoElement::After)];
+
+impl<'a> Scopes<'a> {
+    fn new(doc: &Document, author: &[&'a Stylesheet], ctx: &StyleContext, sheets: &'a [(NodeId, Vec<Arc<Stylesheet>>)]) -> Self {
+        let doc_index = PSEUDOS.map(|p| build_index(doc, author, ctx, p, false));
+        let mut shared = Vec::new();
+        let mut by_set: HashMap<Vec<usize>, usize> = HashMap::new();
+        let mut shadows = HashMap::new();
+        for (root, list) in sheets {
+            let key: Vec<usize> = list.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+            let i = *by_set.entry(key).or_insert_with(|| {
+                let refs: Vec<&'a Stylesheet> = list.iter().map(|s| &**s).collect();
+                shared.push(PSEUDOS.map(|p| build_index(doc, &refs, ctx, p, false)));
+                shared.len() - 1
+            });
+            shadows.insert(*root, i);
+        }
+        Scopes { doc: doc_index, shared, shadows }
+    }
+
+    fn scope_of(&self, root: NodeId) -> Option<&[RuleIndex<'a>; 3]> {
+        self.shadows.get(&root).map(|&i| &self.shared[i])
+    }
+
+    /// The rules matching `el` for `which` (0: the element, 1: `::before`, 2: `::after`):
+    /// its own tree's, plus `:host` rules of its shadow tree if it's a host and
+    /// `::slotted` rules of its parent's shadow tree if it's slotted.
+    fn candidates(&self, doc: &Document, state: &ElementState, el: NodeId, which: usize, out: &mut SmallVec<[IndexedRule<'a>; 32]>) {
+        if self.shadows.is_empty() {
+            self.doc[which].candidates(doc, state, el, out);
+            return;
+        }
+        match self.scope_of(doc.tree_root(el)) {
+            Some(s) => s[which].candidates(doc, state, el, out),
+            None => self.doc[which].candidates(doc, state, el, out),
+        }
+        let mut cross = |root: NodeId, keep: &dyn Fn(&Selector) -> bool| {
+            if let Some(s) = self.scope_of(root) {
+                let mut extra = SmallVec::new();
+                s[which].candidates(doc, state, el, &mut extra);
+                out.extend(extra.into_iter().filter(|r| r.origin == Origin::Author && keep(r.selector)).map(|mut r| {
+                    r.origin = Origin::Shadow;
+                    r
+                }));
+            }
+        };
+        if let Some(root) = doc.shadow_root(el) {
+            cross(root, &|s| s.subject().pseudos.iter().any(|p| matches!(p, crate::selector::Pseudo::Host(_))));
+        }
+        if let Some(root) = doc.node(el).parent.and_then(|p| doc.shadow_root(p)) {
+            cross(root, &|s| s.combinators.contains(&crate::selector::Combinator::Slotted));
+        }
+    }
+}
+
+/// Elements in cascade order: the flat tree's pre-order when there are shadow roots
+/// (so inheritance follows what's rendered), the document's otherwise.
+fn cascade_order(doc: &Document, top: NodeId, include_top: bool) -> Vec<NodeId> {
+    let mut out: Vec<NodeId> = if include_top { vec![top] } else { Vec::new() };
+    if doc.has_shadow_roots() {
+        out.extend(doc.flat_descendants(top));
+    } else {
+        out.extend(doc.descendants(top));
+    }
+    out
+}
+
+/// The element a node inherits from (its flat-tree parent).
+fn style_parent(doc: &Document, id: NodeId) -> Option<NodeId> {
+    if doc.has_shadow_roots() { doc.flat_parent(id).filter(|&p| doc.element(p).is_some()) } else { doc.parent_element(id) }
+}
+
 /// Updates `styles` for a change of element state (`ctx.state` vs `styles.state`):
 /// only elements whose state-dependent rules match differently are restyled, together
 /// with their subtrees (for inheritance). Returns how many elements were restyled.
@@ -1630,6 +1744,12 @@ pub fn restyle_for_state(doc: &Document, author: &[&Stylesheet], ctx: &StyleCont
     let new = ctx.state;
     if old == new {
         return 0;
+    }
+    // Shadow trees: state can reach across scopes (hosts match `:hover` from inside);
+    // restyle everything rather than track it.
+    if doc.has_shadow_roots() {
+        *styles = compute_styles(doc, author, ctx);
+        return doc.len();
     }
     styles.state = new;
     let changed = old.changed_elements(&new, doc);
@@ -1680,9 +1800,8 @@ pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleConte
         roots.iter().copied().filter(|&r| !roots.iter().any(|&o| o != r && doc.is_inclusive_ancestor(o, r))).collect();
     tops.sort();
     tops.dedup();
-    let index = build_index(doc, author, ctx, None, false);
-    let before_index = build_index(doc, author, ctx, Some(PseudoElement::Before), false);
-    let after_index = build_index(doc, author, ctx, Some(PseudoElement::After), false);
+    let sheets = shadow_sheets(doc);
+    let scopes = Scopes::new(doc, author, ctx, &sheets);
     if styles.styles.len() < doc.len() {
         styles.styles.resize(doc.len(), None);
     }
@@ -1690,22 +1809,22 @@ pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleConte
     let mut root_font_size = doc.document_element().and_then(|r| styles.get(r)).map_or(16.0, |s| s.font_size);
     let mut count = 0;
     for top in tops {
-        for id in std::iter::once(top).chain(doc.descendants(top)) {
+        for id in cascade_order(doc, top, true) {
             let Some(e) = doc.element(id) else { continue };
             // Children of `display: none` subtrees still get styles; layout skips them.
             let mut rules = SmallVec::new();
-            index.candidates(doc, &ctx.state, id, &mut rules);
+            scopes.candidates(doc, &ctx.state, id, 0, &mut rules);
             let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
             let m = Matched { rules, inline, hints: presentational_hints(doc, id) };
-            let parent_style = doc.parent_element(id).and_then(|p| styles.styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
+            let parent_style = style_parent(doc, id).and_then(|p| styles.styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
             let is_root = doc.node(id).parent == Some(Document::ROOT);
             let style = cascade_one(&m, &parent_style, is_root, root_font_size, ctx);
             if is_root {
                 root_font_size = style.font_size;
             }
-            for (pidx, is_before) in [(&before_index, true), (&after_index, false)] {
+            for (which, is_before) in [(1, true), (2, false)] {
                 let mut prules = SmallVec::new();
-                pidx.candidates(doc, &ctx.state, id, &mut prules);
+                scopes.candidates(doc, &ctx.state, id, which, &mut prules);
                 let map = if is_before { &mut styles.before } else { &mut styles.after };
                 map.remove(&id);
                 if prules.is_empty() {
@@ -1726,10 +1845,8 @@ pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleConte
 
 pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext) -> Styles {
     let t0 = Instant::now();
-    let build = |pseudo: Option<PseudoElement>| build_index(doc, author, ctx, pseudo, false);
-    let index = build(None);
-    let before_index = build(Some(PseudoElement::Before));
-    let after_index = build(Some(PseudoElement::After));
+    let sheets = shadow_sheets(doc);
+    let scopes = Scopes::new(doc, author, ctx, &sheets);
 
     // Parallel selector matching: read-only over the DOM and the index.
     type PseudoRules<'a> = SmallVec<[IndexedRule<'a>; 32]>;
@@ -1739,13 +1856,13 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
             let id = NodeId(i);
             let e = doc.element(id)?;
             let mut rules = SmallVec::new();
-            index.candidates(doc, &ctx.state, id, &mut rules);
+            scopes.candidates(doc, &ctx.state, id, 0, &mut rules);
             let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
             let hints = presentational_hints(doc, id);
             let mut before = SmallVec::new();
-            before_index.candidates(doc, &ctx.state, id, &mut before);
+            scopes.candidates(doc, &ctx.state, id, 1, &mut before);
             let mut after = SmallVec::new();
-            after_index.candidates(doc, &ctx.state, id, &mut after);
+            scopes.candidates(doc, &ctx.state, id, 2, &mut after);
             Some((Matched { rules, inline, hints }, before, after))
         })
         .collect();
@@ -1761,10 +1878,10 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
     let mut after = HashMap::new();
     // Tree order, not id order: scripts can move nodes under parents created later.
     // Detached nodes (removed by scripts) get no style.
-    for id in doc.descendants(Document::ROOT) {
+    for id in cascade_order(doc, Document::ROOT, false) {
         let i = id.index();
         let Some((m, before_rules, after_rules)) = &matched[i] else { continue };
-        let parent_style = doc.parent_element(id).and_then(|p| styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
+        let parent_style = style_parent(doc, id).and_then(|p| styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
         let is_root = doc.node(id).parent == Some(Document::ROOT);
         let style = cascade_one(m, &parent_style, is_root, root_font_size, ctx);
         if is_root {
@@ -1788,7 +1905,7 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
         before,
         after,
         state: ctx.state,
-        rules_indexed: index.count,
+        rules_indexed: scopes.doc[0].count,
         selectors_matched,
         match_time,
         cascade_time: t1.elapsed(),
@@ -1803,21 +1920,25 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
     let mut decls: SmallVec<[Ranked; 64]> = SmallVec::new();
     for r in &m.rules {
         for (k, d) in r.decls.iter().enumerate() {
+            // Shadow-tree rules reaching a host or slotted element lose to the outer
+            // tree's normal rules and win over its important ones (CSS Scoping §3.3).
             let level = match (r.origin, d.important) {
                 (Origin::UserAgent, false) => 0,
-                (Origin::Author, false) => 1,
-                (Origin::Author, true) => 3,
-                (Origin::UserAgent, true) => 5,
+                (Origin::Shadow, false) => 1,
+                (Origin::Author, false) => 2,
+                (Origin::Author, true) => 4,
+                (Origin::Shadow, true) => 5,
+                (Origin::UserAgent, true) => 7,
             };
             decls.push((level, r.selector.specificity, r.order, k as u32, d));
         }
     }
     // Hints count as author declarations that every author rule overrides.
     for (k, d) in m.hints.iter().enumerate() {
-        decls.push((1, 0, 0, k as u32, d));
+        decls.push((2, 0, 0, k as u32, d));
     }
     for (k, d) in m.inline.iter().enumerate() {
-        decls.push((if d.important { 4 } else { 2 }, u32::MAX, u32::MAX, k as u32, d));
+        decls.push((if d.important { 6 } else { 3 }, u32::MAX, u32::MAX, k as u32, d));
     }
     decls.sort_by_key(|(l, s, o, k, _)| (*l, *s, *o, *k));
 
@@ -2474,5 +2595,38 @@ mod tests {
         assert_eq!(b.color, Rgba::BLACK);
         assert_eq!(b.border_width.top, 1.0);
         assert_eq!(b.margin.top, LPA::ZERO);
+    }
+
+    #[test]
+    fn shadow_trees_have_their_own_styles() {
+        let mut d = oxide_html::parse(
+            "<p id=out>out</p><x-card id=host><span slot=t id=lt>light</span><b id=rest>rest</b><em id=unslotted slot=nowhere>x</em></x-card>",
+        );
+        let host = d.descendants(Document::ROOT).find(|&n| d.element(n).is_some_and(|e| e.id.as_deref() == Some("host"))).unwrap();
+        let root = d.attach_shadow(host);
+        d.set_inner_html(
+            root,
+            "<style>p { color: rgb(0, 0, 255) } :host { display: block; color: rgb(0, 128, 0); margin-top: 7px } \
+             ::slotted(span) { color: rgb(255, 0, 255) } slot[name=t]::slotted(*) { font-weight: 700 }</style>\
+             <p id=in>in</p><div id=wrap><slot name=t></slot><slot></slot></div>",
+        );
+        let sheet = parse_stylesheet("p { color: rgb(255, 0, 0) } x-card { margin-top: 3px } span { font-style: italic }");
+        let s = compute_styles(&d, &[&sheet], &StyleContext::default());
+        let get = |id: &str| {
+            let n = (0..d.len() as u32).map(NodeId).find(|&n| d.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap();
+            s.get(n)
+        };
+        assert_eq!(get("out").unwrap().color, Rgba::rgb(0xff0000), "document rules apply outside");
+        assert_eq!(get("in").unwrap().color, Rgba::rgb(0x0000ff), "shadow rules apply inside, document rules don't");
+        let h = get("host").unwrap();
+        assert_eq!(h.display, Display::Block, "`:host` styles the host");
+        assert_eq!(h.color, Rgba::rgb(0x008000));
+        assert_eq!(h.margin.top, LPA::Lp(LP::px(3.0)), "the outer tree wins over `:host`");
+        let lt = get("lt").unwrap();
+        assert_eq!(lt.color, Rgba::rgb(0xff00ff), "`::slotted` reaches assigned children");
+        assert_eq!(lt.font_weight, 700);
+        assert_eq!(lt.font_style, FontStyle::Italic, "outer rules still apply to slotted children");
+        assert_eq!(get("rest").unwrap().color, Rgba::rgb(0x008000), "slotted children inherit through the slot");
+        assert!(get("unslotted").is_none(), "children no slot takes aren't rendered");
     }
 }

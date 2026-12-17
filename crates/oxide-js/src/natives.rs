@@ -104,6 +104,9 @@ pub(crate) struct State {
     /// Inserted scripts the runtime starts at its next checkpoint (inline classic
     /// scripts and every module script).
     pub inserted_scripts: Vec<InsertedScript>,
+    /// Custom-element-named elements whose connection changed: (element, connected).
+    /// The prelude runs `connectedCallback`/`disconnectedCallback` (and upgrades) from it.
+    pub ce_reactions: Vec<(NodeId, bool)>,
     /// Hover/active/focus state for `:hover` etc. (`estate.focus` mirrors `form.focus`).
     pub estate: ElementState,
     /// Typed values, focus and caret.
@@ -144,6 +147,7 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             start: Instant::now(),
             started_scripts: Default::default(),
             inserted_scripts: Vec::new(),
+            ce_reactions: Vec::new(),
             estate: ElementState::default(),
             form: FormState::default(),
             focus_value: None,
@@ -380,7 +384,17 @@ fn record_children(
 /// Records replacing all of `id`'s children (textContent / innerHTML).
 fn replace_children(st: &mut State, id: NodeId, f: impl FnOnce(&mut State)) {
     let before: Vec<NodeId> = if st.observing { st.doc.children(id).collect() } else { Vec::new() };
+    let connected = st.doc.is_connected(id);
+    let old: Vec<NodeId> = if connected { st.doc.children(id).collect() } else { Vec::new() };
     f(st);
+    for c in old {
+        track_connection(st, c, true);
+    }
+    if connected {
+        for c in st.doc.children(id).collect::<Vec<_>>() {
+            track_connection(st, c, false);
+        }
+    }
     if st.observing {
         let after: Vec<NodeId> = st.doc.children(id).collect();
         record_children(st, id, after, before, None, None);
@@ -512,9 +526,13 @@ fn insert_before(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValu
         if st.doc.is_connected(child) {
             trace(st, "move", child);
         }
+        let was_connected = st.doc.is_connected(child);
         let old_parent = st.doc.node(child).parent;
         let old_siblings = (st.doc.node(child).prev_sibling, st.doc.node(child).next_sibling);
         let ok = st.doc.insert_before(parent, child, reference);
+        if ok {
+            track_connection(st, child, was_connected);
+        }
         if ok {
             st.dirty = true;
             if let Some(op) = old_parent {
@@ -590,15 +608,105 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool) {
 
 fn remove(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     on_node(a, (), |st, id| {
+        let was_connected = st.doc.is_connected(id);
         trace(st, "remove", id);
         let (parent, prev, next) = (st.doc.node(id).parent, st.doc.node(id).prev_sibling, st.doc.node(id).next_sibling);
         st.doc.detach(id);
+        track_connection(st, id, was_connected);
         if let Some(p) = parent {
             record_children(st, p, Vec::new(), vec![id], prev, next);
         }
         st.dirty = true;
     });
     Ok(JsValue::undefined())
+}
+
+/// Records custom-element-named elements in `root`'s shadow-including subtree whose
+/// connection changed (it was `was_connected` before the mutation).
+fn track_connection(st: &mut State, root: NodeId, was_connected: bool) {
+    let now = st.doc.is_connected(root);
+    if now == was_connected {
+        return;
+    }
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if st.doc.element(n).is_some_and(|e| e.name.contains('-')) {
+            st.ce_reactions.push((n, now));
+        }
+        if let Some(r) = st.doc.shadow_root(n) {
+            stack.push(r);
+        }
+        stack.extend(st.doc.children(n));
+    }
+}
+
+/// `attachShadow(host)` → the shadow root's id (`null` if it can't have one).
+fn attach_shadow(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    let id = on_node(a, None, |st, host| {
+        st.doc.element(host)?;
+        if st.doc.shadow_root(host).is_some() || st.doc.shadow_host(host).is_some() {
+            return None;
+        }
+        st.dirty = true;
+        Some(st.doc.attach_shadow(host))
+    });
+    Ok(id_val(id))
+}
+
+fn shadow_root_of(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok(id_val(on_node(a, None, |st, n| st.doc.shadow_root(n))))
+}
+
+fn shadow_host_of(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok(id_val(on_node(a, None, |st, n| st.doc.shadow_host(n))))
+}
+
+fn assigned_nodes(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let list = on_node(a, Vec::new(), |st, n| st.doc.assigned_nodes(n));
+    Ok(ids(list.into_iter(), ctx))
+}
+
+fn assigned_slot(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok(id_val(on_node(a, None, |st, n| if st.doc.has_shadow_roots() { st.doc.assigned_slot(n) } else { None })))
+}
+
+/// `elementsNamed(name, root?)`: elements called `name` (`*`: all) under `root` (default:
+/// the document), shadow trees included, in tree order.
+fn elements_named(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let name = str_arg(a, 0, ctx)?;
+    let root = id_arg(a, 1).unwrap_or(Document::ROOT);
+    let list = with(|st| {
+        if !valid(&st.doc, root) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut stack: Vec<NodeId> = st.doc.children(root).collect::<Vec<_>>().into_iter().rev().collect();
+        if let Some(r) = st.doc.shadow_root(root) {
+            stack.push(r);
+        }
+        while let Some(n) = stack.pop() {
+            if out.len() > st.doc.len() {
+                break;
+            }
+            if st.doc.element(n).is_some_and(|e| name == "*" || *e.name == *name) && st.doc.shadow_host(n).is_none() {
+                out.push(n);
+            }
+            stack.extend(st.doc.children(n).collect::<Vec<_>>().into_iter().rev());
+            if let Some(r) = st.doc.shadow_root(n) {
+                stack.push(r);
+            }
+        }
+        out
+    });
+    Ok(ids(list.into_iter(), ctx))
+}
+
+/// `takeCeReactions()` → [[id, connected], …].
+fn take_ce_reactions(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let list = with(|st| std::mem::take(&mut st.ce_reactions));
+    let rows: Vec<JsValue> =
+        list.into_iter().map(|(n, c)| JsArray::from_iter([JsValue::from(n.0 as f64), JsValue::from(c)], ctx).into()).collect();
+    Ok(JsArray::from_iter(rows, ctx).into())
 }
 
 fn clone_node(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
@@ -940,6 +1048,13 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("createComment", create_comment, 1),
         ("insertBefore", insert_before, 3),
         ("remove", remove, 1),
+        ("attachShadow", attach_shadow, 1),
+        ("shadowRoot", shadow_root_of, 1),
+        ("shadowHost", shadow_host_of, 1),
+        ("assignedNodes", assigned_nodes, 1),
+        ("assignedSlot", assigned_slot, 1),
+        ("takeCeReactions", take_ce_reactions, 0),
+        ("elementsNamed", elements_named, 2),
         ("cloneNode", clone_node, 2),
         ("qsa", qsa, 3),
         ("matches", matches, 2),

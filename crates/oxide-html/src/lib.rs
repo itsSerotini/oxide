@@ -14,6 +14,7 @@ pub mod dom;
 mod entities;
 pub mod form;
 mod mutate;
+pub mod shadow;
 pub mod tokenizer;
 pub mod tree_builder;
 

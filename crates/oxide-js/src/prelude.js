@@ -18,7 +18,7 @@
     let w = cache.get(id);
     if (w) return w;
     const t = O.nodeType(id);
-    const proto = t === 1 ? (fragments.has(id) ? DocumentFragment.prototype : Element.prototype)
+    const proto = t === 1 ? (fragments.has(id) ? DocumentFragment.prototype : O.shadowHost(id) !== null ? ShadowRoot.prototype : Element.prototype)
       : t === 3 ? Text.prototype : t === 8 ? Comment.prototype : t === 9 ? Document.prototype : Node.prototype;
     w = Object.create(proto);
     Object.defineProperty(w, '__id', { value: id });
@@ -116,12 +116,16 @@
     dispatchEvent(ev) { return dispatch(this, ev); }
   }
 
-  function parentTarget(t) {
+  // The next node on an event's path. A shadow root leads to its host for composed
+  // events (all trusted UI events are).
+  function parentTarget(t, ev) {
     if (t === global) return null;
     if (t === document) return global;
     if (typeof t.__id === 'number') {
       const p = O.parent(t.__id);
-      return p === null ? null : wrap(p);
+      if (p !== null) return wrap(p);
+      const h = O.shadowHost(t.__id);
+      return h !== null && (!ev || ev.composed || ev.isTrusted) ? wrap(h) : null;
     }
     return null;
   }
@@ -170,11 +174,20 @@
   function dispatch(target, ev) {
     ev.target = target;
     const path = [];
-    for (let t = target; t; t = parentTarget(t)) path.push(t);
+    for (let t = target; t; t = parentTarget(t, ev)) path.push(t);
     ev._path = path;
-    for (let i = path.length - 1; i > 0 && !ev._stop; i--) invoke(path[i], ev, 1);
+    // Retargeting: listeners outside a shadow tree see its host as the target.
+    const targets = [];
+    let seen = target;
+    for (let i = 0; i < path.length; i++) {
+      if (i > 0 && isShadowRoot(path[i - 1])) seen = path[i];
+      targets.push(seen);
+    }
+    for (let i = path.length - 1; i > 0 && !ev._stop; i--) { ev.target = targets[i]; invoke(path[i], ev, 1); }
+    ev.target = target;
     if (!ev._stop) invoke(target, ev, 2);
-    if (ev.bubbles) for (let i = 1; i < path.length && !ev._stop; i++) invoke(path[i], ev, 3);
+    if (ev.bubbles) for (let i = 1; i < path.length && !ev._stop; i++) { ev.target = targets[i]; invoke(path[i], ev, 3); }
+    ev.target = targets[targets.length - 1] || target;
     ev.currentTarget = null;
     ev.eventPhase = 0;
     return !ev.defaultPrevented;
@@ -1253,6 +1266,198 @@
   Document.prototype.createTreeWalker = function (root, whatToShow = NodeFilter.SHOW_ALL, filter = null) { return new TreeWalker(root, whatToShow, filter); };
   Document.prototype.createNodeIterator = function (root, whatToShow = NodeFilter.SHOW_ALL, filter = null) { return new NodeIterator(root, whatToShow, filter); };
 
+  // ---------------------------------------------------------------- shadow DOM
+  // A shadow root is a stand-in element with no parent, linked to its host by the
+  // native document; selectors and tree walks from the document never reach into it.
+  const shadowModes = new Map(); // shadow root id -> 'open' | 'closed'
+  const isShadowRoot = (t) => typeof t.__id === 'number' && O.parent(t.__id) === null && O.shadowHost(t.__id) !== null;
+  class ShadowRoot extends DocumentFragment {
+    get host() { return wrap(O.shadowHost(this.__id)); }
+    get mode() { return shadowModes.get(this.__id) || 'open'; }
+    get delegatesFocus() { return false; }
+    get slotAssignment() { return 'named'; }
+    get activeElement() { return null; }
+    getElementById(id) { return this.querySelector('[id="' + String(id).replace(/["\\]/g, '\\$&') + '"]'); }
+  }
+  Element.prototype.attachShadow = function (init) {
+    const id = O.attachShadow(this.__id);
+    if (id === null) throw new DOMException('This element does not support attachShadow', 'NotSupportedError');
+    shadowModes.set(id, init && init.mode === 'closed' ? 'closed' : 'open');
+    return wrap(id);
+  };
+  Object.defineProperty(Element.prototype, 'shadowRoot', {
+    get() { const r = O.shadowRoot(this.__id); return r === null || shadowModes.get(r) === 'closed' ? null : wrap(r); },
+    configurable: true,
+  });
+  Object.defineProperty(Node.prototype, 'assignedSlot', { get() { return wrap(O.assignedSlot(this.__id)); }, configurable: true });
+  Object.defineProperty(Element.prototype, 'slot', {
+    get() { return this.getAttribute('slot') || ''; },
+    set(v) { this.setAttribute('slot', String(v)); },
+    configurable: true,
+  });
+  Element.prototype.assignedNodes = function (opts) {
+    if (this.localName !== 'slot') return [];
+    const own = wrapAll(O.assignedNodes(this.__id));
+    if (!(opts && opts.flatten)) return own;
+    const list = own.length ? own : this.childNodes;
+    return list.flatMap((n) => (n.nodeType === 1 && n.localName === 'slot' ? n.assignedNodes(opts) : [n]));
+  };
+  Element.prototype.assignedElements = function (opts) { return this.assignedNodes(opts).filter((n) => n.nodeType === 1); };
+  Node.prototype.getRootNode = function (opts) {
+    let n = this;
+    for (let p = O.parent(n.__id); p !== null; p = O.parent(n.__id)) n = wrap(p);
+    if (opts && opts.composed) {
+      const h = O.shadowHost(n.__id);
+      if (h !== null) return wrap(h).getRootNode(opts);
+    }
+    return n;
+  };
+
+  // ---------------------------------------------------------------- custom elements
+  const ceRegistry = new Map(); // name -> { name, ctor, observed }
+  const ceByCtor = new Map();   // constructor -> definition
+  const ceWaiting = new Map();  // name -> [resolve]
+  const ceState = new WeakMap(); // element -> 'upgraded' | 'failed'
+  let ceUpgrading = null;       // the element an upgrade's constructor must return
+  const ceReserved = ['annotation-xml', 'color-profile', 'font-face', 'font-face-src', 'font-face-uri', 'font-face-format', 'font-face-name', 'missing-glyph'];
+  const validCEName = (n) => /^[a-z][a-z0-9._\u00b7\u00c0-\uffff-]*-[a-z0-9._\u00b7\u00c0-\uffff-]*$/.test(n) && !ceReserved.includes(n);
+
+  // `class X extends HTMLElement`: `super()` lands here. During an upgrade it returns
+  // the existing element; for `new X()` it creates one.
+  function HTMLElement() {
+    const def = ceByCtor.get(new.target);
+    if (!def) throw new TypeError('Illegal constructor');
+    let el = ceUpgrading;
+    ceUpgrading = null;
+    if (!el) {
+      el = wrap(O.createElement(def.name));
+      ceState.set(el, 'upgraded');
+    }
+    Object.setPrototypeOf(el, new.target.prototype);
+    return el;
+  }
+  HTMLElement.prototype = Element.prototype;
+
+  function ceCall(el, name, ...args) {
+    const f = el[name];
+    if (typeof f === 'function') {
+      try { f.apply(el, args); } catch (e) { reportError(e); }
+    }
+  }
+
+  function ceUpgrade(el) {
+    if (ceState.has(el)) return;
+    const def = ceRegistry.get(el.localName);
+    if (!def) return;
+    ceState.set(el, 'upgraded');
+    ceUpgrading = el;
+    try {
+      const r = new def.ctor();
+      if (r !== el) throw new TypeError('A custom element constructor must not return another object');
+    } catch (e) {
+      ceUpgrading = null;
+      ceState.set(el, 'failed');
+      reportError(e);
+      return;
+    }
+    ceUpgrading = null;
+    for (const a of def.observed) {
+      const v = O.getAttr(el.__id, a);
+      if (v !== null) ceCall(el, 'attributeChangedCallback', a, null, v);
+    }
+    if (el.isConnected) ceCall(el, 'connectedCallback');
+  }
+
+  // Connection changes recorded by the DOM natives, in order.
+  function ceFlush() {
+    if (!ceRegistry.size) { O.takeCeReactions(); return; }
+    for (const [id, connected] of O.takeCeReactions()) {
+      const el = wrap(id);
+      if (!ceRegistry.has(el.localName)) continue;
+      if (connected) {
+        if (!ceState.has(el)) ceUpgrade(el);
+        else if (ceState.get(el) === 'upgraded' && O.isConnected(id)) ceCall(el, 'connectedCallback');
+      } else if (ceState.get(el) === 'upgraded' && !O.isConnected(id)) {
+        ceCall(el, 'disconnectedCallback');
+      }
+    }
+  }
+  global.__oxide_ceFlush = ceFlush;
+  // Reactions run when the DOM call that caused them returns.
+  for (const k of ['insertBefore', 'remove', 'setInnerHTML', 'setTextContent']) {
+    const f = O[k];
+    O[k] = function (...a) { const r = f.apply(O, a); ceFlush(); return r; };
+  }
+  // attributeChangedCallback for observed attributes of upgraded elements.
+  {
+    const setAttr = O.setAttr;
+    const removeAttr = O.removeAttr;
+    const observed = (id, name) => {
+      const el = cache.get(id);
+      if (!el || ceState.get(el) !== 'upgraded') return null;
+      const def = ceRegistry.get(el.localName);
+      return def && def.observed.includes(name) ? el : null;
+    };
+    O.setAttr = function (id, name, value) {
+      const n = String(name).toLowerCase();
+      const el = observed(id, n);
+      const old = el ? O.getAttr(id, n) : null;
+      const r = setAttr.call(O, id, name, value);
+      if (el) ceCall(el, 'attributeChangedCallback', n, old, String(value));
+      return r;
+    };
+    O.removeAttr = function (id, name) {
+      const n = String(name).toLowerCase();
+      const el = observed(id, n);
+      const old = el ? O.getAttr(id, n) : null;
+      const r = removeAttr.call(O, id, name);
+      if (el && old !== null) ceCall(el, 'attributeChangedCallback', n, old, null);
+      return r;
+    };
+  }
+
+  class CustomElementRegistry {
+    define(name, ctor, options) {
+      name = String(name);
+      if (!validCEName(name)) throw new DOMException(`"${name}" is not a valid custom element name`, 'SyntaxError');
+      if (ceRegistry.has(name)) throw new DOMException(`the name "${name}" has already been used with this registry`, 'NotSupportedError');
+      if (typeof ctor !== 'function') throw new TypeError('The custom element constructor must be a function');
+      if (ceByCtor.has(ctor)) throw new DOMException('this constructor has already been used with this registry', 'NotSupportedError');
+      // Customized built-ins (`extends: 'button'`) aren't supported (as in Safari).
+      if (options && options.extends) return;
+      const def = { name, ctor, observed: Array.from(ctor.observedAttributes || [], (a) => String(a).toLowerCase()) };
+      ceRegistry.set(name, def);
+      ceByCtor.set(ctor, def);
+      for (const id of O.elementsNamed(name)) ceUpgrade(wrap(id));
+      for (const resolve of ceWaiting.get(name) || []) resolve(ctor);
+      ceWaiting.delete(name);
+    }
+    get(name) { const d = ceRegistry.get(String(name)); return d ? d.ctor : undefined; }
+    getName(ctor) { const d = ceByCtor.get(ctor); return d ? d.name : null; }
+    whenDefined(name) {
+      name = String(name);
+      if (!validCEName(name)) return Promise.reject(new DOMException(`"${name}" is not a valid custom element name`, 'SyntaxError'));
+      const d = ceRegistry.get(name);
+      if (d) return Promise.resolve(d.ctor);
+      return new Promise((resolve) => { const l = ceWaiting.get(name) || []; l.push(resolve); ceWaiting.set(name, l); });
+    }
+    upgrade(root) {
+      for (const id of [root.__id, ...O.elementsNamed('*', root.__id)]) {
+        const el = wrap(id);
+        if (ceRegistry.has(el.localName)) ceUpgrade(el);
+      }
+    }
+  }
+  const customElements = new CustomElementRegistry();
+  {
+    const create = Document.prototype.createElement;
+    Document.prototype.createElement = function (t) {
+      const el = create.call(this, t);
+      if (ceRegistry.has(el.localName)) ceUpgrade(el);
+      return el;
+    };
+  }
+
   // ---------------------------------------------------------------- messaging
   class MessageEvent extends Event {
     constructor(t, i = {}) { super(t, i); this.data = i.data ?? null; this.origin = i.origin ?? ''; this.lastEventId = i.lastEventId ?? ''; this.source = i.source ?? null; this.ports = i.ports || []; }
@@ -1414,7 +1619,6 @@
     alert(m) { O.log('warn', 'alert: ' + m); }, confirm() { return false; }, prompt() { return null; },
     matchMedia(q) { return { matches: O.matchMedia(String(q)), media: String(q), onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} }; },
     getComputedStyle(el) { return new Proxy({}, { get: (_, p) => (p === 'getPropertyValue' ? (k) => (el && el.style ? el.style.getPropertyValue(k) : '') : el && el.style ? el.style[p] : '') }); },
-    customElements: { define() {}, get() { return undefined; }, whenDefined: () => Promise.resolve() },
   });
   Object.defineProperty(global, 'innerWidth', { get: () => O.viewport()[0], configurable: true });
   Object.defineProperty(global, 'innerHeight', { get: () => O.viewport()[1], configurable: true });
@@ -1475,7 +1679,8 @@
     const f = EventTarget.prototype[k];
     global[k] = function (...a) { return f.apply(global, a); };
   }
-  for (const n of ['HTMLElement', 'HTMLDivElement', 'HTMLSpanElement', 'HTMLAnchorElement', 'HTMLImageElement', 'HTMLInputElement',
+  Object.assign(global, { HTMLElement, customElements, CustomElementRegistry, ShadowRoot });
+  for (const n of ['HTMLDivElement', 'HTMLSpanElement', 'HTMLAnchorElement', 'HTMLImageElement', 'HTMLInputElement',
     'HTMLButtonElement', 'HTMLFormElement', 'HTMLScriptElement', 'HTMLStyleElement', 'HTMLLinkElement', 'HTMLBodyElement',
     'HTMLHeadElement', 'HTMLHtmlElement', 'HTMLParagraphElement', 'HTMLUListElement', 'HTMLOListElement', 'HTMLLIElement',
     'HTMLTableElement', 'HTMLTableRowElement', 'HTMLTableCellElement', 'HTMLCanvasElement', 'HTMLVideoElement', 'HTMLAudioElement',

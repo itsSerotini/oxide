@@ -621,3 +621,116 @@ fn inserted_scripts_run() {
     assert_eq!(errors(&mut r), Vec::<String>::new());
     assert_eq!(r.eval("log.join()").unwrap(), "1,2,ext,loaded");
 }
+
+// ---------------------------------------------------------------------------------------
+// Custom elements and Shadow DOM
+
+#[test]
+fn custom_elements_upgrade_and_get_their_callbacks() {
+    let mut r = rt("<body><x-greet id=early name=a></x-greet></body>");
+    r.run_script(
+        None,
+        r#"
+        window.log = [];
+        class Greet extends HTMLElement {
+          static get observedAttributes() { return ['name']; }
+          constructor() { super(); this.made = true; log.push('ctor'); }
+          connectedCallback() { log.push('connected:' + this.getAttribute('name')); }
+          disconnectedCallback() { log.push('disconnected'); }
+          attributeChangedCallback(n, o, v) { log.push(`attr:${n}:${o}:${v}`); }
+          hello() { return 'hi ' + this.getAttribute('name'); }
+        }
+        customElements.whenDefined('x-greet').then((c) => log.push('defined:' + (c === Greet)));
+        customElements.define('x-greet', Greet);
+        const early = document.getElementById('early');
+        log.push('upgraded:' + (early instanceof Greet) + ':' + early.hello());
+        early.setAttribute('name', 'b');
+        early.setAttribute('other', 'x');
+        const made = document.createElement('x-greet');
+        log.push('created:' + made.made + ':' + made.isConnected);
+        document.body.appendChild(made);
+        made.remove();
+        const viaNew = new Greet();
+        log.push('new:' + viaNew.localName);
+        document.body.innerHTML += '<x-greet name=c></x-greet>';
+        "#,
+        "t",
+    );
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+    assert_eq!(
+        r.eval("log.join(' ')").unwrap(),
+        // `innerHTML +=` re-creates the early element too (as in browsers).
+        "ctor attr:name:null:a connected:a upgraded:true:hi a attr:name:a:b ctor created:true:false connected:null disconnected ctor new:x-greet \
+         disconnected ctor attr:name:null:b connected:b ctor attr:name:null:c connected:c defined:true"
+    );
+    assert!(r.eval("customElements.get('x-greet') === Greet && customElements.get('x-nope') === undefined").is_ok());
+    assert!(
+        r.eval("try { customElements.define('nodash', class extends HTMLElement {}); 'no' } catch (e) { e.name }").unwrap()
+            == "SyntaxError"
+    );
+}
+
+#[test]
+fn shadow_roots_are_encapsulated_and_slots_assign_light_children() {
+    let mut r = rt("<body><div id=host><span slot=title id=t>Title</span><i id=rest>rest</i></div></body>");
+    r.run_script(
+        None,
+        r#"
+        const host = document.getElementById('host');
+        const root = host.attachShadow({ mode: 'open' });
+        root.innerHTML = '<h1><slot name=title></slot></h1><p id=inner>inside</p><slot></slot>';
+        window.res = [
+          root instanceof ShadowRoot, root.host === host, host.shadowRoot === root,
+          document.getElementById('inner') === null, document.querySelectorAll('p').length,
+          root.getElementById('inner').textContent, root.querySelector('p').getRootNode() === root,
+          root.querySelector('slot[name=title]').assignedNodes().map((n) => n.id).join(),
+          root.querySelector('slot:not([name])').assignedElements().map((n) => n.id).join(),
+          document.getElementById('t').assignedSlot.name,
+          root.querySelector('p').isConnected,
+        ].join();
+        let failed = false;
+        try { host.attachShadow({ mode: 'open' }); } catch (e) { failed = e.name; }
+        window.again = failed;
+        const closed = document.createElement('div').attachShadow({ mode: 'closed' });
+        window.closedHidden = closed.host.shadowRoot === null;
+        "#,
+        "t",
+    );
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+    assert_eq!(r.eval("res").unwrap(), "true,true,true,true,0,inside,true,t,rest,title,true");
+    assert_eq!(r.eval("again").unwrap(), "NotSupportedError");
+    assert_eq!(r.eval("closedHidden").unwrap(), "true");
+}
+
+#[test]
+fn events_from_shadow_trees_are_retargeted_to_the_host() {
+    let mut r = rt("<body><div id=host></div></body>");
+    r.run_script(
+        None,
+        r#"
+        window.seen = [];
+        const host = document.getElementById('host');
+        const root = host.attachShadow({ mode: 'open' });
+        root.innerHTML = '<button id=b>go</button>';
+        const b = root.getElementById('b');
+        b.addEventListener('click', (e) => seen.push('button:' + e.target.id));
+        root.addEventListener('click', (e) => seen.push('root:' + e.target.id));
+        document.addEventListener('click', (e) => seen.push('doc:' + e.target.id + ':' + e.composedPath().length));
+        b.dispatchEvent(new Event('ping', { bubbles: true }));
+        document.addEventListener('ping', () => seen.push('leaked'));
+        b.dispatchEvent(new Event('ping', { bubbles: true }));
+        "#,
+        "t",
+    );
+    // A trusted click from the browser on the button inside the shadow tree.
+    let button = r.with_document(|d| {
+        d.descendants(Document::ROOT)
+            .chain((0..d.len() as u32).map(NodeId))
+            .find(|&n| d.element(n).is_some_and(|e| e.id.as_deref() == Some("b")))
+            .unwrap()
+    });
+    r.dispatch_click(button);
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+    // Uncomposed events stay inside; composed ones reach the document as the host.
+    assert_eq!(r.eval("seen.join(' ')").unwrap(), "button:b root:b doc:host:7");
+}

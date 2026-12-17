@@ -321,6 +321,10 @@ impl Runtime {
         if self.in_checkpoint.replace(true) {
             return;
         }
+        // Custom element reactions the page's DOM calls left (normally run at once).
+        if natives::with(|st| !st.ce_reactions.is_empty()) {
+            self.call_global("__oxide_ceFlush", &[]);
+        }
         let mut modules = false;
         // Bounded: a script that keeps inserting scripts can't hang the page here.
         for _ in 0..64 {

@@ -267,7 +267,8 @@ impl<'a> Builder<'a> {
         if let Some(ps) = self.styles.before(n) {
             self.pseudo(n, ps, link, &mut out);
         }
-        for c in self.doc.children(n) {
+        // The flat tree: hosts show their shadow tree, slots their assigned nodes.
+        for c in self.doc.flat_children(n) {
             self.child(n, c, style, link, &mut out);
         }
         if let Some(ps) = self.styles.after(n) {
@@ -315,7 +316,7 @@ impl<'a> Builder<'a> {
                 match style.display {
                     Display::None => {}
                     Display::Contents => {
-                        for gc in self.doc.children(c) {
+                        for gc in self.doc.flat_children(c) {
                             self.child(c, gc, &style, elink, out);
                         }
                     }

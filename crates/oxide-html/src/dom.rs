@@ -96,6 +96,11 @@ pub struct Document {
     pub(crate) nodes: Vec<Node>,
     /// Whether a standards-mode doctype was seen (no quirks mode yet).
     pub has_doctype: bool,
+    /// Shadow roots by host, and hosts by shadow root (see [`crate::shadow`]).
+    #[serde(default)]
+    pub(crate) shadows: std::collections::HashMap<NodeId, NodeId>,
+    #[serde(default)]
+    pub(crate) hosts: std::collections::HashMap<NodeId, NodeId>,
 }
 
 impl Default for Document {
@@ -117,7 +122,7 @@ impl Document {
             next_sibling: None,
             data: NodeData::Document,
         });
-        Self { nodes, has_doctype: false }
+        Self { nodes, has_doctype: false, shadows: Default::default(), hosts: Default::default() }
     }
 
     /// Checks the tree invariants every reader relies on: ids in range, parent, child
@@ -198,6 +203,7 @@ impl Document {
                 c = self.nodes[id.index()].next_sibling;
             }
         }
+        self.validate_shadows()?;
         Ok(())
     }
 

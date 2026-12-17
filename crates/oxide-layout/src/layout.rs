@@ -2530,4 +2530,17 @@ mod tests {
         let t: Vec<String> = texts(&d).into_iter().map(|t| t.0).collect();
         assert_eq!(t, ["a b", "x  y", "z"]);
     }
+
+    #[test]
+    fn shadow_hosts_render_their_flat_tree() {
+        let mut doc = oxide_html::parse("<div id=host><span slot=b>light-b</span> <span>light-a</span><span slot=gone>hidden</span></div>");
+        let host =
+            doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some("host"))).unwrap();
+        let root = doc.attach_shadow(host);
+        doc.set_inner_html(root, "<p>head</p><p><slot>fallback</slot></p><p><slot name=b></slot></p><p><slot name=c>fallback-c</slot></p>");
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let words: Vec<String> = texts(&d).into_iter().map(|t| t.0).filter(|t| !t.trim().is_empty()).collect();
+        assert_eq!(words, ["head", "light-a", "light-b", "fallback-c"]);
+    }
 }

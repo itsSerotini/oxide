@@ -19,8 +19,12 @@ impl Document {
         ancestor == node || self.ancestors(node).any(|a| a == ancestor)
     }
 
-    /// Whether the node is reachable from the document root.
+    /// Whether the node is reachable from the document root (shadow trees count when
+    /// their host is).
     pub fn is_connected(&self, node: NodeId) -> bool {
+        if self.has_shadow_roots() {
+            return self.is_shadow_connected(node);
+        }
         node == Document::ROOT || self.ancestors(node).any(|a| a == Document::ROOT)
     }
 
@@ -46,7 +50,7 @@ impl Document {
     /// Inserts `child` into `parent` before `reference` (append when `None`). Moves the
     /// child if it is already in the tree. Returns false for a hierarchy error.
     pub fn insert_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) -> bool {
-        if self.is_inclusive_ancestor(child, parent) || child == Document::ROOT {
+        if self.is_host_including_ancestor(child, parent) || child == Document::ROOT || self.shadow_host(child).is_some() {
             return false;
         }
         if let Some(r) = reference {
