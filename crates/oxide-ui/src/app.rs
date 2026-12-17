@@ -149,6 +149,13 @@ impl App {
             profile.as_ref().map(|p| p.dir()),
         )?;
         loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
+        // Page layout runs on its own thread; it wakes the event loop when one is ready.
+        let layout_proxy = std::sync::Mutex::new(self.proxy.clone());
+        shell.layout_worker = Some(crate::webview::LayoutWorker::spawn(Arc::new(move || {
+            if let Ok(p) = layout_proxy.lock() {
+                let _ = p.send_event(Wake);
+            }
+        })));
         window.request_redraw();
         self.win = Some(WindowState {
             gfx,
@@ -182,6 +189,12 @@ impl ApplicationHandler<Wake> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: Wake) {
         let Some(w) = self.win.as_mut() else { return };
         let mut changed = false;
+        // Layouts finished off-thread: paint them.
+        if let Some(worker) = w.shell.layout_worker.as_mut()
+            && worker.collect(&mut w.shell.layouts)
+        {
+            w.window.request_redraw();
+        }
         for ev in w.loader.drain() {
             // A page asked to scroll (`scrollTo`, `scrollIntoView`): the window owns scrolling.
             if let oxide_core::loader::LoadEvent::ScrollTo { tab, nav, y, .. } = ev {

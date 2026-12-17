@@ -81,7 +81,10 @@ impl TextMeasurer for PageMeasurer<'_> {
 
 /// A page laid out for one viewport width.
 pub struct CachedLayout {
-    page: usize,
+    /// The page snapshot it was laid out from (held, so its address can't be reused).
+    page: Arc<Page>,
+    /// The navigation it belongs to: a stale layout is only shown for the same one.
+    nav: u64,
     width: f32,
     /// The page's image-store version the layout used (intrinsic sizes).
     images: u64,
@@ -90,25 +93,90 @@ pub struct CachedLayout {
     pub time: Duration,
 }
 
-/// Lays out `page` for `width`, reusing the previous result when nothing changed.
-pub fn layout_for(
-    cache: &mut HashMap<TabId, CachedLayout>,
+impl CachedLayout {
+    fn matches(&self, page: &Arc<Page>, width: f32, images: u64) -> bool {
+        Arc::ptr_eq(&self.page, page) && self.width == width && self.images == images
+    }
+}
+
+struct LayoutJob {
     tab: TabId,
-    page: &Arc<Page>,
+    nav: u64,
+    page: Arc<Page>,
     width: f32,
     height: f32,
-    text: &mut TextSystem,
-) -> Arc<DisplayList> {
-    let key = Arc::as_ptr(page) as usize;
-    let width = width.floor();
-    let images = page.images.version();
-    if let Some(c) = cache.get(&tab)
-        && c.page == key
-        && c.width == width
-        && c.images == images
-    {
-        return c.list.clone();
+    images: u64,
+}
+
+/// Lays pages out on its own thread, so a large page never stalls the UI.
+///
+/// It measures text with its own [`TextSystem`]: the same fonts and shaper as the UI's,
+/// so widths match what paints. Jobs are coalesced per tab (only the newest is laid
+/// out); results come back through [`LayoutWorker::collect`] and a wake-up.
+pub struct LayoutWorker {
+    jobs: std::sync::mpsc::Sender<LayoutJob>,
+    done: std::sync::mpsc::Receiver<(LayoutJob, CachedLayout)>,
+    /// The job last sent per tab (page, width, images), so it isn't sent twice.
+    inflight: HashMap<TabId, (usize, f32, u64)>,
+}
+
+impl LayoutWorker {
+    pub fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let (jobs, job_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("oxide-layout".into())
+            .spawn(move || {
+                let mut text = TextSystem::new();
+                while let Ok(first) = job_rx.recv() {
+                    // Only the newest job per tab matters.
+                    let mut latest: Vec<LayoutJob> = Vec::new();
+                    for job in std::iter::once(first).chain(job_rx.try_iter()) {
+                        latest.retain(|j| j.tab != job.tab);
+                        latest.push(job);
+                    }
+                    for job in latest {
+                        let cached = run_layout(&mut text, &job.page, job.nav, job.width, job.height, job.images);
+                        if done_tx.send((job, cached)).is_err() {
+                            return;
+                        }
+                        wake();
+                    }
+                }
+            })
+            .expect("spawning the layout thread");
+        Self { jobs, done, inflight: HashMap::new() }
     }
+
+    /// Moves finished layouts into `cache`. Returns whether any arrived.
+    pub fn collect(&mut self, cache: &mut HashMap<TabId, CachedLayout>) -> bool {
+        let mut any = false;
+        for (job, cached) in self.done.try_iter() {
+            any = true;
+            let key = (Arc::as_ptr(&job.page) as usize, job.width, job.images);
+            if self.inflight.get(&job.tab) == Some(&key) {
+                self.inflight.remove(&job.tab);
+            }
+            cache.insert(job.tab, cached);
+        }
+        any
+    }
+
+    /// Whether a layout is being computed (the UI keeps redrawing until it lands).
+    pub fn busy(&self) -> bool {
+        !self.inflight.is_empty()
+    }
+
+    fn request(&mut self, job: LayoutJob) {
+        let key = (Arc::as_ptr(&job.page) as usize, job.width, job.images);
+        if self.inflight.get(&job.tab) != Some(&key) {
+            self.inflight.insert(job.tab, key);
+            let _ = self.jobs.send(job);
+        }
+    }
+}
+
+fn run_layout(text: &mut TextSystem, page: &Arc<Page>, nav: u64, width: f32, height: f32, images: u64) -> CachedLayout {
     let t = Instant::now();
     let mut m = PageMeasurer::new(text);
     let sizes = |n: NodeId| node_image(page, n).map(|i| (i.width, i.height));
@@ -123,9 +191,41 @@ pub fn layout_for(
         ms = time.as_secs_f32() * 1000.0,
         "layout"
     );
-    let list = Arc::new(list);
-    cache.insert(tab, CachedLayout { page: key, width, images, list: list.clone(), stats, time });
-    list
+    CachedLayout { page: page.clone(), nav, width, images, list: Arc::new(list), stats, time }
+}
+
+/// The layout to paint for `page` at `width`.
+///
+/// With a worker, a missing or outdated layout is requested in the background and the
+/// last one for the same navigation is returned meanwhile (`None` until a new page's
+/// first layout lands). Without one (tests), layout runs here.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_for(
+    cache: &mut HashMap<TabId, CachedLayout>,
+    worker: Option<&mut LayoutWorker>,
+    tab: TabId,
+    nav: u64,
+    page: &Arc<Page>,
+    width: f32,
+    height: f32,
+    text: &mut TextSystem,
+) -> Option<Arc<DisplayList>> {
+    let width = width.floor();
+    let images = page.images.version();
+    let Some(worker) = worker else {
+        if !cache.get(&tab).is_some_and(|c| c.matches(page, width, images)) {
+            cache.insert(tab, run_layout(text, page, nav, width, height, images));
+        }
+        return cache.get(&tab).map(|c| c.list.clone());
+    };
+    worker.collect(cache);
+    if let Some(c) = cache.get(&tab)
+        && c.matches(page, width, images)
+    {
+        return Some(c.list.clone());
+    }
+    worker.request(LayoutJob { tab, nav, page: page.clone(), width, height, images });
+    cache.get(&tab).filter(|c| c.nav == nav).map(|c| c.list.clone())
 }
 
 fn color(c: oxide_css::values::Rgba) -> Color {
@@ -336,4 +436,58 @@ fn paint_background(ui: &mut Ui, img: &DecodedImage, area: Rect, layer: &BgImage
     let mask = layer.mask.map(color);
     ui.image(draw(img, dest, [u0, v0, u1, v1], if layer.repeat == (true, true) { layer.radius } else { 0.0 }, mask));
     ui.restore_clip(prev);
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    fn page(html: &str) -> Arc<Page> {
+        let url = oxide_net::Url::parse(&format!("data:text/html,{html}")).unwrap();
+        Arc::new(oxide_core::page::load_blocking(url, oxide_css::media::MediaContext::default()).unwrap())
+    }
+
+    /// Calls `layout_for` until it returns a layout that isn't `stale` (or times out).
+    fn settle(
+        cache: &mut HashMap<TabId, CachedLayout>,
+        worker: &mut LayoutWorker,
+        text: &mut TextSystem,
+        page: &Arc<Page>,
+        width: f32,
+        stale: Option<&Arc<DisplayList>>,
+    ) -> Arc<DisplayList> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(l) = layout_for(cache, Some(worker), TabId(1), 7, page, width, 600.0, text)
+                && stale.is_none_or(|s| !Arc::ptr_eq(s, &l))
+            {
+                return l;
+            }
+            assert!(Instant::now() < deadline, "the layout never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn layouts_arrive_from_the_worker_and_stale_ones_fill_in() {
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = wakes.clone();
+        let mut worker = LayoutWorker::spawn(Arc::new(move || {
+            w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let mut cache = HashMap::new();
+        let mut text = TextSystem::new();
+        let p = page("<p>hello world</p>");
+        assert!(layout_for(&mut cache, Some(&mut worker), TabId(1), 7, &p, 800.0, 600.0, &mut text).is_none(), "nothing yet");
+        let first = settle(&mut cache, &mut worker, &mut text, &p, 800.0, None);
+        assert_eq!(first.width, 800.0);
+        assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the UI was woken");
+        // A resize: the old layout is shown until the new one lands.
+        let meanwhile = layout_for(&mut cache, Some(&mut worker), TabId(1), 7, &p, 400.0, 600.0, &mut text).unwrap();
+        assert!(Arc::ptr_eq(&meanwhile, &first) || meanwhile.width == 400.0);
+        let resized = settle(&mut cache, &mut worker, &mut text, &p, 400.0, Some(&first));
+        assert_eq!(resized.width, 400.0);
+        // Another navigation never sees this one's layout.
+        assert!(layout_for(&mut cache, Some(&mut worker), TabId(1), 8, &page("<p>next</p>"), 400.0, 600.0, &mut text).is_none());
+    }
 }

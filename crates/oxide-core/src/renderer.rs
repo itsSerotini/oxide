@@ -93,6 +93,22 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
 }
 
 fn handle(rt: &mut Runtime, msg: HostMsg) {
+    // Node ids come from the browser's layout, which can lag behind the DOM for a
+    // moment: ignore ids this document doesn't have.
+    let n = rt.with_document(|d| d.len());
+    let known = |id: &oxide_html::NodeId| id.index() < n;
+    let msg = match msg {
+        HostMsg::PointerMove(Some(id)) | HostMsg::PointerDown(Some(id), _) | HostMsg::PointerUp(Some(id), _) | HostMsg::Click(id)
+            if !known(&id) =>
+        {
+            return;
+        }
+        HostMsg::Layout { mut boxes, width, height } => {
+            boxes.retain(|(id, _)| known(id));
+            HostMsg::Layout { boxes, width, height }
+        }
+        m => m,
+    };
     match msg {
         HostMsg::PointerMove(n) => rt.pointer_move(n),
         HostMsg::PointerDown(n, b) => rt.pointer_down(n, b),

@@ -526,7 +526,13 @@ fn design_system(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
 fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, actions: &mut Vec<Action>) -> f32 {
     match &tab.load {
         LoadState::Loaded(page) => {
-            let list = crate::webview::layout_for(&mut shell.layouts, tab.id, page, frame.w, frame.h, ui.text);
+            let worker = shell.layout_worker.as_mut();
+            let Some(list) = crate::webview::layout_for(&mut shell.layouts, worker, tab.id, tab.nav, page, frame.w, frame.h, ui.text)
+            else {
+                // A new page's first layout is still being computed: show its canvas.
+                ui.fill(frame, oxide_gfx::Color::WHITE, 0.0);
+                return frame.h;
+            };
             // Media queries and viewport units follow the size the page is shown at.
             let (vw, vh) = (frame.w.round(), frame.h.round());
             if (page.media.width, page.media.height) != (vw, vh) {

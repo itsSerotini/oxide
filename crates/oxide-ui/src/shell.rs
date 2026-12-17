@@ -128,6 +128,8 @@ pub struct Shell {
     pub page_height: HashMap<TabId, f32>,
     /// Page layouts, cached per tab and viewport width.
     pub layouts: HashMap<TabId, crate::webview::CachedLayout>,
+    /// Lays pages out off the UI thread (`None` in tests: layout runs inline).
+    pub layout_worker: Option<crate::webview::LayoutWorker>,
     pub list_scroll: f32,
     pub sidebar_drag: Option<(f32, f32)>,
     pub maximized: bool,
@@ -156,6 +158,7 @@ impl Shell {
             page_scroll: HashMap::new(),
             page_height: HashMap::new(),
             layouts: HashMap::new(),
+            layout_worker: None,
             list_scroll: 0.0,
             sidebar_drag: None,
             maximized: false,
