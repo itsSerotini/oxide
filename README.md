@@ -47,13 +47,16 @@ What is implemented today, by subsystem.
 **Layout** (`oxide-layout`)
 - Block flow with margin collapsing, floats and block formatting contexts.
 - Inline layout: `white-space` modes, line breaking, baseline alignment, inline backgrounds and borders.
-- Flexbox (row/column, wrap, grow/shrink, gaps, alignment), automatic table layout with `colspan`, and relative, absolute and fixed positioning with `z-index`.
+- Flexbox (row/column, wrap, grow/shrink, gaps, alignment) including `align-content`, CSS Grid (tracks with `fr`, `minmax()` and `repeat(auto-fill)`, named areas, auto-placement), automatic table layout with `colspan`, `rowspan` and `border-collapse`, and relative, absolute and fixed positioning with `z-index`.
+- `text-align: justify`, `overflow-wrap` and `word-break`; scroll containers (`overflow: auto`) that scroll with the wheel.
+- Layout runs on its own thread; media queries and viewport units follow the window size.
 - Overflow clipping, list markers, replaced elements (images, form controls) and a flat display list with hit-testing regions.
 
 **Rendering** (`oxide-gfx`)
 - A single instanced SDF pipeline for rounded rectangles, borders, gradients, soft shadows and stroked icons.
 - Text shaping and rasterisation through `glyphon` / cosmic-text, with a shared glyph atlas and shaping caches.
 - Images as GPU textures: PNG, JPEG, GIF (first frame), WebP, ICO, BMP, SVG via `resvg`, and `data:` URLs; `background-image` and `mask-image` with size, position and repeat.
+- Linear, radial and repeating gradients, `box-shadow`, per-corner `border-radius`, 2D `transform` (translate and scale) and `@font-face` web fonts (WOFF2, WOFF, TrueType, OpenType).
 - On-demand rendering with FIFO (vsync) presentation; an idle window draws nothing.
 
 **JavaScript and interaction** (`oxide-js`, `oxide-core`)
@@ -189,16 +192,17 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
   - [x] UI for clearing browsing data
   - [x] Renderer hang detection
   - [ ] Sandboxing on macOS and Linux, and at the network level
+- [x] **Phase 6 — Layout fidelity and responsiveness:** media queries on resize, geometry APIs from real layout, off-thread layout, gradients, shadows, transforms, web fonts, CSS Grid, justify, word breaking, `rowspan`, `border-collapse`, scroll containers.
 
-Next is **Phase 6: layout fidelity and responsiveness** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)). The main open areas are geometry APIs backed by real layout (`getBoundingClientRect`), CSS transforms, `box-shadow`, web fonts and Grid, ES modules, iframes, custom elements and Shadow DOM, text selection and clipboard, and moving layout off the UI thread.
+Next is **Phase 7: platform and input** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)): ES modules, iframes, custom elements and Shadow DOM, text selection and clipboard, a `<select>` popup, multi-line text areas and WebSockets.
 
 ## Known limitations
 
 A non-exhaustive list; [`HANDOFF.md`](HANDOFF.md) documents the current state in detail.
 
-- **CSS:** no Grid (laid out as flexbox), transforms, transitions, animations, `box-shadow`, `@font-face` or multiple background layers; `lab()`/`oklch()`/`color-mix()` are not supported.
-- **Layout:** no `text-align: justify`, `rowspan`, `border-collapse`, scroll containers inside the page, inline SVG or iframe contents; media queries and viewport units are not re-evaluated on resize.
-- **JavaScript:** ES modules are skipped; geometry APIs return 0; no `document.write`, custom elements, Shadow DOM or WebSockets; canvas is a no-op stub.
+- **CSS:** no transitions, animations, rotated or skewed transforms, inset shadows or multiple background layers; Grid has no named lines or `dense` packing; `lab()`/`oklch()`/`color-mix()` are not supported.
+- **Layout:** no inline SVG or iframe contents; scroll containers scroll vertically only.
+- **JavaScript:** ES modules are skipped; `offsetParent` is always the body; no `document.write`, custom elements, Shadow DOM or WebSockets; canvas is a no-op stub.
 - **Input:** no text selection, clipboard, IME or `<select>` popup; text fields are single-line.
 - **Network:** no HTTP/3 and no content blocking; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** see [Platform status](#prerequisites) above.

@@ -1,6 +1,6 @@
-# Oxide — Handoff after Phase 5
+# Oxide — Handoff after Phase 6
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
 Audited 2026-12-16 against the working tree. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree. Everything below was checked in the
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **177 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **212 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 32 (+1 ignored) · html 23 · css 27 · layout 20 · gfx 2 · core 25 + 6 (page thread) · ui 18 · js 19 · oxide (bin) 5 (renderer processes) |
+| Tests per crate | net 32 (+1 ignored) · html 25 · css 36 · layout 31 · gfx 3 · core 28 + 9 (page thread) · ui 23 · js 20 · oxide (bin) 5 (renderer processes) |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -783,6 +783,44 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
 
 ---
 
+## 6c. Phase 6: layout fidelity and responsiveness
+
+Done on top of Phase 5, in NEXT_STEPS Milestone 2 order. Each item has unit tests, and the end-to-end ones are in `crates/oxide-core/tests/script_host.rs` and `crates/oxide-layout/src/layout.rs`.
+
+- **Renderer input checks (first, before Phase 6).** `Document::validate` checks ids, parent/child/sibling agreement and cycles. The broker runs it on every document a renderer sends, and also checks that the hover, active, focus and form ids exist (`script.rs::check_update`). A renderer that fails is stopped and the tab shows the crash page. Renderers also ignore node ids their own document doesn't have.
+- **6.1 Media queries and viewport units follow the viewport.**
+  - Sheets are kept with their `media` conditions (`Stylesheet::conditions`). Only sheets that can match no screen size (`media=print`) are dropped at load.
+  - The UI reports each page's real size (`Action::PageViewport`, once per page and size), and the broker handles it in `Broker::resize`: it tells the renderer and re-runs the cascade only if `oxide_css::dependence::media_results` changed or the page uses viewport units.
+- **6.2 Geometry APIs from real layout.**
+  - **To the page:** after each layout, the UI sends every element's border box and the page size (`HostMsg::Layout`), and scroll changes (`HostMsg::Scroll`).
+  - **In the prelude:** `getBoundingClientRect`, `offset*`, `client*`, `scroll*`, `scrollX`/`scrollY` and `IntersectionObserver` answer from these. Before the first layout, everything counts as visible, so headless runs behave as before.
+  - **From the page:** `scrollTo`, `scrollIntoView` and setting `scrollTop` send `FromPage::ScrollTo`, which the window applies.
+  - **Limits:** `offsetParent` is always the body, since the page has no computed styles.
+- **6.3 Off-thread layout.**
+  - `webview::LayoutWorker` lays pages out on the `oxide-layout` thread, using its own measurement-only `TextSystem`, and keeps only the newest job per tab.
+  - The UI keeps the last layout of the same navigation until the new one lands. A new page shows its canvas first.
+  - `CachedLayout` holds its `Arc<Page>` so a freed page's address can't be mistaken for a new one.
+- **6.4 Paint.**
+  - **Corners:** all four `border-radius` corners are drawn. The quad `line` field carries the four radii for rects and shadows.
+  - **Gradients:** `oxide-css/paint.rs` parses `linear-`/`radial-gradient` and their `repeating-` forms, and `background-image` is now an `ImageSource` (URL or gradient). `oxide-ui/gradient.rs` rasterises gradients on the CPU into cached textures, which the image pipeline draws.
+  - **Shadows:** outer `box-shadow` layers are drawn with the shadow quad.
+  - **Transforms:** `transform` is reduced to scale and translation about `transform-origin`, and applied while flattening to everything the box paints, its hit and link regions, and positioned descendants (`display::Xf`).
+  - **Not rendered:** rotation and skew, inset shadows, true opacity groups, and per-corner radii on gradients and images (they use the top-left radius).
+- **6.5 Web fonts.**
+  - The parser keeps `@font-face` rules. `oxide-core/fonts.rs` picks the first usable source (WOFF2, WOFF, TrueType, OpenType), fetches up to 32 per page after the page is shown, and decodes them (WOFF2 via `woff2-patched`, WOFF 1.0 via `flate2`).
+  - `TextSystem::add_font` registers each font under its CSS family name in both the UI's and the worker's text systems. `Page.fonts.version()` is part of the layout key.
+  - **Limits:** fonts are registered browser-wide (not scoped per page), and `unicode-range` and `font-display` are ignored.
+- **6.6 CSS Grid.**
+  - `oxide-css/grid.rs` handles the values. `oxide-layout/src/layout/grid.rs` does the layout, and grid containers share `BoxKind::Flex`, dispatched by `display`.
+  - **Supported:** tracks (fixed, %, fr, auto, min-/max-content, `minmax`, `fit-content`, `repeat` with counts, `auto-fill`, `auto-fit`); line numbers, negative lines, spans and named areas; sparse row- or column-major auto-placement; fr resolution; stretch and alignment.
+  - **Not supported:** named lines, `dense` packing, baseline alignment, and spanning items' contribution to column sizes.
+- **6.7 Smaller layout gaps.**
+  - **Text:** `text-align: justify`; `overflow-wrap: break-word | anywhere`; `word-break: break-all` (`Piece::Soft` break points).
+  - **Tables:** `rowspan` (slot grid in `table_slots`); `border-collapse: collapse` (no spacing, shared inner borders).
+  - **Flex:** `align-content` for wrapped lines.
+  - **Scroll containers:** `PaintItem::PushScroll`, `DisplayList::scrollers`, per-tab offsets in `Shell::element_scroll`, and the wheel goes to the innermost scroller that can move.
+  - **Scroll limits:** vertical only; `element.scrollTop` in scripts doesn't see these offsets; positioned descendants painted outside a scroller don't scroll with it.
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -856,28 +894,36 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 5 was finished (DevTools, clearing data, cookie and cache fixes). [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item. The next phase is **Phase 6: layout fidelity and responsiveness**, in this order:
+Updated after Phase 6. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item. The next phase is **Phase 7: platform and input** (Milestone 3), in this order:
 
 ### 8.1 Next steps
 
-1. **Responsive re-evaluation.** On window resize, recompute `MediaContext`, send `HostMsg::Resize`, and restyle only if a media query or `vw`/`vh` result changes.
-2. **Geometry APIs from real layout.**
-   - `getBoundingClientRect` and `offset*` return 0, which breaks menus, carousels, lazy loaders and sticky headers.
-   - After each layout, the UI should send box rects by `NodeId` back to the renderer (`ToPage::Layout`), bounded to nodes the page asked about. Reads stay synchronous against the last layout.
-3. **Off-thread layout.** The first layout of Wikipedia takes about 90 ms on the UI thread. Lay out on a per-tab thread and keep painting the last `DisplayList` until the new one is ready. This also makes item 2 cheap.
-4. **Paint features:** `box-shadow`, gradients, all four `border-radius` corners, `opacity` groups, then 2D `transform` (paint and hit testing).
-5. **`@font-face`** web fonts, registered per page.
-6. **CSS Grid** (explicit tracks, `fr`, `repeat()`, named areas, auto-placement). It is laid out as flexbox today.
-7. **Smaller layout gaps:** `text-align: justify`, `overflow-wrap`/`word-break`, `rowspan`, `border-collapse`, `align-content`, scroll containers.
+1. **ES modules.** A module map and loader over `FromPage::LoadScript`: `type=module`, `import`, dynamic `import()`. Many modern sites need these.
+2. **Iframes.** A nested document with its own renderer and browsing context; the start of real site isolation. Google's reCAPTCHA needs this.
+3. **Custom elements and Shadow DOM,** including style scoping in the cascade.
+4. **Input:**
+   - text selection and copy
+   - clipboard paste (`HostMsg::Text` exists)
+   - multi-line `<textarea>`
+   - a `<select>` popup
+   - caret placement by click
+   - keyboard scrolling
+   - focus rings on inline elements
+   - IME
+5. **APIs:** WebSockets (a broker-side socket, frames over IPC), `localStorage` persisted per origin in the profile, binary-exact `fetch` bodies, and canvas 2D.
 
-After Phase 6, see NEXT_STEPS Milestones 3–5: ES modules, iframes, custom elements and Shadow DOM, text selection and clipboard, performance work, HTTP/3, the content blocker and WPT.
+**Phase 6 follow-ups (limits listed in §6c):**
+- rotation and skew transforms (rotated quads and text)
+- inset shadows and opacity groups (both need offscreen layers)
+- `element.scrollTop` for scroll containers, and horizontal scrolling
+- per-corner radii for gradients and images
+- per-page font scoping
+- named grid lines and `dense` packing
 
 **Small items still open:**
-- **Validate documents from renderers.** The broker restyles a `Document` that came over IPC without checking its tree invariants (parent and child ids in range, no cycles). A compromised renderer could make the broker panic, and release builds abort on panic. Validate on receipt.
-- **CORS preflight cache.**
-- **Binary-exact `fetch` bodies.** Responses cross as text.
-- **Cookie creation times.** These would let "Clear browsing data" honour the time range for cookies.
-- **More frequent session saves.** Today the session is saved at most every 2 s.
+- a CORS preflight cache
+- cookie creation times (so "Clear browsing data" can honour the range for cookies)
+- more frequent session saves (today: at most every 2 s)
 
 ### 8.2 Attention points (gotchas)
 
@@ -898,6 +944,12 @@ After Phase 6, see NEXT_STEPS Milestones 3–5: ES modules, iframes, custom elem
 - **`oxide --devtools`** opens DevTools at startup, which is handy when testing the UI without a keyboard.
 - **Logs are per navigation.** A tab's DevTools log is replaced by `Loader::start_with`. Code that wants to log for a tab should get it with `Loader::devtools_log(tab)` at the time, not keep an old one.
 - **Picker input.** While the picker is on, `devtools::page_overlay` truncates the page's actions for that frame. A new page-input path added in `webview::paint` is withdrawn automatically. One added elsewhere must check `shell.devtools.picking` itself.
+
+**Layout and paint (Phase 6)**
+- **Layout runs off the UI thread.** Anything that needs a page's `DisplayList` must cope with `layout_for` returning the previous layout, or `None` for a new page. Hit testing must use the list that is on screen.
+- **Two text systems.** The UI's and the layout worker's `TextSystem` must see the same fonts. New font sources go through `webview::register_fonts`, which both call.
+- **Scroll offsets.** Hit testing inside scroll containers must use `hit_at_scrolled` / `link_at_scrolled` with the tab's `element_scroll`; the plain `hit_at` ignores scrollers.
+- **Untrusted fonts.** Fonts are decoded in the browser process. `woff2-patched` is pure Rust with checked reads, but a panic there would abort a release build. Consider decoding in the renderer if that becomes a concern.
 
 **Profile and persistence**
 - **Profile location.** It defaults to `%LOCALAPPDATA%\Oxide\Profile`. When launched from the Claude desktop app, `%LOCALAPPDATA%` may be virtualised to the app's private copy. Set `OXIDE_PROFILE` to a fixed folder when the session must be shared between launches.

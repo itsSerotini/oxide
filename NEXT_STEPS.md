@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-17):** Milestones 0 and 1 are done, except 1.6 (sandboxing on macOS and Linux). **Next: Milestone 2, Phase 6.** Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-17):** Milestones 0, 1 and 2 are done, except 1.6 (sandboxing on macOS and Linux). **Next: Milestone 3, Phase 7.** Phase 6's limits are listed in HANDOFF §6c and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -80,9 +80,9 @@ Build it in vertical slices, each one shippable on its own:
 
 **Phase 5 exit:** every README Phase 5 box is ticked except possibly 1.6, which then moves to its own line item.
 
-**Found while hardening the IPC (0.4):** the broker restyles a `Document` received from a renderer without checking its tree invariants. A compromised renderer could make it panic, and release builds abort on panic. Validate documents on receipt; this is small and belongs before Phase 6 work that adds more renderer→browser messages.
+✅ **Found while hardening the IPC (0.4):** the broker restyles a `Document` received from a renderer without checking its tree invariants. A compromised renderer could make it panic, and release builds abort on panic. Validate documents on receipt; this is small and belongs before Phase 6 work that adds more renderer→browser messages.
 
-## Milestone 2 — Phase 6: Layout fidelity & responsiveness (≈4–6 weeks)
+## Milestone 2 — Phase 6: Layout fidelity & responsiveness ✅
 
 These fix the most visible "this page looks or acts broken" problems.
 
