@@ -232,7 +232,9 @@ impl Loader {
                         iwake();
                     }
                 };
-                crate::image::load_images(&net, page, Arc::new(notify)).await;
+                // Fonts and images stream in together; each arrival relays the page out.
+                let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
+                tokio::join!(crate::fonts::load_fonts(&net, page.clone(), notify.clone()), crate::image::load_images(&net, page, notify));
                 let _ = tx.send(LoadEvent::ImagesUpdated { tab, nav });
                 wake();
             }

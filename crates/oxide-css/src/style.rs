@@ -1294,7 +1294,7 @@ impl<'a> RuleIndex<'a> {
                         self.add_rules(rules, origin, ctx, order);
                     }
                 }
-                Rule::Import { .. } => {}
+                Rule::Import { .. } | Rule::FontFace(_) => {}
             }
         }
     }

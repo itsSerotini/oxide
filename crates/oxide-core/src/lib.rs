@@ -6,6 +6,7 @@
 //! loader moves into sandboxed renderer processes behind IPC.
 
 pub mod devtools;
+pub mod fonts;
 pub mod image;
 pub mod ipc;
 pub mod loader;

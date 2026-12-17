@@ -20,7 +20,7 @@ pub fn media_results(sheets: &[&Stylesheet], ctx: &MediaContext) -> Vec<bool> {
                     walk(rules, ctx, out);
                 }
                 Rule::Import { media, .. } => out.push(media.matches(ctx)),
-                Rule::Style(_) => {}
+                Rule::Style(_) | Rule::FontFace(_) => {}
             }
         }
     }
@@ -51,7 +51,7 @@ pub fn uses_viewport_units(sheets: &[&Stylesheet], doc: &Document) -> bool {
         rules.iter().any(|r| match r {
             Rule::Style(s) => in_decls(&s.declarations),
             Rule::Media { rules, .. } => in_rules(rules),
-            Rule::Import { .. } => false,
+            Rule::Import { .. } | Rule::FontFace(_) => false,
         })
     }
     sheets.iter().any(|s| in_rules(&s.rules))

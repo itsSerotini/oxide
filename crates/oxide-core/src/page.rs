@@ -55,6 +55,8 @@ pub struct Page {
     pub stats: PageStats,
     /// Decoded images, filled in after the page is shown. Shared by script snapshots.
     pub images: Arc<ImageStore>,
+    /// Web fonts (`@font-face`), loaded after the page is shown like images.
+    pub fonts: Arc<crate::fonts::FontStore>,
     /// Author stylesheets in cascade order, kept so script changes can be restyled.
     pub sheets: Arc<Vec<Stylesheet>>,
     pub media: MediaContext,
@@ -474,6 +476,7 @@ pub async fn load_page_with(
         url: final_url,
         base,
         images: Arc::new(ImageStore::default()),
+        fonts: Default::default(),
         sheets,
         media,
         scripts,
@@ -648,6 +651,11 @@ fn absolutize(sheet: &mut Stylesheet, base: &Url) {
                     }
                 }
                 Rule::Media { rules: inner, .. } => rules(inner, base),
+                Rule::FontFace(decls) => {
+                    for d in decls {
+                        values(&mut d.value, base);
+                    }
+                }
                 Rule::Import { .. } => {}
             }
         }

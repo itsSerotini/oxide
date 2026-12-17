@@ -82,6 +82,8 @@ pub struct TextSystem {
     installed: HashMap<String, String>,
     families: Vec<FamilyName>,
     family_ids: HashMap<String, u16>,
+    /// Web fonts already added (kept alive, compared by address).
+    web_fonts: Vec<std::sync::Arc<Vec<u8>>>,
 }
 
 const UI_FAMILIES: &[&str] = &["Inter", "Inter Variable", "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Cantarell"];
@@ -130,6 +132,7 @@ impl TextSystem {
             installed,
             families: Vec::new(),
             family_ids: HashMap::new(),
+            web_fonts: Vec::new(),
         }
     }
 
@@ -139,6 +142,22 @@ impl TextSystem {
 
     pub fn mono_family(&self) -> &str {
         &self.mono_family
+    }
+
+    /// Adds a web font (TrueType/OpenType data) that pages call `css_family`. Returns
+    /// false if it was already added or isn't a font. Stacks naming it resolve again.
+    pub fn add_font(&mut self, css_family: &str, data: std::sync::Arc<Vec<u8>>) -> bool {
+        if self.web_fonts.iter().any(|d| std::sync::Arc::ptr_eq(d, &data)) {
+            return false;
+        }
+        self.web_fonts.push(data.clone());
+        let ids = self.font_system.db_mut().load_font_source(glyphon::fontdb::Source::Binary(data));
+        let name = ids.first().and_then(|id| self.font_system.db().face(*id)).and_then(|f| f.families.first().map(|(n, _)| n.clone()));
+        let Some(name) = name else { return false };
+        self.installed.insert(css_family.trim().to_lowercase(), name);
+        // Stacks resolved before the font arrived may pick it now.
+        self.family_ids.clear();
+        true
     }
 
     /// Resolves a CSS `font-family` stack to the first family that is installed.
@@ -314,5 +333,33 @@ impl TextSystem {
 impl Default for TextSystem {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod web_font_tests {
+    use super::*;
+
+    #[test]
+    fn web_fonts_resolve_under_their_css_name() {
+        let mut ts = TextSystem::new();
+        // Use an installed monospace font's file as the "web font".
+        let mono = ts.mono_family().to_string();
+        let path = ts.font_system.db().faces().find_map(|f| match &f.source {
+            glyphon::fontdb::Source::File(p) if f.families.iter().any(|(n, _)| *n == mono) => Some(p.clone()),
+            _ => None,
+        });
+        let Some(path) = path else { return }; // no file-backed mono font on this machine
+        let data = std::sync::Arc::new(std::fs::read(path).unwrap());
+        let stack = |s: &str| vec![s.to_string(), "serif".to_string()];
+        let before = ts.resolve_family(&stack("Brand Code"));
+        assert!(ts.add_font("Brand Code", data.clone()));
+        assert!(!ts.add_font("Brand Code", data), "added once");
+        let after = ts.resolve_family(&stack("Brand Code"));
+        assert_ne!(before, after, "the stack now resolves to the web font");
+        let style = |role| TextStyle { size: 16.0, line_height: 20.0, weight: 400, role, tracking: 0.0, wrap: None, italic: false };
+        let web = ts.measure_width(&style(after), "iiii").width;
+        let installed = ts.measure_width(&style(FontRole::Mono), "iiii").width;
+        assert!((web - installed).abs() < 0.01, "same font, same width: {web} vs {installed}");
     }
 }

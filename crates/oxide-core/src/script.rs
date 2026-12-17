@@ -579,6 +579,7 @@ impl Broker {
             form: if form == *p.form { p.form.clone() } else { Arc::new(form) },
             stats: p.stats.clone(),
             images: p.images.clone(),
+            fonts: p.fonts.clone(),
             sheets: p.sheets.clone(),
             media: p.media,
             // Already executed: snapshots never rerun scripts.

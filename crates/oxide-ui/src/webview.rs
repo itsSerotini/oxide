@@ -178,6 +178,7 @@ impl LayoutWorker {
 
 fn run_layout(text: &mut TextSystem, page: &Arc<Page>, nav: u64, width: f32, height: f32, images: u64) -> CachedLayout {
     let t = Instant::now();
+    register_fonts(text, page);
     let mut m = PageMeasurer::new(text);
     let sizes = |n: NodeId| node_image(page, n).map(|i| (i.width, i.height));
     let (list, stats) = oxide_layout::layout_document_with(&page.document, &page.styles, &page.form, width, height, &mut m, &sizes);
@@ -192,6 +193,19 @@ fn run_layout(text: &mut TextSystem, page: &Arc<Page>, nav: u64, width: f32, hei
         "layout"
     );
     CachedLayout { page: page.clone(), nav, width, images, list: Arc::new(list), stats, time }
+}
+
+/// Adds `page`'s web fonts to `text` (once each).
+pub fn register_fonts(text: &mut TextSystem, page: &Page) {
+    for f in page.fonts.all() {
+        text.add_font(&f.family, f.data.clone());
+    }
+}
+
+/// What a layout depends on besides the page snapshot: decoded images (intrinsic
+/// sizes) and web fonts (metrics).
+fn resources_version(page: &Page) -> u64 {
+    page.images.version() ^ (page.fonts.version() << 40)
 }
 
 /// The layout to paint for `page` at `width`.
@@ -211,7 +225,7 @@ pub fn layout_for(
     text: &mut TextSystem,
 ) -> Option<Arc<DisplayList>> {
     let width = width.floor();
-    let images = page.images.version();
+    let images = resources_version(page);
     let Some(worker) = worker else {
         if !cache.get(&tab).is_some_and(|c| c.matches(page, width, images)) {
             cache.insert(tab, run_layout(text, page, nav, width, height, images));

@@ -526,6 +526,8 @@ fn design_system(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
 fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, actions: &mut Vec<Action>) -> f32 {
     match &tab.load {
         LoadState::Loaded(page) => {
+            // Painting shapes text with the UI's text system: it needs the page's fonts too.
+            crate::webview::register_fonts(ui.text, page);
             let worker = shell.layout_worker.as_mut();
             let Some(list) = crate::webview::layout_for(&mut shell.layouts, worker, tab.id, tab.nav, page, frame.w, frame.h, ui.text)
             else {

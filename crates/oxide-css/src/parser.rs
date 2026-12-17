@@ -75,8 +75,17 @@ pub struct StyleRule {
 #[derive(Debug, Clone)]
 pub enum Rule {
     Style(StyleRule),
-    Media { media: MediaList, rules: Vec<Rule> },
-    Import { url: String, media: MediaList },
+    Media {
+        media: MediaList,
+        rules: Vec<Rule>,
+    },
+    Import {
+        url: String,
+        media: MediaList,
+    },
+    /// `@font-face`: its descriptors as declarations (`font-family`, `src`,
+    /// `font-weight`, `font-style`).
+    FontFace(Vec<Declaration>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -109,7 +118,7 @@ impl Stylesheet {
                 .map(|r| match r {
                     Rule::Style(_) => 1,
                     Rule::Media { rules, .. } => count(rules),
-                    Rule::Import { .. } => 0,
+                    Rule::Import { .. } | Rule::FontFace(_) => 0,
                 })
                 .sum()
         }
@@ -242,7 +251,8 @@ fn at_rule(name: &str, prelude: &[ComponentValue], block: Option<Vec<ComponentVa
             let rest: Vec<ComponentValue> = it.cloned().collect();
             Some(vec![Rule::Import { url, media: MediaList::parse(&rest) }])
         }
-        // @font-face, @keyframes, @page, @namespace, @counter-style… are not used yet.
+        "font-face" => Some(vec![Rule::FontFace(declarations(&block?))]),
+        // @keyframes, @page, @namespace, @counter-style… are not used yet.
         _ => None,
     }
 }
