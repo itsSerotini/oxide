@@ -17,13 +17,25 @@ fn data_url(html: &str) -> Url {
     Url::parse(&format!("data:text/html,{enc}")).unwrap()
 }
 
+thread_local! {
+    /// Events drained but not yet matched: a later `wait` may want them.
+    static UNSEEN: std::cell::RefCell<std::collections::VecDeque<LoadEvent>> = Default::default();
+}
+
+/// Waits for an event matching `pick`. Events drained along the way that don't match
+/// are kept for later calls, so two updates arriving together are both seen.
 fn wait<T>(loader: &mut Loader, mut pick: impl FnMut(&LoadEvent) -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        for e in loader.drain() {
-            if let Some(v) = pick(&e) {
-                return v;
-            }
+        let found = UNSEEN.with(|q| {
+            let mut q = q.borrow_mut();
+            q.extend(loader.drain());
+            let i = q.iter().position(|e| pick(e).is_some())?;
+            let e = q.remove(i)?;
+            pick(&e)
+        });
+        if let Some(v) = found {
+            return v;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
