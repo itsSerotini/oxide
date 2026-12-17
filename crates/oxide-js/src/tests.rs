@@ -807,3 +807,28 @@ fn field_selections_edit_copy_and_cut() {
     assert!(!r.take_requests().iter().any(|q| matches!(q, HostRequest::Copy(_))));
     assert_eq!(r.eval("log.join()").unwrap(), "copy,cut,copy");
 }
+
+#[test]
+fn paste_fires_an_event_then_inserts() {
+    let mut r = rt("<body><input id=q value=ab><textarea id=t></textarea></body>");
+    r.run_script(
+        None,
+        "window.log = [];
+         document.addEventListener('paste', (e) => log.push('paste:' + e.clipboardData.getData('text')));
+         document.addEventListener('input', (e) => log.push(e.inputType));",
+        "t",
+    );
+    let q = find(&r, "q");
+    r.dispatch_click(q);
+    r.set_caret(q, 1, false);
+    r.paste("x\r\ny");
+    assert_eq!(r.eval("document.getElementById('q').value").unwrap(), "axyb", "single-line fields drop line breaks");
+    let t = find(&r, "t");
+    r.dispatch_click(t);
+    r.paste("one\r\ntwo");
+    assert_eq!(r.eval("document.getElementById('t').value").unwrap(), "one\ntwo");
+    r.eval("document.getElementById('t').addEventListener('paste', (e) => e.preventDefault())").unwrap();
+    r.paste("blocked");
+    assert_eq!(r.eval("document.getElementById('t').value").unwrap(), "one\ntwo", "a cancelled paste inserts nothing");
+    assert_eq!(r.eval("log.join()").unwrap(), "paste:x\r\ny,insertFromPaste,paste:one\r\ntwo,insertFromPaste,paste:blocked");
+}

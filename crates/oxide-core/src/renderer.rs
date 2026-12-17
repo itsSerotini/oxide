@@ -149,6 +149,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::Key { down: true, key } => rt.key_down(&key),
         HostMsg::Key { down: false, key } => rt.key_up(&key),
         HostMsg::Text(t) => rt.insert_text(&t),
+        HostMsg::Paste(t) => rt.paste(&t),
         HostMsg::Caret { node, caret, extend } => {
             if known(&node) {
                 rt.set_caret(node, caret, extend);

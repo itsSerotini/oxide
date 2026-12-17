@@ -276,16 +276,35 @@ impl Runtime {
         self.dispatch_key("keyup", k);
     }
 
-    /// Inserts text at the caret of the focused field (typing, paste), replacing the
+    /// Inserts text at the caret of the focused field (typing, IME), replacing the
     /// selection.
     pub fn insert_text(&mut self, text: &str) {
+        self.insert_as(text, "insertText");
+    }
+
+    /// Clipboard text pasted into the page: a cancelable `paste` event at the focused
+    /// element, then (unless cancelled) the text goes into the focused field. Single-line
+    /// fields drop line breaks.
+    pub fn paste(&mut self, text: &str) {
+        let focus = with(|st| st.form.focus.filter(|&f| st.doc.is_connected(f)));
+        let out = self.call_value("__oxide_clipboard", &[js_str("paste"), id(focus), js_str(text)]);
+        if out.is_null() || out.is_undefined() {
+            return;
+        }
+        let Some(f) = focus.filter(|&f| with(|st| form::is_text_field(&st.doc, f))) else { return };
+        let textarea = with(|st| st.doc.element(f).is_some_and(|e| &*e.name == "textarea"));
+        let text = if textarea { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.replace(['\r', '\n'], "") };
+        self.insert_as(&text, "insertFromPaste");
+    }
+
+    fn insert_as(&mut self, text: &str, kind: &'static str) {
         let Some(f) = with(|st| st.form.focus.filter(|&f| form::is_text_field(&st.doc, f))) else { return };
         let sel = with(|st| st.form.selection_in(f));
         self.apply_edit(f, |chars, caret| {
             let ins: Vec<char> = text.chars().collect();
             let (a, b) = sel.map_or((caret, caret), |(a, b)| (a.min(chars.len()), b.min(chars.len())));
             chars.splice(a..b, ins.iter().copied());
-            Some(("insertText", Some(text.to_string()), a + ins.len()))
+            Some((kind, Some(text.to_string()), a + ins.len()))
         });
     }
 
@@ -416,7 +435,7 @@ impl Runtime {
             let mut chars: Vec<char> = old.chars().collect();
             let caret = st.form.caret.min(chars.len());
             let (kind, data, mut new_caret) = op(&mut chars, caret)?;
-            if kind == "insertText"
+            if kind.starts_with("insert")
                 && let Some(max) = st.doc.element(f).and_then(|e| e.attr("maxlength")).and_then(|m| m.trim().parse::<usize>().ok())
                 && chars.len() > max
                 && chars.len() > old.chars().count()

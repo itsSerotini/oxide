@@ -906,6 +906,18 @@ impl WindowState {
             set_clipboard(&text);
             return;
         }
+        // Ctrl+V: the page gets the key, then the clipboard's text.
+        if ctrl
+            && !alt
+            && char_key == "v"
+            && let Some(tab) = self.page_focus
+            && self.page_key(event, true)
+        {
+            if let Some(text) = clipboard_text().filter(|t| !t.is_empty() && t.len() <= 16 << 20) {
+                self.loader.send(tab, oxide_core::script::HostMsg::Paste(text));
+            }
+            return;
+        }
         // A page that was clicked last gets the keys browser shortcuts didn't take.
         if self.page_key(event, true) {
             if matches!(event.logical_key, Key::Named(NamedKey::Escape)) && self.shell.zen {
@@ -938,4 +950,9 @@ fn set_clipboard(text: &str) {
         Ok(()) => tracing::debug!(chars = text.chars().count(), "copied to the clipboard"),
         Err(e) => tracing::warn!(error = %e, "couldn't write the clipboard"),
     }
+}
+
+/// The system clipboard's text, if any.
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().and_then(|mut c| c.get_text()).map_err(|e| tracing::debug!(error = %e, "no clipboard text")).ok()
 }

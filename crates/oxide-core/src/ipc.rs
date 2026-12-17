@@ -34,8 +34,10 @@ pub enum HostMsg {
         down: bool,
         key: KeyInput,
     },
-    /// Text to insert into the focused field (paste).
+    /// Text to insert into the focused field (committed IME text).
     Text(String),
+    /// Clipboard text the user pasted (Ctrl+V): a `paste` event, then an insertion.
+    Paste(String),
     /// A click (or drag, with `extend`) in the focused text field put the caret here.
     Caret {
         node: NodeId,
