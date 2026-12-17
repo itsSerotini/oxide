@@ -26,6 +26,26 @@ pub enum SchemaError {
     TooNew { db: &'static str, found: u32, supported: u32 },
 }
 
+/// One step of a schema's history.
+#[derive(Clone, Copy)]
+pub enum Migration {
+    /// SQL run as a batch.
+    Sql(&'static str),
+    /// Rust code, for changes SQL can't express (such as recomputing a column with a
+    /// function only Rust has). Runs inside the migration's transaction.
+    Code(fn(&Connection) -> rusqlite::Result<()>),
+}
+
+impl Migration {
+    /// Runs the step on `conn` (without touching the version).
+    pub fn apply(&self, conn: &Connection) -> rusqlite::Result<()> {
+        match self {
+            Migration::Sql(sql) => conn.execute_batch(sql),
+            Migration::Code(f) => f(conn),
+        }
+    }
+}
+
 /// The schema version stored in the database.
 pub fn version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -36,16 +56,16 @@ pub fn version(conn: &Connection) -> rusqlite::Result<u32> {
 ///
 /// Run connection-level pragmas such as `journal_mode` before calling this: they
 /// can't run inside the migration transactions.
-pub fn migrate(conn: &mut Connection, db: &'static str, migrations: &[&str]) -> Result<u32, SchemaError> {
+pub fn migrate(conn: &mut Connection, db: &'static str, migrations: &[Migration]) -> Result<u32, SchemaError> {
     let supported = u32::try_from(migrations.len()).expect("migration count fits in u32");
     let found = version(conn)?;
     if found > supported {
         return Err(SchemaError::TooNew { db, found, supported });
     }
-    for (i, sql) in migrations.iter().enumerate().skip(found as usize) {
+    for (i, step) in migrations.iter().enumerate().skip(found as usize) {
         let next = i as u32 + 1;
         let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
+        step.apply(&tx)?;
         // PRAGMA arguments can't be bound as parameters; `next` is an integer.
         tx.execute_batch(&format!("PRAGMA user_version = {next}"))?;
         tx.commit()?;
@@ -58,8 +78,10 @@ pub fn migrate(conn: &mut Connection, db: &'static str, migrations: &[&str]) -> 
 mod tests {
     use super::*;
 
-    const MIGRATIONS: &[&str] =
-        &["CREATE TABLE IF NOT EXISTS t (a INTEGER NOT NULL);", "ALTER TABLE t ADD COLUMN b TEXT NOT NULL DEFAULT 'x';"];
+    const MIGRATIONS: &[Migration] = &[
+        Migration::Sql("CREATE TABLE IF NOT EXISTS t (a INTEGER NOT NULL);"),
+        Migration::Sql("ALTER TABLE t ADD COLUMN b TEXT NOT NULL DEFAULT 'x';"),
+    ];
 
     #[test]
     fn fresh_database_reaches_the_latest_version() {
@@ -75,7 +97,7 @@ mod tests {
     fn unversioned_database_keeps_its_rows() {
         let mut conn = Connection::open_in_memory().unwrap();
         // A store created before versioning: the v1 tables exist, user_version is 0.
-        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        MIGRATIONS[0].apply(&conn).unwrap();
         conn.execute("INSERT INTO t (a) VALUES (7)", []).unwrap();
         assert_eq!(version(&conn).unwrap(), 0);
 
@@ -104,7 +126,7 @@ mod tests {
     #[test]
     fn failed_migration_rolls_back_to_the_last_good_version() {
         let mut conn = Connection::open_in_memory().unwrap();
-        let broken = [MIGRATIONS[0], "CREATE TABLE u (x); THIS IS NOT SQL;"];
+        let broken = [MIGRATIONS[0], Migration::Sql("CREATE TABLE u (x); THIS IS NOT SQL;")];
         assert!(migrate(&mut conn, "test.db", &broken).is_err());
         assert_eq!(version(&conn).unwrap(), 1);
         let u_exists: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'u'", [], |r| r.get(0)).unwrap();

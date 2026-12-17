@@ -12,12 +12,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::HeaderMap;
 
-use crate::schema::{self, SchemaError};
+use crate::schema::{self, Migration, SchemaError};
 
 /// `Cache/http.db` schema history; see [`crate::schema`]. Append only.
-const MIGRATIONS: &[&str] = &[
+const MIGRATIONS: &[Migration] = &[
     // v1: the schema before versioning.
-    "CREATE TABLE IF NOT EXISTS entries (
+    Migration::Sql(
+        "CREATE TABLE IF NOT EXISTS entries (
          key TEXT PRIMARY KEY,
          status INTEGER NOT NULL,
          headers TEXT NOT NULL,
@@ -30,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
          last_used INTEGER NOT NULL
      );
      CREATE INDEX IF NOT EXISTS entries_lru ON entries(last_used);",
+    ),
 ];
 
 #[derive(Debug, Clone)]

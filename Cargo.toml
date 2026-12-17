@@ -84,7 +84,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }   # IPC wire format (renderer <-> browser)
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects"] }
 cookie = "0.18"
-publicsuffix = "2.3"
+psl = "2.1"   # public-suffix list, compiled in (cookie sites)
 adblock = { version = "0.13", default-features = false }   # planned: content blocker (Milestone 5)
 
 # --- Phase 2/3: parsing, style, layout ---

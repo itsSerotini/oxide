@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use oxide_net::schema::{self, SchemaError};
+use oxide_net::schema::{self, Migration, SchemaError};
 use rusqlite::{Connection, params};
 
 use crate::session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
@@ -18,9 +18,10 @@ use crate::{Browser, HistoryEntry};
 const HISTORY_IN_MEMORY: usize = 5000;
 
 /// `browser.db` schema history; see [`oxide_net::schema`]. Append only.
-const MIGRATIONS: &[&str] = &[
+const MIGRATIONS: &[Migration] = &[
     // v1: the schema before versioning.
-    "CREATE TABLE IF NOT EXISTS history (
+    Migration::Sql(
+        "CREATE TABLE IF NOT EXISTS history (
          url TEXT PRIMARY KEY, title TEXT NOT NULL, visits INTEGER NOT NULL, last_visit INTEGER NOT NULL
      );
      CREATE INDEX IF NOT EXISTS history_recent ON history(last_visit DESC);
@@ -39,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
          cursor INTEGER NOT NULL, grp INTEGER, muted INTEGER NOT NULL,
          PRIMARY KEY (ws, pos)
      );",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -303,7 +305,7 @@ mod tests {
     /// `user_version` is 0, and there is user data in them.
     fn write_unversioned_profile(dir: &Path) {
         let conn = Connection::open(dir.join("browser.db")).unwrap();
-        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        MIGRATIONS[0].apply(&conn).unwrap();
         conn.execute("INSERT INTO history (url, title, visits, last_visit) VALUES ('https://old.example/', 'Old', 3, 1000)", []).unwrap();
         conn.execute("INSERT INTO bookmarks (url, title, added) VALUES ('https://old.example/', 'Old', 1000)", []).unwrap();
         assert_eq!(schema::version(&conn).unwrap(), 0);

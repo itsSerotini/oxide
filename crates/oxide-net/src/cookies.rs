@@ -9,17 +9,21 @@ use std::time::{Duration, Instant};
 use cookie::{Cookie, SameSite};
 use url::Url;
 
-use crate::schema::{self, SchemaError};
+use crate::schema::{self, Migration, SchemaError};
 
 /// `cookies.db` schema history; see [`crate::schema`]. Append only.
-const MIGRATIONS: &[&str] = &[
+const MIGRATIONS: &[Migration] = &[
     // v1: the schema before versioning.
-    "CREATE TABLE IF NOT EXISTS cookies (
+    Migration::Sql(
+        "CREATE TABLE IF NOT EXISTS cookies (
          name TEXT NOT NULL, value TEXT NOT NULL, domain TEXT NOT NULL, host_only INTEGER NOT NULL,
          path TEXT NOT NULL, secure INTEGER NOT NULL, http_only INTEGER NOT NULL, same_site TEXT NOT NULL,
          expires INTEGER NOT NULL, partition TEXT NOT NULL,
          PRIMARY KEY (name, domain, path, partition)
      );",
+    ),
+    // v2: partitions by registrable domain (public-suffix list).
+    Migration::Code(repartition_with_public_suffixes),
 ];
 
 #[derive(Debug, Clone)]
@@ -50,16 +54,51 @@ fn instant_from_unix_ms(ms: i64) -> Instant {
     Instant::now() + Duration::from_millis((ms - now_ms).max(0) as u64)
 }
 
-/// The registrable-ish site of a URL. Without a public-suffix list (Phase 5) this is the
-/// last two labels, which is right for the common `example.com` / `www.example.com` case.
+/// The site of a URL: its registrable domain (eTLD+1) per the public-suffix list, so
+/// `a.example.co.uk` is `example.co.uk` and `foo.github.io` is its own site. IP
+/// addresses, and hosts that are themselves a public suffix, are their own site.
 pub fn site_of(url: &Url) -> String {
-    let host = url.host_str().unwrap_or_default();
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return host.to_string();
+    site_of_host(url.host_str().unwrap_or_default())
+}
+
+/// [`site_of`] for a bare host name.
+pub fn site_of_host(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    let n = labels.len();
-    if n <= 2 { host.to_string() } else { labels[n - 2..].join(".") }
+    psl::domain_str(&host).map_or_else(|| host.clone(), str::to_string)
+}
+
+/// Whether `domain` is a public suffix (`com`, `co.uk`, `github.io`, …), on which no
+/// site may set a cookie for others.
+fn is_public_suffix(domain: &str) -> bool {
+    domain.parse::<std::net::IpAddr>().is_err() && psl::suffix_str(domain) == Some(domain)
+}
+
+/// cookies.db v2: partitions were "the last two host labels", which put every
+/// `*.co.uk` site in one partition. Recompute them with the public-suffix list and drop
+/// cookies that were set for a public suffix.
+///
+/// The old partition doesn't keep the top-level host, so where it was a public suffix
+/// the cookie's own site stands in for it (right for first-party cookies, which is
+/// what persistent cookies almost always are).
+fn repartition_with_public_suffixes(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let rows: Vec<(i64, String, String)> = {
+        let mut stmt = conn.prepare("SELECT rowid, domain, partition FROM cookies")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+    };
+    for (rowid, domain, partition) in rows {
+        if is_public_suffix(&domain) {
+            conn.execute("DELETE FROM cookies WHERE rowid = ?1", [rowid])?;
+            continue;
+        }
+        let site = if psl::domain_str(&partition) == Some(partition.as_str()) { partition.clone() } else { site_of_host(&domain) };
+        if site != partition {
+            conn.execute("UPDATE OR REPLACE cookies SET partition = ?1 WHERE rowid = ?2", rusqlite::params![site, rowid])?;
+        }
+    }
+    Ok(())
 }
 
 fn default_path(url: &Url) -> String {
@@ -85,12 +124,20 @@ impl CookieJar {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         let (domain, host_only) = match c.domain() {
             Some(d) => {
-                let d = d.trim_start_matches('.').to_ascii_lowercase();
-                // Reject cookies for unrelated domains and for bare TLDs.
-                if !domain_matches(&host, &d) || !d.contains('.') {
+                let d = d.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+                if is_public_suffix(&d) {
+                    // RFC 6265 §5.3 step 5: a public suffix is only allowed as the host
+                    // itself, and then the cookie is host-only.
+                    if d != host {
+                        return;
+                    }
+                    (host.clone(), true)
+                } else if !domain_matches(&host, &d) {
+                    // A cookie for an unrelated domain.
                     return;
+                } else {
+                    (d, false)
                 }
-                (d, false)
             }
             None => (host.clone(), true),
         };
@@ -280,6 +327,79 @@ mod tests {
     }
 
     #[test]
+    fn sites_follow_the_public_suffix_list() {
+        assert_eq!(site_of(&u("https://www.example.com/")), "example.com");
+        assert_eq!(site_of(&u("https://news.bbc.co.uk/")), "bbc.co.uk");
+        assert_eq!(site_of(&u("https://a.b.example.co.uk/")), "example.co.uk");
+        assert_eq!(site_of(&u("https://alice.github.io/")), "alice.github.io");
+        assert_ne!(site_of(&u("https://alice.github.io/")), site_of(&u("https://bob.github.io/")));
+        assert_eq!(site_of(&u("http://127.0.0.1:8080/")), "127.0.0.1");
+        assert_eq!(site_of(&u("http://localhost/")), "localhost");
+    }
+
+    #[test]
+    fn sites_under_one_public_suffix_dont_share_cookies() {
+        let mut jar = CookieJar::default();
+        let (a, b) = (u("https://a.co.uk/"), u("https://b.co.uk/"));
+        jar.set_from_header(&a, &a, "id=a; Path=/");
+        jar.set_from_header(&b, &b, "id=b; Path=/");
+        assert_eq!(jar.header_for(&a, &a).as_deref(), Some("id=a"));
+        assert_eq!(jar.header_for(&b, &b).as_deref(), Some("id=b"));
+        // Embedded in the other site, each gets that site's partition, which has nothing
+        // for it.
+        assert_eq!(jar.header_for(&a, &b), None);
+    }
+
+    #[test]
+    fn cookies_for_a_public_suffix_are_rejected() {
+        let mut jar = CookieJar::default();
+        let page = u("https://www.bbc.co.uk/");
+        jar.set_from_header(&page, &page, "evil=1; Domain=co.uk; Path=/");
+        jar.set_from_header(&page, &page, "evil=2; Domain=.uk; Path=/");
+        jar.set_from_header(&page, &page, "ok=1; Domain=bbc.co.uk; Path=/");
+        assert_eq!(jar.header_for(&page, &page).as_deref(), Some("ok=1"));
+        let other = u("https://news.bbc.co.uk/");
+        assert_eq!(jar.header_for(&other, &other).as_deref(), Some("ok=1"), "Domain=bbc.co.uk covers subdomains");
+        let stranger = u("https://www.itv.co.uk/");
+        assert_eq!(jar.header_for(&stranger, &stranger), None);
+        // A host that is itself a public suffix may only set host-only cookies.
+        let gh = u("https://github.io/");
+        jar.set_from_header(&gh, &gh, "x=1; Domain=github.io; Path=/");
+        assert_eq!(jar.header_for(&gh, &gh).as_deref(), Some("x=1"));
+        let alice = u("https://alice.github.io/");
+        assert_eq!(jar.header_for(&alice, &gh), None, "not sent to subdomains");
+    }
+
+    #[test]
+    fn v1_cookie_store_is_repartitioned() {
+        let dir = std::env::temp_dir().join(format!("oxide-test-cookies-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("cookies.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            MIGRATIONS[0].apply(&conn).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
+            let far = crate::cache::unix_ms(std::time::SystemTime::now()) + 3_600_000;
+            let row = "INSERT INTO cookies VALUES (?1, '1', ?2, 0, '/', 1, 0, 'Lax', ?3, ?4)";
+            // v1 put every *.co.uk site in the "co.uk" partition.
+            conn.execute(row, rusqlite::params!["bbc", "bbc.co.uk", far, "co.uk"]).unwrap();
+            conn.execute(row, rusqlite::params!["plain", "example.com", far, "example.com"]).unwrap();
+            // v1 accepted Domain=co.uk.
+            conn.execute(row, rusqlite::params!["evil", "co.uk", far, "co.uk"]).unwrap();
+        }
+        let mut jar = CookieJar::open(&db);
+        assert_eq!(schema::version(jar.store.as_ref().unwrap()).unwrap() as usize, MIGRATIONS.len());
+        let bbc = u("https://www.bbc.co.uk/");
+        assert_eq!(jar.header_for(&bbc, &bbc).as_deref(), Some("bbc=1"));
+        let ex = u("https://example.com/");
+        assert_eq!(jar.header_for(&ex, &ex).as_deref(), Some("plain=1"));
+        assert_eq!(jar.len(), 2, "the public-suffix cookie was dropped");
+        drop(jar);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn persistent_cookies_survive_a_restart() {
         let dir = std::env::temp_dir().join(format!("oxide-test-cookies-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -305,7 +425,7 @@ mod tests {
     fn write_unversioned_jar(db: &std::path::Path) {
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         let conn = rusqlite::Connection::open(db).unwrap();
-        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        MIGRATIONS[0].apply(&conn).unwrap();
         let far = crate::cache::unix_ms(std::time::SystemTime::now()) + 3_600_000;
         conn.execute("INSERT INTO cookies VALUES ('old', '1', 'site.example', 1, '/', 0, 0, 'Lax', ?1, 'site.example')", [far]).unwrap();
         assert_eq!(schema::version(&conn).unwrap(), 0);
