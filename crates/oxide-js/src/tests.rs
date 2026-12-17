@@ -855,3 +855,39 @@ fn selects_change_by_popup_choice_and_arrow_keys() {
     assert_eq!(r.take_requests(), vec![HostRequest::OpenSelect(s)], "Space asks the browser for the popup");
     assert_eq!(r.eval("log.join()").unwrap(), "cv,a");
 }
+
+#[test]
+fn keys_scroll_the_page_unless_a_field_or_the_page_takes_them() {
+    let mut r = rt("<body><input id=q><a id=l href=#x>link</a></body>");
+    r.set_layout(std::iter::empty(), (1024.0, 2000.0));
+    let scrolls = |r: &mut Runtime| -> Vec<f32> {
+        r.take_requests().into_iter().filter_map(|q| if let HostRequest::Scroll { y, .. } = q { Some(y) } else { None }).collect()
+    };
+    r.key_down(&key("ArrowDown"));
+    assert_eq!(scrolls(&mut r), [40.0]);
+    r.key_down(&key("PageDown"));
+    assert_eq!(scrolls(&mut r), [40.0 + 768.0 * 0.875]);
+    r.key_down(&key("End"));
+    assert_eq!(scrolls(&mut r), [2000.0 - 768.0], "clamped to the end of the page");
+    r.key_down(&key("ArrowDown"));
+    assert!(scrolls(&mut r).is_empty(), "already at the end");
+    r.key_down(&crate::KeyInput {
+        key: " ".into(),
+        text: Some(" ".into()),
+        mods: crate::Modifiers { shift: true, ..Default::default() },
+        ..Default::default()
+    });
+    assert_eq!(scrolls(&mut r), [2000.0 - 768.0 - 768.0 * 0.875], "Shift+Space goes back a screen");
+    // A focused link still lets Space scroll; a text field takes the keys.
+    r.dispatch_click(find(&r, "l"));
+    r.take_requests();
+    r.key_down(&key("Home"));
+    assert_eq!(scrolls(&mut r), [0.0]);
+    r.dispatch_click(find(&r, "q"));
+    r.key_down(&key("End"));
+    assert!(scrolls(&mut r).is_empty(), "End moves the caret in a field");
+    // A page that cancels the key keeps it.
+    r.eval("document.getElementById('q').blur(); addEventListener('keydown', (e) => e.preventDefault())").unwrap();
+    r.key_down(&key("End"));
+    assert!(scrolls(&mut r).is_empty());
+}

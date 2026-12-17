@@ -532,8 +532,14 @@ impl WindowState {
     }
 
     /// Forwards a key to the focused page, if any. Returns whether it was sent.
+    /// The page keys go to: the one clicked last, else the active tab (a page has the
+    /// keyboard after it loads, until the user clicks the chrome).
+    fn key_target(&self) -> Option<TabId> {
+        self.page_focus.or_else(|| self.shell.browser.active_tab().map(|t| t.id))
+    }
+
     fn page_key(&mut self, event: &KeyEvent, down: bool) -> bool {
-        let Some(tab) = self.page_focus else { return false };
+        let Some(tab) = self.key_target() else { return false };
         if self.shell.palette.open || self.ui_state.focus.is_some() {
             return false;
         }
@@ -568,7 +574,7 @@ impl WindowState {
 
     /// The pointer selection in the focused page (or frame), if any.
     fn page_selection_text(&self) -> Option<String> {
-        let tab = self.page_focus?;
+        let tab = self.key_target()?;
         let list = &self.shell.layouts.get(&tab)?.list;
         self.shell.selections.get(&tab)?.text(list)
     }
@@ -944,7 +950,7 @@ impl WindowState {
         if ctrl
             && !alt
             && char_key == "v"
-            && let Some(tab) = self.page_focus
+            && let Some(tab) = self.key_target()
             && self.page_key(event, true)
         {
             if let Some(text) = clipboard_text().filter(|t| !t.is_empty() && t.len() <= 16 << 20) {

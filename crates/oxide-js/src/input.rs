@@ -250,7 +250,10 @@ impl Runtime {
         if k.insertable().is_some() && !self.dispatch_key("keypress", k) {
             return;
         }
-        let Some(f) = focus else { return };
+        let Some(f) = focus else {
+            self.scroll_key(k);
+            return;
+        };
         let (tag, ty) = with(|st| tag_and_type(&st.doc, f));
         if tag == "select" {
             match k.key.as_str() {
@@ -279,7 +282,41 @@ impl Runtime {
         };
         if activates {
             self.click(f);
+        } else {
+            self.scroll_key(k);
         }
+    }
+
+    /// Keyboard scrolling (the default action of an uncancelled key outside text fields):
+    /// arrows by a line, Page Up/Down and Space by most of a screen, Home/End to the ends.
+    /// The browser does the scrolling; the page learns the position as usual.
+    fn scroll_key(&mut self, k: &KeyInput) {
+        if k.mods.ctrl || k.mods.alt || k.mods.meta {
+            return;
+        }
+        with(|st| {
+            let page = st.viewport.1 * 0.875;
+            let dy = match k.key.as_str() {
+                "ArrowDown" => 40.0,
+                "ArrowUp" => -40.0,
+                "PageDown" => page,
+                "PageUp" => -page,
+                " " if k.mods.shift => -page,
+                " " => page,
+                "Home" => f32::NEG_INFINITY,
+                "End" => f32::INFINITY,
+                _ => return,
+            };
+            let max = (st.page_size.1 - st.viewport.1).max(0.0);
+            let (x, y) = st.scroll;
+            let to = (y + dy).clamp(0.0, max);
+            if (to - y).abs() < 0.5 {
+                return;
+            }
+            st.scroll = (x, to);
+            st.requests.retain(|r| !matches!(r, crate::HostRequest::Scroll { .. }));
+            st.requests.push(crate::HostRequest::Scroll { x, y: to });
+        });
     }
 
     pub fn key_up(&mut self, k: &KeyInput) {
