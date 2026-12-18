@@ -2630,3 +2630,48 @@ mod tests {
         assert!(get("unslotted").is_none(), "children no slot takes aren't rendered");
     }
 }
+
+/// `CSS.supports(property, value)`: whether the cascade understands the declaration.
+/// It answers for what Oxide implements, so a page can tell what it may rely on
+/// (custom properties take any value; CSS-wide keywords count for known properties).
+pub fn supports(property: &str, value: &str) -> bool {
+    let name = property.trim().to_ascii_lowercase();
+    let v = crate::parser::parse_values(value.trim());
+    if name.starts_with("--") {
+        return true;
+    }
+    if v.is_empty() {
+        return false;
+    }
+    let initial = ComputedStyle::initial();
+    let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_width: 1280.0, viewport_height: 800.0 };
+    let dname = unprefix(&name);
+    let wide = keyword(&v).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
+    if let Some(w) = wide {
+        // A known property: every longhand it sets can be copied.
+        let items = expand(dname, &v, Some(&w)).unwrap_or_else(|| vec![(dname.to_string(), v.clone())]);
+        let mut s = ComputedStyle::initial();
+        return !items.is_empty() && items.iter().all(|(n, _)| copy_longhand(n, &mut s, &initial));
+    }
+    let items = match expand(dname, &v, None) {
+        Some(list) if !list.is_empty() => list,
+        Some(_) => return false,
+        None => vec![(dname.to_string(), v)],
+    };
+    let mut s = ComputedStyle::initial();
+    items.iter().all(|(n, v)| apply(n, v, &mut s, &initial, &ctx))
+}
+
+#[cfg(test)]
+mod supports_tests {
+    #[test]
+    fn supports_answers_for_what_the_cascade_implements() {
+        assert!(super::supports("display", "flex"));
+        assert!(super::supports("margin", "1px 2px"));
+        assert!(super::supports("--anything", "{ whatever }"));
+        assert!(super::supports("color", "inherit"));
+        assert!(!super::supports("display", "not-a-display"));
+        assert!(!super::supports("clip-path", "inset(0 0 0 0)"));
+        assert!(!super::supports("no-such-property", "1px"));
+    }
+}

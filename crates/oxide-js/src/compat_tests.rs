@@ -302,3 +302,23 @@ fn window_and_screen_sizes_are_whole_pixels() {
     let sizes = "[innerWidth, innerHeight, outerHeight, screen.width, screen.height, screen.availHeight, document.documentElement.clientHeight].join()";
     assert_eq!(r.eval(sizes).unwrap(), "1106,691,691,1106,691,691,691");
 }
+
+#[test]
+fn css_namespace_answers_for_what_oxide_implements() {
+    // YouTube animates its guide only when CSS.supports('clip-path', …): Oxide doesn't
+    // render clip-path, so it must say so.
+    let mut r = rt("<body></body>");
+    let checks = [
+        ("CSS.supports('display', 'grid') + ':' + CSS.supports('clip-path', 'inset(0 0 0 0)')", "true:false"),
+        (
+            "CSS.supports('(display: flex) and (not (display: nope))') + ':' + CSS.supports('(clip-path: none) or (color: red)')",
+            "true:true",
+        ),
+        ("CSS.supports('selector(:hover)') + ':' + CSS.supports('selector(::nope(')", "true:false"),
+        ("CSS.supports('--x', 'anything') + ':' + CSS.supports('garbage')", "true:false"),
+        ("CSS.escape('a b') + '|' + CSS.escape('1x') + '|' + CSS.escape('-')", "a\\ b|\\31 x|\\-"),
+    ];
+    for (src, want) in checks {
+        assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
+    }
+}

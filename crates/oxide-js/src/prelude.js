@@ -2893,6 +2893,69 @@
     static get supportedEntryTypes() { return ['mark', 'measure', 'navigation']; }
   }
 
+  // ---------------------------------------------------------------- CSS namespace
+  // `CSS.supports` answers for what Oxide's cascade implements (pages use it to pick
+  // code paths, so claiming support for something that isn't rendered misleads them).
+  function supportsCondition(text) {
+    let s = String(text).trim();
+    let i = 0;
+    const ws = () => { while (i < s.length && /\s/.test(s[i])) i++; };
+    const group = () => {
+      // From an opening parenthesis to its match.
+      let depth = 0; const start = i;
+      for (; i < s.length; i++) {
+        if (s[i] === '(') depth++;
+        else if (s[i] === ')' && --depth === 0) { i++; return s.slice(start + 1, i - 1); }
+      }
+      throw new SyntaxError('unbalanced');
+    };
+    const inParens = () => {
+      ws();
+      if (s.startsWith('not', i) && /[\s(]/.test(s[i + 3] || '')) { i += 3; ws(); return !inParens(); }
+      if (s.startsWith('selector(', i)) {
+        i += 8; const sel = group();
+        try { document.createDocumentFragment().querySelector(sel); return true; } catch (_) { return false; }
+      }
+      if (s[i] !== '(') throw new SyntaxError('expected (');
+      const inner = group();
+      const colon = inner.indexOf(':');
+      // A nested condition, or a declaration.
+      if (/^\s*(\(|not\s|selector\()/.test(inner)) return supportsCondition(inner);
+      if (colon < 0) return false;
+      return O.cssSupports(inner.slice(0, colon).trim(), inner.slice(colon + 1).trim());
+    };
+    let result = inParens();
+    for (;;) {
+      ws();
+      if (s.startsWith('and', i)) { i += 3; const r = inParens(); result = result && r; } else if (s.startsWith('or', i)) { i += 2; const r = inParens(); result = result || r; } else break;
+    }
+    ws();
+    if (i < s.length) throw new SyntaxError('trailing');
+    return result;
+  }
+  const CSS = {
+    supports(property, value) {
+      if (arguments.length >= 2) return O.cssSupports(String(property), String(value));
+      try { return supportsCondition(property); } catch (_) { return false; }
+    },
+    // CSSOM's serialize-an-identifier.
+    escape(value) {
+      const s = String(value); let out = '';
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c === 0) out += '�';
+        else if ((c >= 1 && c <= 31) || c === 127 || (i === 0 && c >= 48 && c <= 57) || (i === 1 && c >= 48 && c <= 57 && s.charCodeAt(0) === 45))
+          out += '\\' + c.toString(16) + ' ';
+        else if (i === 0 && c === 45 && s.length === 1) out += '\\-';
+        else if (c >= 128 || c === 45 || c === 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) out += s[i];
+        else out += '\\' + s[i];
+      }
+      return out;
+    },
+    registerProperty() {},
+  };
+  global.CSS = CSS;
+
   const viewportPx = (i) => Math.floor(O.viewport()[i]);
   // ---------------------------------------------------------------- window
   const document = wrap(0);

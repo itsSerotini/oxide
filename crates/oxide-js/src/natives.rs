@@ -1079,6 +1079,13 @@ fn match_media(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     Ok(JsValue::from(MediaList::parse(&parse_values(&q)).matches(&mc)))
 }
 
+/// `cssSupports(property, value)`: whether Oxide's cascade understands the declaration.
+fn css_supports(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let p = str_arg(a, 0, ctx)?;
+    let v = str_arg(a, 1, ctx)?;
+    Ok(JsValue::from(oxide_css::supports(&p, &v)))
+}
+
 fn now(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::from(with(|st| st.start.elapsed().as_secs_f64() * 1000.0)))
 }
@@ -1448,6 +1455,7 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("cvPng", cv_png, 1),
         ("cssColor", css_color, 1),
         ("matchMedia", match_media, 1),
+        ("cssSupports", css_supports, 2),
         ("now", now, 0),
         ("setTimer", set_timer, 2),
         ("clearTimer", clear_timer, 1),
