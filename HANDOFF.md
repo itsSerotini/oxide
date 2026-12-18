@@ -1,8 +1,8 @@
-# Oxide — Handoff after Phase 7
+# Oxide — Handoff after Phase 8 (in progress)
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **257 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **275 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 35 (+1 ignored) · html 26 · css 37 · layout 37 · gfx 3 · core 31 + 15 (page thread) · ui 25 · js 41 · oxide (bin) 7 (renderer processes) |
+| Tests per crate | net 35 (+1 ignored) · html 26 · css 38 · layout 38 · gfx 3 · core 33 + 16 (page thread) · ui 25 · js 54 · oxide (bin) 7 (renderer processes) |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -36,10 +36,11 @@ cargo run -- news.ycombinator.com example.com     # open URLs in tabs at startup
 cargo run -- --dump <url> [--width N] [--lines N] # headless fetch → parse → style → layout; prints timings + styled DOM
 cargo run -- --dump <url> --js                    # same, through the real loader + script thread, after scripts settle
 cargo run -- --dump <url> --click <selector>      # also click an element via page JS; prints navigations and hit-test result
+cargo run -- --dump <url> --js --eval <js> --net    # evaluate in the settled page; list its requests (also --settle, --timeout, --height, --resize WxH, --no-follow; §6e)
 OXIDE_TRACE_DOM=1 …                               # log destructive DOM operations from scripts (remove/move/innerHTML/textContent)
 ```
 
-**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 on branch `phase7` (to be fast-forwarded into `main` once approved, then deleted).
+**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` (in progress; to be fast-forwarded into `main` once approved).
 
 ---
 
@@ -868,6 +869,55 @@ Done on branch `phase7` in NEXT_STEPS Milestone 3 order, one commit per item (th
 - Not driven by hand in the app (no keyboard or mouse control was available while testing): clicks inside iframes, the select popup, drag selection, the clipboard, keyboard scrolling and a real IME. They have unit and integration tests; screenshots confirmed iframes, web components, textareas, the select control and canvas rendering.
 
 
+## 6e. Phase 8: real sites (Google and YouTube)
+
+Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the order the sites hit them. NEXT_STEPS "Phase 8" has the gap analysis with how each was found, what still blocks, and the order to tackle it. Reduction tests for Web APIs are in `crates/oxide-js/src/compat_tests.rs`; the others sit next to their code.
+
+**Where the sites stand.** Screenshots of each are in the session notes folder.
+- **Google homepage:** renders fully. Google serves Oxide its basic-HTML variant.
+- **Google search:** the JS check page runs to the end (sets `SG_SS`, reloads), then Google answers **429 with its `/sorry` reCAPTCHA page**. The widget renders in its iframe, but its script needs **Web Workers** (not built), so it can't be solved yet. Per §8.2, nothing here disguises Oxide or works around the check.
+- **YouTube home:** the Polymer app boots under ShadyDOM. The masthead renders (logo, icons, search box, Sign in) and the feed shows the "Try searching to get started" nudge, which is what a signed-out visitor without history gets in Chrome too. The mini-guide is built but its entries don't paint.
+- **YouTube results** (`/results?search_query=…`): 19 `ytd-video-renderer`s with thumbnails are built, but their container stays `hidden` (cause not found yet).
+- **YouTube load time:** ~20 s unresponsive while Boa parses (8.4 s) and compiles (9.2 s) the 9.8 MB `m=late,app` bundle.
+
+**Robustness**
+- **Broker panic:** a renderer could crash the broker thread by naming a canvas node newer than the broker's copy of the DOM (`Document::node` indexed out of bounds). The renderer now sends the DOM before canvas frames, and the broker uses `Document::get_element`, which returns `None` for unknown ids. Use it for every node id that comes from a renderer.
+
+**DOM and Web APIs (`prelude.js`)**
+- **Interfaces:** every element gets its real interface. `HTMLElement` is also the custom-element base; there are ~60 `HTML*Element` and ~30 `SVG*Element` classes (`htmlTags`/`svgTags` → `elementProto(id)`). An element is SVG when created with `createElementNS(SVG_NS, …)` (`svgCreated`) or parsed under an `<svg>`; SVG `tagName`/`localName` get their camelCase back. Members live where the platform has them: `give()` copies a descriptor from `Element.prototype` to the specific interfaces and the leftovers are deleted from `Element`; `reflect()` defines typed attribute reflection (bool, long, url, string). `DocumentFragment` is a `Node` with the ParentNode members; `CharacterData` has the data and ChildNode methods; `CDATASection`, `ProcessingInstruction`, `DocumentType` and `Window` exist (the global's prototype is `Window.prototype`).
+- **`<template>`:** `content` is a real fragment. The parser leaves template contents as children, which move into the fragment on first access (`templateContents`). `cloneNode` keeps fragments as fragments and copies template contents; `importNode`/`adoptNode` exist. `elementsNamed` (custom-element upgrades) doesn't descend into templates.
+- **Attributes:** `el.attributes` is a live `NamedNodeMap` (a Proxy for index access) of `Attr` nodes, cached per element. There are also `get/set/removeAttributeNode` and `createAttribute`. `el.style = "…"` forwards to `cssText`.
+- **Other APIs:**
+  - `Range`/`StaticRange`/`Selection`. Ranges aren't live, and the page's selection only holds ranges the page itself added.
+  - A real `compareDocumentPosition`.
+  - ~17 more event interfaces, with legacy `keyCode`/`which`; no `ontouch*` (no touch screen).
+  - `Performance` with `timing` (lifecycle marks), `navigation`, User Timing and a navigation entry.
+  - `CSS.supports` (native `cssSupports` → `oxide_css::supports`, which answers for what the cascade applies, with not/and/or/selector() conditions), `CSS.escape`.
+  - Window and screen sizes are whole pixels (YouTube's API rejects 691.25).
+- **ResizeObserver:** driven by layout geometry (`__oxide_geometry` → `recheckResizes`). A target is reported when observation starts, at 0×0 if it hasn't been laid out yet, and then on every border-box change. This differs from Chrome on purpose: layout here is asynchronous, and YouTube's grid ignores the first callback, so it must see the real size as a change.
+- **Unhandled rejections:** Boa's host hook (`Hooks` in `lib.rs`) records rejected promises with no handler. At the end of each microtask checkpoint they fire `unhandledrejection` and, unless that is cancelled, log `Uncaught (in promise) …`. Promises Oxide inspects itself are marked handled (`modules::mark_handled`).
+- **Engine limits:** Boa's value stack is raised to `VALUE_STACK_LIMIT` (1 Mi values); its default (10,240) killed Google's check in the app.
+
+**Paint and layout**
+- **Inline SVG** (`oxide-core/src/svg.rs`): the broker serialises each outermost `<svg>` and rasterises it with resvg into `page.images` under `svg::key(node)`, when the page loads and whenever a snapshot changes its markup (one hash per element). The serialiser restores SVG's camelCase names from the HTML spec's tables and turns `currentColor` into the computed `color`. Layout paints `<svg>` by node, sized from its attributes, else its viewBox, else 300×150. Not done: CSS `fill`/`stroke`, `<use>` references outside the `<svg>`, rasterising at the device size.
+- **Negative z-index:** positioned boxes with `z-index < 0` paint right after their stacking context's own background, border and clip, before its in-flow content (`Flattener::paint_positioned`/`move_since`; hit regions move with them).
+
+**Tooling (`oxide --dump`)**
+- With `--js` it behaves like a tab. It follows script navigations (up to 5; `--no-follow` turns this off), lays out every snapshot and sends the geometry, and prints uncaught errors.
+- `--eval <js>` (repeatable) evaluates in the settled page and prints the value; snapshots published meanwhile replace the printed page.
+- `--net` lists the page's requests.
+- `--height`, and `--resize WxH` sends a new viewport after load, as the window does.
+- `--settle <ms>` and `--timeout <s>` set how long it waits.
+
+**Phase 8 limits** (NEXT_STEPS has the full list and the order):
+- YouTube results stay `hidden`.
+- Mini-guide entries don't paint.
+- No Web Workers.
+- No CSS transition or animation events.
+- Boa's parse and compile time for big bundles.
+- Small paint gaps on YouTube: the search box's rounded end and the mic button.
+- resvg prints `Rect '' has an invalid 'width'` warnings for some of YouTube's SVGs.
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -945,7 +995,7 @@ Updated after Phase 6. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a
 
 ### 8.1 Next steps
 
-Phase 7 is done (§6d). Next is **Milestone 4: performance** in [`NEXT_STEPS.md`](NEXT_STEPS.md): incremental restyle after DOM mutations (plus a Bloom filter), faster large stylesheets, a compositor with damage tracking and retained layers, and benchmarks.
+Phase 8 is in progress (§6e). Its open blockers, in order, are in NEXT_STEPS "Phase 8": YouTube search results staying `hidden`, Boa's parse/compile time for big bundles, Web Workers (needed to solve Google's reCAPTCHA), CSS transition events, and the mini-guide paint. After that comes **Milestone 4: performance** in [`NEXT_STEPS.md`](NEXT_STEPS.md): incremental restyle after DOM mutations (plus a Bloom filter), faster large stylesheets, a compositor with damage tracking and retained layers, and benchmarks.
 
 **Phase 7 follow-ups (limits listed in §6d):**
 - canvas `drawImage` of `<img>`/`<video>`, shadows, patterns, text shaping and font fallback
@@ -1012,9 +1062,12 @@ Phase 7 is done (§6d). Next is **Milestone 4: performance** in [`NEXT_STEPS.md`
 - **Save timing.** The session is saved at most every 2 s and on a clean close; a crash or kill loses the last couple of seconds. History and bookmarks are written immediately.
 
 **Web compatibility**
+- **Phase 8 debugging recipes.** `--dump --js --eval` runs in the live page after it settles; give slow pages `--settle 20000 --timeout 180`. YouTube catches errors inside its scheduler (`yt.logging.errors.log`): if something silently doesn't render, call the component's method from `--eval` to surface the error. A temporary `console.log(new Error().stack)` in the prelude (Boa has stacks) finds who sets an attribute; don't commit it. Fetch the site's scripts with curl to read code at an error's `line:col`.
+- **Answer feature tests for what is implemented.** `CSS.supports`, `canPlayType`, missing interfaces: pages pick code paths from them, and claiming support for something Oxide doesn't render (clip-path, transitions) sends them down paths that wait forever (YouTube's guide waited for `transitionend`).
+- **Interfaces belong on their prototypes.** Polyfills (ShadyDOM, Polymer) read and patch descriptors on specific interface prototypes, and some only define a method when the base lacks it. New element members go on the interface that has them in the spec (`give`/`reflect` in the prelude), not on `Element.prototype`.
 - **`Vary` keeps one variant per URL.** Requests that alternate between variants (for example a document and an image at one URL) refetch each time. Store several variants if that shows up in practice.
 - **`restyle_for_state` (incremental hover/focus restyle)** doesn't cover state selectors that reach siblings (`a:hover + b`). Those need a full `compute_styles`.
-- **Google search** answers Oxide with a 429 bot-check page whose reCAPTCHA lives in an iframe. Don't try to disguise Oxide (user-agent spoofing) or otherwise get around bot detection. The legitimate path is iframe support, so the user can solve the captcha.
+- **Google search** first serves a JS check page; Oxide now runs it to the end, and Google then answers with a 429 `/sorry` page whose reCAPTCHA widget renders in an iframe. Don't try to disguise Oxide (user-agent spoofing, faking fingerprints) or otherwise get around bot detection. The legitimate path is letting the user solve the captcha, which now needs Web Workers.
 - **Debugging pages headless:**
   - `oxide --dump <url> --js` loads a page and runs its scripts with no window.
   - `--click <selector>` clicks an element through the page's JS.
