@@ -207,8 +207,15 @@ impl<'a> Builder<'a> {
                 Replaced::Image { width, height, intrinsic, node: n, by_node: true }
             }
             "svg" => {
-                let (width, height) = size(0.0, 0.0);
-                Replaced::Image { width, height, intrinsic: None, node: n, by_node: false }
+                // Painted by node (the browser rasterises it). Without a size of its own an
+                // SVG takes its viewBox's, else the 300×150 default of replaced elements.
+                let vb = e.attr("viewbox").and_then(|v| {
+                    let n: Vec<f32> = v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|s| s.parse().ok()).collect();
+                    (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| (n[2], n[3]))
+                });
+                let (dw, dh) = vb.unwrap_or((300.0, 150.0));
+                let (width, height) = size(dw, dh);
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true }
             }
             "video" | "canvas" | "iframe" | "embed" | "object" => {
                 let (width, height) = size(300.0, 150.0);

@@ -18,6 +18,7 @@ pub mod sandbox;
 pub mod script;
 pub mod session;
 pub mod storage;
+pub mod svg;
 pub mod watchdog;
 
 pub use session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};

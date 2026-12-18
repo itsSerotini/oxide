@@ -242,6 +242,7 @@ pub fn spawn(
         storage_key: storage_key.clone(),
         storage_id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
         sockets: Default::default(),
+        svgs: Default::default(),
     };
     if let Some(key) = storage_key {
         let tx = broker.to_page.clone();
@@ -341,6 +342,8 @@ struct Broker {
     storage_id: u64,
     /// The page's open WebSockets: what to send on each.
     sockets: std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<oxide_net::websocket::Outgoing>>,
+    /// What each inline <svg> was last rasterised from.
+    svgs: crate::svg::SvgCache,
 }
 
 static NEXT_STORAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -353,6 +356,12 @@ impl Drop for Broker {
 
 impl Broker {
     fn run(mut self, rx: Receiver<BrokerMsg>) {
+        // Inline SVGs of the page as loaded (later snapshots draw theirs as they publish).
+        let p = self.page.clone();
+        if crate::svg::rasterize_inline(&p.document, &p.styles, &p.images, &mut self.svgs) {
+            let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+            (self.wake)();
+        }
         loop {
             // Wake up at least every watchdog tick, messages or not.
             let first = match rx.recv_timeout(self.watchdog.poll_interval()) {
@@ -771,7 +780,12 @@ impl Broker {
             scripts: Arc::new(Vec::new()),
         });
         self.page = snapshot.clone();
+        let svgs = crate::svg::rasterize_inline(&snapshot.document, &snapshot.styles, &snapshot.images, &mut self.svgs);
         if !visible {
+            if svgs {
+                let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                (self.wake)();
+            }
             return;
         }
         tracing::debug!(tab = self.tab.0, dom, restyled = ?restyled, ms = t.elapsed().as_secs_f32() * 1000.0, "page snapshot");
