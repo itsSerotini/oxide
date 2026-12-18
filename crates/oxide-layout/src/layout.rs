@@ -2092,6 +2092,33 @@ mod tests {
         assert_eq!(grad.map(|(r, rad)| (r.w, rad)), Some((200.0, [1.0, 2.0, 3.0, 4.0])));
     }
 
+    #[test]
+    fn negative_z_index_paints_under_the_stacking_contexts_content() {
+        // YouTube's masthead: a translucent `z-index: -1` backdrop under the icons.
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div style='position:fixed;z-index:5;width:200px;height:40px'>\
+             <div id=bg style='position:absolute;z-index:-1;width:200px;height:40px;background:rgb(1,1,1)'></div>\
+             <div id=content style='height:40px;background:rgb(2,2,2)'></div>\
+             <div id=top style='position:absolute;top:0;width:10px;height:10px;background:rgb(3,3,3)'></div></div></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let order: Vec<u8> = d
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                PaintItem::Rect { color, .. } if color.r < 4 => Some(color.r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, [1, 2, 3], "backdrop, then in-flow content, then positioned content");
+        // Hit testing agrees: the content is on top of the backdrop.
+        let content = boxes_by_id(&doc, &d)["content"];
+        let by_id =
+            |id: &str| doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id)));
+        assert_eq!(d.hit_at(content.x + 100.0, content.y + 20.0), by_id("content"));
+    }
+
     fn boxes_by_id(doc: &oxide_html::Document, d: &DisplayList) -> HashMap<String, Rect> {
         let mut out = HashMap::new();
         for (r, n) in &d.hits {
