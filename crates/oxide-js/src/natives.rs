@@ -8,8 +8,9 @@ use std::cell::RefCell;
 use std::collections::BinaryHeap;
 use std::time::{Duration, Instant};
 
-use boa_engine::object::ObjectInitializer;
+use boa_engine::builtins::is_html_dda::IsHTMLDDA;
 use boa_engine::object::builtins::JsArray;
+use boa_engine::object::{JsObject, ObjectInitializer};
 use boa_engine::{Context, JsResult, JsString, JsValue, NativeFunction, js_string};
 use oxide_css::ElementState;
 use oxide_css::media::{MediaContext, MediaList};
@@ -1086,6 +1087,13 @@ fn css_supports(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsVal
     Ok(JsValue::from(oxide_css::supports(&p, &v)))
 }
 
+/// `allCollection(proto)`: an object with `[[IsHTMLDDA]]` (Annex B) for `document.all`:
+/// `typeof` gives "undefined", it's falsy and `== null`, yet it isn't `=== undefined`.
+fn all_collection(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    let proto = a.first().and_then(JsValue::as_object);
+    Ok(JsObject::from_proto_and_data(proto, IsHTMLDDA).into())
+}
+
 fn now(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::from(with(|st| st.start.elapsed().as_secs_f64() * 1000.0)))
 }
@@ -1456,6 +1464,7 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("cssColor", css_color, 1),
         ("matchMedia", match_media, 1),
         ("cssSupports", css_supports, 2),
+        ("allCollection", all_collection, 1),
         ("now", now, 0),
         ("setTimer", set_timer, 2),
         ("clearTimer", clear_timer, 1),

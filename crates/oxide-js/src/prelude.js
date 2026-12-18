@@ -1154,7 +1154,44 @@
     getElementById(id) { return this.querySelector('[id="' + String(id).replace(/["\\]/g, '\\$&') + '"]'); }
   }
 
+  // document.all, the legacy HTMLAllCollection. The object has [[IsHTMLDDA]]: typeof
+  // gives "undefined", it's falsy and `== null`, but `undefined === document.all` is
+  // false. Sanitizers rely on that last part (polymer-resin passes falsy values
+  // through with `v || v === document.all ? check(v) : v`). Indexing (`all[0]`)
+  // isn't supported: the object can't also be a proxy; `item(i)` works.
+  class HTMLAllCollection {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get length() { return allOf(this).length; }
+    item(i) {
+      if (i === undefined) return null;
+      const n = Number(i);
+      if (String(i) === String(n >>> 0)) return allOf(this)[n] || null;
+      return this.namedItem(i);
+    }
+    namedItem(name) {
+      const k = String(name);
+      const named = ['a', 'button', 'embed', 'form', 'frame', 'frameset', 'iframe', 'img', 'input', 'map', 'meta', 'object', 'select', 'textarea'];
+      const hits = allOf(this).filter((e) => e.id === k || (named.includes(e.localName) && e.getAttribute('name') === k));
+      return hits.length === 0 ? null : hits.length === 1 ? hits[0] : hits;
+    }
+    *[Symbol.iterator]() { yield* allOf(this); }
+    get [Symbol.toStringTag]() { return 'HTMLAllCollection'; }
+  }
+  const allCollections = new WeakMap(); // collection -> its document
+  const allOf = (c) => Array.from(allCollections.get(c).querySelectorAll('*'));
+  const documentAll = new WeakMap(); // document -> collection
+  function allFor(doc) {
+    let c = documentAll.get(doc);
+    if (c === undefined) {
+      c = O.allCollection(HTMLAllCollection.prototype);
+      allCollections.set(c, doc);
+      documentAll.set(doc, c);
+    }
+    return c;
+  }
+
   class Document extends Node {
+    get all() { return allFor(this); }
     get documentElement() { return wrap(O.docEl()); }
     get head() { return wrap(O.head()); }
     get body() { return wrap(O.body()); }
@@ -3077,7 +3114,7 @@
     global[k] = function (...a) { return f.apply(global, a); };
   }
   Object.assign(global, { HTMLElement, customElements, CustomElementRegistry, ShadowRoot });
-  Object.assign(global, H, S, { CharacterData, CDATASection, ProcessingInstruction, DocumentType, Range, StaticRange, AbstractRange, Selection, Attr, NamedNodeMap });
+  Object.assign(global, H, S, { CharacterData, CDATASection, ProcessingInstruction, DocumentType, Range, StaticRange, AbstractRange, Selection, Attr, NamedNodeMap, HTMLAllCollection });
   global.getSelection = () => selection;
   global.HTMLDocument = Document;
 

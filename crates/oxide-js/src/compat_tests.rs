@@ -335,3 +335,26 @@ fn deep_recursion_with_many_locals_runs() {
     );
     assert_eq!(r.eval("depth").unwrap(), "3000");
 }
+
+#[test]
+fn document_all_is_the_legacy_undetectable_collection() {
+    // YouTube's binding sanitizer (polymer-resin) passes falsy values through with
+    // `v || v === document.all ? check(v) : v`. With `document.all` undefined,
+    // `undefined` went to the check and came back as a truthy placeholder, which
+    // set `hidden` on the search results.
+    let mut r = rt("<body><div id=d></div><form name=f></form></body>");
+    let checks = [
+        (
+            "typeof document.all + ':' + !document.all + ':' + (document.all == null) + ':' + (document.all === undefined)",
+            "undefined:true:true:false",
+        ),
+        ("(() => { const v = undefined; return v || v === document.all ? 'checked' : String(v); })()", "undefined"),
+        ("document.all === document.all && document.all instanceof HTMLAllCollection", "true"),
+        ("document.all.length === document.querySelectorAll('*').length", "true"),
+        ("document.all.item(0).localName + ':' + document.all.item('d').id + ':' + document.all.namedItem('f').localName", "html:d:form"),
+        ("document.all.namedItem('nope') + ':' + Object.prototype.toString.call(document.all)", "null:[object HTMLAllCollection]"),
+    ];
+    for (src, want) in checks {
+        assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
+    }
+}
