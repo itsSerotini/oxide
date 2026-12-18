@@ -2695,11 +2695,44 @@
   class Observer { constructor(cb) { this._cb = cb; } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
   // Intersection with the viewport, from the browser's layout. Before the first layout
   // (headless runs) everything counts as visible, so lazy loaders still do their work.
+  // The interfaces are the platform's: sites ship the W3C polyfill and keep the native
+  // observer only if `IntersectionObserverEntry.prototype` has `intersectionRatio`.
   const intersectionObservers = new Set();
+  const ioEntries = new WeakMap(); // entry -> its fields
+  class IntersectionObserverEntry {
+    constructor(init) {
+      const i = init || {};
+      ioEntries.set(this, {
+        time: Number(i.time) || 0, rootBounds: i.rootBounds || null, boundingClientRect: i.boundingClientRect || rect(),
+        intersectionRect: i.intersectionRect || rect(), isIntersecting: !!i.isIntersecting,
+        intersectionRatio: Number(i.intersectionRatio) || 0, target: i.target || null,
+      });
+    }
+  }
+  for (const k of ['time', 'rootBounds', 'boundingClientRect', 'intersectionRect', 'isIntersecting', 'intersectionRatio', 'target']) {
+    Object.defineProperty(IntersectionObserverEntry.prototype, k, { get() { return ioEntries.get(this)[k]; }, configurable: true, enumerable: true });
+  }
+  // `rootMargin`: one to four lengths (px or %), CSS margin order.
+  function parseRootMargin(s) {
+    const parts = String(s).trim().split(/\s+/).filter(Boolean);
+    if (parts.length > 4) throw new DOMException('Failed to parse rootMargin: extra tokens.', 'SyntaxError');
+    const vals = parts.map((p) => {
+      const m = /^(-?\d*\.?\d+(?:e[+-]?\d+)?)(px|%)?$/i.exec(p);
+      if (!m || (!m[2] && Number(m[1]) !== 0)) throw new DOMException(`Failed to parse rootMargin: "${p}" is not a length or percentage.`, 'SyntaxError');
+      return { v: Number(m[1]), pct: m[2] === '%' };
+    });
+    const [t = { v: 0, pct: false }, r = t, b = t, l = r] = vals;
+    return [t, r, b, l];
+  }
   class IntersectionObserver {
     constructor(cb, opts) {
-      this._cb = cb; this._targets = new Map(); this.root = null;
-      this.rootMargin = (opts && opts.rootMargin) || '0px'; this.thresholds = [].concat((opts && opts.threshold) || 0);
+      if (typeof cb !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': The callback provided as parameter 1 is not a function.");
+      const o = opts || {};
+      this._cb = cb; this._targets = new Map(); this.root = o.root || null;
+      this._margin = parseRootMargin(o.rootMargin === undefined ? '0px' : o.rootMargin);
+      this.rootMargin = this._margin.map((m) => m.v + (m.pct ? '%' : 'px')).join(' ');
+      this.thresholds = Object.freeze([].concat(o.threshold === undefined ? 0 : o.threshold).map(Number).sort((a, b) => a - b));
+      if (this.thresholds.some((t) => !(t >= 0 && t <= 1))) throw new RangeError('Threshold values must be numbers between 0 and 1');
       intersectionObservers.add(this);
     }
     observe(el) { if (!this._targets.has(el)) { this._targets.set(el, undefined); setTimeout(() => this._check(), 0); } }
@@ -2708,7 +2741,10 @@
     takeRecords() { return []; }
     _check() {
       const s = O.scrollState(); const laidOut = s[2] > 0 || s[3] > 0;
-      const m = parseFloat(this.rootMargin) || 0; const vw = innerWidth, vh = innerHeight;
+      const vw = innerWidth, vh = innerHeight;
+      const px = (m, size) => (m.pct ? (m.v * size) / 100 : m.v);
+      const [mt, mr, mb, ml] = this._margin.map((m, i) => px(m, i % 2 ? vw : vh));
+      const root = mkRect(-ml, -mt, vw + ml + mr, vh + mt + mb);
       const entries = [];
       for (const [el, was] of this._targets) {
         const r = laidOut ? O.rect(el.__id) : null;
@@ -2716,16 +2752,16 @@
         if (r) {
           const x = r[0] - s[0], y = r[1] - s[1];
           br = mkRect(x, y, r[2], r[3]);
-          const x0 = Math.max(x, -m), y0 = Math.max(y, -m), x1 = Math.min(x + r[2], vw + m), y1 = Math.min(y + r[3], vh + m);
+          const x0 = Math.max(x, root.left), y0 = Math.max(y, root.top), x1 = Math.min(x + r[2], root.right), y1 = Math.min(y + r[3], root.bottom);
           hit = x1 >= x0 && y1 >= y0;
           if (hit) { ir = mkRect(x0, y0, x1 - x0, y1 - y0); const area = r[2] * r[3]; ratio = area > 0 ? ((x1 - x0) * (y1 - y0)) / area : 1; }
         }
         if (was !== hit) {
           this._targets.set(el, hit);
-          entries.push({ target: el, isIntersecting: hit, intersectionRatio: ratio, boundingClientRect: br, intersectionRect: ir, rootBounds: mkRect(0, 0, vw, vh), time: O.now() });
+          entries.push(new IntersectionObserverEntry({ target: el, isIntersecting: hit, intersectionRatio: ratio, boundingClientRect: br, intersectionRect: ir, rootBounds: root, time: O.now() }));
         }
       }
-      if (entries.length) this._cb(entries, this);
+      if (entries.length) this._cb.call(this, entries, this);
     }
   }
   const recheckIntersections = () => { for (const o of intersectionObservers) o._check(); };
@@ -3024,7 +3060,7 @@
     TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
     MessageChannel, MessagePort, MessageEvent, BroadcastChannel, WebSocket, CloseEvent, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
     ImageData, Path2D, TextMetrics, Image, Audio, Option, MutationRecord,
-    MutationObserver, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, PerformanceObserver, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, IntersectionObserver,
+    MutationObserver, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, PerformanceObserver, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, IntersectionObserver, IntersectionObserverEntry,
     localStorage: localStorageArea, sessionStorage: sessionStorageArea, StorageEvent,
     navigator: {
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',

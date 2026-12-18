@@ -392,3 +392,42 @@ fn template_contents_have_an_inert_owner_document() {
         assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
     }
 }
+
+#[test]
+fn intersection_observers_are_the_platforms() {
+    // YouTube always loads the W3C IntersectionObserver polyfill, which replaces the
+    // native observer unless `IntersectionObserverEntry.prototype` has
+    // `intersectionRatio`; its replacement never saw the search thumbnails. YouTube's
+    // own observer uses `rootMargin: '10%'`.
+    let mut r = rt("<body><div id=a></div></body>");
+    let a = find_id(&r, "a");
+    run(
+        &mut r,
+        "window.seen = [];
+         const cb = (tag) => (es, o) => { for (const e of es) seen.push(tag + ':' + e.isIntersecting + ':' + e.intersectionRect.height + ':' + (e instanceof IntersectionObserverEntry) + ':' + (o === obs[tag])); };
+         window.obs = { pct: new IntersectionObserver(cb('pct'), { rootMargin: '10%', threshold: 0.01 }), none: new IntersectionObserver(cb('none')) };
+         obs.pct.observe(document.getElementById('a')); obs.none.observe(document.getElementById('a'));",
+    );
+    let checks = [
+        (
+            "'IntersectionObserverEntry' in window && 'intersectionRatio' in IntersectionObserverEntry.prototype && 'isIntersecting' in IntersectionObserverEntry.prototype",
+            "true",
+        ),
+        (
+            "obs.pct.rootMargin + ' / ' + obs.none.rootMargin + ' / ' + obs.pct.thresholds.join()",
+            "10% 10% 10% 10% / 0px 0px 0px 0px / 0.01",
+        ),
+        ("new IntersectionObserver(() => {}, { rootMargin: '1px 2%' }).rootMargin", "1px 2% 1px 2%"),
+        (
+            "(() => { try { new IntersectionObserver(() => {}, { rootMargin: '5em' }); return 'no'; } catch (e) { return e.name; } })()",
+            "SyntaxError",
+        ),
+        ("new IntersectionObserverEntry({ intersectionRatio: 0.5, isIntersecting: true }).intersectionRatio", "0.5"),
+    ];
+    for (src, want) in checks {
+        assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
+    }
+    // 30px below the 768px viewport: inside a 10% (76.8px) margin, outside none.
+    r.set_layout([(a, [0.0, 798.0, 500.0, 1.0])], (1024.0, 2000.0));
+    assert_eq!(r.eval("seen.join()").unwrap(), "pct:true:1:true:true,none:false:0:true:true");
+}
