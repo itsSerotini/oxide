@@ -493,4 +493,6 @@ impl ScriptEngine for Runtime {
 }
 
 #[cfg(test)]
+mod compat_tests;
+#[cfg(test)]
 mod tests;

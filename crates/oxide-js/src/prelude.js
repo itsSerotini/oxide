@@ -1938,6 +1938,87 @@
     }
   };
 
+  // ---------------------------------------------------------------- performance
+  // Times are relative to when the page's runtime started, which stands in for the
+  // navigation start (the renderer doesn't see the network timings).
+  const timeOrigin = Date.now() - O.now();
+  const perfEntries = [];
+  class PerformanceEntry {
+    constructor(name, entryType, startTime, duration, detail) {
+      this.name = name; this.entryType = entryType; this.startTime = startTime; this.duration = duration;
+      if (detail !== undefined) this.detail = detail;
+    }
+    toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; }
+  }
+  class PerformanceMark extends PerformanceEntry {}
+  class PerformanceMeasure extends PerformanceEntry {}
+  // `performance.timing` (legacy, absolute epoch milliseconds). Fields the renderer
+  // can't know are the navigation start; the document lifecycle fills in the rest.
+  const timing = {};
+  for (const k of ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'fetchStart',
+    'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart',
+    'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart',
+    'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'])
+    timing[k] = /^(dom(?!Loading)|load|unload|redirect|secure)/.test(k) ? 0 : timeOrigin;
+  timing.toJSON = function () { const o = {}; for (const k in this) if (typeof this[k] === 'number') o[k] = this[k]; return o; };
+  const perfMark = (k) => { timing[k] = timeOrigin + Math.round(O.now()); };
+  const navigationEntry = () => {
+    const rel = (k) => (timing[k] ? timing[k] - timeOrigin : 0);
+    const e = new PerformanceEntry(location.href, 'navigation', 0, rel('loadEventEnd'));
+    Object.assign(e, {
+      type: 'navigate', redirectCount: 0, initiatorType: 'navigation', nextHopProtocol: '', transferSize: 0, encodedBodySize: 0,
+      decodedBodySize: 0, workerStart: 0, fetchStart: 0, requestStart: 0, responseStart: 0, responseEnd: 0,
+      domInteractive: rel('domInteractive'), domContentLoadedEventStart: rel('domContentLoadedEventStart'),
+      domContentLoadedEventEnd: rel('domContentLoadedEventEnd'), domComplete: rel('domComplete'),
+      loadEventStart: rel('loadEventStart'), loadEventEnd: rel('loadEventEnd'), unloadEventStart: 0, unloadEventEnd: 0,
+    });
+    return e;
+  };
+  class Performance extends EventTarget {
+    get timeOrigin() { return timeOrigin; }
+    get timing() { return timing; }
+    get navigation() { return { type: 0, redirectCount: 0, TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, toJSON() { return { type: 0, redirectCount: 0 }; } }; }
+    now() { return O.now(); }
+    mark(name, opts) {
+      const t = opts && opts.startTime !== undefined ? Number(opts.startTime) : O.now();
+      const e = new PerformanceMark(String(name), 'mark', t, 0, opts ? opts.detail ?? null : null);
+      perfEntries.push(e);
+      return e;
+    }
+    measure(name, start, end) {
+      const at = (m, dflt) => {
+        if (m === undefined || m === null) return dflt;
+        if (typeof m === 'number') return m;
+        if (typeof timing[m] === 'number' && m !== 'toJSON') return timing[m] ? timing[m] - timeOrigin : 0;
+        const found = perfEntries.filter((e) => e.entryType === 'mark' && e.name === m).pop();
+        if (!found) throw new DOMException(`Failed to execute 'measure' on 'Performance': The mark '${m}' does not exist.`, 'SyntaxError');
+        return found.startTime;
+      };
+      let s, e, detail;
+      if (start && typeof start === 'object') {
+        s = at(start.start, 0); e = start.end !== undefined ? at(start.end) : start.duration !== undefined ? s + Number(start.duration) : O.now();
+        detail = start.detail ?? null;
+      } else { s = at(start, 0); e = at(end, O.now()); }
+      const m = new PerformanceMeasure(String(name), 'measure', s, e - s, detail ?? null);
+      perfEntries.push(m);
+      return m;
+    }
+    clearMarks(name) { for (let i = perfEntries.length - 1; i >= 0; i--) if (perfEntries[i].entryType === 'mark' && (name === undefined || perfEntries[i].name === name)) perfEntries.splice(i, 1); }
+    clearMeasures(name) { for (let i = perfEntries.length - 1; i >= 0; i--) if (perfEntries[i].entryType === 'measure' && (name === undefined || perfEntries[i].name === name)) perfEntries.splice(i, 1); }
+    clearResourceTimings() {}
+    setResourceTimingBufferSize() {}
+    getEntries() { return [navigationEntry(), ...perfEntries]; }
+    getEntriesByType(type) { return type === 'navigation' ? [navigationEntry()] : perfEntries.filter((e) => e.entryType === type); }
+    getEntriesByName(name, type) { return this.getEntries().filter((e) => e.name === name && (type === undefined || e.entryType === type)); }
+    toJSON() { return { timeOrigin, timing: timing.toJSON(), navigation: this.navigation.toJSON() }; }
+  }
+  const performance = Object.create(Performance.prototype);
+  class PerformanceObserver {
+    constructor(cb) { this._cb = cb; }
+    observe() {} disconnect() {} takeRecords() { return []; }
+    static get supportedEntryTypes() { return ['mark', 'measure', 'navigation']; }
+  }
+
   // ---------------------------------------------------------------- window
   const document = wrap(0);
   Object.assign(global, {
@@ -1948,7 +2029,7 @@
     TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
     MessageChannel, MessagePort, MessageEvent, BroadcastChannel, WebSocket, CloseEvent, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
     ImageData, Path2D, TextMetrics, Image, Audio, Option, MutationRecord,
-    MutationObserver, ResizeObserver: Observer, PerformanceObserver: Observer, IntersectionObserver,
+    MutationObserver, ResizeObserver: Observer, PerformanceObserver, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, IntersectionObserver,
     localStorage: localStorageArea, sessionStorage: sessionStorageArea, StorageEvent,
     navigator: {
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
@@ -1959,7 +2040,7 @@
     },
     screen: { get width() { return O.viewport()[0]; }, get height() { return O.viewport()[1]; }, get availWidth() { return O.viewport()[0]; }, get availHeight() { return O.viewport()[1]; }, colorDepth: 24, pixelDepth: 24 },
     devicePixelRatio: 1, isSecureContext: true, origin: '',
-    performance: { now: () => O.now(), timeOrigin: Date.now(), mark() {}, measure() {}, getEntriesByType: () => [], getEntriesByName: () => [] },
+    performance,
     crypto: {
       getRandomValues(a) { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; },
       randomUUID() { return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => { const r = (Math.random() * 16) | 0; return (c === 'x' ? r : (r & 3) | 8).toString(16); }); },
@@ -2348,8 +2429,16 @@
   global.__oxide_lifecycle = (stage) => {
     readyState = stage;
     dispatch(document, new Event('readystatechange'));
-    if (stage === 'interactive') dispatch(document, new Event('DOMContentLoaded', { bubbles: true }));
-    if (stage === 'complete') { dispatch(global, new Event('load')); dispatch(global, new Event('pageshow')); }
+    if (stage === 'interactive') {
+      perfMark('domInteractive'); perfMark('domContentLoadedEventStart');
+      dispatch(document, new Event('DOMContentLoaded', { bubbles: true }));
+      perfMark('domContentLoadedEventEnd');
+    }
+    if (stage === 'complete') {
+      perfMark('domComplete'); perfMark('loadEventStart');
+      dispatch(global, new Event('load')); dispatch(global, new Event('pageshow'));
+      perfMark('loadEventEnd');
+    }
   };
   global.__oxide_resize = () => dispatch(global, new Event('resize'));
   global.__oxide_geometry = () => recheckIntersections();
