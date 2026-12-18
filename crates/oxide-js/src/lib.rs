@@ -83,6 +83,9 @@ pub struct Runtime {
 /// far beyond what a real page runs in one loop.
 pub const LOOP_ITERATION_LIMIT: u64 = 1 << 28;
 
+/// Most values Boa's VM stack may hold (all frames together).
+pub const VALUE_STACK_LIMIT: usize = 1 << 20;
+
 /// Boa's host hooks. Only the promise rejection tracker differs from the defaults: it
 /// keeps the promises rejected with no handler, which the end of each microtask
 /// checkpoint reports (HTML's "notify about rejected promises").
@@ -115,6 +118,10 @@ impl Runtime {
         let mut ctx =
             Context::builder().module_loader(modules.clone()).host_hooks(hooks.clone()).build().expect("building a context cannot fail");
         ctx.runtime_limits_mut().set_recursion_limit(4096);
+        // Values on the VM stack across all frames (a heap Vec). Boa's default (10,240) runs
+        // out long before the recursion limit for frames with many locals (Google's search
+        // check hit it); this is ~256 values per frame at the recursion limit.
+        ctx.runtime_limits_mut().set_stack_size_limit(VALUE_STACK_LIMIT);
         ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
         natives::register(&mut ctx).expect("registering natives cannot fail");
         if let Err(e) = ctx.eval(Source::from_bytes(PRELUDE)) {

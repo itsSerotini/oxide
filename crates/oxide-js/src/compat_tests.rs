@@ -322,3 +322,16 @@ fn css_namespace_answers_for_what_oxide_implements() {
         assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
     }
 }
+
+#[test]
+fn deep_recursion_with_many_locals_runs() {
+    // Google's search check recursed deep enough to exhaust Boa's default value stack
+    // (10,240 values) well before the frame limit.
+    let mut r = rt("<body></body>");
+    run(
+        &mut r,
+        "function f(n) { const a = n, b = a + 1, c = b + 1, d = c + 1, e = d + 1, g = [a, b, c, d, e]; return n === 0 ? 0 : 1 + f(n - 1) + g.length - 5; }
+         window.depth = f(3000);",
+    );
+    assert_eq!(r.eval("depth").unwrap(), "3000");
+}
