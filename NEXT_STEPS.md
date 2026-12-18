@@ -137,7 +137,7 @@ Goal: https://www.google.com/ (homepage and `/search?q=…`) and https://www.you
 - **Google homepage:** renders fully in the app. Google serves Oxide its basic-HTML homepage, not the one Chrome gets.
 - **Google search:** the JS check page now runs to the end (it sets its `SG_SS` cookie and reloads). Google then answers **429 with its `/sorry` reCAPTCHA page**, and the "I'm not a robot" widget renders in its iframe. Per HANDOFF §8.2, Oxide doesn't disguise itself or try to get around the bot check; the legitimate path is the user solving the captcha. That needs **Web Workers** (`Worker is not defined` inside the reCAPTCHA frame), which Oxide doesn't have yet.
 - **YouTube home:** the app boots (Polymer + ShadyDOM, ~1,600 elements). The masthead renders with its logo, icons, search box and Sign in, and the home feed shows the "Try searching to get started" nudge, which is what YouTube gives a signed-out visitor without history (Chrome shows the same; there is no video grid to show). The mini-guide (Home/Shorts/Subscriptions/More) is built and laid out but doesn't paint its labels (open, below).
-- **YouTube search results** (`/results?search_query=…`, where a signed-out visitor does get a thumbnail grid): the app builds 19 `ytd-video-renderer`s with thumbnails, but their container stays `hidden` (open, below).
+- **YouTube search results** (`/results?search_query=…`, where a signed-out visitor does get a thumbnail grid): the results now show (20 `ytd-video-renderer`s, page ~7,800 px tall) with titles, badges, the summary card and the Shorts shelf. Thumbnails and the channel/view-count lines are still missing (21, below).
 - **Load time:** YouTube's page is unresponsive for ~20 s while Boa parses and compiles the 9.8 MB `m=late,app` bundle. The hang bar shows at 10 s; the watchdog would kill the page at 30 s.
 
 ### Gap analysis, in the order things blocked
@@ -159,15 +159,16 @@ Goal: https://www.google.com/ (homepage and `/search?q=…`) and https://www.you
 | 13 | Google | In the app, the check died with `RuntimeLimitError: reached the maximum stack size` | Boa's default value stack (10,240 values) | ✅ raised to 1 Mi values |
 | 14 | YouTube | ~20 s unresponsive while loading | Boa parses at ~1.2 MB/s (8.4 s) and compiles in 9.2 s the 9.8 MB bundle; execution is small | open: needs engine work (lazy function compilation, a faster parser) or a bytecode cache; see Milestone 4 |
 | 15 | Google | reCAPTCHA can't be solved | `Worker is not defined` in the reCAPTCHA frame | open: dedicated Workers (a second Boa runtime per worker in the renderer, `postMessage` between them) |
-| 16 | YouTube | Search results built but not shown | The results container (`ytd-two-column-search-results-renderer`) ends up `hidden` although its binding (`data.hideContents`) is undefined. Some runs log `Polymer::Attributes: couldn't decode … [[data.…]]`: a template's binding attributes are read as values, which suggests an element being upgraded before Polymer strips its template's bindings | open: find what sets `hidden` (a stack-logging hook on `O.setAttr` is the quickest probe) |
+| 16 | YouTube | Search results built but not shown | The results container's `hidden="[[data.hideContents]]"` binding got a truthy value. YouTube's binding sanitizer (polymer-resin) passes falsy values through with `v \|\| v === document.all ? check(v) : v`; `document.all` was undefined, so `undefined` was "sanitized" into the placeholder `"zClosurez"` | ✅ `document.all` is a real `[[IsHTMLDDA]]` `HTMLAllCollection` (Boa's Annex B support) |
 | 17 | YouTube | Mini-guide entries don't paint | Built and laid out (64×46 each), `yt-icon` hidden by YouTube in its `rail` style, the label span laid out (27×16) but not painted | open |
 | 18 | YouTube | Small paint differences | Search box missing its rounded left end and the voice-search button; `Rect '' has an invalid 'width'` warnings from SVGs with empty sizes | open |
 | 19 | all | Transition/animation events never fire | No CSS transitions or animations (values jump; `transitionend`/`animationend` never come) | open: fire the events from the broker's restyle diff even before animating |
 | 20 | YouTube | Home has no video grid | Not a bug: signed-out visitors without history get the nudge in Chrome too | n/a |
+| 21 | YouTube | Search results have no thumbnails, channel names or view counts | The thumbnail's `yt-image` never sets its `<img>`'s `src` (it has `alt="true"`), unlike the home grid's `yt-thumbnail-view-model`. The metadata lines' bindings log `Polymer::Attributes: couldn't decode Array as JSON: [[data.detailedMetadataSnippets]]` (also `[[getMetadata(data)]]`, `[[data.additionalMetadatas]]`): binding text read as an attribute value, so some template's bindings aren't stripped before an element upgrades | open: find what `yt-image` waits for before loading (likely visibility), and which template keeps its binding attributes |
 
 ### Suggested order for the rest
 
-1. **16** (YouTube results hidden): this is what stands between Oxide and a real thumbnail grid.
+1. **21** (search thumbnails and metadata): the last step to a real results page.
 2. **14** (parse/compile time): the load is close to the watchdog's 30 s kill, and it's slower on smaller machines.
 3. **15** (Workers): unblocks solving reCAPTCHA, and many sites use workers.
 4. **19** (transition events), **17**, **18**.

@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **275 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **276 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 35 (+1 ignored) · html 26 · css 38 · layout 38 · gfx 3 · core 33 + 16 (page thread) · ui 25 · js 54 · oxide (bin) 7 (renderer processes) |
+| Tests per crate | net 35 (+1 ignored) · html 26 · css 38 · layout 38 · gfx 3 · core 33 + 16 (page thread) · ui 25 · js 55 · oxide (bin) 7 (renderer processes) |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -877,7 +877,7 @@ Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the 
 - **Google homepage:** renders fully. Google serves Oxide its basic-HTML variant.
 - **Google search:** the JS check page runs to the end (sets `SG_SS`, reloads), then Google answers **429 with its `/sorry` reCAPTCHA page**. The widget renders in its iframe, but its script needs **Web Workers** (not built), so it can't be solved yet. Per §8.2, nothing here disguises Oxide or works around the check.
 - **YouTube home:** the Polymer app boots under ShadyDOM. The masthead renders (logo, icons, search box, Sign in) and the feed shows the "Try searching to get started" nudge, which is what a signed-out visitor without history gets in Chrome too. The mini-guide is built but its entries don't paint.
-- **YouTube results** (`/results?search_query=…`): 19 `ytd-video-renderer`s with thumbnails are built, but their container stays `hidden` (cause not found yet).
+- **YouTube results** (`/results?search_query=…`): the results show (20 `ytd-video-renderer`s: titles, badges, summary card, Shorts shelf) since `document.all` became a real `[[IsHTMLDDA]]` object; YouTube's binding sanitizer compares values with it. Thumbnails and channel/view-count lines are still missing.
 - **YouTube load time:** ~20 s unresponsive while Boa parses (8.4 s) and compiles (9.2 s) the 9.8 MB `m=late,app` bundle.
 
 **Robustness**
@@ -894,6 +894,7 @@ Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the 
   - `Performance` with `timing` (lifecycle marks), `navigation`, User Timing and a navigation entry.
   - `CSS.supports` (native `cssSupports` → `oxide_css::supports`, which answers for what the cascade applies, with not/and/or/selector() conditions), `CSS.escape`.
   - Window and screen sizes are whole pixels (YouTube's API rejects 691.25).
+  - `document.all` is a real `HTMLAllCollection` with `[[IsHTMLDDA]]` (native `allCollection`, from Boa's Annex B support): typeof "undefined", falsy, `== null`, but not `=== undefined`. YouTube's binding sanitizer relies on that last part; without it the search results were bound `hidden`. `item`/`namedItem`/`length` work, indexing doesn't.
 - **ResizeObserver:** driven by layout geometry (`__oxide_geometry` → `recheckResizes`). A target is reported when observation starts, at 0×0 if it hasn't been laid out yet, and then on every border-box change. This differs from Chrome on purpose: layout here is asynchronous, and YouTube's grid ignores the first callback, so it must see the real size as a change.
 - **Unhandled rejections:** Boa's host hook (`Hooks` in `lib.rs`) records rejected promises with no handler. At the end of each microtask checkpoint they fire `unhandledrejection` and, unless that is cancelled, log `Uncaught (in promise) …`. Promises Oxide inspects itself are marked handled (`modules::mark_handled`).
 - **Engine limits:** Boa's value stack is raised to `VALUE_STACK_LIMIT` (1 Mi values); its default (10,240) killed Google's check in the app.
@@ -910,7 +911,7 @@ Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the 
 - `--settle <ms>` and `--timeout <s>` set how long it waits.
 
 **Phase 8 limits** (NEXT_STEPS has the full list and the order):
-- YouTube results stay `hidden`.
+- YouTube search results have no thumbnails or channel/view-count lines.
 - Mini-guide entries don't paint.
 - No Web Workers.
 - No CSS transition or animation events.
@@ -995,7 +996,7 @@ Updated after Phase 6. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a
 
 ### 8.1 Next steps
 
-Phase 8 is in progress (§6e). Its open blockers, in order, are in NEXT_STEPS "Phase 8": YouTube search results staying `hidden`, Boa's parse/compile time for big bundles, Web Workers (needed to solve Google's reCAPTCHA), CSS transition events, and the mini-guide paint. After that comes **Milestone 4: performance** in [`NEXT_STEPS.md`](NEXT_STEPS.md): incremental restyle after DOM mutations (plus a Bloom filter), faster large stylesheets, a compositor with damage tracking and retained layers, and benchmarks.
+Phase 8 is in progress (§6e). Its open blockers, in order, are in NEXT_STEPS "Phase 8": YouTube search thumbnails and metadata, Boa's parse/compile time for big bundles, Web Workers (needed to solve Google's reCAPTCHA), CSS transition events, and the mini-guide paint. After that comes **Milestone 4: performance** in [`NEXT_STEPS.md`](NEXT_STEPS.md): incremental restyle after DOM mutations (plus a Bloom filter), faster large stylesheets, a compositor with damage tracking and retained layers, and benchmarks.
 
 **Phase 7 follow-ups (limits listed in §6d):**
 - canvas `drawImage` of `<img>`/`<video>`, shadows, patterns, text shaping and font fallback
@@ -1062,7 +1063,7 @@ Phase 8 is in progress (§6e). Its open blockers, in order, are in NEXT_STEPS "P
 - **Save timing.** The session is saved at most every 2 s and on a clean close; a crash or kill loses the last couple of seconds. History and bookmarks are written immediately.
 
 **Web compatibility**
-- **Phase 8 debugging recipes.** `--dump --js --eval` runs in the live page after it settles; give slow pages `--settle 20000 --timeout 180`. YouTube catches errors inside its scheduler (`yt.logging.errors.log`): if something silently doesn't render, call the component's method from `--eval` to surface the error. A temporary `console.log(new Error().stack)` in the prelude (Boa has stacks) finds who sets an attribute; don't commit it. Fetch the site's scripts with curl to read code at an error's `line:col`.
+- **Phase 8 debugging recipes.** `--dump --js --eval` runs in the live page after it settles; give slow pages `--settle 45000 --timeout 240` (settled means no new DOM snapshot for that long, and YouTube publishes nothing during its ~20 s compile). YouTube catches errors inside its scheduler (`yt.logging.errors.log`): if something silently doesn't render, call the component's method from `--eval` to surface the error. A temporary `console.log(new Error().stack)` in the prelude (Boa has stacks) finds who sets an attribute; don't commit it. Fetch the site's scripts with curl to read code at an error's `line:col`.
 - **Answer feature tests for what is implemented.** `CSS.supports`, `canPlayType`, missing interfaces: pages pick code paths from them, and claiming support for something Oxide doesn't render (clip-path, transitions) sends them down paths that wait forever (YouTube's guide waited for `transitionend`).
 - **Interfaces belong on their prototypes.** Polyfills (ShadyDOM, Polymer) read and patch descriptors on specific interface prototypes, and some only define a method when the base lacks it. New element members go on the interface that has them in the spec (`give`/`reflect` in the prelude), not on `Element.prototype`.
 - **`Vary` keeps one variant per URL.** Requests that alternate between variants (for example a document and an image at one URL) refetch each time. Store several variants if that shows up in practice.
