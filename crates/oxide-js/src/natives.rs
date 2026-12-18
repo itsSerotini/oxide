@@ -759,6 +759,10 @@ fn elements_named(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsV
             if st.doc.element(n).is_some_and(|e| name == "*" || *e.name == *name) && st.doc.shadow_host(n).is_none() {
                 out.push(n);
             }
+            // Template contents are inert: never upgraded, never found.
+            if st.doc.element(n).is_some_and(|e| &*e.name == "template") {
+                continue;
+            }
             stack.extend(st.doc.children(n).collect::<Vec<_>>().into_iter().rev());
             if let Some(r) = st.doc.shadow_root(n) {
                 stack.push(r);

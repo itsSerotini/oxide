@@ -18,8 +18,8 @@
     let w = cache.get(id);
     if (w) return w;
     const t = O.nodeType(id);
-    const proto = t === 1 ? (fragments.has(id) ? DocumentFragment.prototype : O.shadowHost(id) !== null ? ShadowRoot.prototype : Element.prototype)
-      : t === 3 ? Text.prototype : t === 8 ? Comment.prototype : t === 9 ? Document.prototype : Node.prototype;
+    const proto = t === 1 ? (fragments.has(id) ? DocumentFragment.prototype : O.shadowHost(id) !== null ? ShadowRoot.prototype : elementProto(id))
+      : t === 3 ? Text.prototype : t === 8 ? Comment.prototype : t === 9 ? Document.prototype : t === 10 ? DocumentType.prototype : Node.prototype;
     w = Object.create(proto);
     Object.defineProperty(w, '__id', { value: id });
     cache.set(id, w);
@@ -241,16 +241,61 @@
     normalize() {}
     compareDocumentPosition(other) { return this.contains(other) ? 20 : other && other.contains(this) ? 10 : 4; }
   }
-  Object.assign(Node, { ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11 });
+  for (const [k, v] of [['ELEMENT_NODE', 1], ['ATTRIBUTE_NODE', 2], ['TEXT_NODE', 3], ['CDATA_SECTION_NODE', 4], ['ENTITY_REFERENCE_NODE', 5],
+    ['ENTITY_NODE', 6], ['PROCESSING_INSTRUCTION_NODE', 7], ['COMMENT_NODE', 8], ['DOCUMENT_NODE', 9], ['DOCUMENT_TYPE_NODE', 10],
+    ['DOCUMENT_FRAGMENT_NODE', 11], ['NOTATION_NODE', 12], ['DOCUMENT_POSITION_DISCONNECTED', 1], ['DOCUMENT_POSITION_PRECEDING', 2],
+    ['DOCUMENT_POSITION_FOLLOWING', 4], ['DOCUMENT_POSITION_CONTAINS', 8], ['DOCUMENT_POSITION_CONTAINED_BY', 16],
+    ['DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC', 32]]) {
+    Object.defineProperty(Node, k, { value: v, enumerable: true });
+    Object.defineProperty(Node.prototype, k, { value: v, enumerable: true });
+  }
 
   class CharacterData extends Node {
     get data() { return O.text(this.__id); }
-    set data(v) { O.setText(this.__id, String(v)); }
+    set data(v) { O.setText(this.__id, v === null ? '' : String(v)); }
     get length() { return O.text(this.__id).length; }
+    get nextElementSibling() { return nextElement(this.__id, 1); }
+    get previousElementSibling() { return nextElement(this.__id, -1); }
+    substringData(offset, count) {
+      const d = this.data;
+      if (offset > d.length) throw new DOMException('The offset is greater than the length.', 'IndexSizeError');
+      return d.substr(offset, count);
+    }
+    appendData(s) { this.data += String(s); }
+    insertData(offset, s) { this.replaceData(offset, 0, s); }
+    deleteData(offset, count) { this.replaceData(offset, count, ''); }
+    replaceData(offset, count, s) {
+      const d = this.data;
+      if (offset > d.length) throw new DOMException('The offset is greater than the length.', 'IndexSizeError');
+      this.data = d.slice(0, offset) + String(s) + d.slice(offset + count);
+    }
+    before(...nodes) { const p = this.parentNode; if (p) for (const n of nodes) insert(p, n, this); }
+    after(...nodes) { const p = this.parentNode; if (!p) return; const nx = this.nextSibling; for (const n of nodes) insert(p, n, nx); }
+    replaceWith(...nodes) { const p = this.parentNode; if (!p) return; for (const n of nodes) insert(p, n, this); this.remove(); }
     remove() { O.remove(this.__id); }
   }
-  class Text extends CharacterData { get wholeText() { return this.data; } }
+  class Text extends CharacterData {
+    get wholeText() { return this.data; }
+    splitText(offset) {
+      const d = this.data;
+      if (offset > d.length) throw new DOMException('The offset is greater than the length.', 'IndexSizeError');
+      const rest = document.createTextNode(d.slice(offset));
+      this.data = d.slice(0, offset);
+      const p = this.parentNode;
+      if (p) insert(p, rest, this.nextSibling);
+      return rest;
+    }
+  }
+  // Never created in an HTML document, but they're part of the platform's shape.
+  class CDATASection extends Text {}
   class Comment extends CharacterData {}
+  class ProcessingInstruction extends CharacterData { get target() { return ''; } }
+  class DocumentType extends Node {
+    get name() { return O.nodeName(this.__id); }
+    get publicId() { return ''; }
+    get systemId() { return ''; }
+    remove() { O.remove(this.__id); }
+  }
 
   const kebab = (p) => (p === 'cssFloat' ? 'float' : String(p).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()));
   const camel = (p) => p.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -590,9 +635,335 @@
     });
   }
 
-  class DocumentFragment extends Element {
+  // ---------------------------------------------------------------- element interfaces
+  // Shaped like the platform's: generic members stay on Element, HTML ones live on
+  // HTMLElement and per-tag ones on the specific interface (HTMLInputElement…), so
+  // feature tests (`'value' in el`) and polyfills that read descriptors from a given
+  // prototype (ShadyDOM, the custom-elements polyfill) see what a browser has.
+  const fromElement = new Set();
+  function give(proto, names) {
+    for (const n of names) {
+      const d = Object.getOwnPropertyDescriptor(Element.prototype, n);
+      if (!d) throw new Error('prelude: Element has no member ' + n);
+      Object.defineProperty(proto, n, d);
+      fromElement.add(n);
+    }
+  }
+  const attrName = (p) => ({ htmlFor: 'for', httpEquiv: 'http-equiv', acceptCharset: 'accept-charset' }[p] || p.toLowerCase());
+  function reflect(proto, kind, names) {
+    for (const p of names) {
+      const a = attrName(p);
+      const d = kind === 'bool' ? {
+        get() { return O.getAttr(this.__id, a) !== null; },
+        set(v) { if (v) O.setAttr(this.__id, a, ''); else O.removeAttr(this.__id, a); },
+      } : kind === 'url' ? {
+        get() { const v = O.getAttr(this.__id, a); return v === null ? '' : O.resolve(v); },
+        set(v) { O.setAttr(this.__id, a, String(v)); },
+      } : kind === 'long' ? {
+        get() { const v = parseInt(O.getAttr(this.__id, a), 10); return Number.isFinite(v) ? v : 0; },
+        set(v) { O.setAttr(this.__id, a, String(Math.trunc(Number(v)) || 0)); },
+      } : {
+        get() { return O.getAttr(this.__id, a) ?? ''; },
+        set(v) { O.setAttr(this.__id, a, String(v)); },
+      };
+      Object.defineProperty(proto, p, { ...d, configurable: true, enumerable: true });
+    }
+  }
+  function iface(name, parent) {
+    const C = function () { throw new TypeError('Illegal constructor'); };
+    Object.defineProperty(C, 'name', { value: name });
+    Object.setPrototypeOf(C, parent);
+    C.prototype = Object.create(parent.prototype, { constructor: { value: C, writable: true, configurable: true } });
+    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    return C;
+  }
+  const accessor = (get, set) => ({ get, set, configurable: true, enumerable: true });
+
+  // `HTMLElement` is also the custom-element base (see "custom elements").
+  Object.setPrototypeOf(HTMLElement, Element);
+  HTMLElement.prototype = Object.create(Element.prototype, { constructor: { value: HTMLElement, writable: true, configurable: true } });
+  Object.defineProperty(HTMLElement.prototype, Symbol.toStringTag, { value: 'HTMLElement', configurable: true });
+  give(HTMLElement.prototype, ['style', 'dataset', 'hidden', 'innerText', 'outerText', 'click', 'focus', 'blur', 'title', 'lang', 'dir',
+    'accessKey', 'offsetWidth', 'offsetHeight', 'offsetParent', 'offsetTop', 'offsetLeft']);
+  reflect(HTMLElement.prototype, 'str', ['nonce', 'autocapitalize', 'inputMode', 'enterKeyHint', 'popover']);
+  reflect(HTMLElement.prototype, 'bool', ['autofocus', 'inert']);
+  Object.defineProperties(HTMLElement.prototype, {
+    tabIndex: accessor(
+      function () { const v = parseInt(O.getAttr(this.__id, 'tabindex'), 10); return Number.isFinite(v) ? v : O.isFocusable(this.__id) ? 0 : -1; },
+      function (v) { O.setAttr(this.__id, 'tabindex', String(Math.trunc(Number(v)) || 0)); }),
+    contentEditable: accessor(
+      function () { const v = O.getAttr(this.__id, 'contenteditable'); return v === null ? 'inherit' : v === '' ? 'true' : v.toLowerCase(); },
+      function (v) { O.setAttr(this.__id, 'contenteditable', String(v)); }),
+    isContentEditable: accessor(function () {
+      for (let e = this; e && e.nodeType === 1; e = e.parentElement) {
+        const v = O.getAttr(e.__id, 'contenteditable');
+        if (v !== null) return v.toLowerCase() !== 'false';
+      }
+      return false;
+    }),
+    draggable: accessor(function () { return O.getAttr(this.__id, 'draggable') === 'true'; }, function (v) { O.setAttr(this.__id, 'draggable', v ? 'true' : 'false'); }),
+    spellcheck: accessor(function () { return O.getAttr(this.__id, 'spellcheck') !== 'false'; }, function (v) { O.setAttr(this.__id, 'spellcheck', v ? 'true' : 'false'); }),
+    translate: accessor(function () { return O.getAttr(this.__id, 'translate') !== 'no'; }, function (v) { O.setAttr(this.__id, 'translate', v ? 'yes' : 'no'); }),
+  });
+
+  const H = {};
+  const htmlTags = new Map();
+  const html = (name, tags, parent = HTMLElement) => { const C = iface(name, parent); H[name] = C; for (const t of tags) htmlTags.set(t, C); return C; };
+  for (const [name, tags] of [
+    ['HTMLHtmlElement', ['html']], ['HTMLHeadElement', ['head']], ['HTMLBodyElement', ['body']], ['HTMLTitleElement', ['title']],
+    ['HTMLMetaElement', ['meta']], ['HTMLBaseElement', ['base']], ['HTMLDivElement', ['div']], ['HTMLSpanElement', ['span']],
+    ['HTMLParagraphElement', ['p']], ['HTMLHeadingElement', ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']], ['HTMLBRElement', ['br']],
+    ['HTMLHRElement', ['hr']], ['HTMLPreElement', ['pre', 'listing', 'xmp']], ['HTMLQuoteElement', ['q', 'blockquote']],
+    ['HTMLUListElement', ['ul']], ['HTMLOListElement', ['ol']], ['HTMLLIElement', ['li']], ['HTMLDListElement', ['dl']],
+    ['HTMLAnchorElement', ['a']], ['HTMLAreaElement', ['area']], ['HTMLMapElement', ['map']], ['HTMLImageElement', ['img']],
+    ['HTMLPictureElement', ['picture']], ['HTMLSourceElement', ['source']], ['HTMLTrackElement', ['track']],
+    ['HTMLIFrameElement', ['iframe']], ['HTMLEmbedElement', ['embed']], ['HTMLObjectElement', ['object']], ['HTMLParamElement', ['param']],
+    ['HTMLCanvasElement', ['canvas']], ['HTMLScriptElement', ['script']], ['HTMLStyleElement', ['style']], ['HTMLLinkElement', ['link']],
+    ['HTMLTemplateElement', ['template']], ['HTMLSlotElement', ['slot']], ['HTMLFormElement', ['form']], ['HTMLInputElement', ['input']],
+    ['HTMLTextAreaElement', ['textarea']], ['HTMLSelectElement', ['select']], ['HTMLOptionElement', ['option']],
+    ['HTMLOptGroupElement', ['optgroup']], ['HTMLButtonElement', ['button']], ['HTMLLabelElement', ['label']],
+    ['HTMLFieldSetElement', ['fieldset']], ['HTMLLegendElement', ['legend']], ['HTMLOutputElement', ['output']],
+    ['HTMLProgressElement', ['progress']], ['HTMLMeterElement', ['meter']], ['HTMLDataListElement', ['datalist']],
+    ['HTMLDataElement', ['data']], ['HTMLTimeElement', ['time']], ['HTMLTableElement', ['table']], ['HTMLTableCaptionElement', ['caption']],
+    ['HTMLTableSectionElement', ['thead', 'tbody', 'tfoot']], ['HTMLTableRowElement', ['tr']], ['HTMLTableCellElement', ['td', 'th']],
+    ['HTMLTableColElement', ['col', 'colgroup']], ['HTMLDialogElement', ['dialog']], ['HTMLDetailsElement', ['details']],
+    ['HTMLMenuElement', ['menu']], ['HTMLModElement', ['ins', 'del']], ['HTMLDirectoryElement', ['dir']], ['HTMLFontElement', ['font']],
+    ['HTMLFrameSetElement', ['frameset']], ['HTMLFrameElement', ['frame']], ['HTMLMarqueeElement', ['marquee']],
+    ['HTMLUnknownElement', []],
+  ]) html(name, tags);
+  H.HTMLMediaElement = iface('HTMLMediaElement', HTMLElement);
+  html('HTMLAudioElement', ['audio'], H.HTMLMediaElement);
+  html('HTMLVideoElement', ['video'], H.HTMLMediaElement);
+  // Elements whose interface is HTMLElement itself.
+  for (const t of ['abbr', 'address', 'article', 'aside', 'b', 'bdi', 'bdo', 'cite', 'code', 'dd', 'dfn', 'dt', 'em', 'figcaption',
+    'figure', 'footer', 'header', 'hgroup', 'i', 'kbd', 'main', 'mark', 'nav', 'noscript', 'rp', 'rt', 'ruby', 's', 'samp', 'search',
+    'section', 'small', 'strong', 'sub', 'summary', 'sup', 'u', 'var', 'wbr', 'acronym', 'basefont', 'big', 'center', 'nobr',
+    'noembed', 'noframes', 'plaintext', 'rb', 'rtc', 'strike', 'tt'])
+    htmlTags.set(t, HTMLElement);
+
+  const P = (names) => names.map((n) => H[n].prototype);
+  for (const p of P(['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLButtonElement', 'HTMLOutputElement',
+    'HTMLFieldSetElement', 'HTMLObjectElement'])) give(p, ['form']);
+  for (const p of P(['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLButtonElement', 'HTMLOptionElement', 'HTMLDataElement',
+    'HTMLOutputElement', 'HTMLParamElement'])) give(p, ['value']);
+  for (const p of P(['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLButtonElement', 'HTMLOptionElement',
+    'HTMLOptGroupElement', 'HTMLFieldSetElement', 'HTMLLinkElement', 'HTMLStyleElement'])) give(p, ['disabled']);
+  for (const p of P(['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLButtonElement', 'HTMLOutputElement',
+    'HTMLMeterElement', 'HTMLProgressElement'])) give(p, ['labels']);
+  for (const p of P(['HTMLInputElement', 'HTMLTextAreaElement'])) give(p, ['select', 'selectionStart', 'selectionEnd', 'setSelectionRange', 'defaultValue', 'placeholder']);
+  give(H.HTMLInputElement.prototype, ['checked', 'defaultChecked', 'alt']);
+  give(H.HTMLSelectElement.prototype, ['selectedIndex', 'options']);
+  give(H.HTMLDataListElement.prototype, ['options']);
+  give(H.HTMLOptionElement.prototype, ['selected']);
+  give(H.HTMLFormElement.prototype, ['action', 'elements', 'submit', 'requestSubmit', 'reset', 'method', 'target']);
+  give(H.HTMLFieldSetElement.prototype, ['elements']);
+  for (const p of P(['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLLinkElement', 'HTMLBaseElement'])) give(p, ['href']);
+  for (const p of P(['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLBaseElement'])) give(p, ['target']);
+  for (const p of P(['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLLinkElement'])) give(p, ['rel', 'relList']);
+  for (const p of P(['HTMLAnchorElement', 'HTMLAreaElement'])) give(p, ['download']);
+  give(H.HTMLAreaElement.prototype, ['alt']);
+  for (const p of P(['HTMLImageElement', 'HTMLScriptElement', 'HTMLIFrameElement', 'HTMLInputElement', 'HTMLEmbedElement',
+    'HTMLSourceElement', 'HTMLTrackElement', 'HTMLMediaElement', 'HTMLFrameElement'])) give(p, ['src']);
+  give(H.HTMLImageElement.prototype, ['alt', 'loading']);
+  give(H.HTMLIFrameElement.prototype, ['loading']);
+  for (const p of P(['HTMLImageElement', 'HTMLScriptElement', 'HTMLLinkElement', 'HTMLMediaElement'])) give(p, ['crossOrigin']);
+  for (const p of P(['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLImageElement', 'HTMLIFrameElement', 'HTMLLinkElement', 'HTMLScriptElement']))
+    give(p, ['referrerPolicy']);
+  for (const p of P(['HTMLScriptElement', 'HTMLLinkElement'])) give(p, ['integrity']);
+  for (const p of P(['HTMLScriptElement', 'HTMLMetaElement'])) give(p, ['charset']);
+  for (const p of P(['HTMLLinkElement', 'HTMLStyleElement', 'HTMLSourceElement', 'HTMLMetaElement'])) give(p, ['media']);
+  for (const p of P(['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLButtonElement', 'HTMLFormElement', 'HTMLIFrameElement',
+    'HTMLImageElement', 'HTMLMetaElement', 'HTMLMapElement', 'HTMLObjectElement', 'HTMLOutputElement', 'HTMLParamElement',
+    'HTMLFieldSetElement', 'HTMLEmbedElement', 'HTMLAnchorElement', 'HTMLSlotElement', 'HTMLFrameElement'])) give(p, ['name']);
+  for (const p of P(['HTMLInputElement', 'HTMLButtonElement', 'HTMLScriptElement', 'HTMLLinkElement', 'HTMLStyleElement', 'HTMLSourceElement',
+    'HTMLOListElement', 'HTMLEmbedElement', 'HTMLObjectElement', 'HTMLAnchorElement'])) give(p, ['type']);
+  for (const p of P(['HTMLLabelElement', 'HTMLOutputElement'])) give(p, ['htmlFor']);
+  for (const p of P(['HTMLCanvasElement', 'HTMLImageElement', 'HTMLIFrameElement', 'HTMLVideoElement', 'HTMLEmbedElement', 'HTMLObjectElement',
+    'HTMLInputElement', 'HTMLSourceElement'])) give(p, ['width', 'height']);
+  give(H.HTMLCanvasElement.prototype, ['getContext', 'toDataURL', 'toBlob']);
+  reflect(H.HTMLScriptElement.prototype, 'bool', ['async', 'defer', 'noModule']);
+  reflect(H.HTMLScriptElement.prototype, 'str', ['event']);
+  const textAlias = accessor(function () { return this.textContent; }, function (v) { this.textContent = v; });
+  Object.defineProperty(H.HTMLScriptElement.prototype, 'text', textAlias);
+  Object.defineProperty(H.HTMLTitleElement.prototype, 'text', textAlias);
+  H.HTMLScriptElement.supports = (t) => t === 'classic' || t === 'module' || t === 'importmap';
+  reflect(H.HTMLMetaElement.prototype, 'str', ['content', 'httpEquiv']);
+  reflect(H.HTMLLinkElement.prototype, 'str', ['as', 'hreflang', 'sizes', 'imageSrcset', 'imageSizes', 'fetchPriority']);
+  reflect(H.HTMLImageElement.prototype, 'str', ['srcset', 'sizes', 'decoding', 'useMap', 'fetchPriority']);
+  reflect(H.HTMLImageElement.prototype, 'bool', ['isMap']);
+  reflect(H.HTMLSourceElement.prototype, 'str', ['srcset', 'sizes']);
+  reflect(H.HTMLIFrameElement.prototype, 'str', ['srcdoc', 'allow', 'sandbox']);
+  reflect(H.HTMLIFrameElement.prototype, 'bool', ['allowFullscreen']);
+  reflect(H.HTMLAnchorElement.prototype, 'str', ['hreflang', 'ping']);
+  reflect(H.HTMLFormElement.prototype, 'str', ['enctype', 'acceptCharset', 'autocomplete']);
+  reflect(H.HTMLFormElement.prototype, 'bool', ['noValidate']);
+  for (const p of P(['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement'])) {
+    reflect(p, 'bool', ['required']);
+    reflect(p, 'str', ['autocomplete']);
+  }
+  for (const p of P(['HTMLInputElement', 'HTMLTextAreaElement'])) {
+    reflect(p, 'bool', ['readOnly']);
+    reflect(p, 'long', ['maxLength', 'minLength']);
+  }
+  reflect(H.HTMLInputElement.prototype, 'bool', ['multiple']);
+  reflect(H.HTMLInputElement.prototype, 'str', ['accept', 'min', 'max', 'step', 'pattern']);
+  reflect(H.HTMLSelectElement.prototype, 'bool', ['multiple']);
+  reflect(H.HTMLTextAreaElement.prototype, 'long', ['rows', 'cols']);
+  reflect(H.HTMLOptionElement.prototype, 'str', ['label']);
+  reflect(H.HTMLOptionElement.prototype, 'bool', ['defaultSelected']);
+  reflect(H.HTMLOptGroupElement.prototype, 'str', ['label']);
+  reflect(H.HTMLTableCellElement.prototype, 'str', ['headers', 'scope', 'abbr']);
+  reflect(H.HTMLTableCellElement.prototype, 'long', ['colSpan', 'rowSpan']);
+  reflect(H.HTMLOListElement.prototype, 'bool', ['reversed']);
+  reflect(H.HTMLOListElement.prototype, 'long', ['start']);
+  reflect(H.HTMLDetailsElement.prototype, 'bool', ['open']);
+  reflect(H.HTMLDialogElement.prototype, 'bool', ['open']);
+  reflect(H.HTMLTimeElement.prototype, 'str', ['dateTime']);
+  reflect(H.HTMLMediaElement.prototype, 'bool', ['autoplay', 'loop', 'controls']);
+  reflect(H.HTMLMediaElement.prototype, 'str', ['preload']);
+  reflect(H.HTMLVideoElement.prototype, 'url', ['poster']);
+  reflect(H.HTMLVideoElement.prototype, 'bool', ['playsInline']);
+  reflect(H.HTMLTrackElement.prototype, 'str', ['kind', 'srclang', 'label']);
+  reflect(H.HTMLButtonElement.prototype, 'bool', ['formNoValidate']);
+  Object.defineProperty(H.HTMLInputElement.prototype, 'type', accessor(
+    function () { return (O.getAttr(this.__id, 'type') || 'text').toLowerCase(); },
+    function (v) { O.setAttr(this.__id, 'type', String(v)); }));
+  Object.defineProperty(H.HTMLButtonElement.prototype, 'type', accessor(
+    function () { const t = (O.getAttr(this.__id, 'type') || '').toLowerCase(); return t === 'button' || t === 'reset' ? t : 'submit'; },
+    function (v) { O.setAttr(this.__id, 'type', String(v)); }));
+  Object.defineProperty(H.HTMLSelectElement.prototype, 'type', accessor(function () { return this.multiple ? 'select-multiple' : 'select-one'; }));
+  Object.defineProperty(H.HTMLTextAreaElement.prototype, 'type', accessor(function () { return 'textarea'; }));
+  Object.defineProperty(H.HTMLSelectElement.prototype, 'length', accessor(function () { return this.options.length; }));
+  Object.defineProperty(H.HTMLOptionElement.prototype, 'text', accessor(
+    function () { return this.textContent.replace(/\s+/g, ' ').trim(); }, function (v) { this.textContent = v; }));
+  Object.defineProperty(H.HTMLOptionElement.prototype, 'index', accessor(function () {
+    const s = this.closest('select');
+    return s ? Array.prototype.indexOf.call(s.options, this) : 0;
+  }));
+  Object.defineProperty(H.HTMLLabelElement.prototype, 'control', accessor(function () {
+    const f = this.htmlFor;
+    return f ? document.getElementById(f) : this.querySelector('input, select, textarea, button');
+  }));
+  Object.defineProperty(H.HTMLLabelElement.prototype, 'form', accessor(function () { const c = this.control; return c ? c.form : null; }));
+  // URL decomposition (HTMLHyperlinkElementUtils) for <a> and <area>.
+  for (const p of P(['HTMLAnchorElement', 'HTMLAreaElement'])) {
+    for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password']) {
+      Object.defineProperty(p, k, accessor(
+        function () { const h = this.href; if (!h) return ''; try { return new URL(h)[k]; } catch (_) { return ''; } },
+        k === 'origin' ? undefined : function (v) { try { const u = new URL(this.href); u[k] = v; this.href = u.href; } catch (_) {} }));
+    }
+    p.toString = function () { return this.href; };
+  }
+  // <img>: numeric size (the rendered size once laid out, else the attribute).
+  for (const k of ['width', 'height']) {
+    Object.defineProperty(H.HTMLImageElement.prototype, k, accessor(
+      function () { const r = O.rect(this.__id); if (r) return Math.round(r[k === 'width' ? 2 : 3]); const v = parseInt(O.getAttr(this.__id, k), 10); return v >= 0 ? v : 0; },
+      function (v) { O.setAttr(this.__id, k, String(Math.max(0, Math.trunc(Number(v)) || 0))); }));
+  }
+  Object.defineProperties(H.HTMLImageElement.prototype, {
+    complete: accessor(() => true),
+    currentSrc: accessor(function () { return this.src; }),
+    naturalWidth: accessor(() => 0),
+    naturalHeight: accessor(() => 0),
+  });
+  H.HTMLImageElement.prototype.decode = function () { return Promise.resolve(); };
+  // Media elements: there's no media pipeline, so they never play.
+  Object.defineProperties(H.HTMLMediaElement.prototype, {
+    paused: accessor(() => true),
+    ended: accessor(() => false),
+    readyState: accessor(() => 0),
+    networkState: accessor(() => 0),
+    duration: accessor(() => NaN),
+    currentSrc: accessor(function () { return this.src; }),
+    buffered: accessor(() => ({ length: 0, start() { throw new DOMException('', 'IndexSizeError'); }, end() { throw new DOMException('', 'IndexSizeError'); } })),
+  });
+  for (const [k, v] of [['currentTime', 0], ['volume', 1], ['muted', false], ['playbackRate', 1], ['defaultPlaybackRate', 1]]) {
+    const store = new WeakMap();
+    Object.defineProperty(H.HTMLMediaElement.prototype, k, accessor(
+      function () { return store.has(this) ? store.get(this) : v; },
+      function (x) { store.set(this, typeof v === 'number' ? Number(x) : !!x); }));
+  }
+  Object.assign(H.HTMLMediaElement.prototype, {
+    play() { return Promise.reject(new DOMException('The element has no supported sources.', 'NotSupportedError')); },
+    pause() {}, load() {}, canPlayType() { return ''; },
+  });
+  Object.assign(H.HTMLMediaElement, { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3, HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 });
+  Object.defineProperties(H.HTMLVideoElement.prototype, { videoWidth: accessor(() => 0), videoHeight: accessor(() => 0) });
+  Object.assign(H.HTMLDialogElement.prototype, {
+    show() { this.open = true; },
+    showModal() { this.open = true; },
+    close(v) { if (!this.open) return; this.open = false; if (v !== undefined) this.returnValue = String(v); this.dispatchEvent(new Event('close')); },
+  });
+
+  // SVG. The DOM keeps no namespaces, so an element is SVG when it was created in the
+  // SVG namespace or sits under an <svg> (where the parser put it).
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const svgCreated = new Set();
+  const svgCase = new Map(['altGlyph', 'clipPath', 'feBlend', 'feColorMatrix', 'feComponentTransfer', 'feComposite', 'feConvolveMatrix',
+    'feDiffuseLighting', 'feDisplacementMap', 'feDistantLight', 'feDropShadow', 'feFlood', 'feFuncA', 'feFuncB', 'feFuncG', 'feFuncR',
+    'feGaussianBlur', 'feImage', 'feMerge', 'feMergeNode', 'feMorphology', 'feOffset', 'fePointLight', 'feSpecularLighting',
+    'feSpotLight', 'feTile', 'feTurbulence', 'foreignObject', 'linearGradient', 'radialGradient', 'textPath'].map((n) => [n.toLowerCase(), n]));
+  class SVGElement extends Element {
+    get tagName() { return this.localName; }
+    get localName() { const n = O.nodeName(this.__id).toLowerCase(); return svgCase.get(n) || n; }
+    get namespaceURI() { return SVG_NS; }
+    get ownerSVGElement() { for (let e = this.parentElement; e; e = e.parentElement) if (e.localName === 'svg') return e; return null; }
+    get viewportElement() { return this.ownerSVGElement; }
+    get className() { const v = O.getAttr(this.__id, 'class') ?? ''; return { baseVal: v, animVal: v }; }
+    set className(v) { O.setAttr(this.__id, 'class', String(v)); }
+  }
+  give(SVGElement.prototype, ['style', 'dataset', 'focus', 'blur']);
+  Object.defineProperty(SVGElement.prototype, 'tabIndex', Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'tabIndex'));
+  reflect(SVGElement.prototype, 'str', ['nonce']);
+  const S = { SVGElement };
+  const svgTags = new Map();
+  const svg = (name, tags, parent) => { const C = iface(name, parent); S[name] = C; for (const t of tags) svgTags.set(t, C); return C; };
+  svg('SVGGraphicsElement', [], SVGElement);
+  svg('SVGGeometryElement', [], S.SVGGraphicsElement);
+  Object.assign(S.SVGGraphicsElement.prototype, {
+    getBBox() { const r = O.rect(this.__id); return mkRect(0, 0, r ? r[2] : 0, r ? r[3] : 0); },
+    getCTM() { return null; },
+    getScreenCTM() { return null; },
+  });
+  Object.assign(S.SVGGeometryElement.prototype, { getTotalLength() { return 0; }, isPointInFill() { return false; }, isPointInStroke() { return false; } });
+  for (const [name, tags, parent] of [
+    ['SVGSVGElement', ['svg'], 'SVGGraphicsElement'], ['SVGGElement', ['g'], 'SVGGraphicsElement'], ['SVGUseElement', ['use'], 'SVGGraphicsElement'],
+    ['SVGDefsElement', ['defs'], 'SVGGraphicsElement'], ['SVGSymbolElement', ['symbol'], 'SVGElement'],
+    ['SVGTextElement', ['text'], 'SVGGraphicsElement'], ['SVGTSpanElement', ['tspan'], 'SVGGraphicsElement'],
+    ['SVGImageElement', ['image'], 'SVGGraphicsElement'], ['SVGForeignObjectElement', ['foreignobject'], 'SVGGraphicsElement'],
+    ['SVGPathElement', ['path'], 'SVGGeometryElement'], ['SVGRectElement', ['rect'], 'SVGGeometryElement'],
+    ['SVGCircleElement', ['circle'], 'SVGGeometryElement'], ['SVGEllipseElement', ['ellipse'], 'SVGGeometryElement'],
+    ['SVGLineElement', ['line'], 'SVGGeometryElement'], ['SVGPolylineElement', ['polyline'], 'SVGGeometryElement'],
+    ['SVGPolygonElement', ['polygon'], 'SVGGeometryElement'], ['SVGLinearGradientElement', ['lineargradient'], 'SVGElement'],
+    ['SVGRadialGradientElement', ['radialgradient'], 'SVGElement'], ['SVGStopElement', ['stop'], 'SVGElement'],
+    ['SVGClipPathElement', ['clippath'], 'SVGElement'], ['SVGMaskElement', ['mask'], 'SVGElement'], ['SVGPatternElement', ['pattern'], 'SVGElement'],
+    ['SVGTitleElement', ['title'], 'SVGElement'], ['SVGDescElement', ['desc'], 'SVGElement'], ['SVGStyleElement', ['style'], 'SVGElement'],
+    ['SVGFilterElement', ['filter'], 'SVGElement'], ['SVGAElement', ['a'], 'SVGGraphicsElement'],
+  ]) svg(name, tags, S[parent]);
+  Object.assign(S.SVGSVGElement.prototype, {
+    createSVGPoint() { return { x: 0, y: 0, matrixTransform() { return { x: this.x, y: this.y }; } }; },
+    createSVGRect() { return mkRect(0, 0, 0, 0); },
+    getElementById(id) { return this.querySelector('[id="' + String(id).replace(/["\\]/g, '\\$&') + '"]'); },
+    pauseAnimations() {}, unpauseAnimations() {}, suspendRedraw() { return 0; }, unsuspendRedraw() {}, forceRedraw() {},
+  });
+
+  // The interface of an element's wrapper.
+  function elementProto(id) {
+    const name = O.nodeName(id).toLowerCase();
+    let isSvg = name === 'svg' || svgCreated.has(id);
+    if (!isSvg && svgTags.has(name))
+      for (let p = O.parent(id); p !== null; p = O.parent(p))
+        if (O.nodeType(p) === 1 && O.nodeName(p).toLowerCase() === 'svg') { isSvg = true; break; }
+    if (isSvg) return (svgTags.get(name) || SVGElement).prototype;
+    const C = htmlTags.get(name);
+    if (C) return C.prototype;
+    return name.includes('-') ? HTMLElement.prototype : H.HTMLUnknownElement.prototype;
+  }
+
+  class DocumentFragment extends Node {
     get nodeType() { return 11; }
     get nodeName() { return '#document-fragment'; }
+    getElementById(id) { return this.querySelector('[id="' + String(id).replace(/["\\]/g, '\\$&') + '"]'); }
   }
 
   class Document extends Node {
@@ -628,7 +999,13 @@
     get fonts() { return { ready: Promise.resolve(), check: () => true, load: () => Promise.resolve([]), addEventListener() {} }; }
     get implementation() { return { createHTMLDocument: (t) => createDetachedDocument(t), hasFeature: () => true }; }
     createElement(t) { return wrap(O.createElement(String(t))); }
-    createElementNS(_, t) { return this.createElement(String(t).replace(/^.*:/, '')); }
+    createElementNS(ns, t) {
+      const name = String(t).replace(/^.*:/, '');
+      if (ns !== SVG_NS) return this.createElement(name);
+      const id = O.createElement(name.toLowerCase());
+      svgCreated.add(id);
+      return wrap(id);
+    }
     createTextNode(s) { return wrap(O.createText(String(s))); }
     createComment(s) { return wrap(O.createComment(String(s))); }
     createDocumentFragment() { const id = O.createElement('oxide-fragment'); fragments.add(id); return wrap(id); }
@@ -642,7 +1019,7 @@
       if (!e.initKeyboardEvent) e.initKeyboardEvent = function (type, bubbles, cancelable) { this.initEvent(type, bubbles, cancelable); };
       return e;
     }
-    createRange() { return { setStart() {}, setEnd() {}, selectNodeContents() {}, collapse() {}, getBoundingClientRect: rect, createContextualFragment: (h) => { const f = this.createDocumentFragment(); f.innerHTML = h; return f; } }; }
+    createRange() { return { setStart() {}, setEnd() {}, selectNodeContents() {}, collapse() {}, getBoundingClientRect: rect, createContextualFragment: (h) => { const f = this.createDocumentFragment(); O.setInnerHTML(f.__id, String(h)); return f; } }; }
     createTreeWalker(root) { return { currentNode: root, nextNode() { return null; } }; }
     getElementById(i) { return wrap(O.byId(String(i))); }
     querySelector(s) { return wrap(qsa(0, s, true)[0] ?? -1); }
@@ -659,6 +1036,60 @@
     elementFromPoint() { return null; }
     exitFullscreen() { return Promise.resolve(); }
   }
+
+  for (const [C, names] of [[DocumentFragment, ['children', 'childElementCount', 'firstElementChild', 'lastElementChild', 'append', 'prepend',
+    'replaceChildren', 'querySelector', 'querySelectorAll']], [Document, ['children', 'childElementCount', 'firstElementChild',
+    'lastElementChild', 'append', 'prepend', 'replaceChildren']]])
+    for (const k of names) Object.defineProperty(C.prototype, k, Object.getOwnPropertyDescriptor(Element.prototype, k));
+  for (const k of fromElement) delete Element.prototype[k];
+  delete Element.prototype.content;
+
+  // <template>: its contents live in a fragment. The parser leaves them as the
+  // template's children; they move into the fragment the first time it's asked for.
+  const templateContents = new Map(); // template id -> fragment id
+  function templateContent(id) {
+    let f = templateContents.get(id);
+    if (f === undefined) {
+      f = O.createElement('oxide-fragment');
+      fragments.add(f);
+      for (let c = O.firstChild(id); c !== null; c = O.firstChild(id)) O.insertBefore(f, c, -1);
+      templateContents.set(id, f);
+    }
+    return wrap(f);
+  }
+  Object.defineProperties(H.HTMLTemplateElement.prototype, {
+    content: accessor(function () { return templateContent(this.__id); }),
+    innerHTML: accessor(
+      function () { return O.innerHTML(templateContent(this.__id).__id); },
+      function (v) { O.setInnerHTML(templateContent(this.__id).__id, String(v)); }),
+  });
+  // Clones keep what the arena can't express: fragments stay fragments, SVG elements
+  // stay SVG, and templates bring their contents.
+  Node.prototype.cloneNode = function (deep) {
+    if (isShadowRoot(this)) throw new DOMException('ShadowRoot nodes are not clonable.', 'NotSupportedError');
+    const id = O.cloneNode(this.__id, !!deep);
+    if (fragments.has(this.__id)) fragments.add(id);
+    if (svgCreated.has(this.__id)) svgCreated.add(id);
+    const clone = wrap(id);
+    if (deep) {
+      const from = [this.__id, ...O.elementsNamed('template', this.__id)];
+      const to = [id, ...O.elementsNamed('template', id)];
+      for (let i = 0; i < from.length && i < to.length; i++) {
+        const src = templateContents.get(from[i]);
+        if (src !== undefined && O.nodeName(to[i]) === 'TEMPLATE') templateContent(to[i]).appendChild(wrap(src).cloneNode(true));
+      }
+    }
+    return clone;
+  };
+  Document.prototype.importNode = function (node, deep) {
+    if (node === document || (node && node.nodeType === 9)) throw new DOMException('The node provided is a document.', 'NotSupportedError');
+    return node.cloneNode(!!deep);
+  };
+  Document.prototype.adoptNode = function (node) {
+    if (node && node.nodeType === 9) throw new DOMException('The node provided is a document.', 'NotSupportedError');
+    if (node.parentNode) node.parentNode.removeChild(node);
+    return node;
+  };
 
   // A separate document (`createHTMLDocument`, `DOMParser`): a detached <html> subtree in
   // the same arena, so scratch work (e.g. jQuery's feature tests) never touches the page.
@@ -1533,6 +1964,8 @@
   const shadowModes = new Map(); // shadow root id -> 'open' | 'closed'
   const isShadowRoot = (t) => typeof t.__id === 'number' && O.parent(t.__id) === null && O.shadowHost(t.__id) !== null;
   class ShadowRoot extends DocumentFragment {
+    get innerHTML() { return O.innerHTML(this.__id); }
+    set innerHTML(v) { O.setInnerHTML(this.__id, String(v)); }
     get host() { return wrap(O.shadowHost(this.__id)); }
     get mode() { return shadowModes.get(this.__id) || 'open'; }
     get delegatesFocus() { return false; }
@@ -1556,14 +1989,13 @@
     set(v) { this.setAttribute('slot', String(v)); },
     configurable: true,
   });
-  Element.prototype.assignedNodes = function (opts) {
-    if (this.localName !== 'slot') return [];
-    const own = wrapAll(O.assignedNodes(this.__id));
+  H.HTMLSlotElement.prototype.assignedNodes = function (opts) {
+        const own = wrapAll(O.assignedNodes(this.__id));
     if (!(opts && opts.flatten)) return own;
     const list = own.length ? own : this.childNodes;
     return list.flatMap((n) => (n.nodeType === 1 && n.localName === 'slot' ? n.assignedNodes(opts) : [n]));
   };
-  Element.prototype.assignedElements = function (opts) { return this.assignedNodes(opts).filter((n) => n.nodeType === 1); };
+  H.HTMLSlotElement.prototype.assignedElements = function (opts) { return this.assignedNodes(opts).filter((n) => n.nodeType === 1); };
   Node.prototype.getRootNode = function (opts) {
     let n = this;
     for (let p = O.parent(n.__id); p !== null; p = O.parent(n.__id)) n = wrap(p);
@@ -1597,7 +2029,6 @@
     Object.setPrototypeOf(el, new.target.prototype);
     return el;
   }
-  HTMLElement.prototype = Element.prototype;
 
   function ceCall(el, name, ...args) {
     const f = el[name];
@@ -1758,7 +2189,7 @@
     if (height !== undefined) img.setAttribute('height', String(height));
     return img;
   }
-  Image.prototype = Element.prototype;
+  Image.prototype = H.HTMLImageElement.prototype;
   function Audio(src) { const a = document.createElement('audio'); if (src !== undefined) a.setAttribute('src', String(src)); return a; }
   function Option(text = '', value, defaultSelected, selected) {
     const o = document.createElement('option');
@@ -1767,6 +2198,8 @@
     if (defaultSelected || selected) o.setAttribute('selected', '');
     return o;
   }
+  Audio.prototype = H.HTMLAudioElement.prototype;
+  Option.prototype = H.HTMLOptionElement.prototype;
 
   // ---------------------------------------------------------------- misc web APIs
   // Web storage. `localStorage` lives in the browser (per origin, persisted): the native
@@ -2103,12 +2536,12 @@
     if (!w) { w = new RemoteWindow('child', el); childWindows.set(el, w); }
     return w;
   }
-  Object.defineProperty(Element.prototype, 'contentWindow', {
-    get() { return this.localName === 'iframe' ? (this.isConnected ? contentWindowOf(this) : null) : undefined; },
+  Object.defineProperty(H.HTMLIFrameElement.prototype, 'contentWindow', {
+    get() { return this.isConnected ? contentWindowOf(this) : null; },
     configurable: true,
   });
-  Object.defineProperty(Element.prototype, 'contentDocument', {
-    get() { return this.localName === 'iframe' ? null : undefined; },
+  Object.defineProperty(H.HTMLIFrameElement.prototype, 'contentDocument', {
+    get() { return null; },
     configurable: true,
   });
   global.__oxide_message = (data, origin, source) => {
@@ -2123,19 +2556,19 @@
   Object.defineProperty(global, 'outerWidth', { get: () => O.viewport()[0], configurable: true });
   Object.defineProperty(global, 'outerHeight', { get: () => O.viewport()[1], configurable: true });
   Object.defineProperty(global, 'origin', { get: () => location.origin, configurable: true });
+  // The global object is a Window (an EventTarget), as polyfills that patch
+  // `Window.prototype` expect.
+  class Window extends EventTarget {}
+  Object.defineProperty(Window.prototype, Symbol.toStringTag, { value: 'Window', configurable: true });
+  Object.setPrototypeOf(global, Window.prototype);
+  global.Window = Window;
   // Bare `addEventListener(…)` calls in page scripts must still target the window.
   for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
     const f = EventTarget.prototype[k];
     global[k] = function (...a) { return f.apply(global, a); };
   }
   Object.assign(global, { HTMLElement, customElements, CustomElementRegistry, ShadowRoot });
-  for (const n of ['HTMLDivElement', 'HTMLSpanElement', 'HTMLAnchorElement', 'HTMLImageElement', 'HTMLInputElement',
-    'HTMLButtonElement', 'HTMLFormElement', 'HTMLScriptElement', 'HTMLStyleElement', 'HTMLLinkElement', 'HTMLBodyElement',
-    'HTMLHeadElement', 'HTMLHtmlElement', 'HTMLParagraphElement', 'HTMLUListElement', 'HTMLOListElement', 'HTMLLIElement',
-    'HTMLTableElement', 'HTMLTableRowElement', 'HTMLTableCellElement', 'HTMLCanvasElement', 'HTMLVideoElement', 'HTMLAudioElement',
-    'HTMLMediaElement', 'HTMLIFrameElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLOptionElement',
-    'HTMLTemplateElement', 'HTMLLabelElement', 'HTMLHeadingElement', 'HTMLPreElement', 'HTMLMetaElement', 'SVGElement', 'SVGSVGElement'])
-    global[n] = Element;
+  Object.assign(global, H, S, { CharacterData, CDATASection, ProcessingInstruction, DocumentType });
   global.HTMLDocument = Document;
 
   // ---------------------------------------------------------------- host entry points
