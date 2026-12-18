@@ -3,7 +3,7 @@
 
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net]";
+const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>]";
 
 fn main() -> anyhow::Result<()> {
     // A renderer process (started by the browser): its own minimal entry point.
@@ -44,6 +44,10 @@ fn main() -> anyhow::Result<()> {
                 opts.js = true;
             }
             "--width" => opts.width = it.next().and_then(|w| w.parse().ok()).unwrap_or(opts.width),
+            "--height" => opts.height = it.next().and_then(|h| h.parse().ok()),
+            "--resize" => {
+                opts.resize = it.next().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+            }
             "--lines" => opts.lines = it.next().and_then(|n| n.parse().ok()).unwrap_or(opts.lines),
             "--settle" => opts.settle_ms = it.next().and_then(|n| n.parse().ok()).unwrap_or(opts.settle_ms),
             "--timeout" => opts.timeout_s = it.next().and_then(|n| n.parse().ok()).unwrap_or(opts.timeout_s),
@@ -63,6 +67,11 @@ fn main() -> anyhow::Result<()> {
 /// `--dump` settings.
 struct DumpOptions {
     width: f32,
+    /// Viewport height (default: 0.625 × width).
+    height: Option<f32>,
+    /// A new viewport size sent once the page has loaded, as a window does when it
+    /// learns its real size.
+    resize: Option<(f32, f32)>,
     lines: usize,
     js: bool,
     click: Option<String>,
@@ -82,6 +91,8 @@ impl Default for DumpOptions {
     fn default() -> Self {
         Self {
             width: 1280.0,
+            height: None,
+            resize: None,
             lines: 200,
             js: false,
             click: None,
@@ -102,7 +113,7 @@ const MAX_FOLLOWED_NAVIGATIONS: usize = 5;
 /// follows them (same loader, so the same cookie jar), up to a limit.
 fn load_with_scripts(
     url: url::Url,
-    media: oxide_css::media::MediaContext,
+    mut media: oxide_css::media::MediaContext,
     opts: &DumpOptions,
 ) -> anyhow::Result<std::sync::Arc<oxide_core::page::Page>> {
     use oxide_core::loader::{LoadEvent, Loader};
@@ -114,6 +125,7 @@ fn load_with_scripts(
     loader.start(tab, nav, url, media);
     let mut page: Option<std::sync::Arc<oxide_core::page::Page>> = None;
     let mut followed = 0;
+    let mut resize = opts.resize;
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
     let settle = Duration::from_millis(opts.settle_ms);
     // Like a window, lay each snapshot out and tell the page its geometry (scripts
@@ -126,6 +138,10 @@ fn load_with_scripts(
             match e {
                 LoadEvent::Done { nav: n, result, .. } if n == nav => {
                     page = Some(result?);
+                    if let Some((w, h)) = resize.take() {
+                        media = oxide_css::media::MediaContext { width: w, height: h, ..media };
+                        loader.set_viewport(tab, media);
+                    }
                     last_change = Instant::now();
                 }
                 LoadEvent::Updated { nav: n, page: p, .. } if n == nav => {
@@ -167,7 +183,7 @@ fn load_with_scripts(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let page = page.ok_or_else(|| anyhow::anyhow!("timed out"))?;
+    let mut page = page.ok_or_else(|| anyhow::anyhow!("timed out"))?;
     if let Some(log) = loader.devtools_log(tab) {
         for e in log.lock().console.iter().filter(|e| e.level == oxide_core::devtools::LogLevel::Error) {
             println!("console error: {}", e.text);
@@ -190,7 +206,14 @@ fn load_with_scripts(
         let until = Instant::now() + Duration::from_secs(90);
         let mut answer = None;
         while answer.is_none() && Instant::now() < until {
-            let _ = loader.drain();
+            // Snapshots published meanwhile replace the page that gets printed.
+            for e in loader.drain() {
+                if let LoadEvent::Updated { nav: n, page: p, .. } = e
+                    && n == nav
+                {
+                    page = p;
+                }
+            }
             // The answer is the first result after this input (the console is a ring, so
             // positions aren't stable).
             answer = {
@@ -237,7 +260,7 @@ fn load_with_scripts(
 fn dump(input: &str, opts: &DumpOptions) -> anyhow::Result<()> {
     let (width, lines, js, click) = (opts.width, opts.lines, opts.js, opts.click.as_deref());
     let url = url::Url::parse(&oxide_core::resolve_input(input))?;
-    let media = oxide_css::media::MediaContext { width, height: width * 0.625, ..Default::default() };
+    let media = oxide_css::media::MediaContext { width, height: opts.height.unwrap_or(width * 0.625), ..Default::default() };
     let page = if js { load_with_scripts(url, media, opts)? } else { std::sync::Arc::new(oxide_core::page::load_blocking(url, media)?) };
     let s = &page.stats;
     println!("{} {} {}", page.http_version, page.status, page.url);
@@ -257,7 +280,7 @@ fn dump(input: &str, opts: &DumpOptions) -> anyhow::Result<()> {
     for pass in ["cold", "warm"] {
         let t = std::time::Instant::now();
         let mut m = oxide_ui::webview::PageMeasurer::new(&mut text);
-        let (list, ls) = oxide_layout::layout_document(&page.document, &page.styles, width, width * 0.625, &mut m, &|_| None);
+        let (list, ls) = oxide_layout::layout_document(&page.document, &page.styles, width, media.height, &mut m, &|_| None);
         println!(
             "layout: {pass}: {:?} ({} boxes, {} paint items, page {}x{}, {} links)",
             t.elapsed(),
