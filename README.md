@@ -34,6 +34,7 @@ What is implemented today, by subsystem.
 - HTTP cache with revalidation (`ETag`, `Last-Modified`) and `Vary`: a 64 MiB in-memory LRU backed by a 256 MB on-disk tier.
 - Cookie jar partitioned by top-level site (registrable domain from the public-suffix list), with `SameSite`, `Secure`, `HttpOnly` and persistent cookies; cookies for a public suffix are refused.
 - CORS for script requests, including preflights and credentialed requests.
+- WebSocket client connections (RFC 6455) for pages, made by the browser with the page's cookies, origin and HTTPS policy.
 - Charset detection: BOM, `Content-Type`, `<meta>` prescan, then UTF-8.
 
 **HTML and CSS** (`oxide-html`, `oxide-css`)
@@ -43,6 +44,7 @@ What is implemented today, by subsystem.
 - Media Queries Level 4, including range syntax and `prefers-color-scheme`.
 - `calc()`/`min()`/`max()`/`clamp()`, custom properties with `var()`, modern and legacy colour syntax.
 - Cascade with origins, `!important`, presentational hints and quirks-mode table rules; selector matching runs in parallel with `rayon`. Hover and focus changes restyle incrementally.
+- Shadow DOM style scoping: each shadow tree's `<style>` sheets apply inside it only, with `:host`, `:host()` and `::slotted()`.
 
 **Layout** (`oxide-layout`)
 - Block flow with margin collapsing, floats and block formatting contexts.
@@ -51,6 +53,8 @@ What is implemented today, by subsystem.
 - `text-align: justify`, `overflow-wrap` and `word-break`; scroll containers (`overflow: auto`) that scroll with the wheel.
 - Layout runs on its own thread; media queries and viewport units follow the window size.
 - Overflow clipping, list markers, replaced elements (images, form controls) and a flat display list with hit-testing regions.
+- Iframes laid out and painted inside their box; shadow hosts render their flat tree (slots, fallback content).
+- Multi-line `<textarea>` with wrapping, scrolling to the caret, selections and IME composition.
 
 **Rendering** (`oxide-gfx`)
 - A single instanced SDF pipeline for rounded rectangles, borders, gradients, soft shadows and stroked icons.
@@ -61,13 +65,15 @@ What is implemented today, by subsystem.
 
 **JavaScript and interaction** (`oxide-js`, `oxide-core`)
 - Boa-based runtime with a per-page event loop: timers, `requestAnimationFrame`, promises and microtasks, `DOMContentLoaded` and `load`.
-- DOM bindings for nodes, events (capture and bubble), `classList`, `dataset`, `style`, `innerHTML`, `MutationObserver`, `fetch`/`XMLHttpRequest`, `URL`, `FormData`, `Blob`, `TextEncoder`/`TextDecoder`, `localStorage` (in memory) and more.
-- Pointer, focus and keyboard events routed to the page; editable text fields, checkboxes, radios, labels and GET/POST form submission.
+- ES modules (`<script type=module>`, `import`, dynamic `import()`, import maps), custom elements and Shadow DOM.
+- DOM bindings for nodes, events (capture and bubble), `classList`, `dataset`, `style`, `innerHTML`, `MutationObserver`, `fetch`/`XMLHttpRequest` with byte-exact bodies, `URL`, `FormData`, `Blob`, `TextEncoder`/`TextDecoder`, `localStorage` (persisted per origin), `WebSocket`, canvas 2D and more.
+- Iframes as separate browsing contexts with their own renderer; `postMessage` between frames goes through the browser, which checks origins.
+- Pointer, focus and keyboard events routed to the page; editable text fields with click-to-place caret, selection, copy/cut/paste and IME; a `<select>` popup; keyboard scrolling; checkboxes, radios, labels and GET/POST form submission.
 
 **Process isolation and persistence**
 - Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `postcard` frames, which the browser decodes as untrusted input. Networking, cookies, styling, layout and painting stay in the browser process.
 - On Windows, renderers drop their privileges, run at Low integrity and sit in a job object with memory and UI limits. A crashed renderer shows a recovery page without affecting other tabs; a hung one is flagged after 10 s (Wait / Stop page) and stopped after 30 s.
-- A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists) and persistent cookies. The previous session is restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies.
+- A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists), persistent cookies and each site's `localStorage` (partitioned by top-level site). The previous session is restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies with site storage.
 
 **Browser UI** (`oxide-ui`)
 - Collapsible, resizable sidebar with navigation controls, omnibox, pinned essentials, workspaces and tree-style tab groups.
@@ -175,7 +181,7 @@ On Windows, a running `oxide.exe` locks the binary and makes builds of the `oxid
 | `Esc` | Leave zen mode, clear focus |
 | `Ctrl+click` on a link | Open in a new tab |
 
-Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` opens it and `Esc` closes the palette. Keys not claimed by a browser shortcut go to the page that was clicked last.
+Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` opens it and `Esc` closes the palette. Keys not claimed by a browser shortcut go to the page that was clicked last (or the active tab): `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy, cut and paste, arrows, `Page Up`/`Page Down`, `Space` and `Home`/`End` scroll, and an open `<select>` popup takes `↑`/`↓`, `Enter` and `Esc`.
 
 ## Roadmap
 
@@ -193,17 +199,18 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
   - [x] Renderer hang detection
   - [ ] Sandboxing on macOS and Linux, and at the network level
 - [x] **Phase 6 — Layout fidelity and responsiveness:** media queries on resize, geometry APIs from real layout, off-thread layout, gradients, shadows, transforms, web fonts, CSS Grid, justify, word breaking, `rowspan`, `border-collapse`, scroll containers.
+- [x] **Phase 7 — Platform and input:** ES modules, iframes with their own renderers, custom elements and Shadow DOM, multi-line text areas, caret placement, text selection, clipboard, a `<select>` popup, keyboard scrolling, inline focus rings, IME, WebSockets, persistent `localStorage`, byte-exact `fetch` bodies and canvas 2D.
 
-Next is **Phase 7: platform and input** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)): ES modules, iframes, custom elements and Shadow DOM, text selection and clipboard, a `<select>` popup, multi-line text areas and WebSockets.
+Next is **Milestone 4: performance** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)): incremental restyle, faster large stylesheets, a compositor with damage tracking, and benchmarks.
 
 ## Known limitations
 
 A non-exhaustive list; [`HANDOFF.md`](HANDOFF.md) documents the current state in detail.
 
 - **CSS:** no transitions, animations, rotated or skewed transforms, inset shadows or multiple background layers; Grid has no named lines or `dense` packing; `lab()`/`oklch()`/`color-mix()` are not supported.
-- **Layout:** no inline SVG or iframe contents; scroll containers scroll vertically only.
-- **JavaScript:** ES modules are skipped; `offsetParent` is always the body; no `document.write`, custom elements, Shadow DOM or WebSockets; canvas is a no-op stub.
-- **Input:** no text selection, clipboard, IME or `<select>` popup; text fields are single-line.
+- **Layout:** no inline SVG; scroll containers scroll vertically only; iframe content paints above anything that overlaps the iframe in its parent.
+- **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; `offsetParent` is always the body; no `document.write`, customized built-in elements, `adoptedStyleSheets` or WebGL; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
+- **Input:** no double-click word selection or `window.getSelection()`; no `<select multiple>` list box; textarea Up/Down follow the text's own lines, not the wrapped ones.
 - **Network:** no HTTP/3 and no content blocking; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** see [Platform status](#prerequisites) above.
 

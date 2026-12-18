@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-17):** Milestones 0, 1 and 2 are done, except 1.6 (sandboxing on macOS and Linux). **Next: Milestone 3, Phase 7.** Phase 6's limits are listed in HANDOFF §6c and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-18):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Next: Milestone 4, performance.** The limits of Phases 6 and 7 are listed in HANDOFF §6c, §6d and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -99,7 +99,9 @@ These fix the most visible "this page looks or acts broken" problems.
 
 **Measure:** keep a fixed list of pages (example.com, HN, Wikipedia plus 3–5 more that break today) with `--dump` timings, and add screenshot diffs once rendering is deterministic.
 
-## Milestone 3 — Phase 7: Platform & input (≈6+ weeks)
+## Milestone 3 — Phase 7: Platform & input ✅
+
+All done on branch `phase7` (one commit per item; HANDOFF §6d describes each and what's left).
 
 1. **ES modules.** A module map and loader over `FromPage::LoadScript`; `type=module`, `import`, dynamic `import()`. Many modern sites need this.
 2. **Iframes.** A nested document with its own renderer and browsing context. This is the start of real site isolation. It also lets users solve Google's reCAPTCHA legitimately (HANDOFF §8.2: never spoof the UA).
@@ -114,6 +116,15 @@ These fix the most visible "this page looks or acts broken" problems.
    - focus rings on inline elements
    - IME
 5. **Missing APIs:** WebSockets (broker-side socket, with frames over IPC), real `localStorage` persisted per origin in the profile, binary-exact `fetch` bodies, and canvas 2D (start with fill/stroke rect and text).
+
+**Follow-ups found in Phase 7** (details in HANDOFF §6d):
+- canvas `drawImage` of `<img>`/`<video>` (decoded images are in the browser; send them to the renderer on demand), canvas shadows, patterns, text shaping and font fallback;
+- iframe content composited in paint order (today it paints above whatever overlaps the iframe), `target=_top`/`_blank` links in frames, srcdoc frames with their parent's origin;
+- non-blocking dynamic `import()` (today it blocks the page while the module loads);
+- `adoptedStyleSheets`, `:defined`, `slotchange`, customized built-ins, shadow trees in DevTools;
+- double/triple-click selection, `window.getSelection()`, `<select multiple>`, textarea Up/Down by visual lines;
+- WebSocket `bufferedAmount` back-pressure;
+- testing with a real IME and clipboard (the plumbing has unit and integration tests, but was not driven by hand).
 
 ## Milestone 4 — Performance (interleave with 2–3)
 

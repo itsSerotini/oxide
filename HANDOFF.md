@@ -1,8 +1,8 @@
-# Oxide — Handoff after Phase 6
+# Oxide — Handoff after Phase 7
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree. Everything below was checked in the
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **212 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **257 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 32 (+1 ignored) · html 25 · css 36 · layout 31 · gfx 3 · core 28 + 9 (page thread) · ui 23 · js 20 · oxide (bin) 5 (renderer processes) |
+| Tests per crate | net 35 (+1 ignored) · html 26 · css 37 · layout 37 · gfx 3 · core 31 + 15 (page thread) · ui 25 · js 41 · oxide (bin) 7 (renderer processes) |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -39,7 +39,7 @@ cargo run -- --dump <url> --click <selector>      # also click an element via pa
 OXIDE_TRACE_DOM=1 …                               # log destructive DOM operations from scripts (remove/move/innerHTML/textContent)
 ```
 
-**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`). No other branches.
+**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 on branch `phase7` (to be fast-forwarded into `main` once approved, then deleted).
 
 ---
 
@@ -63,28 +63,28 @@ oxide/
 ├── assets/icon/               # brand SVGs (see §7) — not yet referenced by code
 └── crates/
     ├── oxide/        src/main.rs                          # binary `oxide`: tracing init, CLI (--dump), launches UI
-    ├── oxide-ui/     src/{app,chrome,commands,fuzzy,icons,motion,pages,palette,shell,tokens,ui,webview}.rs
+    ├── oxide-ui/     src/{app,chrome,commands,fuzzy,icons,motion,pages,palette,select_popup,shell,tokens,ui,webview}.rs
     ├── oxide-gfx/    src/{color,geom,image,quad,renderer,scene,text}.rs + quad.wgsl, image.wgsl
-    ├── oxide-core/   src/{lib,loader,page,image,script,renderer,ipc,sandbox,watchdog,profile,session,devtools}.rs
+    ├── oxide-core/   src/{lib,loader,page,image,script,renderer,ipc,sandbox,watchdog,profile,session,devtools,frames,storage,fonts}.rs
     │                                                      # browser model, page pipeline, broker, renderer processes, profile
-    ├── oxide-net/    src/{lib,client,cache,cookies,charset,schema}.rs
-    ├── oxide-html/   src/{lib,dom,tokenizer,tree_builder,entities,mutate,form}.rs, tests/tree.rs
+    ├── oxide-net/    src/{lib,client,cache,cookies,charset,schema,websocket}.rs
+    ├── oxide-html/   src/{lib,dom,tokenizer,tree_builder,entities,mutate,form,shadow}.rs, tests/tree.rs
     ├── oxide-css/    src/{lib,tokenizer,parser,selector,media,values,style}.rs
-    ├── oxide-layout/ src/{lib,boxes,layout,display,text}.rs
-    └── oxide-js/     src/{lib,natives,input}.rs + prelude.js   # Boa runtime, DOM bindings, input
+    ├── oxide-layout/ src/{lib,boxes,layout,display,text}.rs + layout/{grid,field}.rs
+    └── oxide-js/     src/{lib,natives,input,modules,canvas}.rs + prelude.js   # Boa runtime, DOM bindings, input
 ```
 
 | Crate | Responsibility | Key deps (versions from root `Cargo.toml`) | Internal deps |
 |---|---|---|---|
 | `oxide` (bin) | entry point, CLI | tracing-subscriber 0.3, anyhow, url | ui, core, css, gfx, layout |
-| `oxide-ui` | window, event loop, chrome, palette, page view, design tokens | winit 0.30.13, pollster 0.4 | core, gfx, css, net, layout, html |
+| `oxide-ui` | window, event loop, chrome, palette, page view, select popup, design tokens | winit 0.30.13, pollster 0.4, arboard 3.7 (clipboard) | core, gfx, css, net, layout, html |
 | `oxide-gfx` | wgpu renderer: SDF quads, text (glyphon), images | wgpu 30.0.2, glyphon 0.12 (cosmic-text 0.19), bytemuck | — |
 | `oxide-core` | `Browser` model (tabs/workspaces/history), load pipeline, `Loader` (Tokio), image fetch/decode, broker + renderer processes (IPC, sandbox, watchdog), SQLite profile, DevTools data | tokio 1.54, image 0.25 (png/jpeg/gif/webp/ico/bmp), resvg 0.51, base64 0.22, percent-encoding, serde + postcard (IPC), rusqlite 0.44, windows-sys | net, html, css, js |
-| `oxide-net` | HTTP client, TLS, memory + disk cache, persistent partitioned cookies, charset, schema migrations | hyper 1.13, hyper-util 0.1.22, hyper-rustls 0.27 (aws-lc-rs, http1+http2, webpki-roots), rustls 0.23 (`prefer-post-quantum`), url, cookie 0.18, psl, encoding_rs, flate2, brotli-decompressor, rusqlite, parking_lot | — |
+| `oxide-net` | HTTP client, TLS, memory + disk cache, persistent partitioned cookies, charset, schema migrations | hyper 1.13, hyper-util 0.1.22, hyper-rustls 0.27 (aws-lc-rs, http1+http2, webpki-roots), rustls 0.23 (`prefer-post-quantum`), url, cookie 0.18, psl, encoding_rs, flate2, brotli-decompressor, rusqlite, parking_lot, tokio-tungstenite 0.28 + tokio-rustls 0.26 (WebSockets) | — |
 | `oxide-html` | tokenizer, tree builder, arena DOM | string_cache 0.8, smallvec 1.15 | — |
 | `oxide-css` | CSS syntax, selectors, media queries, values, cascade | rayon 1.12, smallvec | html |
 | `oxide-layout` | box tree, layout algorithms, display list | — | html, css |
-| `oxide-js` | Boa runtime, event loop primitives, DOM bindings (`natives.rs` + `prelude.js`), input | boa_engine 0.22 | html, css |
+| `oxide-js` | Boa runtime, event loop primitives, DOM bindings (`natives.rs` + `prelude.js`), ES modules, input, canvas 2D | boa_engine 0.22, tiny-skia 0.12, fontdb 0.23, ttf-parser 0.25 | html, css |
 
 Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is commented with the NEXT_STEPS milestone that will use it; they cost nothing until used):
 - `quinn 0.11`, `h3 0.0.9` and `h3-quinn` (HTTP/3)
@@ -821,6 +821,53 @@ Done on top of Phase 5, in NEXT_STEPS Milestone 2 order. Each item has unit test
   - **Scroll containers:** `PaintItem::PushScroll`, `DisplayList::scrollers`, per-tab offsets in `Shell::element_scroll`, and the wheel goes to the innermost scroller that can move.
   - **Scroll limits:** vertical only; `element.scrollTop` in scripts doesn't see these offsets; positioned descendants painted outside a scroller don't scroll with it.
 
+## 6d. Phase 7: platform and input
+
+Done on branch `phase7` in NEXT_STEPS Milestone 3 order, one commit per item (the input sub-items each have their own, except caret placement and selection, which share code). Unit tests sit next to the code; end-to-end ones are in `crates/oxide-core/tests/script_host.rs` (thread mode) and `crates/oxide/tests/renderer_process.rs` (real processes).
+
+- **7.1 ES modules** (`oxide-js/src/modules.rs`).
+  - Boa's loader hook must answer at once (its job executor can't keep a pending future across `run_jobs` calls), and the renderer never blocks on the network. So a `<script type=module>` graph loads **in rounds**: the hook finds a module missing, requests it (`HostRequest::LoadModule` → `FromPage::LoadModule` → `HostMsg::ModuleLoaded`) and fails the load; each answer retries every waiting root. Siblings are fetched in parallel; each round discovers one level.
+  - **`import()`** can't be retried (its promise is the page's), so a dynamic import of an unloaded module fetches it **synchronously** through `ModuleFetcher` (`FromPage::LoadModuleSync`, answered by `ToPage::Module(url, result)` on a separate channel, like cookies). The page blocks meanwhile (20 s timeout).
+  - Module URLs are stored as each Boa module's `path`, which gives relative resolution and `import.meta.url`. Import maps (`imports`, exact and prefix keys) resolve bare specifiers.
+  - Parser-inserted modules are deferred, run in document order after classic scripts, and `DOMContentLoaded` waits for them (`run_page` loop). `nomodule` scripts no longer run.
+  - The broker fetches modules in CORS mode and refuses non-JavaScript MIME types (`script.rs::fetch_module`).
+  - Dynamically inserted inline scripts (classic and module) now run at the next checkpoint; inline scripts parsed by `innerHTML`/`DOMParser` never run.
+- **7.2 Iframes** (`oxide-core/src/frames.rs`).
+  - Each `<iframe>` is a **frame**: a page loaded and run like a tab's, with its own renderer (so cross-origin frames are process-isolated), under an id from a range tabs never use (`FRAME_ID_BASE`, `is_frame`). The loader, layout cache, scroll maps and input routing treat frame ids like tab ids; only `FrameTree` knows where frames sit.
+  - `FrameTree::sync(parent, parent_nav, page)` runs when a tab or frame page arrives or changes: new iframes load, changed `src` navigates, removed ones close with their descendants. Limits: depth 4, 16 frames per document. `srcdoc` loads as a `data:` URL (opaque origin).
+  - Frames are partitioned by the tab's site: `Page::top` (and `Loader::start_frame`) carry the top-level URL for requests and cookies (`NetClient::document_cookie_in`); CORS still uses the frame's own origin (`js_fetch(page, top)`).
+  - `postMessage`: the renderer names only a target (`MessageTarget::{Parent, Top, Child(node)}`) and a target origin. `FrameTree::route_message` checks the origin against the receiver's real page and gives the receiver the sender's real origin. `parent`/`top`/`contentWindow` are `RemoteWindow`s; `contentDocument` is `null`. The iframe element gets `load` (`HostMsg::FrameLoaded`).
+  - UI: `webview::paint` lists `<iframe>` boxes as `Embed`s (they're `Replaced::Image { by_node: true }`), and `pages::frames` paints each frame's layout there, clipped, with its own scroll. `Shell::frame_rects` routes the wheel to the innermost frame. Links in frames load in the frame (`app.rs`).
+- **7.3 Custom elements and Shadow DOM.**
+  - DOM (`oxide-html/src/shadow.rs`): a shadow root is a parentless stand-in element (`oxide-shadow-root`) linked through `Document::shadows`/`hosts` maps, so document walks and selectors never enter it. `flat_children`/`flat_descendants`/`flat_parent` give the rendered tree (slots and fallback). `insert_before` refuses host-including ancestors; `validate` refuses inconsistent or looping shadow maps.
+  - Cascade (`style.rs::Scopes`): one rule index per distinct set of shadow `<style>` sheets (parsed and cached by text). `:host`/`:host()` (a pseudo-class) and `::slotted()` (`Combinator::Slotted`) reach across with `Origin::Shadow`, ranked below the outer tree's normal rules. Inheritance follows the flat tree; `slot { display: contents }` in the UA sheet. Element-state restyles fall back to a full cascade when the document has shadow roots.
+  - Layout builds boxes from `flat_children`.
+  - JS: `attachShadow`, `ShadowRoot`, slots' `assignedNodes`, `getRootNode`, event retargeting across shadow roots (composed and trusted events cross). `customElements` (define/get/getName/whenDefined/upgrade) with upgrades, `connectedCallback`/`disconnectedCallback`/`attributeChangedCallback`; natives record connection changes of custom-element names (`State::ce_reactions`), flushed when the DOM call returns.
+- **7.4 Input.**
+  - **Text fields** (`oxide-layout/src/layout/field.rs`): inputs and textareas share one routine. Textareas wrap and scroll to the caret's line; `rows` sizes them. Every text field records its character geometry in `DisplayList::fields` (`TextField`, `caret_at`, `caret_rect`).
+  - **Caret and selection:** a press in a field sends `HostMsg::Caret { node, caret, extend }`; `FormState::anchor` holds the selection; the layout paints it. Shift/arrows, Ctrl+A, typing over a selection, `selectionStart/End`, `setSelectionRange` and `select()` work.
+  - **Page text selection** is the UI's (`webview::TextSelection`, per tab and frame in `Shell::selections`), found while painting; a drag is not a click.
+  - **Clipboard:** only the UI process touches it (`arboard`). Copy/cut in fields fire `copy`/`cut` events, then `FromPage::Copy`, honoured only within 2 s of the user's Ctrl+C/X in that page (`WindowState::copy_request`). Paste: Ctrl+V reads the clipboard and sends `HostMsg::Paste` (a `paste` event, then `insertFromPaste`). Password fields never copy.
+  - **`<select>`** (`oxide-ui/src/select_popup.rs`): the control shows the selected option with ▾; a click or Space/Enter/F4/Alt+↓ (`FromPage::OpenSelect`) opens a chrome overlay anchored with the layout's hit boxes and `Shell::views` (where each page was drawn this frame). The choice returns as `HostMsg::SelectOption`. Up/Down on a closed select step directly.
+  - **Keyboard scrolling** is the renderer's default action for uncancelled keys outside fields (`input.rs::scroll_key`), sent through the existing `ScrollTo`. Keys now reach the active tab without a click (`WindowState::key_target`).
+  - **Inline focus rings:** inline spans paint their outline per line, after the text (`layout.rs::span_rect`).
+  - **IME:** the window enables IME while a page's (non-password) text field has the keyboard and places the candidate window at the caret (`app.rs::update_ime`). Pre-edit text is `HostMsg::Composition` → `FormState::preedit`, drawn underlined at the caret; commits are `HostMsg::Text` (`compositionend`, then insertion).
+- **7.5 APIs.**
+  - **Byte-exact `fetch`:** `FetchResponse::body` is `Vec<u8>` and reaches the page as a `Uint8Array`; `Response`/XHR keep bytes and decode with the native `decodeUtf8`.
+  - **`localStorage`** (`oxide-core/src/storage.rs`): kept by the browser in `Local Storage.db` (schema-versioned), keyed by origin and partitioned by top-level site; opaque origins stay in memory. The renderer starts with a snapshot (`PageInit::local_storage`) for synchronous reads and sends writes (`FromPage::Storage`), which the broker applies to the page's real origin within a 5 Mi-unit quota. Brokers subscribe to their origin, so other tabs update and get `storage` events. Clear browsing data (cookies) also clears it.
+  - **WebSockets** (`oxide-net/src/websocket.rs`): the browser connects over our own TCP/rustls streams (tungstenite only for framing), with the page's cookies, Origin and the HTTPS policy. The broker runs each socket as a task (`Connection::pump`) and relays by the page's socket id. Limits: 255 sockets per page, 64 MiB per message.
+  - **Canvas 2D** (`oxide-js/src/canvas.rs`): bitmaps live in the renderer (tiny-skia), so `getImageData` is synchronous. The prelude's `CanvasRenderingContext2D` keeps state and device-space paths; text comes from system font outlines (fontdb + ttf-parser, loaded on first use inside the sandbox). Changed bitmaps go to the browser (`FromPage::Canvas`, validated: a canvas of the page, ≤ 4096², exact byte count) and are stored with `ImageStore::insert_quiet` under `image::canvas_key(node)`, so the page repaints without relayout.
+
+**Phase 7 limits** (also in NEXT_STEPS "Follow-ups found in Phase 7"):
+- `import()` of an unloaded module blocks the page while it loads.
+- Iframe content paints above anything overlapping the iframe in its parent; `target=_top`/`_blank` links in frames load in the frame; srcdoc frames have an opaque origin.
+- No `adoptedStyleSheets`, `:defined`, `slotchange`, customized built-ins, or shadow trees in DevTools.
+- No double/triple-click selection or `window.getSelection()`; no `<select multiple>`; textarea Up/Down follow the text's lines, not the wrapped ones.
+- Canvas can't draw `<img>`/`<video>`; no shadows, patterns, conic gradients, `isPointInPath`, text shaping or font fallback; large animated canvases send every changed frame over IPC.
+- WebSocket `bufferedAmount` is always 0.
+- Not driven by hand in the app (no keyboard or mouse control was available while testing): clicks inside iframes, the select popup, drag selection, the clipboard, keyboard scrolling and a real IME. They have unit and integration tests; screenshots confirmed iframes, web components, textareas, the select control and canvas rendering.
+
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -898,19 +945,16 @@ Updated after Phase 6. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a
 
 ### 8.1 Next steps
 
-1. **ES modules.** A module map and loader over `FromPage::LoadScript`: `type=module`, `import`, dynamic `import()`. Many modern sites need these.
-2. **Iframes.** A nested document with its own renderer and browsing context; the start of real site isolation. Google's reCAPTCHA needs this.
-3. **Custom elements and Shadow DOM,** including style scoping in the cascade.
-4. **Input:**
-   - text selection and copy
-   - clipboard paste (`HostMsg::Text` exists)
-   - multi-line `<textarea>`
-   - a `<select>` popup
-   - caret placement by click
-   - keyboard scrolling
-   - focus rings on inline elements
-   - IME
-5. **APIs:** WebSockets (a broker-side socket, frames over IPC), `localStorage` persisted per origin in the profile, binary-exact `fetch` bodies, and canvas 2D.
+Phase 7 is done (§6d). Next is **Milestone 4: performance** in [`NEXT_STEPS.md`](NEXT_STEPS.md): incremental restyle after DOM mutations (plus a Bloom filter), faster large stylesheets, a compositor with damage tracking and retained layers, and benchmarks.
+
+**Phase 7 follow-ups (limits listed in §6d):**
+- canvas `drawImage` of `<img>`/`<video>`, shadows, patterns, text shaping and font fallback
+- iframe content composited in paint order; `target=_top`/`_blank` links in frames
+- non-blocking dynamic `import()`
+- `adoptedStyleSheets`, `:defined`, `slotchange`, shadow trees in DevTools
+- double/triple-click selection, `window.getSelection()`, `<select multiple>`
+- WebSocket back-pressure (`bufferedAmount`)
+- a manual pass with a real IME, the clipboard and mouse selection
 
 **Phase 6 follow-ups (limits listed in §6c):**
 - rotation and skew transforms (rotated quads and text)
@@ -951,9 +995,17 @@ Updated after Phase 6. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a
 - **Scroll offsets.** Hit testing inside scroll containers must use `hit_at_scrolled` / `link_at_scrolled` with the tab's `element_scroll`; the plain `hit_at` ignores scrollers.
 - **Untrusted fonts.** Fonts are decoded in the browser process. `woff2-patched` is pure Rust with checked reads, but a panic there would abort a release build. Consider decoding in the renderer if that becomes a concern.
 
+**Phase 7**
+- **Frame ids are tab ids.** Anything keyed by `TabId` (layouts, scroll, selections, hosts, DevTools logs) also sees frames. Check `frames::is_frame` before treating an id as a browser tab, and route new per-page events through `FrameTree::dispatch` in `app.rs`.
+- **New renderer → browser messages** follow the same rule as before: the broker decides whose origin, storage, socket or canvas it is. Never accept an origin, URL partition or element type from the renderer (see `FromPage::Storage`, `WsOpen`, `Canvas`, `PostMessage`).
+- **Boa's module hook is synchronous.** Don't make `Modules::load_now` return a pending future: Boa's job executor would spin on it.
+- **The clipboard belongs to the UI process.** Renderers can't reach it (sandbox job), and a renderer's `Copy` is only honoured right after the user's Ctrl+C/X.
+- **Canvas bitmaps don't bump `ImageStore::version`** (`insert_quiet`), so animations don't relayout. Anything that affects layout must still use `insert`.
+- **Line endings again.** `cargo fmt` and multi-line `perl` edits can leave files with LF or mixed endings; Git normalizes them, but later CRLF-anchored patterns then miss. Normalize touched files (`sed -i 's/\r$//; s/$/\r/'`) or write patterns with `\r?\n`.
+
 **Profile and persistence**
 - **Profile location.** It defaults to `%LOCALAPPDATA%\Oxide\Profile`. When launched from the Claude desktop app, `%LOCALAPPDATA%` may be virtualised to the app's private copy. Set `OXIDE_PROFILE` to a fixed folder when the session must be shared between launches.
-- **Schema versioning.** `browser.db`, `cookies.db` (v2) and `Cache/http.db` (v2) keep their version in `PRAGMA user_version`, applied by `oxide_net::schema::migrate` from each store's `MIGRATIONS` list (`profile.rs`, `cookies.rs`, `cache.rs`). A step is SQL or Rust (`Migration::Code`).
+- **Schema versioning.** `browser.db`, `cookies.db` (v2), `Cache/http.db` (v2) and `Local Storage.db` (v1) keep their version in `PRAGMA user_version`, applied by `oxide_net::schema::migrate` from each store's `MIGRATIONS` list (`profile.rs`, `cookies.rs`, `cache.rs`, `storage.rs`). A step is SQL or Rust (`Migration::Code`).
   - To change a table, **append** a migration. Never edit one that has shipped.
   - Migration 1 is the pre-versioning schema (`IF NOT EXISTS`), so profiles from before versioning (version 0) upgrade in place.
   - A database newer than the build is refused untouched: the profile and cookie jar fall back to memory and the disk cache is disabled for that run.
