@@ -294,3 +294,11 @@ fn resize_observers_follow_layout() {
     r.set_layout([(g, [0.0, 0.0, 640.0, 40.0])], (1024.0, 768.0));
     assert_eq!(r.eval("seen.length + ':' + (new ResizeObserver(() => {}) instanceof ResizeObserver)").unwrap(), "5:true");
 }
+
+#[test]
+fn window_and_screen_sizes_are_whole_pixels() {
+    // YouTube sends screen.height to its API, which rejects 691.25 with a 400.
+    let mut r = Runtime::new(oxide_html::parse("<body></body>"), Url::parse("https://example.test/").unwrap(), (1106.0, 691.25));
+    let sizes = "[innerWidth, innerHeight, outerHeight, screen.width, screen.height, screen.availHeight, document.documentElement.clientHeight].join()";
+    assert_eq!(r.eval(sizes).unwrap(), "1106,691,691,1106,691,691,691");
+}

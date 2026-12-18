@@ -2893,6 +2893,7 @@
     static get supportedEntryTypes() { return ['mark', 'measure', 'navigation']; }
   }
 
+  const viewportPx = (i) => Math.floor(O.viewport()[i]);
   // ---------------------------------------------------------------- window
   const document = wrap(0);
   Object.assign(global, {
@@ -2915,7 +2916,8 @@
       clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve('') },
       serviceWorker: undefined, mediaDevices: undefined,
     },
-    screen: { get width() { return O.viewport()[0]; }, get height() { return O.viewport()[1]; }, get availWidth() { return O.viewport()[0]; }, get availHeight() { return O.viewport()[1]; }, colorDepth: 24, pixelDepth: 24 },
+    // Whole CSS pixels, like the platform (`long`): servers reject fractional sizes.
+    screen: { get width() { return viewportPx(0); }, get height() { return viewportPx(1); }, get availWidth() { return viewportPx(0); }, get availHeight() { return viewportPx(1); }, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, orientation: { type: "landscape-primary", angle: 0, addEventListener() {}, removeEventListener() {} } },
     devicePixelRatio: 1, isSecureContext: true, origin: '',
     performance,
     crypto: {
@@ -2946,8 +2948,8 @@
     matchMedia(q) { return { matches: O.matchMedia(String(q)), media: String(q), onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} }; },
     getComputedStyle(el) { return new Proxy({}, { get: (_, p) => (p === 'getPropertyValue' ? (k) => (el && el.style ? el.style.getPropertyValue(k) : '') : el && el.style ? el.style[p] : '') }); },
   });
-  Object.defineProperty(global, 'innerWidth', { get: () => O.viewport()[0], configurable: true });
-  Object.defineProperty(global, 'innerHeight', { get: () => O.viewport()[1], configurable: true });
+  Object.defineProperty(global, 'innerWidth', { get: () => viewportPx(0), configurable: true });
+  Object.defineProperty(global, 'innerHeight', { get: () => viewportPx(1), configurable: true });
 
   // ---------------------------------------------------------------- frames
   // Other windows (a parent, child iframes) run in other renderers: all that reaches
@@ -2997,8 +2999,8 @@
   for (const [name, i] of [['scrollX', 0], ['scrollY', 1], ['pageXOffset', 0], ['pageYOffset', 1]]) {
     Object.defineProperty(global, name, { get: () => O.scrollState()[i], configurable: true });
   }
-  Object.defineProperty(global, 'outerWidth', { get: () => O.viewport()[0], configurable: true });
-  Object.defineProperty(global, 'outerHeight', { get: () => O.viewport()[1], configurable: true });
+  Object.defineProperty(global, 'outerWidth', { get: () => viewportPx(0), configurable: true });
+  Object.defineProperty(global, 'outerHeight', { get: () => viewportPx(1), configurable: true });
   Object.defineProperty(global, 'origin', { get: () => location.origin, configurable: true });
   // The global object is a Window (an EventTarget), as polyfills that patch
   // `Window.prototype` expect.
