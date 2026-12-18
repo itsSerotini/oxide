@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean |
-| `cargo test --workspace` | **276 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **281 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 35 (+1 ignored) · html 26 · css 38 · layout 38 · gfx 3 · core 33 + 16 (page thread) · ui 25 · js 55 · oxide (bin) 7 (renderer processes) |
+| Tests per crate | net 35 (+1 ignored) · html 26 · css 38 · layout 39 · gfx 3 · core 33 + 17 (page thread) · ui 25 · js 58 · oxide (bin) 7 (renderer processes) |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -699,7 +699,7 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
   - Caret placement by click position is missing: a click puts the caret at the end.
 - **Unimplemented APIs:** geometry (`getBoundingClientRect`, `offset*`, `scroll*` return 0); no `document.write`, custom elements, Shadow DOM, iframes or WebSockets; canvas 2D is a no-op stub; `fetch` bodies are delivered as text.
 - **Script support:** ES modules are skipped; `async`/`defer` run in document order.
-- **Not loaded or re-evaluated:** images added by scripts; media queries on resize. `HostMsg::Resize` exists, but the UI doesn't send it yet.
+- **Not re-evaluated:** media queries on resize. (Images added by scripts load since Phase 8; see §6e.) `HostMsg::Resize` exists, but the UI doesn't send it yet.
 - **Timers:** background-tab timers aren't throttled.
 - **Process model:** scripts share the browser process, with no sandbox or IPC. The per-tab thread with message-passing is the seam for Phase 5 renderer processes.
 - **Off-thread layout:** still pending (first layout of a large page is ~90 ms on the UI thread).
@@ -877,7 +877,7 @@ Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the 
 - **Google homepage:** renders fully. Google serves Oxide its basic-HTML variant.
 - **Google search:** the JS check page runs to the end (sets `SG_SS`, reloads), then Google answers **429 with its `/sorry` reCAPTCHA page**. The widget renders in its iframe, but its script needs **Web Workers** (not built), so it can't be solved yet. Per §8.2, nothing here disguises Oxide or works around the check.
 - **YouTube home:** the Polymer app boots under ShadyDOM. The masthead renders (logo, icons, search box, Sign in) and the feed shows the "Try searching to get started" nudge, which is what a signed-out visitor without history gets in Chrome too. The mini-guide is built but its entries don't paint.
-- **YouTube results** (`/results?search_query=…`): the results show (20 `ytd-video-renderer`s: titles, badges, summary card, Shorts shelf) since `document.all` became a real `[[IsHTMLDDA]]` object; YouTube's binding sanitizer compares values with it. Thumbnails and channel/view-count lines are still missing.
+- **YouTube results** (`/results?search_query=…`): the results show (20 `ytd-video-renderer`s: titles, badges, summary card, Shorts shelf) since `document.all` became a real `[[IsHTMLDDA]]` object; YouTube's binding sanitizer compares values with it. Thumbnails load as they near the viewport (image loading, IntersectionObserver and template-document fixes below); the channel name and view-count lines are laid out but don't paint.
 - **YouTube load time:** ~20 s unresponsive while Boa parses (8.4 s) and compiles (9.2 s) the 9.8 MB `m=late,app` bundle.
 
 **Robustness**
@@ -895,6 +895,10 @@ Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the 
   - `CSS.supports` (native `cssSupports` → `oxide_css::supports`, which answers for what the cascade applies, with not/and/or/selector() conditions), `CSS.escape`.
   - Window and screen sizes are whole pixels (YouTube's API rejects 691.25).
   - `document.all` is a real `HTMLAllCollection` with `[[IsHTMLDDA]]` (native `allCollection`, from Boa's Annex B support): typeof "undefined", falsy, `== null`, but not `=== undefined`. YouTube's binding sanitizer relies on that last part; without it the search results were bound `hidden`. `item`/`namedItem`/`length` work, indexing doesn't.
+  - A node's `ownerDocument` is its tree's document: the page, the inert template contents owner document (anything under a template's contents), or a `createHTMLDocument`/`DOMParser` document (`nodeDocument` in the prelude). Only the page upgrades custom elements on `createElement`; Polymer builds `<dom-repeat>`s in template contents and copies binding text onto them.
+  - `IntersectionObserverEntry` exists with its members on the prototype (YouTube's W3C polyfill replaces the native observer otherwise), and `rootMargin` takes 1–4 px/% values.
+- **Image loading** (`FromPage::LoadImage` → broker → `HostMsg::ImageLoaded`): an `<img>` asks for the URL it shows whenever it changes (src/srcset set, or created with one by the parser, `innerHTML` or a clone; not in template contents). The broker answers from `page.images` (which now records failures), waits for the page loader's own images, or fetches and decodes with `image::fetch_image`, repaints, and replies. The page fires `load`/`error` and sets `naturalWidth`/`naturalHeight`, `complete`, `currentSrc`, `decode()`. Each published snapshot's images (CSS backgrounds too) are fetched if nobody has; at most `MAX_PAGE_IMAGES` (2,000) per page.
+- **Geometry for hidden boxes:** `DisplayList::boxes` holds element boxes that can't be hit (`visibility: hidden`, empty); `element_boxes` uses them for elements with no hit region, so scripts can measure and observe them. An atomic inline's percentage height resolves against its block container's definite height.
 - **ResizeObserver:** driven by layout geometry (`__oxide_geometry` → `recheckResizes`). A target is reported when observation starts, at 0×0 if it hasn't been laid out yet, and then on every border-box change. This differs from Chrome on purpose: layout here is asynchronous, and YouTube's grid ignores the first callback, so it must see the real size as a change.
 - **Unhandled rejections:** Boa's host hook (`Hooks` in `lib.rs`) records rejected promises with no handler. At the end of each microtask checkpoint they fire `unhandledrejection` and, unless that is cancelled, log `Uncaught (in promise) …`. Promises Oxide inspects itself are marked handled (`modules::mark_handled`).
 - **Engine limits:** Boa's value stack is raised to `VALUE_STACK_LIMIT` (1 Mi values); its default (10,240) killed Google's check in the app.
@@ -911,7 +915,7 @@ Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the 
 - `--settle <ms>` and `--timeout <s>` set how long it waits.
 
 **Phase 8 limits** (NEXT_STEPS has the full list and the order):
-- YouTube search results have no thumbnails or channel/view-count lines.
+- YouTube search results: the channel name and view-count lines don't paint.
 - Mini-guide entries don't paint.
 - No Web Workers.
 - No CSS transition or animation events.
@@ -996,7 +1000,7 @@ Updated after Phase 6. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a
 
 ### 8.1 Next steps
 
-Phase 8 is in progress (§6e). Its open blockers, in order, are in NEXT_STEPS "Phase 8": YouTube search thumbnails and metadata, Boa's parse/compile time for big bundles, Web Workers (needed to solve Google's reCAPTCHA), CSS transition events, and the mini-guide paint. After that comes **Milestone 4: performance** in [`NEXT_STEPS.md`](NEXT_STEPS.md): incremental restyle after DOM mutations (plus a Bloom filter), faster large stylesheets, a compositor with damage tracking and retained layers, and benchmarks.
+Phase 8 is in progress (§6e). Its open blockers, in order, are in NEXT_STEPS "Phase 8": the YouTube results byline paint, Boa's parse/compile time for big bundles, Web Workers (needed to solve Google's reCAPTCHA), CSS transition events, and the mini-guide paint. After that comes **Milestone 4: performance** in [`NEXT_STEPS.md`](NEXT_STEPS.md): incremental restyle after DOM mutations (plus a Bloom filter), faster large stylesheets, a compositor with damage tracking and retained layers, and benchmarks.
 
 **Phase 7 follow-ups (limits listed in §6d):**
 - canvas `drawImage` of `<img>`/`<video>`, shadows, patterns, text shaping and font fallback
