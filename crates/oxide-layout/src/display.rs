@@ -351,6 +351,9 @@ pub struct DisplayList {
     pub links: Vec<(Rect, NodeId)>,
     /// Element regions in paint order, for hit testing (later entries are on top).
     pub hits: Vec<(Rect, NodeId)>,
+    /// Element boxes that can't be hit (`visibility: hidden`, or empty) but still have
+    /// geometry: pages measure them and observe them entering the viewport.
+    pub boxes: Vec<(Rect, NodeId)>,
     /// The scroll container each link and hit region is inside (parallel to `links` and
     /// `hits`), if any.
     pub link_scrollers: Vec<Option<usize>>,
@@ -384,10 +387,13 @@ impl Scroller {
 
 impl DisplayList {
     /// Each element's border box in page coordinates: the union of its hit regions (an
-    /// inline split over lines has several). What scripts see as an element's geometry.
+    /// inline split over lines has several), or for elements that can't be hit
+    /// (`visibility: hidden`, empty) their boxes. What scripts see as an element's geometry.
     pub fn element_boxes(&self) -> Vec<(NodeId, [f32; 4])> {
         let mut boxes: std::collections::HashMap<NodeId, [f32; 4]> = std::collections::HashMap::new();
-        for (r, n) in &self.hits {
+        let hit: std::collections::HashSet<NodeId> = self.hits.iter().map(|(_, n)| *n).collect();
+        let unhit = self.boxes.iter().filter(|(_, n)| !hit.contains(n));
+        for (r, n) in self.hits.iter().chain(unhit) {
             boxes
                 .entry(*n)
                 .and_modify(|b| {
@@ -492,6 +498,9 @@ fn fade(c: Rgba, opacity: f32) -> Rgba {
 
 /// A positioned fragment painted after its stacking context: its parent origin, opacity,
 /// and the transforms of the ancestors it escapes (outermost first).
+/// Positions in the output lists: items, hits, links, boxes.
+type Mark = (usize, usize, usize, usize);
+
 type Deferred<'f> = (&'f Fragment, (f32, f32), f32, Vec<Xf>);
 
 struct Flattener {
@@ -513,12 +522,12 @@ impl Flattener {
         self.out.link_scrollers.push(self.scroll_stack.last().copied());
     }
 
-    fn mark(&self) -> (usize, usize, usize) {
-        (self.out.items.len(), self.out.hits.len(), self.out.links.len())
+    fn mark(&self) -> Mark {
+        (self.out.items.len(), self.out.hits.len(), self.out.links.len(), self.out.boxes.len())
     }
 
     /// Applies `xf` to everything painted since `from`.
-    fn transform_since(&mut self, from: (usize, usize, usize), xf: &Xf) {
+    fn transform_since(&mut self, from: Mark, xf: &Xf) {
         for it in &mut self.out.items[from.0..] {
             xf.item(it);
         }
@@ -526,6 +535,9 @@ impl Flattener {
             *r = xf.rect(*r);
         }
         for (r, _) in &mut self.out.links[from.2..] {
+            *r = xf.rect(*r);
+        }
+        for (r, _) in &mut self.out.boxes[from.3..] {
             *r = xf.rect(*r);
         }
     }
@@ -539,7 +551,7 @@ impl Flattener {
         opacity: f32,
         chain: &[Xf],
         deferred: &mut Vec<Deferred<'f>>,
-        content: Option<&mut (usize, usize, usize)>,
+        content: Option<&mut Mark>,
     ) {
         let x = origin.0 + f.rect.x + f.rel.0;
         let y = origin.1 + f.rect.y + f.rel.1;
@@ -587,12 +599,12 @@ impl Flattener {
         {
             self.link(r, link);
         }
-        if let Some(n) = f.node
-            && f.visible
-            && r.w > 0.0
-            && r.h > 0.0
-        {
-            self.hit(r, n);
+        if let Some(n) = f.node {
+            if f.visible && r.w > 0.0 && r.h > 0.0 {
+                self.hit(r, n);
+            } else {
+                self.out.boxes.push((r, n));
+            }
         }
         let clipped = f.clip.map(|c| c.translate(x, y));
         // `overflow: auto | scroll` clips become scroll containers.
@@ -717,7 +729,7 @@ impl Flattener {
     /// Paints the positioned descendants of a box (each one stacks its own): those with a
     /// negative z-index under the box's content (`content`, from [`Flattener::paint`]),
     /// the rest above it; each group by z-index, then in tree order.
-    fn paint_positioned(&mut self, list: Vec<Deferred<'_>>, content: (usize, usize, usize)) {
+    fn paint_positioned(&mut self, list: Vec<Deferred<'_>>, content: Mark) {
         let (mut below, mut above): (Vec<_>, Vec<_>) = list.into_iter().partition(|(f, ..)| f.z < 0);
         below.sort_by_key(|(f, ..)| f.z);
         above.sort_by_key(|(f, ..)| f.z);
@@ -749,7 +761,7 @@ impl Flattener {
 
     /// Moves everything painted since `from` back to `to` (an earlier mark), keeping
     /// hit and link regions in paint order with it.
-    fn move_since(&mut self, from: (usize, usize, usize), to: (usize, usize, usize)) {
+    fn move_since(&mut self, from: Mark, to: Mark) {
         fn rotate<T>(v: &mut [T], from: usize, to: usize) {
             if to < from {
                 let n = v.len() - from;
@@ -761,13 +773,14 @@ impl Flattener {
         rotate(&mut self.out.hit_scrollers, from.1, to.1);
         rotate(&mut self.out.links, from.2, to.2);
         rotate(&mut self.out.link_scrollers, from.2, to.2);
+        rotate(&mut self.out.boxes, from.3, to.3);
     }
 }
 
 pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba>) -> DisplayList {
     let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() }, scroll_stack: Vec::new() };
     let mut deferred = Vec::new();
-    let mut content = (0, 0, 0);
+    let mut content = (0, 0, 0, 0);
     fl.paint(root, (0.0, 0.0), 1.0, &[], &mut deferred, Some(&mut content));
     fl.paint_positioned(deferred, content);
     // The scrollable height covers overflowing content (e.g. `html { height: 100% }`).

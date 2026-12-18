@@ -542,7 +542,7 @@ impl<'t> Ctx<'t, '_> {
                 h
             }
             BoxKind::Inline(items) => {
-                let (h, base) = self.inline(b, items, content_w, bfc, content_origin, off, &mut frag);
+                let (h, base) = self.inline(b, items, content_w, spec_h, bfc, content_origin, off, &mut frag);
                 frag.baseline = base;
                 h
             }
@@ -1058,6 +1058,7 @@ impl<'t> Ctx<'t, '_> {
         b: &'t LayoutBox,
         items: &'t [InlineItem],
         content_w: f32,
+        content_h: Option<f32>,
         bfc: &mut Bfc,
         origin: (f32, f32),
         off: (f32, f32),
@@ -1121,7 +1122,8 @@ impl<'t> Ctx<'t, '_> {
                             let mg = margins(&ab.style, content_w);
                             let aw = self.shrink_to_fit(ab, (content_w - mg.l - mg.r).max(0.0), content_w);
                             let aw = if matches!(ab.kind, BoxKind::Replaced(_)) && ab.style.width.is_auto() { None } else { Some(aw) };
-                            let f = self.block(ab, content_w, None, &mut Bfc::default(), (0.0, 0.0), aw, false);
+                            // The block container is the containing block: percentages resolve against it.
+                            let f = self.block(ab, content_w, content_h, &mut Bfc::default(), (0.0, 0.0), aw, false);
                             (f, mg)
                         });
                         let (f, mg) = &atomics[&idx];
@@ -2117,6 +2119,26 @@ mod tests {
         let by_id =
             |id: &str| doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id)));
         assert_eq!(d.hit_at(content.x + 100.0, content.y + 20.0), by_id("content"));
+    }
+
+    #[test]
+    fn hidden_inline_block_images_fill_their_container_and_have_geometry() {
+        // YouTube's search thumbnails: an <img> without a src yet, `inline-block`,
+        // `visibility: hidden` until it loads, 100% of a positioned box. It loads when an
+        // IntersectionObserver sees it, so it needs its size and a box in the geometry.
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div style='position:relative;width:500px;height:280px'>\
+             <a style='display:block;position:absolute;top:0;right:0;bottom:0;left:0;height:100%'><span>\
+             <img id=i style='display:inline-block;visibility:hidden;width:100%;height:100%;min-width:1px;min-height:1px'>\
+             </span></a></div></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 800.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let img = doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some("i")));
+        let img = img.unwrap();
+        assert_eq!(d.hit_at(10.0, 10.0).filter(|&n| n == img), None, "hidden boxes aren't hit");
+        let geometry = d.element_boxes().into_iter().find(|(n, _)| *n == img).map(|(_, b)| b);
+        assert_eq!(geometry.map(|b| (b[2], b[3])), Some((500.0, 280.0)));
     }
 
     fn boxes_by_id(doc: &oxide_html::Document, d: &DisplayList) -> HashMap<String, Rect> {
