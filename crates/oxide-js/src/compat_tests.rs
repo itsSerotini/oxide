@@ -468,3 +468,22 @@ fn images_load_and_report_their_size() {
     assert_eq!(urls(&mut r), ["https://example.test/c.png"]);
     assert_eq!(r.eval("p.complete + ':' + p.naturalWidth + ':' + JSON.stringify(p.currentSrc)").unwrap(), "true:0:\"\"");
 }
+
+#[test]
+fn a_function_with_many_vars_loads_in_linear_time() {
+    // Bundlers wrap a whole app in one function: YouTube's 9.8 MB bundle has thousands of
+    // `var`s in one scope. Boa's scopes scanned their bindings for every lookup, so this
+    // took ~15 s (quadratic) before the patch in vendor/boa_ast; now well under 1 s.
+    let n = 30_000;
+    let mut src = String::from("(function (_) {");
+    for i in 0..n {
+        src.push_str(&format!("var v{i} = function (f) {{ return v{} + _.x; }};\n", (i * 7) % n));
+    }
+    src.push_str("window.loaded = typeof v29999; })({ x: 1 });");
+    let mut r = rt("<body></body>");
+    let t = std::time::Instant::now();
+    run(&mut r, &src);
+    let took = t.elapsed();
+    assert_eq!(r.eval("loaded").unwrap(), "function");
+    assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+}

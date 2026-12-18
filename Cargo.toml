@@ -1,5 +1,8 @@
 [workspace]
 resolver = "3"
+# Patched dependencies (see vendor/README.md), built as dependencies: our lints and
+# formatting don't apply to them.
+exclude = ["vendor"]
 members = [
     "crates/oxide",
     "crates/oxide-core",
@@ -121,3 +124,9 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
+
+# Boa's scopes looked names up with linear scans, so a function with thousands of `var`s
+# (every big bundle: YouTube's is one 9.8 MB function) parsed and compiled in quadratic
+# time. vendor/README.md has the patch and when to drop it.
+[patch.crates-io]
+boa_ast = { path = "vendor/boa_ast" }
