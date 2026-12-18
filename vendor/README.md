@@ -25,3 +25,19 @@ declaration instantiation (`bytecompiler/declarations.rs`) checks names with
 To update Boa: if the new `boa_ast` still scans in `Scope`, copy its crates.io source
 here and reapply the change; otherwise delete this directory and the
 `[patch.crates-io]` entry.
+
+## `boa_gc` 0.22.0
+
+The crates.io source of `boa_gc` 0.22.0 (license: Unlicense OR MIT) with one change, in
+`src/lib.rs`, marked "Oxide patch": `GcConfig::used_space_percentage` is 50 instead of 70.
+
+After each collection the next one is due when the heap reaches live / percentage: at
+70 that's ~1.43× the live data, so a big app re-marks its whole heap every time it
+allocates another 43% of it. YouTube's renderer spent ~27% of its busy time in
+`Collector::collect`. At 50 (2× live) that halved to ~13%, total CPU for a headless
+YouTube load fell from 35.7 s to 28.5 s, and peak memory rose 20 MB (1,149 → 1,169 MB).
+33 (3×) saved nothing more and used ~90 MB more.
+
+Upstream has no way to configure this ("TODO: Add a configure later" in `GcConfig`).
+To update Boa: if `GcConfig` is configurable, set it from `oxide-js` and delete this
+copy; otherwise copy the new source here and reapply the change.

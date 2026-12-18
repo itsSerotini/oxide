@@ -127,6 +127,8 @@ debug = "line-tables-only"
 
 # Boa's scopes looked names up with linear scans, so a function with thousands of `var`s
 # (every big bundle: YouTube's is one 9.8 MB function) parsed and compiled in quadratic
-# time. vendor/README.md has the patch and when to drop it.
+# time; and boa_gc collected again at 1.43x the live heap, so big apps spent a quarter
+# of their time marking. vendor/README.md has the patches and when to drop them.
 [patch.crates-io]
 boa_ast = { path = "vendor/boa_ast" }
+boa_gc = { path = "vendor/boa_gc" }
