@@ -76,6 +76,12 @@ pub enum HostMsg {
     ScriptLoaded(NodeId, String, Result<String, String>),
     /// The answer to [`FromPage::LoadModule`]: a module's URL and source.
     ModuleLoaded(String, Result<String, String>),
+    /// What became of an image a page shows (the answer to [`FromPage::LoadImage`], also
+    /// sent for images the page didn't ask about): its intrinsic size, `None` if it failed.
+    ImageLoaded {
+        url: String,
+        size: Option<(f32, f32)>,
+    },
     /// Liveness probe from the broker's watchdog. The page loop answers with
     /// [`FromPage::Pong`] between tasks, so a script stuck in a loop never answers.
     Ping(u64),
@@ -179,6 +185,8 @@ pub enum FromPage {
     },
     /// A module `import()` needs now: the renderer blocks until [`ToPage::Module`].
     LoadModuleSync(Url),
+    /// An `<img>` shows this URL: fetch it and answer with [`HostMsg::ImageLoaded`].
+    LoadImage(String),
     /// `document.cookie` read: the browser answers with [`ToPage::Cookie`].
     GetCookie(Url),
     SetCookie(Url, String),

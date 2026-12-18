@@ -224,6 +224,7 @@ pub fn spawn(
             (sender, Some(child))
         }
     };
+    let page_for_images = page.clone();
     let broker = Broker {
         tab,
         nav,
@@ -243,6 +244,9 @@ pub fn spawn(
         storage_id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
         sockets: Default::default(),
         svgs: Default::default(),
+        initial_images: crate::image::image_urls(&page_for_images).into_iter().map(String::from).collect(),
+        images_requested: Default::default(),
+        images_awaited: Default::default(),
     };
     if let Some(key) = storage_key {
         let tx = broker.to_page.clone();
@@ -344,7 +348,16 @@ struct Broker {
     sockets: std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<oxide_net::websocket::Outgoing>>,
     /// What each inline <svg> was last rasterised from.
     svgs: crate::svg::SvgCache,
+    /// Images the page loader fetches for the page as loaded.
+    initial_images: std::collections::HashSet<String>,
+    /// Images this broker fetches (scripts added them, or later snapshots show them).
+    images_requested: std::collections::HashSet<String>,
+    /// Images the page asked about that the page loader hasn't settled yet.
+    images_awaited: std::collections::HashSet<String>,
 }
+
+/// Images one page may have the browser fetch (beyond those it loaded with).
+const MAX_PAGE_IMAGES: usize = 2000;
 
 static NEXT_STORAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -377,6 +390,7 @@ impl Broker {
             {
                 return;
             }
+            self.settle_awaited_images();
             match self.watchdog.tick(Instant::now()) {
                 WatchAction::None => {}
                 WatchAction::Ping(seq) => {
@@ -393,6 +407,74 @@ impl Broker {
                 }
             }
         }
+    }
+
+    /// The page shows image `url` (untrusted: any string). Answers at once if the image
+    /// is settled, waits for the page loader if it's fetching it, else fetches it.
+    fn load_image(&mut self, url: String) {
+        let parsed = Url::parse(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "data"));
+        let Some(u) = parsed else {
+            self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size: None }));
+            return;
+        };
+        if let Some(size) = self.page.images.outcome(u.as_str()) {
+            self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size }));
+        } else if self.initial_images.contains(u.as_str()) {
+            // Answered when the page loader settles it (`settle_awaited_images`).
+            if self.images_awaited.len() < MAX_PAGE_IMAGES {
+                self.images_awaited.insert(url);
+            }
+        } else {
+            // An image already being fetched answers when it lands.
+            self.fetch_image(u);
+        }
+    }
+
+    /// Answers the page about images the page loader has settled since.
+    fn settle_awaited_images(&mut self) {
+        if self.images_awaited.is_empty() {
+            return;
+        }
+        let images = self.page.images.clone();
+        let mut settled = Vec::new();
+        self.images_awaited.retain(|url| match images.outcome(url) {
+            Some(size) => {
+                settled.push(HostMsg::ImageLoaded { url: url.clone(), size });
+                false
+            }
+            None => true,
+        });
+        for m in settled {
+            self.to_page.send(ToPage::Host(m));
+        }
+    }
+
+    /// Fetches images a snapshot shows that nobody has fetched (CSS backgrounds and
+    /// `<img>`s scripts added).
+    fn fetch_new_images(&mut self, snapshot: &Page) {
+        for u in crate::image::image_urls(snapshot) {
+            if !self.initial_images.contains(u.as_str()) && snapshot.images.outcome(u.as_str()).is_none() {
+                self.fetch_image(u);
+            }
+        }
+    }
+
+    /// Fetches and decodes an image into the page's store (once), then repaints and
+    /// tells the page what became of it.
+    fn fetch_image(&mut self, url: Url) {
+        if self.images_requested.len() >= MAX_PAGE_IMAGES || !self.images_requested.insert(url.to_string()) {
+            return;
+        }
+        let (net, top, images) = (self.net.clone(), self.page.top.clone(), self.page.images.clone());
+        let (events, wake, to_page, tab, nav) = (self.events.clone(), self.wake.clone(), self.to_page.clone(), self.tab, self.nav);
+        self.rt.spawn(async move {
+            let size = crate::image::fetch_image(&net, &url, &top, &images).await;
+            if size.is_some() {
+                let _ = events.send(LoadEvent::ImagesUpdated { tab, nav });
+                wake();
+            }
+            to_page.send(ToPage::Host(HostMsg::ImageLoaded { url: url.into(), size }));
+        });
     }
 
     fn report_unresponsive(&self, unresponsive: bool) {
@@ -575,6 +657,7 @@ impl Broker {
                     tx.send(ToPage::Host(HostMsg::ModuleLoaded(url, r)));
                 });
             }
+            FromPage::LoadImage(url) => self.load_image(url),
             FromPage::LoadModuleSync(url) => {
                 let (net, tx, page, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone(), self.page.top.clone());
                 self.rt.spawn(async move {
@@ -781,6 +864,7 @@ impl Broker {
         });
         self.page = snapshot.clone();
         let svgs = crate::svg::rasterize_inline(&snapshot.document, &snapshot.styles, &snapshot.images, &mut self.svgs);
+        self.fetch_new_images(&snapshot);
         if !visible {
             if svgs {
                 let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });

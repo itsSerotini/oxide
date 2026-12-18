@@ -538,3 +538,27 @@ fn a_canvas_created_and_drawn_by_a_script_reaches_the_browser() {
     });
     assert_eq!((img.raster_width, img.raster_height), (8, 4));
 }
+
+#[test]
+fn images_a_script_adds_are_fetched_and_report_load_and_error() {
+    // Scripts' images used to never load: no pixels, no `load` (YouTube's thumbnails stay
+    // hidden until theirs fires) and `naturalWidth` 0.
+    let (mut loader, _tab, _page) = load(
+        "<body><script>
+           const seen = [];
+           const done = () => { if (seen.length === 2) document.title = seen.sort().join(' '); };
+           const ok = document.createElement('img');
+           ok.onload = () => { seen.push('load:' + ok.naturalWidth + 'x' + ok.naturalHeight); done(); };
+           ok.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+           document.body.append(ok);
+           const bad = new Image();
+           bad.onerror = () => { seen.push('error'); done(); };
+           bad.src = 'data:image/png;base64,AAAA';
+         </script>",
+    );
+    let title = wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. } => page.title.clone().filter(|t| !t.is_empty()),
+        _ => None,
+    });
+    assert_eq!(title, "error load:1x1");
+}

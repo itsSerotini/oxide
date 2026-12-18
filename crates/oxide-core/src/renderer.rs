@@ -170,6 +170,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
         HostMsg::ModuleLoaded(url, r) => rt.module_loaded(&url, r),
+        HostMsg::ImageLoaded { url, size } => rt.image_loaded(&url, size),
         HostMsg::Message { data, origin, source } => rt.deliver_message(&data, &origin, source.filter(known)),
         HostMsg::FrameLoaded(node) => {
             if known(&node) {
@@ -199,6 +200,7 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
             }
             HostRequest::LoadScript { node, url } => FromPage::LoadScript { node, url },
             HostRequest::LoadModule { url } => FromPage::LoadModule { url },
+            HostRequest::LoadImage { url } => FromPage::LoadImage(url),
             HostRequest::Copy(text) => FromPage::Copy(text),
             HostRequest::OpenSelect(node) => FromPage::OpenSelect(node),
             HostRequest::Storage { key, value } => FromPage::Storage { key, value },

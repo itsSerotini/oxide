@@ -1061,13 +1061,75 @@
       function () { const r = O.rect(this.__id); if (r) return Math.round(r[k === 'width' ? 2 : 3]); const v = parseInt(O.getAttr(this.__id, k), 10); return v >= 0 ? v : 0; },
       function (v) { O.setAttr(this.__id, k, String(Math.max(0, Math.trunc(Number(v)) || 0))); }));
   }
+  // Image loading. The browser fetches and decodes images; an <img> asks for the URL it
+  // shows when that changes (its src or srcset is set, or it's created with one by the
+  // parser, innerHTML or a clone) and gets `load` or `error` when the answer comes.
+  // Elements in documents without a browsing context (template contents) load nothing.
+  const imageResults = new Map(); // url -> [width, height] | null (failed)
+  const imageWaiting = new Map(); // url -> Set(img)
+  const imageRequested = new Set();
+  const imgStates = new WeakMap(); // img -> { url, done, waiters }
+  function imgSourceUrl(img) {
+    let s = (O.getAttr(img.__id, 'src') || '').trim();
+    if (!s) s = ((O.getAttr(img.__id, 'srcset') || '').split(',')[0] || '').trim().split(/\s+/)[0] || '';
+    if (!s) return null;
+    try { return new URL(s, document.baseURI).href; } catch (_) { return null; }
+  }
+  function settleImage(img, url) {
+    const st = imgStates.get(img);
+    if (!st || st.url !== url || st.done) return;
+    st.done = true;
+    const ok = imageResults.get(url) !== null;
+    for (const w of st.waiters.splice(0)) w(ok);
+    dispatch(img, trusted(new Event(ok ? 'load' : 'error')));
+  }
+  function updateImage(img) {
+    const url = imgSourceUrl(img);
+    const prev = imgStates.get(img);
+    if (prev && prev.url === url) return;
+    if (prev && prev.url) { const w = imageWaiting.get(prev.url); if (w) w.delete(img); }
+    const st = { url, done: !url, waiters: prev ? prev.waiters : [] };
+    imgStates.set(img, st);
+    if (!url) { for (const w of st.waiters.splice(0)) w(false); return; }
+    if (nodeDocument(img.__id) !== document) return;
+    if (imageResults.has(url)) { setTimeout(() => settleImage(img, url), 0); return; }
+    let w = imageWaiting.get(url);
+    if (!w) imageWaiting.set(url, (w = new Set()));
+    w.add(img);
+    if (!imageRequested.has(url)) { imageRequested.add(url); O.loadImage(url); }
+  }
+  const updateImagesIn = (root) => {
+    if (root === null || root === undefined || nodeDocument(root) !== document) return;
+    if (O.nodeName(root) === 'IMG') updateImage(wrap(root));
+    for (const id of O.elementsNamed('img', root)) updateImage(wrap(id));
+  };
+  global.__oxide_imageLoaded = (url, ok, w, h) => {
+    imageResults.set(url, ok ? [w, h] : null);
+    const waiting = imageWaiting.get(url);
+    imageWaiting.delete(url);
+    if (waiting) for (const img of waiting) settleImage(img, url);
+  };
+  {
+    const setAttr = O.setAttr, removeAttr = O.removeAttr, setInnerHTML = O.setInnerHTML, cloneNode = O.cloneNode;
+    const isSource = (id, name) => { const n = String(name).toLowerCase(); return (n === 'src' || n === 'srcset') && O.nodeName(id) === 'IMG'; };
+    O.setAttr = function (id, name, value) { const r = setAttr.call(O, id, name, value); if (isSource(id, name)) updateImage(wrap(id)); return r; };
+    O.removeAttr = function (id, name) { const r = removeAttr.call(O, id, name); if (isSource(id, name)) updateImage(wrap(id)); return r; };
+    O.setInnerHTML = function (id, html) { const r = setInnerHTML.call(O, id, html); updateImagesIn(id); return r; };
+    O.cloneNode = function (id, deep) { const c = cloneNode.call(O, id, deep); if (deep) updateImagesIn(c); else if (O.nodeName(c) === 'IMG') updateImage(wrap(c)); return c; };
+  }
+  const imageResult = (img) => { const st = imgStates.get(img); return st && st.done && st.url ? imageResults.get(st.url) : undefined; };
   Object.defineProperties(H.HTMLImageElement.prototype, {
-    complete: accessor(() => true),
-    currentSrc: accessor(function () { return this.src; }),
-    naturalWidth: accessor(() => 0),
-    naturalHeight: accessor(() => 0),
+    complete: accessor(function () { const st = imgStates.get(this); return !st || st.done; }),
+    currentSrc: accessor(function () { const st = imgStates.get(this); return (st && st.url) || ''; }),
+    naturalWidth: accessor(function () { const r = imageResult(this); return r ? r[0] : 0; }),
+    naturalHeight: accessor(function () { const r = imageResult(this); return r ? r[1] : 0; }),
   });
-  H.HTMLImageElement.prototype.decode = function () { return Promise.resolve(); };
+  H.HTMLImageElement.prototype.decode = function () {
+    const st = imgStates.get(this);
+    const settled = (ok) => (ok ? Promise.resolve() : Promise.reject(new DOMException('The source image cannot be decoded.', 'EncodingError')));
+    if (!st || st.done) return settled(!!imageResult(this));
+    return new Promise((resolve, reject) => st.waiters.push((ok) => (ok ? resolve() : reject(new DOMException('The source image cannot be decoded.', 'EncodingError')))));
+  };
   // Media elements: there's no media pipeline, so they never play.
   Object.defineProperties(H.HTMLMediaElement.prototype, {
     paused: accessor(() => true),
@@ -3479,6 +3541,8 @@
     if (!ev.defaultPrevented) O.log('error', 'Uncaught (in promise) ' + fmt(reason) + (reason && reason.stack ? '\n' + reason.stack : ''));
   };
   global.__oxide_resize = () => dispatch(global, new Event('resize'));
+  // Images the parser created load like any other.
+  updateImagesIn(0);
   global.__oxide_geometry = () => { recheckIntersections(); recheckResizes(); };
   global.__oxide_scrolled = () => { dispatch(document, new Event('scroll')); dispatch(global, new Event('scroll')); recheckIntersections(); };
   global.__oxide_fetchDone = (id, ok, status, statusText, url, body, headers) => {

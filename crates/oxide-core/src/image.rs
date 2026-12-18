@@ -53,12 +53,34 @@ pub struct DecodedImage {
 #[derive(Debug, Default)]
 pub struct ImageStore {
     map: Mutex<HashMap<String, Arc<DecodedImage>>>,
+    /// URLs that couldn't be fetched or decoded (pages get an `error` event for them).
+    failed: Mutex<std::collections::HashSet<String>>,
     version: AtomicU64,
 }
 
 impl ImageStore {
     pub fn get(&self, url: &str) -> Option<Arc<DecodedImage>> {
         self.map.lock().ok()?.get(url).cloned()
+    }
+
+    pub fn mark_failed(&self, url: String) {
+        if let Ok(mut f) = self.failed.lock() {
+            f.insert(url);
+        }
+    }
+
+    pub fn has_failed(&self, url: &str) -> bool {
+        self.failed.lock().is_ok_and(|f| f.contains(url))
+    }
+
+    /// What became of `url`: `Some(Some(size))` loaded (intrinsic CSS px), `Some(None)`
+    /// failed, `None` not settled yet.
+    pub fn outcome(&self, url: &str) -> Option<Option<(f32, f32)>> {
+        match self.get(url) {
+            Some(img) => Some(Some((img.width, img.height))),
+            None if self.has_failed(url) => Some(None),
+            None => None,
+        }
     }
 
     pub fn insert(&self, url: String, img: Arc<DecodedImage>) {
@@ -236,6 +258,47 @@ pub fn image_urls(page: &Page) -> Vec<Url> {
     out
 }
 
+/// Fetches and decodes one image into `images`, or records that it failed. Returns its
+/// intrinsic size (CSS px), `None` if it failed.
+pub async fn fetch_image(net: &NetClient, url: &Url, top: &Url, images: &ImageStore) -> Option<(f32, f32)> {
+    let key = url.to_string();
+    let fetched = if url.scheme() == "data" {
+        data_url(url.as_str()).map(|(b, m)| (b, Some(m)))
+    } else {
+        let req = Request::subresource(url.clone(), Destination::Image, top);
+        match net.fetch(req, &|_, _| {}).await {
+            Ok(r) if r.status.is_success() => Some((r.body.to_vec(), r.content_type().map(str::to_string))),
+            Ok(r) => {
+                tracing::debug!(%url, status = %r.status, "image HTTP error");
+                None
+            }
+            Err(e) => {
+                tracing::debug!(%url, error = %e, "image failed");
+                None
+            }
+        }
+    };
+    let decoded = match fetched {
+        Some((bytes, ct)) => {
+            let k = key.clone();
+            tokio::task::spawn_blocking(move || decode(&bytes, ct.as_deref(), &k)).await.ok().flatten()
+        }
+        None => None,
+    };
+    match decoded {
+        Some(img) => {
+            let size = (img.width, img.height);
+            images.insert(key, Arc::new(img));
+            Some(size)
+        }
+        None => {
+            tracing::debug!(url = %key, "image not loaded");
+            images.mark_failed(key);
+            None
+        }
+    }
+}
+
 /// Fetches and decodes the page's images, publishing each into `page.images`.
 /// `on_update` is called after each image lands.
 pub async fn load_images(net: &NetClient, page: Arc<Page>, on_update: Arc<dyn Fn() + Send + Sync>) {
@@ -252,34 +315,8 @@ pub async fn load_images(net: &NetClient, page: Arc<Page>, on_update: Arc<dyn Fn
         let on_update = on_update.clone();
         set.spawn(async move {
             let Ok(_permit) = permits.acquire().await else { return };
-            let key = url.to_string();
-            let (bytes, ct) = if url.scheme() == "data" {
-                match data_url(url.as_str()) {
-                    Some((b, m)) => (b, Some(m)),
-                    None => return,
-                }
-            } else {
-                let req = Request::subresource(url.clone(), Destination::Image, &page.top);
-                match net.fetch(req, &|_, _| {}).await {
-                    Ok(r) if r.status.is_success() => (r.body.to_vec(), r.content_type().map(str::to_string)),
-                    Ok(r) => {
-                        tracing::debug!(%url, status = %r.status, "image HTTP error");
-                        return;
-                    }
-                    Err(e) => {
-                        tracing::debug!(%url, error = %e, "image failed");
-                        return;
-                    }
-                }
-            };
-            let k = key.clone();
-            let decoded = tokio::task::spawn_blocking(move || decode(&bytes, ct.as_deref(), &k)).await.ok().flatten();
-            match decoded {
-                Some(img) => {
-                    page.images.insert(key, Arc::new(img));
-                    on_update();
-                }
-                None => tracing::debug!(url = %key, "image decode failed"),
+            if fetch_image(&net, &url, &page.top, &page.images).await.is_some() {
+                on_update();
             }
         });
     }

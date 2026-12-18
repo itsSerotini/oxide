@@ -324,6 +324,16 @@ impl Runtime {
         self.drive_modules();
     }
 
+    /// What became of an image (see [`HostRequest::LoadImage`]): its intrinsic size, or
+    /// `None` if it failed. The `<img>`s showing it get `load` or `error`.
+    pub fn image_loaded(&mut self, url: &str, size: Option<(f32, f32)>) {
+        let (w, h) = size.unwrap_or((0.0, 0.0));
+        self.call_global(
+            "__oxide_imageLoaded",
+            &[JsValue::from(JsString::from(url)), JsValue::from(size.is_some()), JsValue::from(w as f64), JsValue::from(h as f64)],
+        );
+    }
+
     /// The page is shown in an `<iframe>`: `parent` and `top` become other windows.
     pub fn set_framed(&mut self, framed: bool) {
         self.call_global("__oxide_setFramed", &[JsValue::from(framed)]);

@@ -431,3 +431,40 @@ fn intersection_observers_are_the_platforms() {
     r.set_layout([(a, [0.0, 798.0, 500.0, 1.0])], (1024.0, 2000.0));
     assert_eq!(r.eval("seen.join()").unwrap(), "pct:true:1:true:true,none:false:0:true:true");
 }
+
+#[test]
+fn images_load_and_report_their_size() {
+    // YouTube's thumbnails stay `visibility: hidden` until their `load` handler marks them
+    // loaded; they also pick a size from `naturalWidth`.
+    let mut r = rt("<body><img id=p src=/a.png><template><img src=/inert.png></template></body>");
+    let urls = |r: &mut Runtime| -> Vec<String> {
+        r.take_requests().into_iter().filter_map(|q| if let crate::HostRequest::LoadImage { url } = q { Some(url) } else { None }).collect()
+    };
+    // The parser's image asks at startup; template contents never load.
+    assert_eq!(urls(&mut r), ["https://example.test/a.png"]);
+    run(
+        &mut r,
+        "window.seen = []; window.p = document.getElementById('p');
+         p.onload = () => seen.push('p:load:' + p.naturalWidth + 'x' + p.naturalHeight + ':' + p.complete);
+         window.i = new Image(); i.addEventListener('load', () => seen.push('i:load')); i.addEventListener('error', () => seen.push('i:error'));
+         i.src = 'b.png'; window.c = i.complete;
+         window.dec = i.decode().then(() => seen.push('i:decoded'), () => seen.push('i:undecodable'));",
+    );
+    assert_eq!(urls(&mut r), ["https://example.test/dir/b.png"]);
+    assert_eq!(r.eval("c + ':' + p.complete + ':' + p.naturalWidth").unwrap(), "false:false:0");
+    r.image_loaded("https://example.test/a.png", Some((120.0, 90.0)));
+    r.image_loaded("https://example.test/dir/b.png", None);
+    assert_eq!(r.eval("seen.join()").unwrap(), "p:load:120x90:true,i:error,i:undecodable");
+    // A known URL settles from what is known, in a task, without asking again.
+    run(
+        &mut r,
+        "window.q = document.createElement('img'); q.onload = () => seen.push('q:' + q.naturalWidth + ':' + q.currentSrc); q.src = '/a.png';",
+    );
+    assert!(urls(&mut r).is_empty());
+    r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(10));
+    assert_eq!(r.eval("seen.slice(3).join()").unwrap(), "q:120:https://example.test/a.png");
+    // innerHTML and clones ask too; a removed src makes the image complete with no size.
+    run(&mut r, "document.body.insertAdjacentHTML('beforeend', '<div><img src=/c.png></div>'); p.cloneNode(); p.removeAttribute('src');");
+    assert_eq!(urls(&mut r), ["https://example.test/c.png"]);
+    assert_eq!(r.eval("p.complete + ':' + p.naturalWidth + ':' + JSON.stringify(p.currentSrc)").unwrap(), "true:0:\"\"");
+}

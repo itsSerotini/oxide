@@ -83,6 +83,10 @@ pub enum HostRequest {
         data: String,
         target_origin: String,
     },
+    /// An `<img>` shows this URL: answer with [`crate::Runtime::image_loaded`].
+    LoadImage {
+        url: String,
+    },
     /// `scrollTo` / `scrollIntoView`: scroll the page so its top-left is at this page
     /// position (CSS px).
     Scroll {
@@ -1036,6 +1040,19 @@ fn ws_send(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::undefined())
 }
 
+/// `loadImage(url)`: an `<img>` shows this (absolute) URL; the host fetches it and
+/// answers with [`crate::Runtime::image_loaded`].
+fn load_image(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let url = str_arg(a, 0, ctx)?;
+    if url.len() <= MAX_IMAGE_URL {
+        with(|st| st.requests.push(HostRequest::LoadImage { url }));
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `data:` URLs past this length aren't sent to the host.
+const MAX_IMAGE_URL: usize = 1 << 20;
+
 /// `wsClose(id, code, reason)` (`code` -1: none).
 fn ws_close(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let id = a.first().map_or(Ok(0.0), |v| v.to_number(ctx))? as u32;
@@ -1448,6 +1465,7 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("wsOpen", ws_open, 2),
         ("wsSend", ws_send, 2),
         ("wsClose", ws_close, 3),
+        ("loadImage", load_image, 1),
         ("cvReset", cv_reset, 3),
         ("cvFill", cv_fill, 4),
         ("cvStroke", cv_stroke, 9),
