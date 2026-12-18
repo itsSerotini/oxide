@@ -150,22 +150,25 @@ fn load_with_scripts(
     }
     for src in &opts.eval {
         let Some(log) = loader.devtools_log(tab) else { break };
-        let seen = log.lock().console.len();
         if !loader.eval(tab, src) {
             println!("eval: the page has no live script host");
             break;
         }
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + Duration::from_secs(90);
         let mut answer = None;
         while answer.is_none() && Instant::now() < until {
             let _ = loader.drain();
-            answer = log
-                .lock()
-                .console
-                .iter()
-                .skip(seen)
-                .find(|e| e.source == oxide_core::devtools::ConsoleSource::Result)
-                .map(|e| format!("{}{}", if e.level == oxide_core::devtools::LogLevel::Error { "error: " } else { "" }, e.text));
+            // The answer is the first result after this input (the console is a ring, so
+            // positions aren't stable).
+            answer = {
+                let console = &log.lock().console;
+                let input = console.iter().rposition(|e| e.source == oxide_core::devtools::ConsoleSource::Input && e.text == *src);
+                console
+                    .iter()
+                    .skip(input.map_or(usize::MAX, |i| i + 1))
+                    .find(|e| e.source == oxide_core::devtools::ConsoleSource::Result)
+                    .map(|e| format!("{}{}", if e.level == oxide_core::devtools::LogLevel::Error { "error: " } else { "" }, e.text))
+            };
             std::thread::sleep(Duration::from_millis(20));
         }
         println!("eval {src}\n  => {}", answer.unwrap_or_else(|| "(no answer)".into()));

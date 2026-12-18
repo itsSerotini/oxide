@@ -58,6 +58,10 @@ fn element_interfaces_follow_the_platform() {
         ("d instanceof HTMLDivElement && d instanceof HTMLElement && d instanceof Element && d.constructor === HTMLDivElement", "true"),
         ("Object.prototype.toString.call(d)", "[object HTMLDivElement]"),
         ("'value' in d || 'href' in d || 'checked' in d", "false"),
+        (
+            "['async', 'defer', 'tabIndex', 'name', 'type', 'title'].filter((k) => Object.getOwnPropertyDescriptor(Element.prototype, k)).join()",
+            "",
+        ),
         ("i instanceof HTMLInputElement && 'value' in i && i.type", "text"),
         ("Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get !== undefined", "true"),
         (
@@ -146,4 +150,98 @@ fn the_global_object_is_a_window() {
         r.eval("Object.prototype.toString.call(window) + ':' + (Object.getPrototypeOf(window) === Window.prototype)").unwrap(),
         "[object Window]:true"
     );
+}
+
+#[test]
+fn ranges_and_selection() {
+    // YouTube's bundle names `Range` in type metadata; editors use ranges for real.
+    let mut r = rt("<body><p id=p>one <b>two</b> three</p></body>");
+    run(
+        &mut r,
+        "window.p = document.getElementById('p');
+         window.rg = document.createRange();
+         rg.setStart(p.firstChild, 2); rg.setEnd(p.lastChild, 3);
+         window.text = rg.toString();
+         window.copy = rg.cloneContents();
+         window.common = rg.commonAncestorContainer === p;",
+    );
+    let checks = [
+        (
+            "[p.firstChild.compareDocumentPosition(p.lastChild), p.lastChild.compareDocumentPosition(p.firstChild), p.compareDocumentPosition(p.firstChild), p.firstChild.compareDocumentPosition(p), p.compareDocumentPosition(document.createElement('a')) & 1].join()",
+            "4,2,20,10,1",
+        ),
+        ("rg instanceof Range && rg instanceof AbstractRange && Range.END_TO_START", "3"),
+        ("text", "e two th"),
+        ("common + ':' + rg.collapsed", "true:false"),
+        ("(() => { const d = document.createElement('div'); d.append(copy); return d.innerHTML; })()", "e <b>two</b> th"),
+        ("rg.intersectsNode(p.querySelector('b')) + ':' + rg.comparePoint(p, 0)", "true:-1"),
+        ("(() => { rg.deleteContents(); return p.innerHTML + ':' + rg.collapsed; })()", "onree:true"),
+        (
+            "(() => { const s = getSelection(); s.selectAllChildren(p); return s.rangeCount + ':' + s.type + ':' + s.toString(); })()",
+            "1:Range:onree",
+        ),
+        (
+            "(() => { const q = document.createRange(); q.selectNodeContents(p); q.insertNode(document.createElement('i')); return p.firstChild.nodeName; })()",
+            "I",
+        ),
+    ];
+    for (src, want) in checks {
+        assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
+    }
+}
+
+#[test]
+fn event_interfaces() {
+    let mut r = rt("<body></body>");
+    let checks = [
+        (
+            "[AnimationEvent, TransitionEvent, WheelEvent, CompositionEvent, PopStateEvent, HashChangeEvent, PromiseRejectionEvent].every((C) => new C('x') instanceof Event)",
+            "true",
+        ),
+        ("new WheelEvent('wheel', { deltaY: 3 }) instanceof MouseEvent && new WheelEvent('wheel', { deltaY: 3 }).deltaY", "3"),
+        ("new KeyboardEvent('keydown', { key: 'Enter' }).keyCode + ':' + new KeyboardEvent('keydown', { key: 'a' }).which", "13:65"),
+        (
+            "new MouseEvent('click', { clientX: 5, shiftKey: true }).x + ':' + new MouseEvent('click', { shiftKey: true }).getModifierState('Shift')",
+            "5:true",
+        ),
+        ("new AnimationEvent('animationend', { animationName: 'spin' }).animationName", "spin"),
+        ("document.createEvent('HTMLEvents') instanceof Event && document.createEvent('WheelEvent') instanceof WheelEvent", "true"),
+        // A desktop without a touch screen.
+        ("'ontouchstart' in window", "false"),
+        ("'onanimationend' in document.body && 'onpointermove' in window", "true"),
+    ];
+    for (src, want) in checks {
+        assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
+    }
+}
+
+#[test]
+fn attributes_are_a_live_named_node_map() {
+    // YouTube's template code calls `el.attributes.getNamedItem(…)`.
+    let mut r = rt("<body><div id=d class=a data-x=1></div></body>");
+    run(&mut r, "window.d = document.getElementById('d'); window.attrs = d.attributes;");
+    let checks = [
+        ("attrs instanceof NamedNodeMap && attrs === d.attributes && attrs.length", "3"),
+        (
+            "attrs[1].name + '=' + attrs[1].value + ':' + attrs.getNamedItem('data-x').value + ':' + attrs.item(0).ownerElement.id",
+            "class=a:1:d",
+        ),
+        (
+            "attrs.getNamedItem('nope') + ':' + attrs['class'].value + ':' + Array.from(attrs, (a) => a.name).join()",
+            "null:a:id,class,data-x",
+        ),
+        ("(() => { d.setAttribute('title', 't'); return attrs.length + ':' + attrs[3].name; })()", "4:title"),
+        (
+            "(() => { while (attrs.length > 1) d.removeAttribute(attrs[attrs.length - 1].name); return d.outerHTML; })()",
+            "<div id=\"d\"></div>",
+        ),
+        (
+            "(() => { const a = document.createAttribute('role'); a.value = 'x'; d.setAttributeNode(a); return d.getAttribute('role') + ':' + (d.getAttributeNode('role') === a) + ':' + (a instanceof Attr) + ':' + a.nodeType; })()",
+            "x:true:true:2",
+        ),
+        ("(() => { d.style = 'color: red'; return d.style.color + ':' + d.getAttribute('style'); })()", "red:color: red"),
+    ];
+    for (src, want) in checks {
+        assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
+    }
 }
