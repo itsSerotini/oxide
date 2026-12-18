@@ -213,6 +213,9 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
 
 /// Sends the DOM (if it changed) and the interaction state to the browser.
 fn publish(rt: &mut Runtime, link: &dyn Link) {
+    for (node, width, height, pixels) in rt.take_canvas_frames() {
+        link.send(FromPage::Canvas { node, width, height, pixels });
+    }
     let dom = rt.take_dirty();
     let interaction = rt.take_interaction_dirty();
     if !dom && !interaction {

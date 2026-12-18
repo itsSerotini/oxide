@@ -12,6 +12,9 @@ boa_engine.workspace = true
 oxide-html.workspace = true
 oxide-css.workspace = true
 url.workspace = true
+tiny-skia.workspace = true
+fontdb.workspace = true
+ttf-parser.workspace = true
 
 [lints]
 workspace = true

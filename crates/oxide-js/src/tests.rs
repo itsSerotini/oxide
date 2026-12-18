@@ -1018,3 +1018,45 @@ fn websockets_open_exchange_and_close() {
         "InvalidStateError|SyntaxError|SyntaxError|InvalidAccessError|open:v1:1|text:hello|bin:9-8|close:4000:bye:true:3"
     );
 }
+
+#[test]
+fn canvas_2d_draws_and_reads_back() {
+    let mut r = rt("<body><canvas id=c width=40 height=20></canvas><canvas id=d></canvas></body>");
+    r.run_script(
+        None,
+        "const c = document.getElementById('c'), x = c.getContext('2d');
+         const px = (cx, cy) => Array.from(x.getImageData(cx, cy, 1, 1).data).join(',');
+         window.out = [];
+         x.fillStyle = 'rgb(255, 0, 0)'; x.fillRect(0, 0, 10, 10);
+         out.push(px(5, 5), px(15, 5));
+         x.save(); x.translate(10, 0); x.scale(2, 1); x.fillStyle = '#00f'; x.fillRect(0, 0, 5, 5); x.restore();
+         out.push(px(19, 2), px(21, 2));
+         x.save(); x.beginPath(); x.rect(30, 0, 10, 10); x.clip();
+         x.fillStyle = 'lime'; x.fillRect(25, 0, 15, 20);
+         out.push(px(27, 5), px(35, 5), px(35, 15));
+         const g = x.createLinearGradient(0, 0, 10, 0); g.addColorStop(0, 'black'); g.addColorStop(1, 'white');
+         x.restore(); x.fillStyle = g;
+         x.beginPath(); x.arc(5, 15, 4, 0, Math.PI * 2); x.fill();
+         out.push(px(5, 15) !== '0,0,0,0');
+         const img = x.createImageData(1, 1); img.data.set([1, 2, 3, 255]); x.putImageData(img, 39, 19);
+         out.push(px(39, 19));
+         out.push(x.measureText('hello').width > 10, c.toDataURL().startsWith('data:image/png;base64,'));
+         x.font = 'bold 16px sans-serif'; x.fillStyle = '#000'; x.textBaseline = 'top'; x.fillText('W', 12, 2);
+         const d = document.getElementById('d');
+         out.push(d.width + 'x' + d.height);
+         d.getContext('2d').drawImage(c, 0, 0);
+         out.push(Array.from(d.getContext('2d').getImageData(5, 5, 1, 1).data).join(','));
+         c.width = 8;
+         out.push(c.width, px(5, 5));",
+        "t",
+    );
+    assert_eq!(errors(&mut r), Vec::<String>::new());
+    assert_eq!(
+        r.eval("out.join('|')").unwrap(),
+        "255,0,0,255|0,0,0,0|0,0,255,255|0,0,0,0|0,0,0,0|0,255,0,255|0,0,0,0|true|1,2,3,255|true|true|300x150|255,0,0,255|8|0,0,0,0"
+    );
+    let frames = r.take_canvas_frames();
+    assert_eq!(frames.len(), 2, "both canvases changed");
+    let (_, w, h, px) = frames.iter().find(|f| f.1 == 8).unwrap();
+    assert_eq!((*w, *h, px.len()), (8, 20, 8 * 20 * 4), "resizing cleared it to the new size");
+}

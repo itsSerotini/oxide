@@ -649,6 +649,25 @@ impl Broker {
                     (self.wake)();
                 }
             }
+            FromPage::Canvas { node, width, height, pixels } => {
+                // Untrusted: a canvas of this page, with exactly the pixels its size needs.
+                let p = &self.page;
+                let is_canvas = p.document.element(node).is_some_and(|e| &*e.name == "canvas");
+                let area = width as u64 * height as u64;
+                if is_canvas && area > 0 && area <= 4096 * 4096 && pixels.len() as u64 == area * 4 {
+                    let img = crate::image::DecodedImage {
+                        id: crate::image::new_image_id(),
+                        width: width as f32,
+                        height: height as f32,
+                        raster_width: width,
+                        raster_height: height,
+                        pixels: pixels.into(),
+                    };
+                    p.images.insert_quiet(crate::image::canvas_key(node), Arc::new(img));
+                    let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                    (self.wake)();
+                }
+            }
             FromPage::PostMessage { target, data, target_origin } => {
                 // Untrusted: the browser decides who receives it, and with which origin.
                 if data.len() <= 16 << 20 && target_origin.len() <= 2048 {

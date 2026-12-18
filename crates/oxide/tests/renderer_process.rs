@@ -218,3 +218,28 @@ fn modules_load_in_a_renderer_process() {
     });
     assert_eq!(title, "m79");
 }
+
+#[test]
+fn canvas_bitmaps_reach_the_browser_from_a_sandboxed_renderer() {
+    let mut loader = process_loader();
+    let tab = TabId(1);
+    let html = "<canvas id=c width=60 height=30></canvas><script>
+        const x = document.getElementById('c').getContext('2d');
+        x.font = '24px sans-serif'; x.textBaseline = 'top'; x.fillText('Hi', 2, 2);
+      </script>";
+    loader.start(tab, 1, data_url(html), MediaContext::default());
+    let page = wait(&mut loader, |e| match e {
+        LoadEvent::Done { result: Ok(p), .. } => Some(p.clone()),
+        _ => None,
+    });
+    let c = by_id(&page.document, "c");
+    let key = oxide_core::image::canvas_key(c);
+    let img = wait(&mut loader, |e| match e {
+        LoadEvent::ImagesUpdated { .. } => page.images.get(&key),
+        _ => None,
+    });
+    assert_eq!((img.raster_width, img.raster_height), (60, 30));
+    // Text was drawn from system fonts, read inside the sandbox.
+    let inked = img.pixels.chunks(4).filter(|p| p[3] > 0).count();
+    assert!(inked > 20, "only {inked} pixels drawn");
+}

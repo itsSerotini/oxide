@@ -211,8 +211,7 @@ impl ApplicationHandler<Wake> for App {
                 Some((nav, oxide_core::LoadState::Loaded(p))) => Some((nav, p.clone())),
                 _ => None,
             };
-            let is_frame_event =
-                matches!(&ev, LoadEvent::Done { tab, .. } | LoadEvent::Updated { tab, .. } if oxide_core::frames::is_frame(*tab));
+            let is_frame_event = matches!(&ev, LoadEvent::Done { tab, .. } | LoadEvent::Updated { tab, .. } | LoadEvent::ImagesUpdated { tab, .. } if oxide_core::frames::is_frame(*tab));
             let Some(ev) = w.shell.frames.dispatch(ev, &mut w.loader, &page_of) else {
                 changed |= is_frame_event;
                 continue;

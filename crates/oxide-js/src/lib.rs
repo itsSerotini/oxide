@@ -11,6 +11,7 @@
 //! host answers with [`Runtime::complete_fetch`] / [`Runtime::run_loaded_script`].
 //! A runtime is tied to its thread (Boa contexts are `!Send`), one per tab.
 
+mod canvas;
 mod input;
 mod modules;
 mod natives;
@@ -334,6 +335,12 @@ impl Runtime {
                 JsValue::from(error),
             ],
         );
+    }
+
+    /// Canvas bitmaps that changed since the last call: (element, width, height,
+    /// premultiplied RGBA).
+    pub fn take_canvas_frames(&mut self) -> Vec<(NodeId, u32, u32, Vec<u8>)> {
+        natives::with(|st| st.canvases.take_frames())
     }
 
     /// Whether parser-inserted module scripts are still waiting for their imports.

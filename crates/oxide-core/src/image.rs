@@ -25,6 +25,16 @@ const CONCURRENCY: usize = 8;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// A fresh image id (a new id makes the GPU upload new pixels).
+pub fn new_image_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The image-store key of a `<canvas>` element's bitmap.
+pub fn canvas_key(node: oxide_html::NodeId) -> String {
+    format!("oxide-canvas:{}", node.0)
+}
+
 /// A decoded image: premultiplied RGBA8 pixels plus its intrinsic CSS size.
 #[derive(Debug)]
 pub struct DecodedImage {
@@ -55,6 +65,14 @@ impl ImageStore {
         if let Ok(mut m) = self.map.lock() {
             m.insert(url, img);
             self.version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Stores an image without bumping the version: for content that never changes the
+    /// layout, like a `<canvas>` bitmap (its box is sized by its attributes).
+    pub fn insert_quiet(&self, url: String, img: Arc<DecodedImage>) {
+        if let Ok(mut m) = self.map.lock() {
+            m.insert(url, img);
         }
     }
 

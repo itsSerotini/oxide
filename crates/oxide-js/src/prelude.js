@@ -537,15 +537,19 @@
     get scrollLeft() { return isRootEl(this) ? O.scrollState()[0] : 0; }
     set scrollLeft(v) { if (isRootEl(this)) global.scrollTo(v, O.scrollState()[1]); }
     attachShadow() { return this; }
-    // <canvas>: a 2D context that accepts drawing calls but paints nothing (no canvas
-    // rendering yet), so feature checks and colour parsing don't throw. No WebGL.
+    // <canvas>: a 2D context drawing into a native bitmap (no WebGL).
     getContext(kind) {
       if (this.tagName !== 'CANVAS' || String(kind) !== '2d') return null;
       if (!canvasContexts.has(this)) canvasContexts.set(this, canvas2d(this));
       return canvasContexts.get(this);
     }
-    toDataURL() { return 'data:,'; }
-    toBlob(cb) { setTimeout(() => cb(new Blob([], { type: 'image/png' })), 0); }
+    toDataURL() {
+      if (this.tagName !== 'CANVAS') return 'data:,';
+      if (!canvasContexts.has(this)) this.getContext('2d');
+      const png = O.cvPng(this.__id);
+      return png.length ? 'data:image/png;base64,' + btoa(byteString(png)) : 'data:,';
+    }
+    toBlob(cb, type) { const u = this.toDataURL(type); setTimeout(() => cb(u === 'data:,' ? null : new Blob([Uint8Array.from(atob(u.slice(22)), (c) => c.charCodeAt(0))], { type: 'image/png' })), 0); }
     animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, onfinish: null }; }
   }
   // Reflected string attributes.
@@ -555,6 +559,22 @@
     Object.defineProperty(Element.prototype, a, {
       get() { return O.getAttr(this.__id, attr) ?? ''; },
       set(v) { O.setAttr(this.__id, attr, String(v)); },
+      configurable: true,
+    });
+  }
+  // A canvas's width and height are numbers, 300 by 150 unless set.
+  for (const k of ['width', 'height']) {
+    const base = Object.getOwnPropertyDescriptor(Element.prototype, k);
+    Object.defineProperty(Element.prototype, k, {
+      get() {
+        if (this.tagName !== 'CANVAS') return base.get.call(this);
+        const v = parseInt(O.getAttr(this.__id, k), 10);
+        return v >= 0 ? v : k === 'width' ? 300 : 150;
+      },
+      set(v) {
+        if (this.tagName !== 'CANVAS') { base.set.call(this, v); return; }
+        O.setAttr(this.__id, k, String(Math.max(0, Math.floor(Number(v)) || 0)));
+      },
       configurable: true,
     });
   }
@@ -1057,30 +1077,254 @@
 
   // ---------------------------------------------------------------- canvas stub
   const canvasContexts = new WeakMap();
-  function canvas2d(canvas) {
-    const noop = () => {};
-    const state = {
-      canvas, fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, font: '10px sans-serif', globalAlpha: 1,
-      globalCompositeOperation: 'source-over', textAlign: 'start', textBaseline: 'alphabetic', lineCap: 'butt', lineJoin: 'miter',
-      shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', imageSmoothingEnabled: true,
+  // <canvas> 2D. The bitmap and rasterizing are native (per element); this keeps the
+  // context state and the current path, already transformed to device space.
+  const BLEND_OPS = ['source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out',
+    'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn',
+    'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'];
+  class CanvasGradient {
+    constructor(kind, coords) { this._kind = kind; this._coords = coords; this._stops = []; }
+    addColorStop(offset, color) {
+      offset = Number(offset);
+      if (!(offset >= 0 && offset <= 1)) throw new DOMException('The provided value is outside the range [0, 1].', 'IndexSizeError');
+      const c = O.cssColor(String(color));
+      if (!c) throw new DOMException(`The value provided ('${color}') could not be parsed as a color.`, 'SyntaxError');
+      this._stops.push([offset, ...c]);
+      this._stops.sort((a, b) => a[0] - b[0]);
+    }
+  }
+  class CanvasPattern { setTransform() {} }
+  class ImageData {
+    constructor(a, b, c) {
+      if (a instanceof Uint8ClampedArray) { this.data = a; this.width = b >>> 0; this.height = c === undefined ? a.length / 4 / this.width : c >>> 0; }
+      else { this.width = a >>> 0; this.height = b >>> 0; this.data = new Uint8ClampedArray(this.width * this.height * 4); }
+      if (!this.width || !this.height) throw new DOMException('The source width is 0.', 'IndexSizeError');
+      this.colorSpace = 'srgb';
+    }
+  }
+  class TextMetrics {
+    constructor(w, asc, desc, align) {
+      this.width = w;
+      const left = align === 'center' ? w / 2 : align === 'right' || align === 'end' ? w : 0;
+      this.actualBoundingBoxLeft = left; this.actualBoundingBoxRight = w - left;
+      this.actualBoundingBoxAscent = asc; this.actualBoundingBoxDescent = desc;
+      this.fontBoundingBoxAscent = asc; this.fontBoundingBoxDescent = desc;
+      this.emHeightAscent = asc; this.emHeightDescent = desc; this.alphabeticBaseline = 0;
+    }
+  }
+  const mul = (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+    m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+  const ALIGN = { start: 0, left: 0, center: 1, end: 2, right: 2 };
+  const BASELINE = { alphabetic: 0, ideographic: 3, top: 1, middle: 2, bottom: 3, hanging: 4 };
+  class CanvasRenderingContext2D {
+    constructor(canvas) {
+      Object.defineProperty(this, 'canvas', { value: canvas });
+      Object.defineProperty(this, '_id', { value: canvas.__id });
+      this._reset();
+    }
+    _reset() {
+      this._s = { fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10,
+        font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', globalAlpha: 1, globalCompositeOperation: 'source-over',
+        m: [1, 0, 0, 1, 0, 0], dash: [], dashOffset: 0, shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0,
+        imageSmoothingEnabled: true, filter: 'none', direction: 'inherit', letterSpacing: '0px' };
+      this._stack = [];
+      this._path = [];
+      this._cur = null; // current point, user space
+      this._start = null;
+      O.cvReset(this._id, this.canvas.width, this.canvas.height);
+    }
+    _pt(x, y) { const m = this._s.m; return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]; }
+    _paint(style) {
+      const s = this._s;
+      const head = [BLEND_OPS.indexOf(s.globalCompositeOperation), s.globalAlpha];
+      if (style instanceof CanvasGradient) {
+        const stops = [style._stops.length, ...style._stops.flat()];
+        const c = style._coords;
+        if (style._kind === 'linear') return [1, ...head, ...this._pt(c[0], c[1]), ...this._pt(c[2], c[3]), ...stops];
+        if (style._kind === 'radial') {
+          const k = Math.sqrt(Math.abs(s.m[0] * s.m[3] - s.m[1] * s.m[2]));
+          return [2, ...head, ...this._pt(c[0], c[1]), c[2] * k, ...this._pt(c[3], c[4]), c[5] * k, ...stops];
+        }
+        const last = style._stops[style._stops.length - 1];
+        return last ? [0, ...head, last[1], last[2], last[3], last[4]] : [0, ...head, 0, 0, 0, 0];
+      }
+      const c = O.cssColor(String(style)) || [0, 0, 0, 1];
+      return [0, ...head, ...c];
+    }
+    // ---- state
+    save() { this._stack.push({ ...this._s, m: this._s.m.slice(), dash: this._s.dash.slice() }); O.cvSave(this._id); }
+    restore() { const s = this._stack.pop(); if (s) { this._s = s; O.cvRestore(this._id); } }
+    reset() { this._reset(); }
+    // ---- transforms
+    transform(a, b, c, d, e, f) { const v = [a, b, c, d, e, f].map(Number); if (v.every(Number.isFinite)) this._s.m = mul(this._s.m, v); }
+    setTransform(a, b, c, d, e, f) {
+      if (a && typeof a === 'object') { const t = a; this._s.m = [t.a ?? t.m11 ?? 1, t.b ?? t.m12 ?? 0, t.c ?? t.m21 ?? 0, t.d ?? t.m22 ?? 1, t.e ?? t.m41 ?? 0, t.f ?? t.m42 ?? 0]; return; }
+      if (a === undefined) { this._s.m = [1, 0, 0, 1, 0, 0]; return; }
+      const v = [a, b, c, d, e, f].map(Number); if (v.every(Number.isFinite)) this._s.m = v;
+    }
+    resetTransform() { this._s.m = [1, 0, 0, 1, 0, 0]; }
+    getTransform() { const [a, b, c, d, e, f] = this._s.m; return { a, b, c, d, e, f, m11: a, m12: b, m21: c, m22: d, m41: e, m42: f, is2D: true, isIdentity: a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0 }; }
+    translate(x, y) { this.transform(1, 0, 0, 1, x, y); }
+    scale(x, y) { this.transform(x, 0, 0, y, 0, 0); }
+    rotate(r) { const c = Math.cos(r), s = Math.sin(r); this.transform(c, s, -s, c, 0, 0); }
+    // ---- paths (device space)
+    beginPath() { this._path = []; this._cur = null; this._start = null; }
+    moveTo(x, y) { x = +x; y = +y; if (!isFinite(x) || !isFinite(y)) return; this._path.push(0, ...this._pt(x, y)); this._cur = [x, y]; this._start = [x, y]; }
+    lineTo(x, y) { x = +x; y = +y; if (!isFinite(x) || !isFinite(y)) return; if (!this._cur) return this.moveTo(x, y); this._path.push(1, ...this._pt(x, y)); this._cur = [x, y]; }
+    quadraticCurveTo(cx, cy, x, y) { if (!this._cur) this.moveTo(cx, cy); this._path.push(2, ...this._pt(+cx, +cy), ...this._pt(+x, +y)); this._cur = [+x, +y]; }
+    bezierCurveTo(c1x, c1y, c2x, c2y, x, y) { if (!this._cur) this.moveTo(c1x, c1y); this._path.push(3, ...this._pt(+c1x, +c1y), ...this._pt(+c2x, +c2y), ...this._pt(+x, +y)); this._cur = [+x, +y]; }
+    closePath() { if (this._cur) { this._path.push(4); this._cur = this._start; } }
+    rect(x, y, w, h) { this.moveTo(x, y); this.lineTo(+x + +w, y); this.lineTo(+x + +w, +y + +h); this.lineTo(x, +y + +h); this.closePath(); }
+    roundRect(x, y, w, h, radii = 0) {
+      const r = Math.min(Math.abs(Array.isArray(radii) ? Number(radii[0] ?? 0) : Number(radii?.x ?? radii) || 0), Math.abs(w) / 2, Math.abs(h) / 2);
+      if (!r) return this.rect(x, y, w, h);
+      x = +x; y = +y;
+      this.moveTo(x + r, y); this.arcTo(x + w, y, x + w, y + h, r); this.arcTo(x + w, y + h, x, y + h, r);
+      this.arcTo(x, y + h, x, y, r); this.arcTo(x, y, x + w, y, r); this.closePath();
+    }
+    ellipse(x, y, rx, ry, rot, a0, a1, ccw = false) {
+      if (rx < 0 || ry < 0) throw new DOMException('The radius provided is negative.', 'IndexSizeError');
+      let sweep = a1 - a0;
+      const full = Math.PI * 2;
+      if (!ccw && sweep < 0) sweep = (sweep % full) + full;
+      if (ccw && sweep > 0) sweep = (sweep % full) - full;
+      if (Math.abs(a1 - a0) >= full) sweep = ccw ? -full : full;
+      const cr = Math.cos(rot), sr = Math.sin(rot);
+      const at = (t) => [x + rx * Math.cos(t) * cr - ry * Math.sin(t) * sr, y + rx * Math.cos(t) * sr + ry * Math.sin(t) * cr];
+      const p0 = at(a0);
+      if (this._cur) this.lineTo(p0[0], p0[1]); else this.moveTo(p0[0], p0[1]);
+      // Cubic Béziers of at most a quarter turn each.
+      const n = Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2)));
+      const step = sweep / n, k = (4 / 3) * Math.tan(step / 4);
+      for (let i = 0; i < n; i++) {
+        const t0 = a0 + i * step, t1 = t0 + step;
+        const d = (t) => [-rx * Math.sin(t) * cr - ry * Math.cos(t) * sr, -rx * Math.sin(t) * sr + ry * Math.cos(t) * cr];
+        const [p, q] = [at(t0), at(t1)], [d0, d1] = [d(t0), d(t1)];
+        this.bezierCurveTo(p[0] + k * d0[0], p[1] + k * d0[1], q[0] - k * d1[0], q[1] - k * d1[1], q[0], q[1]);
+      }
+    }
+    arc(x, y, r, a0, a1, ccw = false) { this.ellipse(x, y, r, r, 0, a0, a1, ccw); }
+    arcTo(x1, y1, x2, y2, r) {
+      x1 = +x1; y1 = +y1; x2 = +x2; y2 = +y2; r = +r;
+      if (r < 0) throw new DOMException('The radius provided is negative.', 'IndexSizeError');
+      if (!this._cur) this.moveTo(x1, y1);
+      const [x0, y0] = this._cur;
+      const v1 = [x0 - x1, y0 - y1], v2 = [x2 - x1, y2 - y1];
+      const l1 = Math.hypot(...v1), l2 = Math.hypot(...v2);
+      const cross = v1[0] * v2[1] - v1[1] * v2[0];
+      if (!r || !l1 || !l2 || Math.abs(cross) < 1e-9) return this.lineTo(x1, y1);
+      const ang = Math.acos(Math.max(-1, Math.min(1, (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2))));
+      const t = r / Math.tan(ang / 2);
+      const p1 = [x1 + (v1[0] / l1) * t, y1 + (v1[1] / l1) * t], p2 = [x1 + (v2[0] / l2) * t, y1 + (v2[1] / l2) * t];
+      const bis = [v1[0] / l1 + v2[0] / l2, v1[1] / l1 + v2[1] / l2], bl = Math.hypot(...bis);
+      const dist = r / Math.sin(ang / 2);
+      const c = [x1 + (bis[0] / bl) * dist, y1 + (bis[1] / bl) * dist];
+      this.lineTo(p1[0], p1[1]);
+      this.arc(c[0], c[1], r, Math.atan2(p1[1] - c[1], p1[0] - c[0]), Math.atan2(p2[1] - c[1], p2[0] - c[0]), cross > 0);
+    }
+    _rectPath(x, y, w, h) { const p = [this._pt(x, y), this._pt(x + w, y), this._pt(x + w, y + h), this._pt(x, y + h)]; return [0, ...p[0], 1, ...p[1], 1, ...p[2], 1, ...p[3], 4]; }
+    _rule(r) { return r === 'evenodd'; }
+    _pathArg(a) { return a instanceof Path2D ? a._toDevice(this._s.m) : this._path; }
+    fill(a, b) { const rule = typeof a === 'string' ? a : b; O.cvFill(this._id, this._pathArg(a), this._paint(this._s.fillStyle), this._rule(rule)); }
+    _strokeWith(path) {
+      const s = this._s, k = Math.sqrt(Math.abs(s.m[0] * s.m[3] - s.m[1] * s.m[2]));
+      O.cvStroke(this._id, path, this._paint(s.strokeStyle), s.lineWidth * k, ['butt', 'round', 'square'].indexOf(s.lineCap),
+        ['miter', 'round', 'bevel'].indexOf(s.lineJoin), s.miterLimit, s.dash.map((d) => d * k), s.dashOffset * k);
+    }
+    stroke(a) { this._strokeWith(this._pathArg(a)); }
+    clip(a, b) { const rule = typeof a === 'string' ? a : b; O.cvClip(this._id, this._pathArg(a), this._rule(rule)); }
+    isPointInPath() { return false; }
+    isPointInStroke() { return false; }
+    fillRect(x, y, w, h) { O.cvFill(this._id, this._rectPath(+x, +y, +w, +h), this._paint(this._s.fillStyle), false); }
+    strokeRect(x, y, w, h) { this._strokeWith(this._rectPath(+x, +y, +w, +h)); }
+    clearRect(x, y, w, h) { O.cvClear(this._id, this._rectPath(+x, +y, +w, +h)); }
+    // ---- text
+    _text(t, x, y, max, stroke) {
+      const s = this._s;
+      O.cvText(this._id, String(t), +x, +y, s.font, ALIGN[s.textAlign] ?? 0, BASELINE[s.textBaseline] ?? 0, max === undefined ? -1 : +max,
+        s.m, this._paint(stroke ? s.strokeStyle : s.fillStyle), stroke, s.lineWidth);
+    }
+    fillText(t, x, y, max) { this._text(t, x, y, max, false); }
+    strokeText(t, x, y, max) { this._text(t, x, y, max, true); }
+    measureText(t) { const [w, a, d] = O.cvMeasure(this._s.font, String(t)); return new TextMetrics(w, a, d, this._s.textAlign); }
+    // ---- pixels
+    createImageData(w, h) { return w instanceof ImageData ? new ImageData(w.width, w.height) : new ImageData(Math.abs(w), Math.abs(h)); }
+    getImageData(x, y, w, h) {
+      if (!w || !h) throw new DOMException('The source width or height is 0.', 'IndexSizeError');
+      const bytes = O.cvGet(this._id, Math.floor(x), Math.floor(y), Math.abs(w), Math.abs(h));
+      return new ImageData(new Uint8ClampedArray(bytes.buffer), Math.abs(w), Math.abs(h));
+    }
+    putImageData(img, x, y) { O.cvPut(this._id, new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength), img.width, img.height, Math.floor(x), Math.floor(y)); }
+    drawImage(img, ...a) {
+      // Only canvases can be drawn: other images are decoded in the browser, not here.
+      if (!img || img.tagName !== 'CANVAS') return;
+      const sw0 = img.width, sh0 = img.height;
+      let s, d;
+      if (a.length <= 2) { s = [0, 0, sw0, sh0]; d = [a[0], a[1], sw0, sh0]; }
+      else if (a.length <= 4) { s = [0, 0, sw0, sh0]; d = [a[0], a[1], a[2], a[3]]; }
+      else { s = a.slice(0, 4); d = a.slice(4, 8); }
+      O.cvDraw(this._id, img.__id, s.map(Number), d.map(Number), this._s.m, this._s.globalAlpha, BLEND_OPS.indexOf(this._s.globalCompositeOperation));
+    }
+    // ---- styles
+    setLineDash(d) { const v = Array.from(d, Number); if (v.every((x) => isFinite(x) && x >= 0)) this._s.dash = v; }
+    getLineDash() { return this._s.dash.slice(); }
+    createLinearGradient(x0, y0, x1, y1) { return new CanvasGradient('linear', [x0, y0, x1, y1].map(Number)); }
+    createRadialGradient(x0, y0, r0, x1, y1, r1) {
+      if (r0 < 0 || r1 < 0) throw new DOMException('The radius provided is negative.', 'IndexSizeError');
+      return new CanvasGradient('radial', [x0, y0, r0, x1, y1, r1].map(Number));
+    }
+    createConicGradient() { return new CanvasGradient('conic', []); }
+    createPattern() { return new CanvasPattern(); }
+    getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; }
+    isContextLost() { return false; }
+  }
+  for (const k of ['fillStyle', 'strokeStyle']) {
+    Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
+      get() { return this._s[k]; },
+      set(v) { if (v instanceof CanvasGradient || v instanceof CanvasPattern) this._s[k] = v; else if (O.cssColor(String(v))) this._s[k] = String(v); },
+    });
+  }
+  const numericProps = { lineWidth: (v) => v > 0, miterLimit: (v) => v > 0, globalAlpha: (v) => v >= 0 && v <= 1, lineDashOffset: () => true,
+    shadowBlur: (v) => v >= 0, shadowOffsetX: () => true, shadowOffsetY: () => true };
+  for (const [k, ok] of Object.entries(numericProps)) {
+    const key = k === 'lineDashOffset' ? 'dashOffset' : k;
+    Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
+      get() { return this._s[key]; },
+      set(v) { v = Number(v); if (isFinite(v) && ok(v)) this._s[key] = v; },
+    });
+  }
+  const enumProps = { lineCap: ['butt', 'round', 'square'], lineJoin: ['miter', 'round', 'bevel'], textAlign: Object.keys(ALIGN),
+    textBaseline: Object.keys(BASELINE), globalCompositeOperation: BLEND_OPS, direction: ['ltr', 'rtl', 'inherit'] };
+  for (const [k, values] of Object.entries(enumProps)) {
+    Object.defineProperty(CanvasRenderingContext2D.prototype, k, { get() { return this._s[k]; }, set(v) { if (values.includes(String(v))) this._s[k] = String(v); } });
+  }
+  for (const k of ['font', 'shadowColor', 'imageSmoothingEnabled', 'filter', 'letterSpacing', 'imageSmoothingQuality']) {
+    Object.defineProperty(CanvasRenderingContext2D.prototype, k, { get() { return this._s[k]; }, set(v) { this._s[k] = k === 'imageSmoothingEnabled' ? !!v : String(v); } });
+  }
+  // Path2D: commands in user space, transformed when they're used.
+  class Path2D {
+    constructor(p) { this._ops = p instanceof Path2D ? p._ops.slice() : []; }
+    _toDevice(m) {
+      const ctx = Object.create(CanvasRenderingContext2D.prototype);
+      ctx._s = { m }; ctx._path = []; ctx._cur = null; ctx._start = null;
+      for (const [op, args] of this._ops) CanvasRenderingContext2D.prototype[op].apply(ctx, args);
+      return ctx._path;
+    }
+    addPath(p) { if (p instanceof Path2D) this._ops.push(...p._ops); }
+  }
+  for (const op of ['moveTo', 'lineTo', 'quadraticCurveTo', 'bezierCurveTo', 'closePath', 'rect', 'roundRect', 'ellipse', 'arc', 'arcTo'])
+    Path2D.prototype[op] = function (...args) { this._ops.push([op, args]); };
+  function canvas2d(canvas) { return new CanvasRenderingContext2D(canvas); }
+  // Setting a canvas's width or height clears it and its context state.
+  {
+    const set = O.setAttr;
+    O.setAttr = function (id, name, value) {
+      const r = set.call(O, id, name, value);
+      const n = String(name).toLowerCase();
+      const el = cache.get(id);
+      if ((n === 'width' || n === 'height') && el && canvasContexts.has(el)) canvasContexts.get(el)._reset();
+      return r;
     };
-    const gradient = () => ({ addColorStop: noop });
-    const imageData = (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(Math.max(0, w * h * 4)) });
-    for (const m of ['fillRect', 'strokeRect', 'clearRect', 'beginPath', 'closePath', 'moveTo', 'lineTo', 'arc', 'arcTo', 'rect', 'roundRect',
-      'bezierCurveTo', 'quadraticCurveTo', 'ellipse', 'fill', 'stroke', 'clip', 'save', 'restore', 'translate', 'rotate', 'scale',
-      'transform', 'setTransform', 'resetTransform', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'setLineDash'])
-      state[m] = noop;
-    state.measureText = (t) => ({ width: String(t).length * 6, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 });
-    state.getImageData = (_x, _y, w, h) => imageData(w, h);
-    state.createImageData = (w, h) => imageData(w, h);
-    state.createLinearGradient = gradient;
-    state.createRadialGradient = gradient;
-    state.createConicGradient = gradient;
-    state.createPattern = () => ({});
-    state.getLineDash = () => [];
-    state.isPointInPath = () => false;
-    state.getTransform = () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
-    return state;
   }
 
   // ---------------------------------------------------------------- MutationObserver
@@ -1702,7 +1946,8 @@
     UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, ProgressEvent, DOMException,
     URL, URLSearchParams, Headers, Request, Response, XMLHttpRequest, Storage, DOMParser,
     TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
-    MessageChannel, MessagePort, MessageEvent, BroadcastChannel, WebSocket, CloseEvent, Image, Audio, Option, MutationRecord,
+    MessageChannel, MessagePort, MessageEvent, BroadcastChannel, WebSocket, CloseEvent, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
+    ImageData, Path2D, TextMetrics, Image, Audio, Option, MutationRecord,
     MutationObserver, ResizeObserver: Observer, PerformanceObserver: Observer, IntersectionObserver,
     localStorage: localStorageArea, sessionStorage: sessionStorageArea, StorageEvent,
     navigator: {

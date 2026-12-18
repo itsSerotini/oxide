@@ -169,6 +169,8 @@ pub(crate) struct State {
     pub local_storage: Vec<(String, String)>,
     pub local_storage_persists: bool,
     next_socket: u32,
+    /// `<canvas>` bitmaps.
+    pub canvases: crate::canvas::Canvases,
     /// Hover/active/focus state for `:hover` etc. (`estate.focus` mirrors `form.focus`).
     pub estate: ElementState,
     /// Typed values, focus and caret.
@@ -213,6 +215,7 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             local_storage: Vec::new(),
             local_storage_persists: false,
             next_socket: 1,
+            canvases: Default::default(),
             estate: ElementState::default(),
             form: FormState::default(),
             focus_value: None,
@@ -1196,6 +1199,174 @@ fn set_cookie(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
     Ok(JsValue::undefined())
 }
 
+// ---------------------------------------------------------------------------------------
+// Canvas 2D (see `canvas.rs` for the path and paint encodings)
+
+/// `cssColor(text)` → [r, g, b, a] (0–255, alpha 0–1), or `null` if it isn't a colour.
+/// `currentcolor` is black (canvases resolve it against their element; good enough).
+fn css_color(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let text = str_arg(a, 0, ctx)?;
+    let c = match oxide_css::values::color(&parse_values(&text)) {
+        Some(oxide_css::values::ColorValue::Rgba(c)) => c,
+        Some(oxide_css::values::ColorValue::CurrentColor) => oxide_css::values::Rgba::BLACK,
+        None => return Ok(JsValue::null()),
+    };
+    let v = [c.r as f64, c.g as f64, c.b as f64, c.a as f64 / 255.0].map(JsValue::from);
+    Ok(JsArray::from_iter(v, ctx).into())
+}
+
+/// A JS array (or typed array) of numbers.
+fn nums(v: Option<&JsValue>, ctx: &mut Context) -> JsResult<Vec<f64>> {
+    let Some(obj) = v.and_then(JsValue::as_object) else { return Ok(Vec::new()) };
+    if let Ok(a) = boa_engine::object::builtins::JsFloat64Array::from_object(obj.clone()) {
+        return Ok(a.iter(ctx).collect());
+    }
+    let a = JsArray::from_object(obj.clone())?;
+    let n = a.length(ctx)?.min(1 << 24);
+    let mut out = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        out.push(a.get(i, ctx)?.to_number(ctx)?);
+    }
+    Ok(out)
+}
+
+fn num(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<f64> {
+    a.get(i).map_or(Ok(0.0), |v| v.to_number(ctx))
+}
+
+/// Runs `f` on canvas `a[0]`'s bitmap, if it has one.
+fn on_canvas(a: &[JsValue], f: impl FnOnce(&mut crate::canvas::Canvas)) {
+    if let Some(n) = id_arg(a, 0) {
+        with(|st| {
+            if let Some(c) = st.canvases.get_mut(n) {
+                f(c);
+            }
+        });
+    }
+}
+
+fn cv_reset(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (w, h) = (num(a, 1, ctx)?.clamp(0.0, 1e6) as u32, num(a, 2, ctx)?.clamp(0.0, 1e6) as u32);
+    if let Some(n) = id_arg(a, 0) {
+        with(|st| st.canvases.reset(n, w, h));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn cv_fill(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (p, paint) = (nums(a.get(1), ctx)?, nums(a.get(2), ctx)?);
+    let even_odd = a.get(3).is_some_and(JsValue::to_boolean);
+    if let (Some(p), Some(paint)) = (crate::canvas::path(&p), crate::canvas::paint(&paint)) {
+        on_canvas(a, |c| c.fill(&p, &paint, even_odd));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn cv_stroke(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (p, paint) = (nums(a.get(1), ctx)?, nums(a.get(2), ctx)?);
+    let (width, cap, join, miter) = (num(a, 3, ctx)? as f32, num(a, 4, ctx)? as u8, num(a, 5, ctx)? as u8, num(a, 6, ctx)? as f32);
+    let dashes: Vec<f32> = nums(a.get(7), ctx)?.into_iter().map(|d| d as f32).collect();
+    let offset = num(a, 8, ctx)? as f32;
+    if let (Some(p), Some(paint)) = (crate::canvas::path(&p), crate::canvas::paint(&paint)) {
+        on_canvas(a, |c| c.stroke(&p, &paint, width, cap, join, miter, &dashes, offset));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn cv_clear(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    if let Some(p) = crate::canvas::path(&nums(a.get(1), ctx)?) {
+        on_canvas(a, |c| c.clear(&p));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn cv_clip(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let even_odd = a.get(2).is_some_and(JsValue::to_boolean);
+    if let Some(p) = crate::canvas::path(&nums(a.get(1), ctx)?) {
+        on_canvas(a, |c| c.clip(&p, even_odd));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn cv_save(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    on_canvas(a, |c| c.save());
+    Ok(JsValue::undefined())
+}
+
+fn cv_restore(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    on_canvas(a, |c| c.restore());
+    Ok(JsValue::undefined())
+}
+
+/// `cvText(id, text, x, y, font, align, baseline, maxWidth, transform, paint, stroke, lineWidth)`.
+fn cv_text(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let text = str_arg(a, 1, ctx)?;
+    let (x, y) = (num(a, 2, ctx)? as f32, num(a, 3, ctx)? as f32);
+    let Some(font) = crate::canvas::parse_font(&str_arg(a, 4, ctx)?) else { return Ok(JsValue::undefined()) };
+    let (align, baseline) = (num(a, 5, ctx)? as u8, num(a, 6, ctx)? as u8);
+    let max = num(a, 7, ctx)?;
+    let xf = nums(a.get(8), ctx)?;
+    let Ok(xf) = <[f64; 6]>::try_from(xf.as_slice()) else { return Ok(JsValue::undefined()) };
+    let paint = nums(a.get(9), ctx)?;
+    let stroke = a.get(10).is_some_and(JsValue::to_boolean);
+    let width = num(a, 11, ctx)? as f32;
+    let max = (max > 0.0 && max.is_finite()).then_some(max as f32);
+    let path = crate::canvas::text_path(&font, &text, x, y, align, baseline, max, xf.map(|v| v as f32));
+    if let (Some(p), Some(paint)) = (path, crate::canvas::paint(&paint)) {
+        on_canvas(a, |c| if stroke { c.stroke(&p, &paint, width, 0, 0, 10.0, &[], 0.0) } else { c.fill(&p, &paint, false) });
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `cvMeasure(font, text)` → [width, ascent, descent].
+fn cv_measure(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let font =
+        crate::canvas::parse_font(&str_arg(a, 0, ctx)?).unwrap_or_else(|| crate::canvas::parse_font("10px sans-serif").expect("valid"));
+    let (w, asc, desc) = crate::canvas::measure(&font, &str_arg(a, 1, ctx)?);
+    Ok(JsArray::from_iter([w, asc, desc].map(|v| JsValue::from(v as f64)), ctx).into())
+}
+
+/// `cvGet(id, x, y, w, h)` → Uint8Array of un-premultiplied RGBA.
+fn cv_get(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (x, y) = (num(a, 1, ctx)? as i64, num(a, 2, ctx)? as i64);
+    let (w, h) = (num(a, 3, ctx)?.clamp(0.0, 16384.0) as u32, num(a, 4, ctx)?.clamp(0.0, 16384.0) as u32);
+    if (w as u64) * (h as u64) > crate::canvas::MAX_PIXELS {
+        return Err(boa_engine::JsNativeError::range().with_message("getImageData: area too large").into());
+    }
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    on_canvas(a, |c| out = c.read(x, y, w, h));
+    Ok(boa_engine::object::builtins::JsUint8Array::from_iter(out, ctx)?.into())
+}
+
+/// `cvPut(id, rgba, w, h, x, y)`.
+fn cv_put(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(obj) = a.get(1).and_then(JsValue::as_object) else { return Ok(JsValue::undefined()) };
+    let data = boa_engine::object::builtins::JsUint8Array::from_object(obj.clone())?.to_vec(ctx)?;
+    let (w, h) = (num(a, 2, ctx)?.max(0.0) as u32, num(a, 3, ctx)?.max(0.0) as u32);
+    let (x, y) = (num(a, 4, ctx)? as i64, num(a, 5, ctx)? as i64);
+    on_canvas(a, |c| c.write(&data, w, h, x, y));
+    Ok(JsValue::undefined())
+}
+
+/// `cvDraw(dst, src, [sx, sy, sw, sh], [dx, dy, dw, dh], transform, alpha, blend)`.
+fn cv_draw(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(src) = id_arg(a, 1) else { return Ok(JsValue::undefined()) };
+    let f4 = |v: Vec<f64>| <[f64; 4]>::try_from(v.as_slice()).ok().map(|a| a.map(|x| x as f32));
+    let (Some(s), Some(d)) = (f4(nums(a.get(2), ctx)?), f4(nums(a.get(3), ctx)?)) else { return Ok(JsValue::undefined()) };
+    let Ok(xf) = <[f64; 6]>::try_from(nums(a.get(4), ctx)?.as_slice()) else { return Ok(JsValue::undefined()) };
+    let (alpha, blend) = (num(a, 5, ctx)? as f32, num(a, 6, ctx)? as usize);
+    let Some(pixmap) = with(|st| st.canvases.get_mut(src).map(|c| c.snapshot())) else { return Ok(JsValue::undefined()) };
+    on_canvas(a, |c| c.draw(&pixmap, s, d, xf.map(|v| v as f32), alpha, blend));
+    Ok(JsValue::undefined())
+}
+
+/// `cvPng(id)` → the bitmap as PNG bytes (empty without a bitmap).
+fn cv_png(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let mut png = Vec::new();
+    on_canvas(a, |c| png = c.png().unwrap_or_default());
+    Ok(boa_engine::object::builtins::JsUint8Array::from_iter(png, ctx)?.into())
+}
+
 /// Registers every primitive on a global `__oxide` object.
 pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
     let table: &[(&str, boa_engine::native_function::NativeFunctionPointer, usize)] = &[
@@ -1258,6 +1429,20 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("wsOpen", ws_open, 2),
         ("wsSend", ws_send, 2),
         ("wsClose", ws_close, 3),
+        ("cvReset", cv_reset, 3),
+        ("cvFill", cv_fill, 4),
+        ("cvStroke", cv_stroke, 9),
+        ("cvClear", cv_clear, 2),
+        ("cvClip", cv_clip, 3),
+        ("cvSave", cv_save, 1),
+        ("cvRestore", cv_restore, 1),
+        ("cvText", cv_text, 12),
+        ("cvMeasure", cv_measure, 2),
+        ("cvGet", cv_get, 5),
+        ("cvPut", cv_put, 6),
+        ("cvDraw", cv_draw, 7),
+        ("cvPng", cv_png, 1),
+        ("cssColor", css_color, 1),
         ("matchMedia", match_media, 1),
         ("now", now, 0),
         ("setTimer", set_timer, 2),

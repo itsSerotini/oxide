@@ -657,6 +657,9 @@ fn status_pill(ui: &mut Ui, frame: Rect, url: &str) {
 
 /// The decoded image an `<img>` element shows, once loaded.
 fn node_image(page: &Page, n: NodeId) -> Option<Arc<DecodedImage>> {
+    if page.document.element(n).is_some_and(|e| &*e.name == "canvas") {
+        return page.images.get(&oxide_core::image::canvas_key(n));
+    }
     let url = img_source(&page.document, n, &page.base)?;
     page.images.get(url.as_str())
 }

@@ -221,6 +221,13 @@ pub enum FromPage {
         code: Option<u16>,
         reason: String,
     },
+    /// A `<canvas>` bitmap changed: premultiplied RGBA, `width * height * 4` bytes.
+    Canvas {
+        node: NodeId,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    },
     /// `postMessage` to another window: routed (and origin-checked) by the browser.
     PostMessage {
         target: oxide_js::MessageTarget,

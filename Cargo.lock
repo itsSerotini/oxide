@@ -2626,9 +2626,12 @@ name = "oxide-js"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
+ "fontdb",
  "oxide-css",
  "oxide-html",
  "serde",
+ "tiny-skia 0.12.0",
+ "ttf-parser",
  "url",
 ]
 
