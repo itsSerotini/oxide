@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-18):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Next: Milestone 4, performance.** The limits of Phases 6 and 7 are listed in HANDOFF §6c, §6d and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-18):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Now: Phase 8 (real sites: Google and YouTube), section below; then Milestone 4, performance.** The limits of Phases 6 and 7 are listed in HANDOFF §6c, §6d and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -125,6 +125,31 @@ All done on branch `phase7` (one commit per item; HANDOFF §6d describes each an
 - double/triple-click selection, `window.getSelection()`, `<select multiple>`, textarea Up/Down by visual lines;
 - WebSocket `bufferedAmount` back-pressure;
 - testing with a real IME and clipboard (the plumbing has unit and integration tests, but was not driven by hand).
+
+## Phase 8 — Real sites: Google and YouTube
+
+Goal: https://www.google.com/ (homepage and `/search?q=…`) and https://www.youtube.com/ (home page: masthead, guide, chips, a grid of real thumbnails; not playback) load fully. Work happens on branch `phase8`, one commit per blocker with a reduction test.
+
+**How the gaps were found.** `oxide --dump <url> --js` (it now follows script navigations, lays each snapshot out and sends the page its geometry like a window does, and takes `--eval <js>`, `--net`, `--settle`, `--timeout`). The real app was checked with window screenshots. Uncaught errors carry Boa's `line:col`; the site scripts were fetched and read at those positions. YouTube swallows errors inside its scheduler (`yt.logging.errors.log`), so some blockers were found by calling the stuck component from `--eval` (for example `reflowContent()` on the rich grid).
+
+### Gap analysis, in the order things blocked (2026-12-18, main at 5ce1207)
+
+| # | Site | Symptom | Cause | Status |
+|---|---|---|---|---|
+| 1 | YouTube | The broker thread panicked (`index out of bounds` in `Document::node`) | A renderer's canvas frame named a node newer than the browser's copy of the DOM; the broker indexed with it unchecked | ✅ DOM sent before canvas frames; `Document::get_element` for untrusted ids |
+| 2 | Google | Search stops at a 19-element page asking to navigate to `…&sei=…` | That page is Google's JS check: it runs a script VM, sets an `SG_SS` cookie and reloads. `--dump` didn't follow script navigations | ✅ followed. **Google then answers 429 with the `/sorry` reCAPTCHA page.** Per HANDOFF §8.2 Oxide doesn't disguise itself or get around bot checks; the legitimate path is the user solving the captcha (see 2b) |
+| 2b | Google | The `/sorry` page's reCAPTCHA iframe | Needs the reCAPTCHA widget to work inside an iframe | open |
+| 3 | YouTube | `TypeError` in an inline script (5:369) | `performance.timing` missing | ✅ `Performance` with timing, navigation, marks/measures |
+| 4 | YouTube | `TypeError` in `webcomponents-all-noPatch.js` (291:440), then `Window is not defined` | ShadyDOM (forced on by YouTube) patches every interface prototype; we had no `CDATASection`, `ProcessingInstruction`, `Window`, and every element was a bare `Element` | ✅ platform-shaped interfaces (HTML*/SVG* classes), `DocumentFragment` as a Node, real `<template>.content`, `Window` |
+| 5 | YouTube | ~20 s stall, then `not a callable function` ×24 in `_nameChanged` | String reflectors for `async`/`defer` sat on `Element.prototype`; Polymer only adds its own `async()` when the base has none | ✅ reflectors moved to their interfaces |
+| 6 | YouTube | `Range is not defined`, `AnimationEvent is not defined` | Missing interfaces (named in type metadata) | ✅ `Range`/`StaticRange`/`Selection`, real `compareDocumentPosition`, ~17 event interfaces |
+| 7 | YouTube | `not a callable function` in template code | `el.attributes` was an array of plain objects (`getNamedItem` missing); `el.style = …` threw | ✅ live `NamedNodeMap`/`Attr`; `style` forwards to `cssText` |
+| 8 | YouTube | The rich grid stayed empty, no error | Errors in promise jobs vanished (no rejection tracking); the grid lays out only from `ResizeObserver`, which was a no-op | ✅ `unhandledrejection` + logging; `ResizeObserver` from layout geometry |
+| 9 | YouTube | Icons and logo were grey boxes | No inline `<svg>` rendering | ✅ rasterised with resvg in the broker |
+| 10 | YouTube | Icons washed out | `z-index: -1` backdrop painted over in-flow content | ✅ negative z-index paints under its stacking context's content |
+| 11 | YouTube | Page unresponsive for ~20 s (the hang bar shows at 10 s; the watchdog kills at 30 s) | Boa parses the 9.8 MB `m=late,app` bundle at ~1.2 MB/s (8.4 s) and compiles it in 9.2 s; execution is small | open (performance; see below) |
+| 12 | YouTube | Mini-guide (Home/Shorts/Subscriptions/You) not painted; search box corners; mic button | Layout/paint gaps still being narrowed down | open |
+| 13 | YouTube | A signed-out, cookie-less visitor gets no video grid on the home page | Not a bug: YouTube serves a "Try searching to get started" nudge to new visitors (Chrome shows the same). Thumbnails are checked on `/results?search_query=…` instead | n/a |
 
 ## Milestone 4 — Performance (interleave with 2–3)
 
