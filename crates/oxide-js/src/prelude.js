@@ -13,6 +13,19 @@
   let readyState = 'loading';
   let currentScript = null;
 
+  // A node's document: the page, or a separate one for subtrees rooted in a template's
+  // contents (the inert "template contents owner document") or in a `createHTMLDocument`
+  // / `DOMParser` document. Only the page has a browsing context, so only it creates
+  // custom elements upgraded (Polymer builds `<dom-repeat>`s in template contents with
+  // `ownerDocument.createElement` and copies binding text onto them).
+  const otherDocuments = new Map(); // root node id -> document
+  function nodeDocument(id) {
+    for (let p = O.parent(id); p !== null; p = O.parent(id)) id = p;
+    return otherDocuments.get(id) || document;
+  }
+  let inertDocument = null;
+  const templateOwnerDocument = () => inertDocument || (inertDocument = createDetachedDocument());
+
   function wrap(id) {
     if (id === null || id === undefined || id < 0) return null;
     let w = cache.get(id);
@@ -286,7 +299,7 @@
     get nodeValue() { const t = this.nodeType; return t === 3 || t === 8 ? O.text(this.__id) : null; }
     set nodeValue(v) { const t = this.nodeType; if (t === 3 || t === 8) O.setText(this.__id, String(v)); }
     get isConnected() { return O.isConnected(this.__id); }
-    get ownerDocument() { return this === document ? null : document; }
+    get ownerDocument() { return this === document || this.nodeType === 9 ? null : nodeDocument(this.__id); }
     appendChild(c) { return insert(this, c, null); }
     insertBefore(c, r) { return insert(this, c, r || null); }
     removeChild(c) {
@@ -480,7 +493,7 @@
     get prefix() { return null; }
     get specified() { return true; }
     get ownerElement() { return this._el; }
-    get ownerDocument() { return document; }
+    get ownerDocument() { return this._el ? this._el.ownerDocument : document; }
     get value() { return this._el ? (O.getAttr(this._el.__id, this._name) ?? this._value) : this._value; }
     set value(v) { this._value = String(v); if (this._el) O.setAttr(this._el.__id, this._name, this._value); }
     get nodeValue() { return this.value; }
@@ -1279,6 +1292,7 @@
       fragments.add(f);
       for (let c = O.firstChild(id); c !== null; c = O.firstChild(id)) O.insertBefore(f, c, -1);
       templateContents.set(id, f);
+      otherDocuments.set(f, templateOwnerDocument());
     }
     return wrap(f);
   }
@@ -1522,6 +1536,8 @@
   // A separate document (`createHTMLDocument`, `DOMParser`): a detached <html> subtree in
   // the same arena, so scratch work (e.g. jQuery's feature tests) never touches the page.
   class DetachedDocument extends Document {
+    get nodeType() { return 9; }
+    get nodeName() { return '#document'; }
     get documentElement() { return wrap(this.__html); }
     get head() { return wrap(O.children(this.__html)[0] ?? -1); }
     get body() { return wrap(O.children(this.__html)[1] ?? -1); }
@@ -1540,6 +1556,7 @@
     O.insertBefore(html, O.createElement('head'), -1);
     O.insertBefore(html, O.createElement('body'), -1);
     const d = Object.create(DetachedDocument.prototype);
+    otherDocuments.set(html, d);
     Object.defineProperty(d, '__html', { value: html });
     // The wrapper's own id is the <html>, so node operations stay inside it.
     Object.defineProperty(d, '__id', { value: html });
@@ -2573,7 +2590,7 @@
     const create = Document.prototype.createElement;
     Document.prototype.createElement = function (t) {
       const el = create.call(this, t);
-      if (ceRegistry.has(el.localName)) ceUpgrade(el);
+      if (this === document && ceRegistry.has(el.localName)) ceUpgrade(el);
       return el;
     };
   }

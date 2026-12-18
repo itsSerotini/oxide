@@ -358,3 +358,37 @@ fn document_all_is_the_legacy_undetectable_collection() {
         assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
     }
 }
+
+#[test]
+fn template_contents_have_an_inert_owner_document() {
+    // Polymer turns `<template is="dom-repeat" items="[[…]]">` into a `<dom-repeat>` made
+    // with `template.content.ownerDocument.createElement` and copies the binding text
+    // onto it. That document has no browsing context, so the element mustn't upgrade
+    // (and read `[[…]]` as data) until a stamped copy is inserted into the page.
+    let mut r = rt("<body><template id=t><p>x</p></template></body>");
+    run(
+        &mut r,
+        "window.seen = [];
+         customElements.define('x-rep', class extends HTMLElement {
+           static get observedAttributes() { return ['items']; }
+           attributeChangedCallback(n, o, v) { seen.push(v); }
+         });
+         window.t = document.getElementById('t'); window.doc = t.content.ownerDocument;
+         window.rep = doc.createElement('x-rep'); rep.setAttribute('items', '[[data]]');
+         t.content.appendChild(rep);",
+    );
+    let checks = [
+        ("doc !== document && doc === t.content.firstChild.ownerDocument && doc.nodeType", "9"),
+        ("t.ownerDocument === document && doc.defaultView === null && doc.ownerDocument === null", "true"),
+        ("seen.length + ':' + (rep instanceof customElements.get('x-rep'))", "0:false"),
+        (
+            "(() => { rep.removeAttribute('items'); const c = document.importNode(t.content, true); document.body.appendChild(c); const up = document.querySelector('x-rep'); up.setAttribute('items', 'ok'); return seen.join() + ':' + (up instanceof customElements.get('x-rep')) + ':' + (up.ownerDocument === document); })()",
+            "ok:true:true",
+        ),
+        ("document.implementation.createHTMLDocument('d').body.ownerDocument.title", "d"),
+        ("document.createElement('x-rep') instanceof customElements.get('x-rep')", "true"),
+    ];
+    for (src, want) in checks {
+        assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
+    }
+}
