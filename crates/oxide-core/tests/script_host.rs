@@ -507,3 +507,34 @@ fn websockets_run_through_the_broker() {
         }
     }
 }
+
+#[test]
+fn a_canvas_created_and_drawn_by_a_script_reaches_the_browser() {
+    // The canvas is newer than any document the browser has seen when its first frame
+    // is drawn: the renderer must send the DOM first (and the browser must never index
+    // its document with a node id it doesn't have).
+    let (mut loader, _tab, _page) = load(
+        "<body><script>
+           const c = document.createElement('canvas'); c.id = 'c'; c.width = 8; c.height = 4;
+           document.body.append(c);
+           c.getContext('2d').fillRect(0, 0, 8, 4);
+         </script>",
+    );
+    let page = wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. }
+            if page
+                .document
+                .descendants(Document::ROOT)
+                .any(|n| page.document.element(n).is_some_and(|e| e.id.as_deref() == Some("c"))) =>
+        {
+            Some(page.clone())
+        }
+        _ => None,
+    });
+    let key = oxide_core::image::canvas_key(by_id(&page.document, "c"));
+    let img = wait(&mut loader, |e| match e {
+        LoadEvent::ImagesUpdated { .. } => page.images.get(&key),
+        _ => None,
+    });
+    assert_eq!((img.raster_width, img.raster_height), (8, 4));
+}

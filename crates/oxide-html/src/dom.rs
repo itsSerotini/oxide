@@ -227,6 +227,12 @@ impl Document {
         self.node(id).element()
     }
 
+    /// Like [`Document::element`], but `None` for an id this document doesn't have
+    /// (for ids that come from untrusted input, such as a renderer).
+    pub fn get_element(&self, id: NodeId) -> Option<&ElementData> {
+        self.nodes.get(id.index()).and_then(Node::element)
+    }
+
     /// Creates a detached node.
     pub fn create(&mut self, data: NodeData) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);

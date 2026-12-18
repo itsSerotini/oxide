@@ -213,16 +213,16 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
 
 /// Sends the DOM (if it changed) and the interaction state to the browser.
 fn publish(rt: &mut Runtime, link: &dyn Link) {
+    let dom = rt.take_dirty();
+    let interaction = rt.take_interaction_dirty();
+    if dom || interaction {
+        let document = dom.then(|| Arc::new(rt.with_document(|d| d.clone())));
+        link.send(FromPage::Update { document, url: rt.url(), state: rt.element_state(), form: rt.form_state() });
+    }
+    // After the DOM: the browser only accepts frames for canvases its copy has.
     for (node, width, height, pixels) in rt.take_canvas_frames() {
         link.send(FromPage::Canvas { node, width, height, pixels });
     }
-    let dom = rt.take_dirty();
-    let interaction = rt.take_interaction_dirty();
-    if !dom && !interaction {
-        return;
-    }
-    let document = dom.then(|| Arc::new(rt.with_document(|d| d.clone())));
-    link.send(FromPage::Update { document, url: rt.url(), state: rt.element_state(), form: rt.form_state() });
 }
 
 // ---------------------------------------------------------------------------------------

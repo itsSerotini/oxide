@@ -652,7 +652,7 @@ impl Broker {
             FromPage::Canvas { node, width, height, pixels } => {
                 // Untrusted: a canvas of this page, with exactly the pixels its size needs.
                 let p = &self.page;
-                let is_canvas = p.document.element(node).is_some_and(|e| &*e.name == "canvas");
+                let is_canvas = p.document.get_element(node).is_some_and(|e| &*e.name == "canvas");
                 let area = width as u64 * height as u64;
                 if is_canvas && area > 0 && area <= 4096 * 4096 && pixels.len() as u64 == area * 4 {
                     let img = crate::image::DecodedImage {
