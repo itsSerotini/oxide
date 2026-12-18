@@ -138,7 +138,7 @@ Goal: https://www.google.com/ (homepage and `/search?q=…`) and https://www.you
 - **Google search:** the JS check page now runs to the end (it sets its `SG_SS` cookie and reloads). Google then answers **429 with its `/sorry` reCAPTCHA page**, and the "I'm not a robot" widget renders in its iframe. Per HANDOFF §8.2, Oxide doesn't disguise itself or try to get around the bot check; the legitimate path is the user solving the captcha. That needs **Web Workers** (`Worker is not defined` inside the reCAPTCHA frame), which Oxide doesn't have yet.
 - **YouTube home:** the app boots (Polymer + ShadyDOM, ~1,600 elements). The masthead renders with its logo, icons, search box and Sign in, and the home feed shows the "Try searching to get started" nudge, which is what YouTube gives a signed-out visitor without history (Chrome shows the same; there is no video grid to show). The mini-guide (Home/Shorts/Subscriptions/More) is built and laid out but doesn't paint its labels (open, below).
 - **YouTube search results** (`/results?search_query=…`, where a signed-out visitor does get a thumbnail grid): the results now show (20 `ytd-video-renderer`s, page ~7,800 px tall) with thumbnails (loaded as they near the viewport), titles, duration and "New"/"4K" badges, the summary card and the Shorts shelf. The channel name and view-count lines are built and laid out but not painted (22, below).
-- **Load time:** YouTube's page is unresponsive for ~20 s while Boa parses and compiles the 9.8 MB `m=late,app` bundle. The hang bar shows at 10 s; the watchdog would kill the page at 30 s.
+- **Load time:** YouTube's 9.8 MB `m=late,app` bundle now takes ~4 s (parse 2.2 s, compile 0.8 s, run 1.1 s; it took ~18 s to parse and compile before Boa's scopes were fixed). In the app the results' text shows ~10 s after opening the page and thumbnails by ~20 s; the renderer then keeps one core busy ~18 s more running YouTube's scheduled jobs, and the logo and icons appear at ~28 s (14, below).
 
 ### Gap analysis, in the order things blocked
 
@@ -157,7 +157,7 @@ Goal: https://www.google.com/ (homepage and `/search?q=…`) and https://www.you
 | 11 | YouTube | Mini-guide empty; `/youtubei/v1/guide` answered 400 | `screen.height` was 691.25; the API wants an int32 | ✅ window and screen sizes are whole pixels |
 | 12 | YouTube | Animated guide path waited for `transitionend` forever | `CSS` global missing; YouTube animates only if `CSS.supports('clip-path', …)` | ✅ `CSS.supports` answers for what Oxide implements (no clip-path), `CSS.escape` |
 | 13 | Google | In the app, the check died with `RuntimeLimitError: reached the maximum stack size` | Boa's default value stack (10,240 values) | ✅ raised to 1 Mi values |
-| 14 | YouTube | ~20 s unresponsive while loading | Boa parses at ~1.2 MB/s (8.4 s) and compiles in 9.2 s the 9.8 MB bundle; execution is small | open: needs engine work (lazy function compilation, a faster parser) or a bytecode cache; see Milestone 4 |
+| 14 | YouTube | Slow load: the page stays busy ~25 s | (a) Boa's scopes found names with a linear scan, so a function with N `var`s parsed and compiled in O(N²); YouTube's bundle is one function: 8.3 s parse + 9.4 s compile. (b) After it, ~18 s of YouTube's scheduled jobs (timer callbacks) run in Boa's interpreter. Measured: natives take ~1% of that, the prelude's DOM layer a minority (its time includes the callbacks it runs), publishing snapshots <5%; debug assertions in dependencies make no difference | (a) ✅ `vendor/boa_ast` patch: 2.2 s + 0.8 s; per-script timings are logged ("slow script"). (b) open: profile Boa's VM with a sampling profiler (e.g. samply) to find the hot paths |
 | 15 | Google | reCAPTCHA can't be solved | `Worker is not defined` in the reCAPTCHA frame | open: dedicated Workers (a second Boa runtime per worker in the renderer, `postMessage` between them) |
 | 16 | YouTube | Search results built but not shown | The results container's `hidden="[[data.hideContents]]"` binding got a truthy value. YouTube's binding sanitizer (polymer-resin) passes falsy values through with `v \|\| v === document.all ? check(v) : v`; `document.all` was undefined, so `undefined` was "sanitized" into the placeholder `"zClosurez"` | ✅ `document.all` is a real `[[IsHTMLDDA]]` `HTMLAllCollection` (Boa's Annex B support) |
 | 17 | YouTube | Mini-guide entries don't paint | Built and laid out (64×46 each), `yt-icon` hidden by YouTube in its `rail` style, the label span laid out (27×16) but not painted | open |
@@ -170,7 +170,7 @@ Goal: https://www.google.com/ (homepage and `/search?q=…`) and https://www.you
 ### Suggested order for the rest
 
 1. **22** (byline paint): the last visible difference on the results page.
-2. **14** (parse/compile time): the load is close to the watchdog's 30 s kill, and it's slower on smaller machines.
+2. **14b** (script execution): the renderer is busy ~18 s after the bundle runs; the logo, icons and the player script wait behind it.
 3. **15** (Workers): unblocks solving reCAPTCHA, and many sites use workers.
 4. **19** (transition events), **17**, **18**.
 
@@ -179,7 +179,7 @@ Goal: https://www.google.com/ (homepage and `/search?q=…`) and https://www.you
 Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low memory per tab.
 
 - **Incremental restyle** after DOM mutations (today every mutation re-runs a ~35 ms cascade), plus a Bloom filter for descendant selectors.
-- **Large JavaScript (found in Phase 8):** Boa parses YouTube's 9.8 MB `m=late,app` bundle in ~8.4 s and compiles it in ~9.2 s (dev profile; Boa itself is built optimised), so the page is unresponsive for ~20 s. Options: lazy compilation of function bodies, a faster parser upstream, or caching compiled code per script URL and hash.
+- **Large JavaScript (found in Phase 8):** with the `boa_ast` patch (`vendor/README.md`) YouTube's bundle parses in 2.2 s and compiles in 0.8 s (was 8.3 s + 9.4 s). Left: Boa parses at ~4 MB/s; `boa_engine`'s declaration instantiation still checks names with `Vec::contains` (quadratic, but only for much bigger functions); and ~18 s of YouTube's scheduled jobs in the interpreter. Options: a sampling profile of Boa's VM, lazy compilation of function bodies, caching compiled code per script URL and hash.
 - **Large CSS:** YouTube's 3.8 MB now parses and styles in ~150 ms (measured 2026-12-18), down from the ~2 s noted earlier; re-measure before working on it. `cssparser` is still pinned and unused.
 - **Compositor:** damage tracking, retained page layers or tiles so scrolling doesn't re-emit every item, an image atlas and mipmaps.
 - **Benchmarks:** add a `--bench` mode or criterion benches for parse, cascade and layout on saved page fixtures, so regressions show up in CI.
