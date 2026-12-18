@@ -3,7 +3,7 @@
 
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>]";
+const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--settle <ms>] [--timeout <s>] [--no-follow]";
 
 fn main() -> anyhow::Result<()> {
     // A renderer process (started by the browser): its own minimal entry point.
@@ -29,21 +29,25 @@ fn main() -> anyhow::Result<()> {
         return oxide_ui::run_with_options(args, devtools);
     }
     let mut url = None;
-    let mut width = 1280.0;
-    let mut lines = 200;
-    let mut js = false;
-    let mut click: Option<String> = None;
+    let mut opts = DumpOptions::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dump" => url = it.next().cloned(),
-            "--js" => js = true,
+            "--js" => opts.js = true,
             "--click" => {
-                click = it.next().cloned();
-                js = true;
+                opts.click = it.next().cloned();
+                opts.js = true;
             }
-            "--width" => width = it.next().and_then(|w| w.parse().ok()).unwrap_or(width),
-            "--lines" => lines = it.next().and_then(|n| n.parse().ok()).unwrap_or(lines),
+            "--eval" => {
+                opts.eval.extend(it.next().cloned());
+                opts.js = true;
+            }
+            "--width" => opts.width = it.next().and_then(|w| w.parse().ok()).unwrap_or(opts.width),
+            "--lines" => opts.lines = it.next().and_then(|n| n.parse().ok()).unwrap_or(opts.lines),
+            "--settle" => opts.settle_ms = it.next().and_then(|n| n.parse().ok()).unwrap_or(opts.settle_ms),
+            "--timeout" => opts.timeout_s = it.next().and_then(|n| n.parse().ok()).unwrap_or(opts.timeout_s),
+            "--no-follow" => opts.follow = false,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -52,38 +56,84 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let Some(url) = url else { anyhow::bail!(USAGE) };
-    dump(&url, width, lines, js, click.as_deref())
+    dump(&url, &opts)
 }
 
+/// `--dump` settings.
+struct DumpOptions {
+    width: f32,
+    lines: usize,
+    js: bool,
+    click: Option<String>,
+    /// Expressions evaluated in the page after it settles; their values are printed.
+    eval: Vec<String>,
+    /// How long the page must stay unchanged to count as settled.
+    settle_ms: u64,
+    /// Overall time limit for loading (all navigations together).
+    timeout_s: u64,
+    /// Follow navigations the page's scripts ask for, as a tab would.
+    follow: bool,
+}
+
+impl Default for DumpOptions {
+    fn default() -> Self {
+        Self { width: 1280.0, lines: 200, js: false, click: None, eval: Vec::new(), settle_ms: 1500, timeout_s: 30, follow: true }
+    }
+}
+
+/// Most script navigations `--dump` follows before it stops at the current page.
+const MAX_FOLLOWED_NAVIGATIONS: usize = 5;
+
 /// Loads through the real loader and script thread; returns the page after scripts
-/// settle (no DOM snapshot for `settle`).
+/// settle (no DOM snapshot for `settle`). Script navigations are followed like a tab
+/// follows them (same loader, so the same cookie jar), up to a limit.
 fn load_with_scripts(
     url: url::Url,
     media: oxide_css::media::MediaContext,
-    click: Option<&str>,
+    opts: &DumpOptions,
 ) -> anyhow::Result<std::sync::Arc<oxide_core::page::Page>> {
     use oxide_core::loader::{LoadEvent, Loader};
     use std::time::{Duration, Instant};
     let mut loader = Loader::new(oxide_net::HttpsMode::HttpsOnly, std::sync::Arc::new(|| {}))?;
     loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
     let tab = oxide_core::TabId(1);
-    loader.start(tab, 1, url, media);
-    let mut page = None;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let settle = Duration::from_millis(1500);
+    let mut nav = 1;
+    loader.start(tab, nav, url, media);
+    let mut page: Option<std::sync::Arc<oxide_core::page::Page>> = None;
+    let mut followed = 0;
+    let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
+    let settle = Duration::from_millis(opts.settle_ms);
     let mut last_change = Instant::now();
-    while Instant::now() < deadline {
+    'load: while Instant::now() < deadline {
         for e in loader.drain() {
             match e {
-                LoadEvent::Done { result, .. } => {
+                LoadEvent::Done { nav: n, result, .. } if n == nav => {
                     page = Some(result?);
                     last_change = Instant::now();
                 }
-                LoadEvent::Updated { page: p, .. } => {
+                LoadEvent::Updated { nav: n, page: p, .. } if n == nav => {
                     page = Some(p);
                     last_change = Instant::now();
                 }
-                LoadEvent::Navigate { url, .. } => println!("script navigation requested: {url}"),
+                LoadEvent::Navigate { nav: n, url, post, .. } if n == nav => {
+                    println!("script navigation requested: {url}");
+                    let base = page.as_ref().map(|p| p.url.clone());
+                    let target = match &base {
+                        Some(b) => b.join(&url).ok(),
+                        None => url::Url::parse(&url).ok(),
+                    };
+                    if opts.follow
+                        && followed < MAX_FOLLOWED_NAVIGATIONS
+                        && let Some(target) = target
+                    {
+                        followed += 1;
+                        nav += 1;
+                        page = None;
+                        last_change = Instant::now();
+                        loader.start_with(tab, nav, target, post, media);
+                        continue 'load;
+                    }
+                }
                 _ => {}
             }
         }
@@ -93,6 +143,34 @@ fn load_with_scripts(
         std::thread::sleep(Duration::from_millis(20));
     }
     let page = page.ok_or_else(|| anyhow::anyhow!("timed out"))?;
+    if let Some(log) = loader.devtools_log(tab) {
+        for e in log.lock().console.iter().filter(|e| e.level == oxide_core::devtools::LogLevel::Error) {
+            println!("console error: {}", e.text);
+        }
+    }
+    for src in &opts.eval {
+        let Some(log) = loader.devtools_log(tab) else { break };
+        let seen = log.lock().console.len();
+        if !loader.eval(tab, src) {
+            println!("eval: the page has no live script host");
+            break;
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut answer = None;
+        while answer.is_none() && Instant::now() < until {
+            let _ = loader.drain();
+            answer = log
+                .lock()
+                .console
+                .iter()
+                .skip(seen)
+                .find(|e| e.source == oxide_core::devtools::ConsoleSource::Result)
+                .map(|e| format!("{}{}", if e.level == oxide_core::devtools::LogLevel::Error { "error: " } else { "" }, e.text));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("eval {src}\n  => {}", answer.unwrap_or_else(|| "(no answer)".into()));
+    }
+    let click = opts.click.as_deref();
     // `--click <selector>`: click the first match and report what the page does.
     if let Some(sel) = click {
         let list =
@@ -120,10 +198,11 @@ fn load_with_scripts(
 }
 
 /// Fetches, parses and styles a page without opening a window.
-fn dump(input: &str, width: f32, lines: usize, js: bool, click: Option<&str>) -> anyhow::Result<()> {
+fn dump(input: &str, opts: &DumpOptions) -> anyhow::Result<()> {
+    let (width, lines, js, click) = (opts.width, opts.lines, opts.js, opts.click.as_deref());
     let url = url::Url::parse(&oxide_core::resolve_input(input))?;
     let media = oxide_css::media::MediaContext { width, height: width * 0.625, ..Default::default() };
-    let page = if js { load_with_scripts(url, media, click)? } else { std::sync::Arc::new(oxide_core::page::load_blocking(url, media)?) };
+    let page = if js { load_with_scripts(url, media, opts)? } else { std::sync::Arc::new(oxide_core::page::load_blocking(url, media)?) };
     let s = &page.stats;
     println!("{} {} {}", page.http_version, page.status, page.url);
     println!("title:  {}", page.title.as_deref().unwrap_or("(none)"));
