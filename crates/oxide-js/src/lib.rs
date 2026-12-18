@@ -16,11 +16,14 @@ mod input;
 mod modules;
 mod natives;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
-use boa_engine::{Context, JsString, JsValue, Source, js_string};
+use boa_engine::builtins::promise::{OperationType, Promise, PromiseState};
+use boa_engine::context::HostHooks;
+use boa_engine::object::builtins::JsPromise;
+use boa_engine::{Context, JsObject, JsString, JsValue, Source, js_string};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
@@ -67,6 +70,7 @@ pub struct FetchResponse {
 pub struct Runtime {
     ctx: Context,
     modules: Rc<modules::Modules>,
+    hooks: Rc<Hooks>,
     /// Inside the script checkpoint (inserted scripts don't start re-entrantly).
     in_checkpoint: Cell<bool>,
 }
@@ -79,6 +83,24 @@ pub struct Runtime {
 /// far beyond what a real page runs in one loop.
 pub const LOOP_ITERATION_LIMIT: u64 = 1 << 28;
 
+/// Boa's host hooks. Only the promise rejection tracker differs from the defaults: it
+/// keeps the promises rejected with no handler, which the end of each microtask
+/// checkpoint reports (HTML's "notify about rejected promises").
+#[derive(Default)]
+struct Hooks {
+    rejected: RefCell<Vec<JsObject<Promise>>>,
+}
+
+impl HostHooks for Hooks {
+    fn promise_rejection_tracker(&self, promise: &JsObject<Promise>, operation: OperationType, _: &mut Context) {
+        let mut list = self.rejected.borrow_mut();
+        match operation {
+            OperationType::Reject => list.push(promise.clone()),
+            OperationType::Handle => list.retain(|p| !JsObject::equals(&p.clone().upcast(), &promise.clone().upcast())),
+        }
+    }
+}
+
 impl Runtime {
     /// Overrides [`LOOP_ITERATION_LIMIT`] (tests use a small one).
     pub fn set_loop_iteration_limit(&mut self, limit: u64) {
@@ -89,7 +111,9 @@ impl Runtime {
     pub fn new(doc: Document, url: Url, viewport: (f32, f32)) -> Self {
         natives::install(doc, url, viewport);
         let modules = Rc::new(modules::Modules::default());
-        let mut ctx = Context::builder().module_loader(modules.clone()).build().expect("building a context cannot fail");
+        let hooks = Rc::new(Hooks::default());
+        let mut ctx =
+            Context::builder().module_loader(modules.clone()).host_hooks(hooks.clone()).build().expect("building a context cannot fail");
         ctx.runtime_limits_mut().set_recursion_limit(4096);
         ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
         natives::register(&mut ctx).expect("registering natives cannot fail");
@@ -98,7 +122,7 @@ impl Runtime {
             panic!("prelude failed: {e}");
         }
         let _ = ctx.run_jobs();
-        Self { ctx, modules, in_checkpoint: Cell::new(false) }
+        Self { ctx, modules, hooks, in_checkpoint: Cell::new(false) }
     }
 
     fn call_global(&mut self, name: &str, args: &[JsValue]) {
@@ -131,6 +155,7 @@ impl Runtime {
                 self.report(&format!("Uncaught (in promise) {e}"));
             }
             if natives::with(|st| st.mutations.is_empty()) {
+                self.notify_rejections();
                 return;
             }
             let f = self.ctx.global_object().get(js_string!("__oxide_deliverMutations"), &mut self.ctx).unwrap_or_default();
@@ -140,6 +165,31 @@ impl Runtime {
                 self.report(&format!("Uncaught {e}"));
             }
         }
+    }
+
+    /// Promises still rejected without a handler at the end of a checkpoint fire
+    /// `unhandledrejection` at the window; unless that is cancelled, the reason is
+    /// logged as `Uncaught (in promise)`. (Late handlers don't fire `rejectionhandled`.)
+    fn notify_rejections(&mut self) {
+        let rejected = std::mem::take(&mut *self.hooks.rejected.borrow_mut());
+        if rejected.is_empty() {
+            return;
+        }
+        let notify = self.ctx.global_object().get(js_string!("__oxide_unhandledRejection"), &mut self.ctx).unwrap_or_default();
+        for p in rejected {
+            let PromiseState::Rejected(reason) = JsPromise::from(p.clone()).state() else { continue };
+            let promise: JsValue = p.upcast().into();
+            match notify.as_callable() {
+                Some(f) => {
+                    if let Err(e) = f.call(&JsValue::undefined(), &[promise, reason], &mut self.ctx) {
+                        self.report(&format!("Uncaught {e}"));
+                    }
+                }
+                None => self.report(&format!("Uncaught (in promise) {}", reason.display())),
+            }
+        }
+        // Handlers may have queued more jobs.
+        let _ = self.ctx.run_jobs();
     }
 
     /// Evaluates code typed into the DevTools console at global scope and returns its
@@ -361,6 +411,7 @@ impl Runtime {
                     let evaluated = module.link(&mut self.ctx).and_then(|()| module.evaluate(&mut self.ctx));
                     match evaluated {
                         Ok(p) => {
+                            modules::mark_handled(&p, &mut self.ctx);
                             self.run_jobs();
                             if let boa_engine::builtins::promise::PromiseState::Rejected(e) = p.state() {
                                 let msg = format!("Uncaught {}", e.display());

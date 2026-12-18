@@ -2675,6 +2675,56 @@
     }
   }
   const recheckIntersections = () => { for (const o of intersectionObservers) o._check(); };
+  // Size changes, from the browser's layout. Like browsers, an observer first reports each
+  // connected target as soon as it starts observing, then every change. Layout here is
+  // asynchronous, so a target that hasn't been laid out yet is first reported at 0×0
+  // (what its getBoundingClientRect says too) and its real size arrives as a change
+  // after the next layout; pages that skip the first callback (YouTube's grid) still see
+  // the real size. Sizes are border boxes: the renderer has no computed styles to take
+  // padding and borders off with. Targets that aren't rendered count as 0×0.
+  const resizeObservers = new Set();
+  class ResizeObserverSize { constructor(w, h) { this.inlineSize = w; this.blockSize = h; } }
+  class ResizeObserverEntry {
+    constructor(target, w, h) {
+      this.target = target;
+      this.contentRect = mkRect(0, 0, w, h);
+      const sizes = Object.freeze([new ResizeObserverSize(w, h)]);
+      this.borderBoxSize = sizes; this.contentBoxSize = sizes; this.devicePixelContentBoxSize = sizes;
+    }
+  }
+  let resizeCheckQueued = false;
+  function queueResizeCheck() {
+    if (resizeCheckQueued) return;
+    resizeCheckQueued = true;
+    setTimeout(() => { resizeCheckQueued = false; recheckResizes(); }, 0);
+  }
+  class ResizeObserver {
+    constructor(cb) {
+      if (typeof cb !== 'function') throw new TypeError("Failed to construct 'ResizeObserver': parameter 1 is not of type 'Function'.");
+      this._cb = cb; this._targets = new Map();
+    }
+    observe(el) {
+      if (!(el instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+      this._targets.set(el, null);
+      resizeObservers.add(this);
+      queueResizeCheck();
+    }
+    unobserve(el) { this._targets.delete(el); }
+    disconnect() { this._targets.clear(); resizeObservers.delete(this); }
+    _check() {
+      const entries = [];
+      for (const [el, last] of this._targets) {
+        if (last === null && !el.isConnected) continue;
+        const r = O.rect(el.__id);
+        const w = r ? r[2] : 0, h = r ? r[3] : 0;
+        if (last === null || w !== last[0] || h !== last[1]) { this._targets.set(el, [w, h]); entries.push(new ResizeObserverEntry(el, w, h)); }
+      }
+      if (entries.length) {
+        try { this._cb.call(this, entries, this); } catch (e) { reportError(e); }
+      }
+    }
+  }
+  const recheckResizes = () => { for (const o of [...resizeObservers]) o._check(); };
   const b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   global.btoa = (s) => {
     s = String(s); let o = '';
@@ -2856,7 +2906,7 @@
     TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
     MessageChannel, MessagePort, MessageEvent, BroadcastChannel, WebSocket, CloseEvent, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
     ImageData, Path2D, TextMetrics, Image, Audio, Option, MutationRecord,
-    MutationObserver, ResizeObserver: Observer, PerformanceObserver, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, IntersectionObserver,
+    MutationObserver, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, PerformanceObserver, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, IntersectionObserver,
     localStorage: localStorageArea, sessionStorage: sessionStorageArea, StorageEvent,
     navigator: {
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
@@ -3268,8 +3318,13 @@
       perfMark('loadEventEnd');
     }
   };
+  global.__oxide_unhandledRejection = (promise, reason) => {
+    const ev = trusted(new PromiseRejectionEvent('unhandledrejection', { promise, reason, cancelable: true }));
+    dispatch(global, ev);
+    if (!ev.defaultPrevented) O.log('error', 'Uncaught (in promise) ' + fmt(reason) + (reason && reason.stack ? '\n' + reason.stack : ''));
+  };
   global.__oxide_resize = () => dispatch(global, new Event('resize'));
-  global.__oxide_geometry = () => recheckIntersections();
+  global.__oxide_geometry = () => { recheckIntersections(); recheckResizes(); };
   global.__oxide_scrolled = () => { dispatch(document, new Event('scroll')); dispatch(global, new Event('scroll')); recheckIntersections(); };
   global.__oxide_fetchDone = (id, ok, status, statusText, url, body, headers) => {
     const p = pending.get(id);

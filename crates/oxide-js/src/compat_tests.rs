@@ -9,6 +9,12 @@ fn rt(html: &str) -> Runtime {
     Runtime::new(oxide_html::parse(html), Url::parse("https://example.test/dir/page.html").unwrap(), (1024.0, 768.0))
 }
 
+fn find_id(r: &Runtime, id: &str) -> oxide_html::NodeId {
+    r.with_document(|d| {
+        d.descendants(oxide_html::Document::ROOT).find(|&n| d.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap()
+    })
+}
+
 fn errors(r: &mut Runtime) -> Vec<String> {
     r.take_console().into_iter().filter(|(l, _)| *l == LogLevel::Error).map(|(_, m)| m).collect()
 }
@@ -244,4 +250,47 @@ fn attributes_are_a_live_named_node_map() {
     for (src, want) in checks {
         assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
     }
+}
+
+#[test]
+fn unhandled_rejections_are_reported_and_can_be_cancelled() {
+    // A rejected promise nobody handles must not vanish: pages (and we) need to see it.
+    let mut r = rt("<body></body>");
+    r.run_script(None, "Promise.reject(new TypeError('boom')); Promise.reject(1).catch(() => {});", "t");
+    let errs = errors(&mut r);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].starts_with("Uncaught (in promise) TypeError: boom"), "{errs:?}");
+    run(
+        &mut r,
+        "window.seen = [];
+         addEventListener('unhandledrejection', (e) => { seen.push(e.reason + ':' + (e.promise instanceof Promise)); e.preventDefault(); });
+         Promise.reject('quiet');",
+    );
+    assert_eq!(r.eval("seen.join()").unwrap(), "quiet:true");
+}
+
+#[test]
+fn resize_observers_follow_layout() {
+    // YouTube's rich grid lays its items out from a ResizeObserver callback.
+    let mut r = rt("<body><div id=g></div><div id=h></div></body>");
+    let (g, h) = (find_id(&r, "g"), find_id(&r, "h"));
+    run(
+        &mut r,
+        "window.seen = [];
+         window.ro = new ResizeObserver((entries) => { for (const e of entries) seen.push(e.target.id + ':' + e.contentRect.width + 'x' + e.contentRect.height + ':' + e.borderBoxSize[0].inlineSize); });
+         ro.observe(document.getElementById('g')); ro.observe(document.getElementById('h'));",
+    );
+    // Observation starts with what is known: not laid out yet, so 0×0 (as
+    // getBoundingClientRect says too). The real size then arrives as a change.
+    r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(50));
+    assert_eq!(r.eval("seen.join()").unwrap(), "g:0x0:0,h:0x0:0");
+    r.set_layout([(g, [0.0, 0.0, 800.0, 40.0])], (1024.0, 768.0));
+    assert_eq!(r.eval("seen.join()").unwrap(), "g:0x0:0,h:0x0:0,g:800x40:800");
+    // Same sizes: no new entries. A change, and a target becoming rendered, are reported.
+    r.set_layout([(g, [0.0, 0.0, 800.0, 40.0])], (1024.0, 768.0));
+    r.set_layout([(g, [0.0, 0.0, 640.0, 40.0]), (h, [0.0, 40.0, 10.0, 10.0])], (1024.0, 768.0));
+    assert_eq!(r.eval("seen.join()").unwrap(), "g:0x0:0,h:0x0:0,g:800x40:800,g:640x40:640,h:10x10:10");
+    run(&mut r, "ro.unobserve(document.getElementById('h'));");
+    r.set_layout([(g, [0.0, 0.0, 640.0, 40.0])], (1024.0, 768.0));
+    assert_eq!(r.eval("seen.length + ':' + (new ResizeObserver(() => {}) instanceof ResizeObserver)").unwrap(), "5:true");
 }

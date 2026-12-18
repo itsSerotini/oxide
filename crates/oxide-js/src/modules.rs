@@ -30,6 +30,13 @@ use url::Url;
 
 use crate::natives::{self, HostRequest};
 
+/// Marks a promise Oxide inspects itself as handled, so its rejection isn't reported as
+/// an unhandled one.
+pub(crate) fn mark_handled(promise: &boa_engine::object::builtins::JsPromise, ctx: &mut Context) {
+    let noop = boa_engine::NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())).to_js_function(ctx.realm());
+    let _ = promise.catch(noop, ctx);
+}
+
 /// Fetches a module's source synchronously, for `import()` (provided by the host).
 pub trait ModuleFetcher: Send + Sync {
     fn fetch_module(&self, url: &Url) -> Result<String, String>;
@@ -205,6 +212,7 @@ impl Modules {
                 inner.missing = 0;
             }
             let promise = module.load(ctx);
+            mark_handled(&promise, ctx);
             let _ = ctx.run_jobs();
             let missing = {
                 let mut inner = self.inner.borrow_mut();
