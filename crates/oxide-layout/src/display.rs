@@ -383,6 +383,23 @@ impl Scroller {
 }
 
 impl DisplayList {
+    /// Each element's border box in page coordinates: the union of its hit regions (an
+    /// inline split over lines has several). What scripts see as an element's geometry.
+    pub fn element_boxes(&self) -> Vec<(NodeId, [f32; 4])> {
+        let mut boxes: std::collections::HashMap<NodeId, [f32; 4]> = std::collections::HashMap::new();
+        for (r, n) in &self.hits {
+            boxes
+                .entry(*n)
+                .and_modify(|b| {
+                    let (x0, y0) = (b[0].min(r.x), b[1].min(r.y));
+                    let (x1, y1) = ((b[0] + b[2]).max(r.x + r.w), (b[1] + b[3]).max(r.y + r.h));
+                    *b = [x0, y0, x1 - x0, y1 - y0];
+                })
+                .or_insert([r.x, r.y, r.w, r.h]);
+        }
+        boxes.into_iter().collect()
+    }
+
     /// The total offset applied to content inside scroller `i` (its own and its ancestors').
     pub fn scroll_offset(&self, i: Option<usize>, offset: &dyn Fn(&Scroller) -> f32) -> f32 {
         let mut total = 0.0;

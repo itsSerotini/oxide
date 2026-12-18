@@ -592,19 +592,7 @@ impl WindowState {
                 // Once per layout: each element's border box (the union of its regions).
                 let key = (nav, std::sync::Arc::as_ptr(&list) as usize);
                 if self.geometry_sent.insert(tab, key) != Some(key) {
-                    let mut boxes: std::collections::HashMap<oxide_html::NodeId, [f32; 4]> = std::collections::HashMap::new();
-                    for (r, n) in &list.hits {
-                        boxes
-                            .entry(*n)
-                            .and_modify(|b| {
-                                let (x0, y0) = (b[0].min(r.x), b[1].min(r.y));
-                                let (x1, y1) = ((b[0] + b[2]).max(r.x + r.w), (b[1] + b[3]).max(r.y + r.h));
-                                *b = [x0, y0, x1 - x0, y1 - y0];
-                            })
-                            .or_insert([r.x, r.y, r.w, r.h]);
-                    }
-                    let msg =
-                        oxide_core::script::HostMsg::Layout { boxes: boxes.into_iter().collect(), width: list.width, height: list.height };
+                    let msg = oxide_core::script::HostMsg::Layout { boxes: list.element_boxes(), width: list.width, height: list.height };
                     self.loader.send(tab, msg);
                 }
                 return;

@@ -3,7 +3,7 @@
 
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--settle <ms>] [--timeout <s>] [--no-follow]";
+const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net]";
 
 fn main() -> anyhow::Result<()> {
     // A renderer process (started by the browser): its own minimal entry point.
@@ -48,6 +48,7 @@ fn main() -> anyhow::Result<()> {
             "--settle" => opts.settle_ms = it.next().and_then(|n| n.parse().ok()).unwrap_or(opts.settle_ms),
             "--timeout" => opts.timeout_s = it.next().and_then(|n| n.parse().ok()).unwrap_or(opts.timeout_s),
             "--no-follow" => opts.follow = false,
+            "--net" => opts.net = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -73,11 +74,23 @@ struct DumpOptions {
     timeout_s: u64,
     /// Follow navigations the page's scripts ask for, as a tab would.
     follow: bool,
+    /// List the requests the page made (as DevTools' Network panel does).
+    net: bool,
 }
 
 impl Default for DumpOptions {
     fn default() -> Self {
-        Self { width: 1280.0, lines: 200, js: false, click: None, eval: Vec::new(), settle_ms: 1500, timeout_s: 30, follow: true }
+        Self {
+            width: 1280.0,
+            lines: 200,
+            js: false,
+            click: None,
+            eval: Vec::new(),
+            settle_ms: 1500,
+            timeout_s: 30,
+            follow: true,
+            net: false,
+        }
     }
 }
 
@@ -103,6 +116,10 @@ fn load_with_scripts(
     let mut followed = 0;
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
     let settle = Duration::from_millis(opts.settle_ms);
+    // Like a window, lay each snapshot out and tell the page its geometry (scripts
+    // that size things from it, such as grids, need it).
+    let mut text = oxide_gfx::TextSystem::new();
+    let mut laid_out: Option<*const oxide_core::page::Page> = None;
     let mut last_change = Instant::now();
     'load: while Instant::now() < deadline {
         for e in loader.drain() {
@@ -137,6 +154,14 @@ fn load_with_scripts(
                 _ => {}
             }
         }
+        if let Some(p) = &page
+            && laid_out != Some(std::sync::Arc::as_ptr(p))
+        {
+            laid_out = Some(std::sync::Arc::as_ptr(p));
+            let mut m = oxide_ui::webview::PageMeasurer::new(&mut text);
+            let (list, _) = oxide_layout::layout_document(&p.document, &p.styles, media.width, media.height, &mut m, &|_| None);
+            loader.send(tab, oxide_core::script::HostMsg::Layout { boxes: list.element_boxes(), width: list.width, height: list.height });
+        }
         if page.is_some() && last_change.elapsed() > settle {
             break;
         }
@@ -146,6 +171,14 @@ fn load_with_scripts(
     if let Some(log) = loader.devtools_log(tab) {
         for e in log.lock().console.iter().filter(|e| e.level == oxide_core::devtools::LogLevel::Error) {
             println!("console error: {}", e.text);
+        }
+    }
+    if opts.net
+        && let Some(log) = loader.devtools_log(tab)
+    {
+        for r in &log.lock().network {
+            let status = r.status.map_or_else(|| r.error.clone().unwrap_or_default(), |s| s.to_string());
+            println!("net {} {status} {}B {:?} {}", r.method, r.bytes, r.elapsed, r.url);
         }
     }
     for src in &opts.eval {
