@@ -2629,6 +2629,7 @@ dependencies = [
  "oxide-html",
  "serde",
  "tiny-skia 0.12.0",
+ "tracing",
  "ttf-parser",
  "url",
 ]

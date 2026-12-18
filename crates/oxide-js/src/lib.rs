@@ -23,7 +23,7 @@ use std::time::Instant;
 use boa_engine::builtins::promise::{OperationType, Promise, PromiseState};
 use boa_engine::context::HostHooks;
 use boa_engine::object::builtins::JsPromise;
-use boa_engine::{Context, JsObject, JsString, JsValue, Source, js_string};
+use boa_engine::{Context, JsObject, JsString, JsValue, Script, Source, js_string};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
@@ -32,6 +32,8 @@ pub use modules::ModuleFetcher;
 pub use natives::{CookieStore, HostRequest, LogLevel, MessageTarget, WsData};
 
 const PRELUDE: &str = include_str!("prelude.js");
+/// Scripts that take longer than this (parse, compile and run) are logged at info.
+const SLOW_SCRIPT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Minimal engine abstraction, kept so the engine could be swapped later.
 pub trait ScriptEngine {
@@ -217,11 +219,31 @@ impl Runtime {
         if let Some(n) = node {
             natives::with(|st| st.mark_script_started(n));
         }
-        if let Err(e) = self.ctx.eval(Source::from_bytes(source)) {
+        if let Err(e) = self.eval_timed(source, name) {
             self.report(&format!("Uncaught {e} ({name})"));
         }
         self.call_global("__oxide_setCurrentScript", &[JsValue::null()]);
         self.run_jobs();
+    }
+
+    /// Parses, compiles and runs a classic script, logging how long each step took (at
+    /// info for scripts slow enough to matter, else debug).
+    fn eval_timed(&mut self, source: &str, name: &str) -> boa_engine::JsResult<JsValue> {
+        let t = std::time::Instant::now();
+        let script = Script::parse(Source::from_bytes(source), None, &mut self.ctx)?;
+        let parsed = t.elapsed();
+        script.codeblock(&mut self.ctx)?;
+        let compiled = t.elapsed();
+        let result = script.evaluate(&mut self.ctx);
+        let total = t.elapsed();
+        let ms = |d: std::time::Duration| (d.as_secs_f64() * 1000.0).round() as u64;
+        let (kb, parse, compile, run) = (source.len() / 1024, ms(parsed), ms(compiled - parsed), ms(total - compiled));
+        if total >= SLOW_SCRIPT {
+            tracing::info!(script = name, kb, parse_ms = parse, compile_ms = compile, run_ms = run, "slow script");
+        } else {
+            tracing::debug!(script = name, kb, parse_ms = parse, compile_ms = compile, run_ms = run, "script");
+        }
+        result
     }
 
     /// Marks a parser-inserted script as handled, so re-insertion doesn't rerun it.
