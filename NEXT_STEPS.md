@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-18):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Next: Phase 9 (video playback), then Phase 10 (fast page loads and what Phase 8 left open, including Milestone 4).** The limits of Phases 6 and 7 are listed in HANDOFF §6c, §6d and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-19):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Next: Phase 10 (fast page loads, what Phase 8/9 left open, including Milestone 4, and user decision on Web Workers / IndexedDB / `crypto.subtle` for attestation).** The limits of Phases 6, 7 and 9 are listed in HANDOFF §6c, §6d, §6f and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -171,27 +171,35 @@ Goal: https://www.google.com/ (homepage and `/search?q=…`) and https://www.you
 
 Phase 8 stops here. Its open gaps (14b, 15, 17, 18, 19, 22) move to **Phase 10**, below.
 
-## Phase 9 — Video playback (in progress)
+## Phase 9 — Video playback
 
 Goal: `<video>` plays on any website, mainly YouTube's watch page (`/watch?v=…`): picture, sound, the site's own controls (play/pause, seek, volume, fullscreen) and its events. Built on branch `claude/phase9-464684` (cut from `phase8`, which is what makes YouTube's app boot at all). HANDOFF §6f has the architecture and what was built.
 
 **How the gaps were found.** `oxide --dump https://www.youtube.com/watch?v=jNQXAC9IVRw --js --net --settle 30000 --timeout 300` with `OXIDE_LOG=info,js=debug`. The first run showed the player's error text ("Your browser can't play this video") and its QoE report (`error=…html5.missingapi::…nocodecs.1`). A second run used a temporary logging `MediaSource` stub in the prelude (never committed) that answered `isTypeSupported` for H.264 and AAC in MP4: it printed every capability probe, every `addSourceBuffer` and every `appendBuffer` size, and `--net` showed the media requests. A small Media Foundation probe (`MFTEnumEx` per codec) listed the OS decoders on the dev machine.
 
+**Where it stands (2026-12-19).**
+- **YouTube watch page:** plays picture and sound from the start; play/pause, mute and volume work through YouTube's own controls (verified headless with `--eval` clicking `.ytp-play-button` etc., and visually in the app).
+- **Progressive MP4 pages:** `<video src=…mp4>`, `<audio src>` and `<source>` play over broker byte-range requests (`moov` at start or end of file), verified with unit tests (real H.264/AAC) and headless against MDN's `flower.mp4`.
+- **Site protection (not worked around):** SABR responses carry `STREAM_PROTECTION_STATUS` (UMP part 58) = 2 (attestation pending) from the start and 3 (required) after a seek outside the buffered range; seeks there get no media and after ~60 s the player stops itself (removes `src`, shows "Something went wrong"). Oxide never contacts YouTube's WAA endpoints (`jnn-pa.googleapis.com`); Chrome sends a 92-byte PO token in the SABR streamer context, Oxide a 10-byte placeholder. Likely needs IndexedDB / Web Workers / `crypto.subtle` for the PO-token minter; this is the user's decision for a later phase.
+
 ### Gap analysis, in the order things block
 
 | # | Symptom | Cause | Status |
 |---|---|---|---|
-| 1 | YouTube's player shows "Your browser can't play this video" 28 ms after it starts | No `MediaSource`; `canPlayType` answers `""` for everything (`html5.missingapi`, `nocodecs`) | open |
-| 2 | With a stub MSE, the player probes ~40 types and picks `video/mp4; codecs="avc1.4D400C"` + `audio/mp4; codecs="mp4a.40.2"` when only those answer yes; it also asks about `vp09`, `av01` and `opus` | `isTypeSupported` must answer for what Oxide can really demux and decode, including YouTube's extra parameters (`width`, `height`, `framerate`, `bitrate`, `channels`, `eotf`); nonsense values like `width=99999` or `eotf=catavision` must answer no | open |
-| 3 | Media requests work: SABR `POST …googlevideo.com/videoplayback?…sabr=1` answers 200 (UMP framing, parsed by the player in JS); the player appends a 739-byte video and a 632-byte audio init segment, then ~100–160 KB media segments | Nothing: the network path already works through `fetch` | ✅ (found working) |
-| 4 | After three media segments the player stops fetching and calls `endOfStream()` every second | `SourceBuffer.buffered` stays empty and `currentTime` never moves, so the player sees nothing buffered and nothing playing | open: real SourceBuffers (fMP4 demux into per-track sample queues, buffered ranges, `remove`, `timestampOffset`, append windows) |
-| 5 | Nothing could be shown even with samples | No decoders. Media Foundation on Windows 11 has software MFTs for H.264, HEVC, VP9, AV1, AAC, Opus and MP3 on the dev machine (VP9/AV1/HEVC come from Store extensions, so presence varies) | open: H.264 and AAC first (always present outside N editions) |
-| 6 | No picture | `<video>` is a plain 300×150 replaced box, never painted by node | open: frames uploaded as a texture keyed by the element (stable id, re-uploaded in place) and drawn with `object-fit: contain` |
-| 7 | No sound | No audio output in the browser process | open: WASAPI shared-mode output in the browser process; the audio clock drives A/V sync |
-| 8 | Player UI doesn't advance | No media events (`loadedmetadata`, `canplay`, `playing`, `timeupdate`, `waiting`, `seeking`/`seeked`, `ended`, `volumechange`, `ratechange`) and no real `currentTime`/`readyState`/`paused` | open |
-| 9 | Fullscreen button does nothing | `requestFullscreen`, `document.fullscreenElement`, `fullscreenchange` and `:fullscreen` aren't implemented (only a no-op `exitFullscreen`) | open: page fullscreen plus window fullscreen without the browser chrome |
-| 10 | Plain `<video src=…mp4>` pages | No progressive loading: media bytes need range requests through the broker, outside `fetch` | open |
+| 1 | YouTube's player shows "Your browser can't play this video" 28 ms after it starts | No `MediaSource`; `canPlayType` answers `""` for everything (`html5.missingapi`, `nocodecs`) | ✅ `MediaSource`, `SourceBuffer`, `HTMLMediaElement` and `oxide-media` |
+| 2 | With a stub MSE, the player probes ~40 types and picks `video/mp4; codecs="avc1.4D400C"` + `audio/mp4; codecs="mp4a.40.2"` when only those answer yes; it also asks about `vp09`, `av01` and `opus` | `isTypeSupported` must answer for what Oxide can really demux and decode, including YouTube's extra parameters (`width`, `height`, `framerate`, `bitrate`, `channels`, `eotf`); nonsense values like `width=99999` or `eotf=catavision` must answer no | ✅ MIME/codec parser + runtime `MFTEnumEx` capability probe |
+| 3 | Media requests work: SABR `POST …googlevideo.com/videoplayback?…sabr=1` answers 200 (UMP framing, parsed by the player in JS); the player appends a 739-byte video and a 632-byte audio init segment, then ~100–160 KB media segments | Nothing: the network path already works through `fetch` (and now `Response.body` Streams) | ✅ (found working; Streams API added so YouTube uses the fetch streaming path) |
+| 4 | After three media segments the player stops fetching and calls `endOfStream()` every second | `SourceBuffer.buffered` stays empty and `currentTime` never moves, so the player sees nothing buffered and nothing playing | ✅ real `SourceBuffer`s (`oxide-media` fMP4 demux, `TrackBuffer`, ranges, `remove`, `timestampOffset`, append windows) |
+| 5 | Nothing could be shown even with samples | No decoders. Media Foundation on Windows 11 has software MFTs for H.264, HEVC, VP9, AV1, AAC, Opus and MP3 on the dev machine (VP9/AV1/HEVC come from Store extensions, so presence varies) | ✅ Media Foundation H.264 and AAC decoders in the sandboxed renderer |
+| 6 | No picture | `<video>` is a plain 300×150 replaced box, never painted by node | ✅ `MediaHub` + NV12→RGBA on CPU + stable texture id re-uploaded in place (`object-fit: contain`), overflow clips on positioned descendants |
+| 7 | No sound | No audio output in the browser process | ✅ WASAPI shared-mode output in the browser process; audio device is the master clock (rates ≠ 1 run on wall clock, muted) |
+| 8 | Player UI doesn't advance | No media events (`loadedmetadata`, `canplay`, `playing`, `timeupdate`, `waiting`, `seeking`/`seeked`, `ended`, `volumechange`, `ratechange`) and no real `currentTime`/`readyState`/`paused` | ✅ full media events, clock sync, `pointer-events: none` and pointermove/mouse coordinates |
+| 9 | Fullscreen button does nothing | `requestFullscreen`, `document.fullscreenElement`, `fullscreenchange` and `:fullscreen` aren't implemented (only a no-op `exitFullscreen`) | ✅ `:fullscreen`, Fullscreen API (+webkit aliases), gesture-gated zen mode (no frame fullscreen yet) |
+| 10 | Plain `<video src=…mp4>` pages | No progressive loading: media bytes need range requests through the broker, outside `fetch` | ✅ `AttachUrl`, broker byte-range `MediaFetch`/`MediaData`, `scan_top_level` + `parse_moov` (`moov` at start or end) and `<source>` fallback |
 | 11 | Plain `<video src=…webm>` pages | No WebM (Matroska) demuxer; VP9/Opus decode depends on the OS having those MFTs | open (after MP4) |
+| 12 | YouTube attestation VM overflowed Boa's 1 Mi value stack; player fell back to XHR path without Streams | Missing Streams API (`ReadableStream`/`Response.body`) and 1 Mi value stack limit | ✅ Streams API + `Response.body`, Boa value stack raised to 4 Mi, `--wait` added to `--dump` |
+| 13 | YouTube stops after ~60 s and unbuffered seeks get no media ("Something went wrong") | Site protection (not worked around): SABR carries `STREAM_PROTECTION_STATUS` (UMP part 58) = 2 then 3; Oxide never contacts `jnn-pa.googleapis.com` WAA endpoints and sends a 10-byte placeholder instead of Chrome's 92-byte PO token | open (user decision: likely needs IndexedDB / Web Workers / `crypto.subtle`) |
+| 14 | YouTube's control bar doesn't paint in the app; `f` shortcut ignored | Control bar is laid out but not painted (same family as Phase 8 gap 22); fullscreen request goes to `<html>` as in Chrome | open (moves to Phase 10 alongside gap 22) |
 
 Out of scope: EME/DRM (Widevine). Only content that plays without DRM is the target, and nothing here special-cases a hostname.
 

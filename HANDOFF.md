@@ -1,21 +1,21 @@
-# Oxide — Handoff after Phase 8 (in progress)
+# Oxide — Handoff after Phase 9
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
 ## 1. Project snapshot & current status
 
-**What works end to end:** type a URL, or pass it on the command line. Oxide fetches it over HTTPS (HTTP/1.1 or HTTP/2), decodes the charset, parses the HTML5 into an arena DOM and fetches stylesheets and `@import`s concurrently. It then runs the cascade (parallel selector matching, `::before`/`::after`), builds the box tree and lays out block, inline, float, flex, table and positioned content. The result is a display list painted with wgpu inside the framed viewport. Images stream in after first paint and trigger a relayout. Links show hover feedback and navigate. Scrolling is smooth.
+**What works end to end:** type a URL, or pass it on the command line. Oxide fetches it over HTTPS (HTTP/1.1 or HTTP/2), decodes the charset, parses the HTML5 into an arena DOM and fetches stylesheets and `@import`s concurrently. It then runs the cascade (parallel selector matching, `::before`/`::after`), builds the box tree and lays out block, inline, float, flex, table and positioned content. The result is a display list painted with wgpu inside the framed viewport. Images stream in after first paint and trigger a relayout. `<video>` and `<audio>` play via MSE and progressive MP4 with hardware-isolated OS decoding, WASAPI audio output and fullscreen. Links show hover feedback and navigate. Scrolling is smooth.
 
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
-| `cargo check --workspace` | clean |
-| `cargo test --workspace` | **282 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo check --workspace` | clean (MSRV 1.91 checked) |
+| `cargo test --workspace` | **318 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 35 (+1 ignored) · html 26 · css 38 · layout 39 · gfx 3 · core 33 + 17 (page thread) · ui 25 · js 59 · oxide (bin) 7 (renderer processes) |
+| Tests per crate | net 35 (+1 ignored) · html 26 · css 38 · layout 41 · gfx 3 · media 24 · core 36 + 17 (page thread) · ui 25 · js 66 · oxide (bin) 7 (renderer processes) |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -36,11 +36,11 @@ cargo run -- news.ycombinator.com example.com     # open URLs in tabs at startup
 cargo run -- --dump <url> [--width N] [--lines N] # headless fetch → parse → style → layout; prints timings + styled DOM
 cargo run -- --dump <url> --js                    # same, through the real loader + script thread, after scripts settle
 cargo run -- --dump <url> --click <selector>      # also click an element via page JS; prints navigations and hit-test result
-cargo run -- --dump <url> --js --eval <js> --net    # evaluate in the settled page; list its requests (also --settle, --timeout, --height, --resize WxH, --no-follow; §6e)
+cargo run -- --dump <url> --js --eval <js> --net    # evaluate in the settled page; list its requests (also --wait, --settle, --timeout, --height, --resize WxH, --no-follow; §6e–§6f)
 OXIDE_TRACE_DOM=1 …                               # log destructive DOM operations from scripts (remove/move/innerHTML/textContent)
 ```
 
-**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` (in progress; to be fast-forwarded into `main` once approved).
+**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684`.
 
 ---
 
@@ -926,7 +926,7 @@ Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the 
 - Small paint gaps on YouTube: the search box's rounded end and the mic button.
 - resvg prints `Rect '' has an invalid 'width'` warnings for some of YouTube's SVGs.
 
-## 6f. Phase 9: video playback (in progress)
+## 6f. Phase 9: video playback
 
 Built on branch `claude/phase9-464684` (cut from `phase8`). NEXT_STEPS "Phase 9" has the gap analysis and how each gap was found.
 
@@ -959,6 +959,35 @@ Built on branch `claude/phase9-464684` (cut from `phase8`). NEXT_STEPS "Phase 9"
 **Textures.** A video keeps one image id per element and bumps a version per frame; `oxide-gfx` re-uploads into the existing texture when the version changes, instead of creating a texture per frame.
 
 **New crate:** `oxide-media` (container parsing, MIME/codec parsing, Media Foundation decoders behind `cfg(windows)`, NV12 conversion). `oxide-js` depends on it only for MIME parsing and the capability answer; `oxide-core` runs the engine in the renderer and the sink in the browser.
+
+### What was built
+
+- **`oxide-media` crate:**
+  - `mime.rs`: MIME/codec string parser (`canPlayType` and `MediaSource.isTypeSupported`), validating extra capability parameters (`width`, `height`, `framerate`, `bitrate`, `channels`, `eotf`) against runtime-probed `Caps`.
+  - `mp4.rs`: bounds-checked pure-Rust ISO BMFF parser for init segments (`moov`), incremental MSE fragments (`moof` + `mdat` split across appends), top-level scanning (`scan_top_level`) and progressive sample tables (`Movie.tables`).
+  - `buffer.rs`: per-track `TrackBuffer` (timestamp offsets, append windows, overlap/dependent removal, GOP eviction budgets, buffered range intersections).
+  - `decode.rs` / `decode/mf.rs`: Windows Media Foundation MFT probe (`MFTEnumEx`) and H.264 + AAC decoders running inside the sandboxed renderer; `yuv.rs` for NV12→RGBA (BT.601/BT.709).
+  - `audio.rs`: Windows WASAPI shared-mode event-driven audio output in the browser process; its consumed-sample count (minus device latency) drives A/V sync at rate 1.0.
+  - `engine.rs` & `progressive.rs`: `Engine` driving MSE `SourceBuffer`s and progressive MP4 URLs (`Command::AttachUrl`, handling `moov` at start or end of file and multi-chunk `moov` boxes, feeding the same `TrackBuffer`s and per-player decode thread).
+- **Browser & renderer plumbing (`oxide-core`, `oxide-net`):**
+  - `MediaHub` (`media.rs`): validated browser-side sink per player (checks `<video>`/`<audio>` node, dimensions ≤ 4096², epoch filtering, queue cap), re-uploading frames into a stable texture id, reporting `HostMsg::MediaClock`.
+  - Progressive byte-range fetching: `FromPage::MediaFetch` / `HostMsg::MediaData`. The broker treats URLs and ranges as untrusted (`http`/`https`/`data` only, capped at 4 MiB per range and 16 concurrent fetches per page), sends `Range` headers through `NetClient` (`Destination::Media`, bypassing the HTTP cache and requesting `Accept-Encoding: identity` on range requests), and parses `Content-Range` for `206`/`200`/`416`.
+- **Web APIs, layout & UI (`oxide-js`, `oxide-css`, `oxide-layout`, `oxide-ui`):**
+  - `HTMLMediaElement`, `MediaSource`, `SourceBuffer`, `TimeRanges`, `MediaError` in `prelude.js`, including `<source>` selection and fallback, full playback events, and progressive URL attachment.
+  - Streams API (`ReadableStream` with default readers, `tee`, `pipeTo`, async iteration; `WritableStream`, `TransformStream`) and `Response.body` (so YouTube takes the fetch streaming path like Chrome).
+  - Boa value stack raised to 4 Mi values (YouTube's attestation VM overflowed 1 Mi).
+  - Layout: overflow clips apply to positioned descendants (`display.rs`, YouTube hides ended video with `top: -h`); `pointer-events: none` (`style.rs`, `boxes.rs`, `display.rs`) lets clicks pass through player overlays.
+  - Pointer coordinates: `PageEvent::Pointer` → `HostMsg::PointerPos` → `pointermove`/`mousemove` and `clientX`/`offsetX`/etc. on all mouse events.
+  - Fullscreen: `:fullscreen` (`ElementState.fullscreen` + UA rule), `requestFullscreen`/`exitFullscreen`/`fullscreenElement` (+webkit aliases), gesture-gated (within 5 s of click/key on active top-level tab) zen-mode window fullscreen; leaving zen notifies the page via `HostMsg::FullscreenExited`.
+  - Tooling: `oxide --dump --wait <ms>` lets the page run between `--eval`s.
+
+### Findings & what still differs from Chrome
+
+- **YouTube watch page:** plays picture and sound from the start; play/pause, mute and volume work through YouTube's own controls (verified headless with `--eval` clicking `.ytp-play-button` etc., and visually in the app).
+- **Progressive MP4:** verified end to end in unit tests (real H.264/AAC, faststart and `moov` at end) and headless against MDN's `flower.mp4` (`<video src>` and `<source>` selection, play, seek, `ended`).
+- **Site protection (not worked around):** SABR responses carry `STREAM_PROTECTION_STATUS` (UMP part 58) = 2 (attestation pending) from the start and 3 (required) after a seek outside the buffered range; then seeks get no media and after ~60 s the player stops itself (removes `src`, shows "Something went wrong"). Oxide never contacts the WAA endpoints (`jnn-pa.googleapis.com`); Chrome sends a 92-byte PO token in the request's streamer context, Oxide a 10-byte placeholder. Likely needs IndexedDB / Web Workers / `crypto.subtle` for YouTube's PO-token minter; this is the user's decision for a later phase.
+- **YouTube UI quirks:** YouTube's control bar is laid out but not painted in the app (same family as Phase 8 gap 22); the `f` shortcut is ignored; fullscreen requests target `<html>` as in Chrome.
+- **Differences from Chrome:** no time-stretching (playback rates ≠ 1 run on the wall clock, muted); NV12→RGBA runs on the CPU; no shared memory for decoded frames across IPC; Windows-only decoding (Media Foundation) and audio (WASAPI); no WebM demuxer (VP9/Opus not offered); no frame fullscreen; network response bodies aren't streamed incrementally into `ReadableStream`; no HDR.
 
 ## 7. Icon assets & icon rendering
 
@@ -1033,11 +1062,15 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 6. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item. The next phase is **Phase 7: platform and input** (Milestone 3), in this order:
+Updated after Phase 9. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
 
 ### 8.1 Next steps
 
-Phase 8 is in progress (§6e). Its open blockers, in order, are in NEXT_STEPS "Phase 8": the YouTube results byline paint, YouTube's ~18 s of script execution after load (profile Boa's VM), Web Workers (needed to solve Google's reCAPTCHA), CSS transition events, and the mini-guide paint. After that comes **Milestone 4: performance** in [`NEXT_STEPS.md`](NEXT_STEPS.md): incremental restyle after DOM mutations (plus a Bloom filter), faster large stylesheets, a compositor with damage tracking and retained layers, and benchmarks.
+Phases 8 and 9 are done as far as they go (§6e, §6f). Next is **Phase 10: fast page loads and open site gaps**, plus the user's call on the APIs YouTube's PO-token minter likely needs (IndexedDB, Web Workers, `crypto.subtle`):
+- **Performance (Milestone 4 & gap 14b):** Boa's ~18 s of scheduled YouTube script execution and parse/compile speed, benchmarks, incremental restyle after DOM mutations (plus a Bloom filter), faster large stylesheets, and a compositor with damage tracking and retained layers.
+- **Web Workers (gap 15):** a second Boa runtime per worker in the renderer with `postMessage` (unblocks Google reCAPTCHA and sites using workers).
+- **Paint & CSS gaps:** YouTube's results byline (gap 22), watch-page control bar paint (Phase 9 gap 14, same family), mini-guide entries (gap 17), small paint gaps (gap 18), and CSS transition/animation events (gap 19).
+- **Phase 9 follow-ups (limits listed in §6f):** WebM demuxer (VP9/Opus when OS MFTs exist), incremental network body streaming for `Response.body`, shared memory and GPU NV12→RGBA for high-res video, audio time-stretching for rates ≠ 1, frame fullscreen, non-Windows decoding/audio, HDR.
 
 **Phase 7 follow-ups (limits listed in §6d):**
 - canvas `drawImage` of `<img>`/`<video>`, shadows, patterns, text shaping and font fallback
