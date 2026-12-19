@@ -2495,6 +2495,33 @@ mod tests {
     }
 
     #[test]
+    fn video_absolutely_positioned_inside_a_hidden_overflow_player() {
+        // YouTube hides an ended video with `top: -height` inside its `overflow: hidden`
+        // player; the video must be clipped by the player.
+        let d = lay(
+            "<div class=pad></div><div class=player><div class=c><video class=v></video></div></div>",
+            &format!(
+                "{RESET} .pad {{ height: 100px }} .player {{ position: relative; overflow: hidden; width: 200px; height: 100px }} .c {{ position: relative }} .v {{ position: absolute; left: 0; top: -150px; width: 200px; height: 150px }}"
+            ),
+            400.0,
+        );
+        let mut clip: Vec<Rect> = Vec::new();
+        let mut seen = None;
+        for i in &d.items {
+            match i {
+                PaintItem::PushClip(r) => clip.push(*r),
+                PaintItem::PopClip => {
+                    clip.pop();
+                }
+                PaintItem::Image { rect, .. } => seen = Some((*rect, clip.clone())),
+                _ => {}
+            }
+        }
+        let (rect, clips) = seen.expect("the video is painted");
+        assert_eq!((rect.y, rect.h), (-50.0, 150.0));
+        assert!(clips.iter().any(|c| c.y == 100.0 && c.h == 100.0), "clipped by the player: {clips:?}");
+    }
+    #[test]
     fn adjacent_inline_blocks_wrap() {
         let d = lay(
             "<p><span>aaaa</span><span>bbbb</span><span>cccc</span></p>",

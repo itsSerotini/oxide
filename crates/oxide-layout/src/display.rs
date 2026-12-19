@@ -501,7 +501,10 @@ fn fade(c: Rgba, opacity: f32) -> Rgba {
 /// Positions in the output lists: items, hits, links, boxes.
 type Mark = (usize, usize, usize, usize);
 
-type Deferred<'f> = (&'f Fragment, (f32, f32), f32, Vec<Xf>);
+/// A positioned box painted later with its stacking context: its origin, opacity, the
+/// transforms of the ancestors it escapes, and their clips (an `overflow` clip applies
+/// to the positioned boxes it contains, which hang off their containing block).
+type Deferred<'f> = (&'f Fragment, (f32, f32), f32, Vec<Xf>, Vec<Rect>);
 
 struct Flattener {
     out: DisplayList,
@@ -544,12 +547,14 @@ impl Flattener {
 
     /// With `content`, records where this box's own content starts (after its background,
     /// borders and clip): negative z-index descendants are moved there.
+    #[allow(clippy::too_many_arguments)] // the paint state of one recursion step
     fn paint<'f>(
         &mut self,
         f: &'f Fragment,
         origin: (f32, f32),
         opacity: f32,
         chain: &[Xf],
+        clips: &[Rect],
         deferred: &mut Vec<Deferred<'f>>,
         content: Option<&mut Mark>,
     ) {
@@ -630,6 +635,10 @@ impl Flattener {
         if let Some(c) = content {
             *c = self.mark();
         }
+        let child_clips: Vec<Rect> = match clipped {
+            Some(c) if !f.scrollable => clips.iter().copied().chain([c]).collect(),
+            _ => clips.to_vec(),
+        };
         if f.visible {
             for it in &f.items {
                 self.item(it, x, y, opacity);
@@ -637,9 +646,9 @@ impl Flattener {
         }
         for c in &f.children {
             if c.positioned {
-                deferred.push((c, (x, y), opacity, child_chain.clone()));
+                deferred.push((c, (x, y), opacity, child_chain.clone(), child_clips.clone()));
             } else {
-                self.paint(c, (x, y), opacity, &child_chain, deferred, None);
+                self.paint(c, (x, y), opacity, &child_chain, &child_clips, deferred, None);
             }
         }
         if let Some((idx, from, hits_from)) = scroller {
@@ -745,17 +754,23 @@ impl Flattener {
         }
     }
 
-    fn paint_stacked(&mut self, (f, origin, opacity, chain): Deferred<'_>) {
+    fn paint_stacked(&mut self, (f, origin, opacity, chain, clips): Deferred<'_>) {
         let mut nested = Vec::new();
         let start = self.mark();
-        let mut content = start;
-        self.paint(f, origin, opacity, &chain, &mut nested, Some(&mut content));
+        for c in &clips {
+            self.out.items.push(PaintItem::PushClip(*c));
+        }
+        let mut content = self.mark();
+        self.paint(f, origin, opacity, &chain, &clips, &mut nested, Some(&mut content));
         // Transforms of the ancestors it escaped, innermost first.
         for xf in chain.iter().rev() {
             self.transform_since(start, xf);
         }
         if !nested.is_empty() {
             self.paint_positioned(nested, content);
+        }
+        for _ in &clips {
+            self.out.items.push(PaintItem::PopClip);
         }
     }
 
@@ -781,7 +796,7 @@ pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba
     let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() }, scroll_stack: Vec::new() };
     let mut deferred = Vec::new();
     let mut content = (0, 0, 0, 0);
-    fl.paint(root, (0.0, 0.0), 1.0, &[], &mut deferred, Some(&mut content));
+    fl.paint(root, (0.0, 0.0), 1.0, &[], &[], &mut deferred, Some(&mut content));
     fl.paint_positioned(deferred, content);
     // The scrollable height covers overflowing content (e.g. `html { height: 100% }`).
     // Content inside clips (and scroll containers) only counts up to the clip.
