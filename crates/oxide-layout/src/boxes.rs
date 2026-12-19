@@ -217,7 +217,15 @@ impl<'a> Builder<'a> {
                 let (width, height) = size(dw, dh);
                 Replaced::Image { width, height, intrinsic: None, node: n, by_node: true }
             }
-            "video" | "canvas" | "iframe" | "embed" | "object" => {
+            "video" => {
+                // Painted by node (the browser shows the current picture); sized by its
+                // pictures once known, else the 300×150 default.
+                let intrinsic = (self.sizes)(n);
+                let (dw, dh) = intrinsic.unwrap_or((300.0, 150.0));
+                let (width, height) = size(dw, dh);
+                Replaced::Image { width, height, intrinsic, node: n, by_node: true }
+            }
+            "canvas" | "iframe" | "embed" | "object" => {
                 let (width, height) = size(300.0, 150.0);
                 let by_node = matches!(&*e.name, "iframe" | "canvas");
                 Replaced::Image { width, height, intrinsic: None, node: n, by_node }

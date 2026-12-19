@@ -11,6 +11,7 @@ pub mod frames;
 pub mod image;
 pub mod ipc;
 pub mod loader;
+pub mod media;
 pub mod page;
 pub mod profile;
 pub mod renderer;

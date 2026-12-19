@@ -40,6 +40,8 @@ pub fn canvas_key(node: oxide_html::NodeId) -> String {
 pub struct DecodedImage {
     /// Unique for the process lifetime; keys GPU textures.
     pub id: u64,
+    /// Bumped when the pixels change in place (video frames keep one id).
+    pub version: u64,
     /// Intrinsic size in CSS px (for SVG, the document size, not the raster size).
     pub width: f32,
     pub height: f32,
@@ -98,6 +100,11 @@ impl ImageStore {
         }
     }
 
+    /// Invalidates layouts without storing anything (a video's intrinsic size changed).
+    pub fn touch(&self) {
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
     /// Bumped on every insert, so layouts can be invalidated cheaply.
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
@@ -149,6 +156,7 @@ pub fn decode(bytes: &[u8], content_type: Option<&str>, url: &str) -> Option<Dec
     premultiply(&mut rgba);
     Some(DecodedImage {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        version: 0,
         width: w as f32,
         height: h as f32,
         raster_width: rw,
@@ -170,6 +178,7 @@ fn decode_svg(bytes: &[u8]) -> Option<DecodedImage> {
     // tiny-skia pixmaps are already premultiplied RGBA8.
     Some(DecodedImage {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        version: 0,
         width: w,
         height: h,
         raster_width: rw,
@@ -190,6 +199,7 @@ pub fn rasterize_svg(bytes: &[u8], px: u32) -> Option<DecodedImage> {
     resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     Some(DecodedImage {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        version: 0,
         width: w,
         height: h,
         raster_width: rw,

@@ -11,6 +11,9 @@ use crate::{Color, Rect};
 pub struct ImageDraw {
     /// Stable id of the decoded image (keys the texture cache).
     pub id: u64,
+    /// Content version for images that change in place (video): a new version re-uploads
+    /// into the cached texture instead of creating one per frame.
+    pub version: u64,
     pub width: u32,
     pub height: u32,
     /// Premultiplied RGBA8.
@@ -39,6 +42,9 @@ struct Instance {
 
 struct GpuTexture {
     bind_group: wgpu::BindGroup,
+    texture: wgpu::Texture,
+    size: (u32, u32),
+    version: u64,
     last_used: u64,
 }
 
@@ -143,6 +149,18 @@ impl ImagePipeline {
         self.frame += 1;
         let mut inst = Vec::new();
         for d in draws {
+            let stale = self.textures.get(&d.id).is_some_and(|t| t.version != d.version);
+            if stale
+                && let Some(t) = self.textures.get_mut(&d.id)
+                && t.size == (d.width, d.height)
+                && d.pixels.len() >= (d.width * d.height * 4) as usize
+            {
+                // Same size: write the new content into the texture we have.
+                write(queue, &t.texture, d);
+                t.version = d.version;
+            } else if stale {
+                self.textures.remove(&d.id);
+            }
             if !self.textures.contains_key(&d.id) {
                 if d.width == 0 || d.height == 0 || d.pixels.len() < (d.width * d.height * 4) as usize {
                     // Keep indices aligned with a fully transparent draw.
@@ -193,12 +211,7 @@ impl ImagePipeline {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &d.pixels[..(d.width * d.height * 4) as usize],
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * d.width), rows_per_image: Some(d.height) },
-            size,
-        );
+        write(queue, &texture, d);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("oxide image bind group"),
@@ -208,7 +221,8 @@ impl ImagePipeline {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        self.textures.insert(d.id, GpuTexture { bind_group, last_used: self.frame });
+        self.textures
+            .insert(d.id, GpuTexture { bind_group, texture, size: (d.width, d.height), version: d.version, last_used: self.frame });
     }
 
     /// Draws instance `index` (as uploaded by `prepare`) for image `id`.
@@ -220,4 +234,14 @@ impl ImagePipeline {
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.draw(0..4, index..index + 1);
     }
+}
+
+/// Uploads `d`'s pixels into `texture` (which has `d`'s size).
+fn write(queue: &wgpu::Queue, texture: &wgpu::Texture, d: &ImageDraw) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        &d.pixels[..(d.width * d.height * 4) as usize],
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * d.width), rows_per_image: Some(d.height) },
+        wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: 1 },
+    );
 }

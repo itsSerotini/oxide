@@ -487,3 +487,140 @@ fn a_function_with_many_vars_loads_in_linear_time() {
     assert_eq!(r.eval("loaded").unwrap(), "function");
     assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
 }
+
+fn media_rt(html: &str) -> Runtime {
+    let mut r = rt(html);
+    r.set_media_caps(oxide_media::Caps {
+        codecs: vec![oxide_media::CodecKind::H264, oxide_media::CodecKind::Aac],
+        containers: vec![oxide_media::Container::Mp4],
+    });
+    r
+}
+
+fn media_cmds(r: &mut Runtime) -> Vec<oxide_media::engine::Command> {
+    r.take_requests().into_iter().filter_map(|q| if let crate::HostRequest::Media(c) = q { Some(c) } else { None }).collect()
+}
+
+fn tick(r: &mut Runtime) {
+    r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(5));
+}
+
+#[test]
+fn media_capabilities_answer_for_what_decodes() {
+    // YouTube's player gives up ("Your browser can't play this video") without
+    // MediaSource and codecs; it then picks formats by `isTypeSupported`.
+    let mut r = media_rt("<body><video id=v></video></body>");
+    let checks = [
+        ("typeof MediaSource + typeof SourceBuffer + typeof TimeRanges + typeof MediaError", "functionfunctionfunctionfunction"),
+        (r#"MediaSource.isTypeSupported('video/mp4; codecs="avc1.4D400C"')"#, "true"),
+        (r#"MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"; channels=99')"#, "true"),
+        (r#"MediaSource.isTypeSupported('video/webm; codecs="vp9"')"#, "false"),
+        (r#"document.getElementById('v').canPlayType('video/mp4; codecs="avc1.42E01E, mp4a.40.2"')"#, "probably"),
+        ("document.getElementById('v').canPlayType('video/mp4')", "maybe"),
+        ("document.getElementById('v').canPlayType('video/ogg')", ""),
+        ("document.createElement('audio') instanceof HTMLMediaElement", "true"),
+    ];
+    for (js, want) in checks {
+        assert_eq!(r.eval(js).unwrap(), want, "{js}");
+    }
+}
+
+#[test]
+fn media_source_drives_the_element_through_its_states() {
+    use oxide_media::engine::{Command, Event, InitInfo};
+    let mut r = media_rt("<body><video id=v></video></body>");
+    run(
+        &mut r,
+        r#"
+        window.log = [];
+        const v = document.getElementById('v');
+        for (const t of ['loadstart', 'durationchange', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough', 'play',
+            'playing', 'waiting', 'pause', 'seeking', 'seeked', 'timeupdate', 'ended', 'resize', 'volumechange', 'ratechange', 'progress'])
+            v.addEventListener(t, () => log.push(t));
+        window.ms = new MediaSource();
+        ms.addEventListener('sourceopen', () => {
+            log.push('sourceopen');
+            window.sb = ms.addSourceBuffer('video/mp4; codecs="avc1.4D400C"');
+            sb.addEventListener('updateend', () => log.push('updateend'));
+            sb.appendBuffer(new Uint8Array([1, 2, 3]));
+            log.push('updating:' + sb.updating);
+        });
+        const url = URL.createObjectURL(ms);
+        v.src = url;
+        URL.revokeObjectURL(url);
+        "#,
+    );
+    tick(&mut r);
+    let cmds = media_cmds(&mut r);
+    let player = match &cmds[0] {
+        Command::AttachSource { player, ms, .. } => {
+            assert_eq!(*ms, 1);
+            *player
+        }
+        c => panic!("{c:?}"),
+    };
+    let sb = match &cmds[1] {
+        Command::AddSourceBuffer { sb, mime, .. } => {
+            assert!(mime.contains("avc1"));
+            *sb
+        }
+        c => panic!("{c:?}"),
+    };
+    assert_eq!(cmds[2], Command::Append { sb, data: vec![1, 2, 3] });
+    // The engine parsed an init segment and two seconds of media.
+    let init = InitInfo { duration: 19.0, width: 320, height: 240, has_video: true, has_audio: false };
+    r.media_event(&Event::Appended { sb, buffered: vec![(0.0, 2.0)], init: Some(init), error: None });
+    r.media_event(&Event::State { player, ready: 4, buffered: vec![(0.0, 2.0)] });
+    assert_eq!(media_cmds(&mut r), vec![Command::SetDuration { ms: 1, duration: 19.0 }], "the init segment's duration");
+    assert_eq!(
+        r.eval("log.join()").unwrap(),
+        "loadstart,sourceopen,updating:true,durationchange,updateend,progress,durationchange,loadedmetadata,loadeddata,canplay,canplaythrough"
+    );
+    assert_eq!(
+        r.eval("[ms.duration, v.duration, v.videoWidth, v.readyState, sb.buffered.end(0), v.buffered.length].join()").unwrap(),
+        "19,19,320,4,2,1"
+    );
+    // play(): the promise resolves, and the engine hears it.
+    run(&mut r, "log.length = 0; v.play().then(() => log.push('resolved'));");
+    assert_eq!(r.eval("log.join() + ':' + v.paused").unwrap(), "play,playing,resolved:false");
+    assert_eq!(media_cmds(&mut r), vec![Command::Play { player }]);
+    // The clock moves currentTime and fires timeupdate.
+    r.media_event(&Event::Time { player, time: 1.25, playing: true });
+    assert_eq!(r.eval("v.currentTime >= 1.25 && v.currentTime < 1.5").unwrap(), "true");
+    // Seeking: `seeking` until the engine says the position has data.
+    run(&mut r, "log.length = 0; v.currentTime = 10;");
+    assert_eq!(media_cmds(&mut r), vec![Command::Seek { player, time: 10.0 }]);
+    assert_eq!(r.eval("v.seeking + ':' + v.currentTime").unwrap(), "true:10");
+    r.media_event(&Event::Seeked { player, time: 10.0 });
+    assert_eq!(r.eval("log.join() + ':' + v.seeking").unwrap(), "seeking,timeupdate,seeked:false");
+    // Volume and rate reach the engine; ending pauses.
+    run(&mut r, "log.length = 0; v.volume = 0.5; v.muted = true; v.playbackRate = 2;");
+    assert_eq!(
+        media_cmds(&mut r),
+        vec![
+            Command::SetVolume { player, volume: 0.5, muted: false },
+            Command::SetVolume { player, volume: 0.5, muted: true },
+            Command::SetRate { player, rate: 2.0 }
+        ]
+    );
+    r.media_event(&Event::Ended { player });
+    assert_eq!(
+        r.eval("log.join() + ':' + v.paused + ':' + v.ended + ':' + v.currentTime").unwrap(),
+        "volumechange,volumechange,ratechange,timeupdate,pause,ended:true:true:19"
+    );
+    // A decode error is the element's error.
+    r.media_event(&Event::Error { player, message: "bad stream".into() });
+    assert_eq!(r.eval("v.error.code + ':' + v.error.message").unwrap(), "3:bad stream");
+}
+
+#[test]
+fn unsupported_sources_fail_with_an_error() {
+    let mut r = media_rt("<body><video id=v src='/movie.mkv'></video></body>");
+    run(
+        &mut r,
+        "window.log = []; const v = document.getElementById('v'); v.addEventListener('error', () => log.push('error:' + v.error.code)); v.play().catch((e) => log.push(e.name));",
+    );
+    tick(&mut r);
+    tick(&mut r);
+    assert_eq!(r.eval("log.join()").unwrap(), "error:4,NotSupportedError");
+}

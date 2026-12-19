@@ -107,6 +107,14 @@ pub enum HostMsg {
     /// Run code typed into the DevTools console; the renderer answers with
     /// [`FromPage::EvalResult`].
     Eval(String),
+    /// The browser's clock for media element `player` in `epoch` (microseconds), and
+    /// whether it is advancing.
+    MediaClock {
+        player: u32,
+        epoch: u32,
+        time: i64,
+        playing: bool,
+    },
 }
 
 /// What a renderer starts with: the parsed page and its scripts.
@@ -228,6 +236,23 @@ pub enum FromPage {
         id: u32,
         code: Option<u16>,
         reason: String,
+    },
+    /// What the browser's sink for media element `player` must do.
+    MediaSink {
+        player: u32,
+        cmd: oxide_media::engine::SinkCmd,
+    },
+    /// A decoded picture for media element `player` (dropped unless `epoch` is current).
+    MediaVideo {
+        player: u32,
+        epoch: u32,
+        frame: oxide_media::decode::VideoFrame,
+    },
+    /// Decoded audio for media element `player`.
+    MediaAudio {
+        player: u32,
+        epoch: u32,
+        chunk: oxide_media::decode::AudioChunk,
     },
     /// A `<canvas>` bitmap changed: premultiplied RGBA, `width * height * 4` bytes.
     Canvas {

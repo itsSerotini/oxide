@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use oxide_js::{HostRequest, Runtime};
+use oxide_media::engine::{Engine, Event as MediaEvent};
 use url::Url;
 
 use crate::ipc::{FetchRequest, FromPage, HostMsg, PageInit, ToPage, read_frame, write_frame};
@@ -48,6 +49,36 @@ impl oxide_js::CookieStore for CookieBridge {
     }
 }
 
+/// What the page loop waits for: the browser's messages, and the media engine's events.
+enum Inbox {
+    Host(HostMsg),
+    Media(MediaEvent),
+    /// The browser dropped the page (its channel closed).
+    Closed,
+}
+
+/// The media engine's output: events to the page loop, pictures, audio and sink commands
+/// to the browser.
+struct MediaOut {
+    inbox: std::sync::Mutex<Sender<Inbox>>,
+    link: Arc<dyn Link>,
+}
+
+impl oxide_media::engine::Output for MediaOut {
+    fn event(&self, e: MediaEvent) {
+        let _ = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::Media(e));
+    }
+    fn sink(&self, player: u32, cmd: oxide_media::engine::SinkCmd) {
+        self.link.send(FromPage::MediaSink { player, cmd });
+    }
+    fn video(&self, player: u32, epoch: u32, frame: oxide_media::decode::VideoFrame) {
+        self.link.send(FromPage::MediaVideo { player, epoch, frame });
+    }
+    fn audio(&self, player: u32, epoch: u32, chunk: oxide_media::decode::AudioChunk) {
+        self.link.send(FromPage::MediaAudio { player, epoch, chunk });
+    }
+}
+
 /// Runs the page until `rx` closes (the browser dropped it or navigated away).
 pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     let start = Instant::now();
@@ -59,6 +90,23 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     }
     rt.set_local_storage(init.local_storage.clone().unwrap_or_default(), init.local_storage.is_some());
 
+    // The browser's messages and the media engine's events arrive on one channel.
+    let (inbox_tx, inbox) = channel::<Inbox>();
+    {
+        let tx = inbox_tx.clone();
+        let _ = std::thread::Builder::new().name("oxide-page-inbox".into()).spawn(move || {
+            for m in rx.iter() {
+                if tx.send(Inbox::Host(m)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Inbox::Closed);
+        });
+    }
+    let caps = oxide_media::decode::probe();
+    rt.set_media_caps(caps.clone());
+    let mut media = Engine::new(caps, Arc::new(MediaOut { inbox: std::sync::Mutex::new(inbox_tx), link: link.clone() }));
+
     // Classic scripts in document order, then module scripts (deferred, also in
     // document order once their imports have loaded).
     for s in init.scripts.iter().filter(|s| !s.module) {
@@ -67,60 +115,63 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
             Ok(src) => rt.run_script(Some(s.node), src, &s.name),
             Err(e) => link.send(FromPage::Log(oxide_js::LogLevel::Warn, format!("script {} failed to load: {e}", s.name))),
         }
-        service(&mut rt, &*link);
+        service(&mut rt, &*link, &mut media);
     }
     for s in init.scripts.iter().filter(|s| s.module) {
         rt.run_module(Some(s.node), s.external.then_some(s.name.as_str()), s.source.clone());
-        service(&mut rt, &*link);
+        service(&mut rt, &*link, &mut media);
     }
     // `DOMContentLoaded` waits for module scripts, whose imports arrive in the loop.
     let mut loaded = false;
-    let finish_loading = |rt: &mut Runtime, loaded: &mut bool| {
+    let finish_loading = |rt: &mut Runtime, media: &mut Engine, loaded: &mut bool| {
         if *loaded || rt.modules_pending() {
             return;
         }
         *loaded = true;
         rt.lifecycle("interactive");
         rt.lifecycle("complete");
-        service(rt, &*link);
+        service(rt, &*link, media);
         publish(rt, &*link);
         link.send(FromPage::ScriptsRan { count: init.scripts.len(), ms: start.elapsed().as_millis() as u64 });
     };
-    finish_loading(&mut rt, &mut loaded);
-    service(&mut rt, &*link);
+    finish_loading(&mut rt, &mut media, &mut loaded);
+    service(&mut rt, &*link, &mut media);
     publish(&mut rt, &*link);
 
     loop {
         let msg = match rt.next_deadline() {
-            Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
+            Some(d) => match inbox.recv_timeout(d.saturating_duration_since(Instant::now())) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             },
-            None => match rx.recv() {
+            None => match inbox.recv() {
                 Ok(m) => Some(m),
                 Err(_) => break,
             },
         };
         // Handle everything already queued before publishing once.
-        let mut batch: Vec<HostMsg> = msg.into_iter().collect();
-        batch.extend(rx.try_iter());
+        let mut batch: Vec<Inbox> = msg.into_iter().collect();
+        batch.extend(inbox.try_iter());
         for m in batch {
             match m {
+                Inbox::Closed => return,
+                Inbox::Media(e) => rt.media_event(&e),
                 // Answered from the page loop itself: only a loop that gets here is alive.
-                HostMsg::Ping(seq) => link.send(FromPage::Pong(seq)),
-                HostMsg::Eval(src) => {
+                Inbox::Host(HostMsg::Ping(seq)) => link.send(FromPage::Pong(seq)),
+                Inbox::Host(HostMsg::Eval(src)) => {
                     let r = rt.eval_console(&src);
                     // Output the code produced (console.log in it) comes before its value.
-                    service(&mut rt, &*link);
+                    service(&mut rt, &*link, &mut media);
                     link.send(FromPage::EvalResult(r));
                 }
-                m => handle(&mut rt, m),
+                Inbox::Host(HostMsg::MediaClock { player, epoch, time, playing }) => media.clock(player, epoch, time, playing),
+                Inbox::Host(m) => handle(&mut rt, m),
             }
         }
         rt.run_timers(Instant::now());
-        service(&mut rt, &*link);
-        finish_loading(&mut rt, &mut loaded);
+        service(&mut rt, &*link, &mut media);
+        finish_loading(&mut rt, &mut media, &mut loaded);
         publish(&mut rt, &*link);
     }
 }
@@ -180,16 +231,24 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         // Answered in `run_page`, which owns the link.
         HostMsg::Layout { boxes, width, height } => rt.set_layout(boxes, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
-        HostMsg::Ping(_) | HostMsg::Eval(_) => {}
+        HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } => {}
     }
 }
 
 /// Forwards console output and the runtime's requests to the browser.
-fn service(rt: &mut Runtime, link: &dyn Link) {
+fn service(rt: &mut Runtime, link: &dyn Link, media: &mut Engine) {
     for (level, msg) in rt.take_console() {
         link.send(FromPage::Log(level, msg.chars().take(500).collect()));
     }
     for req in rt.take_requests() {
+        if let HostRequest::Media(cmd) = req {
+            // The browser only opens sinks for elements its copy of the DOM has.
+            if matches!(cmd, oxide_media::engine::Command::AttachSource { .. }) {
+                publish(rt, link);
+            }
+            media.command(cmd);
+            continue;
+        }
         link.send(match req {
             HostRequest::Navigate(url) => FromPage::Navigate { url, post: None },
             HostRequest::Submit { url, content_type, body } => {
@@ -209,6 +268,7 @@ fn service(rt: &mut Runtime, link: &dyn Link) {
             HostRequest::WsClose { id, code, reason } => FromPage::WsClose { id, code, reason },
             HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
             HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
+            HostRequest::Media(_) => continue,
         });
     }
 }

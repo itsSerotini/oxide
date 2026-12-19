@@ -52,7 +52,7 @@ fn nals(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-fn encode_h264(frames: u32) -> Option<(Vec<u8>, Vec<Sample>)> {
+pub(crate) fn encode_h264(frames: u32) -> Option<(Vec<u8>, Vec<Sample>)> {
     init_thread().ok()?;
     // SAFETY: COM creation and attribute calls on objects we own.
     unsafe {
@@ -108,7 +108,7 @@ fn encode_h264(frames: u32) -> Option<(Vec<u8>, Vec<Sample>)> {
                     }
                 }
             }
-            samples.push(Sample { track: 1, dts: dts as i64 * 33_333, pts, duration: 33_333, key, data: Arc::from(data) });
+            samples.push(Sample { track: 1, dts: dts as i64 * 33_333, pts, duration: 33_333, key, data: Arc::from(data), config: 0 });
         }
         let (sps, pps) = (sps?, pps?);
         let mut avcc = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
@@ -176,7 +176,7 @@ fn decodes_h264_from_the_os_encoder() {
     assert_eq!(again.len(), 30);
 }
 
-fn encode_aac(seconds: f32) -> Option<(Vec<u8>, Vec<Sample>)> {
+pub(crate) fn encode_aac(seconds: f32) -> Option<(Vec<u8>, Vec<Sample>)> {
     init_thread().ok()?;
     let rate = 44_100u32;
     let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Audio, guidSubtype: MFAudioFormat_AAC };
@@ -234,7 +234,7 @@ fn encode_aac(seconds: f32) -> Option<(Vec<u8>, Vec<Sample>)> {
             .enumerate()
             .map(|(i, f)| {
                 let t = i as i64 * 1024 * 1_000_000 / rate as i64;
-                Sample { track: 2, dts: t, pts: t, duration: 23_219, key: true, data: Arc::from(f) }
+                Sample { track: 2, dts: t, pts: t, duration: 23_219, key: true, data: Arc::from(f), config: 0 }
             })
             .collect();
         Some((asc, samples))

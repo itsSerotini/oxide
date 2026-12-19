@@ -376,8 +376,14 @@ impl Broker {
             (self.wake)();
         }
         loop {
-            // Wake up at least every watchdog tick, messages or not.
-            let first = match rx.recv_timeout(self.watchdog.poll_interval()) {
+            // Wake up at least every watchdog tick, messages or not, and more often while
+            // media plays (the renderer hears its clocks from here).
+            let wait = if self.page.players.is_empty() {
+                self.watchdog.poll_interval()
+            } else {
+                self.watchdog.poll_interval().min(Duration::from_millis(50))
+            };
+            let first = match rx.recv_timeout(wait) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -391,6 +397,9 @@ impl Broker {
                 return;
             }
             self.settle_awaited_images();
+            for (player, epoch, time, playing) in self.page.players.due_reports() {
+                self.to_page.send(ToPage::Host(HostMsg::MediaClock { player, epoch, time, playing }));
+            }
             match self.watchdog.tick(Instant::now()) {
                 WatchAction::None => {}
                 WatchAction::Ping(seq) => {
@@ -741,6 +750,27 @@ impl Broker {
                     (self.wake)();
                 }
             }
+            FromPage::MediaSink { player, cmd } => {
+                // Untrusted: a sink only opens for a <video> or <audio> of this page.
+                let doc = self.page.document.clone();
+                self.page.players.command(player, cmd, |n| doc.get_element(n).is_some_and(|e| matches!(&*e.name, "video" | "audio")));
+                let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                (self.wake)();
+            }
+            FromPage::MediaVideo { player, epoch, frame } => {
+                if self.page.players.video(player, epoch, frame) {
+                    // A new intrinsic size: lay the page out again.
+                    self.page.images.touch();
+                    let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                    (self.wake)();
+                }
+                // The UI repaints on its own while a clock runs; this shows paused pictures.
+                if !self.page.players.animating() {
+                    let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                    (self.wake)();
+                }
+            }
+            FromPage::MediaAudio { player, epoch, chunk } => self.page.players.audio(player, epoch, chunk),
             FromPage::Canvas { node, width, height, pixels } => {
                 // Untrusted: a canvas of this page, with exactly the pixels its size needs.
                 let p = &self.page;
@@ -749,6 +779,7 @@ impl Broker {
                 if is_canvas && area > 0 && area <= 4096 * 4096 && pixels.len() as u64 == area * 4 {
                     let img = crate::image::DecodedImage {
                         id: crate::image::new_image_id(),
+                        version: 0,
                         width: width as f32,
                         height: height as f32,
                         raster_width: width,
@@ -857,6 +888,7 @@ impl Broker {
             stats: p.stats.clone(),
             images: p.images.clone(),
             fonts: p.fonts.clone(),
+            players: p.players.clone(),
             sheets: p.sheets.clone(),
             media: p.media,
             // Already executed: snapshots never rerun scripts.

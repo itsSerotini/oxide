@@ -348,6 +348,17 @@ impl Runtime {
 
     /// What became of an image (see [`HostRequest::LoadImage`]): its intrinsic size, or
     /// `None` if it failed. The `<img>`s showing it get `load` or `error`.
+    /// What this renderer can decode (answers `canPlayType` and `isTypeSupported`).
+    pub fn set_media_caps(&mut self, caps: oxide_media::Caps) {
+        natives::with(|st| st.media_caps = caps);
+    }
+
+    /// Delivers a media engine event to the page's media elements and source buffers.
+    pub fn media_event(&mut self, e: &oxide_media::engine::Event) {
+        let json = media_event_json(e);
+        self.call_global("__oxide_mediaEvent", &[JsValue::from(JsString::from(json.as_str()))]);
+    }
+
     pub fn image_loaded(&mut self, url: &str, size: Option<(f32, f32)>) {
         let (w, h) = size.unwrap_or((0.0, 0.0));
         self.call_global(
@@ -586,3 +597,51 @@ impl ScriptEngine for Runtime {
 mod compat_tests;
 #[cfg(test)]
 mod tests;
+
+/// A media engine event as JSON for the prelude (NaN and infinities become null).
+fn media_event_json(e: &oxide_media::engine::Event) -> String {
+    use oxide_media::engine::Event as E;
+    let n = |x: f64| if x.is_finite() { format!("{x}") } else { "null".into() };
+    let ranges = |r: &[(f64, f64)]| format!("[{}]", r.iter().map(|&(s, e)| format!("[{},{}]", n(s), n(e))).collect::<Vec<_>>().join(","));
+    let s = |t: &str| {
+        let mut o = String::from("\"");
+        for c in t.chars() {
+            match c {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+                c => o.push(c),
+            }
+        }
+        o.push('"');
+        o
+    };
+    match e {
+        E::Appended { sb, buffered, init, error } => {
+            let init = match init {
+                Some(i) => format!(
+                    "{{\"duration\":{},\"width\":{},\"height\":{},\"video\":{},\"audio\":{}}}",
+                    n(i.duration),
+                    i.width,
+                    i.height,
+                    i.has_video,
+                    i.has_audio
+                ),
+                None => "null".into(),
+            };
+            let error = error.as_deref().map(s).unwrap_or_else(|| "null".into());
+            format!("{{\"type\":\"appended\",\"sb\":{sb},\"buffered\":{},\"init\":{init},\"error\":{error}}}", ranges(buffered))
+        }
+        E::Removed { sb, buffered } => format!("{{\"type\":\"removed\",\"sb\":{sb},\"buffered\":{}}}", ranges(buffered)),
+        E::State { player, ready, buffered } => {
+            format!("{{\"type\":\"state\",\"player\":{player},\"ready\":{ready},\"buffered\":{}}}", ranges(buffered))
+        }
+        E::Resize { player, width, height } => format!("{{\"type\":\"resize\",\"player\":{player},\"width\":{width},\"height\":{height}}}"),
+        E::Time { player, time, playing } => {
+            format!("{{\"type\":\"time\",\"player\":{player},\"time\":{},\"playing\":{playing}}}", n(*time))
+        }
+        E::Seeked { player, time } => format!("{{\"type\":\"seeked\",\"player\":{player},\"time\":{}}}", n(*time)),
+        E::Ended { player } => format!("{{\"type\":\"ended\",\"player\":{player}}}"),
+        E::Error { player, message } => format!("{{\"type\":\"error\",\"player\":{player},\"message\":{}}}", s(message)),
+    }
+}

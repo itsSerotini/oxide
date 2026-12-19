@@ -13,6 +13,7 @@ oxide-net.workspace = true
 oxide-html.workspace = true
 oxide-css.workspace = true
 oxide-js.workspace = true
+oxide-media.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 url.workspace = true
 tracing.workspace = true

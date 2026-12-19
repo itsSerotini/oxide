@@ -12,6 +12,7 @@ boa_engine.workspace = true
 tracing.workspace = true
 oxide-html.workspace = true
 oxide-css.workspace = true
+oxide-media.workspace = true
 url.workspace = true
 tiny-skia.workspace = true
 fontdb.workspace = true

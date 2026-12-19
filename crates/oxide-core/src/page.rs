@@ -60,6 +60,8 @@ pub struct Page {
     pub images: Arc<ImageStore>,
     /// Web fonts (`@font-face`), loaded after the page is shown like images.
     pub fonts: Arc<crate::fonts::FontStore>,
+    /// Media elements' decoded pictures and clocks, shared by script snapshots.
+    pub players: Arc<crate::media::MediaHub>,
     /// Author stylesheets in cascade order, kept so script changes can be restyled.
     pub sheets: Arc<Vec<Stylesheet>>,
     pub media: MediaContext,
@@ -495,6 +497,7 @@ pub async fn load_page_with(
         base,
         images: Arc::new(ImageStore::default()),
         fonts: Default::default(),
+        players: Default::default(),
         sheets,
         media,
         scripts,

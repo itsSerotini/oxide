@@ -9,17 +9,18 @@ use crate::mp4::{CodecConfig, Micros, Sample, Track};
 
 /// A decoded picture: NV12 (a `width × height` luma plane, then interleaved half-resolution
 /// chroma), `width` and `height` even.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VideoFrame {
     pub pts: Micros,
     pub duration: Micros,
     pub width: u32,
     pub height: u32,
+    #[serde(with = "crate::bytes")]
     pub nv12: Vec<u8>,
 }
 
 /// Decoded audio: interleaved f32 samples.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AudioChunk {
     pub pts: Micros,
     pub rate: u32,
@@ -48,6 +49,8 @@ pub fn probe() -> Caps {
     caps
 }
 
+#[cfg(all(test, windows))]
+pub(crate) use mf::tests as mf_tests;
 #[cfg(windows)]
 pub use mf::{AudioDecoder, VideoDecoder};
 
@@ -372,6 +375,11 @@ mod mf {
             let input = media_type(major, sub)?;
             // SAFETY: attribute writes on our own media type, then handing it to the transform.
             unsafe {
+                // Output each picture as soon as it may be shown, instead of holding a full
+                // reorder window back (the H.264 decoder keeps up to 16 frames otherwise).
+                if let Ok(attrs) = t.GetAttributes() {
+                    let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                }
                 if track.width > 0 && track.height > 0 {
                     let _ = input.SetUINT64(&MF_MT_FRAME_SIZE, ((track.width as u64) << 32) | track.height as u64);
                 }
@@ -579,5 +587,5 @@ mod mf {
     }
 
     #[cfg(test)]
-    mod tests;
+    pub(crate) mod tests;
 }

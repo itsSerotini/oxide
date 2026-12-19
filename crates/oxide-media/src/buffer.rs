@@ -199,7 +199,7 @@ mod tests {
     use std::sync::Arc;
 
     fn frame(pts: Micros, key: bool) -> Sample {
-        Sample { track: 1, dts: pts, pts, duration: 40_000, key, data: Arc::from(vec![0u8; 10]) }
+        Sample { track: 1, dts: pts, pts, duration: 40_000, key, data: Arc::from(vec![0u8; 10]), config: 0 }
     }
 
     fn gop(start: Micros, n: usize) -> Vec<Sample> {

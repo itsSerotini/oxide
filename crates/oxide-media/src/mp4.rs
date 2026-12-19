@@ -16,7 +16,7 @@ pub fn to_micros(t: i64, timescale: u32) -> Micros {
     (t as i128 * 1_000_000 / timescale as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrackKind {
     Video,
     Audio,
@@ -72,6 +72,9 @@ pub struct Sample {
     pub duration: Micros,
     pub key: bool,
     pub data: Arc<[u8]>,
+    /// Which codec configuration (init segment) of its track the sample belongs to; set by
+    /// whoever buffers it (0 from the parser).
+    pub config: u32,
 }
 
 /// A progressive file's sample: where its bytes are.
@@ -820,6 +823,7 @@ pub fn parse_fragment(moof: &[u8], mdat: &[u8], movie: &Movie) -> Result<Vec<Sam
                             duration: to_micros(dur as i64, t.timescale),
                             key,
                             data: Arc::from(&mdat[start as usize..end as usize]),
+                            config: 0,
                         });
                         base_dts += dur as i64;
                         pos += size as i64;
@@ -941,7 +945,7 @@ pub(crate) mod tests {
     /// AAC-LC, 44.1 kHz, stereo.
     pub const ASC: &[u8] = &[0x12, 0x10];
 
-    fn trak(id: u32, video: bool, timescale: u32) -> Vec<u8> {
+    fn trak(id: u32, video: bool, timescale: u32, cfg: &[u8]) -> Vec<u8> {
         let mut tkhd = vec![0u8; 8];
         tkhd.extend(be32(id));
         tkhd.extend([0u8; 4 + 4 + 8 + 8 + 36]);
@@ -960,7 +964,7 @@ pub(crate) mod tests {
             e.extend([0u8; 16]);
             e.extend([2, 0x80, 1, 0x68]); // 640×360
             e.extend([0u8; 50]);
-            e.extend(bx(b"avcC", AVCC));
+            e.extend(bx(b"avcC", cfg));
             bx(b"avc1", &e)
         } else {
             let mut e = vec![0u8; 6];
@@ -970,8 +974,8 @@ pub(crate) mod tests {
             e.extend(be32(44100 << 16));
             // esds: ES_Descriptor(3) { id, flags, DecoderConfig(4) { oti 0x40, …, DSI(5) } }
             let mut dcd = vec![0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-            dcd.extend([5, ASC.len() as u8]);
-            dcd.extend_from_slice(ASC);
+            dcd.extend([5, cfg.len() as u8]);
+            dcd.extend_from_slice(cfg);
             let mut es = vec![0, 1, 0];
             es.extend([4, dcd.len() as u8]);
             es.extend(dcd);
@@ -988,14 +992,46 @@ pub(crate) mod tests {
     }
 
     pub fn init_segment() -> Vec<u8> {
+        init_segment_with(AVCC, ASC)
+    }
+
+    /// An init segment for a 640×360 H.264 track 1 (timescale 15360) and an AAC track 2 (44.1 kHz).
+    pub fn init_segment_with(avcc: &[u8], asc: &[u8]) -> Vec<u8> {
         let mut mvhd = vec![0u8; 8];
         mvhd.extend(be32(1000));
         mvhd.extend(be32(0));
         mvhd.extend([0u8; 80]);
         let trex = |id: u32, dur: u32| fullbox(b"trex", 0, 0, &cat(&[be32(id), be32(1), be32(dur), be32(0), be32(0x0001_0000)]));
         let mvex = bx(b"mvex", &cat(&[trex(1, 512), trex(2, 1024)]));
-        let moov = bx(b"moov", &cat(&[fullbox(b"mvhd", 0, 0, &mvhd), trak(1, true, 15360), trak(2, false, 44100), mvex]));
+        let moov = bx(b"moov", &cat(&[fullbox(b"mvhd", 0, 0, &mvhd), trak(1, true, 15360, avcc), trak(2, false, 44100, asc), mvex]));
         cat(&[bx(b"ftyp", b"iso5\0\0\0\x01iso5"), moov])
+    }
+
+    /// A media segment for track `id` holding `samples` (times in microseconds, converted
+    /// to `timescale`), with sizes, durations, flags and composition offsets per sample.
+    pub fn fragment(id: u32, timescale: u32, samples: &[Sample]) -> Vec<u8> {
+        let ts = |us: i64| (us as i128 * timescale as i128 / 1_000_000) as i64;
+        let base = ts(samples[0].dts) as u64;
+        let tfhd = fullbox(b"tfhd", 0, 0x02_0000, &be32(id));
+        let tfdt = fullbox(b"tfdt", 1, 0, &base.to_be_bytes());
+        let mut entries = Vec::new();
+        let mut data = Vec::new();
+        for s in samples {
+            entries.extend(be32(ts(s.duration) as u32));
+            entries.extend(be32(s.data.len() as u32));
+            entries.extend(be32(if s.key { 0x0200_0000 } else { 0x0001_0000 }));
+            entries.extend(be32((ts(s.pts) - ts(s.dts)) as i32 as u32));
+            data.extend_from_slice(&s.data);
+        }
+        let trun_len = 8 + 4 + 4 + 4 + entries.len();
+        let traf_len = 8 + tfhd.len() + tfdt.len() + trun_len;
+        let moof_len = 8 + 16 + traf_len;
+        let data_offset = moof_len as u32 + 8;
+        let trun =
+            fullbox(b"trun", 1, 0x01 | 0x100 | 0x200 | 0x400 | 0x800, &cat(&[be32(samples.len() as u32), be32(data_offset), entries]));
+        let traf = bx(b"traf", &cat(&[tfhd, tfdt, trun]));
+        let moof = bx(b"moof", &cat(&[fullbox(b"mfhd", 0, 0, &be32(1)), traf]));
+        cat(&[moof, bx(b"mdat", &data)])
     }
 
     /// A media segment for track `id` with `n` samples of `size` bytes starting at `dts`.

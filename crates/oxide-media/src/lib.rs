@@ -3,7 +3,9 @@
 //! decoding run in the sandboxed renderer; HANDOFF §6f has the architecture.
 
 pub mod buffer;
+mod bytes;
 pub mod decode;
+pub mod engine;
 pub mod mime;
 pub mod mp4;
 pub mod yuv;

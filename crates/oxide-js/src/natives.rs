@@ -93,6 +93,8 @@ pub enum HostRequest {
         x: f32,
         y: f32,
     },
+    /// A media element, MediaSource or SourceBuffer call for the renderer's media engine.
+    Media(oxide_media::engine::Command),
 }
 
 /// A WebSocket message.
@@ -194,6 +196,8 @@ pub(crate) struct State {
     /// The laid-out page's size and the current scroll position.
     pub page_size: (f32, f32),
     pub scroll: (f32, f32),
+    /// What `canPlayType` / `isTypeSupported` can answer yes to (none in tests).
+    pub media_caps: oxide_media::Caps,
 }
 
 thread_local! {
@@ -231,6 +235,7 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             geometry: Default::default(),
             page_size: (0.0, 0.0),
             scroll: (0.0, 0.0),
+            media_caps: oxide_media::Caps::default(),
         })
     });
 }
@@ -1438,6 +1443,9 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("takeCeReactions", take_ce_reactions, 0),
         ("elementsNamed", elements_named, 2),
         ("cloneNode", clone_node, 2),
+        ("mediaCanPlay", media_can_play, 1),
+        ("mediaTypeSupported", media_type_supported, 1),
+        ("mediaCmd", media_cmd, 5),
         ("qsa", qsa, 3),
         ("matches", matches, 2),
         ("byId", by_id, 1),
@@ -1641,4 +1649,56 @@ fn is_focusable(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue
 
 fn path_of(doc: &Document, n: NodeId) -> Vec<NodeId> {
     std::iter::once(n).chain(doc.ancestors(n)).collect()
+}
+
+/// `mediaCanPlay(type)`: `canPlayType`'s answer.
+fn media_can_play(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let ty = str_arg(a, 0, ctx)?;
+    let answer = with(|st| oxide_media::mime::can_play_type(&ty, &st.media_caps));
+    Ok(JsValue::from(JsString::from(answer.as_str())))
+}
+
+/// `mediaTypeSupported(type)`: `MediaSource.isTypeSupported`.
+fn media_type_supported(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let ty = str_arg(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| oxide_media::mime::is_type_supported(&ty, &st.media_caps))))
+}
+
+/// `mediaCmd(op, a, b, c, d)`: queues a media engine command (ids are the prelude's).
+fn media_cmd(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    use oxide_media::engine::Command as C;
+    let op = str_arg(a, 0, ctx)?;
+    let num = |i: usize, ctx: &mut Context| -> JsResult<f64> {
+        match a.get(i) {
+            Some(v) => v.to_number(ctx),
+            None => Ok(f64::NAN),
+        }
+    };
+    let id = |x: f64| if x.is_finite() && x >= 0.0 { x as u32 } else { u32::MAX };
+    let x = id(num(1, ctx)?);
+    let cmd = match op.as_str() {
+        "attach" => C::AttachSource { player: x, node: num(2, ctx)? as u64, ms: id(num(3, ctx)?) },
+        "detach" => C::Detach { player: x },
+        "addSourceBuffer" => C::AddSourceBuffer { ms: x, sb: id(num(2, ctx)?), mime: str_arg(a, 3, ctx)? },
+        "removeSourceBuffer" => C::RemoveSourceBuffer { sb: x },
+        "append" => {
+            let Some(obj) = a.get(2).and_then(JsValue::as_object) else { return Ok(JsValue::undefined()) };
+            let data = boa_engine::object::builtins::JsUint8Array::from_object(obj.clone())?.to_vec(ctx)?;
+            C::Append { sb: x, data }
+        }
+        "remove" => C::Remove { sb: x, start: num(2, ctx)?, end: num(3, ctx)? },
+        "abort" => C::Abort { sb: x },
+        "offset" => C::SetTimestampOffset { sb: x, offset: num(2, ctx)? },
+        "window" => C::SetAppendWindow { sb: x, start: num(2, ctx)?, end: num(3, ctx)? },
+        "duration" => C::SetDuration { ms: x, duration: num(2, ctx)? },
+        "eos" => C::EndOfStream { ms: x },
+        "play" => C::Play { player: x },
+        "pause" => C::Pause { player: x },
+        "seek" => C::Seek { player: x, time: num(2, ctx)? },
+        "volume" => C::SetVolume { player: x, volume: num(2, ctx)?, muted: a.get(3).is_some_and(JsValue::to_boolean) },
+        "rate" => C::SetRate { player: x, rate: num(2, ctx)? },
+        _ => return Ok(JsValue::undefined()),
+    };
+    with(|st| st.requests.push(HostRequest::Media(cmd)));
+    Ok(JsValue::undefined())
 }

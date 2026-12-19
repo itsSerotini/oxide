@@ -63,6 +63,7 @@ pub fn draw(ui: &mut Ui, brand: Brand, rect: Rect, opacity: f32) {
     let dst = Rect::new(rect.x + (rect.w - w) * 0.5, rect.y + (rect.h - h) * 0.5, w, h);
     ui.image(ImageDraw {
         id: img.id,
+        version: img.version,
         width: img.raster_width,
         height: img.raster_height,
         pixels: img.pixels.clone(),

@@ -180,7 +180,11 @@ fn run_layout(text: &mut TextSystem, page: &Arc<Page>, nav: u64, width: f32, hei
     let t = Instant::now();
     register_fonts(text, page);
     let mut m = PageMeasurer::new(text);
-    let sizes = |n: NodeId| node_image(page, n).map(|i| (i.width, i.height));
+    let sizes = |n: NodeId| match page.document.element(n).is_some_and(|e| &*e.name == "video") {
+        // Not `node_image`: that advances the video to the current picture.
+        true => page.players.size_of(n),
+        false => node_image(page, n).map(|i| (i.width, i.height)),
+    };
     let (list, stats) = oxide_layout::layout_document_with(&page.document, &page.styles, &page.form, width, height, &mut m, &sizes);
     let time = t.elapsed();
     tracing::info!(
@@ -446,6 +450,19 @@ pub fn paint(
                     embeds.push(Embed { node: *node, rect: r, clip: ui.clip() });
                     continue;
                 }
+                if page.document.element(*node).is_some_and(|e| &*e.name == "video") {
+                    // The picture due now, letterboxed (`object-fit: contain`, the default).
+                    if let Some(img) = page.players.frame_for(*node) {
+                        let s = (r.w / img.width).min(r.h / img.height);
+                        let (w, h) = (img.width * s, img.height * s);
+                        let fit = Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h);
+                        ui.image(draw(&img, fit, [0.0, 0.0, 1.0, 1.0], 0.0, None));
+                    }
+                    if page.players.animating() {
+                        ui.wants_redraw = true;
+                    }
+                    continue;
+                }
                 match node_image(page, *node) {
                     Some(img) => ui.image(draw(&img, r, [0.0, 0.0, 1.0, 1.0], 0.0, None)),
                     // Still loading (or broken): a quiet placeholder of the right size.
@@ -471,6 +488,7 @@ pub fn paint(
                 let (id, pixels, (tw, th)) = crate::gradient::texture(paint, rect.w, rect.h);
                 ui.image(ImageDraw {
                     id,
+                    version: 0,
                     width: tw,
                     height: th,
                     pixels,
@@ -670,6 +688,7 @@ fn node_image(page: &Page, n: NodeId) -> Option<Arc<DecodedImage>> {
 fn draw(img: &DecodedImage, rect: Rect, uv: [f32; 4], radius: f32, mask: Option<Color>) -> ImageDraw {
     ImageDraw {
         id: img.id,
+        version: img.version,
         width: img.raster_width,
         height: img.raster_height,
         pixels: img.pixels.clone(),
