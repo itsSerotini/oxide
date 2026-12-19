@@ -15,6 +15,7 @@ mod canvas;
 mod input;
 mod modules;
 mod natives;
+mod worker;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -32,6 +33,7 @@ use url::Url;
 pub use input::{KeyInput, Modifiers};
 pub use modules::ModuleFetcher;
 pub use natives::{CookieStore, HostRequest, LogLevel, MessageTarget, WsData};
+pub use worker::{WorkerEvent, WorkerHost};
 
 const PRELUDE: &str = include_str!("prelude.js");
 /// Scripts that take longer than this (parse, compile and run) are logged at info.
@@ -166,12 +168,43 @@ impl Runtime {
         ctx.runtime_limits_mut().set_stack_size_limit(VALUE_STACK_LIMIT);
         ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
         natives::register(&mut ctx).expect("registering natives cannot fail");
+        // Structured clone and MessagePorts, shared with workers (worker.rs).
+        if let Err(e) = ctx.eval(Source::from_bytes(worker::MESSAGING)) {
+            panic!("messaging.js failed: {e}");
+        }
         if let Err(e) = ctx.eval(Source::from_bytes(PRELUDE)) {
             // A broken prelude is a bug in Oxide, not in the page.
             panic!("prelude failed: {e}");
         }
         let _ = ctx.run_jobs();
         Self { ctx, modules, hooks, in_checkpoint: Cell::new(false), progress: Arc::default() }
+    }
+
+    /// Enables `new Worker()`: workers run on their own threads and reach the network
+    /// and the page through `host`.
+    pub fn set_worker_host(&mut self, host: std::sync::Arc<dyn WorkerHost>) {
+        natives::with(|st| st.workers = Some(worker::Hub::new(host)));
+    }
+
+    /// Something from one of this page's workers (see [`WorkerHost::to_page`]).
+    pub fn worker_event(&mut self, event: WorkerEvent) {
+        let s = |v: &str| JsValue::from(JsString::from(v));
+        let ids = |ports: &[u64], ctx: &mut Context| -> JsValue {
+            boa_engine::object::builtins::JsArray::from_iter(ports.iter().map(|&p| JsValue::from(p as f64)), ctx).into()
+        };
+        match event {
+            WorkerEvent::Message { worker, data, ports } => {
+                let ports = ids(&ports, &mut self.ctx);
+                self.call_global("__oxide_workerMessage", &[JsValue::from(worker), s(&data), ports]);
+            }
+            WorkerEvent::Port { port, data, ports } => {
+                let ports = ids(&ports, &mut self.ctx);
+                self.call_global("__oxide_portMessage", &[JsValue::from(port as f64), s(&data), ports]);
+            }
+            WorkerEvent::Error { worker, message, filename, load } => {
+                self.call_global("__oxide_workerError", &[JsValue::from(worker), s(&message), s(&filename), JsValue::from(load)]);
+            }
+        }
     }
 
     /// The page thread's progress, for answering hang pings from another thread.
@@ -654,6 +687,8 @@ impl ScriptEngine for Runtime {
 mod compat_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod worker_tests;
 
 /// A media engine event as JSON for the prelude (NaN and infinities become null).
 fn media_event_json(e: &oxide_media::engine::Event) -> String {

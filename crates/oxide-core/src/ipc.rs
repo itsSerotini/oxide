@@ -150,6 +150,8 @@ pub enum ToPage {
     Cookie(String),
     /// The answer to [`FromPage::LoadModuleSync`].
     Module(Url, Result<String, String>),
+    /// The answer to [`FromPage::LoadScriptSync`] with the same id.
+    Script(u64, Result<String, String>),
 }
 
 /// A script's `fetch()`, as the browser's network side needs it.
@@ -204,6 +206,13 @@ pub enum FromPage {
     },
     /// A module `import()` needs now: the renderer blocks until [`ToPage::Module`].
     LoadModuleSync(Url),
+    /// A classic script a worker needs now (its main script, `importScripts`): the
+    /// asking thread blocks until [`ToPage::Script`] with the same id. Page and worker
+    /// threads may ask at the same time, hence the ids.
+    LoadScriptSync {
+        id: u64,
+        url: Url,
+    },
     /// An `<img>` shows this URL: fetch it and answer with [`HostMsg::ImageLoaded`].
     LoadImage(String),
     /// `document.cookie` read: the browser answers with [`ToPage::Cookie`].

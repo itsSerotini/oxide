@@ -3431,32 +3431,89 @@
   class MessageEvent extends Event {
     constructor(t, i = {}) { super(t, i); this.data = i.data ?? null; this.origin = i.origin ?? ''; this.lastEventId = i.lastEventId ?? ''; this.source = i.source ?? null; this.ports = i.ports || []; }
   }
-  // Messages are cloned (structured clone, approximated) and delivered as a task.
-  function cloneMessage(v) { try { return global.structuredClone(v); } catch (_) { return v; } }
-  class MessagePort extends EventTarget {
-    constructor() { super(); this._other = null; this._started = false; this._closed = false; this._queue = []; }
-    postMessage(data) {
-      const other = this._other;
-      if (!other || this._closed) return;
-      const msg = cloneMessage(data);
-      setTimeout(() => other._deliver(msg), 0);
-    }
-    _deliver(msg) {
-      if (this._closed) return;
-      if (!this._started) { this._queue.push(msg); return; }
-      dispatch(this, new MessageEvent('message', { data: msg }));
-    }
-    start() { if (this._started) return; this._started = true; const q = this._queue; this._queue = []; for (const m of q) dispatch(this, new MessageEvent('message', { data: m })); }
-    close() { this._closed = true; }
-  }
-  // Setting `onmessage` implicitly starts the port (HTML spec).
-  Object.defineProperty(MessagePort.prototype, 'onmessage', {
-    get() { const m = handlerProps.get(this); return (m && m.get('message')) || null; },
-    set(fn) { let m = handlerProps.get(this); if (!m) { m = new Map(); handlerProps.set(this, m); } m.set('message', fn); this.start(); },
+  // Structured clone and MessagePorts come from messaging.js, shared with workers, so a
+  // port can move between this engine and a worker's (reCAPTCHA hands one over).
+  const messaging = global.__oxide_messaging({
+    EventTarget, MessageEvent, dispatch, reportError, DOMException, Blob, File,
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    portSend: (port, json, ports) => O.portSend(port, json, ports),
+    newPortId: () => O.newPortId(),
   });
-  class MessageChannel {
-    constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1._other = this.port2; this.port2._other = this.port1; }
+  delete global.__oxide_messaging;
+  const { MessagePort, MessageChannel } = messaging;
+  // Same-window and frame messages: cloned, and on failure sent as they are (frames
+  // only carry JSON anyway).
+  function cloneMessage(v) { try { return messaging.structuredClone(v); } catch (_) { return v; } }
+  global.__oxide_portMessage = (port, json, ports) => messaging.deliverPortMessage(port, json, ports);
+
+  // Dedicated workers: a second engine on its own thread (worker.rs). Same-origin and
+  // blob: scripts only; messages are structured clones that may transfer MessagePorts.
+  const workers = new Map(); // id -> Worker
+  let nextWorker = 1;
+  class Worker extends EventTarget {
+    constructor(url, options) {
+      super();
+      if (arguments.length === 0) throw new TypeError("Failed to construct 'Worker': 1 argument required, but only 0 present.");
+      const href = new URL(String(url), document.baseURI).href;
+      const opts = options && typeof options === 'object' ? options : {};
+      if (opts.type === 'module') throw new TypeError("Failed to construct 'Worker': module workers are not supported yet.");
+      let source = null;
+      if (href.startsWith('blob:')) {
+        const blob = blobStore.get(href);
+        if (!blob) throw new DOMException(`Failed to construct 'Worker': the script at '${href}' cannot be accessed.`, 'SecurityError');
+        source = new TextDecoder().decode(blob._bytes);
+      } else if (new URL(href).origin !== location.origin) {
+        throw new DOMException(`Failed to construct 'Worker': Script at '${href}' cannot be accessed from origin '${location.origin}'.`, 'SecurityError');
+      }
+      Object.defineProperty(this, '_id', { value: nextWorker++ });
+      Object.defineProperty(this, '_handlers', { value: {} });
+      const nav = {};
+      for (const k of ['userAgent', 'appVersion', 'platform', 'language', 'languages', 'hardwareConcurrency', 'onLine', 'deviceMemory']) {
+        if (navigator[k] !== undefined) nav[k] = navigator[k];
+      }
+      workers.set(this._id, this);
+      if (!O.workerStart(this._id, href, source, String(opts.name ?? ''), JSON.stringify(nav))) {
+        // Too many workers or no worker support: fail like a script that didn't load.
+        setTimeout(() => this._error(new Event('error')), 0);
+      }
+    }
+    postMessage(message, transfer) {
+      const { json, ports } = messaging.serialize(message, messaging.transferList(transfer));
+      O.workerPost(this._id, json, ports);
+    }
+    terminate() { workers.delete(this._id); O.workerTerminate(this._id); }
+    _fire(ev) {
+      dispatch(this, ev);
+      const h = this._handlers[ev.type];
+      if (typeof h === 'function') {
+        try { if (h.call(this, ev) === false) ev.preventDefault(); } catch (e) { reportError(e); }
+      }
+      return !ev.defaultPrevented;
+    }
+    _error(ev) { this._fire(ev); }
   }
+  for (const type of ['message', 'messageerror', 'error']) {
+    Object.defineProperty(Worker.prototype, 'on' + type, {
+      get() { return this._handlers[type] || null; },
+      set(fn) { this._handlers[type] = typeof fn === 'function' ? fn : null; },
+      configurable: true, enumerable: true,
+    });
+  }
+  global.__oxide_workerMessage = (id, json, portIds) => {
+    const w = workers.get(id);
+    if (!w) return;
+    let msg;
+    try { msg = messaging.deserialize(json, portIds); } catch (e) { w._fire(new MessageEvent('messageerror', {})); return; }
+    w._fire(new MessageEvent('message', { data: msg.value, ports: msg.ports }));
+  };
+  global.__oxide_workerError = (id, message, filename, load) => {
+    const w = workers.get(id);
+    if (!w) return;
+    // A script that failed to load fires a plain `error` Event (HTML); a runtime error
+    // an ErrorEvent, which reaches the window's onerror if the page doesn't cancel it.
+    if (load) { w._fire(new Event('error')); return; }
+    w._fire(new ErrorEvent('error', { message, filename, lineno: 0, colno: 0, cancelable: true }));
+  };
   class BroadcastChannel extends EventTarget { constructor(name) { super(); this.name = String(name); } postMessage() {} close() {} }
 
   // ---------------------------------------------------------------- Image / Audio constructors
@@ -3890,7 +3947,7 @@
     SecurityPolicyViolationEvent,
     URL, URLSearchParams, Headers, Request, Response, XMLHttpRequest, Storage, DOMParser,
     TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
-    MessageChannel, MessagePort, MessageEvent, BroadcastChannel, WebSocket, CloseEvent, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
+    MessageChannel, MessagePort, MessageEvent, BroadcastChannel, Worker, WebSocket, CloseEvent, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
     ImageData, Path2D, TextMetrics, Image, Audio, Option, MutationRecord, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, MediaError,
     ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, TransformStream,
     MutationObserver, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, PerformanceObserver, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, IntersectionObserver, IntersectionObserverEntry,
@@ -3924,7 +3981,7 @@
         return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
       },
     },
-    structuredClone: (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))),
+    structuredClone(...args) { return messaging.structuredClone(...args); },
     scrollTo(x, y) {
       if (x && typeof x === 'object') { const s = O.scrollState(); y = x.top ?? s[1]; x = x.left ?? s[0]; }
       O.scrollTo(Number(x) || 0, Number(y) || 0);

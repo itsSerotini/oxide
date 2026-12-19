@@ -211,6 +211,30 @@ fn a_page_compiling_a_big_script_is_left_alone() {
 }
 
 #[test]
+fn workers_run_in_a_sandboxed_renderer() {
+    // A blob worker on its own thread of the renderer process, importScripts through
+    // the broker (FromPage::LoadScriptSync), and a message back to the page.
+    let mut loader = process_loader();
+    let tab = TabId(7);
+    let page = r#"<p id=n>0</p><script>
+        const src = "importScripts('data:text/javascript,self.lib%3D(x)%3D%3Ex*2'); onmessage = (e) => postMessage(lib(e.data) + ':' + crypto.getRandomValues(new Uint8Array(4)).length);";
+        const w = new Worker(URL.createObjectURL(new Blob([src])));
+        w.onmessage = (e) => { document.getElementById('n').textContent = e.data; };
+        w.onerror = (e) => { document.getElementById('n').textContent = 'error: ' + e.message; };
+        w.postMessage(21);
+    </script>"#;
+    loader.start(tab, 1, data_url(page), MediaContext::default());
+    let text = wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. } => {
+            let t = page.document.text_content(by_id(&page.document, "n"));
+            (t != "0").then_some(t)
+        }
+        _ => None,
+    });
+    assert_eq!(text, "42:4");
+}
+
+#[test]
 #[cfg(windows)]
 fn a_busy_but_live_page_is_left_alone() {
     let mut loader = process_loader();

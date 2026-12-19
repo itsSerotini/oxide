@@ -202,6 +202,9 @@ pub(crate) struct State {
     pub scroll: (f32, f32),
     /// What `canPlayType` / `isTypeSupported` can answer yes to (none in tests).
     pub media_caps: oxide_media::Caps,
+    /// Routes messages to and from this page's dedicated workers (none until the host
+    /// provides a [`crate::worker::WorkerHost`]: tests without one get no `Worker`s).
+    pub workers: Option<std::sync::Arc<crate::worker::Hub>>,
 }
 
 thread_local! {
@@ -240,11 +243,18 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             page_size: (0.0, 0.0),
             scroll: (0.0, 0.0),
             media_caps: oxide_media::Caps::default(),
+            workers: None,
         })
     });
 }
 
 pub(crate) fn uninstall() {
+    // Workers die with their page.
+    STATE.with_borrow(|s| {
+        if let Some(hub) = s.as_ref().and_then(|s| s.workers.as_ref()) {
+            hub.shutdown();
+        }
+    });
     STATE.with_borrow_mut(|s| *s = None);
 }
 
@@ -878,7 +888,7 @@ fn resolve(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
 
 /// `urlParts(url, base)` → [href, protocol, host, hostname, port, pathname, search, hash, origin]
 /// or null for an invalid URL.
-fn url_parts(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn url_parts(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let input = str_arg(a, 0, ctx)?;
     let base = str_arg(a, 1, ctx)?;
     let parsed = if base.is_empty() { Url::parse(&input) } else { Url::parse(&base).and_then(|b| b.join(&input)) };
@@ -1145,6 +1155,74 @@ fn clear_timer(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue>
         with(|st| st.cancelled.insert(id as u32));
     }
     Ok(JsValue::undefined())
+}
+
+// ---------------------------------------------------------------------------------------
+// Dedicated workers (see worker.rs)
+
+fn hub() -> Option<std::sync::Arc<crate::worker::Hub>> {
+    with(|st| st.workers.clone())
+}
+
+/// `workerStart(id, url, source, name, navigatorJson)`: starts a worker. `source` is the
+/// script of a `blob:` URL (else null: the worker fetches `url`). False when workers
+/// aren't available or too many are running.
+fn worker_start(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = a.first().and_then(JsValue::as_number).unwrap_or(0.0) as u32;
+    let href = str_arg(a, 1, ctx)?;
+    let source = match a.get(2) {
+        Some(v) if !v.is_null() && !v.is_undefined() => Some(v.to_string(ctx)?.to_std_string_escaped()),
+        _ => None,
+    };
+    let name = str_arg(a, 3, ctx)?;
+    let navigator = str_arg(a, 4, ctx)?;
+    let (Some(hub), Ok(url)) = (hub(), Url::parse(&href)) else { return Ok(JsValue::from(false)) };
+    // Workers run the page's own scripts: same origin, or a blob the page made.
+    let page_origin = with(|st| st.url.origin());
+    let allowed = url.origin() == page_origin || (url.scheme() == "blob" && source.is_some());
+    if !allowed {
+        return Ok(JsValue::from(false));
+    }
+    Ok(JsValue::from(hub.start(id, url, source, name, navigator)))
+}
+
+fn worker_post(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = a.first().and_then(JsValue::as_number).unwrap_or(0.0) as u32;
+    let data = str_arg(a, 1, ctx)?;
+    let ports = crate::worker::ids_arg(a, 2, ctx)?;
+    if let Some(hub) = hub() {
+        hub.page_post(id, data, ports);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn worker_terminate(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    let id = a.first().and_then(JsValue::as_number).unwrap_or(0.0) as u32;
+    if let Some(hub) = hub() {
+        hub.terminate(id);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn port_send(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let port = a.first().and_then(JsValue::as_number).unwrap_or(0.0) as u64;
+    let data = str_arg(a, 1, ctx)?;
+    let ports = crate::worker::ids_arg(a, 2, ctx)?;
+    if let Some(hub) = hub() {
+        hub.page_port_send(port, data, ports);
+    }
+    Ok(JsValue::undefined())
+}
+
+/// A process-wide port id owned by the page. Without workers ids are still unique, but
+/// nothing can be sent to them (every port stays in this engine).
+fn new_port_id(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    static LOCAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
+    let id = match hub() {
+        Some(hub) => hub.page_new_port(),
+        None => LOCAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    };
+    Ok(JsValue::from(id as f64))
 }
 
 /// `n` bytes (at most 65,536) from the OS's cryptographically secure generator, for
@@ -1510,6 +1588,11 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("clearTimer", clear_timer, 1),
         ("log", log, 2),
         ("randomBytes", random_bytes, 1),
+        ("workerStart", worker_start, 5),
+        ("workerPost", worker_post, 3),
+        ("workerTerminate", worker_terminate, 1),
+        ("portSend", port_send, 3),
+        ("newPortId", new_port_id, 0),
         ("fetch", fetch, 7),
         ("submit", submit, 4),
         ("takeMutations", take_mutations, 0),

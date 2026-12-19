@@ -27,6 +27,9 @@ pub trait Link: Send + Sync {
     fn get_cookie(&self, url: &Url) -> String;
     /// A module for `import()` (synchronous: blocks until the browser answers).
     fn load_module(&self, url: &Url) -> Result<String, String>;
+    /// A classic script for a worker (blocks the calling thread until the browser answers;
+    /// page and worker threads may call it at the same time).
+    fn load_script(&self, url: &Url) -> Result<String, String>;
 }
 
 struct ModuleBridge(Arc<dyn Link>);
@@ -49,10 +52,32 @@ impl oxide_js::CookieStore for CookieBridge {
     }
 }
 
+/// Workers fetch their scripts through the link and reach the page through its inbox.
+struct WorkerBridge {
+    link: Arc<dyn Link>,
+    inbox: std::sync::Mutex<Sender<Inbox>>,
+}
+
+impl oxide_js::WorkerHost for WorkerBridge {
+    fn load_script(&self, url: &Url) -> Result<String, String> {
+        self.link.load_script(url)
+    }
+
+    fn to_page(&self, event: oxide_js::WorkerEvent) {
+        let _ = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::Worker(event));
+    }
+
+    fn log(&self, level: oxide_js::LogLevel, msg: String) {
+        self.link.send(FromPage::Log(level, msg));
+    }
+}
+
 /// What the page loop waits for: the browser's messages, and the media engine's events.
 enum Inbox {
     Host(HostMsg),
     Media(MediaEvent),
+    /// From one of the page's workers.
+    Worker(oxide_js::WorkerEvent),
     /// The browser dropped the page (its channel closed).
     Closed,
 }
@@ -131,6 +156,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
         let (progress, link) = (rt.progress(), link.clone());
         let _ = std::thread::Builder::new().name("oxide-page-inbox".into()).spawn(move || answer_and_forward(rx, tx, &progress, &*link));
     }
+    rt.set_worker_host(Arc::new(WorkerBridge { link: link.clone(), inbox: std::sync::Mutex::new(inbox_tx.clone()) }));
     let caps = oxide_media::decode::probe();
     rt.set_media_caps(caps.clone());
     let mut media = Engine::new(caps, Arc::new(MediaOut { inbox: std::sync::Mutex::new(inbox_tx), link: link.clone() }));
@@ -188,6 +214,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
             match m {
                 Inbox::Closed => return,
                 Inbox::Media(e) => rt.media_event(&e),
+                Inbox::Worker(e) => rt.worker_event(e),
                 Inbox::Host(HostMsg::Eval(src)) => {
                     let r = rt.eval_console(&src);
                     // Output the code produced (console.log in it) comes before its value.
@@ -328,7 +355,12 @@ struct StdioLink {
     out: std::sync::Mutex<std::io::Stdout>,
     cookies: std::sync::Mutex<Receiver<String>>,
     modules: std::sync::Mutex<Receiver<(Url, Result<String, String>)>>,
+    /// Threads waiting for a [`FromPage::LoadScriptSync`] answer, by request id.
+    scripts: Arc<ScriptWaiters>,
+    next_script: std::sync::atomic::AtomicU64,
 }
+
+type ScriptWaiters = std::sync::Mutex<std::collections::HashMap<u64, Sender<Result<String, String>>>>;
 
 impl Link for StdioLink {
     fn send(&self, msg: FromPage) {
@@ -358,6 +390,16 @@ impl Link for StdioLink {
             }
         }
     }
+
+    fn load_script(&self, url: &Url) -> Result<String, String> {
+        let id = self.next_script.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = channel();
+        self.scripts.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        self.send(FromPage::LoadScriptSync { id, url: url.clone() });
+        let r = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| Err("timed out".into()));
+        self.scripts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        r
+    }
 }
 
 /// Entry point of `oxide --renderer`: sandbox, read the page, run it.
@@ -376,13 +418,18 @@ pub fn main() -> i32 {
         out: std::sync::Mutex::new(std::io::stdout()),
         cookies: std::sync::Mutex::new(cookie_rx),
         modules: std::sync::Mutex::new(module_rx),
+        scripts: Arc::default(),
+        next_script: std::sync::atomic::AtomicU64::new(1),
     });
     link.send(FromPage::Ready(report));
     drop(stdin);
     // stdin → page loop. When the browser closes the pipe, the loop ends.
     std::thread::Builder::new()
         .name("oxide-renderer-in".into())
-        .spawn(move || pump_stdin(host_tx, cookie_tx, module_tx))
+        .spawn({
+            let scripts = link.scripts.clone();
+            move || pump_stdin(host_tx, cookie_tx, module_tx, &scripts)
+        })
         .expect("spawning the input thread");
     // Run the page on a thread with a large stack (deeply recursive scripts).
     let page = std::thread::Builder::new()
@@ -394,13 +441,20 @@ pub fn main() -> i32 {
     0
 }
 
-fn pump_stdin(host: Sender<HostMsg>, cookies: Sender<String>, modules: Sender<(Url, Result<String, String>)>) {
+fn pump_stdin(host: Sender<HostMsg>, cookies: Sender<String>, modules: Sender<(Url, Result<String, String>)>, scripts: &ScriptWaiters) {
     let mut stdin = std::io::stdin().lock();
     while let Ok(Some(msg)) = read_frame::<ToPage>(&mut stdin) {
         let ok = match msg {
             ToPage::Host(m) => host.send(m).is_ok(),
             ToPage::Cookie(c) => cookies.send(c).is_ok(),
             ToPage::Module(u, m) => modules.send((u, m)).is_ok(),
+            ToPage::Script(id, r) => {
+                // A late answer (its thread timed out) has nobody waiting: drop it.
+                if let Some(tx) = scripts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+                    let _ = tx.send(r);
+                }
+                true
+            }
             ToPage::Init(_) => true,
         };
         if !ok {

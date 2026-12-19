@@ -68,7 +68,7 @@ impl PageSender {
             PageSender::Thread(tx) => match msg {
                 ToPage::Host(m) => tx.send(m).is_ok(),
                 // Thread renderers read cookies and sync modules directly and never get an Init over the wire.
-                ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Init(_) => true,
+                ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::Init(_) => true,
             },
             PageSender::Process(stdin) => {
                 let mut w = stdin.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,6 +170,10 @@ impl Link for ThreadLink {
 
     fn load_module(&self, url: &Url) -> Result<String, String> {
         self.rt.block_on(fetch_module(&self.net, url, &self.page, &self.top))
+    }
+
+    fn load_script(&self, url: &Url) -> Result<String, String> {
+        self.rt.block_on(fetch_script_text(&self.net, url.clone(), &self.top))
     }
 }
 
@@ -709,6 +713,14 @@ impl Broker {
                 });
             }
             FromPage::LoadImage(url) => self.load_image(url),
+            // Classic scripts, like `<script src>`: readable cross-origin (`importScripts`).
+            FromPage::LoadScriptSync { id, url } => {
+                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.top.clone());
+                self.rt.spawn(async move {
+                    let r = fetch_script_text(&net, url, &top).await;
+                    tx.send(ToPage::Script(id, r));
+                });
+            }
             FromPage::LoadModuleSync(url) => {
                 let (net, tx, page, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone(), self.page.top.clone());
                 self.rt.spawn(async move {
