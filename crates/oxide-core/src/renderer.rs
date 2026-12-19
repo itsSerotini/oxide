@@ -83,6 +83,36 @@ impl oxide_media::engine::Output for MediaOut {
 }
 
 /// Runs the page until `rx` closes (the browser dropped it or navigated away).
+/// The page's inbox thread: forwards the browser's messages to the page loop, except
+/// hang pings, which it answers itself once the page shows it's alive: it finished a
+/// task since the ping arrived, is waiting for work, or is parsing and compiling a script
+/// (seconds for a big bundle, but it always ends). A script stuck in a loop does none of
+/// these, so its ping goes unanswered and the browser's watchdog takes over.
+fn answer_and_forward(rx: Receiver<HostMsg>, tx: Sender<Inbox>, progress: &oxide_js::Progress, link: &dyn Link) {
+    let mut ping: Option<(u64, u64)> = None; // (seq, tasks when it arrived)
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(HostMsg::Ping(seq)) => ping = Some((seq, progress.tasks())),
+            Ok(m) => {
+                if tx.send(Inbox::Host(m)).is_err() {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = tx.send(Inbox::Closed);
+                return;
+            }
+        }
+        if let Some((seq, tasks)) = ping
+            && (progress.tasks() != tasks || progress.idle() || progress.compiling())
+        {
+            link.send(FromPage::Pong(seq));
+            ping = None;
+        }
+    }
+}
+
 pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     crate::sampler::start_if_requested();
     let start = Instant::now();
@@ -98,14 +128,8 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     let (inbox_tx, inbox) = channel::<Inbox>();
     {
         let tx = inbox_tx.clone();
-        let _ = std::thread::Builder::new().name("oxide-page-inbox".into()).spawn(move || {
-            for m in rx.iter() {
-                if tx.send(Inbox::Host(m)).is_err() {
-                    return;
-                }
-            }
-            let _ = tx.send(Inbox::Closed);
-        });
+        let (progress, link) = (rt.progress(), link.clone());
+        let _ = std::thread::Builder::new().name("oxide-page-inbox".into()).spawn(move || answer_and_forward(rx, tx, &progress, &*link));
     }
     let caps = oxide_media::decode::probe();
     rt.set_media_caps(caps.clone());
@@ -142,7 +166,9 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     service(&mut rt, &*link, &mut media);
     publish(&mut rt, &*link);
 
+    let progress = rt.progress();
     loop {
+        progress.set_idle(true);
         let msg = match rt.next_deadline() {
             Some(d) => match inbox.recv_timeout(d.saturating_duration_since(Instant::now())) {
                 Ok(m) => Some(m),
@@ -154,6 +180,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
                 Err(_) => break,
             },
         };
+        progress.set_idle(false);
         // Handle everything already queued before publishing once.
         let mut batch: Vec<Inbox> = msg.into_iter().collect();
         batch.extend(inbox.try_iter());
@@ -161,8 +188,6 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
             match m {
                 Inbox::Closed => return,
                 Inbox::Media(e) => rt.media_event(&e),
-                // Answered from the page loop itself: only a loop that gets here is alive.
-                Inbox::Host(HostMsg::Ping(seq)) => link.send(FromPage::Pong(seq)),
                 Inbox::Host(HostMsg::Eval(src)) => {
                     let r = rt.eval_console(&src);
                     // Output the code produced (console.log in it) comes before its value.

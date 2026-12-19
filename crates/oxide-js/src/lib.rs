@@ -18,6 +18,8 @@ mod natives;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use boa_engine::builtins::promise::{OperationType, Promise, PromiseState};
@@ -75,6 +77,43 @@ pub struct Runtime {
     hooks: Rc<Hooks>,
     /// Inside the script checkpoint (inserted scripts don't start re-entrantly).
     in_checkpoint: Cell<bool>,
+    progress: Arc<Progress>,
+}
+
+/// How far the page thread has got, readable from other threads. The renderer answers
+/// the browser's hang-detection pings from it: a page that finishes tasks, waits for
+/// work or is parsing and compiling a script is alive; a script stuck in a loop is not.
+#[derive(Debug, Default)]
+pub struct Progress {
+    tasks: AtomicU64,
+    compiling: AtomicBool,
+    idle: AtomicBool,
+}
+
+impl Progress {
+    /// Tasks finished so far (timers, events, callbacks, scripts).
+    pub fn tasks(&self) -> u64 {
+        self.tasks.load(Ordering::Relaxed)
+    }
+
+    /// Inside Boa's parser or bytecode compiler, which always end (unlike running code).
+    pub fn compiling(&self) -> bool {
+        self.compiling.load(Ordering::Relaxed)
+    }
+
+    /// The page loop is waiting for messages.
+    pub fn idle(&self) -> bool {
+        self.idle.load(Ordering::Relaxed)
+    }
+
+    /// Set by the page loop around its wait for messages.
+    pub fn set_idle(&self, idle: bool) {
+        self.idle.store(idle, Ordering::Relaxed);
+    }
+
+    fn task_done(&self) {
+        self.tasks.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Iterations one loop may run before Boa throws an uncatchable `RuntimeLimit` error.
@@ -132,7 +171,12 @@ impl Runtime {
             panic!("prelude failed: {e}");
         }
         let _ = ctx.run_jobs();
-        Self { ctx, modules, hooks, in_checkpoint: Cell::new(false) }
+        Self { ctx, modules, hooks, in_checkpoint: Cell::new(false), progress: Arc::default() }
+    }
+
+    /// The page thread's progress, for answering hang pings from another thread.
+    pub fn progress(&self) -> Arc<Progress> {
+        self.progress.clone()
     }
 
     fn call_global(&mut self, name: &str, args: &[JsValue]) {
@@ -146,6 +190,8 @@ impl Runtime {
             self.report(&format!("Uncaught {e}"));
         }
         self.run_jobs();
+        // Every task (timer, event, callback) enters the page through here.
+        self.progress.task_done();
     }
 
     fn report(&mut self, msg: &str) {
@@ -231,9 +277,14 @@ impl Runtime {
     /// info for scripts slow enough to matter, else debug).
     fn eval_timed(&mut self, source: &str, name: &str) -> boa_engine::JsResult<JsValue> {
         let t = std::time::Instant::now();
-        let script = Script::parse(Source::from_bytes(source), None, &mut self.ctx)?;
-        let parsed = t.elapsed();
-        script.codeblock(&mut self.ctx)?;
+        // Parsing and compiling a big bundle takes seconds but always ends: the page counts
+        // as alive meanwhile. (Running it doesn't: that's where loops are.)
+        self.progress.compiling.store(true, Ordering::Relaxed);
+        let compiled = Script::parse(Source::from_bytes(source), None, &mut self.ctx)
+            .map(|script| (script, t.elapsed()))
+            .and_then(|(script, parsed)| script.codeblock(&mut self.ctx).map(|_| (script, parsed)));
+        self.progress.compiling.store(false, Ordering::Relaxed);
+        let (script, parsed) = compiled?;
         let compiled = t.elapsed();
         let result = script.evaluate(&mut self.ctx);
         let total = t.elapsed();

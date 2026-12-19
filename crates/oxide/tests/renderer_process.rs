@@ -179,6 +179,39 @@ fn the_user_can_wait_for_or_stop_a_hung_page() {
 
 #[test]
 #[cfg(windows)]
+fn a_page_compiling_a_big_script_is_left_alone() {
+    let mut loader = process_loader();
+    loader.set_watchdog(fast_watchdog());
+    let tab = TabId(6);
+    // A bundle-sized script: parsing and compiling it takes longer than the 600 ms
+    // threshold, but the parser always ends, so the page isn't hung.
+    let mut script = String::with_capacity(8 << 20);
+    for i in 0..250_000 {
+        script.push_str(&format!("function f{i}(a){{return a+{i}}}\n"));
+    }
+    script.push_str("document.getElementById('n').textContent = f9(1);");
+    loader.start(tab, 1, data_url(&format!("<p id=n>0</p><script>{script}</script>")), MediaContext::default());
+    let (mut loaded, mut ran) = (None, None);
+    let until = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < until && ran.is_none() {
+        for e in loader.drain() {
+            assert!(!matches!(e, LoadEvent::Unresponsive { .. } | LoadEvent::Hung { .. }), "false alarm: {e:?}");
+            match e {
+                LoadEvent::Done { result: Ok(_), .. } => loaded = Some(Instant::now()),
+                LoadEvent::Updated { page, .. } if page.document.text_content(by_id(&page.document, "n")) == "10" => {
+                    ran = Some(Instant::now());
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let took = ran.expect("the script ran") - loaded.expect("the page loaded");
+    assert!(took > Duration::from_millis(700), "the script must outlast the threshold for this test to mean anything ({took:?})");
+}
+
+#[test]
+#[cfg(windows)]
 fn a_busy_but_live_page_is_left_alone() {
     let mut loader = process_loader();
     loader.set_watchdog(fast_watchdog());
