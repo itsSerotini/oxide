@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-18):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is in progress on branch `phase8`; its section below lists what works and the open blockers in order. Then Milestone 4, performance.** The limits of Phases 6 and 7 are listed in HANDOFF §6c, §6d and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-18):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Next: Phase 9 (video playback), then Phase 10 (fast page loads and what Phase 8 left open, including Milestone 4).** The limits of Phases 6 and 7 are listed in HANDOFF §6c, §6d and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -167,12 +167,36 @@ Goal: https://www.google.com/ (homepage and `/search?q=…`) and https://www.you
 | 21 | YouTube | Search results have no thumbnails, channel names or view counts | Four causes. (a) Template contents shared the page's `ownerDocument`, so Polymer's `<dom-repeat>`s (built with `content.ownerDocument.createElement`) upgraded at once and read `[[…]]` binding text as data. (b) YouTube always loads the W3C IntersectionObserver polyfill, which replaced Oxide's observer because there was no `IntersectionObserverEntry`; `rootMargin: '10%'` was also read as 10 px. (c) The thumbnail `<img>` (no `src` yet, `visibility: hidden`) had no geometry, so no observer could see it. (d) Images added by scripts were never fetched, and no `<img>` ever fired `load`, which YouTube waits for before showing a thumbnail | ✅ inert template contents owner document; `IntersectionObserverEntry` and percentage margins; geometry for hidden and empty boxes; the broker fetches images pages show and answers with `load`/`error` and natural sizes |
 | 22 | YouTube | Channel name and view-count lines don't paint | In the DOM and the laid-out tree with text (`ytd-channel-name` → "Welyn", `#metadata-line` → "226K", "21h ago"), color #606060, but nothing is painted; the channel avatar shows only a sliver | open: likely a clip or zero-size box around the byline (compare their boxes with `--dump` geometry) |
 
-### Suggested order for the rest
+### What's left
 
-1. **22** (byline paint): the last visible difference on the results page.
-2. **14b** (script execution): the renderer is still busy ~15 s after the bundle runs. What's left is general interpreter speed: lazy compilation, fewer allocations per call, or a faster engine.
-3. **15** (Workers): unblocks solving reCAPTCHA, and many sites use workers.
-4. **19** (transition events), **17**, **18**.
+Phase 8 stops here. Its open gaps (14b, 15, 17, 18, 19, 22) move to **Phase 10**, below.
+
+## Phase 9 — Video playback (next)
+
+Goal: `<video>` plays on any website, mainly YouTube's watch page (`/watch?v=…`): picture, sound, the site's own controls (play/pause, seek, volume, fullscreen) and its events. Builds on the `phase8` branch, which is what makes YouTube's app boot at all.
+
+Expected pieces (to be confirmed by the Phase 9 gap analysis):
+- **Media element:** `HTMLMediaElement`/`HTMLVideoElement`, with the spec's states (`readyState`, `networkState`), events (`loadedmetadata`, `canplay`, `play`, `playing`, `timeupdate`, `ended`, …), `currentTime`, `duration`, `paused`, `volume`, `playbackRate`, `buffered` and `canPlayType`.
+- **Media Source Extensions:** `MediaSource`, `SourceBuffer` and `isTypeSupported`. YouTube feeds video and audio through MSE as fragmented MP4 or WebM segments rather than one `src` file.
+- **Demux and decode:** MP4/fMP4 and WebM containers, with H.264, VP9 or AV1 video and AAC or Opus audio, decoded outside the sandboxed renderer or through a narrow, checked channel.
+- **Presentation:** video frames uploaded as GPU textures and composited at the element's box, plus audio output kept in A/V sync.
+- **Protections:** EME/DRM (Widevine) is out of scope, because it isn't open. Only content that plays without DRM is the target.
+
+## Phase 10 — Fast page loads, and what Phase 8 left
+
+Goal: real sites load fast. YouTube should show its content in a few seconds (today text shows at ~10 s and the logo at ~24 s) without keeping a core busy afterwards, and the hang bar should never appear on a normal page.
+
+**Speed:**
+- **14b, script execution:** ~18 s of YouTube's scheduled jobs in Boa's interpreter, spread over calls, `Function.prototype.apply`, property access and iterators. Options: lazy compilation of function bodies, fewer allocations per call, caching compiled code per script URL and hash, or a faster engine.
+- **Parse speed:** Boa parses at ~4 MB/s. `boa_engine`'s declaration instantiation still checks names with `Vec::contains`, which is quadratic.
+- **Milestone 4, below:** benchmarks first (the `bench` branch has started an `oxide-bench` crate), then incremental restyle, the compositor and large CSS.
+
+**Left over from Phase 8** (gap numbers from the table above):
+- **15, Web Workers:** a second Boa runtime per worker in the renderer, with `postMessage` between them. This unblocks solving Google's reCAPTCHA, and many sites use workers.
+- **22:** YouTube's channel-name and view-count lines don't paint.
+- **17:** YouTube's mini-guide entries don't paint.
+- **18:** small paint gaps (the search box's rounded end, the voice-search button, SVGs with empty sizes).
+- **19:** no CSS transitions or animations, so `transitionend`/`animationend` never fire.
 
 ## Milestone 4 — Performance (interleave with 2–3)
 
