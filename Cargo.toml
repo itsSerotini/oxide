@@ -14,6 +14,7 @@ members = [
     "crates/oxide-js",
     "crates/oxide-ui",
     "crates/oxide-media",
+    "crates/oxide-bench",
 ]
 default-members = ["crates/oxide"]
 
@@ -116,6 +117,9 @@ unicode-segmentation = "1.14"   # planned: UAX #29 word/grapheme breaks for sele
 # --- Phase 4/5: JS, persistence, IPC ---
 boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
+
+# --- benchmarks (dev only) ---
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [profile.dev]
 opt-level = 1             # wgpu/shaping are painfully slow at opt-level 0
