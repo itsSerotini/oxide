@@ -13,6 +13,7 @@ use crate::buffer::{Ranges, TrackBuffer, intersect};
 use crate::decode::{AudioChunk, AudioDecoder, VideoDecoder, VideoFrame};
 use crate::mime::{Caps, ContentType};
 use crate::mp4::{CodecConfig, Micros, Parsed, Sample, SegmentParser, Track, TrackKind};
+use crate::progressive::{Progressive, Step};
 
 pub type PlayerId = u32;
 
@@ -23,8 +24,8 @@ const AUDIO_AHEAD: Micros = 2_000_000;
 const FUTURE: Micros = 500_000;
 const ENOUGH: Micros = 2_000_000;
 /// Per source buffer, like Chrome (150 MB video, 12 MB audio).
-const VIDEO_BUDGET: usize = 150 << 20;
-const AUDIO_BUDGET: usize = 12 << 20;
+pub(crate) const VIDEO_BUDGET: usize = 150 << 20;
+pub(crate) const AUDIO_BUDGET: usize = 12 << 20;
 
 /// What the page asks of the engine (ids are the page's own; times are seconds as in JS).
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +35,12 @@ pub enum Command {
         player: PlayerId,
         node: u64,
         ms: u32,
+    },
+    /// Media element `player` (DOM node `node`) plays a progressive file at `url`.
+    AttachUrl {
+        player: PlayerId,
+        node: u64,
+        url: String,
     },
     /// The element dropped its source or went away.
     Detach {
@@ -153,6 +160,29 @@ pub enum Event {
         player: PlayerId,
         message: String,
     },
+    /// Metadata from a progressive media file (duration, intrinsic size, tracks).
+    LoadedMeta {
+        player: PlayerId,
+        info: InitInfo,
+    },
+    /// A progressive media URL couldn't be loaded or isn't a supported format
+    /// (`MEDIA_ERR_SRC_NOT_SUPPORTED`).
+    Unsupported {
+        player: PlayerId,
+        message: String,
+    },
+}
+
+/// A byte range of a progressive media file, returned by the browser in answer to
+/// [`Output::fetch`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaChunk {
+    /// Byte offset in the resource where `data` begins.
+    pub offset: u64,
+    /// Total length of the resource in bytes, if the server reported it.
+    pub total: Option<u64>,
+    /// The returned bytes (may be empty at/past EOF).
+    pub data: Vec<u8>,
 }
 
 /// What the browser's sink for an element must do. Timestamps are microseconds.
@@ -187,9 +217,14 @@ pub trait Output: Send + Sync {
     fn sink(&self, player: PlayerId, cmd: SinkCmd);
     fn video(&self, player: PlayerId, epoch: u32, frame: VideoFrame);
     fn audio(&self, player: PlayerId, epoch: u32, chunk: AudioChunk);
+    /// Requests bytes `[start, end)` of `url` for progressive playback; answered via
+    /// [`Engine::media_data`].
+    fn fetch(&self, player: PlayerId, id: u32, url: String, start: u64, end: u64) {
+        let _ = (player, id, url, start, end);
+    }
 }
 
-fn secs(t: Micros) -> f64 {
+pub(crate) fn secs(t: Micros) -> f64 {
     t as f64 / 1e6
 }
 
@@ -210,32 +245,32 @@ fn ranges_secs(r: &Ranges) -> Vec<(f64, f64)> {
 }
 
 /// One track of one source buffer, as the player sees it.
-struct Slot {
-    sb: u32,
-    kind: TrackKind,
+pub(crate) struct Slot {
+    pub(crate) sb: u32,
+    pub(crate) kind: TrackKind,
     /// Track info of each init segment seen (index = `Sample::config`).
-    configs: Vec<Track>,
-    buf: TrackBuffer,
+    pub(crate) configs: Vec<Track>,
+    pub(crate) buf: TrackBuffer,
 }
 
 /// A player's state, shared with its decode thread.
-struct PState {
-    slots: Vec<Slot>,
+pub(crate) struct PState {
+    pub(crate) slots: Vec<Slot>,
     /// Source buffers attached that haven't had an init segment yet.
-    waiting_init: Vec<u32>,
-    paused: bool,
-    position: Micros,
-    epoch: u32,
-    eos: bool,
-    closed: bool,
-    stalled: bool,
-    ended: bool,
-    seeking: bool,
+    pub(crate) waiting_init: Vec<u32>,
+    pub(crate) paused: bool,
+    pub(crate) position: Micros,
+    pub(crate) epoch: u32,
+    pub(crate) eos: bool,
+    pub(crate) closed: bool,
+    pub(crate) stalled: bool,
+    pub(crate) ended: bool,
+    pub(crate) seeking: bool,
     /// How far each kind has been decoded (presentation time), this epoch.
-    video_front: Micros,
-    audio_front: Micros,
+    pub(crate) video_front: Micros,
+    pub(crate) audio_front: Micros,
     /// A decode error stops the thread.
-    failed: bool,
+    pub(crate) failed: bool,
 }
 
 struct Shared {
@@ -250,7 +285,8 @@ impl Shared {
 }
 
 struct Player {
-    ms: u32,
+    ms: Option<u32>,
+    progressive: Option<Progressive>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     /// Last state sent to the page.
@@ -293,6 +329,7 @@ impl Engine {
     pub fn command(&mut self, cmd: Command) {
         match cmd {
             Command::AttachSource { player, node, ms } => self.attach(player, node, ms),
+            Command::AttachUrl { player, node, url } => self.attach_url(player, node, url),
             Command::Detach { player } => self.detach(player),
             Command::AddSourceBuffer { ms, sb, mime } => {
                 let ok = crate::mime::is_type_supported(&mime, &self.caps) && ContentType::parse(&mime).is_some();
@@ -398,9 +435,22 @@ impl Engine {
         self.detach(player);
         let src = self.sources.entry(ms).or_insert(Source { player: None, sbs: Vec::new() });
         src.player = Some(player);
+        let waiting_init = src.sbs.clone();
+        self.spawn_player(player, node, Some(ms), None, waiting_init);
+    }
+
+    fn attach_url(&mut self, player: PlayerId, node: u64, url: String) {
+        self.detach(player);
+        let mut prog = Progressive::new(url.clone());
+        let (id, start, end) = prog.start();
+        self.spawn_player(player, node, None, Some(prog), Vec::new());
+        self.out.fetch(player, id, url, start, end);
+    }
+
+    fn spawn_player(&mut self, player: PlayerId, node: u64, ms: Option<u32>, progressive: Option<Progressive>, waiting_init: Vec<u32>) {
         let st = PState {
             slots: Vec::new(),
-            waiting_init: src.sbs.clone(),
+            waiting_init,
             paused: true,
             position: 0,
             epoch: 0,
@@ -421,7 +471,7 @@ impl Engine {
         };
         self.out.sink(player, SinkCmd::Open { node });
         self.out.sink(player, SinkCmd::Start { epoch: 0, time: 0, has_audio: false });
-        self.players.insert(player, Player { ms, shared, thread, ready: 0, buffered: Vec::new() });
+        self.players.insert(player, Player { ms, progressive, shared, thread, ready: 0, buffered: Vec::new() });
     }
 
     fn detach(&mut self, player: PlayerId) {
@@ -431,10 +481,46 @@ impl Engine {
             if let Some(t) = p.thread.take() {
                 let _ = t.join();
             }
-            if let Some(src) = self.sources.get_mut(&p.ms) {
+            if let Some(ms) = p.ms
+                && let Some(src) = self.sources.get_mut(&ms)
+            {
                 src.player = None;
             }
             self.out.sink(player, SinkCmd::Close);
+        }
+    }
+
+    /// Delivers the browser's answer to a progressive [`Output::fetch`] request.
+    pub fn media_data(&mut self, player: PlayerId, id: u32, result: Result<MediaChunk, String>) {
+        let step = {
+            let Some(p) = self.players.get_mut(&player) else { return };
+            let Some(prog) = p.progressive.as_mut() else { return };
+            let mut st = p.shared.lock();
+            prog.on_data(id, result, &self.caps, &mut st)
+        };
+        self.apply_step(player, step);
+    }
+
+    fn apply_step(&mut self, player: PlayerId, step: Step) {
+        let Some(p) = self.players.get(&player) else { return };
+        if step.notify {
+            p.shared.cv.notify_all();
+        }
+        let url = p.progressive.as_ref().map(|pr| pr.url.clone());
+        if let Some(info) = step.meta {
+            self.out.event(Event::LoadedMeta { player, info });
+        }
+        if let Some(msg) = step.unsupported {
+            self.out.event(Event::Unsupported { player, message: msg });
+            return;
+        }
+        if let Some(msg) = step.error {
+            self.out.event(Event::Error { player, message: msg });
+            return;
+        }
+        self.refresh(player);
+        if let (Some((id, start, end)), Some(url)) = (step.fetch, url) {
+            self.out.fetch(player, id, url, start, end);
         }
     }
 
@@ -563,8 +649,8 @@ impl Engine {
     }
 
     fn seek(&mut self, player: PlayerId, t: Micros) {
-        let Some(p) = self.players.get(&player) else { return };
-        let (epoch, has_audio, paused) = {
+        let (epoch, has_audio, paused, step) = {
+            let Some(p) = self.players.get_mut(&player) else { return };
             let mut st = p.shared.lock();
             st.epoch += 1;
             st.position = t;
@@ -572,27 +658,41 @@ impl Engine {
             st.seeking = true;
             st.video_front = Micros::MIN;
             st.audio_front = Micros::MIN;
-            (st.epoch, st.slots.iter().any(|s| s.kind == TrackKind::Audio), st.paused)
+            let step = p.progressive.as_mut().map(|prog| prog.on_seek(t, &mut st));
+            let res = (st.epoch, st.slots.iter().any(|s| s.kind == TrackKind::Audio), st.paused, step);
+            drop(st);
+            p.shared.cv.notify_all();
+            res
         };
-        p.shared.cv.notify_all();
         self.out.sink(player, SinkCmd::Start { epoch, time: t, has_audio });
         self.out.sink(player, if paused { SinkCmd::Pause } else { SinkCmd::Play });
-        self.refresh(player);
+        if let Some(step) = step {
+            self.apply_step(player, step);
+        } else {
+            self.refresh(player);
+        }
     }
 
     /// The browser's clock for `player` in `epoch` (older epochs are ignored).
     pub fn clock(&mut self, player: PlayerId, epoch: u32, time: Micros, playing: bool) {
-        let Some(p) = self.players.get(&player) else { return };
-        {
+        let step = {
+            let Some(p) = self.players.get_mut(&player) else { return };
             let mut st = p.shared.lock();
             if st.epoch != epoch || st.seeking {
                 return;
             }
             st.position = time;
-        }
-        p.shared.cv.notify_all();
+            let step = p.progressive.as_mut().map(|prog| prog.pump(&mut st, None));
+            drop(st);
+            p.shared.cv.notify_all();
+            step
+        };
         self.out.event(Event::Time { player, time: secs(time), playing });
-        self.refresh(player);
+        if let Some(step) = step {
+            self.apply_step(player, step);
+        } else {
+            self.refresh(player);
+        }
     }
 
     fn refresh_source(&mut self, ms: u32) {

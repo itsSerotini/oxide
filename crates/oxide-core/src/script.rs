@@ -247,6 +247,7 @@ pub fn spawn(
         initial_images: crate::image::image_urls(&page_for_images).into_iter().map(String::from).collect(),
         images_requested: Default::default(),
         images_awaited: Default::default(),
+        media_fetches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     if let Some(key) = storage_key {
         let tx = broker.to_page.clone();
@@ -354,10 +355,16 @@ struct Broker {
     images_requested: std::collections::HashSet<String>,
     /// Images the page asked about that the page loader hasn't settled yet.
     images_awaited: std::collections::HashSet<String>,
+    /// In-flight progressive media range fetches for this page (capped).
+    media_fetches: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Images one page may have the browser fetch (beyond those it loaded with).
 const MAX_PAGE_IMAGES: usize = 2000;
+/// Largest single byte range the broker will fetch for a progressive media element.
+const MAX_MEDIA_FETCH: u64 = 4 << 20;
+/// Maximum concurrent progressive media range fetches per page.
+const MAX_MEDIA_CONCURRENT: usize = 16;
 
 static NEXT_STORAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -612,6 +619,41 @@ impl Broker {
         url.origin() == self.page.url.origin()
     }
 
+    /// Fetches byte range `[start, end)` of `url` for a progressive media element.
+    /// Untrusted: validates the URL scheme, caps the byte range and concurrent requests.
+    fn media_fetch(&mut self, player: u32, id: u32, url: String, start: u64, end: u64) {
+        let to_page = self.to_page.clone();
+        if url.len() > 8192 || end <= start {
+            to_page.send(ToPage::Host(HostMsg::MediaData { player, id, result: Err("invalid media range request".into()) }));
+            return;
+        }
+        let Ok(parsed) = Url::parse(&url) else {
+            to_page.send(ToPage::Host(HostMsg::MediaData { player, id, result: Err("invalid media URL".into()) }));
+            return;
+        };
+        if !matches!(parsed.scheme(), "http" | "https" | "data") {
+            to_page.send(ToPage::Host(HostMsg::MediaData {
+                player,
+                id,
+                result: Err(format!("{}: media URL scheme is not supported", parsed.scheme())),
+            }));
+            return;
+        }
+        let end = end.min(start.saturating_add(MAX_MEDIA_FETCH));
+        let prev = self.media_fetches.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_MEDIA_CONCURRENT {
+            self.media_fetches.fetch_sub(1, Ordering::Relaxed);
+            to_page.send(ToPage::Host(HostMsg::MediaData { player, id, result: Err("too many concurrent media fetches".into()) }));
+            return;
+        }
+        let (net, top, counter) = (self.net.clone(), self.page.top.clone(), self.media_fetches.clone());
+        self.rt.spawn(async move {
+            let result = fetch_media_range(&net, parsed, &top, start, end).await;
+            counter.fetch_sub(1, Ordering::Relaxed);
+            to_page.send(ToPage::Host(HostMsg::MediaData { player, id, result }));
+        });
+    }
+
     fn handle(&mut self, msg: FromPage) {
         match msg {
             FromPage::Ready(r) => {
@@ -779,6 +821,7 @@ impl Broker {
                 }
             }
             FromPage::MediaAudio { player, epoch, chunk } => self.page.players.audio(player, epoch, chunk),
+            FromPage::MediaFetch { player, id, url, start, end } => self.media_fetch(player, id, url, start, end),
             FromPage::Canvas { node, width, height, pixels } => {
                 // Untrusted: a canvas of this page, with exactly the pixels its size needs.
                 let p = &self.page;
@@ -1122,6 +1165,75 @@ async fn js_fetch(net: &NetClient, req: JsFetch, page: &Url, top: &Url) -> Resul
     })
 }
 
+/// Fetches byte range `[start, end)` (`end` exclusive, already capped) for progressive
+/// media playback using `Range` headers (or slices a `data:` URL).
+async fn fetch_media_range(net: &NetClient, url: Url, top: &Url, start: u64, end: u64) -> Result<oxide_media::engine::MediaChunk, String> {
+    use oxide_media::engine::MediaChunk;
+    if url.scheme() == "data" {
+        let (b, _) = crate::image::data_url(url.as_str()).ok_or("invalid data: URL")?;
+        let total = b.len() as u64;
+        if start >= total {
+            return Ok(MediaChunk { offset: start, total: Some(total), data: Vec::new() });
+        }
+        let s = start as usize;
+        let e = (end as usize).min(b.len());
+        return Ok(MediaChunk { offset: start, total: Some(total), data: b[s..e].to_vec() });
+    }
+    let mut req = Request::subresource(url, Destination::Media, top);
+    req.browser_headers.push(("range".into(), format!("bytes={start}-{}", end - 1)));
+    let resp = tokio::time::timeout(Duration::from_secs(30), net.fetch(req, &|_, _| {}))
+        .await
+        .map_err(|_| "media fetch timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+    let status = resp.status.as_u16();
+    match status {
+        206 => {
+            if resp.body.len() as u64 > MAX_MEDIA_FETCH {
+                return Err("media range response exceeded cap".into());
+            }
+            let (offset, total) =
+                header(&resp, "content-range").and_then(parse_content_range).map(|(s, t)| (s.unwrap_or(start), t)).unwrap_or((start, None));
+            Ok(MediaChunk { offset, total, data: resp.body.to_vec() })
+        }
+        200 => {
+            // The server ignored `Range` and returned the whole resource.
+            let total = resp.body.len() as u64;
+            if start >= total {
+                return Ok(MediaChunk { offset: start, total: Some(total), data: Vec::new() });
+            }
+            if start == 0 && total <= MAX_MEDIA_FETCH {
+                return Ok(MediaChunk { offset: 0, total: Some(total), data: resp.body.to_vec() });
+            }
+            let s = start as usize;
+            let e = (end as usize).min(resp.body.len());
+            Ok(MediaChunk { offset: start, total: Some(total), data: resp.body[s..e].to_vec() })
+        }
+        416 => {
+            let total = header(&resp, "content-range").and_then(parse_content_range).and_then(|(_, t)| t);
+            Ok(MediaChunk { offset: start, total, data: Vec::new() })
+        }
+        _ => Err(format!("HTTP {status}")),
+    }
+}
+
+/// Parses an HTTP `Content-Range` header (`bytes 0-65535/123456`, `bytes 0-65535/*`,
+/// or `bytes */123456`). Returns `(start, total)`.
+fn parse_content_range(value: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let (unit, rest) = value.trim().split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = rest.trim().split_once('/')?;
+    let total = if total.trim() == "*" { None } else { Some(total.trim().parse().ok()?) };
+    let start = if range.trim() == "*" {
+        None
+    } else {
+        let (s, _e) = range.split_once('-')?;
+        Some(s.trim().parse().ok()?)
+    };
+    Some((start, total))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1163,5 +1275,14 @@ mod tests {
         assert!(cors_safelisted("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8"));
         assert!(!cors_safelisted("Content-Type", "application/json"));
         assert!(!cors_safelisted("X-Token", "1"));
+    }
+
+    #[test]
+    fn content_range_parsing() {
+        assert_eq!(parse_content_range("bytes 0-65535/788493"), Some((Some(0), Some(788493))));
+        assert_eq!(parse_content_range("BYTES 1024-2047/*"), Some((Some(1024), None)));
+        assert_eq!(parse_content_range("bytes */12345"), Some((None, Some(12345))));
+        assert_eq!(parse_content_range("items 0-10/20"), None);
+        assert_eq!(parse_content_range("bytes nope/10"), None);
     }
 }

@@ -1683,6 +1683,7 @@ fn media_cmd(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue>
     let x = id(num(1, ctx)?);
     let cmd = match op.as_str() {
         "attach" => C::AttachSource { player: x, node: num(2, ctx)? as u64, ms: id(num(3, ctx)?) },
+        "attachUrl" => C::AttachUrl { player: x, node: num(2, ctx)? as u64, url: str_arg(a, 3, ctx)? },
         "detach" => C::Detach { player: x },
         "addSourceBuffer" => C::AddSourceBuffer { ms: x, sb: id(num(2, ctx)?), mime: str_arg(a, 3, ctx)? },
         "removeSourceBuffer" => C::RemoveSourceBuffer { sb: x },

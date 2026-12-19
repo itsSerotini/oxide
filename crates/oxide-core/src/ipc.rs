@@ -117,6 +117,12 @@ pub enum HostMsg {
         time: i64,
         playing: bool,
     },
+    /// The answer to [`FromPage::MediaFetch`]: a byte range of a progressive media file.
+    MediaData {
+        player: u32,
+        id: u32,
+        result: Result<oxide_media::engine::MediaChunk, String>,
+    },
     /// The page's fullscreen element is no longer shown fullscreen (the user left, or the
     /// browser refused the request).
     FullscreenExited,
@@ -261,6 +267,15 @@ pub enum FromPage {
         player: u32,
         epoch: u32,
         chunk: oxide_media::decode::AudioChunk,
+    },
+    /// Byte-range fetch `[start, end)` for progressive `<video src>` / `<audio src>`.
+    /// Untrusted: the browser validates the URL scheme and caps the byte count.
+    MediaFetch {
+        player: u32,
+        id: u32,
+        url: String,
+        start: u64,
+        end: u64,
     },
     /// A `<canvas>` bitmap changed: premultiplied RGBA, `width * height * 4` bytes.
     Canvas {

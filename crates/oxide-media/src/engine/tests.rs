@@ -1,7 +1,9 @@
 use super::*;
 use crate::mime::{CodecKind, Container};
-use crate::mp4::tests::{fragment, init_segment, init_segment_with, media_segment};
+use crate::mp4::tests::{ASC, AVCC, fragment, init_segment, init_segment_with, media_segment, progressive_mp4};
 use std::time::Instant;
+
+type FetchReq = (PlayerId, u32, String, u64, u64);
 
 #[derive(Default)]
 struct Rec {
@@ -9,6 +11,7 @@ struct Rec {
     sinks: Mutex<Vec<(PlayerId, SinkCmd)>>,
     frames: Mutex<Vec<(u32, Micros, u32, u32)>>,
     audio: Mutex<Vec<(u32, Micros, usize)>>,
+    fetches: Mutex<Vec<FetchReq>>,
 }
 
 impl Output for Rec {
@@ -24,11 +27,17 @@ impl Output for Rec {
     fn audio(&self, _: PlayerId, epoch: u32, c: AudioChunk) {
         self.audio.lock().unwrap().push((epoch, c.pts, c.samples.len()));
     }
+    fn fetch(&self, player: PlayerId, id: u32, url: String, start: u64, end: u64) {
+        self.fetches.lock().unwrap().push((player, id, url, start, end));
+    }
 }
 
 impl Rec {
     fn take_events(&self) -> Vec<Event> {
         std::mem::take(&mut *self.events.lock().unwrap())
+    }
+    fn take_fetches(&self) -> Vec<FetchReq> {
+        std::mem::take(&mut *self.fetches.lock().unwrap())
     }
     fn wait(&self, what: &str, f: impl Fn(&Rec) -> bool) {
         let start = Instant::now();
@@ -143,4 +152,128 @@ fn plays_real_h264_and_aac_through_the_decode_thread() {
     let ev = rec.take_events();
     assert!(ev.iter().any(|e| matches!(e, Event::Ended { player: 3 })), "{ev:?}");
     assert!(ev.iter().any(|e| matches!(e, Event::Time { time, .. } if (*time - 1.99).abs() < 1e-6)));
+}
+
+/// Serves all pending range requests against `file`, capping each reply at `cap` bytes to
+/// exercise multi-chunk scanning and progressive streaming.
+fn serve_fetches(e: &mut Engine, rec: &Rec, file: &[u8], cap: usize) -> usize {
+    let mut served = 0;
+    loop {
+        let reqs = rec.take_fetches();
+        if reqs.is_empty() {
+            return served;
+        }
+        for (player, id, _, start, end) in reqs {
+            served += 1;
+            let total = file.len() as u64;
+            let data = if start >= total {
+                Vec::new()
+            } else {
+                let s = start as usize;
+                let e_idx = (end as usize).min(file.len()).min(s.saturating_add(cap));
+                file[s..e_idx].to_vec()
+            };
+            e.media_data(player, id, Ok(MediaChunk { offset: start, total: Some(total), data }));
+        }
+    }
+}
+
+#[test]
+fn progressive_mp4_scans_moov_at_start_and_end_and_rejects_bad_data() {
+    let vs: Vec<Sample> = (0..30)
+        .map(|i| Sample {
+            track: 1,
+            dts: i * 33_333,
+            pts: i * 33_333,
+            duration: 33_333,
+            key: i % 15 == 0,
+            data: Arc::from(vec![(i % 251) as u8; 120]),
+            config: 0,
+        })
+        .collect();
+    let aus: Vec<Sample> = (0..44)
+        .map(|i| Sample {
+            track: 2,
+            dts: i * 23_220,
+            pts: i * 23_220,
+            duration: 23_220,
+            key: true,
+            data: Arc::from(vec![(i % 199) as u8; 40]),
+            config: 0,
+        })
+        .collect();
+    for moov_at_end in [false, true] {
+        let file = progressive_mp4(Some((AVCC, &vs)), Some((ASC, &aus)), moov_at_end);
+        let rec = Arc::new(Rec::default());
+        let mut e = Engine::new(caps(), rec.clone());
+        // Keep the decode thread from touching fake sample bytes by using a fresh engine?
+        // Actually the decode thread starts paused, and decodes preroll; fake H.264 bytes
+        // may be rejected by MF, so test audio-less / check LoadedMeta + State before decode
+        // or check on a short range cap. Better: feed metadata and check LoadedMeta + State
+        // right away (on the engine thread, synchronously during serve_fetches!).
+        e.command(Command::AttachUrl { player: 7, node: 4, url: "https://example.com/v.mp4".into() });
+        let n = serve_fetches(&mut e, &rec, &file, 256);
+        assert!(n >= 2, "expected multiple range fetches for moov_at_end={moov_at_end}, got {n}");
+        let ev = rec.take_events();
+        let meta = ev.iter().find_map(|e| match e {
+            Event::LoadedMeta { player: 7, info } => Some(info),
+            _ => None,
+        });
+        let info = meta.unwrap_or_else(|| panic!("no LoadedMeta (moov_at_end={moov_at_end}): {ev:?}"));
+        assert_eq!((info.width, info.height, info.has_video, info.has_audio), (320, 240, true, true));
+        assert!((info.duration - 1.0).abs() < 0.05, "duration {:?}", info.duration);
+        assert!(
+            ev.iter().any(|e| matches!(e, Event::State { player: 7, ready: 4, buffered } if !buffered.is_empty())),
+            "ready state (moov_at_end={moov_at_end}): {ev:?}"
+        );
+        e.command(Command::Detach { player: 7 });
+    }
+    // Non-MP4 bytes fail cleanly with Unsupported.
+    let rec = Arc::new(Rec::default());
+    let mut e = Engine::new(caps(), rec.clone());
+    e.command(Command::AttachUrl { player: 8, node: 4, url: "https://example.com/not-mp4".into() });
+    serve_fetches(&mut e, &rec, b"<html><body>404</body></html>", 4096);
+    let ev = rec.take_events();
+    assert!(ev.iter().any(|e| matches!(e, Event::Unsupported { player: 8, .. })), "{ev:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn plays_progressive_mp4_with_real_h264_and_aac() {
+    use crate::decode::mf_tests::{encode_aac, encode_h264};
+    let (Some((avcc, vs)), Some((asc, aus))) = (encode_h264(60), encode_aac(2.0)) else {
+        eprintln!("no Media Foundation encoders: skipped");
+        return;
+    };
+    for (idx, moov_at_end) in [false, true].into_iter().enumerate() {
+        let player = 10 + idx as PlayerId;
+        let file = progressive_mp4(Some((&avcc, &vs)), Some((&asc, &aus)), moov_at_end);
+        let rec = Arc::new(Rec::default());
+        let mut e = Engine::new(caps(), rec.clone());
+        e.command(Command::AttachUrl { player, node: 9, url: "https://example.com/clip.mp4".into() });
+        // Serve in 16 KiB slices so both moov-at-end and mdat require several range fetches.
+        let fetches = serve_fetches(&mut e, &rec, &file, 16 << 10);
+        assert!(fetches >= 2, "expected multiple range requests (moov_at_end={moov_at_end}): {fetches}");
+        rec.wait("progressive preroll", |r| r.frames.lock().unwrap().len() >= 25 && !r.audio.lock().unwrap().is_empty());
+        let ev = rec.take_events();
+        assert!(
+            ev.iter().any(|e| matches!(e, Event::LoadedMeta { player: p, info } if *p == player && info.width == 320 && info.height == 240 && info.duration > 1.8)),
+            "moov_at_end={moov_at_end}: {ev:?}"
+        );
+        assert!(ev.iter().any(|e| matches!(e, Event::State { player: p, ready: 4, .. } if *p == player)), "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Resize { player: p, width: 320, height: 240 } if *p == player)), "{ev:?}");
+        // Seek to 1.5 s and decode epoch 1 to the end.
+        e.command(Command::Play { player });
+        e.command(Command::Seek { player, time: 1.5 });
+        serve_fetches(&mut e, &rec, &file, 16 << 10);
+        rec.wait("progressive seek", |r| r.frames.lock().unwrap().iter().filter(|f| f.0 == 1).count() >= 10);
+        let ev = rec.take_events();
+        assert!(ev.iter().any(|e| matches!(e, Event::Seeked { player: p, .. } if *p == player)), "{ev:?}");
+        assert!(rec.frames.lock().unwrap().iter().filter(|f| f.0 == 1).all(|f| f.1 + 33_334 > 1_500_000));
+        // Reach the end of the file.
+        e.clock(player, 1, 1_990_000, true);
+        let ev = rec.take_events();
+        assert!(ev.iter().any(|e| matches!(e, Event::Ended { player: p } if *p == player)), "{ev:?}");
+        e.command(Command::Detach { player });
+    }
 }

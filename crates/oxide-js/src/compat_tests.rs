@@ -615,14 +615,83 @@ fn media_source_drives_the_element_through_its_states() {
 
 #[test]
 fn unsupported_sources_fail_with_an_error() {
-    let mut r = media_rt("<body><video id=v src='/movie.mkv'></video></body>");
+    use oxide_media::engine::{Command, Event};
+    // All <source> types rejected by canPlayType fail immediately without attaching.
+    let mut r = media_rt("<body><video id=v><source src='/movie.webm' type='video/webm'></video></body>");
     run(
         &mut r,
         "window.log = []; const v = document.getElementById('v'); v.addEventListener('error', () => log.push('error:' + v.error.code)); v.play().catch((e) => log.push(e.name));",
     );
     tick(&mut r);
     tick(&mut r);
+    assert!(media_cmds(&mut r).is_empty());
     assert_eq!(r.eval("log.join()").unwrap(), "error:4,NotSupportedError");
+
+    // A progressive URL whose bytes aren't supported fails when the engine reports Unsupported.
+    let mut r = media_rt("<body><video id=v src='/movie.mkv'></video></body>");
+    run(
+        &mut r,
+        "window.log = []; const v = document.getElementById('v'); v.addEventListener('error', () => log.push('error:' + v.error.code)); v.play().catch((e) => log.push(e.name));",
+    );
+    let cmds = media_cmds(&mut r);
+    let player = match &cmds[0] {
+        Command::AttachUrl { player, url, .. } => {
+            assert_eq!(url, "https://example.test/movie.mkv");
+            *player
+        }
+        c => panic!("{c:?}"),
+    };
+    r.media_event(&Event::Unsupported { player, message: "unsupported media format".into() });
+    tick(&mut r);
+    assert_eq!(r.eval("log.join()").unwrap(), "error:4,NotSupportedError");
+}
+
+#[test]
+fn progressive_video_src_and_source_fallback() {
+    use oxide_media::engine::{Command, Event, InitInfo};
+    let mut r = media_rt(
+        "<body><video id=v><source id=s1 src='/a.webm' type='video/webm'><source id=s2 src='/bad.mp4'><source id=s3 src='/good.mp4' type='video/mp4'></video></body>",
+    );
+    run(
+        &mut r,
+        r#"
+        window.log = [];
+        const v = document.getElementById('v');
+        for (const t of ['loadedmetadata', 'canplay', 'playing']) v.addEventListener(t, () => log.push(t));
+        document.getElementById('s2').addEventListener('error', () => log.push('s2-err'));
+        v.play().then(() => log.push('resolved'));
+        "#,
+    );
+    let cmds = media_cmds(&mut r);
+    let p1 = match &cmds[0] {
+        Command::AttachUrl { player, url, .. } => {
+            assert_eq!(url, "https://example.test/bad.mp4");
+            *player
+        }
+        c => panic!("{c:?}"),
+    };
+    assert_eq!(r.eval("v.currentSrc").unwrap(), "https://example.test/bad.mp4");
+    // First candidate fails -> fires error on <source id=s2> and falls back to <source id=s3>.
+    r.media_event(&Event::Unsupported { player: p1, message: "HTTP 404".into() });
+    let cmds = media_cmds(&mut r);
+    let p2 = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::AttachUrl { player, url, .. } => {
+                assert_eq!(url, "https://example.test/good.mp4");
+                Some(*player)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected fallback AttachUrl: {cmds:?}"));
+    assert_eq!(r.eval("v.currentSrc").unwrap(), "https://example.test/good.mp4");
+    r.media_event(&Event::LoadedMeta {
+        player: p2,
+        info: InitInfo { duration: 12.5, width: 640, height: 360, has_video: true, has_audio: true },
+    });
+    r.media_event(&Event::State { player: p2, ready: 4, buffered: vec![(0.0, 12.5)] });
+    assert_eq!(r.eval("log.join()").unwrap(), "s2-err,loadedmetadata,canplay,playing,resolved");
+    assert_eq!(r.eval("[v.duration, v.videoWidth, v.videoHeight, v.readyState, v.buffered.end(0)].join()").unwrap(), "12.5,640,360,4,12.5");
 }
 
 #[test]

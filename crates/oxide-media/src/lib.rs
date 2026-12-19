@@ -9,6 +9,7 @@ pub mod decode;
 pub mod engine;
 pub mod mime;
 pub mod mp4;
+mod progressive;
 pub mod yuv;
 
 pub use mime::{Caps, CodecKind, Container, Support};

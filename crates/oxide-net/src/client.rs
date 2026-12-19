@@ -33,6 +33,7 @@ pub enum Destination {
     Style,
     Image,
     Script,
+    Media,
 }
 
 impl Destination {
@@ -41,7 +42,7 @@ impl Destination {
             Destination::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             Destination::Style => "text/css,*/*;q=0.1",
             Destination::Image => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
-            Destination::Script => "*/*",
+            Destination::Script | Destination::Media => "*/*",
         }
     }
 }
@@ -411,14 +412,19 @@ impl NetClient {
                     outgoing.append(name, value);
                 }
             }
+            let is_range = outgoing.contains_key(header::RANGE);
+            if is_range {
+                // Byte ranges must match uncompressed file offsets, and aren't keyed in the cache.
+                outgoing.insert(header::ACCEPT_ENCODING, http::HeaderValue::from_static("identity"));
+            }
             if req.credentials
                 && let Some(c) = self.inner.cookies.lock().header_for(&url, &top)
                 && let Ok(value) = http::HeaderValue::from_str(&c)
             {
                 outgoing.insert(header::COOKIE, value);
             }
-            // Only GET is cached; other methods always hit the network.
-            let cached = if method == Method::GET { self.inner.cache.lock().get_for(&key, &outgoing) } else { None };
+            // Only non-range GET is cached; other methods and byte-range requests hit the network.
+            let cached = if method == Method::GET && !is_range { self.inner.cache.lock().get_for(&key, &outgoing) } else { None };
             if let Some(c) = &cached
                 && c.is_fresh(Instant::now())
             {
@@ -525,7 +531,7 @@ impl NetClient {
                 parts.headers.remove(header::CONTENT_ENCODING);
                 parts.headers.remove(header::CONTENT_LENGTH);
             }
-            if method == Method::GET {
+            if method == Method::GET && !is_range {
                 self.inner.cache.lock().store_for(&key, parts.status.as_u16(), &parts.headers, &body, &outgoing);
             }
             tracing::debug!(

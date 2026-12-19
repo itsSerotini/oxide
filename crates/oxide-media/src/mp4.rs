@@ -850,7 +850,9 @@ pub fn scan_top_level(b: &[u8], file_len: Option<u64>) -> Result<TopLevel> {
         let rest = &b[p as usize..];
         let Some((ty, _, total)) = header(rest, false).or_else(|e| match file_len {
             // A size-0 last box (mdat to the end of the file).
-            Some(len) if rest.len() >= 8 && rest[0..4] == [0, 0, 0, 0] => Ok(Some(([rest[4], rest[5], rest[6], rest[7]], 8, len - p))),
+            Some(len) if rest.len() >= 8 && rest[0..4] == [0, 0, 0, 0] && len >= p + 8 => {
+                Ok(Some(([rest[4], rest[5], rest[6], rest[7]], 8, len - p)))
+            }
             _ => Err(e),
         })?
         else {
@@ -873,6 +875,17 @@ pub struct TopLevel {
     pub moov: Option<(u64, u64)>,
     pub mdat: Option<(u64, u64)>,
     pub next: u64,
+}
+
+/// Returns the payload of a single complete top-level box (stripping its 8- or 16-byte header).
+pub fn box_payload(b: &[u8]) -> Result<&[u8]> {
+    let Some((_, hlen, total)) = header(b, false)? else {
+        return Err(Error("truncated box"));
+    };
+    if (b.len() as u64) < total {
+        return Err(Error("truncated box"));
+    }
+    Ok(&b[hlen..total as usize])
 }
 
 /// H.264: the SPS and PPS NAL units of an `avcC` record, and its NAL length size.
@@ -989,6 +1002,132 @@ pub(crate) mod tests {
         let minf = bx(b"minf", &stbl);
         let mdia = bx(b"mdia", &cat(&[fullbox(b"mdhd", 0, 0, &mdhd), fullbox(b"hdlr", 0, 0, &hdlr), minf]));
         bx(b"trak", &cat(&[fullbox(b"tkhd", 0, 3, &tkhd), mdia]))
+    }
+
+    fn prog_trak(id: u32, video: bool, timescale: u32, cfg: &[u8], samples: &[Sample], chunk_offset: u32) -> Vec<u8> {
+        let ts = |us: i64| (us as i128 * timescale as i128 / 1_000_000) as i64;
+        let dur_ts: u32 = samples.iter().map(|s| ts(s.duration).max(1) as u32).sum();
+        let mut tkhd = vec![0u8; 8];
+        tkhd.extend(be32(id));
+        tkhd.extend([0u8; 4]);
+        tkhd.extend(be32(dur_ts));
+        tkhd.extend([0u8; 8 + 8 + 36]);
+        tkhd.extend(be32(if video { 320 << 16 } else { 0 }));
+        tkhd.extend(be32(if video { 240 << 16 } else { 0 }));
+        let mut mdhd = vec![0u8; 8];
+        mdhd.extend(be32(timescale));
+        mdhd.extend(be32(dur_ts));
+        mdhd.extend([0u8; 4]);
+        let mut hdlr = vec![0u8; 4];
+        hdlr.extend_from_slice(if video { b"vide" } else { b"soun" });
+        hdlr.extend([0u8; 13]);
+        let entry = if video {
+            let mut e = vec![0u8; 6];
+            e.extend([0, 1]);
+            e.extend([0u8; 16]);
+            e.extend([1, 0x40, 0, 0xf0]); // 320×240
+            e.extend([0u8; 50]);
+            e.extend(bx(b"avcC", cfg));
+            bx(b"avc1", &e)
+        } else {
+            let mut e = vec![0u8; 6];
+            e.extend([0, 1]);
+            e.extend([0u8; 8]);
+            e.extend([0, 2, 0, 16, 0, 0, 0, 0]);
+            e.extend(be32(44100 << 16));
+            let mut dcd = vec![0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            dcd.extend([5, cfg.len() as u8]);
+            dcd.extend_from_slice(cfg);
+            let mut es = vec![0, 1, 0];
+            es.extend([4, dcd.len() as u8]);
+            es.extend(dcd);
+            let mut d = vec![3, es.len() as u8];
+            d.extend(es);
+            e.extend(fullbox(b"esds", 0, 0, &d));
+            bx(b"mp4a", &e)
+        };
+        let stsd = fullbox(b"stsd", 0, 0, &cat(&[be32(1), entry]));
+        let mut stts_p = be32(samples.len() as u32);
+        let mut ctts_p = be32(samples.len() as u32);
+        let mut stsz_p = cat(&[be32(0), be32(samples.len() as u32)]);
+        let mut syncs = Vec::new();
+        for (i, s) in samples.iter().enumerate() {
+            stts_p.extend(be32(1));
+            stts_p.extend(be32(ts(s.duration).max(1) as u32));
+            ctts_p.extend(be32(1));
+            ctts_p.extend(be32((ts(s.pts) - ts(s.dts)) as i32 as u32));
+            stsz_p.extend(be32(s.data.len() as u32));
+            if s.key {
+                syncs.push(i as u32 + 1);
+            }
+        }
+        let stts = fullbox(b"stts", 0, 0, &stts_p);
+        let ctts = fullbox(b"ctts", 1, 0, &ctts_p);
+        let stsz = fullbox(b"stsz", 0, 0, &stsz_p);
+        let stsc = fullbox(b"stsc", 0, 0, &cat(&[be32(1), be32(1), be32(samples.len() as u32), be32(1)]));
+        let stco = fullbox(b"stco", 0, 0, &cat(&[be32(1), be32(chunk_offset)]));
+        let mut stbl_parts = vec![stsd, stts, ctts, stsz, stsc, stco];
+        if video {
+            let mut stss_p = be32(syncs.len() as u32);
+            for k in syncs {
+                stss_p.extend(be32(k));
+            }
+            stbl_parts.push(fullbox(b"stss", 0, 0, &stss_p));
+        }
+        let stbl = bx(b"stbl", &cat(&stbl_parts));
+        let minf = bx(b"minf", &stbl);
+        let mdia = bx(b"mdia", &cat(&[fullbox(b"mdhd", 0, 0, &mdhd), fullbox(b"hdlr", 0, 0, &hdlr), minf]));
+        bx(b"trak", &cat(&[fullbox(b"tkhd", 0, 3, &tkhd), mdia]))
+    }
+
+    /// Builds a progressive MP4 (no fragments, full sample tables) from real or synthetic
+    /// video and/or audio samples, with `moov` either before `mdat` (faststart) or after it.
+    pub fn progressive_mp4(video: Option<(&[u8], &[Sample])>, audio: Option<(&[u8], &[Sample])>, moov_at_end: bool) -> Vec<u8> {
+        let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isommp41");
+        let mut mdat_payload = Vec::new();
+        let v_rel = 0u32;
+        if let Some((_, vs)) = video {
+            for s in vs {
+                mdat_payload.extend_from_slice(&s.data);
+            }
+        }
+        let a_rel = mdat_payload.len() as u32;
+        if let Some((_, aus)) = audio {
+            for s in aus {
+                mdat_payload.extend_from_slice(&s.data);
+            }
+        }
+        let mdat = bx(b"mdat", &mdat_payload);
+        let max_us = video
+            .into_iter()
+            .flat_map(|(_, s)| s.iter())
+            .chain(audio.into_iter().flat_map(|(_, s)| s.iter()))
+            .map(|s| s.pts + s.duration)
+            .max()
+            .unwrap_or(0);
+        let build_moov = |mdat_data_off: u32| {
+            let mut mvhd = vec![0u8; 8];
+            mvhd.extend(be32(1000));
+            mvhd.extend(be32((max_us / 1000).max(0) as u32));
+            mvhd.extend([0u8; 80]);
+            let mut parts = vec![fullbox(b"mvhd", 0, 0, &mvhd)];
+            if let Some((avcc, vs)) = video {
+                parts.push(prog_trak(1, true, 15360, avcc, vs, mdat_data_off + v_rel));
+            }
+            if let Some((asc, aus)) = audio {
+                parts.push(prog_trak(2, false, 44100, asc, aus, mdat_data_off + a_rel));
+            }
+            bx(b"moov", &cat(&parts))
+        };
+        if moov_at_end {
+            let moov = build_moov(ftyp.len() as u32 + 8);
+            cat(&[ftyp, mdat, moov])
+        } else {
+            let probe_len = build_moov(0).len() as u32;
+            let moov = build_moov(ftyp.len() as u32 + probe_len + 8);
+            assert_eq!(moov.len() as u32, probe_len);
+            cat(&[ftyp, moov, mdat])
+        }
     }
 
     pub fn init_segment() -> Vec<u8> {

@@ -77,6 +77,9 @@ impl oxide_media::engine::Output for MediaOut {
     fn audio(&self, player: u32, epoch: u32, chunk: oxide_media::decode::AudioChunk) {
         self.link.send(FromPage::MediaAudio { player, epoch, chunk });
     }
+    fn fetch(&self, player: u32, id: u32, url: String, start: u64, end: u64) {
+        self.link.send(FromPage::MediaFetch { player, id, url, start, end });
+    }
 }
 
 /// Runs the page until `rx` closes (the browser dropped it or navigated away).
@@ -166,6 +169,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
                     link.send(FromPage::EvalResult(r));
                 }
                 Inbox::Host(HostMsg::MediaClock { player, epoch, time, playing }) => media.clock(player, epoch, time, playing),
+                Inbox::Host(HostMsg::MediaData { player, id, result }) => media.media_data(player, id, result),
                 Inbox::Host(m) => handle(&mut rt, m),
             }
         }
@@ -233,7 +237,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::Layout { boxes, width, height } => rt.set_layout(boxes, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
         HostMsg::FullscreenExited => rt.fullscreen_exited(),
-        HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } => {}
+        HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } | HostMsg::MediaData { .. } => {}
     }
 }
 
@@ -245,7 +249,7 @@ fn service(rt: &mut Runtime, link: &dyn Link, media: &mut Engine) {
     for req in rt.take_requests() {
         if let HostRequest::Media(cmd) = req {
             // The browser only opens sinks for elements its copy of the DOM has.
-            if matches!(cmd, oxide_media::engine::Command::AttachSource { .. }) {
+            if matches!(cmd, oxide_media::engine::Command::AttachSource { .. } | oxide_media::engine::Command::AttachUrl { .. }) {
                 publish(rt, link);
             }
             media.command(cmd);

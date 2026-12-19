@@ -649,5 +649,14 @@ fn media_event_json(e: &oxide_media::engine::Event) -> String {
         E::Seeked { player, time } => format!("{{\"type\":\"seeked\",\"player\":{player},\"time\":{}}}", n(*time)),
         E::Ended { player } => format!("{{\"type\":\"ended\",\"player\":{player}}}"),
         E::Error { player, message } => format!("{{\"type\":\"error\",\"player\":{player},\"message\":{}}}", s(message)),
+        E::LoadedMeta { player, info } => format!(
+            "{{\"type\":\"meta\",\"player\":{player},\"init\":{{\"duration\":{},\"width\":{},\"height\":{},\"video\":{},\"audio\":{}}}}}",
+            n(info.duration),
+            info.width,
+            info.height,
+            info.has_video,
+            info.has_audio
+        ),
+        E::Unsupported { player, message } => format!("{{\"type\":\"unsupported\",\"player\":{player},\"message\":{}}}", s(message)),
     }
 }

@@ -1158,6 +1158,7 @@
         player: 0, source: null, ready: 0, network: 0, paused: true, seeking: false, ended: false,
         time: 0, timeAt: 0, clockRunning: false, duration: NaN, volume: 1, muted: null, rate: 1, defaultRate: 1,
         buffered: [], error: null, width: 0, height: 0, lastTimeupdate: 0, playPromises: [], frames: 0, seekTarget: 0,
+        currentSrc: '', candidates: [], activeSource: null,
       };
       mediaStates.set(el, s);
     }
@@ -1204,8 +1205,36 @@
     if (s.player) { O.mediaCmd('detach', s.player); mediaPlayers.delete(s.player); s.player = 0; }
     if (s.source) { s.source._detach(); s.source = null; }
   }
-  // The media element load algorithm (resource selection: `src`, else the first `<source>`
-  // whose type can play).
+  function attachProgressive(el, s, url) {
+    let resolved;
+    try { resolved = new URL(url, document.baseURI).href; } catch (e) { return false; }
+    s.player = ++nextPlayer;
+    mediaPlayers.set(s.player, el);
+    s.currentSrc = resolved;
+    O.mediaCmd('attachUrl', s.player, el.__id, resolved);
+    if (s.muted !== null || s.volume !== 1 || el.hasAttribute('muted')) O.mediaCmd('volume', s.player, s.volume, el.muted);
+    if (s.rate !== 1) O.mediaCmd('rate', s.player, s.rate);
+    if (!s.paused) O.mediaCmd('play', s.player);
+    return true;
+  }
+  function failNoSource(el, s, msg) {
+    s.error = new MediaError(4, msg || 'MEDIA_ELEMENT_ERROR: Format error');
+    s.network = 3;
+    fireMedia(el, 'error');
+    settlePlay(s, false, new DOMException('The element has no supported sources.', 'NotSupportedError'));
+  }
+  function tryNextCandidate(el, s) {
+    while (s.candidates.length) {
+      const next = s.candidates.shift();
+      s.activeSource = next.el;
+      if (attachProgressive(el, s, next.url)) return true;
+      if (next.el) dispatch(next.el, trusted(new Event('error')));
+    }
+    s.activeSource = null;
+    return false;
+  }
+  // The media element load algorithm (resource selection: `src`, else the `<source>`
+  // children whose type can play).
   function loadMedia(el) {
     const s = mediaState(el);
     settlePlay(s, false, new DOMException('The play() request was interrupted by a new load request.', 'AbortError'));
@@ -1218,35 +1247,42 @@
       if (s.wasTime) fireMedia(el, 'timeupdate');
     }
     s.error = null;
-    let url = el.getAttribute('src');
-    if (url === null) {
+    s.currentSrc = '';
+    s.candidates = [];
+    s.activeSource = null;
+    const srcAttr = el.getAttribute('src');
+    let hasSourceChild = false;
+    if (srcAttr === null && !s.srcObject) {
       for (const c of el.children) {
         if (c.localName !== 'source' || c.getAttribute('src') === null) continue;
+        hasSourceChild = true;
         const ty = c.getAttribute('type');
         if (ty && !O.mediaCanPlay(ty)) continue;
-        url = c.getAttribute('src');
-        break;
+        s.candidates.push({ el: c, url: c.getAttribute('src') });
       }
     }
-    if (url === null && !s.srcObject) { s.network = 0; return; }
+    if (srcAttr === null && !s.srcObject && !hasSourceChild) { s.network = 0; return; }
     s.network = 2;
     setTimeout(() => fireMedia(el, 'loadstart'), 0);
-    let ms = s.srcObject instanceof MediaSource ? s.srcObject : blobStore.get(url);
+    const url = srcAttr !== null ? srcAttr : (s.candidates[0] ? s.candidates[0].url : null);
+    let ms = s.srcObject instanceof MediaSource ? s.srcObject : (url !== null ? blobStore.get(url) : null);
     if (!ms && url !== null) { try { ms = blobStore.get(new URL(url, document.baseURI).href); } catch (e) { /* not a URL */ } }
     if (ms instanceof MediaSource && ms.readyState === 'closed') {
       s.player = ++nextPlayer;
       mediaPlayers.set(s.player, el);
       s.source = ms;
+      s.currentSrc = url || '';
       ms._attach(el, s.player);
       return;
     }
-    // Progressive files aren't loaded yet: report the source as unsupported.
+    if (srcAttr !== null) {
+      if (srcAttr && attachProgressive(el, s, srcAttr)) return;
+    } else if (tryNextCandidate(el, s)) {
+      return;
+    }
     setTimeout(() => {
       if (s.player || s.network !== 2) return;
-      s.error = new MediaError(4, 'MEDIA_ELEMENT_ERROR: Format error');
-      s.network = 3;
-      fireMedia(el, 'error');
-      settlePlay(s, false, new DOMException('The element has no supported sources.', 'NotSupportedError'));
+      failNoSource(el, s);
     }, 0);
   }
   function seekMedia(el, t) {
@@ -1266,7 +1302,7 @@
       function (v) { this.setAttribute('src', String(v)); loadMedia(this); }),
     srcObject: accessor(function () { return mediaState(this).srcObject || null; },
       function (v) { mediaState(this).srcObject = v || null; loadMedia(this); }),
-    currentSrc: accessor(function () { return mediaState(this).network ? this.src : ''; }),
+    currentSrc: accessor(function () { const s = mediaState(this); return s.network ? (s.currentSrc || this.src) : ''; }),
     paused: accessor(function () { return mediaState(this).paused; }),
     ended: accessor(function () { return mediaState(this).ended; }),
     seeking: accessor(function () { return mediaState(this).seeking; }),
@@ -1600,10 +1636,22 @@
     if (!el) return;
     const s = mediaState(el);
     switch (ev.type) {
-      case 'state':
+      case 'meta':
+        if (ev.init.duration !== null) s.duration = ev.init.duration;
+        if (ev.init.video && !s.width) { s.width = ev.init.width; s.height = ev.init.height; }
+        break;
+      case 'state': {
+        const prevEnd = s.buffered.length ? s.buffered[s.buffered.length - 1][1] : 0;
         s.buffered = ev.buffered;
+        const curEnd = s.buffered.length ? s.buffered[s.buffered.length - 1][1] : 0;
+        if (!s.source && curEnd > prevEnd) {
+          const now = mediaNow();
+          if (!s.lastProgress || now - s.lastProgress > 0.35) { s.lastProgress = now; fireMedia(el, 'progress'); }
+        }
+        if (!s.source && ev.ready >= 4) s.network = 1;
         setReady(el, s, ev.ready);
         break;
+      }
       case 'resize':
         if (s.width !== ev.width || s.height !== ev.height) { s.width = ev.width; s.height = ev.height; fireMedia(el, 'resize'); }
         break;
@@ -1634,6 +1682,14 @@
         s.network = 1;
         fireMedia(el, 'error');
         settlePlay(s, false, new DOMException(ev.message, 'NotSupportedError'));
+        break;
+      case 'unsupported':
+        detachMedia(el, s);
+        if (s.activeSource) {
+          dispatch(s.activeSource, trusted(new Event('error')));
+          if (tryNextCandidate(el, s)) break;
+        }
+        failNoSource(el, s, ev.message);
         break;
     }
   };
