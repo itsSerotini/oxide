@@ -1,0 +1,15 @@
+[package]
+name = "oxide-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Media: MIME and codec strings, MP4 demuxing, MSE sample buffers, OS decoders (Media Foundation), colour conversion."
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[lints]
+workspace = true

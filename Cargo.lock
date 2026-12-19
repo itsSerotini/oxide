@@ -2641,6 +2641,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxide-media"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "oxide-net"
 version = "0.1.0"
 dependencies = [
