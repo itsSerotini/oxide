@@ -177,6 +177,21 @@ fn clamp_width(s: &ComputedStyle, w: f32, cb_w: f32) -> f32 {
     w
 }
 
+/// Clamps an intrinsic (min- or max-content) width by `min-width` and `max-width`.
+/// Percentages can't resolve while the containing block's width is what's being found,
+/// so they count as unset (CSS Sizing 3 §5.2.1). Resolving them against 0 made every
+/// `max-width: 100%` flex item 0 px wide (YouTube's results byline).
+fn clamp_intrinsic_width(s: &ComputedStyle, w: f32) -> f32 {
+    let mut w = w;
+    if let Some(max) = s.max_width.filter(|l| l.percent == 0.0) {
+        w = w.min(border_box_width(s, max, 0.0));
+    }
+    if let Some(min) = s.min_width.lp().filter(|l| l.percent == 0.0) {
+        w = w.max(border_box_width(s, min, 0.0));
+    }
+    w
+}
+
 /// A definite length if it doesn't depend on an unknown percentage base.
 fn definite(l: LPA, base: Option<f32>) -> Option<f32> {
     let l = l.lp()?;
@@ -1970,7 +1985,7 @@ impl<'t> Ctx<'t, '_> {
             };
             (mn + edges, mx + edges)
         };
-        let result = (clamp_width(s, result.0, 0.0), clamp_width(s, result.1, 0.0));
+        let result = (clamp_intrinsic_width(s, result.0), clamp_intrinsic_width(s, result.1));
         self.intrinsic.insert(key, result);
         result
     }
@@ -2451,6 +2466,24 @@ mod tests {
         assert_eq!(r[0].x, 50.0);
         assert_eq!(r[0].w, 350.0);
         assert_eq!(r[0].y, 40.0);
+    }
+
+    #[test]
+    fn flex_items_with_percentage_max_width_keep_their_content_size() {
+        // YouTube's results byline: `#byline-container` and `#metadata-line` are
+        // `max-width: 100%` flex items. Their content size was clamped against a 0 px base
+        // while measuring, so they were laid out 0 px wide and their text never painted.
+        let d = lay(
+            "<div class=f><div class=a>abcd</div><div class=b>xy</div></div>",
+            &format!(
+                "{RESET} .f {{ display: flex; flex-wrap: wrap }} .a {{ max-width: 100%; overflow: hidden; background: red }} \
+                 .b {{ max-width: 50%; min-width: 10%; background: blue }}"
+            ),
+            400.0,
+        );
+        let r = rects(&d);
+        assert_eq!((r[0].x, r[0].w), (0.0, 20.0));
+        assert_eq!((r[1].x, r[1].w), (20.0, 40.0), "min-width: 10% of the 400 px container still applies at layout");
     }
 
     #[test]
