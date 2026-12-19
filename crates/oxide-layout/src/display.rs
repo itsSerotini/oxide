@@ -247,6 +247,8 @@ pub struct Fragment {
     pub z: i32,
     pub opacity: f32,
     pub visible: bool,
+    /// `pointer-events: none`: painted, but the pointer goes through it.
+    pub no_hit: bool,
     pub node: Option<NodeId>,
     pub link: Option<NodeId>,
     /// First line's baseline from the border-box top.
@@ -605,7 +607,7 @@ impl Flattener {
             self.link(r, link);
         }
         if let Some(n) = f.node {
-            if f.visible && r.w > 0.0 && r.h > 0.0 {
+            if f.visible && !f.no_hit && r.w > 0.0 && r.h > 0.0 {
                 self.hit(r, n);
             } else {
                 self.out.boxes.push((r, n));

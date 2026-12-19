@@ -254,6 +254,7 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
         f.outline = Some((BorderPaint { widths: [s.outline_width; 4], colors: [c; 4], radius }, s.outline_offset));
     }
     f.visible = s.visibility == Visibility::Visible;
+    f.no_hit = s.pointer_events == oxide_css::style::PointerEvents::None;
     f.opacity = s.opacity;
     use oxide_css::paint::ImageSource;
     // Outer shadows (inset ones aren't painted).
@@ -2520,6 +2521,29 @@ mod tests {
         let (rect, clips) = seen.expect("the video is painted");
         assert_eq!((rect.y, rect.h), (-50.0, 150.0));
         assert!(clips.iter().any(|c| c.y == 100.0 && c.h == 100.0), "clipped by the player: {clips:?}");
+    }
+
+    #[test]
+    fn pointer_events_none_boxes_are_not_hit() {
+        // YouTube's player overlays (gradients, caption windows) lie over the video with
+        // `pointer-events: none`; clicks must reach the video under them.
+        let html = "<div class=player><div class=under>video</div><div class=over>caption</div></div>";
+        let css = format!(
+            "{RESET} .player {{ position: relative; width: 200px; height: 100px }} .under {{ width: 200px; height: 100px }} .over {{ position: absolute; left: 0; top: 0; width: 200px; height: 100px; background: blue }}"
+        );
+        let doc = oxide_html::parse(html);
+        let class = |c: &str| {
+            doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.attr("class") == Some(c))).unwrap()
+        };
+        let top = |css: &str| {
+            let sheet = parse_stylesheet(css);
+            let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
+            layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0.hit_at(150.0, 50.0)
+        };
+        let over = class("over");
+        assert!(matches!(top(&css), Some(n) if n == over || doc.node(n).parent == Some(over)));
+        let none = format!("{css} .over {{ pointer-events: none }}");
+        assert_eq!(top(&none), Some(class("under")));
     }
     #[test]
     fn adjacent_inline_blocks_wrap() {

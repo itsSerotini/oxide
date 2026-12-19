@@ -298,7 +298,7 @@ impl<'a> Builder<'a> {
     /// A `::before`/`::after` box with its generated text.
     fn pseudo(&self, n: NodeId, ps: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {
         let text = ps.content.as_deref().unwrap_or("").to_string();
-        let text_item = |text: String| InlineItem::Text { text, style: ps.clone(), link: Hit { link, node: Some(n) } };
+        let text_item = |text: String| InlineItem::Text { text, style: ps.clone(), link: hit_of(ps, link, n) };
         match ps.display {
             Display::Inline => {
                 out.push(Child::Inline(InlineItem::Start { style: ps.clone(), node: n }));
@@ -325,7 +325,7 @@ impl<'a> Builder<'a> {
                 out.push(Child::Inline(InlineItem::Text {
                     text: t.clone(),
                     style: parent_style.clone(),
-                    link: Hit { link, node: Some(parent) },
+                    link: hit_of(parent_style, link, parent),
                 }));
             }
             NodeData::Element(e) => {
@@ -445,6 +445,15 @@ fn has_content(items: &[InlineItem]) -> bool {
         }
         InlineItem::End { .. } => false,
     })
+}
+
+/// What a text run under `node` hits: nothing with `pointer-events: none`.
+fn hit_of(style: &ComputedStyle, link: Option<NodeId>, node: NodeId) -> Hit {
+    if style.pointer_events == oxide_css::style::PointerEvents::None {
+        Hit { link: None, node: None }
+    } else {
+        Hit { link, node: Some(node) }
+    }
 }
 
 #[cfg(test)]

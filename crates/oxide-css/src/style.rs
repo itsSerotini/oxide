@@ -105,6 +105,7 @@ keyword_enum!(Cursor {
     EwResize = "ew-resize", NsResize = "ns-resize", ZoomIn = "zoom-in", ZoomOut = "zoom-out",
 } default Auto);
 keyword_enum!(Visibility { Visible = "visible", Hidden = "hidden", Collapse = "collapse" } default Visible);
+keyword_enum!(PointerEvents { Auto = "auto", None = "none" } default Auto);
 keyword_enum!(FontStyle { Normal = "normal", Italic = "italic", Oblique = "oblique" } default Normal);
 keyword_enum!(TextAlign {
     Start = "start", End = "end", Left = "left", Right = "right", Center = "center", Justify = "justify",
@@ -213,6 +214,8 @@ pub struct ComputedStyle {
     pub overflow_y: Overflow,
     pub opacity: f32,
     pub visibility: Visibility,
+    /// `pointer-events: none` boxes aren't hit by the pointer (SVG's other values act as `auto`).
+    pub pointer_events: PointerEvents,
 
     pub color: Rgba,
     pub background_color: ColorValue,
@@ -323,6 +326,7 @@ impl ComputedStyle {
             overflow_y: Overflow::Visible,
             opacity: 1.0,
             visibility: Visibility::Visible,
+            pointer_events: PointerEvents::Auto,
             color: Rgba::BLACK,
             background_color: ColorValue::Rgba(Rgba::TRANSPARENT),
             background_image: None,
@@ -389,6 +393,7 @@ impl ComputedStyle {
     pub fn inherit(parent: &ComputedStyle) -> Self {
         ComputedStyle {
             visibility: parent.visibility,
+            pointer_events: parent.pointer_events,
             cursor: parent.cursor,
             color: parent.color,
             font_family: parent.font_family.clone(),
@@ -452,7 +457,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "border-bottom-style" => border_style.bottom, "border-left-style" => border_style.left,
         "border-top-color" => border_color.top, "border-right-color" => border_color.right,
         "border-bottom-color" => border_color.bottom, "border-left-color" => border_color.left,
-        "overflow-x" => overflow_x, "overflow-y" => overflow_y, "opacity" => opacity, "visibility" => visibility,
+        "overflow-x" => overflow_x, "overflow-y" => overflow_y, "opacity" => opacity, "visibility" => visibility, "pointer-events" => pointer_events,
         "color" => color, "background-color" => background_color, "background-image" => background_image,
         "background-size" => background_size, "background-position" => background_position,
         "background-repeat" => background_repeat, "mask-image" => mask_image, "mask-size" => mask_size,
@@ -479,6 +484,7 @@ fn is_inherited(name: &str) -> bool {
     matches!(
         name,
         "visibility"
+            | "pointer-events"
             | "overflow-wrap"
             | "word-wrap"
             | "word-break"
@@ -1037,6 +1043,9 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             .map(|o| o.clamp(0.0, 1.0))
         ),
         "visibility" => set!(s.visibility, kw_enum(v, Visibility::parse)),
+        "pointer-events" => {
+            set!(s.pointer_events, kw_enum(v, PointerEvents::parse).or_else(|| v.first().and_then(CV::ident).map(|_| PointerEvents::Auto)))
+        }
         "color" => set!(
             s.color,
             values::color(v).map(|c| match c {
