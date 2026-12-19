@@ -784,3 +784,21 @@ fn fullscreen_api_and_its_events() {
     r.run_timers(std::time::Instant::now());
     assert_eq!(r.eval("log.at(-1)").unwrap(), "TypeError");
 }
+
+#[test]
+fn crypto_random_values_fill_every_byte_from_the_os() {
+    // Pages (and reCAPTCHA's proof-of-work) rely on real randomness. The old shim filled
+    // each element with Math.random() * 256, so a Uint32Array only got 8 bits per element.
+    let mut r = rt("<body></body>");
+    run(&mut r, "window.u = crypto.getRandomValues(new Uint32Array(64)); window.big = u.some((x) => x > 255);");
+    assert_eq!(r.eval("big && u.length === 64").unwrap(), "true");
+    assert_eq!(r.eval("crypto.getRandomValues(new Uint8Array(0)).length").unwrap(), "0");
+    let thrown = |expr: &str| format!("(() => {{ try {{ {expr}; return 'none'; }} catch (e) {{ return e.name; }} }})()");
+    assert_eq!(r.eval(&thrown("crypto.getRandomValues(new Float32Array(4))")).unwrap(), "TypeMismatchError");
+    assert_eq!(r.eval(&thrown("crypto.getRandomValues(new Uint8Array(65537))")).unwrap(), "QuotaExceededError");
+    assert_eq!(
+        r.eval("/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID())").unwrap(),
+        "true"
+    );
+    assert_eq!(r.eval("crypto.randomUUID() !== crypto.randomUUID()").unwrap(), "true");
+}

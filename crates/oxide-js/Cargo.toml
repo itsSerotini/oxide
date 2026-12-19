@@ -9,6 +9,7 @@ description = "JavaScript runtime (Boa) with DOM bindings, events, timers and fe
 [dependencies]
 serde.workspace = true
 boa_engine.workspace = true
+getrandom.workspace = true
 tracing.workspace = true
 oxide-html.workspace = true
 oxide-css.workspace = true

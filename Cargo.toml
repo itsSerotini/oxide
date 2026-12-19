@@ -119,6 +119,8 @@ unicode-segmentation = "1.14"   # planned: UAX #29 word/grapheme breaks for sele
 # --- Phase 4/5: JS, persistence, IPC ---
 boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
+# crypto.getRandomValues: the OS CSPRNG (BCryptGenRandom on Windows).
+getrandom = "0.3"
 
 # --- benchmarks (dev only) ---
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

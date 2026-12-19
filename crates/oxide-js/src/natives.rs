@@ -1147,6 +1147,15 @@ fn clear_timer(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue>
     Ok(JsValue::undefined())
 }
 
+/// `n` bytes (at most 65,536) from the OS's cryptographically secure generator, for
+/// `crypto.getRandomValues` (pages and workers).
+pub(crate) fn random_bytes(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let n = a.first().and_then(JsValue::as_number).filter(|n| n.is_finite()).unwrap_or(0.0).clamp(0.0, 65536.0) as usize;
+    let mut buf = vec![0u8; n];
+    getrandom::fill(&mut buf).map_err(|e| boa_engine::JsNativeError::error().with_message(format!("no random source: {e}")))?;
+    Ok(JsArray::from_iter(buf.into_iter().map(|b| JsValue::from(b as f64)), ctx).into())
+}
+
 fn log(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let level = match str_arg(a, 0, ctx)?.as_str() {
         "warn" => LogLevel::Warn,
@@ -1500,6 +1509,7 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("setTimer", set_timer, 2),
         ("clearTimer", clear_timer, 1),
         ("log", log, 2),
+        ("randomBytes", random_bytes, 1),
         ("fetch", fetch, 7),
         ("submit", submit, 4),
         ("takeMutations", take_mutations, 0),

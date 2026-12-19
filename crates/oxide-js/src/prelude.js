@@ -3907,8 +3907,22 @@
     devicePixelRatio: 1, isSecureContext: true, origin: '',
     performance,
     crypto: {
-      getRandomValues(a) { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; },
-      randomUUID() { return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => { const r = (Math.random() * 16) | 0; return (c === 'x' ? r : (r & 3) | 8).toString(16); }); },
+      // Every byte of the array from the OS CSPRNG (Math.random is neither secure nor
+      // wide enough: it filled each element of a Uint32Array with only 8 bits).
+      getRandomValues(a) {
+        const ok = a instanceof Int8Array || a instanceof Uint8Array || a instanceof Uint8ClampedArray || a instanceof Int16Array || a instanceof Uint16Array
+          || a instanceof Int32Array || a instanceof Uint32Array || a instanceof BigInt64Array || a instanceof BigUint64Array;
+        if (!ok) throw new DOMException("The provided ArrayBufferView is not an integer array type.", "TypeMismatchError");
+        if (a.byteLength > 65536) throw new DOMException("The ArrayBufferView's byte length exceeds 65536.", "QuotaExceededError");
+        new Uint8Array(a.buffer, a.byteOffset, a.byteLength).set(O.randomBytes(a.byteLength));
+        return a;
+      },
+      randomUUID() {
+        const b = O.randomBytes(16);
+        b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; // version 4, RFC 4122 variant
+        const h = b.map((x) => x.toString(16).padStart(2, "0")).join("");
+        return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+      },
     },
     structuredClone: (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))),
     scrollTo(x, y) {

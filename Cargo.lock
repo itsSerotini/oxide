@@ -2782,6 +2782,7 @@ version = "0.1.0"
 dependencies = [
  "boa_engine",
  "fontdb",
+ "getrandom 0.3.4",
  "oxide-css",
  "oxide-html",
  "oxide-media",
