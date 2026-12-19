@@ -18,6 +18,7 @@ oxide-css.workspace = true
 oxide-layout.workspace = true
 boa_engine.workspace = true
 criterion.workspace = true
+mimalloc.workspace = true
 
 [[bench]]
 name = "pipeline"

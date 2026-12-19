@@ -3,6 +3,12 @@
 
 use tracing_subscriber::EnvFilter;
 
+/// mimalloc instead of the system heap, in the browser and in renderers (the same
+/// executable). Boa allocates an object, environment or iterator result for most
+/// operations, and the Windows heap took ~25-30% of YouTube's page thread.
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>]";
 /// Marks a `--wait` among the evals (they run in order).
 const WAIT: &str = "\u{0}wait ";

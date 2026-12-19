@@ -59,6 +59,8 @@ pollster = "0.4"
 arboard = { version = "3.7", default-features = false }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+# Global allocator (Phase 10): the Windows heap took ~25-30% of YouTube's page thread.
+mimalloc = { version = "0.1.52", default-features = false }
 anyhow = "1.0"
 thiserror = "2.0"
 

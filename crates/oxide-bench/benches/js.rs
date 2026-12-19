@@ -3,6 +3,10 @@
 
 use std::hint::black_box;
 
+/// The allocator the browser ships with (`crates/oxide/src/main.rs`).
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use boa_engine::{Context, Script, Source};
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use oxide_bench::js_bundle;
