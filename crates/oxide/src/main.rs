@@ -3,7 +3,9 @@
 
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>]";
+const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>]";
+/// Marks a `--wait` among the evals (they run in order).
+const WAIT: &str = "\u{0}wait ";
 
 fn main() -> anyhow::Result<()> {
     // A renderer process (started by the browser): its own minimal entry point.
@@ -43,6 +45,8 @@ fn main() -> anyhow::Result<()> {
                 opts.eval.extend(it.next().cloned());
                 opts.js = true;
             }
+            // Between evals: let the page run for this many milliseconds.
+            "--wait" => opts.eval.extend(it.next().map(|ms| format!("{WAIT}{ms}"))),
             "--width" => opts.width = it.next().and_then(|w| w.parse().ok()).unwrap_or(opts.width),
             "--height" => opts.height = it.next().and_then(|h| h.parse().ok()),
             "--resize" => {
@@ -198,6 +202,21 @@ fn load_with_scripts(
         }
     }
     for src in &opts.eval {
+        if let Some(ms) = src.strip_prefix(WAIT) {
+            let until = Instant::now() + Duration::from_millis(ms.parse().unwrap_or(0));
+            while Instant::now() < until {
+                for e in loader.drain() {
+                    if let LoadEvent::Updated { nav: n, page: p, .. } = e
+                        && n == nav
+                    {
+                        page = p;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            println!("waited {ms} ms");
+            continue;
+        }
         let Some(log) = loader.devtools_log(tab) else { break };
         if !loader.eval(tab, src) {
             println!("eval: the page has no live script host");
