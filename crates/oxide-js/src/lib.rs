@@ -85,8 +85,9 @@ pub struct Runtime {
 /// far beyond what a real page runs in one loop.
 pub const LOOP_ITERATION_LIMIT: u64 = 1 << 28;
 
-/// Most values Boa's VM stack may hold (all frames together).
-pub const VALUE_STACK_LIMIT: usize = 1 << 20;
+/// Most values Boa's VM stack may hold (all frames together). YouTube's attestation VM (an
+/// `eval`ed interpreter, recursing with large frames) overflowed 1 Mi values.
+pub const VALUE_STACK_LIMIT: usize = 1 << 22;
 
 /// Boa's host hooks. Only the promise rejection tracker differs from the defaults: it
 /// keeps the promises rejected with no handler, which the end of each microtask
