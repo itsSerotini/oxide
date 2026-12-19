@@ -926,6 +926,40 @@ Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the 
 - Small paint gaps on YouTube: the search box's rounded end and the mic button.
 - resvg prints `Rect '' has an invalid 'width'` warnings for some of YouTube's SVGs.
 
+## 6f. Phase 9: video playback (in progress)
+
+Built on branch `claude/phase9-464684` (cut from `phase8`). NEXT_STEPS "Phase 9" has the gap analysis and how each gap was found.
+
+### Architecture decision
+
+**Where things run.**
+
+| Step | Process | Why |
+|---|---|---|
+| `HTMLMediaElement`, `MediaSource`, `SourceBuffer` (JS objects, states, events) | renderer, page thread (`prelude.js` + natives) | It's page state. Calls become `HostRequest::Media` commands, answered asynchronously, which is what MSE's `updateend` model expects anyway |
+| Demux (fMP4/MP4, later WebM) and the sample queues behind each `SourceBuffer` | renderer, the media engine (`oxide-media`, on its own threads) | Container parsing is untrusted input; it stays in the sandbox. A page thread busy with YouTube's scheduler must not stall playback |
+| Decode (H.264, AAC, …) | renderer, one decode thread per player | Decoders are the most exposed code (Media Foundation is native C++). In the low-integrity, privilege-stripped renderer a decoder bug can't reach the user's files. Chrome also keeps software decode out of the browser process |
+| Frame queue, clock, audio output, frame upload | browser process: a `MediaSink` per player, shared with the UI through the `Page` (like `ImageStore`) | The renderer has no GPU and no audio device (sandbox job). The UI picks the frame for the clock at paint time, so presentation follows vsync and isn't disturbed by IPC jitter |
+
+**Data across the IPC.** Compressed bytes never cross: SourceBuffer appends stay in the renderer. Decoded output crosses as `FromPage::MediaVideo` (NV12 planes, ~1.5 bytes per pixel: ~14 MB/s at 480p30, ~93 MB/s at 1080p30) and `FromPage::MediaAudio` (f32 PCM, ~384 KB/s for 48 kHz stereo). The decode thread stays at most ~1 s of video and ~2 s of audio ahead of the clock, which the browser reports back (`HostMsg::MediaClock`, every ~100 ms while playing). The broker checks every message as untrusted: the node must be a `<video>`/`<audio>` of the page, plane sizes must match the claimed dimensions (at most 4096×4096), and the queue per player is capped. Each seek starts a new epoch, so frames of an old position are dropped wherever they still are. Shared memory would remove the copy at high resolutions; it is a later optimisation, not needed for correctness.
+
+**A/V sync.** The audio device is the master clock: position = epoch start + samples the device has consumed (minus its reported latency) ÷ rate. Without an audio track the clock is the wall clock × `playbackRate`. The UI shows the newest frame whose timestamp is ≤ the clock and drops older ones; it keeps redrawing while a video plays. Underruns stop the clock (audio) or are reported by the engine (`waiting`), which pauses the sink until data arrives.
+
+**Decoders: the OS, not bundled codecs.** On Windows, decoding uses **Media Foundation** MFTs through the `windows` crate (0.62, MIT/Apache-2.0, MSRV 1.82; Microsoft's own bindings, no native code shipped by Oxide). Trade-offs:
+- For: H.264 and AAC ship with every non-N Windows edition; VP9, AV1, HEVC and Opus are available through Store extensions (all present on the dev machine); hardware decode can be added later through the same API; codec patents and licensing are the OS's; nothing large is added to the build.
+- Against: Windows only (macOS would use VideoToolbox, Linux needs a decision, likely FFmpeg or GStreamer, which is the user's call); codec availability varies per machine, so capability answers (`canPlayType`, `isTypeSupported`) are probed at runtime with `MFTEnumEx` rather than hard-coded; behaviour can differ slightly between Windows builds.
+- Not chosen: bundling FFmpeg (large native dependency, LGPL/GPL care, a C attack surface we'd have to ship and update); pure-Rust decoders (no production-ready H.264 or VP9 decoder exists; `rav1d` covers AV1 only).
+
+**Demuxers: our own, pure Rust** (`oxide-media::mp4`, later `webm`), with checked reads and fuzz-style tests. MSE needs incremental parsing (an init segment, then `moof`/`mdat` pairs that may be split across appends), and progressive MP4 needs sample tables; existing crates handle one or the other. No new dependency.
+
+**Audio output: WASAPI directly** (shared mode, event-driven, through the same `windows` crate) in the browser process, rather than `cpal` (Apache-2.0, MSRV 1.70), because `cpal` 0.16 pulls a second, older copy of the `windows` crate and Oxide only targets Windows for media today. Swapping in `cpal` for other platforms is contained in `oxide-core::media::audio`.
+
+**Colour conversion.** NV12 → RGBA happens in the browser when the UI picks a frame (only shown frames are converted). `oxide-media` is built at `opt-level = 3` in dev. A GPU conversion shader is a later optimisation.
+
+**Textures.** A video keeps one image id per element and bumps a version per frame; `oxide-gfx` re-uploads into the existing texture when the version changes, instead of creating a texture per frame.
+
+**New crate:** `oxide-media` (container parsing, MIME/codec parsing, Media Foundation decoders behind `cfg(windows)`, NV12 conversion). `oxide-js` depends on it only for MIME parsing and the capability answer; `oxide-core` runs the engine in the renderer and the sink in the browser.
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)

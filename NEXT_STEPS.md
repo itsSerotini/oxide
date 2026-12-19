@@ -171,16 +171,29 @@ Goal: https://www.google.com/ (homepage and `/search?q=…`) and https://www.you
 
 Phase 8 stops here. Its open gaps (14b, 15, 17, 18, 19, 22) move to **Phase 10**, below.
 
-## Phase 9 — Video playback (next)
+## Phase 9 — Video playback (in progress)
 
-Goal: `<video>` plays on any website, mainly YouTube's watch page (`/watch?v=…`): picture, sound, the site's own controls (play/pause, seek, volume, fullscreen) and its events. Builds on the `phase8` branch, which is what makes YouTube's app boot at all.
+Goal: `<video>` plays on any website, mainly YouTube's watch page (`/watch?v=…`): picture, sound, the site's own controls (play/pause, seek, volume, fullscreen) and its events. Built on branch `claude/phase9-464684` (cut from `phase8`, which is what makes YouTube's app boot at all). HANDOFF §6f has the architecture and what was built.
 
-Expected pieces (to be confirmed by the Phase 9 gap analysis):
-- **Media element:** `HTMLMediaElement`/`HTMLVideoElement`, with the spec's states (`readyState`, `networkState`), events (`loadedmetadata`, `canplay`, `play`, `playing`, `timeupdate`, `ended`, …), `currentTime`, `duration`, `paused`, `volume`, `playbackRate`, `buffered` and `canPlayType`.
-- **Media Source Extensions:** `MediaSource`, `SourceBuffer` and `isTypeSupported`. YouTube feeds video and audio through MSE as fragmented MP4 or WebM segments rather than one `src` file.
-- **Demux and decode:** MP4/fMP4 and WebM containers, with H.264, VP9 or AV1 video and AAC or Opus audio, decoded outside the sandboxed renderer or through a narrow, checked channel.
-- **Presentation:** video frames uploaded as GPU textures and composited at the element's box, plus audio output kept in A/V sync.
-- **Protections:** EME/DRM (Widevine) is out of scope, because it isn't open. Only content that plays without DRM is the target.
+**How the gaps were found.** `oxide --dump https://www.youtube.com/watch?v=jNQXAC9IVRw --js --net --settle 30000 --timeout 300` with `OXIDE_LOG=info,js=debug`. The first run showed the player's error text ("Your browser can't play this video") and its QoE report (`error=…html5.missingapi::…nocodecs.1`). A second run used a temporary logging `MediaSource` stub in the prelude (never committed) that answered `isTypeSupported` for H.264 and AAC in MP4: it printed every capability probe, every `addSourceBuffer` and every `appendBuffer` size, and `--net` showed the media requests. A small Media Foundation probe (`MFTEnumEx` per codec) listed the OS decoders on the dev machine.
+
+### Gap analysis, in the order things block
+
+| # | Symptom | Cause | Status |
+|---|---|---|---|
+| 1 | YouTube's player shows "Your browser can't play this video" 28 ms after it starts | No `MediaSource`; `canPlayType` answers `""` for everything (`html5.missingapi`, `nocodecs`) | open |
+| 2 | With a stub MSE, the player probes ~40 types and picks `video/mp4; codecs="avc1.4D400C"` + `audio/mp4; codecs="mp4a.40.2"` when only those answer yes; it also asks about `vp09`, `av01` and `opus` | `isTypeSupported` must answer for what Oxide can really demux and decode, including YouTube's extra parameters (`width`, `height`, `framerate`, `bitrate`, `channels`, `eotf`); nonsense values like `width=99999` or `eotf=catavision` must answer no | open |
+| 3 | Media requests work: SABR `POST …googlevideo.com/videoplayback?…sabr=1` answers 200 (UMP framing, parsed by the player in JS); the player appends a 739-byte video and a 632-byte audio init segment, then ~100–160 KB media segments | Nothing: the network path already works through `fetch` | ✅ (found working) |
+| 4 | After three media segments the player stops fetching and calls `endOfStream()` every second | `SourceBuffer.buffered` stays empty and `currentTime` never moves, so the player sees nothing buffered and nothing playing | open: real SourceBuffers (fMP4 demux into per-track sample queues, buffered ranges, `remove`, `timestampOffset`, append windows) |
+| 5 | Nothing could be shown even with samples | No decoders. Media Foundation on Windows 11 has software MFTs for H.264, HEVC, VP9, AV1, AAC, Opus and MP3 on the dev machine (VP9/AV1/HEVC come from Store extensions, so presence varies) | open: H.264 and AAC first (always present outside N editions) |
+| 6 | No picture | `<video>` is a plain 300×150 replaced box, never painted by node | open: frames uploaded as a texture keyed by the element (stable id, re-uploaded in place) and drawn with `object-fit: contain` |
+| 7 | No sound | No audio output in the browser process | open: WASAPI shared-mode output in the browser process; the audio clock drives A/V sync |
+| 8 | Player UI doesn't advance | No media events (`loadedmetadata`, `canplay`, `playing`, `timeupdate`, `waiting`, `seeking`/`seeked`, `ended`, `volumechange`, `ratechange`) and no real `currentTime`/`readyState`/`paused` | open |
+| 9 | Fullscreen button does nothing | `requestFullscreen`, `document.fullscreenElement`, `fullscreenchange` and `:fullscreen` aren't implemented (only a no-op `exitFullscreen`) | open: page fullscreen plus window fullscreen without the browser chrome |
+| 10 | Plain `<video src=…mp4>` pages | No progressive loading: media bytes need range requests through the broker, outside `fetch` | open |
+| 11 | Plain `<video src=…webm>` pages | No WebM (Matroska) demuxer; VP9/Opus decode depends on the OS having those MFTs | open (after MP4) |
+
+Out of scope: EME/DRM (Widevine). Only content that plays without DRM is the target, and nothing here special-cases a hostname.
 
 ## Phase 10 — Fast page loads, and what Phase 8 left
 
