@@ -99,7 +99,7 @@ h3-quinn = "0.0.12"
 url = { version = "2.5", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }   # IPC wire format (renderer <-> browser)
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
 # Media Foundation decoders and WASAPI audio output (Phase 9; Microsoft's bindings, MIT OR Apache-2.0, MSRV 1.82).
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Threading", "Win32_Security"] }
 cookie = "0.18"

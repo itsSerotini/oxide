@@ -84,6 +84,7 @@ impl oxide_media::engine::Output for MediaOut {
 
 /// Runs the page until `rx` closes (the browser dropped it or navigated away).
 pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
+    crate::sampler::start_if_requested();
     let start = Instant::now();
     let mut rt = Runtime::new((*init.document).clone(), init.url.clone(), init.viewport);
     rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));

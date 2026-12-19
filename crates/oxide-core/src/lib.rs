@@ -15,6 +15,7 @@ pub mod media;
 pub mod page;
 pub mod profile;
 pub mod renderer;
+pub mod sampler;
 pub mod sandbox;
 pub mod script;
 pub mod session;
