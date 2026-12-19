@@ -81,6 +81,11 @@ struct WindowState {
     /// The page the user last asked to copy or cut in, and when: a page's clipboard
     /// write is only honoured right after one.
     copy_request: Option<(TabId, Instant)>,
+    /// When the user last pressed a mouse button or key in a page: pages may only go
+    /// fullscreen right after.
+    page_input_at: Option<Instant>,
+    /// The tab whose element is shown fullscreen (the window is in zen mode for it).
+    page_fullscreen: Option<TabId>,
     /// The pointer position last sent to a page.
     page_pointer: Option<(TabId, f32, f32)>,
     /// Whether the input method is on (a page's text field has focus), and where its
@@ -181,6 +186,8 @@ impl App {
             page_hover: None,
             page_focus: None,
             copy_request: None,
+            page_input_at: None,
+            page_fullscreen: None,
             page_pointer: None,
             ime: None,
             profile,
@@ -197,7 +204,7 @@ impl App {
 }
 
 impl ApplicationHandler<Wake> for App {
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: Wake) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: Wake) {
         let Some(w) = self.win.as_mut() else { return };
         let mut changed = false;
         // Layouts finished off-thread: paint them.
@@ -224,6 +231,27 @@ impl ApplicationHandler<Wake> for App {
                     w.shell.apply(Action::OpenSelect { tab, node }, Instant::now());
                     changed = true;
                 }
+                continue;
+            }
+            // An element asks for fullscreen: granted to the active tab right after the user
+            // interacted with it; otherwise (and for frames) the page hears it was refused.
+            if let LoadEvent::Fullscreen { tab, nav, on } = ev {
+                let current = w.shell.browser.active_tab().is_some_and(|t| t.id == tab && t.nav == nav);
+                let gesture = w.page_input_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+                if on && current && gesture {
+                    w.page_fullscreen = Some(tab);
+                    if !w.shell.zen {
+                        w.apply(Action::Run(Command::ToggleZen), event_loop);
+                    }
+                } else if on {
+                    w.loader.send(tab, oxide_core::script::HostMsg::FullscreenExited);
+                } else if w.page_fullscreen == Some(tab) {
+                    w.page_fullscreen = None;
+                    if w.shell.zen {
+                        w.apply(Action::Run(Command::ToggleZen), event_loop);
+                    }
+                }
+                changed = true;
                 continue;
             }
             // A copy or cut in the page: onto the clipboard if the user just asked for one.
@@ -356,6 +384,12 @@ impl ApplicationHandler<Wake> for App {
 
 impl WindowState {
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        // The user left zen mode (Esc, F11): the page's fullscreen element is done.
+        if !self.shell.zen
+            && let Some(tab) = self.page_fullscreen.take()
+        {
+            self.loader.send(tab, oxide_core::script::HostMsg::FullscreenExited);
+        }
         let now = Instant::now();
         let busy = self.shell.browser.tick(now);
         let theme = self.shell.theme();
@@ -515,6 +549,7 @@ impl WindowState {
                 }
                 PageEvent::Down(n) => {
                     pressed_page = Some(tab);
+                    self.page_input_at = Some(Instant::now());
                     self.loader.send(tab, HostMsg::PointerDown(n, 0));
                 }
                 PageEvent::Up(n) => {
@@ -557,6 +592,9 @@ impl WindowState {
         let Some(tab) = self.key_target() else { return false };
         if self.shell.palette.open || self.ui_state.focus.is_some() {
             return false;
+        }
+        if down {
+            self.page_input_at = Some(Instant::now());
         }
         let key = oxide_core::script::KeyInput {
             key: match (&event.logical_key, event.text.as_deref()) {

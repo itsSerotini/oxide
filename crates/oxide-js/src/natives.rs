@@ -95,6 +95,10 @@ pub enum HostRequest {
     },
     /// A media element, MediaSource or SourceBuffer call for the renderer's media engine.
     Media(oxide_media::engine::Command),
+    /// The page wants this element shown fullscreen (`None`: it left fullscreen). The
+    /// browser decides (it needs a recent user gesture) and answers a refusal with
+    /// [`crate::Runtime::fullscreen_exited`].
+    Fullscreen(Option<NodeId>),
 }
 
 /// A WebSocket message.
@@ -1446,6 +1450,7 @@ pub(crate) fn register(ctx: &mut Context) -> JsResult<()> {
         ("mediaCanPlay", media_can_play, 1),
         ("mediaTypeSupported", media_type_supported, 1),
         ("mediaCmd", media_cmd, 5),
+        ("setFullscreen", set_fullscreen, 2),
         ("qsa", qsa, 3),
         ("matches", matches, 2),
         ("byId", by_id, 1),
@@ -1700,5 +1705,22 @@ fn media_cmd(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue>
         _ => return Ok(JsValue::undefined()),
     };
     with(|st| st.requests.push(HostRequest::Media(cmd)));
+    Ok(JsValue::undefined())
+}
+
+/// `setFullscreen(id, request)`: the element matching `:fullscreen` (-1: none); with
+/// `request`, the browser is asked to show it so.
+fn set_fullscreen(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(a, 0);
+    let request = a.get(1).is_some_and(JsValue::to_boolean);
+    with(|st| {
+        if st.estate.fullscreen != id {
+            st.estate.fullscreen = id;
+            st.interaction_dirty = true;
+        }
+        if request {
+            st.requests.push(HostRequest::Fullscreen(id));
+        }
+    });
     Ok(JsValue::undefined())
 }

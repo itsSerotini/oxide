@@ -750,6 +750,14 @@ impl Broker {
                     (self.wake)();
                 }
             }
+            FromPage::Fullscreen(node) => {
+                // Untrusted: only an element of this page.
+                let ok = node.is_none_or(|n| self.page.document.get_element(n).is_some());
+                if ok {
+                    let _ = self.events.send(LoadEvent::Fullscreen { tab: self.tab, nav: self.nav, on: node.is_some() });
+                    (self.wake)();
+                }
+            }
             FromPage::MediaSink { player, cmd } => {
                 // Untrusted: a sink only opens for a <video> or <audio> of this page.
                 let doc = self.page.document.clone();

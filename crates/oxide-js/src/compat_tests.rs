@@ -685,3 +685,33 @@ fn pointer_pos_fires_mousemove_and_sets_click_coordinates() {
         "pointermove:110:35:110:35:100:15:110|mousemove:110:35:110:35:100:15:110|pointermove:125:35:125:35:115:15:15|mousemove:125:35:125:35:115:15:15|mousedown:125:35:125:35:115:15:15|click:125:35:125:35:115:15:15"
     );
 }
+
+#[test]
+fn fullscreen_api_and_its_events() {
+    // YouTube's fullscreen button calls requestFullscreen on its player and restyles from
+    // `fullscreenchange` and `document.fullscreenElement`.
+    let mut r = rt("<body><div id=p><video id=v></video></div></body>");
+    run(
+        &mut r,
+        r#"
+        window.log = [];
+        document.addEventListener('fullscreenchange', (e) => log.push('change:' + e.target.id + ':' + (document.fullscreenElement && document.fullscreenElement.id)));
+        document.getElementById('p').requestFullscreen().then(() => log.push('granted'));
+        "#,
+    );
+    let p = find_id(&r, "p");
+    assert_eq!(r.element_state().fullscreen, Some(p));
+    assert!(r.take_requests().contains(&crate::HostRequest::Fullscreen(Some(p))));
+    assert_eq!(
+        r.eval("log.join() + ':' + document.fullscreenEnabled + ':' + document.webkitIsFullScreen").unwrap(),
+        "change:p:p,granted:true:true"
+    );
+    // The browser left fullscreen (Esc): the page hears it, without asking again.
+    r.fullscreen_exited();
+    assert_eq!(r.element_state().fullscreen, None);
+    assert!(!r.take_requests().iter().any(|q| matches!(q, crate::HostRequest::Fullscreen(_))));
+    assert_eq!(r.eval("log.at(-1) + ':' + document.fullscreenElement").unwrap(), "change:p:null:null");
+    run(&mut r, "document.exitFullscreen().catch((e) => log.push(e.name));");
+    r.run_timers(std::time::Instant::now());
+    assert_eq!(r.eval("log.at(-1)").unwrap(), "TypeError");
+}

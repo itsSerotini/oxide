@@ -236,7 +236,8 @@ impl FrameTree {
             | LoadEvent::Hung { tab, nav, .. }
             | LoadEvent::PostMessage { tab, nav, .. }
             | LoadEvent::Copy { tab, nav, .. }
-            | LoadEvent::OpenSelect { tab, nav, .. } => (*tab, *nav),
+            | LoadEvent::OpenSelect { tab, nav, .. }
+            | LoadEvent::Fullscreen { tab, nav, .. } => (*tab, *nav),
         };
         if !is_frame(tab) {
             return Some(ev);
@@ -286,9 +287,12 @@ impl FrameTree {
                 None
             }
             // The UI scrolls frames like tabs; messages are routed with the tab's.
-            e @ (LoadEvent::ScrollTo { .. } | LoadEvent::PostMessage { .. } | LoadEvent::Copy { .. } | LoadEvent::OpenSelect { .. }) => {
-                Some(e)
-            }
+            // Fullscreen requests from frames are refused by the UI (no frame fullscreen yet).
+            e @ (LoadEvent::ScrollTo { .. }
+            | LoadEvent::PostMessage { .. }
+            | LoadEvent::Copy { .. }
+            | LoadEvent::OpenSelect { .. }
+            | LoadEvent::Fullscreen { .. }) => Some(e),
             LoadEvent::Progress { .. } | LoadEvent::ImagesUpdated { .. } | LoadEvent::Unresponsive { .. } => None,
         }
     }

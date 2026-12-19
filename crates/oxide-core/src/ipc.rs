@@ -117,6 +117,9 @@ pub enum HostMsg {
         time: i64,
         playing: bool,
     },
+    /// The page's fullscreen element is no longer shown fullscreen (the user left, or the
+    /// browser refused the request).
+    FullscreenExited,
 }
 
 /// What a renderer starts with: the parsed page and its scripts.
@@ -239,6 +242,9 @@ pub enum FromPage {
         code: Option<u16>,
         reason: String,
     },
+    /// Show this element fullscreen (`None`: leave fullscreen). Untrusted: the browser
+    /// checks the node and requires a recent user gesture.
+    Fullscreen(Option<NodeId>),
     /// What the browser's sink for media element `player` must do.
     MediaSink {
         player: u32,

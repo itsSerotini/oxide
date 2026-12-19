@@ -232,6 +232,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         // Answered in `run_page`, which owns the link.
         HostMsg::Layout { boxes, width, height } => rt.set_layout(boxes, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
+        HostMsg::FullscreenExited => rt.fullscreen_exited(),
         HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } => {}
     }
 }
@@ -270,6 +271,7 @@ fn service(rt: &mut Runtime, link: &dyn Link, media: &mut Engine) {
             HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
             HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
             HostRequest::Media(_) => continue,
+            HostRequest::Fullscreen(node) => FromPage::Fullscreen(node),
         });
     }
 }

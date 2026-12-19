@@ -75,6 +75,13 @@ pub enum LoadEvent {
         nav: u64,
         by_user: bool,
     },
+    /// The page wants an element shown fullscreen (`on`), or left fullscreen. The UI only
+    /// enters it right after the user interacted with that page.
+    Fullscreen {
+        tab: TabId,
+        nav: u64,
+        on: bool,
+    },
     /// The page wants `text` on the clipboard (the user copied or cut). The UI only
     /// honours it right after the user asked to copy in that page.
     Copy {

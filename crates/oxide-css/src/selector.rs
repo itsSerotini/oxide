@@ -69,6 +69,8 @@ pub enum Pseudo {
     ReadWrite,
     /// `:host` / `:host(sel)`: a shadow host, from its shadow tree's styles.
     Host(Option<Vec<Selector>>),
+    /// `:fullscreen`: the page's fullscreen element (element state).
+    Fullscreen,
     /// Recognised but unsupported (`:visited`, `:has()`…): never matches.
     Never,
 }
@@ -381,10 +383,11 @@ fn parse_pseudo_class(name: &str) -> Option<Pseudo> {
         "read-only" => Pseudo::ReadOnly,
         "read-write" => Pseudo::ReadWrite,
         "host" => Pseudo::Host(None),
+        "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
         // Valid but not tracked: never match.
         "visited" | "target" | "target-within" | "checked-within" | "invalid" | "valid" | "placeholder-shown" | "default"
-        | "indeterminate" | "defined" | "fullscreen" | "modal" | "open" | "popover-open" | "autofill" | "user-invalid" | "user-valid"
-        | "in-range" | "out-of-range" | "playing" | "paused" | "scope" => Pseudo::Never,
+        | "indeterminate" | "defined" | "modal" | "open" | "popover-open" | "autofill" | "user-invalid" | "user-valid" | "in-range"
+        | "out-of-range" | "playing" | "paused" | "scope" => Pseudo::Never,
         _ => return None,
     })
 }
@@ -483,10 +486,12 @@ pub struct ElementState {
     pub focus: Option<NodeId>,
     /// Whether the focus should be visibly indicated (keyboard focus or a text field).
     pub focus_visible: bool,
+    /// The element shown fullscreen (`requestFullscreen`), matching `:fullscreen`.
+    pub fullscreen: Option<NodeId>,
 }
 
 impl ElementState {
-    pub const NONE: ElementState = ElementState { hover: None, active: None, focus: None, focus_visible: false };
+    pub const NONE: ElementState = ElementState { hover: None, active: None, focus: None, focus_visible: false, fullscreen: None };
 
     /// The elements whose state differs between `self` and `other`: the parts of the
     /// hover/active/focus ancestor chains below their common ancestors.
@@ -507,6 +512,9 @@ impl ElementState {
         chain_diff(self.focus, other.focus);
         if self.focus_visible != other.focus_visible {
             out.extend(self.focus.into_iter().chain(other.focus));
+        }
+        if self.fullscreen != other.fullscreen {
+            out.extend(self.fullscreen.into_iter().chain(other.fullscreen));
         }
         out.retain(|&n| doc.element(n).is_some());
         out.sort();
@@ -646,7 +654,7 @@ fn compound_matches(c: &Compound, doc: &Document, state: &ElementState, el: Node
 
 fn pseudo_is_dynamic(p: &Pseudo) -> bool {
     match p {
-        Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => true,
+        Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin | Pseudo::Fullscreen => true,
         Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(Selector::is_state_dependent),
         _ => false,
     }
@@ -691,6 +699,7 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
         Pseudo::Focus => state.focus == Some(el),
         Pseudo::FocusVisible => state.focus == Some(el) && (state.focus_visible || is_text_field(e)),
         Pseudo::FocusWithin => state.focus.is_some_and(|f| doc.is_host_including_ancestor(el, f)),
+        Pseudo::Fullscreen => state.fullscreen == Some(el),
         Pseudo::Host(arg) => doc.shadow_root(el).is_some() && arg.as_ref().is_none_or(|l| l.iter().any(|s| s.matches_in(doc, state, el))),
         Pseudo::Required => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_some(),
         Pseudo::Optional => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_none(),

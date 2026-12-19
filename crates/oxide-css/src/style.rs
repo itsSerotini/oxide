@@ -1539,6 +1539,8 @@ summary { display: list-item; list-style-type: disclosure-closed; }
 details[open] > summary { list-style-type: disclosure-open; }
 :focus-visible { outline: auto 2px #D96B43; outline-offset: 1px; }
 input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offset: 0; }
+:fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; z-index: 2147483647 !important; object-fit: contain; transform: none !important; }
+video:fullscreen { background: black; }
 a:any-link, summary, label[for] { cursor: pointer; }
 input, textarea { cursor: text; }
 button, select, input[type=submit i], input[type=button i], input[type=reset i], input[type=checkbox i], input[type=radio i], input[type=image i], input[type=file i] { cursor: default; }

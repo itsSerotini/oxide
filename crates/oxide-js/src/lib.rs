@@ -347,8 +347,11 @@ impl Runtime {
         self.drive_modules();
     }
 
-    /// What became of an image (see [`HostRequest::LoadImage`]): its intrinsic size, or
-    /// `None` if it failed. The `<img>`s showing it get `load` or `error`.
+    /// The browser left (or refused) fullscreen: the page's fullscreen element is reset.
+    pub fn fullscreen_exited(&mut self) {
+        self.call_global("__oxide_fullscreenExited", &[]);
+    }
+
     /// What this renderer can decode (answers `canPlayType` and `isTypeSupported`).
     pub fn set_media_caps(&mut self, caps: oxide_media::Caps) {
         natives::with(|st| st.media_caps = caps);
@@ -360,6 +363,8 @@ impl Runtime {
         self.call_global("__oxide_mediaEvent", &[JsValue::from(JsString::from(json.as_str()))]);
     }
 
+    /// What became of an image (see [`HostRequest::LoadImage`]): its intrinsic size, or
+    /// `None` if it failed. The `<img>`s showing it get `load` or `error`.
     pub fn image_loaded(&mut self, url: &str, size: Option<(f32, f32)>) {
         let (w, h) = size.unwrap_or((0.0, 0.0));
         self.call_global(

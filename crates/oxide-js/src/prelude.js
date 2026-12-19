@@ -1828,7 +1828,6 @@
     open() { return this; } close() {}
     execCommand() { return false; }
     elementFromPoint() { return null; }
-    exitFullscreen() { return Promise.resolve(); }
   }
 
   for (const [C, names] of [[DocumentFragment, ['children', 'childElementCount', 'firstElementChild', 'lastElementChild', 'append', 'prepend',
@@ -4290,4 +4289,39 @@
     for (let i = 0; i + 1 < headers.length; i += 2) h.push([headers[i], headers[i + 1]]);
     p.resolve(new Response(body, { status, statusText, url, headers: h }));
   };
+  // ---------------------------------------------------------------- fullscreen
+  // One fullscreen element per page (no nesting). The browser shows it over the whole
+  // window, only right after a user gesture; a refusal or the user leaving (Esc, F11)
+  // comes back as `__oxide_fullscreenExited`.
+  let fullscreenEl = null;
+  function setFullscreen(el, request) {
+    const old = fullscreenEl;
+    if (old === el) return;
+    fullscreenEl = el;
+    O.setFullscreen(el ? el.__id : -1, request);
+    const target = el && el.isConnected ? el : old && old.isConnected ? old : document;
+    for (const type of ['fullscreenchange', 'webkitfullscreenchange']) dispatch(target, trusted(new Event(type, { bubbles: true, composed: true })));
+  }
+  function requestFullscreen() {
+    if (!this.isConnected) return Promise.reject(new TypeError('The element is not connected.'));
+    setFullscreen(this, true);
+    return Promise.resolve();
+  }
+  function exitFullscreen() {
+    if (!fullscreenEl) return Promise.reject(new TypeError('Not in fullscreen mode.'));
+    setFullscreen(null, true);
+    return Promise.resolve();
+  }
+  Object.assign(Element.prototype, { requestFullscreen, webkitRequestFullscreen: requestFullscreen, webkitRequestFullScreen: requestFullscreen });
+  Object.assign(Document.prototype, { exitFullscreen, webkitExitFullscreen: exitFullscreen, webkitCancelFullScreen: exitFullscreen });
+  Object.defineProperties(Document.prototype, {
+    fullscreenElement: accessor(function () { return this === document ? fullscreenEl : null; }),
+    webkitFullscreenElement: accessor(function () { return this === document ? fullscreenEl : null; }),
+    webkitCurrentFullScreenElement: accessor(function () { return this === document ? fullscreenEl : null; }),
+    fullscreen: accessor(function () { return this === document && !!fullscreenEl; }),
+    webkitIsFullScreen: accessor(function () { return this === document && !!fullscreenEl; }),
+    fullscreenEnabled: accessor(() => true),
+    webkitFullscreenEnabled: accessor(() => true),
+  });
+  global.__oxide_fullscreenExited = () => setFullscreen(null, false);
 })(globalThis);
