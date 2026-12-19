@@ -258,6 +258,8 @@ fn load_with_scripts(
 
 /// Fetches, parses and styles a page without opening a window.
 fn dump(input: &str, opts: &DumpOptions) -> anyhow::Result<()> {
+    // Headless: media plays silently (its clock runs on wall time).
+    oxide_core::media::AUDIO_OUTPUT.store(false, std::sync::atomic::Ordering::Relaxed);
     let (width, lines, js, click) = (opts.width, opts.lines, opts.js, opts.click.as_deref());
     let url = url::Url::parse(&oxide_core::resolve_input(input))?;
     let media = oxide_css::media::MediaContext { width, height: opts.height.unwrap_or(width * 0.625), ..Default::default() };

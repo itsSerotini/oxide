@@ -2,6 +2,7 @@
 //! demuxing, MSE track buffers, OS decoders and colour conversion. Container parsing and
 //! decoding run in the sandboxed renderer; HANDOFF §6f has the architecture.
 
+pub mod audio;
 pub mod buffer;
 mod bytes;
 pub mod decode;

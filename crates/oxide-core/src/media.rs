@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use oxide_html::NodeId;
@@ -24,6 +25,9 @@ const MAX_QUEUED_FRAMES: usize = 90;
 const MAX_SIDE: u32 = 4096;
 /// How often the renderer hears the clock while it runs.
 const CLOCK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Whether media plays sound in this process (`oxide --dump` turns it off).
+pub static AUDIO_OUTPUT: AtomicBool = AtomicBool::new(true);
 
 /// A media clock: a position that advances with wall time × rate while running.
 #[derive(Debug, Clone)]
@@ -52,12 +56,6 @@ impl Clock {
             None => t,
         }
     }
-
-    /// Changes something that affects the rate of advance: rebase first.
-    fn rebase(&mut self, at: Instant) {
-        self.base = self.now(at);
-        self.since = at;
-    }
 }
 
 struct Sink {
@@ -72,6 +70,11 @@ struct Sink {
     /// The size of the pictures last received.
     size: (u32, u32),
     volume: f32,
+    /// The sound device stream, opened with the first audio; while it plays at rate 1 its
+    /// position is the clock.
+    audio: Option<oxide_media::audio::AudioOut>,
+    /// Opening a stream failed: don't retry for this element.
+    audio_failed: bool,
     /// When the renderer last heard the clock, and what it heard.
     reported: Option<(Instant, Micros, bool)>,
 }
@@ -109,6 +112,8 @@ impl MediaHub {
                         version: 0,
                         size: (0, 0),
                         volume: 1.0,
+                        audio: None,
+                        audio_failed: false,
                         reported: None,
                     },
                 );
@@ -120,6 +125,8 @@ impl MediaHub {
             return;
         }
         let Some(s) = sinks.get_mut(&player) else { return };
+        // Changes to how the clock advances start from where it is now.
+        s.sync(now);
         match cmd {
             SinkCmd::Open { .. } | SinkCmd::Close => {}
             SinkCmd::Start { epoch, time, has_audio: _ } => {
@@ -129,28 +136,41 @@ impl MediaHub {
                 s.clock.since = now;
                 s.clock.end = None;
                 s.reported = None;
+                if let Some(a) = &s.audio {
+                    a.flush();
+                }
             }
-            SinkCmd::Play => {
-                s.clock.rebase(now);
-                s.clock.playing = true;
-            }
+            SinkCmd::Play => s.clock.playing = true,
             SinkCmd::Pause => {
-                s.clock.rebase(now);
                 s.clock.playing = false;
                 s.reported = None;
             }
             SinkCmd::Stall(on) => {
-                s.clock.rebase(now);
                 s.clock.stalled = on;
                 s.reported = None;
             }
             SinkCmd::Rate(r) if r.is_finite() && r > 0.0 => {
-                s.clock.rebase(now);
-                s.clock.rate = r.clamp(0.0625, 16.0);
+                let r = r.clamp(0.0625, 16.0);
+                if (r == 1.0) != (s.clock.rate == 1.0)
+                    && let Some(a) = &s.audio
+                {
+                    // Sound only plays at the normal rate (no time stretching yet): other
+                    // rates run on the wall clock, muted; the queue restarts either way.
+                    a.flush();
+                }
+                s.clock.rate = r;
             }
             SinkCmd::Rate(_) => {}
-            SinkCmd::Volume(v) => s.volume = v.clamp(0.0, 1.0),
+            SinkCmd::Volume(v) => {
+                s.volume = v.clamp(0.0, 1.0);
+                if let Some(a) = &s.audio {
+                    a.set_volume(s.volume);
+                }
+            }
             SinkCmd::End(e) => s.clock.end = Some(e),
+        }
+        if let Some(a) = &s.audio {
+            a.set_playing(s.clock.running());
         }
     }
 
@@ -183,15 +203,49 @@ impl MediaHub {
         changed
     }
 
-    /// Decoded audio for `player` (played from the next commit on; dropped for now).
-    pub fn audio(&self, _player: u32, _epoch: u32, _chunk: AudioChunk) {}
+    /// Decoded audio for `player`: queued on its sound stream (opened on first use).
+    pub fn audio(&self, player: u32, epoch: u32, chunk: AudioChunk) {
+        let ch = chunk.channels as usize;
+        let ok = (1..=8).contains(&ch)
+            && (8000..=192_000).contains(&chunk.rate)
+            && chunk.samples.len().is_multiple_of(ch)
+            && chunk.samples.len() <= chunk.rate as usize * ch * 2;
+        if !ok || !AUDIO_OUTPUT.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut sinks = self.sinks.lock();
+        let Some(s) = sinks.get_mut(&player) else { return };
+        if s.epoch != epoch || s.clock.rate != 1.0 || s.audio_failed {
+            return;
+        }
+        let format = (chunk.rate, chunk.channels);
+        if s.audio.as_ref().is_none_or(|a| a.format() != format || a.failed()) {
+            s.audio = None;
+            match oxide_media::audio::AudioOut::new(chunk.rate, chunk.channels) {
+                Ok(a) => {
+                    tracing::info!(player, rate = chunk.rate, channels = chunk.channels, "sound stream opened");
+                    a.set_volume(s.volume);
+                    a.set_playing(s.clock.running());
+                    s.audio = Some(a);
+                }
+                Err(e) => {
+                    tracing::warn!("no sound: {e}");
+                    s.audio_failed = true;
+                    return;
+                }
+            }
+        }
+        if let Some(a) = &s.audio {
+            a.push(chunk.pts, &chunk.samples);
+        }
+    }
 
     /// The picture element `node` shows now, converting the newest due frame if it changed.
     pub fn frame_for(&self, node: NodeId) -> Option<Arc<DecodedImage>> {
         let now = Instant::now();
         let mut sinks = self.sinks.lock();
         let s = sinks.values_mut().find(|s| s.node == node)?;
-        let t = s.clock.now(now);
+        let t = s.time(now);
         // The newest picture that is due; keep the first one even before it is due, so a
         // paused element shows its first frame.
         let mut pick = None;
@@ -243,7 +297,7 @@ impl MediaHub {
         let now = Instant::now();
         let mut out = Vec::new();
         for (&p, s) in self.sinks.lock().iter_mut() {
-            let t = s.clock.now(now);
+            let t = s.time(now);
             let running = s.clock.running() && s.clock.end.is_none_or(|e| t < e);
             let due = match s.reported {
                 None => true,
@@ -259,6 +313,28 @@ impl MediaHub {
 }
 
 impl Sink {
+    /// The element's media time: the sound device's position while it plays at the
+    /// normal rate, else the wall clock.
+    fn time(&self, at: Instant) -> Micros {
+        if let Some(a) = &self.audio
+            && self.clock.rate == 1.0
+            && !a.failed()
+            && let Some(p) = a.position()
+        {
+            return match self.clock.end {
+                Some(e) => p.min(e.max(self.clock.base)),
+                None => p,
+            };
+        }
+        self.clock.now(at)
+    }
+
+    /// Rebases the wall clock on the current time (before its rate or state changes).
+    fn sync(&mut self, at: Instant) {
+        self.clock.base = self.time(at);
+        self.clock.since = at;
+    }
+
     /// Where a picture with timestamp `at` goes in the queue (kept in presentation order).
     fn queue_pos(&self, at: Micros) -> usize {
         self.frames.partition_point(|f| f.pts <= at)
