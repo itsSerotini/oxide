@@ -20,10 +20,12 @@ pub enum WindowAction {
 }
 
 /// Pointer activity over a page, with the element under the pointer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PageEvent {
     /// Reported every frame the pointer is over the page.
     Hover(Option<oxide_html::NodeId>),
+    /// Where the pointer is over the page (viewport CSS px), every frame it is there.
+    Pointer(f32, f32),
     /// Primary button pressed / released over the page.
     Down(Option<oxide_html::NodeId>),
     Up(Option<oxide_html::NodeId>),

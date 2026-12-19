@@ -550,6 +550,9 @@ pub fn paint(
         .mouse
         .filter(|m| frame.contains(*m) && resp.hovered)
         .map(|m| list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, element_scroll));
+    if let Some(m) = ui.input.mouse.filter(|m| frame.contains(*m) && resp.hovered) {
+        actions.push(Action::PageInput { tab, event: PageEvent::Pointer(m.x - frame.x, m.y - frame.y) });
+    }
     if let Some(node) = pointer {
         actions.push(Action::PageInput { tab, event: PageEvent::Hover(node) });
         if resp.press_started {

@@ -134,6 +134,13 @@ impl Runtime {
         self.call_value("__oxide_hover", &[id(old), id(node)]);
     }
 
+    /// The pointer moved to `(x, y)` (viewport CSS px): `pointermove` and `mousemove` at the
+    /// element under it, and the position mouse events report from now on.
+    pub fn pointer_pos(&mut self, x: f32, y: f32) {
+        let hover = with(|st| st.estate.hover);
+        self.call_value("__oxide_mousemove", &[id(hover), JsValue::from(x as f64), JsValue::from(y as f64)]);
+    }
+
     /// A button was pressed over `node`. The primary button sets `:active` and moves
     /// focus to the nearest focusable ancestor (or clears it) unless `mousedown` is
     /// cancelled.

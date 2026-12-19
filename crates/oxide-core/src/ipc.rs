@@ -25,6 +25,8 @@ use crate::page::PageScript;
 pub enum HostMsg {
     /// The pointer is over this element (`None`: outside the page).
     PointerMove(Option<NodeId>),
+    /// The pointer moved over the page, to this viewport position (CSS px).
+    PointerPos(f32, f32),
     /// A button press / release over an element (button 0 is primary).
     PointerDown(Option<NodeId>, u16),
     PointerUp(Option<NodeId>, u16),

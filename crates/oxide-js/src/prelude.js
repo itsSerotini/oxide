@@ -92,6 +92,7 @@
       for (const k of ['ctrlKey', 'shiftKey', 'altKey', 'metaKey']) this[k] = !!i[k];
       this.relatedTarget = i.relatedTarget || null;
       if (!i.which) this.which = this.button + 1;
+      Object.defineProperties(this, { x: { value: this.clientX, writable: true, configurable: true }, y: { value: this.clientY, writable: true, configurable: true } });
     }
     get x() { return this.clientX; }
     get y() { return this.clientY; }
@@ -4109,28 +4110,46 @@
       }
     }
   }
+  // Where the pointer is (viewport CSS px), from the browser, and how it last moved.
+  const pointerAt = { x: 0, y: 0, dx: 0, dy: 0, buttons: 0 };
+  function mouseInit(el, init) {
+    let ox = 0, oy = 0;
+    if (el && el.getBoundingClientRect) { const r = el.getBoundingClientRect(); ox = pointerAt.x - r.left; oy = pointerAt.y - r.top; }
+    const sx = global.scrollX || 0, sy = global.scrollY || 0;
+    return Object.assign({ clientX: pointerAt.x, clientY: pointerAt.y, pageX: pointerAt.x + sx, pageY: pointerAt.y + sy, screenX: pointerAt.x, screenY: pointerAt.y,
+      offsetX: ox, offsetY: oy, movementX: pointerAt.dx, movementY: pointerAt.dy, buttons: pointerAt.buttons }, init);
+  }
+  global.__oxide_mousemove = (id, x, y) => {
+    pointerAt.dx = x - pointerAt.x; pointerAt.dy = y - pointerAt.y;
+    pointerAt.x = x; pointerAt.y = y;
+    const el = id === null ? null : wrap(id);
+    if (!el) return;
+    dispatch(el, trusted(new PointerEvent('pointermove', mouseInit(el, { bubbles: true, cancelable: true, view: global, pointerType: 'mouse', isPrimary: true }))));
+    dispatch(el, trusted(new MouseEvent('mousemove', mouseInit(el, { bubbles: true, cancelable: true, view: global }))));
+  };
   global.__oxide_dispatchClick = (id) => {
     const el = wrap(id);
     if (!el) return;
     for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
-      const e = new MouseEvent(type, { bubbles: true, cancelable: true, view: global, button: 0 });
+      const e = new MouseEvent(type, mouseInit(el, { bubbles: true, cancelable: true, view: global, button: 0 }));
       e.isTrusted = true;
       dispatch(el, e);
     }
-    const ev = new MouseEvent('click', { bubbles: true, cancelable: true, view: global, button: 0, detail: 1 });
+    const ev = new MouseEvent('click', mouseInit(el, { bubbles: true, cancelable: true, view: global, button: 0, detail: 1 }));
     ev.isTrusted = true;
     dispatchActivation(el, ev);
   };
   function trusted(ev) { ev.isTrusted = true; return ev; }
   global.__oxide_click = (id) => {
     const el = wrap(id);
-    if (el) dispatchActivation(el, trusted(new MouseEvent('click', { bubbles: true, cancelable: true, view: global, button: 0, detail: 1 })));
+    if (el) dispatchActivation(el, trusted(new MouseEvent('click', mouseInit(el, { bubbles: true, cancelable: true, view: global, button: 0, detail: 1, buttons: 0 }))));
   };
   // `down` / `up` → whether the default action may proceed.
   global.__oxide_pointer = (kind, id, button) => {
     const el = wrap(id);
     if (!el) return true;
-    const init = { bubbles: true, cancelable: true, view: global, button, buttons: kind === 'down' ? 1 : 0 };
+    pointerAt.buttons = kind === 'down' ? 1 : 0;
+    const init = mouseInit(el, { bubbles: true, cancelable: true, view: global, button, pointerType: 'mouse', isPrimary: true });
     const a = dispatch(el, trusted(new PointerEvent('pointer' + kind, init)));
     const b = dispatch(el, trusted(new MouseEvent('mouse' + kind, init)));
     return a && b;
@@ -4141,12 +4160,12 @@
     const chain = (n) => { const out = []; for (let e = n; e && e.nodeType === 1; e = e.parentElement) out.push(e); return out; };
     const a = chain(from), b = chain(to);
     if (from) {
-      dispatch(from, trusted(new MouseEvent('mouseout', { bubbles: true, view: global, relatedTarget: to })));
+      dispatch(from, trusted(new MouseEvent('mouseout', mouseInit(from, { bubbles: true, view: global, relatedTarget: to }))));
       dispatch(from, trusted(new PointerEvent('pointerout', { bubbles: true, view: global, relatedTarget: to })));
       for (const e of a) if (!b.includes(e)) dispatch(e, trusted(new MouseEvent('mouseleave', { view: global, relatedTarget: to })));
     }
     if (to) {
-      dispatch(to, trusted(new MouseEvent('mouseover', { bubbles: true, view: global, relatedTarget: from })));
+      dispatch(to, trusted(new MouseEvent('mouseover', mouseInit(to, { bubbles: true, view: global, relatedTarget: from }))));
       dispatch(to, trusted(new PointerEvent('pointerover', { bubbles: true, view: global, relatedTarget: from })));
       for (const e of b.slice().reverse()) if (!a.includes(e)) dispatch(e, trusted(new MouseEvent('mouseenter', { view: global, relatedTarget: from })));
     }

@@ -195,6 +195,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
     };
     match msg {
         HostMsg::PointerMove(n) => rt.pointer_move(n),
+        HostMsg::PointerPos(x, y) => rt.pointer_pos(x, y),
         HostMsg::PointerDown(n, b) => rt.pointer_down(n, b),
         HostMsg::PointerUp(n, b) => rt.pointer_up(n, b),
         HostMsg::Click(node) => rt.click(node),

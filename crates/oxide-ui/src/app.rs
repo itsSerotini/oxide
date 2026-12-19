@@ -81,6 +81,8 @@ struct WindowState {
     /// The page the user last asked to copy or cut in, and when: a page's clipboard
     /// write is only honoured right after one.
     copy_request: Option<(TabId, Instant)>,
+    /// The pointer position last sent to a page.
+    page_pointer: Option<(TabId, f32, f32)>,
     /// Whether the input method is on (a page's text field has focus), and where its
     /// window was last placed (the caret, in logical px).
     ime: Option<(TabId, oxide_gfx::Rect)>,
@@ -179,6 +181,7 @@ impl App {
             page_hover: None,
             page_focus: None,
             copy_request: None,
+            page_pointer: None,
             ime: None,
             profile,
             viewports: Default::default(),
@@ -504,6 +507,12 @@ impl WindowState {
             let Action::PageInput { tab, event } = a else { continue };
             match event {
                 PageEvent::Hover(n) => hovered = Some((tab, n)),
+                PageEvent::Pointer(x, y) => {
+                    if self.page_pointer != Some((tab, x, y)) {
+                        self.page_pointer = Some((tab, x, y));
+                        self.loader.send(tab, HostMsg::PointerPos(x, y));
+                    }
+                }
                 PageEvent::Down(n) => {
                     pressed_page = Some(tab);
                     self.loader.send(tab, HostMsg::PointerDown(n, 0));

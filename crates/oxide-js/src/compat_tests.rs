@@ -658,3 +658,30 @@ fn readable_streams_and_response_bodies() {
     r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(5));
     assert_eq!(r.eval("out.join()").unwrap(), "locked:true,a,b,hi,true,TypeError,true,pqpq");
 }
+
+#[test]
+fn pointer_pos_fires_mousemove_and_sets_click_coordinates() {
+    // YouTube shows controls on mousemove and computes seek targets from click clientX.
+    let mut r = rt("<body><div id=bar></div></body>");
+    let bar = find_id(&r, "bar");
+    r.set_layout(vec![(bar, [10.0, 20.0, 200.0, 40.0])], (800.0, 600.0));
+    run(
+        &mut r,
+        r#"
+        window.log = [];
+        const bar = document.getElementById('bar');
+        for (const t of ['pointermove', 'mousemove', 'mousedown', 'click']) {
+            bar.addEventListener(t, (e) => log.push([t, e.clientX, e.clientY, e.x, e.y, e.offsetX, e.offsetY, e.movementX].join(':')));
+        }
+        "#,
+    );
+    r.pointer_move(Some(bar));
+    r.pointer_pos(110.0, 35.0);
+    r.pointer_pos(125.0, 35.0);
+    r.pointer_down(Some(bar), 0);
+    r.click(bar);
+    assert_eq!(
+        r.eval("log.join('|')").unwrap(),
+        "pointermove:110:35:110:35:100:15:110|mousemove:110:35:110:35:100:15:110|pointermove:125:35:125:35:115:15:15|mousemove:125:35:125:35:115:15:15|mousedown:125:35:125:35:115:15:15|click:125:35:125:35:115:15:15"
+    );
+}
