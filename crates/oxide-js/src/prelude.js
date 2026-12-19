@@ -2362,6 +2362,208 @@
     return { text: String(body), type: 'text/plain;charset=UTF-8' };
   }
 
+  // ---------------------------------------------------------------- streams
+  // ReadableStream with default readers (WHATWG Streams): enough for `response.body`
+  // readers and pages that build their own streams. Network bodies arrive as one chunk
+  // (the browser hands responses over whole).
+  function rsState(s) { return s._s; }
+  function rsClose(stream) {
+    const st = rsState(stream);
+    if (st.state !== 'readable') return;
+    st.state = 'closed';
+    const r = st.reader;
+    if (r) {
+      for (const p of r._reads.splice(0)) p.resolve({ value: undefined, done: true });
+      r._closed.resolve();
+    }
+  }
+  function rsError(stream, e) {
+    const st = rsState(stream);
+    if (st.state !== 'readable') return;
+    st.state = 'errored'; st.error = e; st.queue.length = 0;
+    const r = st.reader;
+    if (r) {
+      for (const p of r._reads.splice(0)) p.reject(e);
+      r._closed.reject(e);
+      r._closed.promise.catch(() => {});
+    }
+  }
+  function rsPull(stream) {
+    const st = rsState(stream);
+    if (!st.started || st.state !== 'readable' || st.closeRequested) return;
+    const wanted = (st.reader && st.reader._reads.length > 0) || st.controller.desiredSize > 0;
+    if (!wanted || !st.source.pull) return;
+    if (st.pulling) { st.pullAgain = true; return; }
+    st.pulling = true;
+    let p;
+    try { p = Promise.resolve(st.source.pull.call(st.source, st.controller)); } catch (e) { p = Promise.reject(e); }
+    p.then(() => { st.pulling = false; if (st.pullAgain) { st.pullAgain = false; rsPull(stream); } }, (e) => rsError(stream, e));
+  }
+  function rsCancel(stream, reason) {
+    const st = rsState(stream);
+    if (st.state === 'closed') return Promise.resolve();
+    if (st.state === 'errored') return Promise.reject(st.error);
+    st.queue.length = 0;
+    rsClose(stream);
+    try { return Promise.resolve(st.source.cancel ? st.source.cancel.call(st.source, reason) : undefined).then(() => undefined); } catch (e) { return Promise.reject(e); }
+  }
+  class ReadableStreamDefaultController {
+    constructor(stream, hwm) { Object.defineProperties(this, { _stream: { value: stream }, _hwm: { value: hwm } }); }
+    get desiredSize() {
+      const st = rsState(this._stream);
+      if (st.state === 'errored') return null;
+      if (st.state === 'closed') return 0;
+      return this._hwm - st.queue.length;
+    }
+    enqueue(chunk) {
+      const st = rsState(this._stream);
+      if (st.state !== 'readable' || st.closeRequested) throw new TypeError('The stream is not in a state that permits enqueue.');
+      const r = st.reader;
+      if (r && r._reads.length) r._reads.shift().resolve({ value: chunk, done: false });
+      else st.queue.push(chunk);
+      rsPull(this._stream);
+    }
+    close() {
+      const st = rsState(this._stream);
+      if (st.state !== 'readable' || st.closeRequested) throw new TypeError('The stream is not in a state that permits close.');
+      st.closeRequested = true;
+      if (!st.queue.length) rsClose(this._stream);
+    }
+    error(e) { rsError(this._stream, e); }
+  }
+  class ReadableStreamDefaultReader {
+    constructor(stream) {
+      if (!(stream instanceof ReadableStream)) throw new TypeError('ReadableStreamDefaultReader needs a ReadableStream');
+      const st = rsState(stream);
+      if (st.reader) throw new TypeError('ReadableStream is locked to a reader.');
+      let resolve, reject;
+      const promise = new Promise((a, b) => { resolve = a; reject = b; });
+      Object.defineProperties(this, { _stream: { value: stream, writable: true }, _reads: { value: [] }, _closed: { value: { promise, resolve, reject } } });
+      st.reader = this;
+      if (st.state === 'closed') resolve();
+      else if (st.state === 'errored') { reject(st.error); promise.catch(() => {}); }
+    }
+    get closed() { return this._closed.promise; }
+    read() {
+      const stream = this._stream;
+      if (!stream) return Promise.reject(new TypeError('This reader has been released.'));
+      const st = rsState(stream);
+      st.disturbed = true;
+      if (st.queue.length) {
+        const value = st.queue.shift();
+        if (st.closeRequested && !st.queue.length) rsClose(stream);
+        else rsPull(stream);
+        return Promise.resolve({ value, done: false });
+      }
+      if (st.state === 'closed') return Promise.resolve({ value: undefined, done: true });
+      if (st.state === 'errored') return Promise.reject(st.error);
+      const p = new Promise((resolve, reject) => this._reads.push({ resolve, reject }));
+      rsPull(stream);
+      return p;
+    }
+    cancel(reason) { return this._stream ? rsCancel(this._stream, reason) : Promise.reject(new TypeError('This reader has been released.')); }
+    releaseLock() {
+      if (!this._stream) return;
+      const e = new TypeError('The reader was released.');
+      for (const p of this._reads.splice(0)) p.reject(e);
+      rsState(this._stream).reader = null;
+      this._stream = null;
+    }
+  }
+  class ReadableStream {
+    constructor(source = {}, strategy = {}) {
+      const hwm = strategy.highWaterMark === undefined ? 1 : Number(strategy.highWaterMark);
+      const st = { state: 'readable', queue: [], reader: null, source: source || {}, started: false, pulling: false, pullAgain: false, closeRequested: false, disturbed: false, error: undefined, controller: null };
+      Object.defineProperty(this, '_s', { value: st });
+      st.controller = new ReadableStreamDefaultController(this, hwm);
+      let start;
+      try { start = st.source.start ? st.source.start.call(st.source, st.controller) : undefined; } catch (e) { rsError(this, e); throw e; }
+      Promise.resolve(start).then(() => { st.started = true; rsPull(this); }, (e) => rsError(this, e));
+    }
+    get locked() { return !!rsState(this).reader; }
+    getReader(opts) {
+      if (opts && opts.mode !== undefined && opts.mode !== 'default') throw new TypeError('Only default readers are supported.');
+      return new ReadableStreamDefaultReader(this);
+    }
+    cancel(reason) { return this.locked ? Promise.reject(new TypeError('ReadableStream is locked.')) : rsCancel(this, reason); }
+    tee() {
+      const reader = this.getReader();
+      let c1, c2;
+      const pump = () => reader.read().then(({ value, done }) => {
+        if (done) { try { c1.close(); } catch (e) { /* cancelled */ } try { c2.close(); } catch (e) { /* cancelled */ } return; }
+        try { c1.enqueue(value); } catch (e) { /* cancelled */ }
+        try { c2.enqueue(value); } catch (e) { /* cancelled */ }
+      }, (e) => { c1.error(e); c2.error(e); });
+      const a = new ReadableStream({ start(c) { c1 = c; }, pull: pump });
+      const b = new ReadableStream({ start(c) { c2 = c; }, pull: pump });
+      return [a, b];
+    }
+    async pipeTo(dest, opts = {}) {
+      const reader = this.getReader();
+      const writer = dest.getWriter();
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          await writer.write(value);
+        }
+        if (!opts.preventClose) await writer.close();
+      } finally { reader.releaseLock(); writer.releaseLock(); }
+    }
+    pipeThrough(pair, opts) { this.pipeTo(pair.writable, opts).catch(() => {}); return pair.readable; }
+    values(opts = {}) {
+      const reader = this.getReader();
+      return {
+        next: () => reader.read().then((r) => { if (r.done) reader.releaseLock(); return r; }),
+        return: (v) => { if (!opts.preventCancel) reader.cancel(v); reader.releaseLock(); return Promise.resolve({ value: v, done: true }); },
+        [Symbol.asyncIterator]() { return this; },
+      };
+    }
+    [Symbol.asyncIterator](opts) { return this.values(opts); }
+    static from(iterable) {
+      const it = iterable[Symbol.asyncIterator] ? iterable[Symbol.asyncIterator]() : iterable[Symbol.iterator]();
+      return new ReadableStream({
+        async pull(c) { const { value, done } = await it.next(); if (done) c.close(); else c.enqueue(value); },
+        cancel(r) { if (it.return) it.return(r); },
+      });
+    }
+  }
+  // Writable side, for pipeTo targets pages create.
+  class WritableStreamDefaultWriter {
+    constructor(stream) { Object.defineProperty(this, '_stream', { value: stream, writable: true }); stream._locked = true; }
+    get ready() { return Promise.resolve(); }
+    get closed() { return this._stream._closed; }
+    get desiredSize() { return 1; }
+    write(chunk) { const s = this._stream; return Promise.resolve(s._sink.write ? s._sink.write.call(s._sink, chunk, s._controller) : undefined); }
+    close() { const s = this._stream; return Promise.resolve(s._sink.close ? s._sink.close.call(s._sink) : undefined).then(() => s._resolveClosed()); }
+    abort(r) { const s = this._stream; return Promise.resolve(s._sink.abort ? s._sink.abort.call(s._sink, r) : undefined); }
+    releaseLock() { if (this._stream) { this._stream._locked = false; this._stream = null; } }
+  }
+  class WritableStream {
+    constructor(sink = {}) {
+      let resolveClosed;
+      const closed = new Promise((r) => { resolveClosed = r; });
+      Object.defineProperties(this, { _sink: { value: sink }, _locked: { value: false, writable: true }, _closed: { value: closed }, _resolveClosed: { value: resolveClosed }, _controller: { value: { error() {}, signal: new AbortController().signal } } });
+      if (sink.start) sink.start.call(sink, this._controller);
+    }
+    get locked() { return this._locked; }
+    getWriter() { if (this._locked) throw new TypeError('WritableStream is locked.'); return new WritableStreamDefaultWriter(this); }
+    close() { return this.getWriter().close(); }
+    abort(r) { return this.getWriter().abort(r); }
+  }
+  class TransformStream {
+    constructor(t = {}) {
+      let rc;
+      const readable = new ReadableStream({ start(c) { rc = c; } });
+      const controller = { enqueue: (c) => rc.enqueue(c), error: (e) => rc.error(e), terminate: () => rc.close(), get desiredSize() { return rc.desiredSize; } };
+      if (t.start) t.start(controller);
+      const writable = new WritableStream({
+        write: (chunk) => (t.transform ? t.transform(chunk, controller) : controller.enqueue(chunk)),
+        close: () => Promise.resolve(t.flush ? t.flush(controller) : undefined).then(() => rc.close()),
+      });
+      Object.defineProperties(this, { readable: { value: readable }, writable: { value: writable } });
+    }
+  }
   // ---------------------------------------------------------------- fetch
   const pending = new Map();
   class Headers {
@@ -2404,10 +2606,28 @@
     constructor(body = null, init = {}) {
       const b = extractBody(body) || { text: '' };
       Object.defineProperty(this, '_body', { value: b });
+      Object.defineProperty(this, '_null', { value: body === null || body === undefined });
       this.status = init.status ?? 200; this.statusText = init.statusText ?? '';
       this.ok = this.status >= 200 && this.status < 300; this.headers = new Headers(init.headers); this.url = init.url || '';
       if (b.type && body !== null && !(body instanceof Uint8Array) && !this.headers.has('content-type')) this.headers.set('content-type', b.type);
       this.redirected = false; this.type = init.type || 'basic'; this.bodyUsed = false;
+    }
+    // The body as a stream (one chunk: responses arrive whole); reading it uses the body.
+    get body() {
+      if (this._null) return null;
+      if (!this._stream) {
+        const resp = this;
+        const stream = new ReadableStream({
+          pull(c) {
+            resp.bodyUsed = true;
+            const bytes = bodyBytes(resp._body);
+            if (bytes.length) c.enqueue(bytes.slice());
+            c.close();
+          },
+        }, { highWaterMark: 0 });
+        Object.defineProperty(this, '_stream', { value: stream });
+      }
+      return this._stream;
     }
     _use() { if (this.bodyUsed) return Promise.reject(new TypeError('Body has already been consumed.')); this.bodyUsed = true; return Promise.resolve(this._body); }
     text() { return this._use().then(bodyText); }
@@ -3616,6 +3836,7 @@
     TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
     MessageChannel, MessagePort, MessageEvent, BroadcastChannel, WebSocket, CloseEvent, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
     ImageData, Path2D, TextMetrics, Image, Audio, Option, MutationRecord, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, MediaError,
+    ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, TransformStream,
     MutationObserver, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, PerformanceObserver, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, IntersectionObserver, IntersectionObserverEntry,
     localStorage: localStorageArea, sessionStorage: sessionStorageArea, StorageEvent,
     navigator: {

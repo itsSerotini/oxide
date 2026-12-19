@@ -624,3 +624,37 @@ fn unsupported_sources_fail_with_an_error() {
     tick(&mut r);
     assert_eq!(r.eval("log.join()").unwrap(), "error:4,NotSupportedError");
 }
+
+#[test]
+fn readable_streams_and_response_bodies() {
+    // YouTube's player streams media with `fetch` + `response.body.getReader()` when
+    // streams exist, and falls back to an XHR path otherwise (whose seeks get no data).
+    let mut r = rt("<body></body>");
+    run(
+        &mut r,
+        r#"
+        window.out = [];
+        const s = new ReadableStream({
+            start(c) { c.enqueue('a'); },
+            pull(c) { if (!this.n) { this.n = 1; c.enqueue('b'); } else c.close(); },
+        });
+        (async () => {
+            const reader = s.getReader();
+            out.push('locked:' + s.locked);
+            for (;;) { const { value, done } = await reader.read(); if (done) break; out.push(value); }
+            reader.releaseLock();
+            const res = new Response(new Uint8Array([104, 105]));
+            const chunks = [];
+            for await (const c of res.body) chunks.push(...c);
+            out.push(String.fromCharCode(...chunks), res.bodyUsed);
+            await res.text().catch((e) => out.push(e.name));
+            out.push(new Response(null).body === null);
+            const [x, y] = ReadableStream.from(['p', 'q']).tee();
+            const all = async (st) => { const v = []; for await (const c of st) v.push(c); return v.join(''); };
+            out.push(await all(x) + await all(y));
+        })().catch((e) => out.push('failed ' + e));
+        "#,
+    );
+    r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(5));
+    assert_eq!(r.eval("out.join()").unwrap(), "locked:true,a,b,hi,true,TypeError,true,pqpq");
+}
