@@ -608,13 +608,15 @@ impl Page {
                     let bg = s.background();
                     let _ = writeln!(
                         out,
-                        "{pad}<{sel}> {:?} {}px/{} w{} {}{}",
+                        "{pad}<{sel}> {:?} {}px/{} w{} {}{}{}{}",
                         s.display,
                         s.font_size.round(),
                         s.font_weight,
                         s.width,
                         s.color.to_hex(),
                         if bg.a > 0 { format!(" bg {}", bg.to_hex()) } else { String::new() },
+                        if s.opacity < 1.0 { format!(" opacity {}", s.opacity) } else { String::new() },
+                        if s.visibility != oxide_css::style::Visibility::Visible { format!(" {:?}", s.visibility) } else { String::new() },
                     );
                     lines += 1;
                 }
@@ -677,7 +679,7 @@ fn absolutize(sheet: &mut Stylesheet, base: &Url) {
                         values(&mut d.value, base);
                     }
                 }
-                Rule::Import { .. } => {}
+                Rule::Import { .. } | Rule::Keyframes(_) => {}
             }
         }
     }

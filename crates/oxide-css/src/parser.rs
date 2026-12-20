@@ -86,6 +86,9 @@ pub enum Rule {
     /// `@font-face`: its descriptors as declarations (`font-family`, `src`,
     /// `font-weight`, `font-style`).
     FontFace(Vec<Declaration>),
+    /// `@keyframes <name>`: only the name is kept (the browser fires animation events
+    /// for animations whose keyframes exist; values don't animate yet).
+    Keyframes(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -118,7 +121,7 @@ impl Stylesheet {
                 .map(|r| match r {
                     Rule::Style(_) => 1,
                     Rule::Media { rules, .. } => count(rules),
-                    Rule::Import { .. } | Rule::FontFace(_) => 0,
+                    Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => 0,
                 })
                 .sum()
         }
@@ -252,6 +255,14 @@ fn at_rule(name: &str, prelude: &[ComponentValue], block: Option<Vec<ComponentVa
             Some(vec![Rule::Import { url, media: MediaList::parse(&rest) }])
         }
         "font-face" => Some(vec![Rule::FontFace(declarations(&block?))]),
+        "keyframes" | "-webkit-keyframes" => {
+            block?;
+            let name = prelude.iter().find(|c| !c.is_ws()).and_then(|c| match c {
+                ComponentValue::Token(Token::String(s)) => Some(s.clone()),
+                c => c.ident().map(str::to_string),
+            })?;
+            Some(vec![Rule::Keyframes(name)])
+        }
         // @keyframes, @page, @namespace, @counter-style… are not used yet.
         _ => None,
     }

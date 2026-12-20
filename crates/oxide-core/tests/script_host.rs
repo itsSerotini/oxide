@@ -562,3 +562,39 @@ fn images_a_script_adds_are_fetched_and_report_load_and_error() {
     });
     assert_eq!(title, "error load:1x1");
 }
+
+#[test]
+fn css_transition_and_animation_events_fire_after_restyles() {
+    // YouTube's guide waited forever for `transitionend`: the browser now schedules the
+    // events from its restyle diff (values still jump; only the events are timed).
+    let html = r#"<style>
+        @keyframes pop { to { opacity: 1 } }
+        #box { transition: opacity 40ms 10ms }
+        #box.on { opacity: 0; animation: pop 30ms 2 }
+        #plain.on { opacity: 0 }
+    </style>
+    <div id=box></div><div id=plain></div><p id=log></p>
+    <script>
+        const log = [];
+        const box = document.getElementById('box');
+        for (const t of ['transitionrun', 'transitionstart', 'transitionend', 'animationstart', 'animationend'])
+            document.addEventListener(t, (e) => {
+                log.push(e.type + ':' + (e.propertyName || e.animationName) + ':' + e.elapsedTime.toFixed(2) + ':' + e.target.id + ':' + (e instanceof (e.type.startsWith('transition') ? TransitionEvent : AnimationEvent)));
+                document.getElementById('log').textContent = log.join(' ');
+            });
+        setTimeout(() => { box.className = 'on'; document.getElementById('plain').className = 'on'; }, 0);
+    </script>"#;
+    let (mut loader, _tab, _) = load(html);
+    let text = wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. } => {
+            let t = page.document.text_content(by_id(&page.document, "log"));
+            t.contains("animationend").then_some(t)
+        }
+        _ => None,
+    });
+    assert_eq!(
+        text,
+        "transitionrun:opacity:0.00:box:true animationstart:pop:0.00:box:true transitionstart:opacity:0.00:box:true \
+         transitionend:opacity:0.04:box:true animationend:pop:0.06:box:true"
+    );
+}

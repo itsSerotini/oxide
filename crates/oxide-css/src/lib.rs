@@ -11,6 +11,7 @@
 pub mod dependence;
 pub mod grid;
 pub mod media;
+pub mod motion;
 pub mod paint;
 pub mod parser;
 pub mod selector;

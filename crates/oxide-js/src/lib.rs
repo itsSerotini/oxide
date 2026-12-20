@@ -436,6 +436,13 @@ impl Runtime {
         self.call_global("__oxide_fullscreenExited", &[]);
     }
 
+    /// A CSS transition or animation event the browser scheduled from a restyle:
+    /// `transitionrun`, `transitionstart`, `transitionend`, `animationstart` or `animationend`.
+    pub fn motion_event(&mut self, node: NodeId, event: &str, name: &str, elapsed: f32) {
+        let s = |v: &str| JsValue::from(JsString::from(v));
+        self.call_global("__oxide_motion", &[JsValue::from(node.0 as f64), s(event), s(name), JsValue::from(elapsed as f64)]);
+    }
+
     /// What this renderer can decode (answers `canPlayType` and `isTypeSupported`).
     pub fn set_media_caps(&mut self, caps: oxide_media::Caps) {
         natives::with(|st| st.media_caps = caps);

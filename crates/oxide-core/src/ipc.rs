@@ -126,6 +126,14 @@ pub enum HostMsg {
     /// The page's fullscreen element is no longer shown fullscreen (the user left, or the
     /// browser refused the request).
     FullscreenExited,
+    /// A transition or animation event is due at `node` (`event` is its type, `name` the
+    /// property or animation name, `elapsed` its `elapsedTime` in seconds).
+    Motion {
+        node: NodeId,
+        event: String,
+        name: String,
+        elapsed: f32,
+    },
 }
 
 /// What a renderer starts with: the parsed page and its scripts.

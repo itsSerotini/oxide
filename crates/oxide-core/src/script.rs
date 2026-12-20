@@ -252,6 +252,7 @@ pub fn spawn(
         images_requested: Default::default(),
         images_awaited: Default::default(),
         media_fetches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        motion: crate::motion::Scheduler::default(),
     };
     if let Some(key) = storage_key {
         let tx = broker.to_page.clone();
@@ -361,6 +362,8 @@ struct Broker {
     images_awaited: std::collections::HashSet<String>,
     /// In-flight progressive media range fetches for this page (capped).
     media_fetches: Arc<std::sync::atomic::AtomicUsize>,
+    /// Transition and animation events waiting to be sent to the page.
+    motion: crate::motion::Scheduler,
 }
 
 /// Images one page may have the browser fetch (beyond those it loaded with).
@@ -382,6 +385,8 @@ impl Broker {
     fn run(mut self, rx: Receiver<BrokerMsg>) {
         // Inline SVGs of the page as loaded (later snapshots draw theirs as they publish).
         let p = self.page.clone();
+        // Animations the page as loaded runs.
+        self.motion.restyled(Instant::now(), None, &p.styles, &p.document, &p.sheets);
         if crate::svg::rasterize_inline(&p.document, &p.styles, &p.images, &mut self.svgs) {
             let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
             (self.wake)();
@@ -393,6 +398,10 @@ impl Broker {
                 self.watchdog.poll_interval()
             } else {
                 self.watchdog.poll_interval().min(Duration::from_millis(50))
+            };
+            let wait = match self.motion.next_due() {
+                Some(due) => wait.min(due.saturating_duration_since(Instant::now())),
+                None => wait,
             };
             let first = match rx.recv_timeout(wait) {
                 Ok(m) => Some(m),
@@ -408,6 +417,9 @@ impl Broker {
                 return;
             }
             self.settle_awaited_images();
+            for m in self.motion.take_due(Instant::now()) {
+                self.to_page.send(ToPage::Host(m));
+            }
             for (player, epoch, time, playing) in self.page.players.due_reports() {
                 self.to_page.send(ToPage::Host(HostMsg::MediaClock { player, epoch, time, playing }));
             }
@@ -957,6 +969,7 @@ impl Broker {
             // Already executed: snapshots never rerun scripts.
             scripts: Arc::new(Vec::new()),
         });
+        self.motion.restyled(Instant::now(), Some(&p.styles), &snapshot.styles, &snapshot.document, &snapshot.sheets);
         self.page = snapshot.clone();
         let svgs = crate::svg::rasterize_inline(&snapshot.document, &snapshot.styles, &snapshot.images, &mut self.svgs);
         self.fetch_new_images(&snapshot);

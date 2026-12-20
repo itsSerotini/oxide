@@ -239,7 +239,11 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
     let n = rt.with_document(|d| d.len());
     let known = |id: &oxide_html::NodeId| id.index() < n;
     let msg = match msg {
-        HostMsg::PointerMove(Some(id)) | HostMsg::PointerDown(Some(id), _) | HostMsg::PointerUp(Some(id), _) | HostMsg::Click(id)
+        HostMsg::PointerMove(Some(id))
+        | HostMsg::PointerDown(Some(id), _)
+        | HostMsg::PointerUp(Some(id), _)
+        | HostMsg::Click(id)
+        | HostMsg::Motion { node: id, .. }
             if !known(&id) =>
         {
             return;
@@ -290,6 +294,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::Layout { boxes, width, height } => rt.set_layout(boxes, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
         HostMsg::FullscreenExited => rt.fullscreen_exited(),
+        HostMsg::Motion { node, event, name, elapsed } => rt.motion_event(node, &event, &name, elapsed),
         HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } | HostMsg::MediaData { .. } => {}
     }
 }

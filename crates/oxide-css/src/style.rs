@@ -246,6 +246,8 @@ pub struct ComputedStyle {
     pub box_shadow: Arc<[crate::paint::Shadow]>,
     /// `transform`, reduced to scale and translation; and its origin.
     pub transform: Option<crate::paint::Transform>,
+    /// `transition-*` and `animation-*` (not inherited). Shared: most elements have none.
+    pub motion: Arc<crate::motion::Motion>,
     pub transform_origin: (LP, LP),
 
     pub font_family: Arc<Vec<String>>,
@@ -340,6 +342,7 @@ impl ComputedStyle {
             visibility: Visibility::Visible,
             pointer_events: PointerEvents::Auto,
             fill: Fill::Initial,
+            motion: default_motion(),
             color: Rgba::BLACK,
             background_color: ColorValue::Rgba(Rgba::TRANSPARENT),
             background_image: None,
@@ -477,6 +480,9 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "background-repeat" => background_repeat, "mask-image" => mask_image, "mask-size" => mask_size,
         "mask-position" => mask_position, "mask-repeat" => mask_repeat,
         "box-shadow" => box_shadow, "transform" => transform, "transform-origin" => transform_origin,
+        "transition" => motion, "transition-property" => motion, "transition-duration" => motion, "transition-delay" => motion,
+        "animation" => motion, "animation-name" => motion, "animation-duration" => motion, "animation-delay" => motion,
+        "animation-iteration-count" => motion,
         "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight, "font-style" => font_style,
         "line-height" => line_height, "text-align" => text_align, "text-decoration-line" => text_decoration_line,
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
@@ -1003,6 +1009,16 @@ fn kw_enum<T>(v: &[CV], f: impl Fn(&str) -> Option<T>) -> Option<T> {
 
 /// Applies one longhand. Returns false if the value was invalid (declaration ignored).
 fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ctx: &LengthContext) -> bool {
+    if name.starts_with("transition") || name.starts_with("animation") {
+        let mut m = (*s.motion).clone();
+        if !crate::motion::apply(name, v, &mut m) {
+            return false;
+        }
+        if m != *s.motion {
+            s.motion = Arc::new(m);
+        }
+        return true;
+    }
     let lp = |v: &[CV]| values::length_percentage(v, ctx);
     let lpa = |v: &[CV]| values::length_percentage_auto(v, ctx);
     macro_rules! set {
@@ -1452,7 +1468,7 @@ impl<'a> RuleIndex<'a> {
                         self.add_rules(rules, origin, ctx, order);
                     }
                 }
-                Rule::Import { .. } | Rule::FontFace(_) => {}
+                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => {}
             }
         }
     }
@@ -2700,4 +2716,10 @@ mod supports_tests {
         assert!(!super::supports("clip-path", "inset(0 0 0 0)"));
         assert!(!super::supports("no-such-property", "1px"));
     }
+}
+
+/// The shared initial `transition-*`/`animation-*` values.
+fn default_motion() -> Arc<crate::motion::Motion> {
+    static M: OnceLock<Arc<crate::motion::Motion>> = OnceLock::new();
+    M.get_or_init(|| Arc::new(crate::motion::Motion::default())).clone()
 }

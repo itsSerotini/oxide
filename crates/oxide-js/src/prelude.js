@@ -4371,6 +4371,15 @@
     submitForm(form, null);
   };
   global.__oxide_fire = (id, type) => { const el = wrap(id); if (el) dispatch(el, new Event(type)); };
+  // CSS transition and animation events (scheduled by the browser from restyles; values
+  // don't animate yet). They bubble, can't be cancelled, and only reach connected elements.
+  global.__oxide_motion = (id, type, name, elapsed) => {
+    const el = wrap(id);
+    if (!el || !el.isConnected) return;
+    const init = { bubbles: true, cancelable: false, elapsedTime: elapsed, pseudoElement: '' };
+    const ev = type.startsWith('transition') ? new TransitionEvent(type, { ...init, propertyName: name }) : new AnimationEvent(type, { ...init, animationName: name });
+    dispatch(el, trusted(ev));
+  };
   global.__oxide_fireTimer = (id) => {
     const t = timers.get(id);
     if (!t) return;
