@@ -42,8 +42,10 @@ pub fn rasterize_inline(doc: &Document, styles: &Styles, images: &ImageStore, ca
             if seen > MAX_SVGS {
                 break;
             }
-            let color = styles.get(n).map(|s| s.color);
-            let markup = markup(doc, n, color.map(|c| (c.r, c.g, c.b, c.a)));
+            let style = styles.get(n);
+            let color = style.map(|s| s.color);
+            let fill = style.map_or(oxide_css::style::Fill::Initial, |s| s.fill);
+            let markup = markup(doc, n, color.map(|c| (c.r, c.g, c.b, c.a)), fill);
             let mut h = std::collections::hash_map::DefaultHasher::new();
             markup.hash(&mut h);
             let hash = h.finish();
@@ -85,15 +87,16 @@ fn view_box(v: &str) -> Option<(f32, f32, f32, f32)> {
 }
 
 /// The `<svg>` at `n` as a standalone SVG document. The root gets the SVG namespace
-/// and, for `currentColor`, the element's computed `color`. A root sized in percent
+/// and, for `currentColor`, the element's computed `color`. Its CSS `fill` (inherited, often
+/// `currentColor` on a wrapper) becomes the root's `fill`, unless the root has its own. A root sized in percent
 /// (relative to its CSS box) is sized from its viewBox instead.
-pub fn markup(doc: &Document, n: NodeId, color: Option<(u8, u8, u8, u8)>) -> String {
+pub fn markup(doc: &Document, n: NodeId, color: Option<(u8, u8, u8, u8)>, fill: oxide_css::style::Fill) -> String {
     let mut out = String::with_capacity(512);
-    write_node(doc, n, true, color, &mut out);
+    write_node(doc, n, true, color, fill, &mut out);
     out
 }
 
-fn write_node(doc: &Document, n: NodeId, root: bool, color: Option<(u8, u8, u8, u8)>, out: &mut String) {
+fn write_node(doc: &Document, n: NodeId, root: bool, color: Option<(u8, u8, u8, u8)>, fill: oxide_css::style::Fill, out: &mut String) {
     match &doc.node(n).data {
         NodeData::Text(t) => escape(t, false, out),
         NodeData::Element(e) => {
@@ -127,10 +130,22 @@ fn write_node(doc: &Document, n: NodeId, root: bool, color: Option<(u8, u8, u8, 
                 if let Some((r, g, b, a)) = color {
                     out.push_str(&format!(" color=\"rgba({r},{g},{b},{})\"", a as f32 / 255.0));
                 }
+                if e.attr("fill").is_none() {
+                    use oxide_css::style::Fill;
+                    use oxide_css::values::ColorValue;
+                    match fill {
+                        Fill::Initial => {}
+                        Fill::None => out.push_str(" fill=\"none\""),
+                        Fill::Color(ColorValue::CurrentColor) => out.push_str(" fill=\"currentColor\""),
+                        Fill::Color(ColorValue::Rgba(c)) => {
+                            out.push_str(&format!(" fill=\"rgba({},{},{},{})\"", c.r, c.g, c.b, c.a as f32 / 255.0));
+                        }
+                    }
+                }
             }
             out.push('>');
             for c in doc.children(n) {
-                write_node(doc, c, false, color, out);
+                write_node(doc, c, false, color, fill, out);
             }
             out.push_str("</");
             out.push_str(name);
@@ -276,7 +291,7 @@ mod tests {
         let (doc, n) = svg_doc(
             r#"<svg viewBox="0 0 24 24" width="100%" height="100%" style="display:block"><defs><linearGradient id="g" gradientUnits="userSpaceOnUse"><stop offset="0"/></linearGradient></defs><path d="M0 0h24v24z" fill="currentColor"/><script>x</script></svg>"#,
         );
-        let m = markup(&doc, n, Some((255, 0, 0, 255)));
+        let m = markup(&doc, n, Some((255, 0, 0, 255)), oxide_css::style::Fill::Initial);
         assert_eq!(
             m,
             "<svg viewBox=\"0 0 24 24\" style=\"display:block\" xmlns=\"http://www.w3.org/2000/svg\" \
@@ -302,5 +317,23 @@ mod tests {
         assert_eq!(&img.pixels[mid..mid + 4], &[0, 0, 255, 255]);
         // Unchanged markup isn't drawn again.
         assert!(!rasterize_inline(&doc, &styles, &images, &mut cache));
+    }
+
+    #[test]
+    fn css_fill_on_a_wrapper_colours_the_icon() {
+        // YouTube's icons: <div style="fill: currentcolor"><svg><path d=…/></svg></div>, no
+        // fill attribute anywhere. They painted black.
+        let html = r#"<body style="color: rgb(170, 170, 170)"><div style="fill: currentcolor"><svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg></div><svg id=own viewBox="0 0 10 10" fill="red" style="fill: blue"><rect width="10" height="10"/></svg></body>"#;
+        let doc = oxide_html::parse(html);
+        let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
+        let images = ImageStore::default();
+        assert!(rasterize_inline(&doc, &styles, &images, &mut SvgCache::new()));
+        let n = doc.find_element("svg").unwrap();
+        let img = images.get(&key(n)).expect("rasterised");
+        let mid = ((24 * 48 + 24) * 4) as usize;
+        assert_eq!(&img.pixels[mid..mid + 4], &[170, 170, 170, 255]);
+        // The root's own fill attribute is kept (CSS on the root itself isn't applied yet).
+        let own = doc.descendants(Document::ROOT).find(|&d| doc.element(d).is_some_and(|e| e.id.as_deref() == Some("own"))).unwrap();
+        assert!(markup(&doc, own, None, styles.get(own).unwrap().fill).contains("fill=\"red\""));
     }
 }
