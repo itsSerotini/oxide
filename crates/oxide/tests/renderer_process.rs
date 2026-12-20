@@ -12,6 +12,10 @@ use oxide_css::media::MediaContext;
 use oxide_html::{Document, NodeId};
 use url::Url;
 
+/// Held by tests whose watchdog timings assume the machine isn't busy with another
+/// CPU-heavy test of this file (they run in parallel otherwise).
+static TIMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn data_url(html: &str) -> Url {
     let enc: String = html.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     Url::parse(&format!("data:text/html,{enc}")).unwrap()
@@ -180,6 +184,7 @@ fn the_user_can_wait_for_or_stop_a_hung_page() {
 #[test]
 #[cfg(windows)]
 fn a_page_compiling_a_big_script_is_left_alone() {
+    let _serial = TIMING.lock().unwrap_or_else(|e| e.into_inner());
     let mut loader = process_loader();
     loader.set_watchdog(fast_watchdog());
     let tab = TabId(6);
@@ -237,6 +242,7 @@ fn workers_run_in_a_sandboxed_renderer() {
 #[test]
 #[cfg(windows)]
 fn a_busy_but_live_page_is_left_alone() {
+    let _serial = TIMING.lock().unwrap_or_else(|e| e.into_inner());
     let mut loader = process_loader();
     loader.set_watchdog(fast_watchdog());
     let tab = TabId(5);
