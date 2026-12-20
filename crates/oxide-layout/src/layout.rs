@@ -1435,7 +1435,11 @@ impl<'t> Ctx<'t, '_> {
                 let min = match c.style.min_width.lp() {
                     Some(l) => border_box_width(&c.style, l, content_w),
                     None if c.style.overflow_x == Overflow::Visible => {
-                        imin.min(c.style.width.lp().map_or(f32::MAX, |w| border_box_width(&c.style, w, content_w)))
+                        // Automatic minimum size: the smaller of the specified width and the
+                        // min-content width of the contents (not the item's own width).
+                        let fixed = c.style.width.lp().is_some_and(|w| w.percent == 0.0);
+                        let content = if fixed { self.content_intrinsic(c).0 } else { imin };
+                        content.min(c.style.width.lp().map_or(f32::MAX, |w| border_box_width(&c.style, w, content_w)))
                     }
                     None => 0.0,
                 };
@@ -1899,12 +1903,31 @@ impl<'t> Ctx<'t, '_> {
             return *v;
         }
         let s = &*b.style;
-        let edges = border(s).h() + s.padding.left.px + s.padding.right.px;
         let fixed = s.width.lp().filter(|w| w.percent == 0.0).map(|w| border_box_width(s, w, 0.0));
-        let result = if let Some(w) = fixed {
-            (w, w)
-        } else {
+        let result = match fixed {
+            Some(w) => (w, w),
+            None => self.content_intrinsic(b),
+        };
+        let result = (clamp_intrinsic_width(s, result.0), clamp_intrinsic_width(s, result.1));
+        self.intrinsic.insert(key, result);
+        result
+    }
+
+    /// The min- and max-content widths of a box's contents plus its padding and border,
+    /// whatever its own `width` says (a flex item's automatic minimum size needs this).
+    fn content_intrinsic(&mut self, b: &'t LayoutBox) -> (f32, f32) {
+        let s = &*b.style;
+        let edges = border(s).h() + s.padding.left.px + s.padding.right.px;
+        {
             let (mn, mx) = match &b.kind {
+                // A replaced element sized in percent is "compressible" (CSS Sizing 3 §5.2.2):
+                // its min-content contribution is 0, so a flex item holding a `width: 100%` icon
+                // can shrink to its container (YouTube's 24 px icon boxes in 12 px badges).
+                BoxKind::Replaced(Replaced::Image { width, .. })
+                    if s.width.lp().is_some_and(|w| w.percent != 0.0) || s.max_width.is_some_and(|m| m.percent != 0.0) =>
+                {
+                    (0.0, *width)
+                }
                 BoxKind::Replaced(Replaced::Image { width, .. }) => (*width, *width),
                 BoxKind::Replaced(Replaced::Check { .. }) => (13.0, 13.0),
                 BoxKind::Replaced(Replaced::Control { text, width, .. }) => {
@@ -1984,10 +2007,7 @@ impl<'t> Ctx<'t, '_> {
                 }
             };
             (mn + edges, mx + edges)
-        };
-        let result = (clamp_intrinsic_width(s, result.0), clamp_intrinsic_width(s, result.1));
-        self.intrinsic.insert(key, result);
-        result
+        }
     }
 
     fn inline_intrinsic(&mut self, b: &'t LayoutBox, items: &'t [InlineItem]) -> (f32, f32) {
@@ -2484,6 +2504,21 @@ mod tests {
         let r = rects(&d);
         assert_eq!((r[0].x, r[0].w), (0.0, 20.0));
         assert_eq!((r[1].x, r[1].w), (20.0, 40.0), "min-width: 10% of the 400 px container still applies at layout");
+    }
+
+    #[test]
+    fn flex_items_holding_percent_sized_images_shrink() {
+        // YouTube's verified badge: a 24 px icon box in a 12 px flex container, its <svg>
+        // `width: 100%`. The image's min-content contribution is 0, so the item shrinks.
+        let d = lay(
+            "<div class=f><div class=d><img width=24 height=24 style='width: 100%; height: 100%'></div></div>\
+             <div class=f><div class=d><img width=24 height=24></div></div>",
+            &format!("{RESET} .f {{ display: flex; width: 12px }} .d {{ width: 24px; height: 24px; background: red }}"),
+            400.0,
+        );
+        let r = rects(&d);
+        assert_eq!(r[0].w, 12.0);
+        assert_eq!(r[1].w, 24.0, "a fixed-size image still holds its item open");
     }
 
     #[test]
