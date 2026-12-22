@@ -329,7 +329,14 @@ impl IteratorResult {
         }
     }
 
+    // Oxide patch: the object a fast array-iterator step skipped, built on demand.
+    fn from_fast(value: JsValue, done: bool, context: &mut Context) -> Self {
+        let object = create_iter_result_object(value, done, context);
+        Self { object: object.as_object().expect("iterator results are objects").clone() }
+    }
+
     /// Gets the inner object of this `IteratorResult`.
+    #[allow(dead_code)] // Oxide patch: last_result_object() replaced its only caller
     pub(crate) const fn object(&self) -> &JsObject {
         &self.object
     }
@@ -394,6 +401,19 @@ pub struct IteratorRecord {
 
     /// The result of the last call to `next`.
     last_result: IteratorResult,
+
+    // Oxide patch: the last step of a built-in array iterator, which skips the result
+    // object (see `fast_array_step`).
+    fast: FastStep,
+}
+
+// Oxide patch: what a fast array-iterator step produced instead of a `{ value, done }`
+// object. `last_result_object` builds the object if something still asks for it.
+#[derive(Clone, Debug, Finalize, Trace)]
+enum FastStep {
+    None,
+    Value(JsValue),
+    Done,
 }
 
 impl IteratorRecord {
@@ -408,6 +428,7 @@ impl IteratorRecord {
             last_result: IteratorResult {
                 object: JsObject::with_null_proto(),
             },
+            fast: FastStep::None,
         }
     }
 
@@ -421,9 +442,16 @@ impl IteratorRecord {
         &self.next_method
     }
 
-    /// Gets the last result object of the iterator record.
-    pub(crate) const fn last_result(&self) -> &IteratorResult {
-        &self.last_result
+    /// Gets the last result object of the iterator record (Oxide patch: building it if a
+    /// fast array-iterator step skipped it).
+    pub(crate) fn last_result_object(&mut self, context: &mut Context) -> JsObject {
+        let fast = std::mem::replace(&mut self.fast, FastStep::None);
+        match &fast {
+            FastStep::None => {}
+            FastStep::Value(v) => self.last_result = IteratorResult::from_fast(v.clone(), false, context),
+            FastStep::Done => self.last_result = IteratorResult::from_fast(JsValue::undefined(), true, context),
+        }
+        self.last_result.object.clone()
     }
 
     /// Runs `f`, setting the `done` field of this `IteratorRecord` to `true` if `f` returns
@@ -441,6 +469,9 @@ impl IteratorRecord {
 
     /// Gets the current value of the `IteratorRecord`.
     pub(crate) fn value(&mut self, context: &mut Context) -> JsResult<JsValue> {
+        if let FastStep::Value(v) = &self.fast {
+            return Ok(v.clone()); // Oxide patch
+        }
         self.set_done_on_err(|iter| iter.last_result.value(context))
     }
 
@@ -466,6 +497,7 @@ impl IteratorRecord {
             iter.done = result.complete(context)?;
 
             iter.last_result = result;
+            iter.fast = FastStep::None; // Oxide patch
 
             Ok(())
         })
@@ -522,6 +554,9 @@ impl IteratorRecord {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-iteratorstep
     pub(crate) fn step(&mut self, context: &mut Context) -> JsResult<bool> {
+        if let Some(result) = self.fast_array_step(context) {
+            return result; // Oxide patch
+        }
         self.set_done_on_err(|iter| {
             // 1. Let result be ? IteratorNext(iteratorRecord).
             let result = iter.next(None, context)?;
@@ -537,10 +572,40 @@ impl IteratorRecord {
             iter.done = result.complete(context)?;
 
             iter.last_result = result;
+            iter.fast = FastStep::None; // Oxide patch
 
             // 6. Return result.
             Ok(iter.done)
         })
+    }
+
+    // Oxide patch: one step of a built-in array iterator whose `next` is the original
+    // %ArrayIteratorPrototype%.next, without calling it as a function or allocating a
+    // result object (for-of, spread and destructuring over arrays). `None`: not such an
+    // iterator, take the generic path.
+    fn fast_array_step(&mut self, context: &mut Context) -> Option<JsResult<bool>> {
+        let next = self.next_method.as_object()?;
+        let builtin = next
+            .downcast_ref::<crate::native_function::NativeFunctionObject>()
+            .is_some_and(|f| f.f.is_pointer(crate::builtins::array::ArrayIterator::next));
+        if !builtin {
+            return None;
+        }
+        let step = crate::builtins::array::ArrayIterator::fast_next(&self.iterator, context)?;
+        Some(self.set_done_on_err(|iter| {
+            Ok(match step? {
+                Some(value) => {
+                    iter.fast = FastStep::Value(value);
+                    iter.done = false;
+                    false
+                }
+                None => {
+                    iter.fast = FastStep::Done;
+                    iter.done = true;
+                    true
+                }
+            })
+        }))
     }
 
     /// `IteratorStepValue ( iteratorRecord )`

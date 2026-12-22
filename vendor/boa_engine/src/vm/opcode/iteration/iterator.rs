@@ -215,15 +215,10 @@ pub(crate) struct IteratorResult;
 impl IteratorResult {
     #[inline(always)]
     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) {
-        let last_result = context
-            .vm
-            .frame()
-            .iterators
-            .last()
-            .expect("iterator on the call frame must exist")
-            .last_result()
-            .object()
-            .clone();
+        // Oxide patch: the result object may have to be built (fast array iterator steps).
+        let mut iterator = context.vm.frame_mut().iterators.pop().expect("iterator on the call frame must exist");
+        let last_result = iterator.last_result_object(context);
+        context.vm.frame_mut().iterators.push(iterator);
         context.vm.set_register(value.into(), last_result.into());
     }
 }

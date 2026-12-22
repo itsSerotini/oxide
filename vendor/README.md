@@ -59,3 +59,12 @@ Patches (each marked "Oxide patch" in the source):
    `FxHashSet`) instead of `Vec<Sym>` searched with `contains`, which was O(N²) in the
    names of one script or function. Measured: a function with 40,000 `var`s and 40,000
    function declarations loads in 5.3 s instead of 6.8 s.
+2. **Array iterator fast path** (`builtins/iterable/mod.rs`, `builtins/array/array_iterator.rs`,
+   `native_function/mod.rs`, `vm/opcode/iteration/iterator.rs`): when an iterator record's
+   `next` is the original `%ArrayIteratorPrototype%.next` (`NativeFunction::is_pointer`)
+   and the iterator is an `ArrayIterator`, `IteratorRecord::step` runs
+   `ArrayIterator::fast_next` directly: no JS call and no `{ value, done }` object per
+   element (dense elements are read without a property lookup). The `IteratorResult`
+   opcode builds the object on demand (`last_result_object`). A replaced `next`, typed
+   arrays, holes, getters and array-likes behave as before. Measured: `for-of` over
+   100,000 elements 54.7 → 34.4 ms (−37%).

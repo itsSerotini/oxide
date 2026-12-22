@@ -305,6 +305,13 @@ impl NativeFunction {
         }
     }
 
+    // Oxide patch: lets fast paths recognise a built-in (e.g. %ArrayIteratorPrototype%.next)
+    // without a cached intrinsic. A false negative only disables the fast path.
+    /// Whether this is the native function `f`.
+    pub(crate) fn is_pointer(&self, f: NativeFunctionPointer) -> bool {
+        matches!(self.inner, Inner::PointerFn(p) if std::ptr::fn_addr_eq(p, f))
+    }
+
     /// Converts this `NativeFunction` into a `JsFunction` without setting its name or length.
     ///
     /// Useful to create functions that will only be used once, such as callbacks.

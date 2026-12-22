@@ -146,4 +146,59 @@ impl ArrayIterator {
             }
         }
     }
+
+    // Oxide patch: `for-of`, spread and destructuring over arrays called `next` as a JS
+    // function and allocated a `{ value, done }` object per element. `IteratorRecord` calls
+    // this instead when its `next` is the built-in one: same steps as `next`, but the
+    // element comes back directly (`None` once done). `None` overall: `iterator` isn't an
+    // ArrayIterator (the caller takes the slow path, which throws as `next` would).
+    pub(crate) fn fast_next(iterator: &JsObject, context: &mut Context) -> Option<JsResult<Option<JsValue>>> {
+        let (array, index, kind) = {
+            let it = iterator.downcast_ref::<Self>()?;
+            if it.done {
+                return Some(Ok(None));
+            }
+            (it.array.clone(), it.next_index, it.kind)
+        };
+        let len = if let Some(f) = array.downcast_ref::<TypedArray>() {
+            let buf = f.viewed_array_buffer().as_buffer();
+            let Some(buf) = buf
+                .bytes(std::sync::atomic::Ordering::SeqCst)
+                .filter(|buf| !f.is_out_of_bounds(buf.len()))
+            else {
+                return Some(Err(JsNativeError::typ()
+                    .with_message("Cannot get value from out of bounds typed array")
+                    .into()));
+            };
+            f.array_length(buf.len())
+        } else {
+            match array.length_of_array_like(context) {
+                Ok(len) => len,
+                Err(e) => return Some(Err(e)),
+            }
+        };
+        let mut it = iterator.downcast_mut::<Self>()?;
+        if index >= len {
+            it.done = true;
+            return Some(Ok(None));
+        }
+        it.next_index = index + 1;
+        drop(it);
+        let element = |context: &mut Context| -> JsResult<JsValue> {
+            // Dense storage has no holes or accessors: read it without a property lookup.
+            if let Ok(i) = u32::try_from(index)
+                && let Some(v) = array.borrow().properties().get_dense_property(i)
+            {
+                return Ok(v);
+            }
+            array.get(index, context)
+        };
+        Some(match kind {
+            PropertyNameKind::Key => Ok(Some(index.into())),
+            PropertyNameKind::Value => element(context).map(Some),
+            PropertyNameKind::KeyAndValue => {
+                element(context).map(|v| Some(Array::create_array_from_list([index.into(), v], context).into()))
+            }
+        })
+    }
 }
