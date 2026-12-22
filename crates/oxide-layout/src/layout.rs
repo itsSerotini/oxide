@@ -224,6 +224,11 @@ fn clamp_height(s: &ComputedStyle, h: f32, cb_w: f32, cb_h: Option<f32>) -> f32 
     outer(s.min_height).map_or(h, |min| h.max(min))
 }
 
+/// Whether a box with this `overflow` is a scroll container (`clip` only cuts off).
+fn scrolls(overflow: Overflow) -> bool {
+    !matches!(overflow, Overflow::Visible | Overflow::Clip)
+}
+
 /// Whether a container may set this box's height. Tables and replaced elements have
 /// sizes of their own.
 fn takes_height(b: &LayoutBox) -> bool {
@@ -1814,7 +1819,7 @@ impl<'t> Ctx<'t, '_> {
                 };
                 let min = match c.style.min_width.lp() {
                     Some(l) => border_box_width(&c.style, l, content_w),
-                    None if c.style.overflow_x == Overflow::Visible => {
+                    None if !scrolls(c.style.overflow_x) => {
                         // Automatic minimum size: the smaller of the specified width and the
                         // min-content width of the contents (not the item's own width).
                         let fixed = c.style.width.lp().is_some_and(|w| w.percent == 0.0);
@@ -1980,7 +1985,7 @@ impl<'t> Ctx<'t, '_> {
                 let outer = |l: LPA| definite(l, spec_h).map(|h| border_box_height(st, h, content_w));
                 // The automatic minimum is the content's height; an item with a height of
                 // its own keeps that (its content isn't measured apart).
-                let min = outer(st.min_height).unwrap_or(if st.overflow_y == Overflow::Visible { f.rect.h } else { 0.0 });
+                let min = outer(st.min_height).unwrap_or(if scrolls(st.overflow_y) { 0.0 } else { f.rect.h });
                 flexible.push(Flexible {
                     base: outer(st.flex_basis).filter(|_| spec_h.is_some()).unwrap_or(f.rect.h),
                     min,
@@ -2613,6 +2618,40 @@ mod tests {
         assert_eq!(r("n"), (0.0, 40.0, 100.0, 50.0), "nav stretches to the row main sets");
         assert_eq!(r("m"), (110.0, 40.0, 300.0, 50.0), "1fr takes the rest");
         assert_eq!(r("f"), (0.0, 100.0, 410.0, 20.0));
+    }
+
+    /// An `auto` minimum is the content's, except for items that scroll or say otherwise
+    /// (LinkedIn's page is a shell of such grids: nothing in it could be scrolled).
+    #[test]
+    fn grid_tracks_can_be_smaller_than_what_scrolls_in_them() {
+        let sizes = |grid: &str, item: &str| {
+            let html = format!(
+                "<div style='display:grid;width:300px;height:300px;{grid}'><p style='background:rgb(1,0,0);{item}'><i></i></p></div>"
+            );
+            let r =
+                by_red(&lay(&html, &format!("{RESET} p {{ margin: 0 }} i {{ display: block; width: 900px; height: 900px }}"), 1000.0))[&1];
+            (r.w, r.h)
+        };
+        // The sizes Chrome gives.
+        let fr = "grid-template: 1fr / 1fr";
+        assert_eq!(sizes(fr, ""), (900.0, 900.0));
+        assert_eq!(sizes(fr, "overflow:clip"), (900.0, 900.0), "clipping isn't scrolling");
+        assert_eq!(sizes(fr, "overflow:hidden"), (300.0, 300.0));
+        assert_eq!(sizes(fr, "min-width:0;min-height:0"), (300.0, 300.0));
+        assert_eq!(sizes(fr, "min-height:0;height:100%;overflow:clip"), (900.0, 300.0));
+        assert_eq!(sizes(fr, "overflow:auto;min-width:400px;height:350px"), (400.0, 350.0));
+        assert_eq!(sizes("", "overflow:hidden"), (300.0, 300.0));
+        assert_eq!(sizes("grid-template-rows: 10px 1fr", "overflow:hidden;grid-row:1/3"), (300.0, 300.0));
+        assert_eq!(sizes("grid-template-rows: minmax(0,min-content) 1fr;grid-template-areas:'x' 'y'", "min-height:0;grid-area:y").1, 300.0);
+        // `auto` tracks stretch to fill the grid, unless told to stay together.
+        let small = |grid: &str| {
+            let html = format!("<div style='display:grid;width:300px;height:100px;{grid}'><p class=a></p><p class=b></p></div>");
+            let css = "p { margin: 0; min-width: 1px; min-height: 1px } .a { height: 20px; background: rgb(1,0,0) } .b { background: rgb(2,0,0) }";
+            let r = by_red(&lay(&html, &format!("{RESET} {css}"), 1000.0));
+            (r[&1].w, r[&2].y, r[&2].h)
+        };
+        assert_eq!(small(""), (300.0, 59.5, 40.5));
+        assert_eq!(small("align-content:start;justify-content:start"), (1.0, 20.0, 1.0));
     }
 
     #[test]

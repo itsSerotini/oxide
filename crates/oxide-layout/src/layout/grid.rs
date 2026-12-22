@@ -16,9 +16,10 @@
 //! baseline alignment, and spanning items' contributions to column sizes.
 
 use oxide_css::grid::{Breadth, GridLine, Repeat, Track, TrackEntry};
-use oxide_css::style::{Alignment, Display};
+use oxide_css::style::{Alignment, Display, Overflow};
+use oxide_css::values::{LengthPercentage as LP, LengthPercentageAuto as LPA};
 
-use super::{Bfc, Ctx, margins};
+use super::{Bfc, Ctx, border, border_box_height, border_box_width, margins, padding, scrolls};
 use crate::boxes::LayoutBox;
 use crate::display::Fragment;
 
@@ -139,19 +140,51 @@ fn track_at(explicit: &[Track], auto: &[Track], i: usize) -> Track {
     explicit.get(i).copied().unwrap_or_else(|| if auto.is_empty() { Track::AUTO } else { auto[(i - explicit.len()) % auto.len()] })
 }
 
-/// Sizes tracks: `contrib[i]` is the (min-content, max-content) of the items that sit
-/// in track `i` alone. `available` is the space for tracks (without gaps), if definite.
-fn size_tracks(tracks: &[Track], contrib: &[(f32, f32)], available: Option<f32>, basis: f32) -> Vec<f32> {
+/// What the items that sit in one track alone ask of it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Contribution {
+    /// The least an `auto` track may be: less than the content for items that scroll or
+    /// have a `min-width` / `min-height` (CSS Grid §6.6).
+    least: f32,
+    min: f32,
+    max: f32,
+}
+
+impl Contribution {
+    fn grow(&mut self, least: f32, min: f32, max: f32) {
+        *self = Self { least: self.least.max(least), min: self.min.max(min), max: self.max.max(max) };
+    }
+}
+
+/// The least an item's track may be on one axis, without margins: `content` unless its
+/// size or its minimum says otherwise, or it scrolls. `edges` are its border and padding.
+fn least(size: LPA, min: LPA, overflow: Overflow, content: f32, edges: f32, outer: impl Fn(LP) -> f32) -> f32 {
+    let fixed = |l: LPA| l.lp().filter(|l| l.percent == 0.0);
+    if fixed(size).is_some() {
+        return content;
+    }
+    match min {
+        LPA::Auto if scrolls(overflow) => edges,
+        LPA::Auto => content,
+        // A share of a track that has no size yet.
+        _ => fixed(min).map_or(edges, outer).max(edges),
+    }
+}
+
+/// Sizes tracks from what the items in them ask for. `available` is the space for tracks
+/// (without gaps), if definite; `stretch` lets `auto` tracks take what is left of it.
+fn size_tracks(tracks: &[Track], contrib: &[Contribution], available: Option<f32>, basis: f32, stretch: bool) -> Vec<f32> {
     let n = tracks.len();
     let mut base = vec![0.0f32; n];
     let mut limit = vec![f32::INFINITY; n];
     let mut flex = vec![0.0f32; n];
     for (i, t) in tracks.iter().enumerate() {
-        let (cmin, cmax) = contrib[i];
+        let Contribution { least, min: cmin, max: cmax } = contrib[i];
         base[i] = match t.min {
             Breadth::Fixed(l) => l.resolve(basis),
             Breadth::MaxContent => cmax,
-            Breadth::Auto | Breadth::MinContent | Breadth::Fr(_) => cmin,
+            Breadth::MinContent => cmin,
+            Breadth::Auto | Breadth::Fr(_) => least,
         };
         limit[i] = match t.max {
             Breadth::Fixed(l) => l.resolve(basis),
@@ -166,7 +199,9 @@ fn size_tracks(tracks: &[Track], contrib: &[(f32, f32)], available: Option<f32>,
     }
     let Some(avail) = available else {
         // Indefinite space: grow to limits (flexible tracks to their max-content).
-        return (0..n).map(|i| if flex[i] > 0.0 { base[i].max(contrib[i].1) } else { limit[i].min(base[i].max(contrib[i].1)) }).collect();
+        return (0..n)
+            .map(|i| if flex[i] > 0.0 { base[i].max(contrib[i].max) } else { limit[i].min(base[i].max(contrib[i].max)) })
+            .collect();
     };
     // Grow non-flexible tracks towards their limits, evenly.
     let mut free = avail - base.iter().sum::<f32>();
@@ -184,6 +219,13 @@ fn size_tracks(tracks: &[Track], contrib: &[(f32, f32)], available: Option<f32>,
             let add = share.min(limit[i] - sizes[i]);
             sizes[i] += add;
             free -= add;
+        }
+    }
+    // `auto` tracks stretch (CSS Grid §12.8), unless flexible ones take the rest.
+    let autos: Vec<usize> = (0..n).filter(|&i| tracks[i].max == Breadth::Auto).collect();
+    if stretch && free > 0.01 && !autos.is_empty() && flex.iter().all(|f| *f == 0.0) {
+        for &i in &autos {
+            sizes[i] += free / autos.len() as f32;
         }
     }
     // Flexible tracks share what's left; a track whose share is below its base keeps its
@@ -209,6 +251,10 @@ fn size_tracks(tracks: &[Track], contrib: &[(f32, f32)], available: Option<f32>,
         }
     }
     sizes
+}
+
+fn stretches(align: Alignment) -> bool {
+    matches!(align, Alignment::Normal | Alignment::Stretch)
 }
 
 /// Offsets of track starts after `align`ing them in `space` (start, center, end, space-*).
@@ -349,18 +395,20 @@ impl<'t> Ctx<'t, '_> {
         rows = (0..n_rows).map(|i| track_at(&rows[..explicit_rows], &s.grid_auto_rows, i)).collect();
 
         // 3. Columns.
-        let mut contrib = vec![(0.0f32, 0.0f32); n_cols];
+        let mut contrib = vec![Contribution::default(); n_cols];
         for (it, a) in items.iter().zip(&placed) {
             if a.cols.len() == 1 {
                 let (mn, mx) = self.intrinsic(it);
                 let m = margins(&it.style, content_w);
-                let c = &mut contrib[a.cols.start];
-                c.0 = c.0.max(mn + m.l + m.r);
-                c.1 = c.1.max(mx + m.l + m.r);
+                let st = &it.style;
+                let edges = border(st).h() + padding(st, content_w).h();
+                let least = least(st.width, st.min_width, st.overflow_x, mn, edges, |w| border_box_width(st, w, content_w));
+                let m = m.l + m.r;
+                contrib[a.cols.start].grow(least + m, mn + m, mx + m);
             }
         }
         let col_space = content_w - col_gap * (n_cols.saturating_sub(1)) as f32;
-        let col_sizes = size_tracks(&cols, &contrib, Some(col_space.max(0.0)), content_w);
+        let col_sizes = size_tracks(&cols, &contrib, Some(col_space.max(0.0)), content_w, stretches(s.justify_content));
         let col_x = track_offsets(&col_sizes, col_gap, Some(content_w), s.justify_content);
         let span_w = |a: &Area| col_sizes[a.cols.clone()].iter().sum::<f32>() + col_gap * (a.cols.len().saturating_sub(1)) as f32;
 
@@ -387,19 +435,22 @@ impl<'t> Ctx<'t, '_> {
             let h = f.rect.h + m.t + m.b;
             frags.push((f, h));
         }
-        let mut row_contrib = vec![(0.0f32, 0.0f32); n_rows];
-        for ((_, h), a) in frags.iter().zip(&placed) {
+        let mut row_contrib = vec![Contribution::default(); n_rows];
+        for ((it, (f, h)), a) in items.iter().zip(&frags).zip(&placed) {
             if a.rows.len() == 1 {
-                let c = &mut row_contrib[a.rows.start];
-                c.0 = c.0.max(*h);
-                c.1 = c.1.max(*h);
+                let st = &it.style;
+                let edges = border(st).v() + padding(st, content_w).v();
+                let least = least(st.height, st.min_height, st.overflow_y, f.rect.h, edges, |l| border_box_height(st, l.px, content_w));
+                row_contrib[a.rows.start].grow(least + h - f.rect.h, *h, *h);
             }
         }
         let row_space = spec_h.map(|h| (h - row_gap * (n_rows.saturating_sub(1)) as f32).max(0.0));
-        let mut row_sizes = size_tracks(&rows, &row_contrib, row_space, spec_h.unwrap_or(0.0));
+        let mut row_sizes = size_tracks(&rows, &row_contrib, row_space, spec_h.unwrap_or(0.0), stretches(s.align_content));
         // Spanning items put what doesn't fit on the last row they cross.
         for ((_, h), a) in frags.iter().zip(&placed) {
-            if a.rows.len() > 1 {
+            // Flexible ones have shared the space already, whatever is in them (§6.6).
+            let flexible = row_space.is_some() && rows[a.rows.clone()].iter().any(|t| matches!(t.max, Breadth::Fr(_)));
+            if a.rows.len() > 1 && !flexible {
                 let have: f32 = row_sizes[a.rows.clone()].iter().sum::<f32>() + row_gap * (a.rows.len() - 1) as f32;
                 if *h > have {
                     row_sizes[a.rows.end - 1] += h - have;
@@ -474,7 +525,6 @@ pub(super) fn explicit_columns(s: &oxide_css::ComputedStyle) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxide_css::values::LengthPercentage as LP;
 
     fn fixed(px: f32) -> Track {
         Track { min: Breadth::Fixed(LP::px(px)), max: Breadth::Fixed(LP::px(px)) }
@@ -482,6 +532,11 @@ mod tests {
 
     fn fr(f: f32) -> Track {
         Track { min: Breadth::Auto, max: Breadth::Fr(f) }
+    }
+
+    fn size_tracks(tracks: &[Track], contrib: &[(f32, f32)], available: Option<f32>, basis: f32) -> Vec<f32> {
+        let contrib: Vec<_> = contrib.iter().map(|&(min, max)| Contribution { least: min, min, max }).collect();
+        super::size_tracks(tracks, &contrib, available, basis, true)
     }
 
     #[test]
