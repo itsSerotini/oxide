@@ -1,21 +1,22 @@
-# Oxide — Handoff after Phase 9
+# Oxide — Handoff after Phase 10
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
 ## 1. Project snapshot & current status
 
-**What works end to end:** type a URL, or pass it on the command line. Oxide fetches it over HTTPS (HTTP/1.1 or HTTP/2), decodes the charset, parses the HTML5 into an arena DOM and fetches stylesheets and `@import`s concurrently. It then runs the cascade (parallel selector matching, `::before`/`::after`), builds the box tree and lays out block, inline, float, flex, table and positioned content. The result is a display list painted with wgpu inside the framed viewport. Images stream in after first paint and trigger a relayout. `<video>` and `<audio>` play via MSE and progressive MP4 with hardware-isolated OS decoding, WASAPI audio output and fullscreen. Links show hover feedback and navigate. Scrolling is smooth.
+**What works end to end:** type a URL, or pass it on the command line. Oxide fetches it over HTTPS (HTTP/1.1 or HTTP/2), decodes the charset, parses the HTML5 into an arena DOM and fetches stylesheets and `@import`s concurrently. It then runs the cascade (parallel selector matching, `::before`/`::after`), builds the box tree and lays out block, inline, float, flex, table and positioned content. The result is a display list painted with wgpu inside the framed viewport. Images stream in after first paint and trigger a relayout. `<video>` and `<audio>` play via MSE and progressive MP4 with hardware-isolated OS decoding, WASAPI audio output and fullscreen. Pages can start dedicated Web Workers, and CSS transition and animation events fire (values don't animate yet). Links show hover feedback and navigate. Scrolling is smooth.
 
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **318 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **341 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 35 (+1 ignored) · html 26 · css 38 · layout 41 · gfx 3 · media 24 · core 36 + 17 (page thread) · ui 25 · js 66 · oxide (bin) 7 (renderer processes) |
+| Tests per crate | net 35 (+1 ignored) · html 26 · css 41 · layout 43 · gfx 3 · media 24 · core 38 + 18 (page thread) · ui 25 · js 75 · bench 4 · oxide (bin) 9 (renderer processes) |
+| `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
 
@@ -38,9 +39,11 @@ cargo run -- --dump <url> --js                    # same, through the real loade
 cargo run -- --dump <url> --click <selector>      # also click an element via page JS; prints navigations and hit-test result
 cargo run -- --dump <url> --js --eval <js> --net    # evaluate in the settled page; list its requests (also --wait, --settle, --timeout, --height, --resize WxH, --no-follow; §6e–§6f)
 OXIDE_TRACE_DOM=1 …                               # log destructive DOM operations from scripts (remove/move/innerHTML/textContent)
+OXIDE_SINGLE_PROCESS=1 OXIDE_SAMPLE=prof.txt …     # sample the page thread (release build; §6g) and write its hottest functions to prof.txt
+cargo bench -p oxide-bench                        # parse, style, restyle, layout and Boa benches on generated fixtures
 ```
 
-**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684`.
+**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684` → Phase 10 on branch `claude/phase10-7bb558` (none merged yet).
 
 ---
 
@@ -985,9 +988,53 @@ Built on branch `claude/phase9-464684` (cut from `phase8`). NEXT_STEPS "Phase 9"
 
 - **YouTube watch page:** plays picture and sound from the start; play/pause, mute and volume work through YouTube's own controls (verified headless with `--eval` clicking `.ytp-play-button` etc., and visually in the app).
 - **Progressive MP4:** verified end to end in unit tests (real H.264/AAC, faststart and `moov` at end) and headless against MDN's `flower.mp4` (`<video src>` and `<source>` selection, play, seek, `ended`).
-- **Site protection (not worked around):** SABR responses carry `STREAM_PROTECTION_STATUS` (UMP part 58) = 2 (attestation pending) from the start and 3 (required) after a seek outside the buffered range; then seeks get no media and after ~60 s the player stops itself (removes `src`, shows "Something went wrong"). Oxide never contacts the WAA endpoints (`jnn-pa.googleapis.com`); Chrome sends a 92-byte PO token in the request's streamer context, Oxide a 10-byte placeholder. Likely needs IndexedDB / Web Workers / `crypto.subtle` for YouTube's PO-token minter; this is the user's decision for a later phase.
+- **Site protection (not worked around):** SABR responses carry `STREAM_PROTECTION_STATUS` (UMP part 58) = 2 (attestation pending) from the start and 3 (required) after a seek outside the buffered range; then seeks get no media and after ~60 s the player stops itself (removes `src`, shows "Something went wrong"). Oxide never contacts the WAA endpoints (`jnn-pa.googleapis.com`); Chrome sends a 92-byte PO token in the request's streamer context, Oxide a 10-byte placeholder. Phase 10 found the PO-token path uses none of IndexedDB, Web Workers or `crypto.subtle` (§6g).
 - **YouTube UI quirks:** YouTube's control bar is laid out but not painted in the app (same family as Phase 8 gap 22); the `f` shortcut is ignored; fullscreen requests target `<html>` as in Chrome.
 - **Differences from Chrome:** no time-stretching (playback rates ≠ 1 run on the wall clock, muted); NV12→RGBA runs on the CPU; no shared memory for decoded frames across IPC; Windows-only decoding (Media Foundation) and audio (WASAPI); no WebM demuxer (VP9/Opus not offered); no frame fullscreen; network response bodies aren't streamed incrementally into `ReadableStream`; no HDR.
+
+## 6g. Phase 10: speed, Web Workers, paint and CSS gaps
+
+Built on branch `claude/phase10-7bb558` (cut from `claude/phase9-464684`), one commit per change; speed commits record bench and profile numbers. NEXT_STEPS "Phase 10" has the gap table.
+
+**Benchmarks (`crates/oxide-bench`).** Criterion benches on generated fixtures (no saved pages, offline, deterministic): `pipeline` (HTML parse, CSS parse, `compute_styles`, hover and subtree restyle, layout with `FixedMeasurer`; a 50-card page with 200 rules and a 1,000-card page with 3,000 rules) and `js` (Boa parse, compile, run and eval of a 2,000-function bundle in one IIFE; call, `apply`, method/property, for-of and closure loops). Both use the browser's allocator. CI runs `cargo bench -p oxide-bench -- --test` (each bench once). Compare with `cargo bench -p oxide-bench -- --save-baseline x` / `--baseline x`.
+
+**Profiling (`oxide-core/src/sampler.rs`).** `samply` and WPR need ETW and an elevated prompt. With `OXIDE_SAMPLE=<file>` (and `OXIDE_SINGLE_PROCESS=1`, since the sandboxed renderer can't write files) a thread suspends the page thread every ~1.5 ms, walks its stack with the unwind tables, and every 5 s rewrites `<file>` with the hottest functions, self and inclusive, symbolised from the PDB (use a release build). Windows x86-64 only.
+
+**What the profile says (YouTube results page, release).** The page thread is busy ~17 s. Natives are <1%; it is Boa interpreting JS: timers 54% (YouTube's scheduler wraps jobs in `Function.prototype.apply`), promise jobs 20%, scripts 17% (parse 12.6%, compile 5%). Within that: the Windows heap took ~25–30% (fixed below), the GC ~22% (25 full collections per load; the live heap grows from 0.4 M to 1.5 M objects, the last collections take ~500 ms each, ~4.8 s in total), closure creation ~7%, array-iterator result objects ~10%.
+
+**Speed changes**
+- **mimalloc** is the global allocator (browser, renderers, benches): the heap's share fell to ~10%, page-thread busy time 15.8 → 14.6 s, HTML/CSS parse, style and layout benches 25–45% faster.
+- **Hang detection no longer misfires on big scripts.** The renderer's inbox thread answers the watchdog's pings itself when the page finished a task since the ping, is idle, or is inside Boa's parser/compiler (`oxide_js::Progress`). Running code never counts, so `while (true) {}` is still reported and stopped. Before, a multi-second bundle compile (or the initial scripts, which run before the page loop) could raise the "not responding" bar or the 30 s kill.
+- **Measured, not changed (user decisions):** the GC threshold at 3× the live heap instead of 2× cut GC time 4.8 → 3.2 s per load but raised the peak heap ~365 → ~500 MB. Lazy compilation, fewer allocations per call, an `apply` fast path, array-iterator fast paths and the quadratic `Vec::contains` in declaration instantiation all live in `boa_engine`, which isn't vendored (154k lines). See §8.1 and the report.
+
+**Web Workers (gap 15)**
+- `new Worker(url)` runs a second Boa engine on its own thread of the renderer (`oxide-js/src/worker.rs`) with a worker global (`worker.js`): `self`, `location`, `navigator` (mirrors the page's), `EventTarget`, `MessageEvent`/`ErrorEvent`, timers, console, `TextEncoder`/`TextDecoder`, `Blob`/`File`, `URL`, `performance`, `crypto.getRandomValues`, `structuredClone`, `MessageChannel`, `postMessage`, `importScripts`, `close()`.
+- Scripts: same-origin URLs (fetched by the broker like `<script src>`, through the blocking, id-matched `FromPage::LoadScriptSync`, so page and worker threads may ask at once) and `blob:` URLs the page made (the page hands over the source). `importScripts` takes http(s) and data: URLs, cross-origin too. Module workers throw a TypeError.
+- Messages: `messaging.js`, shared by page and workers, is a structured clone to a tagged JSON tree (cycles, shared references, Map/Set/Date/RegExp, ArrayBuffer and typed arrays sharing buffers, BigInt, Error, Blob/File, -0/NaN/undefined; DataCloneError for functions, symbols, nodes). The page's `structuredClone` used to be a JSON round trip.
+- MessagePorts cross engines: a port id is owned by the engine that allocated it and moves with the message that transfers it; the `Hub` routes by owner. reCAPTCHA's handshake (its worker transfers a port to the page with `postMessage("recaptcha-setup", [port])`) works.
+- Errors fire `error` at the worker global; unhandled ones are logged and fire an ErrorEvent at the `Worker` (a script that fails to load fires a plain Event). `terminate()` stops a worker before its next task; workers die with their page.
+- `crypto.getRandomValues`/`randomUUID` (page and workers) now use the OS CSPRNG (`getrandom`); they used `Math.random()` and gave a `Uint32Array` only 8 random bits per element.
+
+**Paint and layout**
+- Percentage `min-width`/`max-width` count as unset when sizing intrinsically (they resolved against 0, so every `max-width: 100%` flex item was 0 px wide). This was gap 22: YouTube's byline, view counts and channel names now paint.
+- A flex item's automatic minimum size uses its contents' min-content width, not its own `width`; percent-sized replaced elements (`<svg style="width: 100%">`) are compressible (min-content 0). YouTube's 24 px icon boxes in 12 px badges now fit.
+- CSS `fill` is an inherited property and colours an inline SVG's root unless it has its own `fill` attribute; YouTube's `fill: currentcolor` icons no longer paint black.
+
+**CSS transition and animation events (gap 19).** `oxide-css` parses the `transition-*` and `animation-*` longhands and shorthands into `ComputedStyle::motion` and keeps `@keyframes` names. The broker diffs each restyle (`oxide-core/src/motion.rs`) and schedules `transitionrun`/`transitionstart`/`transitionend` per changed property (37 animatable longhands, `all`, common shorthands) and `animationstart`/`animationend` for new animation names whose keyframes exist; due events go to the page as `HostMsg::Motion` and fire as trusted, bubbling `TransitionEvent`/`AnimationEvent`s. Values still jump to the end state.
+
+**Tooling.** `oxide --dump` prints an element's opacity and visibility when they aren't the defaults.
+
+**Re-checked sites**
+- **Google search:** still answers 429 with its `/sorry` reCAPTCHA page (Oxide doesn't disguise itself). The reCAPTCHA anchor frame now creates its worker at load (`webworker.js` → `importScripts` of the gstatic bundle) with no errors. Solving the challenge is the user's job in the app; it wasn't attempted.
+- **YouTube attestation:** playback still stops after ~45–60 s. The bundles show the PO-token path doesn't use Workers, IndexedDB or `crypto.subtle`: it runs Google's BotGuard VM on the main thread (Oxide loads it: `/js/th/….js`, then posts `/youtubei/v1/att/log`) and would then call the WAA `Create`/`GenerateIT` endpoints over XHR, which Oxide never reaches. The likely cause is the BotGuard VM failing or never calling back in Boa; its error strings (`va`, `MDA:Timeout`, `BSO:Unknown`) didn't show up in `yt.logging.errors.log` within 70 s. Nothing here tries to get around it.
+
+**Phase 10 limits** (NEXT_STEPS has the full list):
+- YouTube is still slow: ~17 s of page-thread work per load, nearly all in Boa's interpreter and GC.
+- YouTube results show a duplicate byline above the channel row. YouTube's `isBylineHidden(data, radioMeta)` binding reads `noByline` without depending on it, so it sees a different property order in Oxide than in Chrome.
+- The watch page's control bar still doesn't show. With YouTube's own CSS and the same classes it lays out correctly in a reduction, but in the live page it gets no box; this needs a hover check in the app.
+- Mini-guide labels (gap 17) are hidden by YouTube itself (`no-labels`, `rail`, `hidden` on `.title`), in Chromium too: not a bug.
+- The search box (gap 18) still lacks its rounded end and mic button, and duration badges paint twice ("2:292:29").
+- `--dump` doesn't feed image sizes to layout (images there lay out 0 px tall); the app does.
 
 ## 7. Icon assets & icon rendering
 
@@ -1062,14 +1109,17 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 9. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
+Updated after Phase 10. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
 
 ### 8.1 Next steps
 
-Phases 8 and 9 are done as far as they go (§6e, §6f). Next is **Phase 10: fast page loads and open site gaps**, plus the user's call on the APIs YouTube's PO-token minter likely needs (IndexedDB, Web Workers, `crypto.subtle`):
-- **Performance (Milestone 4 & gap 14b):** Boa's ~18 s of scheduled YouTube script execution and parse/compile speed, benchmarks, incremental restyle after DOM mutations (plus a Bloom filter), faster large stylesheets, and a compositor with damage tracking and retained layers.
-- **Web Workers (gap 15):** a second Boa runtime per worker in the renderer with `postMessage` (unblocks Google reCAPTCHA and sites using workers).
-- **Paint & CSS gaps:** YouTube's results byline (gap 22), watch-page control bar paint (Phase 9 gap 14, same family), mini-guide entries (gap 17), small paint gaps (gap 18), and CSS transition/animation events (gap 19).
+Phases 8–10 are done as far as they go (§6e, §6f, §6g). What's next, by impact:
+- **JavaScript speed (the main gap; needs the user's decision, see NEXT_STEPS "Phase 10").** YouTube keeps the page thread busy ~17 s, nearly all in Boa's interpreter and GC. Two routes: (a) vendor `boa_engine` (154k lines, a copy like `vendor/boa_ast`) and patch lazy compilation, the call path, `apply`, array-iterator fast paths, closure creation and the quadratic `Vec::contains`; realistic gain ~1.5–2×. (b) Move to a faster engine (QuickJS-ng through rquickjs, or V8 through rusty_v8): several times faster, but `oxide-js`'s natives and Boa-specific parts (Annex B `[[IsHTMLDDA]]`, module hooks, job queue) would be rewritten; V8 adds a large prebuilt C++ library. Also open: the GC threshold trade-off (3× live: −1.6 s, +~135 MB peak).
+- **YouTube attestation:** find why BotGuard's VM doesn't complete in Boa (hook YouTube's error logger earlier in the load, compare the VM's environment probes). Only standard APIs may be added; nothing may get around the check.
+- **YouTube paint:** watch-page control bar (lays out in isolation, no box in the live page), duplicate results byline (binding order), search box end and mic button (gap 18), doubled duration badges.
+- **Milestone 4:** incremental restyle and a Bloom filter for descendant selectors (`style/large` takes ~1 s for 12k elements × 3k rules in the benches), compositor damage tracking and retained layers.
+- **Workers:** fetch/XHR, IndexedDB and WebSockets inside workers, module and shared workers, detaching transferred ArrayBuffers, interrupting a worker stuck in a loop.
+- **Transitions:** animate values (opacity and transform first), `transitioncancel`, `animationiteration`.
 - **Phase 9 follow-ups (limits listed in §6f):** WebM demuxer (VP9/Opus when OS MFTs exist), incremental network body streaming for `Response.body`, shared memory and GPU NV12→RGBA for high-res video, audio time-stretching for rates ≠ 1, frame fullscreen, non-Windows decoding/audio, HDR.
 
 **Phase 7 follow-ups (limits listed in §6d):**
@@ -1128,6 +1178,15 @@ Phases 8 and 9 are done as far as they go (§6e, §6f). Next is **Phase 10: fast
 - **Canvas bitmaps don't bump `ImageStore::version`** (`insert_quiet`), so animations don't relayout. Anything that affects layout must still use `insert`.
 - **Line endings again.** `cargo fmt` and multi-line `perl` edits can leave files with LF or mixed endings; Git normalizes them, but later CRLF-anchored patterns then miss. Normalize touched files (`sed -i 's/\r$//; s/$/\r/'`) or write patterns with `\r?\n`.
 
+**Phase 10**
+- **Geometry is lazy.** The browser sends element boxes only for nodes the page has asked about. A one-shot `--eval` of `getBoundingClientRect()` on a node nothing measured before returns zeros: evaluate twice with a `--wait` in between.
+- **`getComputedStyle` is a stub** (it reads the `style` attribute). Use `--dump`'s styled tree (display, size, colours, opacity, visibility) or a reduction page.
+- **Reductions:** `--dump` doesn't load `file://`. Pass a `data:text/html,…` URL (PowerShell: `[uri]::EscapeDataString`), which can still link real stylesheets.
+- **Profiling:** a release build plus `OXIDE_SINGLE_PROCESS=1 OXIDE_SAMPLE=<file>`. dbghelp needs the PDB next to the exe (`target/release/oxide.pdb`).
+- **Worker threads** share nothing with the page engine: everything crosses as a string through the `Hub`. New worker APIs go in `worker.js` with natives in `worker.rs`; anything a page and a worker share (structured clone, ports) goes in `messaging.js`.
+- **The page loop doesn't answer pings anymore;** the inbox thread does, from `oxide_js::Progress`. Code that does long non-JS work on the page thread should count as a task (`call_global`) or mark itself, or the watchdog will report the page.
+- **Compare with Chromium** in the desktop app's built-in browser (its JS tool reads YouTube's DOM and classes), before assuming a YouTube difference is Oxide's bug (the mini-guide labels weren't).
+
 **Profile and persistence**
 - **Profile location.** It defaults to `%LOCALAPPDATA%\Oxide\Profile`. When launched from the Claude desktop app, `%LOCALAPPDATA%` may be virtualised to the app's private copy. Set `OXIDE_PROFILE` to a fixed folder when the session must be shared between launches.
 - **Schema versioning.** `browser.db`, `cookies.db` (v2), `Cache/http.db` (v2) and `Local Storage.db` (v1) keep their version in `PRAGMA user_version`, applied by `oxide_net::schema::migrate` from each store's `MIGRATIONS` list (`profile.rs`, `cookies.rs`, `cache.rs`, `storage.rs`). A step is SQL or Rust (`Migration::Code`).
@@ -1142,7 +1201,7 @@ Phases 8 and 9 are done as far as they go (§6e, §6f). Next is **Phase 10: fast
 - **Interfaces belong on their prototypes.** Polyfills (ShadyDOM, Polymer) read and patch descriptors on specific interface prototypes, and some only define a method when the base lacks it. New element members go on the interface that has them in the spec (`give`/`reflect` in the prelude), not on `Element.prototype`.
 - **`Vary` keeps one variant per URL.** Requests that alternate between variants (for example a document and an image at one URL) refetch each time. Store several variants if that shows up in practice.
 - **`restyle_for_state` (incremental hover/focus restyle)** doesn't cover state selectors that reach siblings (`a:hover + b`). Those need a full `compute_styles`.
-- **Google search** first serves a JS check page; Oxide now runs it to the end, and Google then answers with a 429 `/sorry` page whose reCAPTCHA widget renders in an iframe. Don't try to disguise Oxide (user-agent spoofing, faking fingerprints) or otherwise get around bot detection. The legitimate path is letting the user solve the captcha, which now needs Web Workers.
+- **Google search** first serves a JS check page; Oxide now runs it to the end, and Google then answers with a 429 `/sorry` page whose reCAPTCHA widget renders in an iframe. Don't try to disguise Oxide (user-agent spoofing, faking fingerprints) or otherwise get around bot detection. The legitimate path is letting the user solve the captcha in the app (its worker runs since Phase 10).
 - **Debugging pages headless:**
   - `oxide --dump <url> --js` loads a page and runs its scripts with no window.
   - `--click <selector>` clicks an element through the page's JS.
