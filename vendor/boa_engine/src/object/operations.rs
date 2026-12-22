@@ -1417,6 +1417,19 @@ impl JsValue {
         // 3. Let len be ? LengthOfArrayLike(obj).
         let len = obj.length_of_array_like(context)?;
 
+        // Oxide patch: `f.apply(this, array)` and `Reflect.apply` read each element with a
+        // generic Get (a property key, a descriptor) and checked its type against all eight.
+        // An array or unmapped `arguments` object whose dense storage covers the whole
+        // length has no holes or accessors and ordinary [[Get]]: copy the storage. (Mapped
+        // `arguments` alias parameters, so they keep the generic path.)
+        if element_types.is_empty()
+            && (obj.is_array() || obj.is::<crate::builtins::function::arguments::UnmappedArguments>())
+            && let Some(dense) = obj.borrow().properties().to_dense_indexed_properties()
+            && dense.len() as u64 == len
+        {
+            return Ok(dense.into_iter().collect());
+        }
+
         // 4. Let list be a new empty List.
         let mut list = Vec::with_capacity(len as usize);
 

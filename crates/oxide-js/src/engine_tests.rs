@@ -92,3 +92,44 @@ fn declaration_instantiation_keeps_its_name_rules() {
     }
     assert!(eval("let dup = 1; eval('var dup = 2')").starts_with("threw SyntaxError"));
 }
+
+#[test]
+fn apply_fast_path_matches_the_spec() {
+    let cases = [
+        ("function f(a, b, c) { return [a, b, c].join(); } f.apply(null, [1, 'x', true])", "\"1,x,true\""),
+        // Holes read through the prototype chain; trailing holes are undefined.
+        (
+            "Array.prototype[1] = 'p'; const r = (function () { return [...arguments].join(); }).apply(null, [0, , 2, ,]); delete Array.prototype[1]; r",
+            "\"0,p,2,\"",
+        ),
+        // Accessor elements run.
+        (
+            "const a = [1]; Object.defineProperty(a, 1, { get() { return 'g'; } }); Math.max.apply(null, [3, 9]) + (function () { return arguments[1]; }).apply(null, a)",
+            "\"9g\"",
+        ),
+        // Mapped arguments alias their parameters; the aliased value is what's passed on.
+        (
+            "function inner() { return [...arguments].join(); } function outer(a) { a = 'changed'; return inner.apply(null, arguments); } outer('orig', 2)",
+            "\"changed,2\"",
+        ),
+        (
+            "function inner() { return [...arguments].join(); } function outer(a) { 'use strict'; a = 'changed'; return inner.apply(null, arguments); } outer('orig', 2)",
+            "\"orig,2\"",
+        ),
+        // Array-likes, typed arrays, proxies and Reflect.apply.
+        ("(function () { return arguments.length + ':' + arguments[1]; }).apply(null, { length: 2, 1: 'b' })", "\"2:b\""),
+        ("Math.max.apply(null, new Uint8Array([4, 200, 7]))", "200"),
+        ("const p = new Proxy([1, 2], { get(t, k) { return k === 'length' ? 2 : t[k] * 10; } }); Math.max.apply(null, p)", "20"),
+        ("Reflect.apply(Math.min, null, [5, 3, 8])", "3"),
+        // A length that doesn't match the storage (set larger) reads undefined past the end.
+        (
+            "const a = [1, 2]; a.length = 4; (function () { return arguments.length + ':' + arguments[3]; }).apply(null, a)",
+            "\"4:undefined\"",
+        ),
+        // Bad argument lists still throw.
+        ("try { (function () {}).apply(null, 5); 'no' } catch (e) { e.name }", "\"TypeError\""),
+    ];
+    for (src, want) in cases {
+        assert_eq!(eval(src), want, "{src}");
+    }
+}

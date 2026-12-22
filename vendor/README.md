@@ -68,3 +68,9 @@ Patches (each marked "Oxide patch" in the source):
    opcode builds the object on demand (`last_result_object`). A replaced `next`, typed
    arrays, holes, getters and array-likes behave as before. Measured: `for-of` over
    100,000 elements 54.7 → 34.4 ms (−37%).
+3. **`apply` copies dense storage** (`object/operations.rs`, `create_list_from_array_like`):
+   for an array or unmapped `arguments` object whose dense storage covers its whole
+   length, the argument list is a copy of that storage instead of a generic `Get` and an
+   eight-way type check per element. Mapped `arguments`, holes, accessors, array-likes,
+   typed arrays and proxies keep the generic path. Small gain (~5% on 2-argument `apply`
+   calls; more with long lists): most of `apply`'s cost is re-entering the interpreter.
