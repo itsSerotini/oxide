@@ -986,17 +986,24 @@ fn rect(c: &mut Call) -> Result<Value> {
     let id = NodeId(c.number(0)?.unwrap_or(0.0) as u32);
     let found = with(|st| {
         st.bring_up_to_date(id);
-        st.geometry.get(&id).copied()
+        st.box_now(id)
     });
-    match found {
-        Some(r) => Ok(Value::list(r.iter().map(|v| Value::from(*v as f64)))),
-        None => Ok(Value::Null),
-    }
+    Ok(box_value(found))
+}
+
+/// `finishedRect(id)`: the same from the browser's last layout, for observers.
+fn finished_rect(c: &mut Call) -> Result<Value> {
+    let id = NodeId(c.number(0)?.unwrap_or(0.0) as u32);
+    Ok(box_value(with(|st| st.geometry.get(&id).copied())))
+}
+
+fn box_value(b: Option<[f32; 4]>) -> Value {
+    b.map_or(Value::Null, |b| Value::list(b.iter().map(|v| Value::from(*v as f64))))
 }
 
 /// `[scrollX, scrollY, pageWidth, pageHeight]`.
 fn scroll_state(_: &mut Call) -> Result<Value> {
-    let ((x, y), (w, h)) = with(|st| (st.scroll, st.page_size));
+    let ((x, y), (w, h)) = with(|st| (st.scroll, st.page_size_now()));
     Ok(Value::list([x, y, w, h].map(Value::from)))
 }
 
@@ -1546,6 +1553,7 @@ pub(crate) fn register(engine: &mut Engine) {
         ("setUrl", set_url, 1),
         ("viewport", viewport, 0),
         ("rect", rect, 1),
+        ("finishedRect", finished_rect, 1),
         ("scrollState", scroll_state, 0),
         ("scrollTo", scroll_to, 2),
         ("postMessage", post_message, 4),

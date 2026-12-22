@@ -641,20 +641,15 @@ impl Runtime {
         self.set_layout_of(now, boxes, page);
     }
 
-    /// [`Runtime::set_layout`] for the document's `revision`. One that is older than what
-    /// a script has measured since is dropped: the browser is laying out a newer one.
+    /// [`Runtime::set_layout`] for the document's `revision`. Scripts that have measured a
+    /// newer document since keep seeing that one; observers see this layout.
     pub fn set_layout_of(&mut self, revision: u64, boxes: impl IntoIterator<Item = (NodeId, [f32; 4])>, page: (f32, f32)) {
-        let taken = natives::with(|st| {
-            let ok = st.accept_layout(revision, page.0);
-            if ok {
-                st.geometry = boxes.into_iter().collect();
-                st.page_size = page;
-            }
-            ok
+        natives::with(|st| {
+            st.geometry = boxes.into_iter().collect();
+            st.page_size = page;
+            st.layout_came(revision);
         });
-        if taken {
-            self.call_global("__oxide_geometry", &[]);
-        }
+        self.call_global("__oxide_geometry", &[]);
     }
 
     /// The page was scrolled (by the user or after a `scrollTo`): fires `scroll`.

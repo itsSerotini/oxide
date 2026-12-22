@@ -218,7 +218,45 @@ impl<T: Copy> Sides<T> {
     }
 }
 
-pub type CustomProperties = HashMap<String, Arc<Vec<CV>>>;
+///
+/// An element holds what it sets and shares the rest with its parent: sites define
+/// thousands at the root, and any number of elements set a few more.
+#[derive(Debug, Default, PartialEq)]
+pub struct CustomProperties {
+    /// `None`: back to the initial value, which is none.
+    own: HashMap<String, Option<Arc<Vec<CV>>>>,
+    inherited: Option<Arc<CustomProperties>>,
+}
+
+impl CustomProperties {
+    /// Up to this many are copied to a child that sets its own, so that a deep tree
+    /// doesn't make a long chain to look through.
+    const COPIED: usize = 32;
+
+    /// What a child of `parent` that sets some starts from.
+    fn inherit(parent: &Arc<Self>) -> Self {
+        match &parent.inherited {
+            Some(p) if parent.own.len() <= Self::COPIED => Self { own: parent.own.clone(), inherited: Some(p.clone()) },
+            _ => Self { own: HashMap::new(), inherited: Some(parent.clone()) },
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Arc<Vec<CV>>> {
+        let mut at = Some(self);
+        while let Some(c) = at {
+            if let Some(v) = c.own.get(name) {
+                return v.as_ref();
+            }
+            at = c.inherited.as_deref();
+        }
+        None
+    }
+
+    /// How many the element sets itself (some of its ancestors' may count too).
+    pub fn own_len(&self) -> usize {
+        self.own.len()
+    }
+}
 
 /// Computed values for one element. Lengths are in CSS px; percentages are kept for layout.
 #[derive(Debug, Clone)]
@@ -440,7 +478,7 @@ impl ComputedStyle {
             grid_column_end: crate::grid::GridLine::Auto,
             row_gap: LP::ZERO,
             column_gap: LP::ZERO,
-            custom: Arc::new(HashMap::new()),
+            custom: Arc::default(),
             content: None,
         }
     }
@@ -1701,7 +1739,7 @@ impl Styles {
 }
 
 struct Matched<'a> {
-    rules: SmallVec<[IndexedRule<'a>; 32]>,
+    rules: Vec<IndexedRule<'a>>,
     inline: Vec<Declaration>,
     /// Presentational hints from legacy attributes (`bgcolor`, `width`, `align`…).
     hints: Vec<Declaration>,
@@ -1930,7 +1968,7 @@ pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleConte
             let mut rules = SmallVec::new();
             scopes.candidates(doc, &ctx.state, id, 0, &mut rules);
             let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
-            let m = Matched { rules, inline, hints: presentational_hints(doc, id) };
+            let m = Matched { rules: rules.to_vec(), inline, hints: presentational_hints(doc, id) };
             let parent_style = style_parent(doc, id).and_then(|p| styles.styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
             let is_root = doc.node(id).parent == Some(Document::ROOT);
             let style = cascade_one(&m, &parent_style, is_root, root_font_size, ctx);
@@ -1945,7 +1983,7 @@ pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleConte
                 if prules.is_empty() {
                     continue;
                 }
-                let pm = Matched { rules: prules, inline: Vec::new(), hints: Vec::new() };
+                let pm = Matched { rules: prules.to_vec(), inline: Vec::new(), hints: Vec::new() };
                 let ps = cascade_one(&pm, &style, false, root_font_size, ctx);
                 if ps.content.is_some() && ps.display != Display::None {
                     map.insert(id, Arc::new(ps));
@@ -1972,20 +2010,23 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
 fn cascade(doc: &Document, scopes: &Scopes<'_>, ctx: &StyleContext) -> Styles {
     let t0 = Instant::now();
     // Parallel selector matching: read-only over the DOM and the index.
-    type PseudoRules<'a> = SmallVec<[IndexedRule<'a>; 32]>;
-    let matched: Vec<Option<(Matched, PseudoRules, PseudoRules)>> = (0..doc.len() as u32)
-        .into_par_iter()
-        .map(|i| {
-            let id = NodeId(i);
+    // Only the nodes in the tree (scripts leave many detached), in tree order, not id
+    // order: scripts can move nodes under parents created later. Most have few rules and
+    // no pseudo-elements, and what's kept for each is no larger than that.
+    let order = cascade_order(doc, Document::ROOT, false);
+    type WithPseudos<'a> = (Matched<'a>, Vec<IndexedRule<'a>>, Vec<IndexedRule<'a>>);
+    let matched: Vec<Option<WithPseudos>> = order
+        .par_iter()
+        .map_init(SmallVec::new, |found, &id| {
             let e = doc.element(id)?;
-            let mut rules = SmallVec::new();
-            scopes.candidates(doc, &ctx.state, id, 0, &mut rules);
+            let mut matching = |which| {
+                found.clear();
+                scopes.candidates(doc, &ctx.state, id, which, found);
+                found.to_vec()
+            };
+            let (rules, before, after) = (matching(0), matching(1), matching(2));
             let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
             let hints = presentational_hints(doc, id);
-            let mut before = SmallVec::new();
-            scopes.candidates(doc, &ctx.state, id, 1, &mut before);
-            let mut after = SmallVec::new();
-            scopes.candidates(doc, &ctx.state, id, 2, &mut after);
             Some((Matched { rules, inline, hints }, before, after))
         })
         .collect();
@@ -1999,14 +2040,12 @@ fn cascade(doc: &Document, scopes: &Scopes<'_>, ctx: &StyleContext) -> Styles {
     let mut root_font_size = 16.0;
     let mut before = HashMap::new();
     let mut after = HashMap::new();
-    // Tree order, not id order: scripts can move nodes under parents created later.
-    // Detached nodes (removed by scripts) get no style.
-    for id in cascade_order(doc, Document::ROOT, false) {
+    for (id, matched) in order.into_iter().zip(matched) {
         let i = id.index();
-        let Some((m, before_rules, after_rules)) = &matched[i] else { continue };
+        let Some((m, before_rules, after_rules)) = matched else { continue };
         let parent_style = style_parent(doc, id).and_then(|p| styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
         let is_root = doc.node(id).parent == Some(Document::ROOT);
-        let style = cascade_one(m, &parent_style, is_root, root_font_size, ctx);
+        let style = cascade_one(&m, &parent_style, is_root, root_font_size, ctx);
         if is_root {
             root_font_size = style.font_size;
         }
@@ -2015,7 +2054,7 @@ fn cascade(doc: &Document, scopes: &Scopes<'_>, ctx: &StyleContext) -> Styles {
             if rules.is_empty() {
                 continue;
             }
-            let pm = Matched { rules: rules.clone(), inline: Vec::new(), hints: Vec::new() };
+            let pm = Matched { rules, inline: Vec::new(), hints: Vec::new() };
             let ps = cascade_one(&pm, &style, false, root_font_size, ctx);
             if ps.content.is_some() && ps.display != Display::None {
                 map.insert(id, Arc::new(ps));
@@ -2071,35 +2110,27 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
     let mut custom: Option<CustomProperties> = None;
     for (_, _, _, _, d) in &decls {
         if d.name.starts_with("--") {
-            let map = custom.get_or_insert_with(|| (*parent.custom).clone());
-            match keyword(&d.value).as_deref() {
-                Some("initial") => {
-                    map.remove(&d.name);
-                }
-                Some("inherit" | "unset") => match parent.custom.get(&d.name) {
-                    Some(v) => {
-                        map.insert(d.name.clone(), v.clone());
-                    }
-                    None => {
-                        map.remove(&d.name);
-                    }
-                },
-                _ => {
-                    map.insert(d.name.clone(), Arc::new(d.value.clone()));
-                }
-            }
+            let map = custom.get_or_insert_with(|| CustomProperties::inherit(&parent.custom));
+            let value = match keyword(&d.value).as_deref() {
+                Some("initial") => None,
+                Some("inherit" | "unset") => parent.custom.get(&d.name).cloned(),
+                _ => Some(Arc::new(d.value.clone())),
+            };
+            map.own.insert(d.name.clone(), value);
         }
     }
     if let Some(mut map) = custom {
-        // Resolve var() inside custom properties so lookups are flat.
-        let snapshot = map.clone();
-        for v in map.values_mut() {
-            if has_var(v) {
-                match substitute(v, &snapshot, 0) {
-                    Some(sub) => *v = Arc::new(sub),
-                    None => *v = Arc::new(Vec::new()),
-                }
-            }
+        // Resolve var() inside custom properties so lookups are flat. Inherited ones are.
+        let resolved: Vec<_> = map
+            .own
+            .iter()
+            .filter_map(|(k, v)| {
+                let v = v.as_ref().filter(|v| has_var(v))?;
+                Some((k.clone(), Arc::new(substitute(v, &map, 0).unwrap_or_default())))
+            })
+            .collect();
+        for (k, v) in resolved {
+            map.own.insert(k, Some(v));
         }
         s.custom = Arc::new(map);
     }
@@ -2546,6 +2577,28 @@ mod tests {
         assert_eq!(b.color, Rgba::rgb(0xd96b43));
         assert_eq!(b.margin.top, LPA::Lp(LP::px(8.0)));
         assert_eq!(b.padding.left, LP::px(7.0));
+    }
+
+    /// Elements that set custom properties share the inherited ones instead of copying them.
+    #[test]
+    fn custom_properties_are_shared_down_the_tree() {
+        let root: String = (0..100).map(|i| format!("--r{i}: {i}px; ")).collect();
+        let css = format!(
+            ":root {{ {root} --w: 1px }}
+             #a {{ --own: var(--r7); --r8: initial }}
+             #b {{ --own: inherit; --r9: 90px; --twice: calc(var(--r9) * 2) }}
+             #c {{ --r9: unset; width: var(--r8, 5px); height: var(--own); margin-left: var(--twice); margin-right: var(--r9); margin-top: var(--r99) }}
+             #d {{ --r9: 1px; margin-right: var(--r9) }}"
+        );
+        let (d, s) = styles("<div id=a><div id=b><div id=c>x</div></div></div><div id=d>y</div>", &css);
+        let c = by_id(&d, &s, "c");
+        assert_eq!((c.width, c.height), (LPA::Lp(LP::px(5.0)), LPA::Lp(LP::px(7.0))), "removed by #a; from #a through #b");
+        assert_eq!((c.margin.left, c.margin.right), (LPA::Lp(LP::px(180.0)), LPA::Lp(LP::px(90.0))));
+        assert_eq!(c.margin.top, LPA::Lp(LP::px(99.0)));
+        assert_eq!(by_id(&d, &s, "d").margin.right, LPA::Lp(LP::px(1.0)));
+        assert!(c.custom.own_len() < 10, "the root's aren't copied");
+        let bases = ["c", "d"].map(|n| by_id(&d, &s, n).custom.inherited.clone().unwrap());
+        assert!(Arc::ptr_eq(&bases[0], &bases[1]));
     }
 
     #[test]

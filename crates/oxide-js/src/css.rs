@@ -190,12 +190,13 @@ impl State {
             self.styles.done = Resolved::default();
             self.styles.done_for = Some(now);
         }
+        let size = |n: Option<NodeId>| n.and_then(|n| self.box_now(n)).map(|b| (b[2], b[3]));
+        let (own, outer) = (size(Some(id)), size(self.doc.parent_element(id)));
         let Styles { resolver, done, .. } = &mut self.styles;
         let r = &resolver.as_ref()?.2;
-        let size = |n: Option<NodeId>| n.and_then(|n| self.geometry.get(&n)).map(|b| (b[2], b[3]));
         let (style, used) = match pseudo {
-            "" => (r.style(&self.doc, self.estate, done, id)?, Used { size: size(Some(id)), container: size(self.doc.parent_element(id)) }),
-            p => (r.pseudo(&self.doc, self.estate, done, id, p == "before")?, Used { size: None, container: size(Some(id)) }),
+            "" => (r.style(&self.doc, self.estate, done, id)?, Used { size: own, container: outer }),
+            p => (r.pseudo(&self.doc, self.estate, done, id, p == "before")?, Used { size: None, container: own }),
         };
         property(&style, name, &used)
     }

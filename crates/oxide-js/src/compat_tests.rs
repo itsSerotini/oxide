@@ -1285,10 +1285,15 @@ fn measuring_what_was_just_restyled_lays_it_out() {
     expect(&mut r, &[("(page.setAttribute('wide', ''), w('player'))", "900"), ("(page.removeAttribute('wide'), w('player'))", "700")]);
     // A layout of the document before that comes too late to count; the next one counts.
     assert!(r.take_dirty());
+    // Observers see only finished layouts, not what a script measured in between.
+    run(
+        &mut r,
+        "window.sizes = []; new ResizeObserver((e) => sizes.push(e[0].contentRect.width)).observe(document.getElementById('player'));",
+    );
     r.set_layout_of(old, [(player, [0.0, 0.0, 600.0, 10.0])], (1000.0, 600.0));
-    expect(&mut r, &[("w('player')", "700")]);
+    expect(&mut r, &[("w('player')", "700"), ("sizes.join()", "600")]);
     r.set_layout_of(old + 1, [(player, [0.0, 0.0, 701.0, 10.0])], (1000.0, 600.0));
-    expect(&mut r, &[("w('player')", "701")]);
+    expect(&mut r, &[("w('player')", "701"), ("sizes.join()", "600,701")]);
     // `resize` comes with the next layout, which may still be one for the old size: its
     // handler measures the new size. The browser's layout of that counts, though the
     // document is the same.

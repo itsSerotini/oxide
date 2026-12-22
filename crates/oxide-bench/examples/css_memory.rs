@@ -37,6 +37,6 @@ fn main() {
     println!(
         "{} rules, {} custom properties",
         r.sheets().iter().map(|s| s.style_rule_count()).sum::<usize>(),
-        s.map_or(0, |s| s.custom.len())
+        s.map_or(0, |s| s.custom.own_len())
     );
 }

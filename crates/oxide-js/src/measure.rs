@@ -30,21 +30,29 @@ const AFTER_INPUT: Duration = Duration::from_millis(250);
 /// The same after the window's size changed, when pages lay everything out again.
 const AFTER_RESIZE: Duration = Duration::from_millis(800);
 
+struct Forced {
+    revision: u64,
+    boxes: HashMap<NodeId, [f32; 4]>,
+    page_size: (f32, f32),
+}
+
 pub(crate) struct Measuring {
     /// Elements restyled by a script, with the document revision that first has it, and
     /// whether that can only show in the boxes inside (custom properties).
     restyled: HashMap<NodeId, (u64, bool)>,
     /// The viewport changed.
     resized: bool,
-    /// The revision the last forced layout was of.
-    forced: u64,
+    /// The last forced layout, while the browser's is of an older document.
+    /// Observers don't see it: they report finished layouts, and a script can measure
+    /// halfway through its changes.
+    forced: Option<Forced>,
     spent: Duration,
     since: Instant,
 }
 
 impl Default for Measuring {
     fn default() -> Self {
-        Self { restyled: HashMap::new(), resized: false, forced: 0, spent: Duration::ZERO, since: Instant::now() }
+        Self { restyled: HashMap::new(), resized: false, forced: None, spent: Duration::ZERO, since: Instant::now() }
     }
 }
 
@@ -86,18 +94,30 @@ impl State {
         m.spent = m.spent.min(m.allowed().saturating_sub(if resized { AFTER_RESIZE } else { AFTER_INPUT }));
     }
 
-    /// Takes a layout of the browser's `width` wide, unless this side has measured a
-    /// newer document.
-    pub fn accept_layout(&mut self, revision: u64, width: f32) -> bool {
-        self.measuring.resized &= (width - self.viewport.0).abs() > 0.5;
-        self.measuring.restyled.retain(|_, (r, _)| *r > revision);
-        revision >= self.measuring.forced
+    /// The browser's layout of `revision` is in.
+    pub fn layout_came(&mut self, revision: u64) {
+        let width = self.page_size.0;
+        let m = &mut self.measuring;
+        // One for the size before a resize may still have been on its way.
+        let fits = (width - self.viewport.0).abs() <= 0.5;
+        m.resized &= !fits;
+        m.restyled.retain(|_, (r, _)| *r > revision);
+        m.forced.take_if(|f| f.revision <= revision && fits);
+    }
+
+    /// `id`'s box in the newest layout of either side.
+    pub fn box_now(&self, id: NodeId) -> Option<[f32; 4]> {
+        self.measuring.forced.as_ref().map_or(&self.geometry, |f| &f.boxes).get(&id).copied()
+    }
+
+    pub fn page_size_now(&self) -> (f32, f32) {
+        self.measuring.forced.as_ref().map_or(self.page_size, |f| f.page_size)
     }
 
     /// Lays the page out if `id`'s box is known to be out of date.
     pub fn bring_up_to_date(&mut self, id: NodeId) {
         let m = &self.measuring;
-        if m.restyled.is_empty() && !m.resized || !self.geometry.contains_key(&id) || self.viewport.0 < 1.0 {
+        if m.restyled.is_empty() && !m.resized || self.box_now(id).is_none() || self.viewport.0 < 1.0 {
             return;
         }
         let mut at = Some(id);
@@ -113,14 +133,14 @@ impl State {
         let t = Instant::now();
         let styles = self.all_styles();
         // Pictures keep the size they had: only the browser knows them.
-        let sizes = |n: NodeId| self.geometry.get(&n).map(|b| (b[2], b[3])).filter(|s| s.0 > 0.0 && s.1 > 0.0);
+        let sizes = |n: NodeId| self.box_now(n).map(|b| (b[2], b[3])).filter(|s| s.0 > 0.0 && s.1 > 0.0);
         let (w, h) = self.viewport;
         let (list, _) = oxide_layout::layout_document_with(&self.doc, &styles, &self.form, w, h, &mut Approximate, &sizes);
-        self.geometry = list.element_boxes().into_iter().collect();
-        self.page_size = (list.width, list.height);
+        let boxes = list.element_boxes().into_iter().collect();
+        let revision = self.doc.revision + u64::from(self.dirty);
+        self.measuring.forced = Some(Forced { revision, boxes, page_size: (list.width, list.height) });
         self.measuring.restyled.clear();
         self.measuring.resized = false;
-        self.measuring.forced = self.doc.revision + u64::from(self.dirty);
         self.measuring.spent += t.elapsed();
         tracing::debug!(ms = t.elapsed().as_secs_f32() * 1000.0, "layout forced by a script");
     }

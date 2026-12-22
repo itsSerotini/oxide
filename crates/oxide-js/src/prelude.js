@@ -3993,7 +3993,7 @@
       const root = mkRect(-ml, -mt, vw + ml + mr, vh + mt + mb);
       const entries = [];
       for (const [el, was] of this._targets) {
-        const r = laidOut ? O.rect(el.__oxideId) : null;
+        const r = laidOut ? O.finishedRect(el.__oxideId) : null;
         let hit = !laidOut, ratio = hit ? 1 : 0, br = rect(), ir = rect();
         if (r) {
           const x = r[0] - s[0], y = r[1] - s[1];
@@ -4051,7 +4051,7 @@
       const entries = [];
       for (const [el, last] of this._targets) {
         if (last === null && !el.isConnected) continue;
-        const r = O.rect(el.__oxideId);
+        const r = O.finishedRect(el.__oxideId);
         const w = r ? r[2] : 0, h = r ? r[3] : 0;
         if (last === null || w !== last[0] || h !== last[1]) { this._targets.set(el, [w, h]); entries.push(new ResizeObserverEntry(el, w, h)); }
       }
