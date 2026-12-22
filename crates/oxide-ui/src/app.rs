@@ -19,6 +19,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
+use crate::capture::Capture;
 use crate::chrome;
 use crate::commands::Command;
 use crate::palette::Target;
@@ -94,6 +95,7 @@ struct WindowState {
     /// Where history, bookmarks and the session are saved (`None`: memory only).
     profile: Option<Profile>,
     last_save: Instant,
+    capture: Option<Capture>,
     /// The viewport size last sent to each tab's broker, and the latest one shown.
     viewports: std::collections::HashMap<oxide_core::TabId, (u64, f32, f32)>,
     last_viewport: Option<(f32, f32)>,
@@ -129,6 +131,10 @@ impl App {
             use winit::platform::macos::WindowAttributesExtMacOS;
             // Keep the native traffic lights; content extends underneath the titlebar.
             attrs = attrs.with_decorations(true).with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
+        }
+        let capture = Capture::from_env();
+        if capture.is_some() {
+            attrs = Capture::place(attrs);
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
         let gfx = pollster::block_on(Gfx::new(window.clone()))?;
@@ -191,6 +197,7 @@ impl App {
             page_pointer: None,
             ime: None,
             profile,
+            capture,
             viewports: Default::default(),
             last_viewport: None,
             geometry_sent: Default::default(),
@@ -410,7 +417,13 @@ impl WindowState {
         };
         self.shell.perf.build_ms = build_start.elapsed().as_secs_f32() * 1000.0;
 
+        if let Some(c) = &self.capture {
+            c.before_frame(&mut self.gfx);
+        }
         let stats = self.gfx.render(&self.scene, theme.p().bg_sidebar);
+        if let Some(c) = &self.capture {
+            c.after_frame(&mut self.gfx);
+        }
         if stats.presented {
             self.shell.perf.encode_ms = stats.encode_ms;
             if outcome.animating {

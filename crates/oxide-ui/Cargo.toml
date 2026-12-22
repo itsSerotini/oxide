@@ -18,6 +18,7 @@ pollster.workspace = true
 arboard.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+image.workspace = true
 
 [lints]
 workspace = true

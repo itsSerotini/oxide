@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod brand;
+pub mod capture;
 pub mod chrome;
 pub mod clear_data;
 pub mod commands;

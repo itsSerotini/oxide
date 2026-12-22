@@ -34,6 +34,9 @@ pub struct Gfx {
     viewport: Viewport,
     text_renderers: Vec<TextRenderer>,
     adapter_info: wgpu::AdapterInfo,
+    /// Whether the next frame is to be kept, and the last one that was.
+    capture: bool,
+    captured: Option<(u32, u32, Vec<u8>)>,
     // Dropped last: the surface must not outlive the window.
     window: Arc<Window>,
 }
@@ -110,6 +113,8 @@ impl Gfx {
             viewport,
             text_renderers: Vec::new(),
             adapter_info,
+            capture: false,
+            captured: None,
             window,
         })
     }
@@ -135,6 +140,49 @@ impl Gfx {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+    }
+
+    /// Keeps the next presented frame's pixels for [`Gfx::take_capture`].
+    pub fn capture_next_frame(&mut self) {
+        if !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
+            self.config.usage |= wgpu::TextureUsages::COPY_SRC;
+            self.surface.configure(&self.device, &self.config);
+        }
+        self.capture = true;
+    }
+
+    /// The captured frame: width, height and RGBA pixels.
+    pub fn take_capture(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.captured.take()
+    }
+
+    /// Records a copy of the frame into a buffer that can be read; also its row stride.
+    fn copy_frame(&self, frame: &wgpu::Texture, encoder: &mut wgpu::CommandEncoder) -> (wgpu::Buffer, u32) {
+        let stride = (frame.width() * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("oxide capture"),
+            size: stride as u64 * frame.height() as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None };
+        encoder.copy_texture_to_buffer(frame.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout }, frame.size());
+        (buffer, stride)
+    }
+
+    /// Waits for the copy and unpacks it.
+    fn read_frame(&self, buffer: &wgpu::Buffer, stride: u32, (w, h): (u32, u32)) -> Option<Vec<u8>> {
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let data = buffer.slice(..).get_mapped_range().ok()?;
+        let bgra = matches!(self.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for row in data.chunks(stride as usize).take(h as usize) {
+            for p in row[..(w * 4) as usize].chunks(4) {
+                out.extend(if bgra { [p[2], p[1], p[0], 255] } else { [p[0], p[1], p[2], 255] });
+            }
+        }
+        Some(out)
     }
 
     /// Paints `scene` and presents it.
@@ -244,7 +292,11 @@ impl Gfx {
                 self.quads.draw(&mut pass, over);
             }
         }
+        let copy = std::mem::take(&mut self.capture).then(|| self.copy_frame(&frame.texture, &mut encoder));
         self.queue.submit(Some(encoder.finish()));
+        if let Some((buffer, stride)) = copy {
+            self.captured = self.read_frame(&buffer, stride, size).map(|pixels| (size.0, size.1, pixels));
+        }
         self.window.pre_present_notify();
         self.queue.present(frame);
         self.atlas.trim();
