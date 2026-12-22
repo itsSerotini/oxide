@@ -4807,12 +4807,20 @@
     dispatch(global, ev);
     if (!ev.defaultPrevented) O.log('error', 'Uncaught (in promise) ' + fmt(reason) + (reason && reason.stack ? '\n' + reason.stack : ''));
   };
-  global.__oxide_resize = () => { dispatch(global, new Event('resize')); mediaChanged(); };
+  // The viewport changed. What `resize` handlers measure must be the page at the new
+  // size, so they run once the browser has laid it out (or soon, if it has no need to).
+  let resizeDue = 0;
+  const fireResize = () => {
+    if (!resizeDue) return;
+    clearTimeout(resizeDue); resizeDue = 0;
+    dispatch(global, new Event('resize')); mediaChanged();
+  };
+  global.__oxide_resize = () => { clearTimeout(resizeDue); resizeDue = setTimeout(fireResize, 200); };
   // Images the parser created load like any other.
   updateImagesIn(0);
   // So do media elements, once the page's scripts have run.
   setTimeout(() => global.__oxide_mediaParsed(), 0);
-  global.__oxide_geometry = () => { recheckIntersections(); recheckResizes(); };
+  global.__oxide_geometry = () => { fireResize(); recheckIntersections(); recheckResizes(); };
   global.__oxide_scrolled = () => { dispatch(document, new Event('scroll')); dispatch(global, new Event('scroll')); recheckIntersections(); };
   global.__oxide_fetchDone = (id, ok, status, statusText, url, body, headers) => {
     const p = pending.get(id);

@@ -1093,8 +1093,11 @@ fn media_queries_report_changes() {
         "var m = matchMedia('(max-width: 600px)'), log = []; m.addEventListener('change', (e) => log.push(e.matches)); m.onchange = () => log.push('on');",
     );
     r.set_viewport(500.0, 700.0);
+    r.set_layout([], (500.0, 700.0));
     r.set_viewport(400.0, 700.0);
+    r.set_layout([], (400.0, 700.0));
     r.set_viewport(900.0, 700.0);
+    r.set_layout([], (900.0, 700.0));
     expect(&mut r, &[("log.join() + (m instanceof MediaQueryList)", "true,on,false,ontrue")]);
 }
 
@@ -1238,4 +1241,23 @@ fn inner_html_depends_on_the_element() {
             ("$('a').value + $('a').children.length", "<b>x</b> <0"),
         ],
     );
+}
+
+#[test]
+fn resize_handlers_measure_the_new_layout() {
+    // YouTube sizes its video from the player's box when the window changes.
+    let mut r = rt("<div id=d></div>");
+    let d = r.with_document(|doc| {
+        doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| &*e.name == "div")).unwrap()
+    });
+    r.set_layout([(d, [0.0, 0.0, 800.0, 10.0])], (800.0, 600.0));
+    run(
+        &mut r,
+        "window.seen = []; addEventListener('resize', () => seen.push(innerWidth + ':' + document.getElementById('d').offsetWidth));",
+    );
+    r.set_viewport(500.0, 600.0);
+    expect(&mut r, &[("seen.length", "0")]);
+    r.set_layout([(d, [0.0, 0.0, 500.0, 10.0])], (500.0, 600.0));
+    r.set_layout([(d, [0.0, 0.0, 500.0, 10.0])], (500.0, 600.0));
+    expect(&mut r, &[("seen.join()", "500:500")]);
 }
