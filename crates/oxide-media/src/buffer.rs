@@ -14,7 +14,21 @@ pub struct TrackBuffer {
     bytes: usize,
     /// After a removal or abort, frames are dropped until the next keyframe.
     need_key: bool,
+    /// The run of frames being appended (MSE's coded frame group).
+    group: Option<Group>,
     pub video: bool,
+}
+
+/// An unbroken run of appended frames, which can span many appends. It owns `[start, end)`:
+/// every buffered frame presented there came with it. With B-frames an append can end
+/// between a frame and the ones shown before it, so overlap has to be judged against what
+/// was buffered before the run, never against the run itself.
+#[derive(Debug, Clone, Copy)]
+struct Group {
+    last_dts: Micros,
+    last_duration: Micros,
+    start: Micros,
+    end: Micros,
 }
 
 /// `[start, end)` in microseconds, sorted and disjoint.
@@ -22,7 +36,7 @@ pub type Ranges = Vec<(Micros, Micros)>;
 
 impl TrackBuffer {
     pub fn new(video: bool) -> Self {
-        TrackBuffer { samples: Vec::new(), bytes: 0, need_key: true, video }
+        TrackBuffer { samples: Vec::new(), bytes: 0, need_key: true, group: None, video }
     }
 
     pub fn len(&self) -> usize {
@@ -44,12 +58,15 @@ impl TrackBuffer {
     /// The next append must start with a keyframe (`SourceBuffer.abort()`, a seek).
     pub fn require_key(&mut self) {
         self.need_key = true;
+        self.group = None;
     }
 
     /// Adds coded frames: `offset` is `timestampOffset`, `window` the append window. Frames
     /// they overlap are replaced, and frames that depended on replaced ones are dropped.
     pub fn append(&mut self, frames: Vec<Sample>, offset: Micros, window: (Micros, Micros)) {
+        // The frames of the current group not yet in `samples`, and what it owned before them.
         let mut incoming = Vec::with_capacity(frames.len());
+        let mut owned = self.group.map(|g| (g.start, g.end));
         for mut s in frames {
             s.pts = s.pts.saturating_add(offset);
             s.dts = s.dts.saturating_add(offset);
@@ -59,20 +76,36 @@ impl TrackBuffer {
                 self.need_key = true;
                 continue;
             }
-            if self.need_key {
-                if !s.key {
-                    continue;
-                }
+            // Decoding going back, or jumping ahead, starts another group.
+            let back = self.group.is_some_and(|g| s.dts < g.last_dts);
+            let ahead = self.group.is_some_and(|g| s.dts.saturating_sub(g.last_dts) > g.last_duration.saturating_mul(2));
+            self.need_key |= back;
+            if self.need_key && !s.key {
+                continue;
+            }
+            if self.need_key || ahead {
+                self.insert(std::mem::take(&mut incoming), owned);
+                self.group = None;
+                owned = None;
                 self.need_key = false;
             }
+            let g = self.group.get_or_insert(Group { last_dts: s.dts, last_duration: 0, start: s.pts, end });
+            g.last_dts = s.dts;
+            g.last_duration = s.duration.max(1);
+            g.start = g.start.min(s.pts);
+            g.end = g.end.max(end);
             incoming.push(s);
         }
-        if incoming.is_empty() {
-            return;
+        self.insert(incoming, owned);
+    }
+
+    /// Buffers frames of the current group, which owned `owned` before them. Older frames in
+    /// the time it owns now are replaced.
+    fn insert(&mut self, incoming: Vec<Sample>, owned: Option<(Micros, Micros)>) {
+        let Some(g) = self.group.filter(|_| !incoming.is_empty()) else { return };
+        if owned != Some((g.start, g.end)) {
+            self.remove_overlap(g.start, g.end, owned);
         }
-        let start = incoming.iter().map(|s| s.pts).min().unwrap_or(0);
-        let end = incoming.iter().map(|s| s.pts + s.duration.max(1)).max().unwrap_or(0);
-        self.remove_overlap(start, end);
         for s in incoming {
             self.bytes += s.data.len();
             let at = self.samples.partition_point(|x| x.dts <= s.dts);
@@ -83,14 +116,19 @@ impl TrackBuffer {
     /// Removes frames presented in `[start, end)`, and frames that depend on them (up to the
     /// next keyframe).
     pub fn remove(&mut self, start: Micros, end: Micros) {
-        self.remove_overlap(start, end);
+        self.remove_overlap(start, end, None);
     }
 
-    fn remove_overlap(&mut self, start: Micros, end: Micros) {
+    /// Frames in `keep` belong to the group being appended: they stay, and older frames
+    /// around them don't depend on them.
+    fn remove_overlap(&mut self, start: Micros, end: Micros, keep: Option<(Micros, Micros)>) {
         let mut dropping = false;
         let mut bytes = self.bytes;
         let video = self.video;
         self.samples.retain(|s| {
+            if keep.is_some_and(|(a, b)| s.pts >= a && s.pts < b) {
+                return true;
+            }
             let hit = s.pts >= start && s.pts < end;
             if s.key && !hit {
                 dropping = false;
@@ -244,6 +282,59 @@ mod tests {
         assert_eq!(b.buffered(), vec![(0, 800_000)]);
         b.remove(0, 400_000);
         assert_eq!(b.buffered(), vec![(400_000, 800_000)]);
+    }
+
+    /// 25 fps in decode order I P B B P B B…: each P is shown after the two Bs behind it.
+    fn reordered(start: Micros, groups: i64) -> Vec<Sample> {
+        let mut pts = vec![0];
+        for g in 0..groups {
+            pts.extend([3 * g + 3, 3 * g + 1, 3 * g + 2]);
+        }
+        let at = |n: i64| start + n * 40_000;
+        pts.iter().enumerate().map(|(i, &p)| Sample { dts: at(i as i64 - 1), ..frame(at(p), i == 0) }).collect()
+    }
+
+    /// A plain MP4 is appended in batches that end anywhere in a GOP. A batch starting with
+    /// B-frames must not evict the P-frame they are shown before, which froze the picture.
+    #[test]
+    fn b_frames_split_across_appends() {
+        let all = reordered(0, 8);
+        for split in 1..all.len() {
+            let mut b = TrackBuffer::new(true);
+            b.append(all[..split].to_vec(), 0, ALL);
+            b.append(all[split..].to_vec(), 0, ALL);
+            assert_eq!(b.len(), all.len(), "split at {split}");
+        }
+        let mut b = TrackBuffer::new(true);
+        for s in &all {
+            b.append(vec![s.clone()], 0, ALL);
+        }
+        assert_eq!(b.len(), all.len());
+        assert_eq!(b.buffered(), vec![(0, 25 * 40_000)]);
+    }
+
+    /// The same, replacing frames buffered earlier: exactly the new ones remain, however
+    /// they are split.
+    #[test]
+    fn b_frames_replace_older_ones_across_appends() {
+        let all = reordered(0, 8);
+        for split in 1..all.len() {
+            let mut b = TrackBuffer::new(true);
+            let old = all.iter().map(|s| Sample { config: 7, ..s.clone() }).collect();
+            b.append(old, 0, ALL);
+            b.append(all[..split].to_vec(), 0, ALL);
+            b.append(all[split..].to_vec(), 0, ALL);
+            assert_eq!(b.len(), all.len(), "split at {split}");
+            assert!(b.samples().iter().all(|s| s.config == 0));
+        }
+    }
+
+    #[test]
+    fn decoding_backwards_needs_a_keyframe() {
+        let mut b = TrackBuffer::new(true);
+        b.append(gop(1_000_000, 10), 0, ALL);
+        b.append(gop(0, 10)[1..].to_vec(), 0, ALL);
+        assert_eq!(b.buffered(), vec![(1_000_000, 1_400_000)]);
     }
 
     #[test]
