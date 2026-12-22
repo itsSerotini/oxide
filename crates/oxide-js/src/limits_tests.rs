@@ -138,6 +138,24 @@ fn webassembly_compiles_and_runs() {
 }
 
 #[test]
+fn webassembly_streams_from_a_response() {
+    let mut rt = page();
+    run(
+        &mut rt,
+        "const bytes = new Uint8Array([0,97,115,109,1,0,0,0]);
+         const res = (type, status = 200) => new Response(bytes, { status, headers: { 'content-type': type } });
+         window.log = [];
+         const name = (e) => log.push(e.name);
+         WebAssembly.instantiateStreaming(Promise.resolve(res('application/wasm'))).then((r) => log.push(r.instance instanceof WebAssembly.Instance));
+         WebAssembly.compileStreaming(res('application/wasm')).then((m) => log.push(m instanceof WebAssembly.Module));
+         WebAssembly.compileStreaming(res('text/html')).catch(name);
+         WebAssembly.compileStreaming(res('application/wasm', 404)).catch(name);",
+    );
+    until(&mut rt, "log.length === 4");
+    assert_eq!(rt.eval("log.sort().join()").unwrap(), "TypeError,TypeError,true,true");
+}
+
+#[test]
 fn intl_formats_for_the_pages_language() {
     let mut rt = page();
     let mut show = |src: &str| rt.eval(src).unwrap();

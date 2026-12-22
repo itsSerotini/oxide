@@ -4460,4 +4460,20 @@
     webkitFullscreenEnabled: accessor(() => true),
   });
   global.__oxide_fullscreenExited = () => setFullscreen(null, false);
+
+  // --- WebAssembly from a response (the engine has the rest) ---
+  // The spec streams the body into the compiler; bodies arrive whole here.
+  async function wasmBytes(source) {
+    const res = await source;
+    if (!(res instanceof Response)) throw new TypeError('The source is not a Response.');
+    if (!res.ok) throw new TypeError('HTTP status code is not ok');
+    const type = (res.headers.get('content-type') || '').trim().toLowerCase();
+    if (type !== 'application/wasm') throw new TypeError("Incorrect response MIME type. Expected 'application/wasm'.");
+    return res.arrayBuffer();
+  }
+  const { compile, instantiate } = WebAssembly;
+  for (const [name, value] of Object.entries({
+    compileStreaming(source, options) { return wasmBytes(source).then((b) => compile(b, options)); },
+    instantiateStreaming(source, imports, options) { return wasmBytes(source).then((b) => instantiate(b, imports, options)); },
+  })) Object.defineProperty(WebAssembly, name, { value, writable: true, enumerable: true, configurable: true });
 })(globalThis);
