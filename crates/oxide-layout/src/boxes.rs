@@ -398,7 +398,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Wraps runs of inline children in anonymous blocks.
-    fn block_level_children(&self, children: Vec<Child>, style: &Arc<ComputedStyle>, _flex_container: bool) -> Vec<LayoutBox> {
+    fn block_level_children(&self, children: Vec<Child>, style: &Arc<ComputedStyle>, flex_container: bool) -> Vec<LayoutBox> {
         let mut out = Vec::new();
         let mut run: Vec<InlineItem> = Vec::new();
         let flush = |run: &mut Vec<InlineItem>, out: &mut Vec<LayoutBox>| {
@@ -415,16 +415,23 @@ impl<'a> Builder<'a> {
                 }
             }
         };
+        // Boxes out of flow don't end the lines around them: absolutely positioned ones
+        // wait for the end of the run (below its last line), floats go before it.
+        let mut absolute: Vec<LayoutBox> = Vec::new();
         for c in children {
             match c {
                 Child::Inline(i) => run.push(i),
+                Child::Block(b) if b.is_out_of_flow() => absolute.push(b),
+                Child::Block(b) if b.is_float() && !flex_container => out.push(b),
                 Child::Block(b) => {
                     flush(&mut run, &mut out);
+                    out.append(&mut absolute);
                     out.push(b);
                 }
             }
         }
         flush(&mut run, &mut out);
+        out.append(&mut absolute);
         out
     }
 }

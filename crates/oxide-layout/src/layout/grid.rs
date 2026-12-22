@@ -239,10 +239,9 @@ impl<'t> Ctx<'t, '_> {
         let mut items: Vec<&'t LayoutBox> = Vec::new();
         for c in &b.children {
             if c.is_out_of_flow() {
-                self.defer_absolute(c, b, off.0, off.1);
-            } else {
-                items.push(c);
+                continue;
             }
+            items.push(c);
         }
         items.sort_by_key(|c| c.style.order);
         let col_gap = s.column_gap.resolve(content_w);

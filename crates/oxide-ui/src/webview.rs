@@ -464,6 +464,12 @@ pub fn paint(
                     continue;
                 }
                 match node_image(page, *node) {
+                    Some(img) if page.document.element(*node).is_some_and(|e| &*e.name == "svg") => {
+                        let (dx, dy, w, h) = oxide_core::svg::fit(&page.document, *node, (img.width, img.height), (r.w, r.h));
+                        let prev = ui.push_clip(r);
+                        ui.image(draw(&img, Rect::new(r.x + dx, r.y + dy, w, h), [0.0, 0.0, 1.0, 1.0], 0.0, None));
+                        ui.restore_clip(prev);
+                    }
                     Some(img) => ui.image(draw(&img, r, [0.0, 0.0, 1.0, 1.0], 0.0, None)),
                     // Still loading (or broken): a quiet placeholder of the right size.
                     None if r.w >= 8.0 && r.h >= 8.0 => {

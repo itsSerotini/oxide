@@ -255,6 +255,21 @@ pub struct Fragment {
     pub baseline: Option<f32>,
     /// Bottom margin collapsed through from the last child (margin collapsing).
     pub collapsed_bottom: Option<f32>,
+    /// Where this box's out-of-flow children would have been (layout's own use).
+    pub(crate) statics: Vec<StaticPosition>,
+    /// The box is the containing block of the absolutely positioned boxes in it.
+    pub(crate) contains_absolute: bool,
+}
+
+/// The static position of an absolutely positioned box: where it goes on an axis it has
+/// no offsets on. `rect` (in its parent's border box) is the space it is aligned in, at
+/// `align` (0: start, 1: end) on each axis. Empty in block layout: just a point.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StaticPosition {
+    /// Address of the box, which identifies it.
+    pub of: usize,
+    pub rect: Rect,
+    pub align: (f32, f32),
 }
 
 impl Fragment {
@@ -563,9 +578,8 @@ impl Flattener {
         let x = origin.0 + f.rect.x + f.rel.0;
         let y = origin.1 + f.rect.y + f.rel.1;
         let opacity = opacity * f.opacity;
-        if opacity <= 0.0 {
-            return;
-        }
+        // Transparent boxes paint nothing, but pages measure them and the pointer hits them.
+        let painted = f.visible && opacity > 0.0;
         let r = Rect::new(x, y, f.rect.w, f.rect.h);
         let start = self.mark();
         // This box's transform, about its origin, applied to everything it paints.
@@ -574,7 +588,7 @@ impl Flattener {
             Xf { sx: t.sx, sy: t.sy, tx: px * (1.0 - t.sx) + t.tx.resolve(r.w), ty: py * (1.0 - t.sy) + t.ty.resolve(r.h) }
         });
         let child_chain: Vec<Xf> = chain.iter().copied().chain(xf).collect();
-        if f.visible {
+        if painted {
             // The first shadow is on top.
             for s in f.shadows.iter().rev() {
                 let rect = Rect::new(r.x + s.x - s.spread, r.y + s.y - s.spread, r.w + 2.0 * s.spread, r.h + 2.0 * s.spread);
@@ -664,9 +678,7 @@ impl Flattener {
         if clipped.is_some() {
             self.out.items.push(PaintItem::PopClip);
         }
-        if f.visible
-            && let Some((o, offset)) = &f.outline
-        {
+        if painted && let Some((o, offset)) = &f.outline {
             let d = offset + o.widths[0];
             let mut paint = o.clone();
             for c in &mut paint.colors {
@@ -686,6 +698,7 @@ impl Flattener {
     }
 
     fn item(&mut self, it: &Item, x: f32, y: f32, opacity: f32) {
+        let from = self.out.items.len();
         match it {
             Item::Text { x: tx, y: ty, width, text, font, color, baseline, decoration, decoration_color, link } => {
                 let (ax, ay) = (x + tx, y + ty);
@@ -734,6 +747,9 @@ impl Flattener {
                 f.scroller = self.scroll_stack.last().copied();
                 self.out.fields.push(f);
             }
+        }
+        if opacity <= 0.0 {
+            self.out.items.truncate(from);
         }
     }
 

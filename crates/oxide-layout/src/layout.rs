@@ -19,7 +19,7 @@ use oxide_html::{Document, FormState};
 
 use crate::Rect;
 use crate::boxes::{self, BoxKind, InlineItem, LayoutBox, Replaced};
-use crate::display::{self, Background, BgImage, BorderPaint, DisplayList, Fragment, Hit, Item};
+use crate::display::{self, Background, BgImage, BorderPaint, DisplayList, Fragment, Hit, Item, StaticPosition};
 use crate::text::{FontSpec, TextMeasurer};
 
 mod field;
@@ -78,18 +78,21 @@ pub fn layout_document_with(
         redone: 0,
         redo_limit: 4 * stats.boxes + 64,
     };
-    ctx.abs.push(AbsFrame { owner: std::ptr::null(), pending: Vec::new() });
+    ctx.abs.push(AbsFrame::default());
     let mut bfc = Bfc::default();
     let m_root = margins(&root.style, viewport_w);
     let mut frag = ctx.block(&root, viewport_w, Some(viewport_h), &mut bfc, (m_root.l, m_root.t), None, false);
     frag.rect.x = m_root.l;
     frag.rect.y = m_root.t;
     // Absolutely positioned boxes whose containing block is the initial containing block.
-    let frame = ctx.abs.pop().expect("root frame");
+    // Those inside them that are fixed join the queue.
     let icb = Rect::new(-frag.rect.x, -frag.rect.y, viewport_w, viewport_h);
-    for p in frame.pending {
-        let f = ctx.absolute(p.b, icb, (p.sx, p.sy));
-        frag.children.push(f);
+    loop {
+        let pending = std::mem::take(&mut ctx.abs[0].pending);
+        if pending.is_empty() {
+            break;
+        }
+        ctx.absolutes(pending, icb, &mut frag);
     }
     let content_h = (frag.rect.bottom() + m_root.b).max(bfc.bottom()).max(viewport_h);
 
@@ -222,6 +225,43 @@ fn clamp_height(s: &ComputedStyle, h: f32, cb_w: f32, cb_h: Option<f32>) -> f32 
 /// sizes of their own.
 fn takes_height(b: &LayoutBox) -> bool {
     !matches!(b.kind, BoxKind::Table | BoxKind::Replaced(_))
+}
+
+fn address(b: &LayoutBox) -> usize {
+    b as *const LayoutBox as usize
+}
+
+/// How a flex or grid container `parent` aligns an out-of-flow `child` (see
+/// [`StaticPosition`]).
+fn static_align(parent: &ComputedStyle, child: &ComputedStyle) -> (f32, f32) {
+    let share = |a: Alignment| match a {
+        Alignment::Center | Alignment::SpaceAround | Alignment::SpaceEvenly => 0.5,
+        Alignment::FlexEnd | Alignment::End | Alignment::SelfEnd | Alignment::Right => 1.0,
+        _ => 0.0,
+    };
+    let or = |own: Alignment, items: Alignment| share(if own == Alignment::Auto { items } else { own });
+    let cross = or(child.align_self, parent.align_items);
+    if matches!(parent.display, Display::Grid | Display::InlineGrid) {
+        return (or(child.justify_self, parent.justify_items), cross);
+    }
+    let main = share(parent.justify_content);
+    match parent.flex_direction {
+        FlexDirection::Row => (main, cross),
+        FlexDirection::RowReverse => (1.0 - main, cross),
+        FlexDirection::Column => (cross, main),
+        FlexDirection::ColumnReverse => (cross, 1.0 - main),
+    }
+}
+
+/// The static positions noted under `frag`, relative to its border box: all of them
+/// (`all`), or only those of boxes `frag`'s contains.
+fn collect_statics(frag: &Fragment, at: (f32, f32), all: bool, out: &mut HashMap<usize, StaticPosition>) {
+    for s in &frag.statics {
+        out.insert(s.of, StaticPosition { rect: s.rect.translate(at.0, at.1), ..*s });
+    }
+    for c in frag.children.iter().filter(|c| all || !c.contains_absolute) {
+        collect_statics(c, (at.0 + c.rect.x + c.rel.0, at.1 + c.rect.y + c.rel.1), all, out);
+    }
 }
 
 /// Whether anything inside `b` is laid out differently when its height changes.
@@ -564,15 +604,10 @@ struct Slot<'t> {
     rowspan: usize,
 }
 
-struct AbsPending<'t> {
-    b: &'t LayoutBox,
-    sx: f32,
-    sy: f32,
-}
-
+/// Absolutely positioned boxes waiting for their containing block to be laid out.
+#[derive(Default)]
 struct AbsFrame<'t> {
-    owner: *const LayoutBox,
-    pending: Vec<AbsPending<'t>>,
+    pending: Vec<&'t LayoutBox>,
 }
 
 struct Ctx<'t, 'm> {
@@ -670,7 +705,8 @@ impl<'t> Ctx<'t, '_> {
 
         let positioned = s.position != Position::Static;
         if positioned {
-            self.abs.push(AbsFrame { owner: b as *const _, pending: Vec::new() });
+            self.abs.push(AbsFrame::default());
+            frag.contains_absolute = true;
         }
 
         let off = (bd.l + pd.l, bd.t + pd.t);
@@ -696,6 +732,7 @@ impl<'t> Ctx<'t, '_> {
                 match definite(s.min_height, cb_h).map(content_of) {
                     Some(min) if spec_h.is_none() && min > h + 0.5 && self.may_redo() => {
                         frag.children.clear();
+                        frag.statics.clear();
                         frag.baseline = None;
                         self.redo(|c| c.flex_or_grid(b, content_w, Some(min), off, &mut frag))
                     }
@@ -800,10 +837,7 @@ impl<'t> Ctx<'t, '_> {
         if positioned {
             let frame = self.abs.pop().expect("pushed above");
             let cb = Rect::new(bd.l, bd.t, bb_w - bd.h(), frag.rect.h - bd.v());
-            for p in frame.pending {
-                let f = self.absolute(p.b, cb, (p.sx, p.sy));
-                frag.children.push(f);
-            }
+            self.absolutes(frame.pending, cb, &mut frag);
             frag.positioned = true;
             frag.z = s.z_index.unwrap_or(0);
             if matches!(s.position, Position::Relative | Position::Sticky) {
@@ -828,7 +862,13 @@ impl<'t> Ctx<'t, '_> {
     }
 
     fn flex_or_grid(&mut self, b: &'t LayoutBox, content_w: f32, spec_h: Option<f32>, off: (f32, f32), frag: &mut Fragment) -> f32 {
-        if grid::is_grid(b) { self.grid(b, content_w, spec_h, off, frag) } else { self.flex(b, content_w, spec_h, off, frag) }
+        let h = if grid::is_grid(b) { self.grid(b, content_w, spec_h, off, frag) } else { self.flex(b, content_w, spec_h, off, frag) };
+        // Out-of-flow children are placed as if each were the container's only item.
+        let rect = Rect::new(off.0, off.1, content_w, spec_h.unwrap_or(h));
+        for c in b.children.iter().filter(|c| c.is_out_of_flow()) {
+            self.defer_absolute(c, StaticPosition { of: address(c), rect, align: static_align(&b.style, &c.style) }, frag);
+        }
+        h
     }
 
     /// Like [`Ctx::block`] for a box in a formatting context of its own whose border-box
@@ -846,7 +886,7 @@ impl<'t> Ctx<'t, '_> {
     }
 
     /// Lays something out a second time. Its absolutely positioned boxes are waiting for
-    /// their containing blocks already: the new entries replace those.
+    /// their containing blocks already: the new entries are dropped.
     fn redo<R>(&mut self, layout: impl FnOnce(&mut Self) -> R) -> R {
         let before: Vec<usize> = self.abs.iter().map(|f| f.pending.len()).collect();
         self.redoing += 1;
@@ -854,9 +894,8 @@ impl<'t> Ctx<'t, '_> {
         self.redoing -= 1;
         for (frame, n) in self.abs.iter_mut().zip(before) {
             for p in frame.pending.split_off(n) {
-                match frame.pending.iter_mut().find(|q| std::ptr::eq(q.b, p.b)) {
-                    Some(q) => *q = p,
-                    None => frame.pending.push(p),
+                if !frame.pending.iter().any(|q| std::ptr::eq(*q, p)) {
+                    frame.pending.push(p);
                 }
             }
         }
@@ -917,7 +956,8 @@ impl<'t> Ctx<'t, '_> {
         let center_children = b.style.text_align == TextAlign::WebkitCenter;
         for child in &b.children {
             if child.is_out_of_flow() {
-                self.defer_absolute(child, b, off.0, off.1 + y + pending);
+                let rect = Rect::new(off.0, off.1 + y + pending, 0.0, 0.0);
+                self.defer_absolute(child, StaticPosition { of: address(child), rect, align: (0.0, 0.0) }, frag);
                 continue;
             }
             if child.is_float() {
@@ -998,19 +1038,40 @@ impl<'t> Ctx<'t, '_> {
         clamp_width(&b.style, max.min(avail).max(min), cb_w)
     }
 
-    fn defer_absolute(&mut self, child: &'t LayoutBox, parent: &LayoutBox, sx: f32, sy: f32) {
+    /// Leaves an absolutely positioned child of `frag`'s box to its containing block,
+    /// noting where it would have been.
+    fn defer_absolute(&mut self, child: &'t LayoutBox, at: StaticPosition, frag: &mut Fragment) {
         let fixed = child.style.position == Position::Fixed;
         let frame = if fixed { self.abs.first_mut() } else { self.abs.last_mut() };
         if let Some(frame) = frame {
-            // The static position is only known relative to our own parent.
-            let (sx, sy) = if std::ptr::eq(frame.owner, parent) { (sx, sy) } else { (0.0, 0.0) };
-            frame.pending.push(AbsPending { b: child, sx, sy });
+            frame.pending.push(child);
+        }
+        frag.statics.push(at);
+    }
+
+    /// Lays out the boxes that waited for `frag`'s, their containing block.
+    fn absolutes(&mut self, pending: Vec<&'t LayoutBox>, cb: Rect, frag: &mut Fragment) {
+        let by_statics = |b: &LayoutBox| {
+            let i = &b.style.inset;
+            i.left.is_auto() && i.right.is_auto() || i.top.is_auto() && i.bottom.is_auto()
+        };
+        // Known only now that everything between the two has its place.
+        let mut statics = HashMap::new();
+        if pending.iter().any(|b| by_statics(b)) {
+            // Only `position: fixed` looks past a nearer positioned box.
+            let fixed = pending.iter().any(|b| b.style.position == Position::Fixed);
+            collect_statics(frag, (0.0, 0.0), fixed, &mut statics);
+        }
+        for b in pending {
+            let at = statics.get(&address(b)).copied();
+            let f = self.absolute(b, cb, at);
+            frag.children.push(f);
         }
     }
 
     /// Lays out an absolutely positioned box inside `cb` (its containing block's padding
     /// box, in the owner's border-box coordinates).
-    fn absolute(&mut self, b: &'t LayoutBox, cb: Rect, static_pos: (f32, f32)) -> Fragment {
+    fn absolute(&mut self, b: &'t LayoutBox, cb: Rect, at: Option<StaticPosition>) -> Fragment {
         let s = &*b.style;
         let mg = margins(s, cb.w);
         let l = s.inset.left.lp().map(|v| v.resolve(cb.w));
@@ -1039,15 +1100,17 @@ impl<'t> Ctx<'t, '_> {
         if let Some(h) = between {
             f.rect.h = f.rect.h.max(if takes_height(b) { 0.0 } else { h });
         }
+        // Without offsets on an axis, the box goes where it would have been.
+        let (rect, align) = at.map_or((Rect::default(), (0.0, 0.0)), |a| (a.rect, a.align));
         f.rect.x = match (l, r) {
             (Some(l), _) => cb.x + l + mg.l,
             (None, Some(r)) => cb.x + cb.w - r - mg.r - f.rect.w,
-            _ => static_pos.0 + mg.l,
+            _ => rect.x + (rect.w - mg.l - mg.r - f.rect.w) * align.0 + mg.l,
         };
         f.rect.y = match (t, bo) {
             (Some(t), _) => cb.y + t + mg.t,
             (None, Some(bo)) => cb.y + cb.h - bo - mg.b - f.rect.h,
-            _ => static_pos.1 + mg.t,
+            _ => rect.y + (rect.h - mg.t - mg.b - f.rect.h) * align.1 + mg.t,
         };
         f.positioned = true;
         f.z = s.z_index.unwrap_or(0);
@@ -1598,10 +1661,9 @@ impl<'t> Ctx<'t, '_> {
         let mut items: Vec<&'t LayoutBox> = Vec::new();
         for c in &b.children {
             if c.is_out_of_flow() {
-                self.defer_absolute(c, b, off.0, off.1);
-            } else {
-                items.push(c);
+                continue;
             }
+            items.push(c);
         }
         items.sort_by_key(|c| c.style.order);
         let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
@@ -2401,6 +2463,26 @@ mod tests {
         assert_eq!(geometry.map(|b| (b[2], b[3])), Some((500.0, 280.0)));
     }
 
+    #[test]
+    fn transparent_boxes_have_geometry_and_are_hit_but_not_painted() {
+        // YouTube fades its player's controls with `opacity` and sizes the progress bar
+        // while they are faded out.
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div id=bar style='opacity:0;position:relative;width:300px;height:40px;background:red;outline:1px solid red'>\
+             <div id=inner style='position:absolute;left:10px;top:5px;width:100px;height:20px;background:lime'>play</div></div></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 800.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let by_id =
+            |id: &str| doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id)));
+        let of = |id: &str| d.element_boxes().into_iter().find(|(n, _)| Some(*n) == by_id(id)).map(|(_, b)| b);
+        assert_eq!(of("bar"), Some([0.0, 0.0, 300.0, 40.0]));
+        assert_eq!(of("inner"), Some([10.0, 5.0, 100.0, 20.0]));
+        assert_eq!(d.hit_at(50.0, 10.0), by_id("inner"));
+        assert_eq!(d.hit_at(200.0, 10.0), by_id("bar"));
+        assert!(d.items.iter().all(|i| i.y_range().is_none()), "nothing is drawn: {:?}", d.items);
+    }
+
     fn boxes_by_id(doc: &oxide_html::Document, d: &DisplayList) -> HashMap<String, Rect> {
         let mut out = HashMap::new();
         for (r, n) in &d.hits {
@@ -2770,6 +2852,45 @@ mod tests {
         assert_eq!(pos("bbbbbb").0, 20.0);
         assert_eq!(pos("d").0, 20.0);
         assert_eq!(pos("cccc").1, 20.0);
+    }
+
+    /// Rects by background red value.
+    fn by_red(d: &DisplayList) -> HashMap<u8, Rect> {
+        d.items.iter().filter_map(|i| if let PaintItem::Rect { rect, color, .. } = i { Some((color.r, *rect)) } else { None }).collect()
+    }
+
+    #[test]
+    fn boxes_without_offsets_stay_where_they_would_have_been() {
+        // YouTube's tooltips and Subscribe animation: the parent of the absolutely
+        // positioned box isn't its containing block, which put it in that one's corner.
+        let d = lay(
+            "<div class=cb><div style='height:20px'></div><div style='padding:3px'><div style='height:7px'></div><i class='a c1'></i></div>\
+             <div class=f style='justify-content:center;align-items:center;height:40px'><i class='a c2'></i></div>\
+             <div class=f style='flex-direction:column;align-items:flex-end;height:40px'><i class='a c3' style='top:0'></i></div>\
+             <div class=cb style='top:5px'><p><i class='a c4' style='position:fixed'></i></p></div></div>",
+            &format!(
+                "{RESET} p {{ margin: 0 }} .cb {{ position: relative }} .f {{ display: flex }} .a {{ position: absolute; width: 10px; height: 10px }} \
+                 .c1 {{ background: rgb(1,0,0) }} .c2 {{ background: rgb(2,0,0) }} .c3 {{ background: rgb(3,0,0) }} .c4 {{ background: rgb(4,0,0) }}"
+            ),
+            100.0,
+        );
+        let r = by_red(&d);
+        assert_eq!((r[&1].x, r[&1].y), (3.0, 30.0));
+        assert_eq!((r[&2].x, r[&2].y), (45.0, 33.0 + 15.0), "aligned as the container's only item");
+        assert_eq!((r[&3].x, r[&3].y), (90.0, 0.0), "an axis with offsets ignores the static position");
+        assert_eq!((r[&4].x, r[&4].y), (0.0, 118.0), "fixed: seen through a nearer positioned box");
+    }
+
+    #[test]
+    fn boxes_out_of_flow_do_not_break_lines() {
+        let d = lay(
+            "<div>one <i style='position:absolute;width:1px;height:1px'></i>two</div><div>one <b style='float:right'>f</b>two</div>",
+            RESET,
+            400.0,
+        );
+        let t = texts(&d);
+        let ys: Vec<f32> = t.iter().map(|t| t.2).collect();
+        assert_eq!(ys, [0.0, ys[1], ys[1]], "{t:?}");
     }
 
     #[test]

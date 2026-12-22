@@ -86,10 +86,39 @@ fn view_box(v: &str) -> Option<(f32, f32, f32, f32)> {
     }
 }
 
+/// Where the bitmap of the `<svg>` at `n` (`iw`×`ih` CSS px) goes in the element's
+/// `w`×`h` box: `(x, y, width, height)`, which may reach outside it (clip to the box).
+/// `preserveAspectRatio` decides, `xMidYMid meet` by default; without a viewBox the
+/// drawing isn't scaled at all.
+pub fn fit(doc: &Document, n: NodeId, (iw, ih): (f32, f32), (w, h): (f32, f32)) -> (f32, f32, f32, f32) {
+    let attr = |a: &str| doc.element(n).and_then(|e| e.attr(a));
+    if attr("viewbox").and_then(view_box).is_none() {
+        return (0.0, 0.0, iw, ih);
+    }
+    let par = attr("preserveaspectratio").unwrap_or("");
+    let mut words = par.split_ascii_whitespace();
+    let align = words.next().unwrap_or("xMidYMid");
+    if align == "none" || iw <= 0.0 || ih <= 0.0 {
+        return (0.0, 0.0, w, h);
+    }
+    let (kx, ky) = (w / iw, h / ih);
+    let k = if words.next() == Some("slice") { kx.max(ky) } else { kx.min(ky) };
+    let at = |min: &str, max: &str, free: f32| {
+        if align.contains(min) {
+            0.0
+        } else if align.contains(max) {
+            free
+        } else {
+            free * 0.5
+        }
+    };
+    (at("xMin", "xMax", w - iw * k), at("YMin", "YMax", h - ih * k), iw * k, ih * k)
+}
+
 /// The `<svg>` at `n` as a standalone SVG document. The root gets the SVG namespace
 /// and, for `currentColor`, the element's computed `color`. Its CSS `fill` (inherited, often
-/// `currentColor` on a wrapper) becomes the root's `fill`, unless the root has its own. A root sized in percent
-/// (relative to its CSS box) is sized from its viewBox instead.
+/// `currentColor` on a wrapper) becomes the root's `fill`, unless the root has its own. A root with
+/// a viewBox is drawn at the viewBox's size.
 pub fn markup(doc: &Document, n: NodeId, color: Option<(u8, u8, u8, u8)>, fill: oxide_css::style::Fill) -> String {
     let mut out = String::with_capacity(512);
     write_node(doc, n, true, color, fill, &mut out);
@@ -112,11 +141,9 @@ fn write_node(doc: &Document, n: NodeId, root: bool, color: Option<(u8, u8, u8, 
                 if root && (an == "xmlns" || an == "color") {
                     continue;
                 }
-                // A relative root size means "fill the CSS box": the viewBox gives the size.
-                if root
-                    && (an == "width" || an == "height")
-                    && (a.value.contains('%') || vb.is_some() && a.value.trim().parse::<f32>().is_err())
-                {
+                // The bitmap is the viewBox, whatever the root's own size: [`fit`] places it in
+                // the CSS box. A relative size without a viewBox means nothing here.
+                if root && (an == "width" || an == "height") && (a.value.contains('%') || vb.is_some()) {
                     continue;
                 }
                 out.push(' ');
@@ -299,6 +326,25 @@ mod tests {
              gradientUnits=\"userSpaceOnUse\"><stop offset=\"0\"></stop></linearGradient></defs><path d=\"M0 0h24v24z\" \
              fill=\"currentColor\"></path></svg>"
         );
+    }
+
+    #[test]
+    fn drawings_keep_their_ratio_in_the_box() {
+        // YouTube's verified badge: a 24×24 icon in a flex item shrunk to 12×24.
+        let at = |attrs: &str, size, bounds| {
+            let (doc, n) = svg_doc(&format!("<svg {attrs}><path d='M0 0h1v1z'/></svg>"));
+            fit(&doc, n, size, bounds)
+        };
+        let vb = "viewBox='0 0 24 24'";
+        let (icon, tall) = ((24.0, 24.0), (12.0, 24.0));
+        assert_eq!(at(vb, icon, tall), (0.0, 6.0, 12.0, 12.0));
+        assert_eq!(at(&format!("{vb} preserveAspectRatio='xMidYMin'"), icon, tall), (0.0, 0.0, 12.0, 12.0));
+        assert_eq!(at(&format!("{vb} preserveAspectRatio='xMaxYMid slice'"), icon, tall), (-12.0, 0.0, 24.0, 24.0));
+        assert_eq!(at(&format!("{vb} preserveAspectRatio='none'"), icon, tall), (0.0, 0.0, 12.0, 24.0));
+        assert_eq!(at("width=24 height=24", icon, tall), (0.0, 0.0, 24.0, 24.0), "no viewBox: not scaled");
+        // The bitmap is the viewBox even when the root's own size has another shape.
+        let (doc, n) = svg_doc("<svg viewBox='0 0 10 20' width=40 height=10></svg>");
+        assert!(!markup(&doc, n, None, oxide_css::style::Fill::Initial).contains("width"));
     }
 
     #[test]
