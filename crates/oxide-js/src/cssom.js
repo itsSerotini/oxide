@@ -200,7 +200,7 @@ globalThis.__oxide_cssom = function (env) {
     if (readopted.size) { const all = [...readopted]; readopted.clear(); for (const root of all) storeAdopted(root); }
   }
 
-  const storeAdopted = (root) => O.setAdoptedSheets(root.__id, [...adoptedOf(root).list.map((s) => s._constructed), ...(root === document && faceSheet ? [faceSheet] : [])]);
+  const storeAdopted = (root) => O.setAdoptedSheets(root.__oxideId, [...adoptedOf(root).list.map((s) => s._constructed), ...(root === document && faceSheet ? [faceSheet] : [])]);
 
   let nextSheet = 1;
   class StyleSheet {
@@ -273,7 +273,7 @@ globalThis.__oxide_cssom = function (env) {
         const base = (O.sheetText(this._href) || [this._href])[0];
         text = text.replace(/url\(\s*(["']?)(?!data:|#)([^"')]+)\1\s*\)/gi, (all, q, u) => { const abs = URL.parse(u.trim(), base); return abs ? `url("${abs.href}")` : all; });
       }
-      O.setSheetText(this._owner.__id, text);
+      O.setSheetText(this._owner.__oxideId, text);
     }
   }
   tag(StyleSheet, 'StyleSheet'); tag(CSSStyleSheet, 'CSSStyleSheet');
@@ -281,7 +281,7 @@ globalThis.__oxide_cssom = function (env) {
   // The sheet of a <style> or <link>: a new one when the text or the URL changes.
   const ownedSheets = new WeakMap(); // element -> sheet
   function sheetOf(el) {
-    const id = el.__id;
+    const id = el.__oxideId;
     if (!O.isConnected(id)) return null;
     const old = ownedSheets.get(el);
     let href = null, source = '';
@@ -332,7 +332,7 @@ globalThis.__oxide_cssom = function (env) {
   for (const C of [Document, ShadowRoot])
     Object.defineProperties(C.prototype, {
       styleSheets: accessor(function () {
-        return Object.setPrototypeOf(O.sheetOwners(this.__id).map((id) => sheetOf(wrap(id))).filter(Boolean), StyleSheetList.prototype);
+        return Object.setPrototypeOf(O.sheetOwners(this.__oxideId).map((id) => sheetOf(wrap(id))).filter(Boolean), StyleSheetList.prototype);
       }),
       adoptedStyleSheets: accessor(function () { return adoptedOf(this).proxy; }, function (v) {
         const next = [...v].map(checkSheet);

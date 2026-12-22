@@ -2594,6 +2594,7 @@ dependencies = [
 name = "oxide-js"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "encoding_rs",
  "fontdb",
  "getrandom 0.3.4",

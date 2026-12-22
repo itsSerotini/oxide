@@ -658,6 +658,8 @@ fn insert_before(c: &mut Call) -> Result<Value> {
 /// A script element inserted into the document, for the runtime to start.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum InsertedScript {
+    /// A script at a `blob:` URL the page made: its text is in the page already.
+    Blob { node: NodeId, url: String },
     /// An inline classic script: runs at the runtime's next checkpoint.
     Classic { node: NodeId, source: String },
     /// `<script type=module>`, external (`url`) or inline.
@@ -703,6 +705,7 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool) {
                 let source = if url.is_none() { st.doc.text_content(n) } else { String::new() };
                 st.inserted_scripts.push(InsertedScript::Module { node: n, url, source });
             }
+            (false, Some(url)) if url.starts_with("blob:") => st.inserted_scripts.push(InsertedScript::Blob { node: n, url }),
             (false, Some(url)) => st.requests.push(HostRequest::LoadScript { node: n, url }),
             (false, None) if src.is_none() => {
                 let source = st.doc.text_content(n);

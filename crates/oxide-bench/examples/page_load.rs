@@ -99,6 +99,15 @@ mod imp {
         }
     }
 
+    impl Renderer {
+        fn exit_code(&self) -> u32 {
+            let mut code = 0;
+            // SAFETY: a process handle this program owns, and a valid out pointer.
+            unsafe { GetExitCodeProcess(self.process, &mut code) };
+            code
+        }
+    }
+
     fn matching(doc: &Document, selector: &str) -> usize {
         let Some(list) = oxide_css::selector::parse_list(&oxide_css::parser::parse_values(selector)) else { return 0 };
         let connected = |n: NodeId| doc.element(n).is_some() && list.iter().any(|s| s.matches(doc, n));
@@ -120,7 +129,7 @@ mod imp {
         // Page-thread CPU: (time, seconds used).
         let mut cpu: Vec<(f64, f64)> = Vec::new();
         let mut next_sample = Instant::now();
-        while start.elapsed() < Duration::from_secs(75) {
+        while start.elapsed() < Duration::from_secs(20) {
             let mut newest = None;
             for e in loader.drain() {
                 match e {
@@ -132,7 +141,13 @@ mod imp {
                         newest = Some(page);
                         updates += 1;
                     }
-                    LoadEvent::Crashed { reason, .. } => println!("crashed {reason}"),
+                    LoadEvent::Crashed { reason, .. } => {
+                        println!(
+                            "crashed {reason} at {:.1} s, exit code {:#x}",
+                            at(Instant::now()),
+                            renderer.as_ref().map_or(0, |r| r.exit_code())
+                        )
+                    }
                     LoadEvent::Unresponsive { unresponsive: true, .. } => hung += 1,
                     _ => {}
                 }

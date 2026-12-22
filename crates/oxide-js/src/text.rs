@@ -1,4 +1,4 @@
-//! Native primitives for URLs and text encodings, shared by pages and workers.
+//! Native primitives for URLs, text encodings and digests, shared by pages and workers.
 
 use encoding_rs::{Encoding, UTF_8};
 use url::{Url, quirks};
@@ -123,7 +123,22 @@ fn incomplete_tail(c: &mut Call) -> Result<Value> {
     Ok(tail(enc, &bytes).into())
 }
 
+/// `digest(name, bytes)` → the hash, or `null` for an algorithm Web Crypto doesn't have.
+fn digest(c: &mut Call) -> Result<Value> {
+    use aws_lc_rs::digest as d;
+    let algorithm = match &*c.str(0)? {
+        "SHA-1" => &d::SHA1_FOR_LEGACY_USE_ONLY,
+        "SHA-256" => &d::SHA256,
+        "SHA-384" => &d::SHA384,
+        "SHA-512" => &d::SHA512,
+        _ => return Ok(Value::Null),
+    };
+    let bytes = c.bytes(1)?.unwrap_or_default();
+    Ok(Value::Bytes(d::digest(algorithm, &bytes).as_ref().to_vec()))
+}
+
 pub(crate) const NATIVES: &[(&str, Native, usize)] = &[
+    ("digest", digest, 2),
     ("urlParts", url_parts, 2),
     ("urlSet", url_set, 3),
     ("encodingName", encoding_name, 1),

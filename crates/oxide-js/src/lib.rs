@@ -271,7 +271,9 @@ impl Runtime {
         self.progress.compiling.store(true, Ordering::Relaxed);
         let compiled = self.engine.compile(source, name);
         self.progress.compiling.store(false, Ordering::Relaxed);
-        let script = compiled?;
+        let script = compiled.inspect_err(|e| {
+            tracing::debug!(script = name, error = %e, starts = %source.chars().take(120).collect::<String>(), "script doesn't parse");
+        })?;
         let compiled = t.elapsed();
         let result = self.engine.run_reporting(&script, "__oxide_uncaught");
         let total = t.elapsed();
@@ -560,6 +562,13 @@ impl Runtime {
             }
             for s in batch {
                 match s {
+                    natives::InsertedScript::Blob { node, url } => {
+                        let source = match self.engine.call("__oxide_blobText", &[Value::from(url.as_str())]) {
+                            Ok(Value::Str(s)) => Ok(s),
+                            _ => Err("no such object".to_string()),
+                        };
+                        self.run_loaded_script(node, source, &url);
+                    }
                     natives::InsertedScript::Classic { node, source } => {
                         self.run_script(Some(node), &source, "inline");
                     }

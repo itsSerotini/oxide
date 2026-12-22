@@ -82,6 +82,8 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 http = "1"
 bytes = "1"
 encoding_rs = "0.8"
+# The crypto library rustls already brings.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 webpki-roots = "1.0"
 # WebSockets (Phase 7): the RFC 6455 framing over our own TCP/rustls streams.
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }

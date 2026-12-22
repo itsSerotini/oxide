@@ -112,5 +112,17 @@
     }
   }
 
-  Object.defineProperty(global, '__oxide_shared', { value: { URL, URLSearchParams, TextDecoder }, configurable: true });
+  // Only digests: the rest of Web Crypto isn't there to be found.
+  class SubtleCrypto {
+    digest(algorithm, data) {
+      const name = String((algorithm && algorithm.name) ?? algorithm).toUpperCase();
+      const bytes = toBytes(data);
+      if (!bytes) return Promise.reject(new TypeError('parameter 2 is not a buffer'));
+      const out = O.digest(name, bytes);
+      if (out === null) return Promise.reject(new global.DOMException('Unrecognized name.', 'NotSupportedError'));
+      return Promise.resolve(out.buffer);
+    }
+  }
+
+  Object.defineProperty(global, '__oxide_shared', { value: { URL, URLSearchParams, TextDecoder, SubtleCrypto }, configurable: true });
 })(globalThis);

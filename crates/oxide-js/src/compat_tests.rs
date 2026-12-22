@@ -1160,3 +1160,82 @@ fn urls_resolve_against_the_base_element() {
         &[("document.getElementById('a').href + ' ' + document.baseURI", "https://example.test/other/x https://example.test/other/")],
     );
 }
+
+#[test]
+fn page_objects_keep_their_own_property_names() {
+    // reddit's components set `this.__id`, which was the DOM wrappers' own field.
+    let mut r = rt("<my-el></my-el>");
+    run(&mut r, "customElements.define('my-el', class extends HTMLElement { constructor() { super(); this.__id = 'mine'; } });");
+    expect(&mut r, &[("document.querySelector('my-el').__id + document.querySelector('my-el').localName", "minemy-el")]);
+}
+
+#[test]
+fn scripts_run_from_blob_urls() {
+    let mut r = rt("<body></body>");
+    run(
+        &mut r,
+        "window.log = []; const s = document.createElement('script'); s.src = URL.createObjectURL(new Blob(['log.push(\"ran\")']));
+         s.onload = () => log.push('load'); document.body.append(s);",
+    );
+    expect(&mut r, &[("log.join()", "ran,load")]);
+}
+
+#[test]
+fn digests_match_the_standard() {
+    // imdb hashes its session ids with `crypto.subtle.digest`.
+    let mut r = rt("<body></body>");
+    run(
+        &mut r,
+        "const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+         crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')).then((b) => { window.a = hex(b); });
+         crypto.subtle.digest({ name: 'sha-1' }, new ArrayBuffer(0)).then((b) => { window.b = hex(b); });
+         crypto.subtle.digest('MD5', new ArrayBuffer(0)).catch((e) => { window.c = e.name; });",
+    );
+    expect(
+        &mut r,
+        &[
+            ("a", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            ("b + c", "da39a3ee5e6b4b0d3255bfef95601890afd80709NotSupportedError"),
+        ],
+    );
+}
+
+#[test]
+fn dataset_and_plugins_have_their_interfaces() {
+    // instagram tests `instanceof DOMStringMap`; chartbeat walks `navigator.plugins`.
+    let mut r = rt("<p id=p data-a-b=1></p>");
+    expect(
+        &mut r,
+        &[(
+            "[document.getElementById('p').dataset instanceof DOMStringMap, Object.keys(document.getElementById('p').dataset), navigator.plugins.length].join()",
+            "true,aB,0",
+        )],
+    );
+}
+
+#[test]
+fn inner_html_depends_on_the_element() {
+    // BBC adds a consent stub with `script.innerHTML = code`; its `r<t` became a tag.
+    let mut r = rt("<body><svg id=s></svg><table><tbody id=t></tbody></table><textarea id=a></textarea></body>");
+    run(
+        &mut r,
+        "window.n = 0;
+         const s = document.createElement('script');
+         s.innerHTML = 'for (var i=0,t=3;i<t;i++) n++; n += \"&amp;\".length';
+         document.body.append(s);
+         const $ = (i) => document.getElementById(i);
+         $('s').innerHTML = '<path d=\"M0 0\"/><g><rect/><rect/></g>';
+         $('t').innerHTML = '<tr><td>1<td>2</tr><tr><td>3';
+         $('a').innerHTML = '<b>x</b> &lt;';",
+    );
+    expect(
+        &mut r,
+        &[
+            ("n", "8"),
+            ("s.childNodes.length", "1"),
+            ("[...$('s').children].map((e) => e.localName + e.children.length).join()", "path0,g2"),
+            ("[...$('t').children].map((e) => e.localName + e.children.length).join()", "tr2,tr1"),
+            ("$('a').value + $('a').children.length", "<b>x</b> <0"),
+        ],
+    );
+}

@@ -294,7 +294,7 @@ globalThis.__oxide_messaging = function (env) {
       if (v instanceof WeakMap) throw dataCloneError('WeakMap object could not be cloned.');
       if (v instanceof WeakSet) throw dataCloneError('WeakSet object could not be cloned.');
       if (v instanceof Promise) throw dataCloneError('Promise object could not be cloned.');
-      if (hasOwn.call(v, '__id') && typeof v.__id === 'number') {
+      if (hasOwn.call(v, '__oxideId') && typeof v.__oxideId === 'number') {
         throw dataCloneError('DOM node could not be cloned.');
       }
 

@@ -16,6 +16,7 @@ oxide-css.workspace = true
 oxide-media.workspace = true
 url.workspace = true
 encoding_rs.workspace = true
+aws-lc-rs.workspace = true
 tiny-skia.workspace = true
 fontdb.workspace = true
 ttf-parser.workspace = true

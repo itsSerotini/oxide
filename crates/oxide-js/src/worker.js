@@ -345,7 +345,7 @@
   let blobUrls = 0;
   const blobStore = new Map();
 
-  const { URL, URLSearchParams, TextDecoder } = global.__oxide_shared;
+  const { URL, URLSearchParams, TextDecoder, SubtleCrypto } = global.__oxide_shared;
   delete global.__oxide_shared;
   URL.createObjectURL = (b) => { const u = 'blob:' + location.origin + '/' + (++blobUrls); blobStore.set(u, b); return u; };
   URL.revokeObjectURL = (u) => { blobStore.delete(String(u)); };
@@ -605,6 +605,7 @@
   }
 
   const crypto = {
+    subtle: new SubtleCrypto(),
     getRandomValues(typedArray) {
       if (!isIntegerTypedArray(typedArray)) {
         throw new DOMException('The provided value is not an integer TypedArray.', 'TypeMismatchError');
@@ -705,6 +706,7 @@
     URLSearchParams,
     performance,
     crypto,
+    SubtleCrypto,
     structuredClone: messaging.structuredClone,
     MessageChannel: messaging.MessageChannel,
     MessagePort: messaging.MessagePort,

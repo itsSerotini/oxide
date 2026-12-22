@@ -34,7 +34,7 @@
     const proto = t === 1 ? (fragments.has(id) ? DocumentFragment.prototype : O.shadowHost(id) !== null ? ShadowRoot.prototype : elementProto(id))
       : t === 3 ? Text.prototype : t === 8 ? Comment.prototype : t === 9 ? Document.prototype : t === 10 ? DocumentType.prototype : Node.prototype;
     w = Object.create(proto);
-    Object.defineProperty(w, '__id', { value: id });
+    Object.defineProperty(w, '__oxideId', { value: id });
     cache.set(id, w);
     return w;
   }
@@ -65,8 +65,8 @@
     return list;
   }
   function idOf(n) {
-    if (n === null || n === undefined || typeof n.__id !== 'number') throw new TypeError('Argument is not a Node');
-    return n.__id;
+    if (n === null || n === undefined || typeof n.__oxideId !== 'number') throw new TypeError('Argument is not a Node');
+    return n.__oxideId;
   }
 
   class DOMException extends Error {
@@ -245,10 +245,10 @@
   function parentTarget(t, ev) {
     if (t === global) return null;
     if (t === document) return global;
-    if (typeof t.__id === 'number') {
-      const p = O.parent(t.__id);
+    if (typeof t.__oxideId === 'number') {
+      const p = O.parent(t.__oxideId);
       if (p !== null) return wrap(p);
-      const h = O.shadowHost(t.__id);
+      const h = O.shadowHost(t.__oxideId);
       return h !== null && (!ev || ev.composed || ev.isTrusted) ? wrap(h) : null;
     }
     return null;
@@ -259,8 +259,8 @@
     // `el.onload = null` also takes back what the attribute says.
     if (props && props.has(type)) return typeof props.get(type) === 'function' ? props.get(type) : null;
     if (target === global && typeof global['on' + type] === 'function') return global['on' + type];
-    if (typeof target.__id === 'number' && O.nodeType(target.__id) === 1) {
-      const src = O.getAttr(target.__id, 'on' + type);
+    if (typeof target.__oxideId === 'number' && O.nodeType(target.__oxideId) === 1) {
+      const src = O.getAttr(target.__oxideId, 'on' + type);
       if (src !== null) {
         let f = compiled.get(src);
         if (!f) {
@@ -326,8 +326,8 @@
 
   // ---------------------------------------------------------------- nodes
   function insert(parent, child, ref) {
-    if (child === null || child === undefined || typeof child.__id !== 'number') throw new TypeError('parameter 1 is not of type \'Node\'.');
-    if (fragments.has(child.__id)) {
+    if (child === null || child === undefined || typeof child.__oxideId !== 'number') throw new TypeError('parameter 1 is not of type \'Node\'.');
+    if (fragments.has(child.__oxideId)) {
       for (const c of child.childNodes) insert(parent, c, ref);
       return child;
     }
@@ -336,51 +336,51 @@
     return child;
   }
   // `append(…)` and friends take nodes, and anything else as text.
-  const toNode = (n) => (n !== null && n !== undefined && typeof n.__id === 'number' ? n : document.createTextNode(String(n)));
+  const toNode = (n) => (n !== null && n !== undefined && typeof n.__oxideId === 'number' ? n : document.createTextNode(String(n)));
 
   class Node extends EventTarget {
-    get nodeType() { return O.nodeType(this.__id); }
-    get nodeName() { return O.nodeName(this.__id); }
-    get parentNode() { return wrap(O.parent(this.__id)); }
+    get nodeType() { return O.nodeType(this.__oxideId); }
+    get nodeName() { return O.nodeName(this.__oxideId); }
+    get parentNode() { return wrap(O.parent(this.__oxideId)); }
     get parentElement() { const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
-    get childNodes() { return wrapAll(O.childNodes(this.__id)); }
-    get firstChild() { return wrap(O.firstChild(this.__id)); }
-    get lastChild() { return wrap(O.lastChild(this.__id)); }
-    get nextSibling() { return wrap(O.next(this.__id)); }
-    get previousSibling() { return wrap(O.prev(this.__id)); }
-    get textContent() { return O.text(this.__id); }
-    set textContent(v) { O.setText(this.__id, v === null || v === undefined ? '' : String(v)); }
-    get nodeValue() { const t = this.nodeType; return t === 3 || t === 8 ? O.text(this.__id) : null; }
-    set nodeValue(v) { const t = this.nodeType; if (t === 3 || t === 8) O.setText(this.__id, String(v)); }
-    get isConnected() { return O.isConnected(this.__id); }
-    get ownerDocument() { return this === document || this.nodeType === 9 ? null : nodeDocument(this.__id); }
+    get childNodes() { return wrapAll(O.childNodes(this.__oxideId)); }
+    get firstChild() { return wrap(O.firstChild(this.__oxideId)); }
+    get lastChild() { return wrap(O.lastChild(this.__oxideId)); }
+    get nextSibling() { return wrap(O.next(this.__oxideId)); }
+    get previousSibling() { return wrap(O.prev(this.__oxideId)); }
+    get textContent() { return O.text(this.__oxideId); }
+    set textContent(v) { O.setText(this.__oxideId, v === null || v === undefined ? '' : String(v)); }
+    get nodeValue() { const t = this.nodeType; return t === 3 || t === 8 ? O.text(this.__oxideId) : null; }
+    set nodeValue(v) { const t = this.nodeType; if (t === 3 || t === 8) O.setText(this.__oxideId, String(v)); }
+    get isConnected() { return O.isConnected(this.__oxideId); }
+    get ownerDocument() { return this === document || this.nodeType === 9 ? null : nodeDocument(this.__oxideId); }
     appendChild(c) { return insert(this, c, null); }
     insertBefore(c, r) { return insert(this, c, r || null); }
     removeChild(c) {
-      if (O.parent(idOf(c)) !== this.__id) throw new DOMException('Not a child', 'NotFoundError');
-      O.remove(c.__id); return c;
+      if (O.parent(idOf(c)) !== this.__oxideId) throw new DOMException('Not a child', 'NotFoundError');
+      O.remove(c.__oxideId); return c;
     }
     replaceChild(n, o) {
-      if (O.parent(idOf(o)) !== this.__id) throw new DOMException('The node to be replaced is not a child of this node.', 'NotFoundError');
+      if (O.parent(idOf(o)) !== this.__oxideId) throw new DOMException('The node to be replaced is not a child of this node.', 'NotFoundError');
       if (n === o) return o;
       insert(this, n, o);
-      O.remove(o.__id);
+      O.remove(o.__oxideId);
       return o;
     }
     contains(n) {
       if (!n) return false;
-      for (let id = n.__id; id !== null && id !== undefined; id = O.parent(id)) if (id === this.__id) return true;
+      for (let id = n.__oxideId; id !== null && id !== undefined; id = O.parent(id)) if (id === this.__oxideId) return true;
       return false;
     }
-    hasChildNodes() { return O.firstChild(this.__id) !== null; }
-    cloneNode(deep) { return wrap(O.cloneNode(this.__id, !!deep)); }
+    hasChildNodes() { return O.firstChild(this.__oxideId) !== null; }
+    cloneNode(deep) { return wrap(O.cloneNode(this.__oxideId, !!deep)); }
     getRootNode() { return this.isConnected ? document : this; }
     isSameNode(n) { return n === this; }
     isEqualNode(n) {
       if (!n || n.nodeType !== this.nodeType || n.nodeName !== this.nodeName || n.nodeValue !== this.nodeValue) return false;
       if (this.nodeType === 1) {
-        const names = O.attrNames(this.__id);
-        if (names.length !== O.attrNames(n.__id).length || names.some((a) => O.getAttr(this.__id, a) !== O.getAttr(n.__id, a))) return false;
+        const names = O.attrNames(this.__oxideId);
+        if (names.length !== O.attrNames(n.__oxideId).length || names.some((a) => O.getAttr(this.__oxideId, a) !== O.getAttr(n.__oxideId, a))) return false;
       }
       const a = this.childNodes, b = n.childNodes;
       return a.length === b.length && a.every((c, i) => c.isEqualNode(b[i]));
@@ -397,7 +397,7 @@
     lookupPrefix() { return null; }
     isDefaultNamespace(ns) { return !ns; }
     compareDocumentPosition(other) {
-      const a = this.__id, b = idOf(other);
+      const a = this.__oxideId, b = idOf(other);
       if (a === b) return 0;
       const chain = (n) => { const c = []; for (; n !== null; n = O.parent(n)) c.push(n); return c.reverse(); };
       const A = chain(a), B = chain(b);
@@ -421,11 +421,11 @@
   }
 
   class CharacterData extends Node {
-    get data() { return O.text(this.__id); }
-    set data(v) { O.setText(this.__id, v === null ? '' : String(v)); }
-    get length() { return O.text(this.__id).length; }
-    get nextElementSibling() { return nextElement(this.__id, 1); }
-    get previousElementSibling() { return nextElement(this.__id, -1); }
+    get data() { return O.text(this.__oxideId); }
+    set data(v) { O.setText(this.__oxideId, v === null ? '' : String(v)); }
+    get length() { return O.text(this.__oxideId).length; }
+    get nextElementSibling() { return nextElement(this.__oxideId, 1); }
+    get previousElementSibling() { return nextElement(this.__oxideId, -1); }
     substringData(offset, count) {
       const d = this.data;
       if (offset > d.length) throw new DOMException('The offset is greater than the length.', 'IndexSizeError');
@@ -442,7 +442,7 @@
     before(...nodes) { const p = this.parentNode; if (p) for (const n of nodes) insert(p, toNode(n), this); }
     after(...nodes) { const p = this.parentNode; if (!p) return; const nx = this.nextSibling; for (const n of nodes) insert(p, toNode(n), nx); }
     replaceWith(...nodes) { const p = this.parentNode; if (!p) return; for (const n of nodes) insert(p, toNode(n), this); this.remove(); }
-    remove() { O.remove(this.__id); }
+    remove() { O.remove(this.__oxideId); }
   }
   class Text extends CharacterData {
     get wholeText() { return this.data; }
@@ -461,10 +461,10 @@
   class Comment extends CharacterData {}
   class ProcessingInstruction extends CharacterData { get target() { return ''; } }
   class DocumentType extends Node {
-    get name() { return O.nodeName(this.__id); }
+    get name() { return O.nodeName(this.__oxideId); }
     get publicId() { return ''; }
     get systemId() { return ''; }
-    remove() { O.remove(this.__id); }
+    remove() { O.remove(this.__oxideId); }
   }
 
   const kebab = (p) => (p === 'cssFloat' ? 'float' : String(p).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()));
@@ -554,19 +554,20 @@
     let p = styleCache.get(el);
     if (!p) {
       p = declaration(
-        () => O.getAttr(el.__id, 'style') ?? '',
-        (s) => { if (s) O.setAttr(el.__id, 'style', s); else O.removeAttr(el.__id, 'style'); });
+        () => O.getAttr(el.__oxideId, 'style') ?? '',
+        (s) => { if (s) O.setAttr(el.__oxideId, 'style', s); else O.removeAttr(el.__oxideId, 'style'); });
       styleCache.set(el, p);
     }
     return p;
   }
 
+  class DOMStringMap { get [Symbol.toStringTag]() { return 'DOMStringMap'; } }
   class DOMTokenList {
     get length() { return this._get().length; }
-    get value() { return O.getAttr(this._el.__id, this._attr) || ''; }
-    set value(v) { O.setAttr(this._el.__id, this._attr, String(v)); }
-    _get() { const v = O.getAttr(this._el.__id, this._attr); return v ? [...new Set(v.split(/\s+/).filter(Boolean))] : []; }
-    _put(a) { if (a.length || O.getAttr(this._el.__id, this._attr) !== null) O.setAttr(this._el.__id, this._attr, a.join(' ')); }
+    get value() { return O.getAttr(this._el.__oxideId, this._attr) || ''; }
+    set value(v) { O.setAttr(this._el.__oxideId, this._attr, String(v)); }
+    _get() { const v = O.getAttr(this._el.__oxideId, this._attr); return v ? [...new Set(v.split(/\s+/).filter(Boolean))] : []; }
+    _put(a) { if (a.length || O.getAttr(this._el.__oxideId, this._attr) !== null) O.setAttr(this._el.__oxideId, this._attr, a.join(' ')); }
     add(...t) { const a = this._get(); for (const x of t.map(token)) if (!a.includes(x)) a.push(x); this._put(a); }
     remove(...t) { t = t.map(token); this._put(this._get().filter((x) => !t.includes(x))); }
     toggle(t, force) {
@@ -613,7 +614,10 @@
   }
 
   class DOMRectReadOnly {
-    constructor(x = 0, y = 0, width = 0, height = 0) { for (const [k, value] of [['x', x], ['y', y], ['width', width], ['height', height]]) Object.defineProperty(this, k, { value: Number(value), enumerable: true, configurable: true, writable: true }); }
+    constructor(x = 0, y = 0, width = 0, height = 0) {
+      // Pages measure elements thousands of times: plain fields, not defineProperty.
+      this.x = Number(x); this.y = Number(y); this.width = Number(width); this.height = Number(height);
+    }
     get top() { return Math.min(this.y, this.y + this.height); }
     get left() { return Math.min(this.x, this.x + this.width); }
     get right() { return Math.max(this.x, this.x + this.width); }
@@ -652,8 +656,8 @@
     get specified() { return true; }
     get ownerElement() { return this._el; }
     get ownerDocument() { return this._el ? this._el.ownerDocument : document; }
-    get value() { return this._el ? (O.getAttr(this._el.__id, this._name) ?? this._value) : this._value; }
-    set value(v) { this._value = String(v); if (this._el) O.setAttr(this._el.__id, this._name, this._value); }
+    get value() { return this._el ? (O.getAttr(this._el.__oxideId, this._name) ?? this._value) : this._value; }
+    set value(v) { this._value = String(v); if (this._el) O.setAttr(this._el.__oxideId, this._name, this._value); }
     get nodeValue() { return this.value; }
     set nodeValue(v) { this.value = v; }
     get textContent() { return this.value; }
@@ -673,24 +677,24 @@
     return a;
   }
   function attrNode(el, name) {
-    let m = attrNodes.get(el.__id);
-    if (!m) { m = new Map(); attrNodes.set(el.__id, m); }
+    let m = attrNodes.get(el.__oxideId);
+    if (!m) { m = new Map(); attrNodes.set(el.__oxideId, m); }
     let a = m.get(name);
-    if (!a) { a = newAttr(name, O.getAttr(el.__id, name) ?? '', el); m.set(name, a); }
+    if (!a) { a = newAttr(name, O.getAttr(el.__oxideId, name) ?? '', el); m.set(name, a); }
     return a;
   }
   class NamedNodeMap {
-    get length() { return O.attrNames(this._el.__id).length; }
-    item(i) { const n = O.attrNames(this._el.__id)[i]; return n === undefined ? null : attrNode(this._el, n); }
-    getNamedItem(name) { const n = String(name).toLowerCase(); return O.getAttr(this._el.__id, n) === null ? null : attrNode(this._el, n); }
+    get length() { return O.attrNames(this._el.__oxideId).length; }
+    item(i) { const n = O.attrNames(this._el.__oxideId)[i]; return n === undefined ? null : attrNode(this._el, n); }
+    getNamedItem(name) { const n = String(name).toLowerCase(); return O.getAttr(this._el.__oxideId, n) === null ? null : attrNode(this._el, n); }
     getNamedItemNS(_, local) { return this.getNamedItem(local); }
     setNamedItem(attr) {
       const old = this.getNamedItem(attr.name);
       const oldValue = old ? old.value : null;
-      O.setAttr(this._el.__id, attr.name, attr.value);
+      O.setAttr(this._el.__oxideId, attr.name, attr.value);
       attr._el = this._el;
-      let m = attrNodes.get(this._el.__id);
-      if (!m) { m = new Map(); attrNodes.set(this._el.__id, m); }
+      let m = attrNodes.get(this._el.__oxideId);
+      if (!m) { m = new Map(); attrNodes.set(this._el.__oxideId, m); }
       m.set(attr.name, attr);
       if (old && old !== attr) { old._el = null; old._value = oldValue; }
       return old === attr ? null : old;
@@ -700,13 +704,13 @@
       const a = this.getNamedItem(name);
       if (!a) throw new DOMException(`No item with name '${name}' was found.`, 'NotFoundError');
       const v = a.value;
-      O.removeAttr(this._el.__id, a.name);
+      O.removeAttr(this._el.__oxideId, a.name);
       a._el = null; a._value = v;
-      attrNodes.get(this._el.__id).delete(a.name);
+      attrNodes.get(this._el.__oxideId).delete(a.name);
       return a;
     }
     removeNamedItemNS(_, local) { return this.removeNamedItem(local); }
-    *[Symbol.iterator]() { const names = O.attrNames(this._el.__id); for (const n of names) yield attrNode(this._el, n); }
+    *[Symbol.iterator]() { const names = O.attrNames(this._el.__oxideId); for (const n of names) yield attrNode(this._el, n); }
   }
   // Index access (`attributes[0]`) and live length through a proxy.
   const attributeMaps = new WeakMap();
@@ -725,7 +729,7 @@
         return t.getNamedItem(k) ?? undefined;
       },
       has(t, k) { const i = index(k); return i >= 0 ? i < t.length : k in t; },
-      ownKeys(t) { return [...O.attrNames(t._el.__id).map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
+      ownKeys(t) { return [...O.attrNames(t._el.__oxideId).map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
       getOwnPropertyDescriptor(t, k) {
         const i = index(k);
         if (i >= 0 && i < t.length) return { value: t.item(i), enumerable: true, configurable: true, writable: false };
@@ -737,25 +741,25 @@
   }
 
   class Element extends Node {
-    get tagName() { return O.nodeName(this.__id); }
+    get tagName() { return O.nodeName(this.__oxideId); }
     get localName() { return this.tagName.toLowerCase(); }
     get namespaceURI() { return 'http://www.w3.org/1999/xhtml'; }
-    get id() { return O.getAttr(this.__id, 'id') ?? ''; }
-    set id(v) { O.setAttr(this.__id, 'id', String(v)); }
-    get className() { return O.getAttr(this.__id, 'class') ?? ''; }
-    set className(v) { O.setAttr(this.__id, 'class', String(v)); }
+    get id() { return O.getAttr(this.__oxideId, 'id') ?? ''; }
+    set id(v) { O.setAttr(this.__oxideId, 'id', String(v)); }
+    get className() { return O.getAttr(this.__oxideId, 'class') ?? ''; }
+    set className(v) { O.setAttr(this.__oxideId, 'class', String(v)); }
     get classList() { return tokenList(this, 'class'); }
     get relList() { return tokenList(this, 'rel'); }
-    getAttribute(n) { return O.getAttr(this.__id, String(n)); }
+    getAttribute(n) { return O.getAttr(this.__oxideId, String(n)); }
     getAttributeNS(_, n) { return this.getAttribute(n); }
-    setAttribute(n, v) { O.setAttr(this.__id, String(n), String(v)); }
+    setAttribute(n, v) { O.setAttr(this.__oxideId, String(n), String(v)); }
     setAttributeNS(_, n, v) { this.setAttribute(n, v); }
-    removeAttribute(n) { O.removeAttr(this.__id, String(n)); }
-    hasAttribute(n) { return O.getAttr(this.__id, String(n)) !== null; }
+    removeAttribute(n) { O.removeAttr(this.__oxideId, String(n)); }
+    hasAttribute(n) { return O.getAttr(this.__oxideId, String(n)) !== null; }
     hasAttributeNS(_, n) { return this.hasAttribute(n); }
     removeAttributeNS(_, n) { this.removeAttribute(n); }
-    hasAttributes() { return O.attrNames(this.__id).length > 0; }
-    getAttributeNames() { return O.attrNames(this.__id); }
+    hasAttributes() { return O.attrNames(this.__oxideId).length > 0; }
+    getAttributeNames() { return O.attrNames(this.__oxideId); }
     toggleAttribute(n, force) {
       const has = this.hasAttribute(n);
       const on = force === undefined ? !has : !!force;
@@ -768,15 +772,15 @@
     setAttributeNode(a) { return attributesOf(this).setNamedItem(a); }
     setAttributeNodeNS(a) { return this.setAttributeNode(a); }
     removeAttributeNode(a) { return attributesOf(this).removeNamedItem(a.name); }
-    get children() { return collection(O.children(this.__id)); }
-    get childElementCount() { return O.children(this.__id).length; }
-    get firstElementChild() { return wrap(O.children(this.__id)[0] ?? -1); }
-    get lastElementChild() { const c = O.children(this.__id); return wrap(c[c.length - 1] ?? -1); }
-    get nextElementSibling() { return nextElement(this.__id, 1); }
-    get previousElementSibling() { return nextElement(this.__id, -1); }
-    get innerHTML() { return O.innerHTML(this.__id); }
-    set innerHTML(v) { O.setInnerHTML(this.__id, String(v)); }
-    get outerHTML() { return O.outerHTML(this.__id); }
+    get children() { return collection(O.children(this.__oxideId)); }
+    get childElementCount() { return O.children(this.__oxideId).length; }
+    get firstElementChild() { return wrap(O.children(this.__oxideId)[0] ?? -1); }
+    get lastElementChild() { const c = O.children(this.__oxideId); return wrap(c[c.length - 1] ?? -1); }
+    get nextElementSibling() { return nextElement(this.__oxideId, 1); }
+    get previousElementSibling() { return nextElement(this.__oxideId, -1); }
+    get innerHTML() { return O.innerHTML(this.__oxideId); }
+    set innerHTML(v) { O.setInnerHTML(this.__oxideId, String(v)); }
+    get outerHTML() { return O.outerHTML(this.__oxideId); }
     set outerHTML(v) {
       const p = this.parentNode; if (!p) return;
       for (const c of parseIn(p, v)) insert(p, c, this);
@@ -785,17 +789,17 @@
     get innerText() { return this.textContent; }
     set innerText(v) { this.textContent = v; }
     get outerText() { return this.textContent; }
-    querySelector(s) { return wrap(qsa(this.__id, s, true)[0] ?? -1); }
-    querySelectorAll(s) { return wrapAll(qsa(this.__id, s, false)); }
+    querySelector(s) { return wrap(qsa(this.__oxideId, s, true)[0] ?? -1); }
+    querySelectorAll(s) { return wrapAll(qsa(this.__oxideId, s, false)); }
     matches(s) {
-      const r = O.matches(this.__id, String(s));
+      const r = O.matches(this.__oxideId, String(s));
       if (r === null) throw new DOMException(`'${s}' is not a valid selector`, 'SyntaxError');
       return r;
     }
     webkitMatchesSelector(s) { return this.matches(s); }
     closest(s) { for (let e = this; e && e.nodeType === 1; e = e.parentElement) if (e.matches(s)) return e; return null; }
-    getElementsByTagName(t) { return byTagName(this.__id, t); }
-    getElementsByTagNameNS(_, t) { return byTagName(this.__id, t); }
+    getElementsByTagName(t) { return byTagName(this.__oxideId, t); }
+    getElementsByTagNameNS(_, t) { return byTagName(this.__oxideId, t); }
     getElementsByClassName(c) {
       const sel = String(c).trim().split(/\s+/).filter(Boolean).map((x) => '.' + CSS.escape(x)).join('');
       return listOf(HTMLCollection, sel ? this.querySelectorAll(sel) : []);
@@ -805,8 +809,8 @@
     before(...nodes) { const p = this.parentNode; if (p) for (const n of nodes) insert(p, toNode(n), this); }
     after(...nodes) { const p = this.parentNode; if (!p) return; const nx = this.nextSibling; for (const n of nodes) insert(p, toNode(n), nx); }
     replaceWith(...nodes) { const p = this.parentNode; if (!p) return; for (const n of nodes) insert(p, toNode(n), this); if (!nodes.includes(this)) this.remove(); }
-    replaceChildren(...nodes) { O.setText(this.__id, ''); this.append(...nodes); }
-    remove() { O.remove(this.__id); }
+    replaceChildren(...nodes) { O.setText(this.__oxideId, ''); this.append(...nodes); }
+    remove() { O.remove(this.__oxideId); }
     insertAdjacentHTML(pos, html) {
       const outside = /^(beforebegin|afterend)$/i.test(pos);
       this.insertAdjacentElement(pos, null, parseIn((outside && this.parentElement) || this, html));
@@ -826,13 +830,13 @@
     set style(v) { styleOf(this).cssText = v; }
     get dataset() {
       const el = this;
-      return new Proxy({}, {
-        get(_, p) { if (typeof p !== 'string') return undefined; const v = el.getAttribute('data-' + kebab(p)); return v === null ? undefined : v; },
+      return new Proxy(Object.create(DOMStringMap.prototype), {
+        get(t, p) { if (typeof p !== 'string') return t[p]; const v = el.getAttribute('data-' + kebab(p)); return v === null ? undefined : v; },
         set(_, p, v) { el.setAttribute('data-' + kebab(String(p)), String(v)); return true; },
         deleteProperty(_, p) { el.removeAttribute('data-' + kebab(String(p))); return true; },
         has(_, p) { return el.hasAttribute('data-' + kebab(String(p))); },
         ownKeys() { return el.getAttributeNames().filter((n) => n.startsWith('data-')).map((n) => camel(n.slice(5))); },
-        getOwnPropertyDescriptor(_, p) { const v = el.getAttribute('data-' + kebab(String(p))); return v === null ? undefined : { value: v, enumerable: true, configurable: true, writable: true }; },
+        getOwnPropertyDescriptor(_, p) { if (typeof p !== 'string') return undefined; const v = el.getAttribute('data-' + kebab(String(p))); return v === null ? undefined : { value: v, enumerable: true, configurable: true, writable: true }; },
       });
     }
     get hidden() { return this.hasAttribute('hidden'); }
@@ -842,51 +846,51 @@
       if (t === 'INPUT' || t === 'TEXTAREA') {
         const ty = (this.getAttribute('type') || '').toLowerCase();
         if (t === 'INPUT' && (ty === 'checkbox' || ty === 'radio')) return this.getAttribute('value') ?? 'on';
-        return O.getValue(this.__id);
+        return O.getValue(this.__oxideId);
       }
       if (t === 'SELECT') { const o = selectedOptions(this)[0]; return o ? o.value : ''; }
       if (t === 'OPTION') return this.getAttribute('value') ?? this.textContent.trim();
-      return O.getAttr(this.__id, 'value') ?? '';
+      return O.getAttr(this.__oxideId, 'value') ?? '';
     }
     set value(v) {
       const t = this.tagName;
       if (t === 'INPUT' || t === 'TEXTAREA') {
         // Checkboxes, buttons and hidden fields keep their value in the attribute.
-        if (t === 'INPUT' && ['checkbox', 'radio', 'hidden', 'submit', 'button', 'reset', 'image'].includes(inputType(this))) O.setAttr(this.__id, 'value', String(v));
-        else O.setValue(this.__id, v === null ? '' : String(v));
+        if (t === 'INPUT' && ['checkbox', 'radio', 'hidden', 'submit', 'button', 'reset', 'image'].includes(inputType(this))) O.setAttr(this.__oxideId, 'value', String(v));
+        else O.setValue(this.__oxideId, v === null ? '' : String(v));
         return;
       }
       if (t === 'SELECT') {
         let found = false;
-        for (const o of this.querySelectorAll('option')) { const on = !found && o.value === String(v); found = found || on; O.setChecked(o.__id, on); }
+        for (const o of this.querySelectorAll('option')) { const on = !found && o.value === String(v); found = found || on; O.setChecked(o.__oxideId, on); }
         if (!found) noneSelected.add(this);
         else noneSelected.delete(this);
         return;
       }
-      O.setAttr(this.__id, 'value', String(v));
+      O.setAttr(this.__oxideId, 'value', String(v));
     }
     get selectedIndex() { const o = selectedOptions(this)[0]; return o ? this.querySelectorAll('option').indexOf(o) : -1; }
     set selectedIndex(i) {
-      this.querySelectorAll('option').forEach((o, j) => O.setChecked(o.__id, j === Number(i)));
+      this.querySelectorAll('option').forEach((o, j) => O.setChecked(o.__oxideId, j === Number(i)));
       if (Number(i) < 0) noneSelected.add(this); else noneSelected.delete(this);
     }
     // Checkedness is the control's own state; the `checked` attribute is its default.
-    get checked() { return O.isChecked(this.__id); }
+    get checked() { return O.isChecked(this.__oxideId); }
     set checked(v) {
-      if (v && inputType(this) === 'radio') for (const r of radioGroup(this)) if (r !== this && O.isChecked(r.__id)) O.setChecked(r.__id, false);
-      O.setChecked(this.__id, !!v);
+      if (v && inputType(this) === 'radio') for (const r of radioGroup(this)) if (r !== this && O.isChecked(r.__oxideId)) O.setChecked(r.__oxideId, false);
+      O.setChecked(this.__oxideId, !!v);
     }
     get disabled() { return this.hasAttribute('disabled'); }
     set disabled(v) { this.toggleAttribute('disabled', !!v); }
     get selected() {
       const s = this.closest('select');
-      return s ? selectedOptions(s).includes(this) : O.isChecked(this.__id);
+      return s ? selectedOptions(s).includes(this) : O.isChecked(this.__oxideId);
     }
     set selected(v) {
       const s = this.closest('select');
       if (s) noneSelected.delete(s);
-      if (v && s && !s.hasAttribute('multiple')) for (const o of s.querySelectorAll('option')) if (o !== this) O.setChecked(o.__id, false);
-      O.setChecked(this.__id, !!v);
+      if (v && s && !s.hasAttribute('multiple')) for (const o of s.querySelectorAll('option')) if (o !== this) O.setChecked(o.__oxideId, false);
+      O.setChecked(this.__oxideId, !!v);
     }
     get href() { const h = this.getAttribute('href'); return h === null ? '' : O.resolve(h); }
     set href(v) { this.setAttribute('href', String(v)); }
@@ -906,17 +910,17 @@
     click() {
       dispatchActivation(this, new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, view: global }));
     }
-    focus() { if (O.isFocusable(this.__id) || this.hasAttribute('tabindex')) doFocus(this, false); }
-    blur() { if (O.focused() === this.__id) doFocus(null, false); }
-    select() { if (O.focused() !== this.__id) this.focus(); if (O.focused() === this.__id) O.setCaret(this.value.length, 0); }
+    focus() { if (O.isFocusable(this.__oxideId) || this.hasAttribute('tabindex')) doFocus(this, false); }
+    blur() { if (O.focused() === this.__oxideId) doFocus(null, false); }
+    select() { if (O.focused() !== this.__oxideId) this.focus(); if (O.focused() === this.__oxideId) O.setCaret(this.value.length, 0); }
     submit() { if (this.tagName === 'FORM') doSubmit(this, null); }
     requestSubmit(submitter) { if (this.tagName === 'FORM') submitForm(this, submitter || null); }
     reset() { if (this.tagName === 'FORM') resetForm(this); }
-    get selectionStart() { return O.focused() === this.__id ? O.selectionRange()[0] : this.value.length; }
-    set selectionStart(v) { if (O.focused() === this.__id) O.setCaret(Math.max(Number(v), this.selectionEnd), Number(v)); }
-    get selectionEnd() { return O.focused() === this.__id ? O.selectionRange()[1] : this.value.length; }
-    set selectionEnd(v) { if (O.focused() === this.__id) O.setCaret(Number(v), Math.min(this.selectionStart, Number(v))); }
-    setSelectionRange(s, e) { if (O.focused() === this.__id) O.setCaret(Number(e), Number(s)); }
+    get selectionStart() { return O.focused() === this.__oxideId ? O.selectionRange()[0] : this.value.length; }
+    set selectionStart(v) { if (O.focused() === this.__oxideId) O.setCaret(Math.max(Number(v), this.selectionEnd), Number(v)); }
+    get selectionEnd() { return O.focused() === this.__oxideId ? O.selectionRange()[1] : this.value.length; }
+    set selectionEnd(v) { if (O.focused() === this.__oxideId) O.setCaret(Number(v), Math.min(this.selectionStart, Number(v))); }
+    setSelectionRange(s, e) { if (O.focused() === this.__oxideId) O.setCaret(Number(e), Number(s)); }
 
     get defaultValue() { return this.tagName === 'TEXTAREA' ? this.textContent : (this.getAttribute('value') ?? ''); }
     set defaultValue(v) { if (this.tagName === 'TEXTAREA') this.textContent = String(v); else this.setAttribute('value', String(v)); }
@@ -930,7 +934,7 @@
     }
     // Geometry comes from the browser's last layout (page coordinates) and scroll.
     scrollIntoView(arg) {
-      const r = O.rect(this.__id);
+      const r = O.rect(this.__oxideId);
       if (!r) return;
       const s = O.scrollState();
       const block = arg === false ? 'end' : (arg && typeof arg === 'object' && arg.block) || 'start';
@@ -944,21 +948,21 @@
     scroll(x, y) { this.scrollTo(x, y); }
     scrollBy(x, y) { if (isRootEl(this)) global.scrollBy(x, y); }
     getBoundingClientRect() {
-      const r = O.rect(this.__id);
+      const r = O.rect(this.__oxideId);
       if (!r) return rect();
       const s = O.scrollState();
       return mkRect(r[0] - s[0], r[1] - s[1], r[2], r[3]);
     }
-    getClientRects() { return O.rect(this.__id) ? [this.getBoundingClientRect()] : []; }
-    get offsetWidth() { const r = O.rect(this.__id); return r ? Math.round(r[2]) : 0; }
-    get offsetHeight() { const r = O.rect(this.__id); return r ? Math.round(r[3]) : 0; }
+    getClientRects() { return O.rect(this.__oxideId) ? [this.getBoundingClientRect()] : []; }
+    get offsetWidth() { const r = O.rect(this.__oxideId); return r ? Math.round(r[2]) : 0; }
+    get offsetHeight() { const r = O.rect(this.__oxideId); return r ? Math.round(r[3]) : 0; }
     // No computed styles in the page: positioned ancestors aren't known, so the
     // offset parent is the body (exact for the common unpositioned case).
-    get offsetParent() { return !O.rect(this.__id) || isRootEl(this) ? null : document.body; }
-    get offsetTop() { const r = O.rect(this.__id); return r && this.offsetParent ? Math.round(r[1]) : 0; }
-    get offsetLeft() { const r = O.rect(this.__id); return r && this.offsetParent ? Math.round(r[0]) : 0; }
-    get clientWidth() { if (this === document.documentElement) return innerWidth; const r = O.rect(this.__id); return r ? Math.round(r[2]) : 0; }
-    get clientHeight() { if (this === document.documentElement) return innerHeight; const r = O.rect(this.__id); return r ? Math.round(r[3]) : 0; }
+    get offsetParent() { return !O.rect(this.__oxideId) || isRootEl(this) ? null : document.body; }
+    get offsetTop() { const r = O.rect(this.__oxideId); return r && this.offsetParent ? Math.round(r[1]) : 0; }
+    get offsetLeft() { const r = O.rect(this.__oxideId); return r && this.offsetParent ? Math.round(r[0]) : 0; }
+    get clientWidth() { if (this === document.documentElement) return innerWidth; const r = O.rect(this.__oxideId); return r ? Math.round(r[2]) : 0; }
+    get clientHeight() { if (this === document.documentElement) return innerHeight; const r = O.rect(this.__oxideId); return r ? Math.round(r[3]) : 0; }
     get clientTop() { return 0; } get clientLeft() { return 0; }
     get scrollWidth() { if (isRootEl(this)) return Math.max(innerWidth, Math.round(O.scrollState()[2])); return this.clientWidth; }
     get scrollHeight() { if (isRootEl(this)) return Math.max(innerHeight, Math.round(O.scrollState()[3])); return this.clientHeight; }
@@ -976,7 +980,7 @@
     toDataURL() {
       if (this.tagName !== 'CANVAS') return 'data:,';
       if (!canvasContexts.has(this)) this.getContext('2d');
-      const png = O.cvPng(this.__id);
+      const png = O.cvPng(this.__oxideId);
       return png.length ? 'data:image/png;base64,' + btoa(byteString(png)) : 'data:,';
     }
     toBlob(cb, type) { const u = this.toDataURL(type); setTimeout(() => cb(u === 'data:,' ? null : new Blob([Uint8Array.from(atob(u.slice(22)), (c) => c.charCodeAt(0))], { type: 'image/png' })), 0); }
@@ -994,7 +998,7 @@
   const noneSelected = new WeakSet();
   function selectedOptions(select) {
     const opts = select.querySelectorAll('option');
-    const on = opts.filter((o) => O.isChecked(o.__id));
+    const on = opts.filter((o) => O.isChecked(o.__oxideId));
     if (select.hasAttribute('multiple')) return on;
     if (on.length) return [on[on.length - 1]];
     if (noneSelected.has(select) || Number(select.getAttribute('size')) > 1) return [];
@@ -1033,8 +1037,8 @@
     const attr = a === 'htmlFor' ? 'for' : a.toLowerCase();
     if (Object.getOwnPropertyDescriptor(Element.prototype, a)) continue;
     Object.defineProperty(Element.prototype, a, {
-      get() { return O.getAttr(this.__id, attr) ?? ''; },
-      set(v) { O.setAttr(this.__id, attr, String(v)); },
+      get() { return O.getAttr(this.__oxideId, attr) ?? ''; },
+      set(v) { O.setAttr(this.__oxideId, attr, String(v)); },
       configurable: true,
     });
   }
@@ -1044,12 +1048,12 @@
     Object.defineProperty(Element.prototype, k, {
       get() {
         if (this.tagName !== 'CANVAS') return base.get.call(this);
-        const v = parseInt(O.getAttr(this.__id, k), 10);
+        const v = parseInt(O.getAttr(this.__oxideId, k), 10);
         return v >= 0 ? v : k === 'width' ? 300 : 150;
       },
       set(v) {
         if (this.tagName !== 'CANVAS') { base.set.call(this, v); return; }
-        O.setAttr(this.__id, k, String(Math.max(0, Math.floor(Number(v)) || 0)));
+        O.setAttr(this.__oxideId, k, String(Math.max(0, Math.floor(Number(v)) || 0)));
       },
       configurable: true,
     });
@@ -1091,17 +1095,17 @@
     for (const p of names) {
       const a = attrName(p);
       const d = kind === 'bool' ? {
-        get() { return O.getAttr(this.__id, a) !== null; },
-        set(v) { if (v) O.setAttr(this.__id, a, ''); else O.removeAttr(this.__id, a); },
+        get() { return O.getAttr(this.__oxideId, a) !== null; },
+        set(v) { if (v) O.setAttr(this.__oxideId, a, ''); else O.removeAttr(this.__oxideId, a); },
       } : kind === 'url' ? {
-        get() { const v = O.getAttr(this.__id, a); return v === null ? '' : O.resolve(v); },
-        set(v) { O.setAttr(this.__id, a, String(v)); },
+        get() { const v = O.getAttr(this.__oxideId, a); return v === null ? '' : O.resolve(v); },
+        set(v) { O.setAttr(this.__oxideId, a, String(v)); },
       } : kind === 'long' ? {
-        get() { const v = parseInt(O.getAttr(this.__id, a), 10); return Number.isFinite(v) ? v : 0; },
-        set(v) { O.setAttr(this.__id, a, String(Math.trunc(Number(v)) || 0)); },
+        get() { const v = parseInt(O.getAttr(this.__oxideId, a), 10); return Number.isFinite(v) ? v : 0; },
+        set(v) { O.setAttr(this.__oxideId, a, String(Math.trunc(Number(v)) || 0)); },
       } : {
-        get() { return O.getAttr(this.__id, a) ?? ''; },
-        set(v) { O.setAttr(this.__id, a, String(v)); },
+        get() { return O.getAttr(this.__oxideId, a) ?? ''; },
+        set(v) { O.setAttr(this.__oxideId, a, String(v)); },
       };
       Object.defineProperty(proto, p, { ...d, configurable: true, enumerable: true });
     }
@@ -1130,21 +1134,21 @@
   reflect(HTMLElement.prototype, 'bool', ['autofocus', 'inert']);
   Object.defineProperties(HTMLElement.prototype, {
     tabIndex: accessor(
-      function () { const v = parseInt(O.getAttr(this.__id, 'tabindex'), 10); return Number.isFinite(v) ? v : O.isFocusable(this.__id) ? 0 : -1; },
-      function (v) { O.setAttr(this.__id, 'tabindex', String(Math.trunc(Number(v)) || 0)); }),
+      function () { const v = parseInt(O.getAttr(this.__oxideId, 'tabindex'), 10); return Number.isFinite(v) ? v : O.isFocusable(this.__oxideId) ? 0 : -1; },
+      function (v) { O.setAttr(this.__oxideId, 'tabindex', String(Math.trunc(Number(v)) || 0)); }),
     contentEditable: accessor(
-      function () { const v = O.getAttr(this.__id, 'contenteditable'); return v === null ? 'inherit' : v === '' ? 'true' : v.toLowerCase(); },
-      function (v) { O.setAttr(this.__id, 'contenteditable', String(v)); }),
+      function () { const v = O.getAttr(this.__oxideId, 'contenteditable'); return v === null ? 'inherit' : v === '' ? 'true' : v.toLowerCase(); },
+      function (v) { O.setAttr(this.__oxideId, 'contenteditable', String(v)); }),
     isContentEditable: accessor(function () {
       for (let e = this; e && e.nodeType === 1; e = e.parentElement) {
-        const v = O.getAttr(e.__id, 'contenteditable');
+        const v = O.getAttr(e.__oxideId, 'contenteditable');
         if (v !== null) return v.toLowerCase() !== 'false';
       }
       return false;
     }),
-    draggable: accessor(function () { return O.getAttr(this.__id, 'draggable') === 'true'; }, function (v) { O.setAttr(this.__id, 'draggable', v ? 'true' : 'false'); }),
-    spellcheck: accessor(function () { return O.getAttr(this.__id, 'spellcheck') !== 'false'; }, function (v) { O.setAttr(this.__id, 'spellcheck', v ? 'true' : 'false'); }),
-    translate: accessor(function () { return O.getAttr(this.__id, 'translate') !== 'no'; }, function (v) { O.setAttr(this.__id, 'translate', v ? 'yes' : 'no'); }),
+    draggable: accessor(function () { return O.getAttr(this.__oxideId, 'draggable') === 'true'; }, function (v) { O.setAttr(this.__oxideId, 'draggable', v ? 'true' : 'false'); }),
+    spellcheck: accessor(function () { return O.getAttr(this.__oxideId, 'spellcheck') !== 'false'; }, function (v) { O.setAttr(this.__oxideId, 'spellcheck', v ? 'true' : 'false'); }),
+    translate: accessor(function () { return O.getAttr(this.__oxideId, 'translate') !== 'no'; }, function (v) { O.setAttr(this.__oxideId, 'translate', v ? 'yes' : 'no'); }),
   });
 
   const H = {};
@@ -1246,8 +1250,8 @@
     reflect(p, 'bool', ['readOnly']);
     for (const k of ['maxLength', 'minLength'])
       Object.defineProperty(p, k, accessor(
-        function () { const v = parseInt(O.getAttr(this.__id, k.toLowerCase()), 10); return v >= 0 ? v : -1; },
-        function (v) { O.setAttr(this.__id, k.toLowerCase(), String(Math.trunc(Number(v)) || 0)); }));
+        function () { const v = parseInt(O.getAttr(this.__oxideId, k.toLowerCase()), 10); return v >= 0 ? v : -1; },
+        function (v) { O.setAttr(this.__oxideId, k.toLowerCase(), String(Math.trunc(Number(v)) || 0)); }));
   }
   // Whether a control's value passes its constraints, and the messages for it.
   const validityFlags = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
@@ -1275,7 +1279,7 @@
         v.rangeOverflow = !!max && n > Number(max);
       }
     }
-    if (value !== '' && O.valueEdited(el.__id)) {
+    if (value !== '' && O.valueEdited(el.__oxideId)) {
       v.tooLong = el.maxLength >= 0 && value.length > el.maxLength;
       v.tooShort = el.minLength > 0 && value.length < el.minLength;
     }
@@ -1331,17 +1335,17 @@
       const at = typeof before === 'number' ? this.options[before] : before;
       if (at) at.parentNode.insertBefore(option, at); else this.appendChild(option);
     },
-    remove(i) { if (arguments.length) { const o = this.options[i]; if (o) O.remove(o.__id); } else O.remove(this.__id); },
+    remove(i) { if (arguments.length) { const o = this.options[i]; if (o) O.remove(o.__oxideId); } else O.remove(this.__oxideId); },
   });
   reflect(H.HTMLInputElement.prototype, 'bool', ['multiple']);
   reflect(H.HTMLInputElement.prototype, 'str', ['accept', 'min', 'max', 'step', 'pattern']);
   reflect(H.HTMLSelectElement.prototype, 'bool', ['multiple']);
   reflect(H.HTMLTextAreaElement.prototype, 'long', ['rows', 'cols']);
   Object.defineProperties(H.HTMLOptionElement.prototype, {
-    label: accessor(function () { return O.getAttr(this.__id, 'label') ?? this.text; }, function (v) { O.setAttr(this.__id, 'label', String(v)); }),
+    label: accessor(function () { return O.getAttr(this.__oxideId, 'label') ?? this.text; }, function (v) { O.setAttr(this.__oxideId, 'label', String(v)); }),
     defaultSelected: accessor(
-      function () { return O.getAttr(this.__id, 'selected') !== null; },
-      function (v) { if (v) O.setAttr(this.__id, 'selected', ''); else O.removeAttr(this.__id, 'selected'); }),
+      function () { return O.getAttr(this.__oxideId, 'selected') !== null; },
+      function (v) { if (v) O.setAttr(this.__oxideId, 'selected', ''); else O.removeAttr(this.__oxideId, 'selected'); }),
   });
   reflect(H.HTMLOptGroupElement.prototype, 'str', ['label']);
   reflect(H.HTMLTableCellElement.prototype, 'str', ['headers', 'scope', 'abbr']);
@@ -1358,11 +1362,11 @@
   reflect(H.HTMLTrackElement.prototype, 'str', ['kind', 'srclang', 'label']);
   reflect(H.HTMLButtonElement.prototype, 'bool', ['formNoValidate']);
   Object.defineProperty(H.HTMLInputElement.prototype, 'type', accessor(
-    function () { return (O.getAttr(this.__id, 'type') || 'text').toLowerCase(); },
-    function (v) { O.setAttr(this.__id, 'type', String(v)); }));
+    function () { return (O.getAttr(this.__oxideId, 'type') || 'text').toLowerCase(); },
+    function (v) { O.setAttr(this.__oxideId, 'type', String(v)); }));
   Object.defineProperty(H.HTMLButtonElement.prototype, 'type', accessor(
-    function () { const t = (O.getAttr(this.__id, 'type') || '').toLowerCase(); return t === 'button' || t === 'reset' ? t : 'submit'; },
-    function (v) { O.setAttr(this.__id, 'type', String(v)); }));
+    function () { const t = (O.getAttr(this.__oxideId, 'type') || '').toLowerCase(); return t === 'button' || t === 'reset' ? t : 'submit'; },
+    function (v) { O.setAttr(this.__oxideId, 'type', String(v)); }));
   Object.defineProperty(H.HTMLSelectElement.prototype, 'type', accessor(function () { return this.multiple ? 'select-multiple' : 'select-one'; }));
   Object.defineProperty(H.HTMLTextAreaElement.prototype, 'type', accessor(function () { return 'textarea'; }));
   Object.defineProperty(H.HTMLSelectElement.prototype, 'length', accessor(function () { return this.options.length; }));
@@ -1389,8 +1393,8 @@
   // <img>: numeric size (the rendered size once laid out, else the attribute).
   for (const k of ['width', 'height']) {
     Object.defineProperty(H.HTMLImageElement.prototype, k, accessor(
-      function () { const r = O.rect(this.__id); if (r) return Math.round(r[k === 'width' ? 2 : 3]); const v = parseInt(O.getAttr(this.__id, k), 10); return v >= 0 ? v : 0; },
-      function (v) { O.setAttr(this.__id, k, String(Math.max(0, Math.trunc(Number(v)) || 0))); }));
+      function () { const r = O.rect(this.__oxideId); if (r) return Math.round(r[k === 'width' ? 2 : 3]); const v = parseInt(O.getAttr(this.__oxideId, k), 10); return v >= 0 ? v : 0; },
+      function (v) { O.setAttr(this.__oxideId, k, String(Math.max(0, Math.trunc(Number(v)) || 0))); }));
   }
   // Image loading. The browser fetches and decodes images; an <img> asks for the URL it
   // shows when that changes (its src or srcset is set, or it's created with one by the
@@ -1401,8 +1405,8 @@
   const imageRequested = new Set();
   const imgStates = new WeakMap(); // img -> { url, done, waiters }
   function imgSourceUrl(img) {
-    let s = (O.getAttr(img.__id, 'src') || '').trim();
-    if (!s) s = ((O.getAttr(img.__id, 'srcset') || '').split(',')[0] || '').trim().split(/\s+/)[0] || '';
+    let s = (O.getAttr(img.__oxideId, 'src') || '').trim();
+    if (!s) s = ((O.getAttr(img.__oxideId, 'srcset') || '').split(',')[0] || '').trim().split(/\s+/)[0] || '';
     if (!s) return null;
     try { return new URL(s, document.baseURI).href; } catch (_) { return null; }
   }
@@ -1422,7 +1426,7 @@
     const st = { url, done: !url, waiters: prev ? prev.waiters : [] };
     imgStates.set(img, st);
     if (!url) { for (const w of st.waiters.splice(0)) w(false); return; }
-    if (nodeDocument(img.__id) !== document) return;
+    if (nodeDocument(img.__oxideId) !== document) return;
     if (imageResults.has(url)) { setTimeout(() => settleImage(img, url), 0); return; }
     let w = imageWaiting.get(url);
     if (!w) imageWaiting.set(url, (w = new Set()));
@@ -1552,7 +1556,7 @@
     s.player = ++nextPlayer;
     mediaPlayers.set(s.player, el);
     s.currentSrc = resolved;
-    O.mediaCmd('attachUrl', s.player, el.__id, resolved);
+    O.mediaCmd('attachUrl', s.player, el.__oxideId, resolved);
     if (s.muted !== null || s.volume !== 1 || el.hasAttribute('muted')) O.mediaCmd('volume', s.player, s.volume, el.muted);
     if (s.rate !== 1) O.mediaCmd('rate', s.player, s.rate);
     if (!s.paused) O.mediaCmd('play', s.player);
@@ -1842,7 +1846,7 @@
     _attach(el, player) {
       this._state.el = el;
       this._state.player = player;
-      O.mediaCmd('attach', player, el.__id, this._id);
+      O.mediaCmd('attach', player, el.__oxideId, this._id);
       const s = mediaState(el);
       if (s.muted !== null || s.volume !== 1 || el.hasAttribute('muted')) O.mediaCmd('volume', player, s.volume, el.muted);
       if (s.rate !== 1) O.mediaCmd('rate', player, s.rate);
@@ -2060,12 +2064,12 @@
     'feSpotLight', 'feTile', 'feTurbulence', 'foreignObject', 'linearGradient', 'radialGradient', 'textPath'].map((n) => [n.toLowerCase(), n]));
   class SVGElement extends Element {
     get tagName() { return this.localName; }
-    get localName() { const n = O.nodeName(this.__id).toLowerCase(); return svgCase.get(n) || n; }
+    get localName() { const n = O.nodeName(this.__oxideId).toLowerCase(); return svgCase.get(n) || n; }
     get namespaceURI() { return SVG_NS; }
     get ownerSVGElement() { for (let e = this.parentElement; e; e = e.parentElement) if (e.localName === 'svg') return e; return null; }
     get viewportElement() { return this.ownerSVGElement; }
-    get className() { const v = O.getAttr(this.__id, 'class') ?? ''; return { baseVal: v, animVal: v }; }
-    set className(v) { O.setAttr(this.__id, 'class', String(v)); }
+    get className() { const v = O.getAttr(this.__oxideId, 'class') ?? ''; return { baseVal: v, animVal: v }; }
+    set className(v) { O.setAttr(this.__oxideId, 'class', String(v)); }
   }
   give(SVGElement.prototype, ['style', 'dataset', 'focus', 'blur']);
   Object.defineProperty(SVGElement.prototype, 'tabIndex', Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'tabIndex'));
@@ -2076,7 +2080,7 @@
   svg('SVGGraphicsElement', [], SVGElement);
   svg('SVGGeometryElement', [], S.SVGGraphicsElement);
   Object.assign(S.SVGGraphicsElement.prototype, {
-    getBBox() { const r = O.rect(this.__id); return mkRect(0, 0, r ? r[2] : 0, r ? r[3] : 0); },
+    getBBox() { const r = O.rect(this.__oxideId); return mkRect(0, 0, r ? r[2] : 0, r ? r[3] : 0); },
     getCTM() { return null; },
     getScreenCTM() { return null; },
   });
@@ -2126,6 +2130,9 @@
   // false. Sanitizers rely on that last part (polymer-resin passes falsy values
   // through with `v || v === document.all ? check(v) : v`). Indexing (`all[0]`)
   // isn't supported: the object can't also be a proxy; `item(i)` works.
+  class PluginArray { item() { return null; } namedItem() { return null; } refresh() {} *[Symbol.iterator]() {} }
+  class MimeTypeArray { item() { return null; } namedItem() { return null; } *[Symbol.iterator]() {} }
+  Object.assign(global, { PluginArray, MimeTypeArray });
   class HTMLAllCollection {
     constructor() { throw new TypeError('Illegal constructor'); }
     get length() { return allOf(this).length; }
@@ -2223,8 +2230,8 @@
     getElementById(i) { return wrap(O.byId(String(i))); }
     querySelector(s) { return wrap(qsa(0, s, true)[0] ?? -1); }
     querySelectorAll(s) { return wrapAll(qsa(0, s, false)); }
-    getElementsByTagName(t) { return byTagName(this.__id, t); }
-    getElementsByTagNameNS(_, t) { return byTagName(this.__id, t); }
+    getElementsByTagName(t) { return byTagName(this.__oxideId, t); }
+    getElementsByTagNameNS(_, t) { return byTagName(this.__oxideId, t); }
     getElementsByClassName(c) { return Element.prototype.getElementsByClassName.call(this, c); }
     getElementsByName(n) { return this.querySelectorAll(`[name="${CSS.escape(n)}"]`); }
     hasFocus() { return true; }
@@ -2258,21 +2265,21 @@
     return wrap(f);
   }
   Object.defineProperties(H.HTMLTemplateElement.prototype, {
-    content: accessor(function () { return templateContent(this.__id); }),
+    content: accessor(function () { return templateContent(this.__oxideId); }),
     innerHTML: accessor(
-      function () { return O.innerHTML(templateContent(this.__id).__id); },
-      function (v) { O.setInnerHTML(templateContent(this.__id).__id, String(v)); }),
+      function () { return O.innerHTML(templateContent(this.__oxideId).__oxideId); },
+      function (v) { O.setInnerHTML(templateContent(this.__oxideId).__oxideId, String(v)); }),
   });
   // Clones keep what the arena can't express: fragments stay fragments, SVG elements
   // stay SVG, and templates bring their contents.
   Node.prototype.cloneNode = function (deep) {
     if (isShadowRoot(this)) throw new DOMException('ShadowRoot nodes are not clonable.', 'NotSupportedError');
-    const id = O.cloneNode(this.__id, !!deep);
-    if (fragments.has(this.__id)) fragments.add(id);
-    if (svgCreated.has(this.__id)) svgCreated.add(id);
+    const id = O.cloneNode(this.__oxideId, !!deep);
+    if (fragments.has(this.__oxideId)) fragments.add(id);
+    if (svgCreated.has(this.__oxideId)) svgCreated.add(id);
     const clone = wrap(id);
     if (deep) {
-      const from = [this.__id, ...O.elementsNamed('template', this.__id)];
+      const from = [this.__oxideId, ...O.elementsNamed('template', this.__oxideId)];
       const to = [id, ...O.elementsNamed('template', id)];
       for (let i = 0; i < from.length && i < to.length; i++) {
         const src = templateContents.get(from[i]);
@@ -2453,7 +2460,7 @@
       parent.appendChild(f);
       this.selectNode(parent);
     }
-    createContextualFragment(h) { const f = document.createDocumentFragment(); O.setInnerHTML(f.__id, String(h)); return f; }
+    createContextualFragment(h) { const f = document.createDocumentFragment(); O.setInnerHTML(f.__oxideId, String(h)); return f; }
     getBoundingClientRect() {
       const n = this.startContainer.nodeType === 1 ? this.startContainer.childNodes[this.startOffset] || this.startContainer : this.startContainer.parentElement;
       return n && n.getBoundingClientRect ? n.getBoundingClientRect() : mkRect(0, 0, 0, 0);
@@ -2520,7 +2527,7 @@
     otherDocuments.set(html, d);
     Object.defineProperty(d, '__html', { value: html });
     // The wrapper's own id is the <html>, so node operations stay inside it.
-    Object.defineProperty(d, '__id', { value: html });
+    Object.defineProperty(d, '__oxideId', { value: html });
     if (title !== undefined) d.title = title;
     return d;
   }
@@ -2530,8 +2537,8 @@
       const s = String(str);
       const head = s.match(/<head[^>]*>([\s\S]*?)<\/head>/i);
       const body = s.match(/<body[^>]*>([\s\S]*)<\/body>/i);
-      if (head) O.setInnerHTML(d.head.__id, head[1]);
-      O.setInnerHTML(d.body.__id, body ? body[1] : s.replace(/<head[^>]*>[\s\S]*?<\/head>/i, ''));
+      if (head) O.setInnerHTML(d.head.__oxideId, head[1]);
+      O.setInnerHTML(d.body.__oxideId, body ? body[1] : s.replace(/<head[^>]*>[\s\S]*?<\/head>/i, ''));
       return d;
     }
   }
@@ -2540,7 +2547,7 @@
   function fmt(v) {
     if (typeof v === 'string') return v;
     if (v instanceof Error) return (v.name || 'Error') + ': ' + v.message;
-    if (v && typeof v.__id === 'number') return '<' + String(v.nodeName).toLowerCase() + '>';
+    if (v && typeof v.__oxideId === 'number') return '<' + String(v.nodeName).toLowerCase() + '>';
     if (typeof v === 'object' && v !== null) { try { return JSON.stringify(v); } catch (_) { return String(v); } }
     return String(v);
   }
@@ -2560,6 +2567,8 @@
     if (handledByWindow(e, at[1] || '', Number(at[2]) || 0, Number(at[3]) || 0)) return;
     O.log('error', 'Uncaught ' + fmt(e) + (e && e.stack ? '\n' + e.stack : ''));
   }
+  // The text of a script at a `blob:` URL (`null`: no such object).
+  global.__oxide_blobText = (url) => { const b = blobStore.get(url); return b instanceof Blob ? O.decodeUtf8(b._bytes) : null; };
   global.__oxide_uncaught = (e, file, line, column) => handledByWindow(e, String(file ?? ''), line, column);
   global.reportError = function (e) {
     if (!arguments.length) throw new TypeError("Failed to execute 'reportError': 1 argument required, but only 0 present.");
@@ -2613,7 +2622,8 @@
   };
 
   // ---------------------------------------------------------------- URL
-  const { URL, URLSearchParams, TextDecoder } = global.__oxide_shared;
+  const { URL, URLSearchParams, TextDecoder, SubtleCrypto } = global.__oxide_shared;
+  global.SubtleCrypto = SubtleCrypto;
   delete global.__oxide_shared;
   URL.createObjectURL = (b) => { const u = 'blob:' + location.origin + '/' + (++blobUrls); blobStore.set(u, b); return u; };
   URL.revokeObjectURL = (u) => { blobStore.delete(String(u)); };
@@ -3142,7 +3152,7 @@
   class CanvasRenderingContext2D {
     constructor(canvas) {
       Object.defineProperty(this, 'canvas', { value: canvas });
-      Object.defineProperty(this, '_id', { value: canvas.__id });
+      Object.defineProperty(this, '_id', { value: canvas.__oxideId });
       this._reset();
     }
     _reset() {
@@ -3286,7 +3296,7 @@
       if (a.length <= 2) { s = [0, 0, sw0, sh0]; d = [a[0], a[1], sw0, sh0]; }
       else if (a.length <= 4) { s = [0, 0, sw0, sh0]; d = [a[0], a[1], a[2], a[3]]; }
       else { s = a.slice(0, 4); d = a.slice(4, 8); }
-      O.cvDraw(this._id, img.__id, s.map(Number), d.map(Number), this._s.m, this._s.globalAlpha, BLEND_OPS.indexOf(this._s.globalCompositeOperation));
+      O.cvDraw(this._id, img.__oxideId, s.map(Number), d.map(Number), this._s.m, this._s.globalAlpha, BLEND_OPS.indexOf(this._s.globalCompositeOperation));
     }
     // ---- styles
     setLineDash(d) { const v = Array.from(d, Number); if (v.every((x) => isFinite(x) && x >= 0)) this._s.dash = v; }
@@ -3361,12 +3371,12 @@
       Object.defineProperty(this, '_queue', { value: [], writable: true });
     }
     observe(target, opts = {}) {
-      if (!target || typeof target.__id !== 'number') throw new TypeError('MutationObserver.observe: target is not a Node');
+      if (!target || typeof target.__oxideId !== 'number') throw new TypeError('MutationObserver.observe: target is not a Node');
       const o = { ...opts };
       if (o.attributeOldValue || o.attributeFilter) o.attributes = o.attributes ?? true;
       if (o.characterDataOldValue) o.characterData = o.characterData ?? true;
       if (!o.childList && !o.attributes && !o.characterData) throw new TypeError('MutationObserver.observe: nothing to observe');
-      this._targets.set(target.__id, o);
+      this._targets.set(target.__oxideId, o);
       mutationObservers.add(this);
       O.setObserving(true);
     }
@@ -3554,35 +3564,35 @@
   // A shadow root is a stand-in element with no parent, linked to its host by the
   // native document; selectors and tree walks from the document never reach into it.
   const shadowModes = new Map(); // shadow root id -> 'open' | 'closed'
-  const isShadowRoot = (t) => typeof t.__id === 'number' && O.parent(t.__id) === null && O.shadowHost(t.__id) !== null;
+  const isShadowRoot = (t) => typeof t.__oxideId === 'number' && O.parent(t.__oxideId) === null && O.shadowHost(t.__oxideId) !== null;
   class ShadowRoot extends DocumentFragment {
-    get innerHTML() { return O.innerHTML(this.__id); }
-    set innerHTML(v) { O.setInnerHTML(this.__id, String(v)); }
-    get host() { return wrap(O.shadowHost(this.__id)); }
-    get mode() { return shadowModes.get(this.__id) || 'open'; }
+    get innerHTML() { return O.innerHTML(this.__oxideId); }
+    set innerHTML(v) { O.setInnerHTML(this.__oxideId, String(v)); }
+    get host() { return wrap(O.shadowHost(this.__oxideId)); }
+    get mode() { return shadowModes.get(this.__oxideId) || 'open'; }
     get delegatesFocus() { return false; }
     get slotAssignment() { return 'named'; }
     get activeElement() { return null; }
     getElementById(id) { return this.querySelector('[id="' + String(id).replace(/["\\]/g, '\\$&') + '"]'); }
   }
   Element.prototype.attachShadow = function (init) {
-    const id = O.attachShadow(this.__id);
+    const id = O.attachShadow(this.__oxideId);
     if (id === null) throw new DOMException('This element does not support attachShadow', 'NotSupportedError');
     shadowModes.set(id, init && init.mode === 'closed' ? 'closed' : 'open');
     return wrap(id);
   };
   Object.defineProperty(Element.prototype, 'shadowRoot', {
-    get() { const r = O.shadowRoot(this.__id); return r === null || shadowModes.get(r) === 'closed' ? null : wrap(r); },
+    get() { const r = O.shadowRoot(this.__oxideId); return r === null || shadowModes.get(r) === 'closed' ? null : wrap(r); },
     configurable: true,
   });
-  Object.defineProperty(Node.prototype, 'assignedSlot', { get() { return wrap(O.assignedSlot(this.__id)); }, configurable: true });
+  Object.defineProperty(Node.prototype, 'assignedSlot', { get() { return wrap(O.assignedSlot(this.__oxideId)); }, configurable: true });
   Object.defineProperty(Element.prototype, 'slot', {
     get() { return this.getAttribute('slot') || ''; },
     set(v) { this.setAttribute('slot', String(v)); },
     configurable: true,
   });
   H.HTMLSlotElement.prototype.assignedNodes = function (opts) {
-        const own = wrapAll(O.assignedNodes(this.__id));
+        const own = wrapAll(O.assignedNodes(this.__oxideId));
     if (!(opts && opts.flatten)) return own;
     const list = own.length ? own : this.childNodes;
     return list.flatMap((n) => (n.nodeType === 1 && n.localName === 'slot' ? n.assignedNodes(opts) : [n]));
@@ -3590,9 +3600,9 @@
   H.HTMLSlotElement.prototype.assignedElements = function (opts) { return this.assignedNodes(opts).filter((n) => n.nodeType === 1); };
   Node.prototype.getRootNode = function (opts) {
     let n = this;
-    for (let p = O.parent(n.__id); p !== null; p = O.parent(n.__id)) n = wrap(p);
+    for (let p = O.parent(n.__oxideId); p !== null; p = O.parent(n.__oxideId)) n = wrap(p);
     if (opts && opts.composed) {
-      const h = O.shadowHost(n.__id);
+      const h = O.shadowHost(n.__oxideId);
       if (h !== null) return wrap(h).getRootNode(opts);
     }
     return n;
@@ -3646,7 +3656,7 @@
     }
     ceUpgrading = null;
     for (const a of def.observed) {
-      const v = O.getAttr(el.__id, a);
+      const v = O.getAttr(el.__oxideId, a);
       if (v !== null) ceCall(el, 'attributeChangedCallback', a, null, v);
     }
     if (el.isConnected) ceCall(el, 'connectedCallback');
@@ -3726,7 +3736,7 @@
       return new Promise((resolve) => { const l = ceWaiting.get(name) || []; l.push(resolve); ceWaiting.set(name, l); });
     }
     upgrade(root) {
-      for (const id of [root.__id, ...O.elementsNamed('*', root.__id)]) {
+      for (const id of [root.__oxideId, ...O.elementsNamed('*', root.__oxideId)]) {
         const el = wrap(id);
         if (ceRegistry.has(el.localName)) ceUpgrade(el);
       }
@@ -3951,7 +3961,7 @@
       const root = mkRect(-ml, -mt, vw + ml + mr, vh + mt + mb);
       const entries = [];
       for (const [el, was] of this._targets) {
-        const r = laidOut ? O.rect(el.__id) : null;
+        const r = laidOut ? O.rect(el.__oxideId) : null;
         let hit = !laidOut, ratio = hit ? 1 : 0, br = rect(), ir = rect();
         if (r) {
           const x = r[0] - s[0], y = r[1] - s[1];
@@ -4009,7 +4019,7 @@
       const entries = [];
       for (const [el, last] of this._targets) {
         if (last === null && !el.isConnected) continue;
-        const r = O.rect(el.__id);
+        const r = O.rect(el.__oxideId);
         const w = r ? r[2] : 0, h = r ? r[3] : 0;
         if (last === null || w !== last[0] || h !== last[1]) { this._targets.set(el, [w, h]); entries.push(new ResizeObserverEntry(el, w, h)); }
       }
@@ -4255,7 +4265,7 @@
   const document = wrap(0);
   Object.assign(global, {
     window: global, self: global, frames: global, opener: null, frameElement: null,
-    document, NodeList, HTMLCollection, HTMLFormControlsCollection, HTMLOptionsCollection, RadioNodeList, DOMTokenList, ValidityState,
+    document, NodeList, HTMLCollection, HTMLFormControlsCollection, HTMLOptionsCollection, RadioNodeList, DOMTokenList, DOMStringMap, ValidityState,
     CSSStyleDeclaration, DOMRectReadOnly, DOMRect,
     Node, Element, CharacterData, Text, Comment, Document, DocumentFragment, EventTarget, Event, CustomEvent,
     UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, ProgressEvent, DOMException,
@@ -4272,7 +4282,11 @@
     navigator: {
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
       vendor: '', language: 'en-US', languages: ['en-US', 'en'], onLine: true, cookieEnabled: true, hardwareConcurrency: 4,
-      maxTouchPoints: 0, webdriver: false, doNotTrack: '1', sendBeacon: () => true,
+      maxTouchPoints: 0, webdriver: false, doNotTrack: '1',
+      // No plugins, and PDFs don't open in the browser.
+      plugins: Object.assign(Object.create(PluginArray.prototype), { length: 0 }), mimeTypes: Object.assign(Object.create(MimeTypeArray.prototype), { length: 0 }),
+      pdfViewerEnabled: false,
+      sendBeacon: (url, data) => { startFetch(url, { method: 'POST', body: data, mode: 'no-cors', credentials: 'include' }).catch(() => {}); return true; },
       clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve('') },
     },
     // Whole CSS pixels, like the platform (`long`): servers reject fractional sizes.
@@ -4296,6 +4310,7 @@
         const h = b.map((x) => x.toString(16).padStart(2, "0")).join("");
         return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
       },
+      subtle: new SubtleCrypto(),
     },
     structuredClone(...args) { return messaging.structuredClone(...args); },
     scrollTo(x, y) {
@@ -4359,19 +4374,22 @@
   for (const n of computedNames) cssProperties.add(n);
   for (const n of ['margin', 'padding', 'border', 'background', 'font', 'flex', 'grid', 'gap', 'inset', 'overflow', 'outline', 'transition', 'animation', 'border-radius', 'text-decoration', 'list-style', 'mask-image'])
     cssProperties.add(n);
-  function computedStyle(id, pseudo) {
-    const d = Object.create(CSSStyleDeclaration.prototype);
-    const readOnly = () => { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); };
-    const value = (k) => { cssom.flush(); return O.computed(id, pseudo, propertyName(k)) ?? ''; };
-    const names = () => (O.computed(id, pseudo, 'display') === null ? [] : computedNames);
-    for (const [k, v] of Object.entries({
-      _write: readOnly, setProperty: readOnly, removeProperty: readOnly,
-      _text: () => '', _read: () => new Map(names().map((n) => [n, value(n)])),
-      getPropertyValue: value, getPropertyPriority: () => '', item: (i) => names()[i] ?? '',
-    })) Object.defineProperty(d, k, { value: v });
-    Object.defineProperty(d, 'length', { get: () => names().length });
-    return new Proxy(d, declarationProxy);
-  }
+  const readOnly = () => { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); };
+  // One prototype for all of them: pages ask for thousands. Two symbols say whose it is
+  // (`for…in` doesn't list them).
+  const ownerId = Symbol('id'), ownerPseudo = Symbol('pseudo');
+  const computedMembers = Object.create(CSSStyleDeclaration.prototype);
+  const computedValue = (d, k) => { cssom.flush(); return O.computed(d[ownerId], d[ownerPseudo], propertyName(k)) ?? ''; };
+  const namesOf = (d) => (O.computed(d[ownerId], d[ownerPseudo], 'display') === null ? [] : computedNames);
+  for (const [k, value] of Object.entries({
+    _write: readOnly, setProperty: readOnly, removeProperty: readOnly,
+    _text() { return ''; }, _read() { return new Map(namesOf(this).map((n) => [n, computedValue(this, n)])); },
+    getPropertyValue(k) { return computedValue(this, k); }, getPropertyPriority() { return ''; }, item(i) { return namesOf(this)[i] ?? ''; },
+  })) Object.defineProperty(computedMembers, k, { value });
+  Object.defineProperty(computedMembers, 'length', { get() { return namesOf(this).length; } });
+  function ComputedStyle(id, pseudo) { this[ownerId] = id; this[ownerPseudo] = pseudo; }
+  ComputedStyle.prototype = computedMembers;
+  const computedStyle = (id, pseudo) => new Proxy(new ComputedStyle(id, pseudo), declarationProxy);
   Object.defineProperty(global, 'innerWidth', { get: () => viewportPx(0), configurable: true });
   Object.defineProperty(global, 'innerHeight', { get: () => viewportPx(1), configurable: true });
 
@@ -4394,7 +4412,7 @@
     postMessage(data, targetOrigin) {
       const t = typeof targetOrigin === 'object' && targetOrigin ? targetOrigin.targetOrigin : targetOrigin;
       const json = JSON.stringify(cloneMessage(data) ?? null);
-      O.postMessage(this._kind, this._el ? this._el.__id : null, json === undefined ? 'null' : json, t == null ? '/' : String(t));
+      O.postMessage(this._kind, this._el ? this._el.__oxideId : null, json === undefined ? 'null' : json, t == null ? '/' : String(t));
     }
     get closed() { return false; }
     get window() { return this; }
@@ -4461,17 +4479,17 @@
     const ty = inputType(el);
     if (el.hasAttribute && el.hasAttribute('disabled')) return null;
     if (ty === 'checkbox') {
-      const was = O.isChecked(el.__id);
+      const was = O.isChecked(el.__oxideId);
       el.indeterminate = false;
-      O.setChecked(el.__id, !was);
-      return { changed: true, undo() { O.setChecked(el.__id, was); } };
+      O.setChecked(el.__oxideId, !was);
+      return { changed: true, undo() { O.setChecked(el.__oxideId, was); } };
     }
     if (ty === 'radio') {
-      if (O.isChecked(el.__id)) return { changed: false, undo() {} };
-      const prev = radioGroup(el).filter((r) => r !== el && O.isChecked(r.__id));
-      for (const r of prev) O.setChecked(r.__id, false);
-      O.setChecked(el.__id, true);
-      return { changed: true, undo() { O.setChecked(el.__id, false); for (const r of prev) O.setChecked(r.__id, true); } };
+      if (O.isChecked(el.__oxideId)) return { changed: false, undo() {} };
+      const prev = radioGroup(el).filter((r) => r !== el && O.isChecked(r.__oxideId));
+      for (const r of prev) O.setChecked(r.__oxideId, false);
+      O.setChecked(el.__oxideId, true);
+      return { changed: true, undo() { O.setChecked(el.__oxideId, false); for (const r of prev) O.setChecked(r.__oxideId, true); } };
     }
     return null;
   }
@@ -4494,7 +4512,7 @@
         continue;
       }
       if (ty === 'checkbox' || ty === 'radio') {
-        if (O.isChecked(c.__id)) out.push([name, c.getAttribute('value') ?? 'on']);
+        if (O.isChecked(c.__oxideId)) out.push([name, c.getAttribute('value') ?? 'on']);
         continue;
       }
       if (ty === 'file') continue;
@@ -4546,11 +4564,11 @@
   function resetForm(form) {
     if (!dispatch(form, trusted(new Event('reset', { bubbles: true, cancelable: true })))) return;
     for (const c of form.querySelectorAll('input, textarea')) {
-      if (['checkbox', 'radio'].includes(inputType(c))) O.setChecked(c.__id, null); else O.setValue(c.__id, c.defaultValue);
+      if (['checkbox', 'radio'].includes(inputType(c))) O.setChecked(c.__oxideId, null); else O.setValue(c.__oxideId, c.defaultValue);
     }
     for (const s of form.querySelectorAll('select')) {
       noneSelected.delete(s);
-      for (const o of s.querySelectorAll('option')) O.setChecked(o.__id, null);
+      for (const o of s.querySelectorAll('option')) O.setChecked(o.__oxideId, null);
     }
   }
 
@@ -4558,15 +4576,15 @@
   function doFocus(el, visible) {
     const oldId = O.focused();
     const old = oldId === null ? null : wrap(oldId);
-    if (old === el) { if (el) O.setFocus(el.__id, !!visible); return; }
+    if (old === el) { if (el) O.setFocus(el.__oxideId, !!visible); return; }
     if (old) {
-      if (O.takeChanged(old.__id)) dispatch(old, new Event('change', { bubbles: true }));
+      if (O.takeChanged(old.__oxideId)) dispatch(old, new Event('change', { bubbles: true }));
       O.setFocus(-1, false);
       dispatch(old, new FocusEvent('blur', { relatedTarget: el, view: global }));
       dispatch(old, new FocusEvent('focusout', { bubbles: true, relatedTarget: el, view: global }));
     }
     if (el) {
-      O.setFocus(el.__id, !!visible);
+      O.setFocus(el.__oxideId, !!visible);
       dispatch(el, new FocusEvent('focus', { relatedTarget: old, view: global }));
       dispatch(el, new FocusEvent('focusin', { bubbles: true, relatedTarget: old, view: global }));
     }
@@ -4593,7 +4611,7 @@
       if (e.tagName === 'LABEL') {
         const c = labelControl(e);
         if (c && c !== el && !c.contains(el)) {
-          if (O.isTextField(c.__id)) doFocus(c, false); else c.click();
+          if (O.isTextField(c.__oxideId)) doFocus(c, false); else c.click();
         }
         return;
       }
@@ -4703,7 +4721,7 @@
     if (!o || o.hasAttribute('disabled') || (o.parentElement && o.parentElement.tagName === 'OPTGROUP' && o.parentElement.hasAttribute('disabled'))) return;
     if (sel.selectedIndex === index) return;
     noneSelected.delete(sel);
-    opts.forEach((x, j) => O.setChecked(x.__id, j === index));
+    opts.forEach((x, j) => O.setChecked(x.__oxideId, j === index));
     dispatch(sel, trusted(new Event('input', { bubbles: true, composed: true })));
     dispatch(sel, trusted(new Event('change', { bubbles: true })));
   };
@@ -4814,7 +4832,7 @@
     const old = fullscreenEl;
     if (old === el) return;
     fullscreenEl = el;
-    O.setFullscreen(el ? el.__id : -1, request);
+    O.setFullscreen(el ? el.__oxideId : -1, request);
     const target = el && el.isConnected ? el : old && old.isConnected ? old : document;
     for (const type of ['fullscreenchange', 'webkitfullscreenchange']) dispatch(target, trusted(new Event(type, { bubbles: true, composed: true })));
   }
