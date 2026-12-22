@@ -96,6 +96,7 @@ struct WindowState {
     profile: Option<Profile>,
     last_save: Instant,
     capture: Option<Capture>,
+    capture_frame_at: Option<Instant>,
     /// The viewport size last sent to each tab's broker, and the latest one shown.
     viewports: std::collections::HashMap<oxide_core::TabId, (u64, f32, f32)>,
     last_viewport: Option<(f32, f32)>,
@@ -198,6 +199,7 @@ impl App {
             ime: None,
             profile,
             capture,
+            capture_frame_at: None,
             viewports: Default::default(),
             last_viewport: None,
             geometry_sent: Default::default(),
@@ -354,6 +356,8 @@ impl ApplicationHandler<Wake> for App {
                 w.input.shift = w.modifiers.shift_key();
             }
             WindowEvent::CursorMoved { position, .. } => w.on_cursor(position),
+            // The real pointer is never in a captured window; only posted moves are.
+            WindowEvent::CursorLeft { .. } if w.capture.is_some() => {}
             WindowEvent::CursorLeft { .. } => {
                 w.input.mouse = None;
                 w.window.request_redraw();
@@ -381,6 +385,15 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Windows rarely asks a window outside the desktop to paint, so a captured one
+        // keeps its own time.
+        if let Some(w) = self.win.as_mut().filter(|w| w.capture.is_some()) {
+            if w.capture_frame_at.is_none_or(|t| Instant::now() >= t) {
+                w.capture_frame_at = Some(Instant::now() + Duration::from_millis(30));
+                w.frame(event_loop);
+            }
+            return event_loop.set_control_flow(w.capture_frame_at.map_or(ControlFlow::Poll, ControlFlow::WaitUntil));
+        }
         let flow = match self.win.as_ref().and_then(|w| w.next_blink) {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
@@ -652,7 +665,12 @@ impl WindowState {
                 // Once per layout: each element's border box (the union of its regions).
                 let key = (nav, std::sync::Arc::as_ptr(&list) as usize);
                 if self.geometry_sent.insert(tab, key) != Some(key) {
-                    let msg = oxide_core::script::HostMsg::Layout { boxes: list.element_boxes(), width: list.width, height: list.height };
+                    let msg = oxide_core::script::HostMsg::Layout {
+                        revision: list.revision,
+                        boxes: list.element_boxes(),
+                        width: list.width,
+                        height: list.height,
+                    };
                     self.loader.send(tab, msg);
                 }
                 return;
@@ -750,7 +768,13 @@ impl WindowState {
             }
             WindowAction::ToggleFullscreen => {
                 let fs = self.shell.zen.then_some(Fullscreen::Borderless(None));
-                self.window.set_fullscreen(fs);
+                if self.capture.is_some() {
+                    // Fullscreen would take over a screen; the size is what pages see of it.
+                    let (w, h) = if fs.is_some() { (1920, 1080) } else { (1360, 860) };
+                    let _ = self.window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                } else {
+                    self.window.set_fullscreen(fs);
+                }
             }
         }
         self.window.request_redraw();

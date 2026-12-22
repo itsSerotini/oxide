@@ -2,10 +2,13 @@
 //! units. The browser compares these before and after a viewport change, and re-runs
 //! the cascade only if one of them changed.
 
-use oxide_html::Document;
+use std::collections::HashSet;
+
+use oxide_html::{Atom, Document};
 
 use crate::media::MediaContext;
 use crate::parser::{ComponentValue, Declaration, Rule, Stylesheet, parse_style_attribute};
+use crate::selector::{Pseudo, Selector};
 use crate::tokenizer::Token;
 
 /// The result of every media condition the cascade over `sheets` evaluates (sheet
@@ -28,6 +31,39 @@ pub fn media_results(sheets: &[&Stylesheet], ctx: &MediaContext) -> Vec<bool> {
     for s in crate::style::user_agent_sheets().iter().chain(sheets) {
         out.extend(s.conditions.iter().map(|m| m.matches(ctx)));
         walk(&s.rules, ctx, &mut out);
+    }
+    out
+}
+
+/// The attributes that rules in `sheets` select on: changing any other one (but `id`,
+/// `class`, `style`…) restyles nothing.
+pub fn selected_attributes<'a>(sheets: impl IntoIterator<Item = &'a Stylesheet>) -> HashSet<Atom> {
+    fn in_selectors(selectors: &[Selector], out: &mut HashSet<Atom>) {
+        for c in selectors.iter().flat_map(|s| s.compounds.iter()) {
+            for a in &c.attrs {
+                if !out.contains(&a.name) {
+                    out.insert(a.name.clone());
+                }
+            }
+            for p in &c.pseudos {
+                if let Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(Some(l)) = p {
+                    in_selectors(l, out);
+                }
+            }
+        }
+    }
+    fn in_rules(rules: &[Rule], out: &mut HashSet<Atom>) {
+        for r in rules {
+            match r {
+                Rule::Style(s) => in_selectors(&s.selectors, out),
+                Rule::Media { rules, .. } => in_rules(rules, out),
+                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for s in sheets {
+        in_rules(&s.rules, &mut out);
     }
     out
 }

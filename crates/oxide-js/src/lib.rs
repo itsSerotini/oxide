@@ -15,6 +15,7 @@ mod canvas;
 mod css;
 mod engine;
 mod input;
+mod measure;
 mod modules;
 mod natives;
 mod text;
@@ -401,6 +402,7 @@ impl Runtime {
 
     /// The browser left (or refused) fullscreen: the page's fullscreen element is reset.
     pub fn fullscreen_exited(&mut self) {
+        natives::with(|st| st.user_acted(false));
         self.call_global("__oxide_fullscreenExited", &[]);
     }
 
@@ -599,7 +601,13 @@ impl Runtime {
 
     /// Whether the DOM changed since the last call.
     pub fn take_dirty(&mut self) -> bool {
-        natives::with(|st| std::mem::take(&mut st.dirty))
+        natives::with(|st| {
+            let dirty = std::mem::take(&mut st.dirty);
+            if dirty {
+                st.next_revision();
+            }
+            dirty
+        })
     }
 
     pub fn with_document<R>(&self, f: impl FnOnce(&Document) -> R) -> R {
@@ -617,18 +625,36 @@ impl Runtime {
     }
 
     pub fn set_viewport(&mut self, w: f32, h: f32) {
-        natives::with(|st| st.viewport = (w, h));
+        natives::with(|st| {
+            let changed = st.viewport != (w, h) && st.viewport.0 > 0.0;
+            st.viewport = (w, h);
+            st.user_acted(changed);
+        });
         self.call_global("__oxide_resize", &[]);
     }
 
     /// The browser laid the page out: each element's border box (page coordinates) and
-    /// the page size. Geometry APIs answer from this until the next layout.
+    /// the page size. Geometry APIs answer from this until the next layout, or until a
+    /// script measures what it has just restyled.
     pub fn set_layout(&mut self, boxes: impl IntoIterator<Item = (NodeId, [f32; 4])>, page: (f32, f32)) {
-        natives::with(|st| {
-            st.geometry = boxes.into_iter().collect();
-            st.page_size = page;
+        let now = natives::with(|st| st.doc.revision);
+        self.set_layout_of(now, boxes, page);
+    }
+
+    /// [`Runtime::set_layout`] for the document's `revision`. One that is older than what
+    /// a script has measured since is dropped: the browser is laying out a newer one.
+    pub fn set_layout_of(&mut self, revision: u64, boxes: impl IntoIterator<Item = (NodeId, [f32; 4])>, page: (f32, f32)) {
+        let taken = natives::with(|st| {
+            let ok = st.accept_layout(revision, page.0);
+            if ok {
+                st.geometry = boxes.into_iter().collect();
+                st.page_size = page;
+            }
+            ok
         });
-        self.call_global("__oxide_geometry", &[]);
+        if taken {
+            self.call_global("__oxide_geometry", &[]);
+        }
     }
 
     /// The page was scrolled (by the user or after a `scrollTo`): fires `scroll`.

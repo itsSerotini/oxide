@@ -43,6 +43,11 @@ impl Resolver {
         StyleContext { state, media: self.media }
     }
 
+    /// The styles of the whole document, as [`compute_styles`](super::compute_styles) has them.
+    pub fn styles(&self, doc: &Document, state: ElementState) -> Styles {
+        cascade(doc, &self.scopes, &self.ctx(state))
+    }
+
     /// The computed style of `id` (`None`: not an element of the page).
     pub fn style(&self, doc: &Document, state: ElementState, done: &mut Resolved, id: NodeId) -> Option<Arc<ComputedStyle>> {
         if !doc.is_connected(id) || doc.element(id).is_none() {
@@ -122,6 +127,8 @@ mod tests {
                 assert_eq!(format!("{want:?}"), format!("{one:?}"), "node {i:?}");
             }
         }
+        let again = r.styles(&doc, ctx.state);
+        assert!((0..doc.len() as u32).map(NodeId).all(|n| format!("{:?}", all.get(n)) == format!("{:?}", again.get(n))));
         let p = doc.find_element("p").unwrap();
         let before = r.pseudo(&doc, ctx.state, &mut done, p, true).unwrap();
         assert_eq!(before.color, all.before(p).unwrap().color);

@@ -207,6 +207,7 @@ pub(crate) struct State {
     pub observing: bool,
     pub mutations: Vec<MutationRecord>,
     /// Border boxes from the browser's last layout, in page coordinates.
+    pub measuring: crate::measure::Measuring,
     pub geometry: std::collections::HashMap<NodeId, [f32; 4]>,
     /// The laid-out page's size and the current scroll position.
     pub page_size: (f32, f32),
@@ -255,6 +256,7 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             cookies: None,
             observing: false,
             mutations: Vec::new(),
+            measuring: Default::default(),
             geometry: Default::default(),
             page_size: (0.0, 0.0),
             scroll: (0.0, 0.0),
@@ -402,6 +404,7 @@ fn set_attr(c: &mut Call) -> Result<Value> {
     let (name, value) = (c.str(1)?, c.str(2)?);
     on_node(c, (), |st, id| {
         record_attr(st, id, &name);
+        st.mark_restyled(id, &name, Some(&value));
         st.doc.set_attr(id, &name, &value);
         st.sheet_node_changed(id);
         st.check_link(id);
@@ -415,6 +418,7 @@ fn remove_attr(c: &mut Call) -> Result<Value> {
     on_node(c, (), |st, id| {
         if st.doc.element(id).is_some_and(|e| e.attr(&name).is_some()) {
             record_attr(st, id, &name);
+            st.mark_restyled(id, &name, None);
         }
         st.doc.remove_attr(id, &name);
         st.sheet_node_changed(id);
@@ -980,7 +984,11 @@ fn viewport(_: &mut Call) -> Result<Value> {
 /// layout, or `null` if it has no box.
 fn rect(c: &mut Call) -> Result<Value> {
     let id = NodeId(c.number(0)?.unwrap_or(0.0) as u32);
-    match with(|st| st.geometry.get(&id).copied()) {
+    let found = with(|st| {
+        st.bring_up_to_date(id);
+        st.geometry.get(&id).copied()
+    });
+    match found {
         Some(r) => Ok(Value::list(r.iter().map(|v| Value::from(*v as f64)))),
         None => Ok(Value::Null),
     }

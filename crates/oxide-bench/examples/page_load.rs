@@ -162,7 +162,10 @@ mod imp {
                 }
                 let mut m = oxide_ui::webview::PageMeasurer::new(&mut text);
                 let (list, _) = oxide_layout::layout_document(&p.document, &p.styles, media.width, media.height, &mut m, &|_| None);
-                loader.send(tab, HostMsg::Layout { boxes: list.element_boxes(), width: list.width, height: list.height });
+                loader.send(
+                    tab,
+                    HostMsg::Layout { revision: list.revision, boxes: list.element_boxes(), width: list.width, height: list.height },
+                );
             }
             if Instant::now() >= next_sample {
                 next_sample = Instant::now() + Duration::from_millis(50);

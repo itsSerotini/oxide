@@ -794,11 +794,14 @@ fn fullscreen_api_and_its_events() {
         r.eval("log.join() + ':' + document.fullscreenEnabled + ':' + document.webkitIsFullScreen").unwrap(),
         "change:p:p,granted:true:true"
     );
+    // YouTube picks the event's name this way, and heard nothing when there was no handler.
+    assert_eq!(r.eval("['fullscreenchange', 'mozfullscreenchange'].map((t) => 'on' + t in document).join()").unwrap(), "true,false");
+    run(&mut r, "document.onfullscreenchange = () => log.push('handler');");
     // The browser left fullscreen (Esc): the page hears it, without asking again.
     r.fullscreen_exited();
     assert_eq!(r.element_state().fullscreen, None);
     assert!(!r.take_requests().iter().any(|q| matches!(q, crate::HostRequest::Fullscreen(_))));
-    assert_eq!(r.eval("log.at(-1) + ':' + document.fullscreenElement").unwrap(), "change:p:null:null");
+    assert_eq!(r.eval("log.slice(-2) + ':' + document.fullscreenElement").unwrap(), "change:p:null,handler:null");
     run(&mut r, "document.exitFullscreen().catch((e) => log.push(e.name));");
     r.run_timers(std::time::Instant::now());
     assert_eq!(r.eval("log.at(-1)").unwrap(), "TypeError");
@@ -1260,6 +1263,43 @@ fn resize_handlers_measure_the_new_layout() {
     r.set_layout([(d, [0.0, 0.0, 500.0, 10.0])], (500.0, 600.0));
     r.set_layout([(d, [0.0, 0.0, 500.0, 10.0])], (500.0, 600.0));
     expect(&mut r, &[("seen.join()", "500:500")]);
+}
+
+#[test]
+fn measuring_what_was_just_restyled_lays_it_out() {
+    // YouTube's watch page: a custom property on the page narrows the sidebar, and the
+    // player is measured right after. It read the size of the layout before.
+    let mut r = rt("<!doctype html><style>body{margin:0} #page{display:flex;--side:400px} #main{flex:1} #side{width:var(--side)}</style>
+         <div id=page><div id=main><div id=player style='height:10px'></div></div><div id=side></div></div>");
+    r.set_viewport(1000.0, 600.0);
+    let (player, side) = (find_id(&r, "player"), find_id(&r, "side"));
+    r.set_layout([(player, [0.0, 0.0, 600.0, 10.0]), (side, [600.0, 0.0, 400.0, 10.0])], (1000.0, 600.0));
+    let old = r.with_document(|d| d.revision);
+    run(
+        &mut r,
+        "window.page = document.getElementById('page'); window.w = (id) => document.getElementById(id).getBoundingClientRect().width;",
+    );
+    expect(&mut r, &[("w('player')", "600"), ("(page.style.setProperty('--side', '300px'), w('player') + ':' + w('side'))", "700:300")]);
+    // Attributes count as far as rules select on them (`[fullscreen]`, there).
+    run(&mut r, "document.querySelector('style').textContent += '#page[wide] { --side: 100px !important } '; w('player');");
+    expect(&mut r, &[("(page.setAttribute('wide', ''), w('player'))", "900"), ("(page.removeAttribute('wide'), w('player'))", "700")]);
+    // A layout of the document before that comes too late to count; the next one counts.
+    assert!(r.take_dirty());
+    r.set_layout_of(old, [(player, [0.0, 0.0, 600.0, 10.0])], (1000.0, 600.0));
+    expect(&mut r, &[("w('player')", "700")]);
+    r.set_layout_of(old + 1, [(player, [0.0, 0.0, 701.0, 10.0])], (1000.0, 600.0));
+    expect(&mut r, &[("w('player')", "701")]);
+    // `resize` comes with the next layout, which may still be one for the old size: its
+    // handler measures the new size. The browser's layout of that counts, though the
+    // document is the same.
+    run(&mut r, "window.onresize = () => { window.seen = w('player'); };");
+    r.take_dirty();
+    let now = r.with_document(|d| d.revision);
+    r.set_viewport(800.0, 600.0);
+    r.set_layout_of(now, [(player, [0.0, 0.0, 700.0, 10.0])], (1000.0, 600.0));
+    expect(&mut r, &[("seen", "500")]);
+    r.set_layout_of(now, [(player, [0.0, 0.0, 501.0, 10.0])], (800.0, 600.0));
+    expect(&mut r, &[("w('player')", "501")]);
 }
 
 #[test]

@@ -8,9 +8,10 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>]";
+const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>]";
 /// Marks a `--wait` among the evals (they run in order).
 const WAIT: &str = "\u{0}wait ";
+const RESIZE: &str = "\u{0}resize ";
 
 fn main() -> anyhow::Result<()> {
     // A renderer process (started by the browser): its own minimal entry point.
@@ -54,6 +55,8 @@ fn main() -> anyhow::Result<()> {
             "--wait" => opts.eval.extend(it.next().map(|ms| format!("{WAIT}{ms}"))),
             "--width" => opts.width = it.next().and_then(|w| w.parse().ok()).unwrap_or(opts.width),
             "--height" => opts.height = it.next().and_then(|h| h.parse().ok()),
+            // Between evals too: the window changes size.
+            "--resize" if !opts.eval.is_empty() => opts.eval.extend(it.next().map(|s| format!("{RESIZE}{s}"))),
             "--resize" => {
                 opts.resize = it.next().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
             }
@@ -62,6 +65,8 @@ fn main() -> anyhow::Result<()> {
             "--timeout" => opts.timeout_s = it.next().and_then(|n| n.parse().ok()).unwrap_or(opts.timeout_s),
             "--no-follow" => opts.follow = false,
             "--net" => opts.net = true,
+            // Cookies and storage of a browser profile (nothing is kept without one).
+            "--profile" => opts.profile = it.next().map(std::path::PathBuf::from),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -81,6 +86,7 @@ struct DumpOptions {
     /// A new viewport size sent once the page has loaded, as a window does when it
     /// learns its real size.
     resize: Option<(f32, f32)>,
+    profile: Option<std::path::PathBuf>,
     lines: usize,
     js: bool,
     click: Option<String>,
@@ -102,6 +108,7 @@ impl Default for DumpOptions {
             width: 1280.0,
             height: None,
             resize: None,
+            profile: None,
             lines: 200,
             js: false,
             click: None,
@@ -127,7 +134,7 @@ fn load_with_scripts(
 ) -> anyhow::Result<std::sync::Arc<oxide_core::page::Page>> {
     use oxide_core::loader::{LoadEvent, Loader};
     use std::time::{Duration, Instant};
-    let mut loader = Loader::new(oxide_net::HttpsMode::HttpsOnly, std::sync::Arc::new(|| {}))?;
+    let mut loader = Loader::with_profile(oxide_net::HttpsMode::HttpsOnly, std::sync::Arc::new(|| {}), opts.profile.as_deref())?;
     loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
     let tab = oxide_core::TabId(1);
     let mut nav = 1;
@@ -140,7 +147,7 @@ fn load_with_scripts(
     // Like a window, lay each snapshot out and tell the page its geometry (scripts
     // that size things from it, such as grids, need it).
     let mut text = oxide_gfx::TextSystem::new();
-    let mut laid_out: Option<*const oxide_core::page::Page> = None;
+    let mut laid_out = None;
     let mut last_change = Instant::now();
     'load: while Instant::now() < deadline {
         for e in loader.drain() {
@@ -179,13 +186,8 @@ fn load_with_scripts(
                 _ => {}
             }
         }
-        if let Some(p) = &page
-            && laid_out != Some(std::sync::Arc::as_ptr(p))
-        {
-            laid_out = Some(std::sync::Arc::as_ptr(p));
-            let mut m = oxide_ui::webview::PageMeasurer::new(&mut text);
-            let (list, _) = oxide_layout::layout_document(&p.document, &p.styles, media.width, media.height, &mut m, &|_| None);
-            loader.send(tab, oxide_core::script::HostMsg::Layout { boxes: list.element_boxes(), width: list.width, height: list.height });
+        if let Some(p) = &page {
+            tell_geometry(&loader, tab, p, &media, &mut text, &mut laid_out);
         }
         if page.is_some() && last_change.elapsed() > settle {
             break;
@@ -217,9 +219,18 @@ fn load_with_scripts(
                         page = p;
                     }
                 }
+                tell_geometry(&loader, tab, &page, &media, &mut text, &mut laid_out);
                 std::thread::sleep(Duration::from_millis(20));
             }
             println!("waited {ms} ms");
+            continue;
+        }
+        if let Some(size) = src.strip_prefix(RESIZE) {
+            if let Some((w, h)) = size.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) {
+                media = oxide_css::media::MediaContext { width: w, height: h, ..media };
+                loader.set_viewport(tab, media);
+                println!("resized to {size}");
+            }
             continue;
         }
         let Some(log) = loader.devtools_log(tab) else { break };
@@ -238,6 +249,7 @@ fn load_with_scripts(
                     page = p;
                 }
             }
+            tell_geometry(&loader, tab, &page, &media, &mut text, &mut laid_out);
             // The answer is the first result after this input (the console is a ring, so
             // positions aren't stable).
             answer = {
@@ -346,4 +358,29 @@ fn dump(input: &str, opts: &DumpOptions) -> anyhow::Result<()> {
     println!();
     print!("{}", page.dump(lines));
     Ok(())
+}
+
+/// Lays a new snapshot (or window width) out and tells the page its geometry.
+fn tell_geometry(
+    loader: &oxide_core::loader::Loader,
+    tab: oxide_core::TabId,
+    page: &std::sync::Arc<oxide_core::page::Page>,
+    media: &oxide_css::media::MediaContext,
+    text: &mut oxide_gfx::TextSystem,
+    laid_out: &mut Option<(*const oxide_core::page::Page, f32, f32)>,
+) {
+    let now = Some((std::sync::Arc::as_ptr(page), media.width, media.height));
+    if *laid_out == now {
+        return;
+    }
+    *laid_out = now;
+    let mut m = oxide_ui::webview::PageMeasurer::new(text);
+    let (list, _) = oxide_layout::layout_document(&page.document, &page.styles, media.width, media.height, &mut m, &|_| None);
+    let msg = oxide_core::script::HostMsg::Layout {
+        revision: list.revision,
+        boxes: list.element_boxes(),
+        width: list.width,
+        height: list.height,
+    };
+    loader.send(tab, msg);
 }

@@ -259,7 +259,7 @@ fn pages_see_layout_geometry_and_can_scroll_the_window() {
     let (mut loader, tab, page) =
         load("<div id=box>box</div><script>addEventListener('scroll', () => document.title = 'scrolled ' + scrollY)</script>");
     let b = by_id(&page.document, "box");
-    loader.send(tab, HostMsg::Layout { boxes: vec![(b, [8.0, 900.0, 120.0, 40.0])], width: 1024.0, height: 2000.0 });
+    loader.send(tab, HostMsg::Layout { revision: u64::MAX, boxes: vec![(b, [8.0, 900.0, 120.0, 40.0])], width: 1024.0, height: 2000.0 });
     loader.send(tab, HostMsg::Scroll(0.0, 100.0));
     wait(&mut loader, |e| match e {
         LoadEvent::Updated { page, .. } if page.title.as_deref() == Some("scrolled 100") => Some(()),

@@ -134,6 +134,7 @@ impl Runtime {
     /// focus to the nearest focusable ancestor (or clears it) unless `mousedown` is
     /// cancelled.
     pub fn pointer_down(&mut self, node: Option<NodeId>, button: u16) {
+        with(|st| st.user_acted(false));
         if button == 0 {
             with(|st| {
                 st.estate.active = node;
@@ -168,6 +169,7 @@ impl Runtime {
 
     /// A click (press and release on the same element): `click` plus its default action.
     pub fn click(&mut self, node: NodeId) {
+        with(|st| st.user_acted(false));
         self.call_value("__oxide_click", &[id(Some(node))]);
     }
 
@@ -231,6 +233,7 @@ impl Runtime {
     /// A key was pressed: `keydown`, then (unless cancelled) the default action —
     /// editing the focused field, Tab navigation, or activating a focused control.
     pub fn key_down(&mut self, k: &KeyInput) {
+        with(|st| st.user_acted(false));
         if !self.dispatch_key("keydown", k) {
             return;
         }

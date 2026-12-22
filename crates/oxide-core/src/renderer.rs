@@ -279,9 +279,9 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         {
             return;
         }
-        HostMsg::Layout { mut boxes, width, height } => {
+        HostMsg::Layout { revision, mut boxes, width, height } => {
             boxes.retain(|(id, _)| known(id));
-            HostMsg::Layout { boxes, width, height }
+            HostMsg::Layout { revision, boxes, width, height }
         }
         m => m,
     };
@@ -323,7 +323,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
             }
         }
         // Answered in `run_page`, which owns the link.
-        HostMsg::Layout { boxes, width, height } => rt.set_layout(boxes, (width, height)),
+        HostMsg::Layout { revision, boxes, width, height } => rt.set_layout_of(revision, boxes, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
         HostMsg::FullscreenExited => rt.fullscreen_exited(),
         HostMsg::Motion { node, event, name, elapsed } => rt.motion_event(node, &event, &name, elapsed),

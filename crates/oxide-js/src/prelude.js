@@ -4897,6 +4897,9 @@
     fullscreenEnabled: accessor(() => true),
     webkitFullscreenEnabled: accessor(() => true),
   });
+  // Pages choose the event to listen to by which handler the document has.
+  for (const C of [Element, Document])
+    for (const type of ['fullscreenchange', 'fullscreenerror', 'webkitfullscreenchange', 'webkitfullscreenerror']) eventHandler(C.prototype, type);
   global.__oxide_fullscreenExited = () => setFullscreen(null, false);
 
   // --- WebAssembly from a response (the engine has the rest) ---

@@ -43,6 +43,8 @@ pub(crate) struct Styles {
     links: HashMap<NodeId, LinkLoad>,
     /// The rules, indexed, with the generation and media they are for.
     resolver: Option<(u64, MediaContext, Resolver)>,
+    /// The attributes those rules select on.
+    selected_attributes: std::collections::HashSet<oxide_html::Atom>,
     /// Styles worked out since the document or its state last changed.
     done: Resolved,
     done_for: Option<(u64, ElementState)>,
@@ -161,10 +163,24 @@ impl State {
             if loaded {
                 found = self.styles.store.assemble(&self.doc, &self.loaded_from, &media);
             }
+            self.styles.selected_attributes = oxide_css::dependence::selected_attributes(&found.sheets);
             self.styles.resolver = Some((generation, media, Resolver::new(&self.doc, found.sheets, media)));
             self.styles.done_for = None;
         }
         &self.styles.resolver.as_ref().expect("just made").2
+    }
+
+    /// Whether rules may select on `attr` (`true` too while the rules aren't known).
+    pub fn attribute_restyles(&self, attr: &str) -> bool {
+        let current = self.styles.resolver.as_ref().is_some_and(|(g, ..)| *g == self.sheet_generation);
+        !current || self.styles.selected_attributes.contains(&oxide_html::Atom::from(attr))
+    }
+
+    /// Every element's style in the document as it is now.
+    pub fn all_styles(&mut self) -> oxide_css::Styles {
+        self.resolver();
+        let r = &self.styles.resolver.as_ref().expect("just made").2;
+        r.styles(&self.doc, self.estate)
     }
 
     fn computed(&mut self, id: NodeId, pseudo: &str, name: &str) -> Option<String> {
