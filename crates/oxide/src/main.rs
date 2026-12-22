@@ -4,8 +4,7 @@
 use tracing_subscriber::EnvFilter;
 
 /// mimalloc instead of the system heap, in the browser and in renderers (the same
-/// executable). Boa allocates an object, environment or iterator result for most
-/// operations, and the Windows heap took ~25-30% of YouTube's page thread.
+/// executable): parsing, style and layout run 25-45% faster with it. (V8 has its own.)
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

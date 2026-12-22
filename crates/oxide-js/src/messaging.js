@@ -262,8 +262,8 @@ globalThis.__oxide_messaging = function (env) {
           transferPorts.set(item, portOrder.length);
           portOrder.push(item);
         } else if (item instanceof ArrayBuffer) {
-          // ArrayBuffers in the transfer list are accepted and copied for now;
-          // Boa does not yet expose buffer detachment to JS.
+          // ArrayBuffers in the transfer list are accepted and copied for now,
+          // not detached.
         } else {
           throw dataCloneError('Value in transfer list is not transferable and could not be cloned.');
         }

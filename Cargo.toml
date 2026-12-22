@@ -1,8 +1,5 @@
 [workspace]
 resolver = "3"
-# Patched dependencies (see vendor/README.md), built as dependencies: our lints and
-# formatting don't apply to them.
-exclude = ["vendor"]
 members = [
     "crates/oxide",
     "crates/oxide-core",
@@ -117,7 +114,6 @@ rayon = "1.12"
 unicode-segmentation = "1.14"   # planned: UAX #29 word/grapheme breaks for selection and justify (Milestone 3)
 
 # --- Phase 4/5: JS, persistence, IPC ---
-boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
 # JavaScript and WebAssembly. Pinned exactly: its build script downloads the prebuilt V8
 # of this version (README, "Updating V8"), and .cargo/config.toml holds that file's hash.
 v8 = "=158.1.0"
@@ -142,12 +138,3 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
-
-# Boa's scopes looked names up with linear scans, so a function with thousands of `var`s
-# (every big bundle: YouTube's is one 9.8 MB function) parsed and compiled in quadratic
-# time; and boa_gc collected again at 1.43x the live heap, so big apps spent a quarter
-# of their time marking. vendor/README.md has the patches and when to drop them.
-[patch.crates-io]
-boa_ast = { path = "vendor/boa_ast" }
-boa_gc = { path = "vendor/boa_gc" }
-boa_engine = { path = "vendor/boa_engine" }

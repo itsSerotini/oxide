@@ -6,13 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 description = "JavaScript runtime with DOM bindings, events, timers and fetch requests."
 
-[features]
-# The previous engine, while V8 is checked against it: `--features oxide-js/boa`.
-boa = ["dep:boa_engine"]
-
 [dependencies]
 serde.workspace = true
-boa_engine = { workspace = true, optional = true }
 v8.workspace = true
 getrandom.workspace = true
 tracing.workspace = true

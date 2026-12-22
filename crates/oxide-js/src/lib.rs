@@ -620,8 +620,6 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod compat_tests;
 #[cfg(test)]
-mod engine_tests;
-#[cfg(all(test, not(feature = "boa")))]
 mod limits_tests;
 #[cfg(test)]
 mod tests;

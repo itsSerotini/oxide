@@ -280,7 +280,7 @@ fn about(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
          SDF rounded rectangles, hairlines, capsule-stroked icons and glyphon text, composited by wgpu.",
         "Pages are fetched by oxide-net (HTTP/1.1 and HTTP/2 over rustls), parsed and styled by \
          oxide-html and oxide-css (a parallel cascade), laid out by oxide-layout (block, inline, flex, \
-         tables) and run their scripts in oxide-js (Boa), one thread per tab.",
+         tables) and run their scripts in oxide-js (V8), one thread per tab.",
         "Next: process isolation, an HTTP cache, persistent history and bookmarks, and DevTools.",
     ] {
         let m = ui.text_at(&body, para, x, y, p.text_secondary);

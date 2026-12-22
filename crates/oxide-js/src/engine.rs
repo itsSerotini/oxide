@@ -7,20 +7,12 @@
 //!   they can't get lifetimes or garbage collection wrong;
 //! - [`Module`]s and the [`Loader`] that finds a module's imports.
 
-#[cfg(feature = "boa")]
-mod boa;
-#[cfg(not(feature = "boa"))]
 mod v8;
 
 use std::rc::Rc;
 use std::time::Duration;
 
-#[cfg(not(feature = "boa"))]
-use self::v8 as imp;
-#[cfg(feature = "boa")]
-use boa as imp;
-
-pub(crate) use imp::{Call, Cx, Engine, Module, Stopper};
+pub(crate) use self::v8::{Call, Cx, Engine, Module, Stopper};
 
 /// A native function, called from script.
 pub(crate) type Native = fn(&mut Call) -> Result<Value>;
@@ -133,7 +125,7 @@ pub(crate) enum Error {
     Type(String),
     Range(String),
     /// Script the native ran (converting an argument, say) threw: that exception goes on.
-    Pending(imp::Pending),
+    Pending(self::v8::Pending),
 }
 
 /// Most elements a native reads from an array argument.
