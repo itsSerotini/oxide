@@ -2892,10 +2892,16 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "mimalloc",
+ "oxide-core",
  "oxide-css",
+ "oxide-gfx",
  "oxide-html",
  "oxide-js",
  "oxide-layout",
+ "oxide-net",
+ "oxide-ui",
+ "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
