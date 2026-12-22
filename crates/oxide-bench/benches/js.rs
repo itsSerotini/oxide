@@ -77,6 +77,19 @@ for (let i = 0; i < 100000; i++) {
 sum;
 "#;
 
+const NATIVE_CALLS_JS: &str = r#"
+"use strict";
+const a = [];
+const str = "abcdefgh";
+let sum = 0;
+for (let i = 0; i < 100000; i++) {
+    sum += Math.max(i & 7, 3) + Math.min(i, 2) + str.charCodeAt(i & 7);
+    a.push(i);
+    sum += a.pop();
+}
+sum;
+"#;
+
 const CLOSURES_JS: &str = r#"
 "use strict";
 function makeAdder(base) {
@@ -160,6 +173,7 @@ fn bench_js_calls(c: &mut Criterion) {
         ("for_of_array", FOR_OF_ARRAY_JS),
         ("closures", CLOSURES_JS),
         ("mega_set", MEGA_SET_JS),
+        ("native_calls", NATIVE_CALLS_JS),
     ];
 
     let mut group = c.benchmark_group("js_calls");
