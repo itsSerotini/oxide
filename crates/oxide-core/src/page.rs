@@ -208,6 +208,27 @@ pub(crate) async fn fetch_style_resource(net: &NetClient, url: &Url, top: &Url) 
     net.fetch(Request::subresource(url.clone(), Destination::Style, top), &|_, _| {}).await
 }
 
+/// The page that shows a picture, video or sound opened by itself, as browsers make one.
+fn file_document(content_type: &str, url: &Url) -> Option<String> {
+    let escape = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    let (kind, _) = content_type.trim().split_once('/')?;
+    let src = escape(url.as_str());
+    let shown = match kind {
+        "image" => format!("<img src=\"{src}\">"),
+        "video" => format!("<video src=\"{src}\" controls autoplay></video>"),
+        "audio" => format!("<audio src=\"{src}\" controls autoplay></audio>"),
+        _ => return None,
+    };
+    let name = url.path_segments().and_then(|mut s| s.next_back()).filter(|n| url.scheme() != "data" && !n.is_empty()).unwrap_or("");
+    let title = escape(&percent_encoding::percent_decode_str(name).decode_utf8_lossy());
+    Some(format!(
+        "<!doctype html><title>{title}</title><style>
+           body {{ margin: 0; height: 100vh; background: #0e0e0e; display: flex; align-items: center; justify-content: center }}
+           img, video {{ max-width: 100%; max-height: 100vh }}
+         </style>{shown}"
+    ))
+}
+
 /// Whether a response may be used as a stylesheet. Another origin's must say it is one:
 /// the renderer gets to read a sheet's text, and shouldn't get to read anything else.
 fn is_css(content_type: Option<&str>) -> bool {
@@ -326,7 +347,9 @@ pub async fn load_page_with(
     let ct = content_type.to_ascii_lowercase();
     let is_text =
         ct.starts_with("text/plain") || ct.starts_with("text/css") || ct.starts_with("application/json") || ct.contains("javascript");
-    if !resp.is_html() && !is_text {
+    // Errors keep their own page: a 404 with a picture isn't the picture.
+    let file = if resp.status.is_success() { file_document(&ct, &resp.url) } else { None };
+    if !resp.is_html() && !is_text && file.is_none() {
         return Err(PageError::UnsupportedContent(content_type.split(';').next().unwrap_or("").trim().to_string()));
     }
     let final_url = resp.url.clone();
@@ -340,6 +363,9 @@ pub async fn load_page_with(
     let body = resp.body.clone();
     let html_mode = resp.is_html();
     let document = tokio::task::spawn_blocking(move || {
+        if let Some(html) = file {
+            return oxide_html::parse(&html);
+        }
         let (text, _) = oxide_net::charset::decode(&body, Some(&ct), html_mode);
         if html_mode {
             oxide_html::parse(&text)

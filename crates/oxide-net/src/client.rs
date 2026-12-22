@@ -509,6 +509,25 @@ impl NetClient {
                 });
             }
 
+            // A video or audio file opened as a page: its player fetches the parts it
+            // needs, so the headers are all there is to read here.
+            let mime = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_ascii_lowercase();
+            if req.destination == Destination::Document
+                && parts.status.is_success()
+                && (mime.starts_with("video/") || mime.starts_with("audio/"))
+            {
+                return Ok(Response {
+                    url,
+                    status: parts.status,
+                    headers: parts.headers,
+                    body: Bytes::new(),
+                    from_cache: false,
+                    redirects,
+                    version: parts.version,
+                    elapsed: start.elapsed(),
+                });
+            }
+
             let total = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
             let mut buf = BytesMut::with_capacity(total.unwrap_or(16 * 1024).min(MAX_BODY as u64) as usize);
             while let Some(frame) = body.frame().await {

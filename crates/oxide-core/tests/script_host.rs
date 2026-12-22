@@ -630,3 +630,30 @@ fn stylesheets_added_by_scripts_restyle_the_page() {
         assert!(Instant::now() < deadline, "{reds:?} {:?}", snap.title);
     }
 }
+
+#[test]
+fn a_video_file_opened_as_a_page_gets_a_player() {
+    use std::io::{Read as _, Write as _};
+    // Only headers ever arrive: the page mustn't wait for the file itself.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for tcp in listener.incoming() {
+            let mut tcp = tcp.unwrap();
+            let _ = tcp.read(&mut [0; 4096]);
+            let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 900000000\r\n\r\n");
+            open.push(tcp);
+        }
+    });
+    let mut loader = Loader::new(HttpsMode::Permissive, Arc::new(|| {})).unwrap();
+    let url = Url::parse(&format!("http://{addr}/a%20film.mp4?x=1&y=2")).unwrap();
+    loader.start(TabId(1), 1, url.clone(), MediaContext::default());
+    let page = wait(&mut loader, |e| match e {
+        LoadEvent::Done { result, .. } => Some(result.clone().expect("a page")),
+        _ => None,
+    });
+    assert_eq!(page.title.as_deref(), Some("a film.mp4"));
+    let video = page.document.find_element("video").and_then(|v| page.document.element(v)).expect("a player");
+    assert_eq!(video.attr("src"), Some(url.as_str()));
+}
