@@ -199,6 +199,14 @@ impl TreeBuilder {
         }
     }
 
+    /// Builds body content on its own (`innerHTML`); `foreign`: inside SVG or MathML.
+    pub fn fragment(foreign: bool) -> Self {
+        let mut b = Self::new();
+        b.ensure_body();
+        b.foreign = foreign as usize;
+        b
+    }
+
     pub fn run(mut self, tokens: Tokenizer<'_>) -> Document {
         for t in tokens {
             self.process(t);

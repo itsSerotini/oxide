@@ -42,7 +42,7 @@ fn is_ws(b: u8) -> bool {
 }
 
 /// Appends `s` to `out`, decoding character references.
-fn push_decoded(out: &mut String, s: &str, in_attribute: bool) {
+pub(crate) fn push_decoded(out: &mut String, s: &str, in_attribute: bool) {
     let mut rest = s;
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);

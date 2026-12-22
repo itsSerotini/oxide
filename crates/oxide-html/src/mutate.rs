@@ -160,9 +160,28 @@ impl Document {
         copy
     }
 
-    /// `innerHTML = …`: parses `html` as body content and replaces the children.
+    /// `innerHTML = …`: parses `html` as the content of this element and replaces the
+    /// children. A script's or stylesheet's code is text, whatever `<` it has in it.
     pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
-        let frag = crate::parse(&format!("<!doctype html><body>{html}"));
+        let name = self.element(node).map(|e| e.name.clone());
+        let text = match name.as_deref() {
+            Some("script" | "style" | "xmp" | "iframe" | "noembed" | "noframes") => Some(html.to_string()),
+            Some("textarea" | "title") if !self.in_foreign(node) => {
+                let mut s = String::with_capacity(html.len());
+                crate::tokenizer::push_decoded(&mut s, html, false);
+                Some(s)
+            }
+            _ => None,
+        };
+        if let Some(text) = text {
+            self.clear_children(node);
+            if !text.is_empty() {
+                let t = self.create_text(&text);
+                self.append(node, t);
+            }
+            return;
+        }
+        let frag = crate::tree_builder::TreeBuilder::fragment(self.in_foreign(node)).run(crate::tokenizer::Tokenizer::new(html));
         self.clear_children(node);
         let Some(body) = frag.find_element("body") else { return };
         let kids: Vec<NodeId> = frag.children(body).collect();
@@ -170,6 +189,19 @@ impl Document {
             let c = self.import(&frag, k);
             self.append(node, c);
         }
+    }
+
+    /// Whether the content of this element is SVG or MathML, where `/>` closes any element.
+    fn in_foreign(&self, node: NodeId) -> bool {
+        let mut at = Some(node);
+        while let Some(n) = at {
+            match self.element(n).map(|e| &*e.name) {
+                Some("svg" | "math") => return true,
+                Some("foreignobject" | "foreignObject") => return false,
+                _ => at = self.node(n).parent,
+            }
+        }
+        false
     }
 
     /// Serialises a node's children (`innerHTML`) or the node itself (`outerHTML`).
