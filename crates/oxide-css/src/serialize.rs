@@ -111,6 +111,7 @@ pub const PROPERTIES: &[&str] = &[
     "text-decoration-color",
     "text-decoration-line",
     "text-indent",
+    "text-overflow",
     "text-transform",
     "top",
     "transform",
@@ -125,6 +126,8 @@ pub const PROPERTIES: &[&str] = &[
     "word-break",
     "word-spacing",
     "z-index",
+    "-webkit-box-orient",
+    "-webkit-line-clamp",
 ];
 
 /// A number as CSS text, without the noise of `f32` arithmetic.
@@ -411,6 +414,9 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "flex-basis" => lpa(s.flex_basis),
         "flex" => format!("{} {} {}", num(s.flex_grow), num(s.flex_shrink), lpa(s.flex_basis)),
         "order" => s.order.to_string(),
+        "text-overflow" => if s.text_ellipsis { "ellipsis" } else { "clip" }.into(),
+        "-webkit-line-clamp" => s.line_clamp.map_or("none".into(), |n| n.to_string()),
+        "-webkit-box-orient" => if s.legacy_box_vertical { "vertical" } else { "horizontal" }.into(),
         "justify-content" => s.justify_content.as_str().into(),
         "align-items" => s.align_items.as_str().into(),
         "align-self" => s.align_self.as_str().into(),

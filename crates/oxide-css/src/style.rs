@@ -294,6 +294,14 @@ pub struct ComputedStyle {
     pub overflow_wrap: bool,
     /// `word-break: break-all`: words may break between any two characters.
     pub word_break_all: bool,
+    /// `text-overflow: ellipsis`.
+    pub text_ellipsis: bool,
+    /// `-webkit-line-clamp`: lines shown before an ellipsis (only in a vertical
+    /// `display: -webkit-box`, as the Compatibility standard has it).
+    pub line_clamp: Option<u32>,
+    /// `display: -webkit-box`, the old flexbox, and `-webkit-box-orient: vertical`.
+    pub legacy_box: bool,
+    pub legacy_box_vertical: bool,
     pub letter_spacing: f32,
     pub word_spacing: f32,
     pub vertical_align: VerticalAlign,
@@ -396,6 +404,10 @@ impl ComputedStyle {
             text_indent: LP::ZERO,
             white_space: WhiteSpace::Normal,
             overflow_wrap: false,
+            text_ellipsis: false,
+            line_clamp: None,
+            legacy_box: false,
+            legacy_box_vertical: false,
             word_break_all: false,
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -519,7 +531,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "border-spacing" => border_spacing, "border-collapse" => border_collapse, "outline-width" => outline_width, "outline-style" => outline_style,
         "outline-color" => outline_color, "outline-offset" => outline_offset, "cursor" => cursor,
         "flex-direction" => flex_direction, "flex-wrap" => flex_wrap, "flex-grow" => flex_grow, "flex-shrink" => flex_shrink,
-        "flex-basis" => flex_basis, "order" => order, "justify-content" => justify_content, "align-items" => align_items,
+        "flex-basis" => flex_basis, "order" => order, "text-overflow" => text_ellipsis, "-webkit-line-clamp" => line_clamp, "-webkit-box-orient" => legacy_box_vertical, "justify-content" => justify_content, "align-items" => align_items,
         "align-self" => align_self, "align-content" => align_content, "justify-items" => justify_items, "justify-self" => justify_self,
         "grid-template-columns" => grid_template_columns, "grid-template-rows" => grid_template_rows,
         "grid-template-areas" => grid_template_areas, "grid-auto-columns" => grid_auto_columns, "grid-auto-rows" => grid_auto_rows,
@@ -1061,7 +1073,33 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         }};
     }
     match name {
-        "display" => set!(s.display, display(v)),
+        "display" => {
+            s.legacy_box = matches!(keyword(v).as_deref(), Some("-webkit-box" | "-webkit-inline-box"));
+            set!(s.display, display(v))
+        }
+        "-webkit-box-orient" => set!(
+            s.legacy_box_vertical,
+            match keyword(v).as_deref() {
+                Some("horizontal" | "inline-axis") => Some(false),
+                Some("vertical" | "block-axis") => Some(true),
+                _ => None,
+            }
+        ),
+        "-webkit-line-clamp" => set!(
+            s.line_clamp,
+            match keyword(v).as_deref() {
+                Some("none") => Some(None),
+                _ => values::number(v).filter(|n| *n >= 1.0 && n.fract() == 0.0).map(|n| Some(n as u32)),
+            }
+        ),
+        "text-overflow" => set!(
+            s.text_ellipsis,
+            match keyword(v).as_deref() {
+                Some("clip") => Some(false),
+                Some("ellipsis") => Some(true),
+                _ => None,
+            }
+        ),
         "position" => set!(s.position, kw_enum(v, Position::parse)),
         "float" => set!(
             s.float,
@@ -1592,7 +1630,7 @@ fieldset { margin-left: 2px; margin-right: 2px; border: 2px groove gray; padding
 legend { padding-left: 2px; padding-right: 2px; }
 button, input, select, textarea { font-size: 13.333px; font-family: sans-serif; }
 input, textarea, select { border: 2px inset #767676; padding: 1px 2px; background-color: field; }
-button { border: 2px outset buttonface; padding: 1px 6px; background-color: buttonface; }
+button { border: 2px outset buttonface; padding: 1px 6px; background-color: buttonface; box-sizing: border-box; text-align: center; }
 img { border-style: none; }
 summary { display: list-item; list-style-type: disclosure-closed; }
 details[open] > summary { list-style-type: disclosure-open; }
@@ -1924,7 +1962,15 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
     let t0 = Instant::now();
     let sheets = shadow_sheets(doc);
     let scopes = Scopes::new(doc, author, ctx, &sheets);
+    let index_time = t0.elapsed();
+    let mut styles = cascade(doc, &scopes, ctx);
+    styles.match_time += index_time;
+    styles
+}
 
+/// The full cascade over indexed rules.
+fn cascade(doc: &Document, scopes: &Scopes<'_>, ctx: &StyleContext) -> Styles {
+    let t0 = Instant::now();
     // Parallel selector matching: read-only over the DOM and the index.
     type PseudoRules<'a> = SmallVec<[IndexedRule<'a>; 32]>;
     let matched: Vec<Option<(Matched, PseudoRules, PseudoRules)>> = (0..doc.len() as u32)
@@ -2117,6 +2163,13 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
     }
 
     // Computed-value fixups.
+    s.legacy_box &= matches!(s.display, Display::Flex | Display::InlineFlex);
+    if s.legacy_box && s.legacy_box_vertical {
+        s.flex_direction = FlexDirection::Column;
+        if s.line_clamp.is_some() {
+            s.display = if s.display == Display::Flex { Display::FlowRoot } else { Display::InlineBlock };
+        }
+    }
     if s.position == Position::Absolute || s.position == Position::Fixed {
         s.float = Float::None;
     }

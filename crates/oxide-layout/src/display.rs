@@ -277,7 +277,8 @@ impl Fragment {
         Self { opacity: 1.0, visible: true, ..Default::default() }
     }
 
-    /// Moves everything inside the fragment down (table-cell vertical alignment).
+    /// Moves everything inside the fragment down (table-cell vertical alignment,
+    /// buttons).
     pub fn shift_content(&mut self, dy: f32) {
         if dy == 0.0 {
             return;
@@ -287,6 +288,9 @@ impl Fragment {
         }
         for c in &mut self.children {
             c.rect.y += dy;
+        }
+        for s in &mut self.statics {
+            s.rect.y += dy;
         }
         if let Some(b) = &mut self.baseline {
             *b += dy;
@@ -364,6 +368,8 @@ impl PaintItem {
 
 #[derive(Debug, Clone, Default)]
 pub struct DisplayList {
+    /// The [`Document::revision`](oxide_html::Document) laid out.
+    pub revision: u64,
     pub items: Vec<PaintItem>,
     pub links: Vec<(Rect, NodeId)>,
     /// Element regions in paint order, for hit testing (later entries are on top).
@@ -371,6 +377,8 @@ pub struct DisplayList {
     /// Element boxes that can't be hit (`visibility: hidden`, or empty) but still have
     /// geometry: pages measure them and observe them entering the viewport.
     pub boxes: Vec<(Rect, NodeId)>,
+    /// What inline elements reach around: the boxes and text of the elements in them.
+    pub inlines: Vec<(Rect, NodeId)>,
     /// The scroll container each link and hit region is inside (parallel to `links` and
     /// `hits`), if any.
     pub link_scrollers: Vec<Option<usize>>,
@@ -410,7 +418,7 @@ impl DisplayList {
         let mut boxes: std::collections::HashMap<NodeId, [f32; 4]> = std::collections::HashMap::new();
         let hit: std::collections::HashSet<NodeId> = self.hits.iter().map(|(_, n)| *n).collect();
         let unhit = self.boxes.iter().filter(|(_, n)| !hit.contains(n));
-        for (r, n) in self.hits.iter().chain(unhit) {
+        for (r, n) in self.hits.iter().chain(unhit).chain(&self.inlines) {
             boxes
                 .entry(*n)
                 .and_modify(|b| {

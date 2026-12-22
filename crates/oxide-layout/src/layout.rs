@@ -15,7 +15,7 @@ use oxide_css::style::{
 };
 use oxide_css::values::{LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba};
 use oxide_css::{ComputedStyle, Styles};
-use oxide_html::{Document, FormState};
+use oxide_html::{Document, FormState, NodeId};
 
 use crate::Rect;
 use crate::boxes::{self, BoxKind, InlineItem, LayoutBox, Replaced};
@@ -60,7 +60,7 @@ pub fn layout_document_with(
     let mut stats = LayoutStats::default();
     let t = Instant::now();
     let Some(root) = boxes::build(doc, styles, form, sizes) else {
-        return (DisplayList { width: viewport_w, height: viewport_h, ..Default::default() }, stats);
+        return (DisplayList { revision: doc.revision, width: viewport_w, height: viewport_h, ..Default::default() }, stats);
     };
     stats.boxes = root.count();
     stats.box_time = t.elapsed();
@@ -73,6 +73,7 @@ pub fn layout_document_with(
         intrinsic: HashMap::new(),
         pieces: HashMap::new(),
         abs: Vec::new(),
+        clamp: None,
         forced_h: None,
         redoing: 0,
         redone: 0,
@@ -102,7 +103,9 @@ pub fn layout_document_with(
     if canvas.is_some() && frag.background.as_ref().map(|b| b.color) == canvas {
         frag.background = None;
     }
-    let list = display::flatten(&frag, viewport_w, content_h, canvas);
+    let mut list = display::flatten(&frag, viewport_w, content_h, canvas);
+    list.revision = doc.revision;
+    list.inlines = inline_extents(doc, styles, &list);
     stats.layout_time = t.elapsed();
     stats.paint_items = list.items.len();
     (list, stats)
@@ -225,6 +228,39 @@ fn clamp_height(s: &ComputedStyle, h: f32, cb_w: f32, cb_h: Option<f32>) -> f32 
 /// sizes of their own.
 fn takes_height(b: &LayoutBox) -> bool {
     !matches!(b.kind, BoxKind::Table | BoxKind::Replaced(_))
+}
+
+/// Where `justify-content` starts `n` items with `free` space left over, and the space
+/// it puts between them. Items that overflow (`free` < 0) aren't spread.
+fn distribute(justify: Alignment, free: f32, n: usize) -> (f32, f32) {
+    let k = n as f32;
+    match justify {
+        Alignment::FlexEnd | Alignment::End | Alignment::Right => (free, 0.0),
+        Alignment::Center => (free / 2.0, 0.0),
+        _ if free <= 0.0 => (0.0, 0.0),
+        Alignment::SpaceBetween if n > 1 => (0.0, free / (k - 1.0)),
+        Alignment::SpaceAround => (free / (2.0 * k), free / k),
+        Alignment::SpaceEvenly => (free / (k + 1.0), free / (k + 1.0)),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// The extents that inline elements get from the elements inside them (their own text
+/// has regions already): `<span><a>text</a></span>` is as large as the link.
+fn inline_extents(doc: &Document, styles: &Styles, list: &DisplayList) -> Vec<(Rect, NodeId)> {
+    let mut out = Vec::new();
+    for (r, n) in list.hits.iter().chain(&list.boxes) {
+        let mut at = *n;
+        while !styles.get(at).is_some_and(|s| matches!(s.position, Position::Absolute | Position::Fixed))
+            && let Some(p) = doc.parent_element(at)
+            && styles.get(p).is_some_and(|s| s.display == Display::Inline)
+            && r.w > 0.0
+        {
+            out.push((*r, p));
+            at = p;
+        }
+    }
+    out
 }
 
 fn address(b: &LayoutBox) -> usize {
@@ -617,6 +653,8 @@ struct Ctx<'t, 'm> {
     intrinsic: HashMap<*const LayoutBox, (f32, f32)>,
     pieces: HashMap<*const LayoutBox, Rc<Vec<Piece>>>,
     abs: Vec<AbsFrame<'t>>,
+    /// Lines left to show in the `-webkit-line-clamp` box being laid out.
+    clamp: Option<u32>,
     /// The border-box height the next [`Ctx::block`] call gives its box.
     forced_h: Option<f32>,
     /// How many second passes the current box is inside of, the boxes laid out in such
@@ -710,6 +748,9 @@ impl<'t> Ctx<'t, '_> {
         }
 
         let off = (bd.l + pd.l, bd.t + pd.t);
+        // Boxes with a formatting context of their own don't count for an outer clamp.
+        let outer_clamp =
+            new_bfc.then(|| std::mem::replace(&mut self.clamp, s.line_clamp.filter(|_| s.legacy_box && s.legacy_box_vertical)));
         let mut content_h = match &b.kind {
             BoxKind::Block | BoxKind::TableRow | BoxKind::TableCell => {
                 let can_collapse_bottom = !new_bfc && bd.b + pd.b == 0.0 && spec_h.is_none();
@@ -809,6 +850,9 @@ impl<'t> Ctx<'t, '_> {
                 h
             }
         };
+        if let Some(outer) = outer_clamp {
+            self.clamp = outer;
+        }
         if new_bfc {
             // Formatting-context roots contain their floats.
             content_h = content_h.max(own_bfc.bottom() - (bd.t + pd.t));
@@ -821,6 +865,10 @@ impl<'t> Ctx<'t, '_> {
             if let Some(min) = definite(s.min_height, cb_h) {
                 h = h.max(content_of(min));
             }
+        }
+        // A button centres its contents (HTML, "button layout").
+        if h > content_h + 0.5 && matches!(b.kind, BoxKind::Block | BoxKind::Inline(_)) && self.is_button(b) {
+            frag.shift_content((h - content_h) / 2.0);
         }
         bb_w = content_w + bd.h() + pd.h();
         frag.rect.w = bb_w;
@@ -984,12 +1032,17 @@ impl<'t> Ctx<'t, '_> {
             } else {
                 (0.0, content_w)
             };
-            let forced = (band_w < content_w && child.style.width.is_auto() && !matches!(child.kind, BoxKind::Table))
+            let mut forced = (band_w < content_w && child.style.width.is_auto() && !matches!(child.kind, BoxKind::Table))
                 .then(|| (band_w - mg.l - mg.r).max(0.0));
+            // A button is as wide as its contents, whatever its `display` (HTML, "button layout").
+            if child.style.width.is_auto() && self.is_button(child) {
+                forced = Some(self.shrink_to_fit(child, (band_w - mg.l - mg.r).max(0.0), content_w));
+            }
             let mut f = self.block(child, content_w, content_h, bfc, (origin.0 + band_x + mg.l, origin.1 + y), forced, absorb);
             // Horizontal placement: auto margins and legacy `-webkit-center`.
-            let spare = content_w - f.rect.w - mg.l - mg.r;
-            let x = if spare > 0.0 && !child.style.width.is_auto() || spare > 0.0 && matches!(child.kind, BoxKind::Table) {
+            // (`width: auto` leaves space too, with a `max-width` or in an image.)
+            let spare = band_w - f.rect.w - mg.l - mg.r;
+            let x = if spare > 0.0 {
                 if mg.auto_l && mg.auto_r || (center_children && !mg.auto_l && !mg.auto_r) {
                     mg.l + spare / 2.0
                 } else if mg.auto_l {
@@ -1329,6 +1382,60 @@ impl<'t> Ctx<'t, '_> {
         rc
     }
 
+    fn is_button(&self, b: &LayoutBox) -> bool {
+        b.node.and_then(|n| self.doc.element(n)).is_some_and(|e| &*e.name == "button")
+    }
+
+    /// Shortens a line until an ellipsis fits after it within `avail` (at least one
+    /// character stays), and puts one there. Returns the line's width.
+    fn end_in_ellipsis(&mut self, b: &LayoutBox, pieces: &mut Vec<Piece>, line: &mut Vec<(usize, f32)>, avail: f32) -> f32 {
+        let font = FontSpec::from_style(&b.style);
+        let dots = self.m.width("…", &font);
+        let room = (avail - dots).max(0.0);
+        let mut w = 0.0;
+        let mut kept = Vec::new();
+        // The ends (and starts) of spans past the cut stay, so that spans still balance.
+        let mut edges = Vec::new();
+        let mut full = false;
+        for &(pi, pw) in line.iter() {
+            let edge = matches!(pieces[pi], Piece::Start { .. } | Piece::End { .. });
+            if full || w + pw > room + 0.01 {
+                if edge {
+                    edges.push((pi, 0.0));
+                } else if !full && let Piece::Word { text, style, link, deco, .. } = &pieces[pi] {
+                    let (style, link, deco) = (style.clone(), *link, *deco);
+                    let word = FontSpec::from_style(&style);
+                    let mut head = text.clone();
+                    let mut hw = pw;
+                    while hw > room - w && head.pop().is_some() && !(head.chars().count() <= 1 && kept.is_empty()) {
+                        hw = self.m.width(&head, &word);
+                    }
+                    if !head.is_empty() {
+                        kept.push((pieces.len(), hw));
+                        pieces.push(Piece::Word { text: head, w: hw, style, link, deco });
+                        w += hw;
+                    }
+                }
+                full |= !edge;
+            } else {
+                kept.push((pi, pw));
+                w += pw;
+            }
+        }
+        while let Some(&(pi, pw)) = kept.last()
+            && matches!(pieces[pi], Piece::Space { .. })
+        {
+            kept.pop();
+            w -= pw;
+        }
+        kept.push((pieces.len(), dots));
+        let link = Hit { link: b.link, node: b.node };
+        pieces.push(Piece::Word { text: "…".into(), w: dots, style: b.style.clone(), link, deco: (0, Rgba::rgb(0)) });
+        kept.append(&mut edges);
+        *line = kept;
+        w + dots
+    }
+
     /// Lays out an inline formatting context. Returns (height, first baseline).
     #[allow(clippy::too_many_arguments)]
     fn inline(
@@ -1366,6 +1473,8 @@ impl<'t> Ctx<'t, '_> {
         // Inline spans open across line boundaries: (style, start x on current line).
         let mut open_spans: Vec<Arc<ComputedStyle>> = Vec::new();
 
+        // An overflowing line of a clipping box ends in an ellipsis.
+        let ellipsis = s.text_ellipsis && (b.node.is_none() || s.overflow_x != Overflow::Visible);
         while i < n {
             // Skip collapsible spaces at the start of a line.
             while i < n
@@ -1373,7 +1482,7 @@ impl<'t> Ctx<'t, '_> {
             {
                 i += 1;
             }
-            if i >= n {
+            if i >= n || self.clamp == Some(0) {
                 break;
             }
             let (lx0, lx1) = bfc.line_space(origin.1 + y, strut.line_height, origin.0, origin.0 + content_w);
@@ -1475,6 +1584,16 @@ impl<'t> Ctx<'t, '_> {
                 } else {
                     break;
                 }
+            }
+            let cut = match &mut self.clamp {
+                Some(left) => {
+                    *left -= 1;
+                    *left == 0 && pieces[i..n].iter().any(|p| matches!(p, Piece::Word { .. } | Piece::Atomic { .. }))
+                }
+                None => false,
+            };
+            if cut || ellipsis && w > avail + 0.5 {
+                w = self.end_in_ellipsis(b, pieces.to_mut(), &mut line, avail);
             }
             if line.is_empty() {
                 if forced {
@@ -1776,21 +1895,14 @@ impl<'t> Ctx<'t, '_> {
                 }
                 // Main-axis placement: auto margins first, then justify-content.
                 let used: f32 = frags.iter().zip(&its[range.clone()]).map(|(f, i)| f.rect.w + i.mg.l + i.mg.r).sum::<f32>() + gaps;
-                let mut free = (content_w - used).max(0.0);
+                // Negative when the items overflow: centred ones do so on both sides.
+                let mut free = content_w - used;
                 let autos: usize = its[range.clone()].iter().map(|i| i.mg.auto_l as usize + i.mg.auto_r as usize).sum();
-                let auto_share = if autos > 0 { free / autos as f32 } else { 0.0 };
-                if autos > 0 {
+                let auto_share = if autos > 0 { free.max(0.0) / autos as f32 } else { 0.0 };
+                if autos > 0 && free > 0.0 {
                     free = 0.0;
                 }
-                let k = frags.len() as f32;
-                let (mut x, between) = match s.justify_content {
-                    Alignment::FlexEnd | Alignment::End | Alignment::Right => (free, 0.0),
-                    Alignment::Center => (free / 2.0, 0.0),
-                    Alignment::SpaceBetween if k > 1.0 => (0.0, free / (k - 1.0)),
-                    Alignment::SpaceAround => (free / (2.0 * k), free / k),
-                    Alignment::SpaceEvenly => (free / (k + 1.0), free / (k + 1.0)),
-                    _ => (0.0, 0.0),
-                };
+                let (mut x, between) = distribute(s.justify_content, free, frags.len());
                 for (f, it) in frags.iter_mut().zip(&its[range.clone()]) {
                     x += it.mg.l + if it.mg.auto_l { auto_share } else { 0.0 };
                     let align = match it.b.style.align_self {
@@ -1810,7 +1922,7 @@ impl<'t> Ctx<'t, '_> {
                     };
                     let fx = if reverse { content_w - x - f.rect.w } else { x };
                     f.rect.x = off.0 + fx;
-                    f.rect.y = off.1 + y + it.mg.t + cy.max(0.0);
+                    f.rect.y = off.1 + y + it.mg.t + cy;
                     x += f.rect.w + it.mg.r + if it.mg.auto_r { auto_share } else { 0.0 } + col_gap + between;
                     if frag.baseline.is_none() {
                         frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
@@ -1887,16 +1999,8 @@ impl<'t> Ctx<'t, '_> {
                 }
             }
             let sum: f32 = frags.iter().map(|(f, mg, _)| f.rect.h + mg.t + mg.b).sum::<f32>() + gaps;
-            let free = spec_h.map_or(0.0, |h| h - sum).max(0.0);
-            let k = frags.len() as f32;
-            let (mut y, between) = match s.justify_content {
-                Alignment::FlexEnd | Alignment::End => (free, 0.0),
-                Alignment::Center => (free / 2.0, 0.0),
-                Alignment::SpaceBetween if k > 1.0 => (0.0, free / (k - 1.0)),
-                Alignment::SpaceAround => (free / (2.0 * k), free / k),
-                Alignment::SpaceEvenly => (free / (k + 1.0), free / (k + 1.0)),
-                _ => (0.0, 0.0),
-            };
+            let free = spec_h.map_or(0.0, |h| h - sum);
+            let (mut y, between) = distribute(s.justify_content, free, frags.len());
             for (mut f, mg, c) in frags {
                 let align = match c.style.align_self {
                     Alignment::Auto => s.align_items,
@@ -1904,7 +2008,7 @@ impl<'t> Ctx<'t, '_> {
                 };
                 let spare = content_w - f.rect.w - mg.l - mg.r;
                 let x = if mg.auto_l && mg.auto_r {
-                    mg.l + spare / 2.0
+                    mg.l + spare.max(0.0) / 2.0
                 } else {
                     match align {
                         Alignment::Center => mg.l + spare / 2.0,
@@ -2879,6 +2983,80 @@ mod tests {
         assert_eq!((r[&2].x, r[&2].y), (45.0, 33.0 + 15.0), "aligned as the container's only item");
         assert_eq!((r[&3].x, r[&3].y), (90.0, 0.0), "an axis with offsets ignores the static position");
         assert_eq!((r[&4].x, r[&4].y), (0.0, 118.0), "fixed: seen through a nearer positioned box");
+    }
+
+    #[test]
+    fn overflowing_items_are_centred_and_buttons_centre_their_contents() {
+        // YouTube's round buttons: a 24 px icon in 8 px of content width.
+        let d = lay(
+            "<div class=f style='width:8px;height:10px;justify-content:center;align-items:center;margin-left:16px'><i class=c1></i></div>\
+             <button><i class=c2></i></button>",
+            &format!(
+                "{RESET} .f {{ display: flex }} i {{ display: inline-block; flex: none; width: 24px; height: 24px; vertical-align: top }} \
+                 .c1 {{ background: rgb(1,0,0) }} .c2 {{ background: rgb(2,0,0) }} button {{ display: block; width: 64px; height: 40px; border: 0; padding: 0 }}"
+            ),
+            100.0,
+        );
+        let r = by_red(&d);
+        assert_eq!((r[&1].x, r[&1].y), (8.0, -7.0));
+        assert_eq!((r[&2].x, r[&2].y), (20.0, 18.0), "in the middle of the button");
+    }
+
+    #[test]
+    fn auto_margins_centre_whatever_leaves_space() {
+        // example.com, and most sites' content column.
+        let d = lay(
+            "<div class=a></div><div class=b></div><button></button>",
+            &format!(
+                "{RESET} div {{ height: 5px; margin: 0 auto }} .a {{ max-width: 100px; background: rgb(1,0,0) }} .b {{ background: rgb(2,0,0) }} \
+                 button {{ display: block; margin: 0 auto; border: 0; padding: 0 5px; background: rgb(3,0,0) }}"
+            ),
+            500.0,
+        );
+        let r = by_red(&d);
+        assert_eq!((r[&1].x, r[&1].w), (200.0, 100.0));
+        assert_eq!((r[&2].x, r[&2].w), (0.0, 500.0));
+        assert_eq!((r[&3].x, r[&3].w), (245.0, 10.0), "a button is as wide as its label");
+    }
+
+    #[test]
+    fn long_text_ends_in_an_ellipsis() {
+        // 5 px per character.
+        let clamp = "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;width:50px;background:rgb(9,0,0)";
+        let line = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;width:50px";
+        let shown = |style: &str, html: &str| {
+            let d = lay(&format!("<div style='{style}'>{html}</div>"), RESET, 400.0);
+            (texts(&d).into_iter().map(|t| t.0).collect::<Vec<_>>(), rects(&d).first().map(|r| r.h))
+        };
+        let (t, h) = shown(clamp, "aaaa bbbb <b>cccc dddddd</b> eeee ffff");
+        assert_eq!((t.concat(), h), ("aaaa bbbbcccc…".into(), Some(40.0)));
+        assert_eq!(shown(clamp, "aaaa bbbb cccc").0.concat(), "aaaa bbbbcccc", "it fits");
+        let plain = clamp.replace("display:-webkit-box", "display:block");
+        assert_eq!(shown(&plain, "aaaa bbbb cccc dddd eeee").0.concat(), "aaaa bbbbcccc ddddeeee", "only in the old flexbox");
+        assert_eq!(shown(line, "aaaa <b>bbbb</b> cccc").0.concat(), "aaaabbbb…");
+        assert_eq!(shown(line, "aaaa<p>bbbb bbbb bbbb</p>").0.concat(), "aaaabbbb bbbb bbbb", "not inherited");
+        assert_eq!(shown(&line.replace("overflow:hidden", ""), "aaaa bbbb cccc").0.concat(), "aaaa bbbb cccc");
+    }
+
+    #[test]
+    fn white_space_makes_no_flex_item() {
+        // YouTube's view count: `white-space: pre` on a flex container of hidden elements.
+        let d = lay(
+            "<div class=f>\n   <i></i>\n  </div>",
+            &format!("{RESET} .f {{ display: inline-flex; white-space: pre; background: red }}"),
+            400.0,
+        );
+        assert_eq!(rects(&d).first().map_or(0.0, |r| r.w), 0.0);
+    }
+
+    #[test]
+    fn inline_elements_reach_around_what_is_in_them() {
+        let doc = oxide_html::parse("<!doctype html><body><div><span id=s><a>one</a> <a>two</a></span></div>");
+        let styles = compute_styles(&doc, &[&parse_stylesheet(RESET)], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let span = doc.find_element("span").unwrap();
+        let b = d.element_boxes().into_iter().find(|(n, _)| *n == span).unwrap().1;
+        assert_eq!((b[0], b[2]), (0.0, 35.0));
     }
 
     #[test]

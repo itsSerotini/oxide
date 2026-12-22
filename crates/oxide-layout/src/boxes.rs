@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use oxide_css::style::{Display, Float, Position};
+use oxide_css::style::{Display, Float, Overflow, Position};
 use oxide_css::{ComputedStyle, Styles};
 use oxide_html::{Document, FormState, NodeData, NodeId};
 
@@ -123,6 +123,8 @@ fn is_link(doc: &Document, n: NodeId) -> bool {
 fn anonymous_style(parent: &ComputedStyle) -> Arc<ComputedStyle> {
     let mut s = ComputedStyle::inherit(parent);
     s.display = Display::Block;
+    // Its lines are the parent's.
+    s.text_ellipsis = parent.text_ellipsis && parent.overflow_x != Overflow::Visible;
     s.border_width = oxide_css::style::Sides::all(0.0);
     Arc::new(s)
 }
@@ -401,10 +403,18 @@ impl<'a> Builder<'a> {
     fn block_level_children(&self, children: Vec<Child>, style: &Arc<ComputedStyle>, flex_container: bool) -> Vec<LayoutBox> {
         let mut out = Vec::new();
         let mut run: Vec<InlineItem> = Vec::new();
+        // White space alone makes no flex item, even where it is preserved.
+        let shows = |items: &[InlineItem]| {
+            let blank = |i: &InlineItem| match i {
+                InlineItem::Text { text, .. } => text.chars().all(char::is_whitespace),
+                _ => false,
+            };
+            has_content(items) && !(flex_container && items.iter().all(blank))
+        };
         let flush = |run: &mut Vec<InlineItem>, out: &mut Vec<LayoutBox>| {
             if !run.is_empty() {
                 let items = std::mem::take(run);
-                if has_content(&items) {
+                if shows(&items) {
                     out.push(LayoutBox {
                         node: None,
                         style: anonymous_style(style),

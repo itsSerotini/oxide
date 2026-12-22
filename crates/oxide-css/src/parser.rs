@@ -294,6 +294,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        rules.shrink_to_fit();
         rules
     }
 

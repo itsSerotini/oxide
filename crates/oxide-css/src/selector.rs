@@ -93,16 +93,17 @@ pub struct Compound {
     pub tag: Option<Atom>,
     pub id: Option<Atom>,
     pub classes: SmallVec<[Atom; 2]>,
-    pub attrs: SmallVec<[AttrSelector; 1]>,
-    pub pseudos: SmallVec<[Pseudo; 1]>,
+    pub attrs: Vec<AttrSelector>,
+    pub pseudos: Vec<Pseudo>,
 }
 
+/// Large sites have 100,000 of these, so nothing is stored inline that most don't have.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Selector {
     /// `compounds[0]` is the subject (rightmost).
-    pub compounds: SmallVec<[Compound; 3]>,
+    pub compounds: Box<[Compound]>,
     /// `combinators[i]` joins `compounds[i]` to `compounds[i + 1]`.
-    pub combinators: SmallVec<[Combinator; 3]>,
+    pub combinators: SmallVec<[Combinator; 8]>,
     pub specificity: u32,
     pub pseudo_element: Option<PseudoElement>,
 }
@@ -155,6 +156,7 @@ pub fn parse_list(input: &[CV]) -> Option<Vec<Selector>> {
     for part in input.split(|c| matches!(c, CV::Token(Token::Comma))) {
         out.push(parse_complex(part)?);
     }
+    out.shrink_to_fit();
     (!out.is_empty()).then_some(out)
 }
 
@@ -186,6 +188,8 @@ fn parse_complex(input: &[CV]) -> Option<Selector> {
             } else if pending.is_some() {
                 return None; // leading combinator
             }
+            cur.attrs.shrink_to_fit();
+            cur.pseudos.shrink_to_fit();
             compounds.push(std::mem::take(cur));
             *has = false;
         }

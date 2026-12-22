@@ -94,6 +94,10 @@ impl Node {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Document {
     pub(crate) nodes: Vec<Node>,
+    /// Which state of a page's document this is: scripts' changes are published to the
+    /// browser as increasing revisions, and layouts say which one they are of.
+    #[serde(default)]
+    pub revision: u64,
     /// Whether a standards-mode doctype was seen (no quirks mode yet).
     pub has_doctype: bool,
     /// Shadow roots by host, and hosts by shadow root (see [`crate::shadow`]).
@@ -130,6 +134,7 @@ impl Document {
         });
         Self {
             nodes,
+            revision: 0,
             has_doctype: false,
             shadows: Default::default(),
             hosts: Default::default(),

@@ -471,6 +471,8 @@ pub fn paint(
                         ui.restore_clip(prev);
                     }
                     Some(img) => ui.image(draw(&img, r, [0.0, 0.0, 1.0, 1.0], 0.0, None)),
+                    // An SVG with nothing to draw draws nothing.
+                    None if page.document.element(*node).is_some_and(|e| &*e.name == "svg") => {}
                     // Still loading (or broken): a quiet placeholder of the right size.
                     None if r.w >= 8.0 && r.h >= 8.0 => {
                         ui.quad(Quad::rect(r, Color::rgba(0.5, 0.5, 0.5, 0.08)).border(1.0, Color::rgba(0.5, 0.5, 0.5, 0.2)))
