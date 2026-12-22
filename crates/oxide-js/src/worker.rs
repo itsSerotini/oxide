@@ -1,6 +1,6 @@
 //! Dedicated workers (`new Worker(url)`).
 //!
-//! Each worker runs a second Boa engine on its own thread of the renderer, with a small
+//! Each worker runs its own engine on its own thread of the renderer, with a small
 //! worker global (`worker.js`) instead of the page's DOM prelude. Engines share no
 //! objects: a message is serialized to a JSON tree by `messaging.js` (structured clone)
 //! and moves between threads as a string, together with the ids of the `MessagePort`s
@@ -23,12 +23,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::JsArray;
-use boa_engine::{Context, JsResult, JsString, JsValue, NativeFunction, Script, Source, js_string};
 use url::Url;
 
 use crate::LogLevel;
+use crate::engine::{Call, Engine, Native, Options, Result, Value};
 
 pub(crate) const MESSAGING: &str = include_str!("messaging.js");
 const WORKER_PRELUDE: &str = include_str!("worker.js");
@@ -272,12 +270,10 @@ fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, rx: Receiver<ToWorker
             closing: false,
         })
     });
-    let mut ctx = Context::default();
-    ctx.runtime_limits_mut().set_recursion_limit(4096);
-    ctx.runtime_limits_mut().set_stack_size_limit(crate::VALUE_STACK_LIMIT);
-    ctx.runtime_limits_mut().set_loop_iteration_limit(crate::LOOP_ITERATION_LIMIT);
+    let mut engine = Engine::new(Options { loader: None, budget: crate::SCRIPT_BUDGET });
+    register(&mut engine);
     if let Err(e) =
-        register(&mut ctx).and_then(|_| ctx.eval(Source::from_bytes(MESSAGING))).and_then(|_| ctx.eval(Source::from_bytes(WORKER_PRELUDE)))
+        [(MESSAGING, "messaging.js"), (WORKER_PRELUDE, "worker.js")].into_iter().try_for_each(|(src, name)| eval(&mut engine, src, name))
     {
         // A broken worker prelude is a bug in Oxide, not in the page.
         hub.host.log(LogLevel::Error, format!("worker setup failed: {e}"));
@@ -289,10 +285,10 @@ fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, rx: Receiver<ToWorker
     };
     match source {
         Ok(src) => {
-            if let Err(e) = eval_script(&mut ctx, &src, url.as_str()) {
-                report(&mut ctx, &e.to_string());
+            if let Err(e) = eval(&mut engine, &src, url.as_str()) {
+                report(&mut engine, &e);
             }
-            run_jobs(&mut ctx);
+            run_jobs(&mut engine);
         }
         Err(e) => {
             hub.host.log(LogLevel::Error, format!("Failed to load worker script {url}: {e}"));
@@ -319,17 +315,17 @@ fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, rx: Receiver<ToWorker
         match msg {
             Some(ToWorker::Terminate) => break,
             Some(ToWorker::Message { data, ports }) => {
-                let ports = id_array(&ports, &mut ctx);
-                call(&mut ctx, "__oxide_message", &[JsValue::from(JsString::from(data)), ports]);
+                let ports = Value::list(ports);
+                call(&mut engine, "__oxide_message", &[Value::from(data), ports]);
             }
             Some(ToWorker::Port { port, data, ports }) => {
-                let ports = id_array(&ports, &mut ctx);
-                call(&mut ctx, "__oxide_portMessage", &[JsValue::from(port as f64), JsValue::from(JsString::from(data)), ports]);
+                let ports = Value::list(ports);
+                call(&mut engine, "__oxide_portMessage", &[Value::from(port), Value::from(data), ports]);
             }
             None => {}
         }
         for timer in due_timers(Instant::now()) {
-            call(&mut ctx, "__oxide_fireTimer", &[JsValue::from(timer as f64)]);
+            call(&mut engine, "__oxide_fireTimer", &[Value::from(timer)]);
         }
     }
     STATE.with_borrow_mut(|s| *s = None);
@@ -353,38 +349,32 @@ fn due_timers(now: Instant) -> Vec<u32> {
     })
 }
 
-fn eval_script(ctx: &mut Context, src: &str, name: &str) -> JsResult<JsValue> {
-    let script = Script::parse(Source::from_bytes(src).with_path(std::path::Path::new(name)), None, ctx)?;
-    script.evaluate(ctx)
+fn eval(engine: &mut Engine, src: &str, name: &str) -> Result<(), String> {
+    let script = engine.compile(src, name)?;
+    engine.run(&script).map(|_| ())
 }
 
-fn run_jobs(ctx: &mut Context) {
-    if let Err(e) = ctx.run_jobs() {
-        report(ctx, &format!("(in promise) {e}"));
+fn run_jobs(engine: &mut Engine) {
+    if let Err(e) = engine.run_jobs() {
+        report(engine, &format!("(in promise) {e}"));
     }
 }
 
 /// Calls a host entry point of the worker global, then runs promise jobs.
-fn call(ctx: &mut Context, name: &str, args: &[JsValue]) {
-    let f = ctx.global_object().get(JsString::from(name), ctx).unwrap_or_default();
-    if let Some(f) = f.as_callable()
-        && let Err(e) = f.call(&JsValue::undefined(), args, ctx)
-    {
-        report(ctx, &e.to_string());
+fn call(engine: &mut Engine, name: &str, args: &[Value]) {
+    if let Err(e) = engine.call(name, args) {
+        report(engine, &e);
     }
-    run_jobs(ctx);
+    run_jobs(engine);
 }
 
 /// An uncaught error: `error` fires at the worker's global; unless a handler cancels
 /// it, it's logged and fires at the page's `Worker` object too.
-fn report(ctx: &mut Context, message: &str) {
+fn report(engine: &mut Engine, message: &str) {
     let (hub, id, url) = with(|st| (st.hub.clone(), st.id, st.url.to_string()));
-    let f = ctx.global_object().get(js_string!("__oxide_error"), ctx).unwrap_or_default();
-    let args = [JsValue::from(JsString::from(message)), JsValue::from(JsString::from(url.as_str())), JsValue::from(0), JsValue::from(0)];
-    let forward = match f.as_callable() {
-        Some(f) => f.call(&JsValue::undefined(), &args, ctx).map(|v| v.to_boolean()).unwrap_or(true),
-        None => true,
-    };
+    // No handler cancelled it (or there's no `__oxide_error` yet: `undefined`).
+    let args = [Value::from(message), Value::from(url.as_str()), Value::from(0), Value::from(0)];
+    let forward = engine.call("__oxide_error", &args).map_or(true, |v| v == Value::Undefined || v.truthy());
     if forward {
         forward_uncaught(&hub, id, &url, message, "");
     }
@@ -397,66 +387,46 @@ fn forward_uncaught(hub: &Hub, id: u32, url: &str, message: &str, stack: &str) {
     hub.host.to_page(WorkerEvent::Error { worker: id, message: message.to_string(), filename: url.to_string(), load: false });
 }
 
-fn id_array(ids: &[u64], ctx: &mut Context) -> JsValue {
-    JsArray::from_iter(ids.iter().map(|&i| JsValue::from(i as f64)), ctx).into()
-}
-
 /// Port ids (a flat array of numbers) from a script.
-pub(crate) fn ids_arg(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<Vec<u64>> {
-    let Some(obj) = a.get(i).and_then(JsValue::as_object) else { return Ok(Vec::new()) };
-    let list = JsArray::from_object(obj.clone())?;
-    let len = list.length(ctx)?;
-    let mut out = Vec::with_capacity(len as usize);
-    for k in 0..len {
-        let n = list.get(k, ctx)?.to_number(ctx)?;
-        if n.is_finite() && n >= 1.0 {
-            out.push(n as u64);
-        }
-    }
+pub(crate) fn ids_arg(c: &mut Call, i: usize) -> Result<Vec<u64>> {
+    let mut out: Vec<u64> = c.nums(i)?.into_iter().filter(|n| n.is_finite() && *n >= 1.0).map(|n| n as u64).collect();
     // Pairs only (port, partner).
     out.truncate(out.len() & !1);
     Ok(out)
 }
 
-fn str_arg(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<String> {
-    match a.get(i) {
-        Some(v) if !v.is_undefined() && !v.is_null() => Ok(v.to_string(ctx)?.to_std_string_escaped()),
-        _ => Ok(String::new()),
-    }
-}
-
-fn num_arg(a: &[JsValue], i: usize) -> f64 {
-    a.get(i).and_then(JsValue::as_number).filter(|n| n.is_finite()).unwrap_or(0.0)
+fn num_arg(c: &Call, i: usize) -> f64 {
+    c.num(i).filter(|n| n.is_finite()).unwrap_or(0.0)
 }
 
 // ---------------------------------------------------------------------------------------
 // Natives of the worker global (`__oxide`, removed by worker.js)
 
-fn log(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let level = match str_arg(a, 0, ctx)?.as_str() {
+fn log(c: &mut Call) -> Result<Value> {
+    let level = match c.str(0)?.as_str() {
         "warn" => LogLevel::Warn,
         "error" => LogLevel::Error,
         "debug" => LogLevel::Debug,
         _ => LogLevel::Log,
     };
-    let text = str_arg(a, 1, ctx)?;
+    let text = c.str(1)?;
     let hub = with(|st| st.hub.clone());
     hub.host.log(level, text);
-    Ok(JsValue::undefined())
+    Ok(Value::Undefined)
 }
 
-fn now(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(with(|st| st.start.elapsed().as_secs_f64() * 1000.0)))
+fn now(_: &mut Call) -> Result<Value> {
+    Ok(Value::from(with(|st| st.start.elapsed().as_secs_f64() * 1000.0)))
 }
 
-fn time_origin(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(with(|st| st.epoch_ms)))
+fn time_origin(_: &mut Call) -> Result<Value> {
+    Ok(Value::from(with(|st| st.epoch_ms)))
 }
 
-fn set_timer(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let id = num_arg(a, 0) as u32;
-    let ms = num_arg(a, 1).max(0.0);
-    let repeat = a.get(2).is_some_and(JsValue::to_boolean);
+fn set_timer(c: &mut Call) -> Result<Value> {
+    let id = num_arg(c, 0) as u32;
+    let ms = num_arg(c, 1).max(0.0);
+    let repeat = c.truthy(2);
     let d = Duration::from_secs_f64(ms / 1000.0);
     // Intervals below 4 ms are clamped, as browsers do, so loops can't spin.
     let interval = repeat.then(|| d.max(Duration::from_millis(4)));
@@ -464,84 +434,83 @@ fn set_timer(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         st.cancelled.remove(&id);
         st.timers.push(Timer { due: Instant::now() + d, id, interval });
     });
-    Ok(JsValue::undefined())
+    Ok(Value::Undefined)
 }
 
-fn clear_timer(_: &JsValue, a: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let id = num_arg(a, 0) as u32;
+fn clear_timer(c: &mut Call) -> Result<Value> {
+    let id = num_arg(c, 0) as u32;
     with(|st| {
         if st.timers.iter().any(|t| t.id == id) {
             st.cancelled.insert(id);
         }
     });
-    Ok(JsValue::undefined())
+    Ok(Value::Undefined)
 }
 
-fn post_to_parent(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let data = str_arg(a, 0, ctx)?;
-    let ports = ids_arg(a, 1, ctx)?;
+fn post_to_parent(c: &mut Call) -> Result<Value> {
+    let data = c.str(0)?;
+    let ports = ids_arg(c, 1)?;
     let (hub, id) = with(|st| (st.hub.clone(), st.id));
     hub.post_to_page(id, data, ports);
-    Ok(JsValue::undefined())
+    Ok(Value::Undefined)
 }
 
-fn port_send(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let port = num_arg(a, 0) as u64;
-    let data = str_arg(a, 1, ctx)?;
-    let ports = ids_arg(a, 2, ctx)?;
+fn port_send(c: &mut Call) -> Result<Value> {
+    let port = num_arg(c, 0) as u64;
+    let data = c.str(1)?;
+    let ports = ids_arg(c, 2)?;
     let hub = with(|st| st.hub.clone());
     hub.port_send(port, data, ports);
-    Ok(JsValue::undefined())
+    Ok(Value::Undefined)
 }
 
-fn new_port_id(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+fn new_port_id(_: &mut Call) -> Result<Value> {
     let (hub, id) = with(|st| (st.hub.clone(), st.id));
-    Ok(JsValue::from(hub.new_port(Owner::Worker(id)) as f64))
+    Ok(Value::from(hub.new_port(Owner::Worker(id)) as f64))
 }
 
 /// `importScripts(url)`: fetches and runs one classic script in the worker's global
 /// scope. Returns null, or the network error as a string (worker.js throws a
 /// `NetworkError`); the script's own exceptions propagate.
-fn import_script(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let spec = str_arg(a, 0, ctx)?;
+fn import_script(c: &mut Call) -> Result<Value> {
+    let spec = c.str(0)?;
     let (hub, base) = with(|st| (st.hub.clone(), st.url.clone()));
     let url = match base.join(&spec) {
         Ok(u) if matches!(u.scheme(), "http" | "https" | "data") => u,
-        Ok(u) => return Ok(JsValue::from(JsString::from(format!("importScripts: unsupported URL {u}")))),
-        Err(e) => return Ok(JsValue::from(JsString::from(format!("importScripts: invalid URL {spec}: {e}")))),
+        Ok(u) => return Ok(Value::from(format!("importScripts: unsupported URL {u}"))),
+        Err(e) => return Ok(Value::from(format!("importScripts: invalid URL {spec}: {e}"))),
     };
-    match hub.host.load_script(&url) {
+    match c.blocking(|| hub.host.load_script(&url)) {
         Ok(src) => {
-            eval_script(ctx, &src, url.as_str())?;
-            Ok(JsValue::null())
+            c.run_script(&src, url.as_str())?;
+            Ok(Value::Null)
         }
-        Err(e) => Ok(JsValue::from(JsString::from(format!("Failed to load {url}: {e}")))),
+        Err(e) => Ok(Value::from(format!("Failed to load {url}: {e}"))),
     }
 }
 
 /// `uncaught(message, stack)`: worker.js caught an error in a task, fired `error` at the
 /// global, and nothing cancelled it.
-fn uncaught(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let message = str_arg(a, 0, ctx)?;
-    let stack = str_arg(a, 1, ctx)?;
+fn uncaught(c: &mut Call) -> Result<Value> {
+    let message = c.str(0)?;
+    let stack = c.str(1)?;
     let (hub, id, url) = with(|st| (st.hub.clone(), st.id, st.url.to_string()));
     forward_uncaught(&hub, id, &url, &message, &stack);
-    Ok(JsValue::undefined())
+    Ok(Value::Undefined)
 }
 
-fn close(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+fn close(_: &mut Call) -> Result<Value> {
     with(|st| st.closing = true);
-    Ok(JsValue::undefined())
+    Ok(Value::Undefined)
 }
 
-fn info(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn info(_: &mut Call) -> Result<Value> {
     let (url, name, nav) = with(|st| (st.url.to_string(), st.name.clone(), st.navigator.clone()));
-    let items = [url, name, nav].map(|s| JsValue::from(JsString::from(s)));
-    Ok(JsArray::from_iter(items, ctx).into())
+    let items = [url, name, nav].map(|s| Value::from(s));
+    Ok(Value::list(items))
 }
 
-fn register(ctx: &mut Context) -> JsResult<()> {
-    type Native = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
+fn register(engine: &mut Engine) {
     let table: &[(&str, Native, usize)] = &[
         ("log", log, 2),
         ("now", now, 0),
@@ -558,11 +527,5 @@ fn register(ctx: &mut Context) -> JsResult<()> {
         ("uncaught", uncaught, 2),
         ("info", info, 0),
     ];
-    let mut obj = ObjectInitializer::new(ctx);
-    for (name, f, len) in table {
-        obj.function(NativeFunction::from_fn_ptr(*f), JsString::from(*name), *len);
-    }
-    let obj = obj.build();
-    ctx.register_global_property(js_string!("__oxide"), obj, boa_engine::property::Attribute::all())?;
-    Ok(())
+    engine.register("__oxide", table);
 }

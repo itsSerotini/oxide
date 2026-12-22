@@ -1,11 +1,9 @@
-//! ES modules: the page's module map, specifier resolution (with import maps) and
-//! Boa's module-loading host hook.
+//! ES modules: the page's module map and specifier resolution (with import maps).
 //!
-//! The runtime never blocks on the network, but Boa's loader hook must answer at once
-//! (its job executor can't keep a pending load across calls). So module graphs load in
-//! rounds:
-//! - A `<script type=module>` is a *root*. Loading its graph asks the hook for each
-//!   import; a module that isn't in the map yet is requested from the host
+//! The runtime never blocks on the network, but the engine wants a whole module graph at
+//! once. So graphs load in rounds:
+//! - A `<script type=module>` is a *root*. Loading its graph asks [`Loader::import`] for
+//!   each import; a module that isn't in the map yet is requested from the host
 //!   ([`HostRequest::LoadModule`]) and the load fails for now. When the host answers
 //!   ([`crate::Runtime::module_loaded`]), every waiting root is loaded again. Each round
 //!   discovers one more level of the graph, and siblings are fetched in parallel.
@@ -13,29 +11,18 @@
 //!   dynamic import of a module that isn't loaded yet fetches it synchronously through
 //!   the [`ModuleFetcher`], blocking the page until the host answers.
 //!
-//! Module URLs are kept as each module's Boa `path`, so the hook can resolve relative
-//! specifiers against the importing module and `import.meta.url` can report it.
+//! A module's name in the engine is its URL, which is how relative specifiers resolve
+//! against the importing module and what `import.meta.url` reports.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 
-use boa_engine::builtins::promise::PromiseState;
-use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer};
-use boa_engine::{Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Module, Source, js_string};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
+use crate::engine::{Cx, Engine, Loader, Module};
 use crate::natives::{self, HostRequest};
-
-/// Marks a promise Oxide inspects itself as handled, so its rejection isn't reported as
-/// an unhandled one.
-pub(crate) fn mark_handled(promise: &boa_engine::object::builtins::JsPromise, ctx: &mut Context) {
-    let noop = boa_engine::NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())).to_js_function(ctx.realm());
-    let _ = promise.catch(noop, ctx);
-}
 
 /// Fetches a module's source synchronously, for `import()` (provided by the host).
 pub trait ModuleFetcher: Send + Sync {
@@ -88,14 +75,10 @@ struct Inner {
     roots: Vec<Root>,
 }
 
-/// The page's module map and loader. Shared by the runtime and Boa's context.
+/// The page's module map and loader. Shared by the runtime and its engine.
 #[derive(Default)]
 pub(crate) struct Modules {
     inner: RefCell<Inner>,
-}
-
-fn type_error(msg: impl Into<String>) -> JsError {
-    JsNativeError::typ().with_message(msg.into()).into()
 }
 
 impl Modules {
@@ -110,7 +93,14 @@ impl Modules {
 
     /// Adds an external root (`<script type=module src>`); its source may already be
     /// known (parser-inserted scripts are fetched with the page).
-    pub fn add_external(&self, node: Option<NodeId>, url: &str, source: Option<Result<String, String>>, ordered: bool, ctx: &mut Context) {
+    pub fn add_external(
+        &self,
+        node: Option<NodeId>,
+        url: &str,
+        source: Option<Result<String, String>>,
+        ordered: bool,
+        engine: &mut Engine,
+    ) {
         let key = match Url::parse(url) {
             Ok(u) => u.to_string(),
             Err(e) => {
@@ -123,15 +113,15 @@ impl Modules {
         if let Some(src) = source
             && !matches!(self.inner.borrow().map.get(&key), Some(Entry::Ready(_) | Entry::Failed(_)))
         {
-            let _ = self.insert(&key, src, ctx);
+            let _ = self.insert(&key, src, |src, url| engine.compile_module(src, url));
         }
         self.inner.borrow_mut().roots.push(Root { node, url: Some(key), module: None, ordered, events: true, state: RootState::Loading });
     }
 
     /// Adds an inline root. Its `import.meta.url` and base URL are the document's.
-    pub fn add_inline(&self, node: Option<NodeId>, source: &str, ordered: bool, ctx: &mut Context) {
+    pub fn add_inline(&self, node: Option<NodeId>, source: &str, ordered: bool, engine: &mut Engine) {
         let base = natives::with(|st| st.url.to_string());
-        let (module, state) = match Module::parse(Source::from_bytes(source).with_path(Path::new(&base)), None, ctx) {
+        let (module, state) = match engine.compile_module(source, &base) {
             Ok(m) => (Some(m), RootState::Loading),
             Err(e) => (None, RootState::Failed(format!("{e} (inline module)"))),
         };
@@ -139,18 +129,23 @@ impl Modules {
     }
 
     /// The host answered a [`HostRequest::LoadModule`].
-    pub fn arrived(&self, url: &str, source: Result<String, String>, ctx: &mut Context) {
+    pub fn arrived(&self, url: &str, source: Result<String, String>, engine: &mut Engine) {
         let Ok(key) = Url::parse(url).map(|u| u.to_string()) else { return };
         // Only answers to our requests (a synchronous fetch may have beaten it).
         if matches!(self.inner.borrow().map.get(&key), Some(Entry::Fetching)) {
-            let _ = self.insert(&key, source, ctx);
+            let _ = self.insert(&key, source, |src, url| engine.compile_module(src, url));
         }
     }
 
     /// Parses a fetched module into the map.
-    fn insert(&self, key: &str, source: Result<String, String>, ctx: &mut Context) -> JsResult<Module> {
+    fn insert(
+        &self,
+        key: &str,
+        source: Result<String, String>,
+        compile: impl FnOnce(&str, &str) -> Result<Module, String>,
+    ) -> Result<Module, String> {
         let entry = match source {
-            Ok(src) => match Module::parse(Source::from_bytes(&src).with_path(Path::new(key)), None, ctx) {
+            Ok(src) => match compile(&src, key) {
                 Ok(m) => Entry::Ready(m),
                 Err(e) => Entry::Failed(format!("{e} ({key})")),
             },
@@ -158,7 +153,7 @@ impl Modules {
         };
         let out = match &entry {
             Entry::Ready(m) => Ok(m.clone()),
-            Entry::Failed(e) => Err(type_error(e.clone())),
+            Entry::Failed(e) => Err(e.clone()),
             Entry::Fetching => unreachable!("insert stores a result"),
         };
         self.inner.borrow_mut().map.insert(key.to_string(), entry);
@@ -168,10 +163,10 @@ impl Modules {
     /// Loads every waiting root's graph as far as the map allows, then returns the
     /// roots that can run now: unordered ones as soon as they're loaded, ordered ones
     /// only after every earlier ordered root.
-    pub fn drive(&self, ctx: &mut Context) -> Vec<Finished> {
+    pub fn drive(&self, engine: &mut Engine) -> Vec<Finished> {
         // Page promise jobs run first, so none runs while loads are deferring (an
         // `import()` in one must fetch synchronously, not be deferred).
-        let _ = ctx.run_jobs();
+        let _ = engine.run_jobs();
         let count = self.inner.borrow().roots.len();
         for i in 0..count {
             let (url, module) = {
@@ -211,19 +206,16 @@ impl Modules {
                 inner.deferring = true;
                 inner.missing = 0;
             }
-            let promise = module.load(ctx);
-            mark_handled(&promise, ctx);
-            let _ = ctx.run_jobs();
+            let loaded = engine.load_module(&module);
             let missing = {
                 let mut inner = self.inner.borrow_mut();
                 inner.deferring = false;
                 inner.missing
             };
-            let state = match promise.state() {
-                PromiseState::Fulfilled(_) => RootState::Loaded,
-                PromiseState::Rejected(_) if missing > 0 => RootState::Loading,
-                PromiseState::Rejected(e) => RootState::Failed(error_text(&e, ctx)),
-                PromiseState::Pending => RootState::Loading,
+            let state = match loaded {
+                Ok(()) => RootState::Loaded,
+                Err(_) if missing > 0 => RootState::Loading,
+                Err(e) => RootState::Failed(e),
             };
             self.inner.borrow_mut().roots[i].state = state;
         }
@@ -255,47 +247,46 @@ impl Modules {
     }
 
     /// Resolves a module specifier against `base` (HTML "resolve a module specifier").
-    fn resolve(&self, spec: &str, base: &Url, ctx: &RefCell<&mut Context>) -> JsResult<Url> {
+    fn resolve(&self, spec: &str, base: &Url, cx: &mut Cx) -> Result<Url, String> {
         let relative = spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../");
         if relative {
-            return base.join(spec).map_err(|e| type_error(format!("Invalid module specifier \"{spec}\": {e}")));
+            return base.join(spec).map_err(|e| format!("Invalid module specifier \"{spec}\": {e}"));
         }
         if self.inner.borrow().import_map.is_none() {
-            let map = read_import_map(&mut ctx.borrow_mut());
+            let map = read_import_map(cx);
             self.inner.borrow_mut().import_map = Some(map);
         }
         let inner = self.inner.borrow();
         let imports = inner.import_map.as_deref().unwrap_or_default();
         // An exact entry, else the longest matching prefix entry (a key ending in `/`).
         if let Some((_, to)) = imports.iter().find(|(k, _)| k == spec) {
-            return Url::parse(to).map_err(|e| type_error(format!("Invalid import map entry for \"{spec}\": {e}")));
+            return Url::parse(to).map_err(|e| format!("Invalid import map entry for \"{spec}\": {e}"));
         }
         let prefix = imports.iter().filter(|(k, _)| k.ends_with('/') && spec.starts_with(k.as_str())).max_by_key(|(k, _)| k.len());
         if let Some((k, to)) = prefix {
             return Url::parse(to)
                 .and_then(|u| u.join(&spec[k.len()..]))
-                .map_err(|e| type_error(format!("Invalid import map entry for \"{spec}\": {e}")));
+                .map_err(|e| format!("Invalid import map entry for \"{spec}\": {e}"));
         }
         Url::parse(spec).map_err(|_| {
-            type_error(format!(
-                "Failed to resolve module specifier \"{spec}\". Relative references must start with \"/\", \"./\", or \"../\"."
-            ))
+            format!("Failed to resolve module specifier \"{spec}\". Relative references must start with \"/\", \"./\", or \"../\".")
         })
     }
+}
 
-    fn load_now(&self, referrer: &Referrer, spec: &JsString, ctx: &RefCell<&mut Context>) -> JsResult<Module> {
-        let base =
-            referrer.path().and_then(Path::to_str).and_then(|s| Url::parse(s).ok()).unwrap_or_else(|| natives::with(|st| st.url.clone()));
-        let url = self.resolve(&spec.to_std_string_escaped(), &base, ctx)?;
+impl Loader for Modules {
+    fn import(&self, cx: &mut Cx, from: &str, spec: &str) -> Result<Module, String> {
+        let base = Url::parse(from).unwrap_or_else(|_| natives::with(|st| st.url.clone()));
+        let url = self.resolve(spec, &base, cx)?;
         if !matches!(url.scheme(), "http" | "https" | "data") {
-            return Err(type_error(format!("Unsupported module URL scheme: {url}")));
+            return Err(format!("Unsupported module URL scheme: {url}"));
         }
         let key = url.to_string();
         let (known, deferring, fetcher) = {
             let inner = self.inner.borrow();
             let known = match inner.map.get(&key) {
                 Some(Entry::Ready(m)) => Some(Ok(m.clone())),
-                Some(Entry::Failed(e)) => Some(Err(type_error(e.clone()))),
+                Some(Entry::Failed(e)) => Some(Err(e.clone())),
                 Some(Entry::Fetching) | None => None,
             };
             (known, inner.deferring, inner.fetcher.clone())
@@ -310,35 +301,19 @@ impl Modules {
                 inner.map.insert(key.clone(), Entry::Fetching);
                 natives::with(|st| st.requests.push(HostRequest::LoadModule { url: key.clone() }));
             }
-            return Err(type_error(format!("module {key} is still loading")));
+            return Err(format!("module {key} is still loading"));
         }
         let source = match fetcher {
-            Some(f) => f.fetch_module(&url),
+            Some(f) => cx.blocking(|| f.fetch_module(&url)),
             None => Err("modules can't be fetched here".to_string()),
         };
-        self.insert(&key, source, &mut ctx.borrow_mut())
-    }
-}
-
-impl ModuleLoader for Modules {
-    fn load_imported_module(
-        self: Rc<Self>,
-        referrer: Referrer,
-        request: ModuleRequest,
-        context: &RefCell<&mut Context>,
-    ) -> impl Future<Output = JsResult<Module>> {
-        std::future::ready(self.load_now(&referrer, request.specifier(), context))
-    }
-
-    fn init_import_meta(self: Rc<Self>, import_meta: &JsObject, module: &Module, context: &mut Context) {
-        let url = module.path().and_then(Path::to_str).map(str::to_string).unwrap_or_else(|| natives::with(|st| st.url.to_string()));
-        let _ = import_meta.set(js_string!("url"), JsString::from(url.as_str()), false, context);
+        self.insert(&key, source, |src, url| cx.compile_module(src, url))
     }
 }
 
 /// The `imports` of the document's `<script type=importmap>` elements, with their
 /// targets resolved against the document URL. Malformed maps are skipped.
-fn read_import_map(ctx: &mut Context) -> Vec<(String, String)> {
+fn read_import_map(cx: &mut Cx) -> Vec<(String, String)> {
     let (texts, base) = natives::with(|st| {
         let doc = &st.doc;
         let texts: Vec<String> = doc
@@ -353,30 +328,11 @@ fn read_import_map(ctx: &mut Context) -> Vec<(String, String)> {
     });
     let mut out = Vec::new();
     for text in texts {
-        let Ok(json) = ctx.global_object().get(js_string!("JSON"), ctx) else { continue };
-        let Some(json) = json.as_object() else { continue };
-        let Ok(parse) = json.get(js_string!("parse"), ctx) else { continue };
-        let Some(parse) = parse.as_callable() else { continue };
-        let Ok(map) = parse.call(&JsValue::undefined(), &[JsValue::from(JsString::from(text.as_str()))], ctx) else { continue };
-        let Some(imports) = map.as_object().and_then(|m| m.get(js_string!("imports"), ctx).ok()).and_then(|v| v.as_object()) else {
-            continue;
-        };
-        let Ok(keys) = imports.own_property_keys(ctx) else { continue };
-        for k in keys {
-            let name = k.to_string();
-            let Ok(v) = imports.get(k, ctx) else { continue };
-            let Some(v) = v.as_string().map(|s| s.to_std_string_escaped()) else { continue };
-            if let Ok(u) = base.join(&v) {
+        for (name, target) in cx.json_strings(&text, "imports") {
+            if let Ok(u) = base.join(&target) {
                 out.push((name, u.to_string()));
             }
         }
     }
     out
-}
-
-fn error_text(e: &JsValue, ctx: &mut Context) -> String {
-    match JsError::from_opaque(e.clone()).try_native(ctx) {
-        Ok(n) => n.to_string(),
-        Err(_) => e.display().to_string(),
-    }
 }

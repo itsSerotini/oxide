@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
-use crate::{FetchResponse, HostRequest, LogLevel, Runtime, ScriptEngine};
+use crate::{FetchResponse, HostRequest, LogLevel, Runtime};
 
 fn rt(html: &str) -> Runtime {
     Runtime::new(oxide_html::parse(html), Url::parse("https://example.test/dir/page.html").unwrap(), (1024.0, 768.0))
@@ -437,9 +437,9 @@ fn encoding_traversal_messaging_and_constructors() {
 }
 
 #[test]
-fn runaway_loops_hit_the_iteration_limit_and_later_scripts_still_run() {
+fn runaway_loops_are_stopped_and_later_scripts_still_run() {
     let mut r = rt("<body><p id=p>before</p></body>");
-    r.set_loop_iteration_limit(10_000);
+    r.set_script_budget(std::time::Duration::from_millis(200));
     // `try` can't swallow the limit: the loop must end.
     r.run_script(None, "try { let i = 0; while (true) { i++; } } catch (e) { document.title = 'caught'; }", "loop.js");
     let errs = errors(&mut r);

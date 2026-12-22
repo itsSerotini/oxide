@@ -2,10 +2,10 @@
 //! (`:hover`, `:active`, `:focus`), dispatches DOM events through the prelude, and runs
 //! default actions (text editing, focus traversal, activation) when nobody cancels them.
 
-use boa_engine::{JsString, JsValue};
 use oxide_html::{Document, FormState, NodeId, form};
 
 use crate::Runtime;
+use crate::engine::Value;
 use crate::natives::{self, with};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -39,12 +39,8 @@ impl KeyInput {
     }
 }
 
-fn id(n: Option<NodeId>) -> JsValue {
-    n.map_or(JsValue::null(), |n| JsValue::from(n.0 as f64))
-}
-
-fn js_str(s: &str) -> JsValue {
-    JsValue::from(JsString::from(s))
+fn id(n: Option<NodeId>) -> Value {
+    n.map(|n| n.0).into()
 }
 
 fn tag_and_type(doc: &Document, n: NodeId) -> (String, String) {
@@ -104,18 +100,11 @@ fn line_move(chars: &[char], c: usize, key: &str) -> usize {
 
 impl Runtime {
     /// Calls a prelude entry point and returns its result.
-    fn call_value(&mut self, name: &str, args: &[JsValue]) -> JsValue {
-        let f = self.ctx.global_object().get(JsString::from(name), &mut self.ctx).unwrap_or_default();
-        let out = match f.as_callable() {
-            Some(f) => match f.call(&JsValue::undefined(), args, &mut self.ctx) {
-                Ok(v) => v,
-                Err(e) => {
-                    natives::with(|st| st.console.push((crate::LogLevel::Error, format!("Uncaught {e}"))));
-                    JsValue::undefined()
-                }
-            },
-            None => JsValue::undefined(),
-        };
+    fn call_value(&mut self, name: &str, args: &[Value]) -> Value {
+        let out = self.engine.call(name, args).unwrap_or_else(|e| {
+            natives::with(|st| st.console.push((crate::LogLevel::Error, format!("Uncaught {e}"))));
+            Value::Undefined
+        });
         self.run_jobs();
         out
     }
@@ -138,7 +127,7 @@ impl Runtime {
     /// element under it, and the position mouse events report from now on.
     pub fn pointer_pos(&mut self, x: f32, y: f32) {
         let hover = with(|st| st.estate.hover);
-        self.call_value("__oxide_mousemove", &[id(hover), JsValue::from(x as f64), JsValue::from(y as f64)]);
+        self.call_value("__oxide_mousemove", &[id(hover), Value::from(x), Value::from(y)]);
     }
 
     /// A button was pressed over `node`. The primary button sets `:active` and moves
@@ -152,7 +141,7 @@ impl Runtime {
             });
         }
         let proceed = match node {
-            Some(n) => self.call_value("__oxide_pointer", &[js_str("down"), id(Some(n)), JsValue::from(button)]).to_boolean(),
+            Some(n) => self.call_value("__oxide_pointer", &[Value::from("down"), id(Some(n)), Value::from(button)]).truthy(),
             None => true,
         };
         if proceed && button == 0 {
@@ -173,7 +162,7 @@ impl Runtime {
             });
         }
         if let Some(n) = node {
-            self.call_value("__oxide_pointer", &[js_str("up"), id(Some(n)), JsValue::from(button)]);
+            self.call_value("__oxide_pointer", &[Value::from("up"), id(Some(n)), Value::from(button)]);
         }
     }
 
@@ -185,7 +174,7 @@ impl Runtime {
     /// Moves focus with `blur`/`focus` events. `visible` marks keyboard focus
     /// (`:focus-visible`).
     pub fn focus(&mut self, node: Option<NodeId>, visible: bool) {
-        self.call_value("__oxide_focus", &[id(node), JsValue::from(visible)]);
+        self.call_value("__oxide_focus", &[id(node), Value::from(visible)]);
     }
 
     /// Tab / Shift+Tab: the next focusable element in tree order, wrapping around.
@@ -225,18 +214,18 @@ impl Runtime {
         self.call_value(
             "__oxide_key",
             &[
-                js_str(kind),
+                Value::from(kind),
                 id(target),
-                js_str(&k.key),
-                js_str(&k.code),
-                JsValue::from(m.shift),
-                JsValue::from(m.ctrl),
-                JsValue::from(m.alt),
-                JsValue::from(m.meta),
-                JsValue::from(k.repeat),
+                Value::from(&k.key),
+                Value::from(&k.code),
+                Value::from(m.shift),
+                Value::from(m.ctrl),
+                Value::from(m.alt),
+                Value::from(m.meta),
+                Value::from(k.repeat),
             ],
         )
-        .to_boolean()
+        .truthy()
     }
 
     /// A key was pressed: `keydown`, then (unless cancelled) the default action —
@@ -265,8 +254,8 @@ impl Runtime {
         if tag == "select" {
             match k.key.as_str() {
                 "ArrowDown" | "ArrowUp" if k.mods.alt => with(|st| st.requests.push(crate::HostRequest::OpenSelect(f))),
-                "ArrowDown" => self.call_global("__oxide_selectStep", &[id(Some(f)), JsValue::from(1)]),
-                "ArrowUp" => self.call_global("__oxide_selectStep", &[id(Some(f)), JsValue::from(-1)]),
+                "ArrowDown" => self.call_global("__oxide_selectStep", &[id(Some(f)), Value::from(1)]),
+                "ArrowUp" => self.call_global("__oxide_selectStep", &[id(Some(f)), Value::from(-1)]),
                 " " | "Enter" | "F4" => with(|st| st.requests.push(crate::HostRequest::OpenSelect(f))),
                 _ => {}
             }
@@ -341,8 +330,8 @@ impl Runtime {
     /// fields drop line breaks.
     pub fn paste(&mut self, text: &str) {
         let focus = with(|st| st.form.focus.filter(|&f| st.doc.is_connected(f)));
-        let out = self.call_value("__oxide_clipboard", &[js_str("paste"), id(focus), js_str(text)]);
-        if out.is_null() || out.is_undefined() {
+        let out = self.call_value("__oxide_clipboard", &[Value::from("paste"), id(focus), Value::from(text)]);
+        if matches!(out, Value::Null | Value::Undefined) {
             return;
         }
         let Some(f) = focus.filter(|&f| with(|st| form::is_text_field(&st.doc, f))) else { return };
@@ -372,11 +361,11 @@ impl Runtime {
         with(|st| st.interaction_dirty = true);
         match (old.is_some(), &text) {
             (false, Some(t)) => {
-                self.call_global("__oxide_composition", &[js_str("compositionstart"), id(Some(f)), js_str("")]);
-                self.call_global("__oxide_composition", &[js_str("compositionupdate"), id(Some(f)), js_str(t)]);
+                self.call_global("__oxide_composition", &[Value::from("compositionstart"), id(Some(f)), Value::from("")]);
+                self.call_global("__oxide_composition", &[Value::from("compositionupdate"), id(Some(f)), Value::from(t)]);
             }
-            (true, Some(t)) => self.call_global("__oxide_composition", &[js_str("compositionupdate"), id(Some(f)), js_str(t)]),
-            (true, None) => self.call_global("__oxide_composition", &[js_str("compositionend"), id(Some(f)), js_str("")]),
+            (true, Some(t)) => self.call_global("__oxide_composition", &[Value::from("compositionupdate"), id(Some(f)), Value::from(t)]),
+            (true, None) => self.call_global("__oxide_composition", &[Value::from("compositionend"), id(Some(f)), Value::from("")]),
             (false, None) => {}
         }
     }
@@ -388,14 +377,14 @@ impl Runtime {
         if composing {
             with(|st| st.interaction_dirty = true);
             let f = with(|st| st.form.focus);
-            self.call_global("__oxide_composition", &[js_str("compositionend"), id(f), js_str(text)]);
+            self.call_global("__oxide_composition", &[Value::from("compositionend"), id(f), Value::from(text)]);
         }
         self.insert_text(text);
     }
 
     /// The user picked option `index` (among all its `<option>`s) of a `<select>`.
     pub fn select_option(&mut self, node: NodeId, index: usize) {
-        self.call_global("__oxide_selectOption", &[id(Some(node)), JsValue::from(index as f64)]);
+        self.call_global("__oxide_selectOption", &[id(Some(node)), Value::from(index)]);
     }
 
     /// Puts the caret in the focused text field `node` (a click there). With `extend`
@@ -432,8 +421,8 @@ impl Runtime {
     /// for cut, deleting the selection).
     fn copy_selection(&mut self, f: NodeId, cut: bool) {
         let Some(text) = self.selected_text(f) else { return };
-        let out = self.call_value("__oxide_clipboard", &[js_str(if cut { "cut" } else { "copy" }), id(Some(f)), js_str(&text)]);
-        let Some(data) = out.as_string().map(|s| s.to_std_string_escaped()) else { return };
+        let out = self.call_value("__oxide_clipboard", &[Value::from(if cut { "cut" } else { "copy" }), id(Some(f)), Value::from(&text)]);
+        let Value::Str(data) = out else { return };
         with(|st| st.requests.push(crate::HostRequest::Copy(data)));
         if cut {
             self.delete_selection(f, "deleteByCut");
@@ -547,8 +536,8 @@ impl Runtime {
             Some((kind, data))
         });
         if let Some((kind, data)) = changed {
-            let data = data.map_or(JsValue::null(), |d| js_str(&d));
-            self.call_value("__oxide_input", &[id(Some(f)), js_str(kind), data]);
+            let data = Value::from(data);
+            self.call_value("__oxide_input", &[id(Some(f)), Value::from(kind), data]);
         }
     }
 

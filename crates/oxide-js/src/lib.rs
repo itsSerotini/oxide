@@ -1,7 +1,7 @@
 //! JavaScript runtime and Web APIs.
 //!
-//! [`Runtime`] embeds Boa (pure Rust) and owns one document. The DOM API is split:
-//! - `natives.rs`: ~45 Rust primitives over node ids (tree access and mutation,
+//! [`Runtime`] owns one document and its JavaScript engine (`engine.rs`). The DOM API is split:
+//! - `natives.rs`: Rust primitives over node ids (tree access and mutation,
 //!   selectors, timers, console, navigation and network *requests*);
 //! - `prelude.js`: the web-facing API built on them (`Node`/`Element`/`Document`
 //!   wrappers with identity caching, events with capture/bubble and inline `on*`
@@ -9,26 +9,25 @@
 //!
 //! The runtime never blocks: network work is returned as [`HostRequest`]s, which the
 //! host answers with [`Runtime::complete_fetch`] / [`Runtime::run_loaded_script`].
-//! A runtime is tied to its thread (Boa contexts are `!Send`), one per tab.
+//! A runtime is tied to its thread, one per page.
 
 mod canvas;
+mod engine;
 mod input;
 mod modules;
 mod natives;
 mod worker;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use boa_engine::builtins::promise::{OperationType, Promise, PromiseState};
-use boa_engine::context::HostHooks;
-use boa_engine::object::builtins::JsPromise;
-use boa_engine::{Context, JsObject, JsString, JsValue, Script, Source, js_string};
 use oxide_html::{Document, NodeId};
 use url::Url;
+
+use engine::{Engine, Options, Value};
 
 pub use input::{KeyInput, Modifiers};
 pub use modules::ModuleFetcher;
@@ -37,14 +36,7 @@ pub use worker::{WorkerEvent, WorkerHost};
 
 const PRELUDE: &str = include_str!("prelude.js");
 /// Scripts that take longer than this (parse, compile and run) are logged at info.
-const SLOW_SCRIPT: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// Minimal engine abstraction, kept so the engine could be swapped later.
-pub trait ScriptEngine {
-    type Error: std::fmt::Debug;
-    /// Evaluates a classic script and returns its completion value as a string.
-    fn eval(&mut self, source: &str) -> Result<String, Self::Error>;
-}
+const SLOW_SCRIPT: Duration = Duration::from_millis(100);
 
 /// Script `type` values that run as classic scripts (HTML §4.12.1.1).
 pub fn is_classic_script(ty: Option<&str>) -> bool {
@@ -74,9 +66,8 @@ pub struct FetchResponse {
 }
 
 pub struct Runtime {
-    ctx: Context,
+    engine: Engine,
     modules: Rc<modules::Modules>,
-    hooks: Rc<Hooks>,
     /// Inside the script checkpoint (inserted scripts don't start re-entrantly).
     in_checkpoint: Cell<bool>,
     progress: Arc<Progress>,
@@ -98,7 +89,7 @@ impl Progress {
         self.tasks.load(Ordering::Relaxed)
     }
 
-    /// Inside Boa's parser or bytecode compiler, which always end (unlike running code).
+    /// Inside the engine's parser or compiler, which always end (unlike running code).
     pub fn compiling(&self) -> bool {
         self.compiling.load(Ordering::Relaxed)
     }
@@ -123,66 +114,35 @@ impl Progress {
     }
 }
 
-/// Iterations one loop may run before Boa throws an uncatchable `RuntimeLimit` error.
+/// How long one task (a script, an event, a timer callback and the promise jobs after it)
+/// may run before the engine stops it with an error scripts can't catch.
 ///
 /// A backstop for runaway scripts: a renderer process that hangs is killed by the
 /// browser's watchdog, but a renderer *thread* (single-process mode) can't be, so the
-/// loop has to end itself. About 268 million iterations take ~20 s in Boa (measured),
-/// far beyond what a real page runs in one loop.
-pub const LOOP_ITERATION_LIMIT: u64 = 1 << 28;
-
-/// Most values Boa's VM stack may hold (all frames together). YouTube's attestation VM (an
-/// `eval`ed interpreter, recursing with large frames) overflowed 1 Mi values.
-pub const VALUE_STACK_LIMIT: usize = 1 << 22;
-
-/// Boa's host hooks. Only the promise rejection tracker differs from the defaults: it
-/// keeps the promises rejected with no handler, which the end of each microtask
-/// checkpoint reports (HTML's "notify about rejected promises").
-#[derive(Default)]
-struct Hooks {
-    rejected: RefCell<Vec<JsObject<Promise>>>,
-}
-
-impl HostHooks for Hooks {
-    fn promise_rejection_tracker(&self, promise: &JsObject<Promise>, operation: OperationType, _: &mut Context) {
-        let mut list = self.rejected.borrow_mut();
-        match operation {
-            OperationType::Reject => list.push(promise.clone()),
-            OperationType::Handle => list.retain(|p| !JsObject::equals(&p.clone().upcast(), &promise.clone().upcast())),
-        }
-    }
-}
+/// script has to end itself. Compiling and waiting for the network don't count.
+pub const SCRIPT_BUDGET: Duration = Duration::from_secs(20);
 
 impl Runtime {
-    /// Overrides [`LOOP_ITERATION_LIMIT`] (tests use a small one).
-    pub fn set_loop_iteration_limit(&mut self, limit: u64) {
-        self.ctx.runtime_limits_mut().set_loop_iteration_limit(limit);
+    /// Overrides [`SCRIPT_BUDGET`] (tests use a short one).
+    pub fn set_script_budget(&mut self, budget: Duration) {
+        self.engine.set_budget(budget);
     }
 
     /// Creates the runtime for `doc` at `url`. Only one runtime may live per thread.
     pub fn new(doc: Document, url: Url, viewport: (f32, f32)) -> Self {
         natives::install(doc, url, viewport);
         let modules = Rc::new(modules::Modules::default());
-        let hooks = Rc::new(Hooks::default());
-        let mut ctx =
-            Context::builder().module_loader(modules.clone()).host_hooks(hooks.clone()).build().expect("building a context cannot fail");
-        ctx.runtime_limits_mut().set_recursion_limit(4096);
-        // Values on the VM stack across all frames (a heap Vec). Boa's default (10,240) runs
-        // out long before the recursion limit for frames with many locals (Google's search
-        // check hit it); this is ~256 values per frame at the recursion limit.
-        ctx.runtime_limits_mut().set_stack_size_limit(VALUE_STACK_LIMIT);
-        ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
-        natives::register(&mut ctx).expect("registering natives cannot fail");
-        // Structured clone and MessagePorts, shared with workers (worker.rs).
-        if let Err(e) = ctx.eval(Source::from_bytes(worker::MESSAGING)) {
-            panic!("messaging.js failed: {e}");
+        let mut engine = Engine::new(Options { loader: Some(modules.clone()), budget: SCRIPT_BUDGET });
+        natives::register(&mut engine);
+        // Structured clone and MessagePorts are shared with workers (worker.rs).
+        for (src, name) in [(worker::MESSAGING, "messaging.js"), (PRELUDE, "prelude.js")] {
+            if let Err(e) = engine.compile(src, name).and_then(|s| engine.run(&s)) {
+                // A bug in Oxide, not in the page.
+                panic!("{name} failed: {e}");
+            }
         }
-        if let Err(e) = ctx.eval(Source::from_bytes(PRELUDE)) {
-            // A broken prelude is a bug in Oxide, not in the page.
-            panic!("prelude failed: {e}");
-        }
-        let _ = ctx.run_jobs();
-        Self { ctx, modules, hooks, in_checkpoint: Cell::new(false), progress: Arc::default() }
+        let _ = engine.run_jobs();
+        Self { engine, modules, in_checkpoint: Cell::new(false), progress: Arc::default() }
     }
 
     /// Enables `new Worker()`: workers run on their own threads and reach the network
@@ -193,21 +153,18 @@ impl Runtime {
 
     /// Something from one of this page's workers (see [`WorkerHost::to_page`]).
     pub fn worker_event(&mut self, event: WorkerEvent) {
-        let s = |v: &str| JsValue::from(JsString::from(v));
-        let ids = |ports: &[u64], ctx: &mut Context| -> JsValue {
-            boa_engine::object::builtins::JsArray::from_iter(ports.iter().map(|&p| JsValue::from(p as f64)), ctx).into()
-        };
         match event {
             WorkerEvent::Message { worker, data, ports } => {
-                let ports = ids(&ports, &mut self.ctx);
-                self.call_global("__oxide_workerMessage", &[JsValue::from(worker), s(&data), ports]);
+                self.call_global("__oxide_workerMessage", &[Value::from(worker), Value::from(data), Value::list(ports)]);
             }
             WorkerEvent::Port { port, data, ports } => {
-                let ports = ids(&ports, &mut self.ctx);
-                self.call_global("__oxide_portMessage", &[JsValue::from(port as f64), s(&data), ports]);
+                self.call_global("__oxide_portMessage", &[Value::from(port), Value::from(data), Value::list(ports)]);
             }
             WorkerEvent::Error { worker, message, filename, load } => {
-                self.call_global("__oxide_workerError", &[JsValue::from(worker), s(&message), s(&filename), JsValue::from(load)]);
+                self.call_global(
+                    "__oxide_workerError",
+                    &[Value::from(worker), Value::from(message), Value::from(filename), Value::from(load)],
+                );
             }
         }
     }
@@ -222,14 +179,8 @@ impl Runtime {
         self.progress = progress;
     }
 
-    fn call_global(&mut self, name: &str, args: &[JsValue]) {
-        let f = match self.ctx.global_object().get(JsString::from(name), &mut self.ctx) {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-        if let Some(f) = f.as_callable()
-            && let Err(e) = f.call(&JsValue::undefined(), args, &mut self.ctx)
-        {
+    fn call_global(&mut self, name: &str, args: &[Value]) {
+        if let Err(e) = self.engine.call(name, args) {
             self.report(&format!("Uncaught {e}"));
         }
         self.run_jobs();
@@ -250,17 +201,14 @@ impl Runtime {
 
     fn deliver_jobs(&mut self) {
         for _ in 0..16 {
-            if let Err(e) = self.ctx.run_jobs() {
+            if let Err(e) = self.engine.run_jobs() {
                 self.report(&format!("Uncaught (in promise) {e}"));
             }
             if natives::with(|st| st.mutations.is_empty()) {
                 self.notify_rejections();
                 return;
             }
-            let f = self.ctx.global_object().get(js_string!("__oxide_deliverMutations"), &mut self.ctx).unwrap_or_default();
-            if let Some(f) = f.as_callable()
-                && let Err(e) = f.call(&JsValue::undefined(), &[], &mut self.ctx)
-            {
+            if let Err(e) = self.engine.call("__oxide_deliverMutations", &[]) {
                 self.report(&format!("Uncaught {e}"));
             }
         }
@@ -270,41 +218,33 @@ impl Runtime {
     /// `unhandledrejection` at the window; unless that is cancelled, the reason is
     /// logged as `Uncaught (in promise)`. (Late handlers don't fire `rejectionhandled`.)
     fn notify_rejections(&mut self) {
-        let rejected = std::mem::take(&mut *self.hooks.rejected.borrow_mut());
-        if rejected.is_empty() {
-            return;
-        }
-        let notify = self.ctx.global_object().get(js_string!("__oxide_unhandledRejection"), &mut self.ctx).unwrap_or_default();
-        for p in rejected {
-            let PromiseState::Rejected(reason) = JsPromise::from(p.clone()).state() else { continue };
-            let promise: JsValue = p.upcast().into();
-            match notify.as_callable() {
-                Some(f) => {
-                    if let Err(e) = f.call(&JsValue::undefined(), &[promise, reason], &mut self.ctx) {
-                        self.report(&format!("Uncaught {e}"));
-                    }
-                }
-                None => self.report(&format!("Uncaught (in promise) {}", reason.display())),
-            }
+        let Some(errors) = self.engine.notify_rejections("__oxide_unhandledRejection") else { return };
+        for e in errors {
+            self.report(&format!("Uncaught {e}"));
         }
         // Handlers may have queued more jobs.
-        let _ = self.ctx.run_jobs();
+        let _ = self.engine.run_jobs();
+    }
+
+    /// Evaluates code at global scope and returns its value as JavaScript's `String()` gives
+    /// it, then runs the promise jobs it queued.
+    pub fn eval(&mut self, source: &str) -> Result<String, String> {
+        let out = self.engine.eval_to_string(source)?;
+        self.run_jobs();
+        Ok(out)
     }
 
     /// Evaluates code typed into the DevTools console at global scope and returns its
     /// value as text (`Err`: what it threw). Promise jobs it queued run afterwards.
     pub fn eval_console(&mut self, source: &str) -> Result<String, String> {
-        let out = match self.ctx.eval(Source::from_bytes(source)) {
-            Ok(v) => Ok(v.display().to_string()),
-            Err(e) => Err(format!("Uncaught {e}")),
-        };
+        let out = self.engine.eval_to_display(source).map_err(|e| format!("Uncaught {e}"));
         self.run_jobs();
         out
     }
 
     /// Runs a classic script; errors are reported to the console, never propagated.
     pub fn run_script(&mut self, node: Option<NodeId>, source: &str, name: &str) {
-        let id = node.map_or(JsValue::null(), |n| JsValue::from(n.0 as f64));
+        let id = Value::from(node.map(|n| n.0));
         self.call_global("__oxide_setCurrentScript", &[id]);
         if let Some(n) = node {
             natives::with(|st| st.mark_script_started(n));
@@ -312,31 +252,29 @@ impl Runtime {
         if let Err(e) = self.eval_timed(source, name) {
             self.report(&format!("Uncaught {e} ({name})"));
         }
-        self.call_global("__oxide_setCurrentScript", &[JsValue::null()]);
+        self.call_global("__oxide_setCurrentScript", &[Value::Null]);
         self.run_jobs();
     }
 
     /// Parses, compiles and runs a classic script, logging how long each step took (at
     /// info for scripts slow enough to matter, else debug).
-    fn eval_timed(&mut self, source: &str, name: &str) -> boa_engine::JsResult<JsValue> {
-        let t = std::time::Instant::now();
+    fn eval_timed(&mut self, source: &str, name: &str) -> Result<(), String> {
+        let t = Instant::now();
         // Parsing and compiling a big bundle takes seconds but always ends: the page counts
         // as alive meanwhile. (Running it doesn't: that's where loops are.)
         self.progress.compiling.store(true, Ordering::Relaxed);
-        let compiled = Script::parse(Source::from_bytes(source), None, &mut self.ctx)
-            .map(|script| (script, t.elapsed()))
-            .and_then(|(script, parsed)| script.codeblock(&mut self.ctx).map(|_| (script, parsed)));
+        let compiled = self.engine.compile(source, name);
         self.progress.compiling.store(false, Ordering::Relaxed);
-        let (script, parsed) = compiled?;
+        let script = compiled?;
         let compiled = t.elapsed();
-        let result = script.evaluate(&mut self.ctx);
+        let result = self.engine.run(&script).map(|_| ());
         let total = t.elapsed();
-        let ms = |d: std::time::Duration| (d.as_secs_f64() * 1000.0).round() as u64;
-        let (kb, parse, compile, run) = (source.len() / 1024, ms(parsed), ms(compiled - parsed), ms(total - compiled));
+        let ms = |d: Duration| (d.as_secs_f64() * 1000.0).round() as u64;
+        let (kb, compile, run) = (source.len() / 1024, ms(compiled), ms(total - compiled));
         if total >= SLOW_SCRIPT {
-            tracing::info!(script = name, kb, parse_ms = parse, compile_ms = compile, run_ms = run, "slow script");
+            tracing::info!(script = name, kb, compile_ms = compile, run_ms = run, "slow script");
         } else {
-            tracing::debug!(script = name, kb, parse_ms = parse, compile_ms = compile, run_ms = run, "script");
+            tracing::debug!(script = name, kb, compile_ms = compile, run_ms = run, "script");
         }
         result
     }
@@ -348,7 +286,7 @@ impl Runtime {
 
     /// `"interactive"` fires `DOMContentLoaded`; `"complete"` fires `load`.
     pub fn lifecycle(&mut self, stage: &str) {
-        self.call_global("__oxide_lifecycle", &[JsValue::from(JsString::from(stage))]);
+        self.call_global("__oxide_lifecycle", &[Value::from(stage)]);
     }
 
     /// A full trusted click at `node`: press (with focus), release, then `click` and its
@@ -362,7 +300,7 @@ impl Runtime {
 
     /// Fires an event of `kind` at `node` (no default action).
     pub fn fire(&mut self, node: NodeId, kind: &str) {
-        self.call_global("__oxide_fire", &[JsValue::from(node.0 as f64), JsValue::from(JsString::from(kind))]);
+        self.call_global("__oxide_fire", &[Value::from(node.0), Value::from(kind)]);
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -373,36 +311,30 @@ impl Runtime {
     pub fn run_timers(&mut self, now: Instant) -> usize {
         let due = natives::with(|st| st.take_due(now));
         for id in &due {
-            self.call_global("__oxide_fireTimer", &[JsValue::from(*id as f64)]);
+            self.call_global("__oxide_fireTimer", &[Value::from(*id)]);
         }
         due.len()
     }
 
     pub fn complete_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
-        let s = |v: &str| JsValue::from(JsString::from(v));
         match result {
             Ok(r) => {
-                let flat: Vec<JsValue> = r.headers.iter().flat_map(|(k, v)| [s(k), s(v)]).collect();
-                let headers = boa_engine::object::builtins::JsArray::from_iter(flat, &mut self.ctx);
-                // Bytes cross into the page as a Uint8Array, so binary bodies stay exact.
-                let body: JsValue = match boa_engine::object::builtins::JsUint8Array::from_iter(r.body, &mut self.ctx) {
-                    Ok(a) => a.into(),
-                    Err(_) => JsValue::null(),
-                };
+                let headers = Value::list(r.headers.into_iter().flat_map(|(k, v)| [k, v]));
                 self.call_global(
                     "__oxide_fetchDone",
                     &[
-                        JsValue::from(id as f64),
-                        JsValue::from(true),
-                        JsValue::from(r.status as f64),
-                        s(&r.status_text),
-                        s(&r.url),
-                        body,
-                        headers.into(),
+                        Value::from(id),
+                        Value::from(true),
+                        Value::from(r.status),
+                        Value::from(r.status_text),
+                        Value::from(r.url),
+                        // Bytes cross into the page as a Uint8Array, so binary bodies stay exact.
+                        Value::Bytes(r.body),
+                        headers,
                     ],
                 );
             }
-            Err(e) => self.call_global("__oxide_fetchDone", &[JsValue::from(id as f64), JsValue::from(false), s(&e)]),
+            Err(e) => self.call_global("__oxide_fetchDone", &[Value::from(id), Value::from(false), Value::from(e)]),
         }
     }
 
@@ -429,15 +361,15 @@ impl Runtime {
             natives::with(|st| st.mark_script_started(n));
         }
         match url {
-            Some(u) => self.modules.add_external(node, u, Some(source), true, &mut self.ctx),
-            None => self.modules.add_inline(node, source.as_deref().unwrap_or_default(), true, &mut self.ctx),
+            Some(u) => self.modules.add_external(node, u, Some(source), true, &mut self.engine),
+            None => self.modules.add_inline(node, source.as_deref().unwrap_or_default(), true, &mut self.engine),
         }
         self.drive_modules();
     }
 
     /// The host's answer to a [`HostRequest::LoadModule`].
     pub fn module_loaded(&mut self, url: &str, source: Result<String, String>) {
-        self.modules.arrived(url, source, &mut self.ctx);
+        self.modules.arrived(url, source, &mut self.engine);
         self.drive_modules();
     }
 
@@ -449,8 +381,7 @@ impl Runtime {
     /// A CSS transition or animation event the browser scheduled from a restyle:
     /// `transitionrun`, `transitionstart`, `transitionend`, `animationstart` or `animationend`.
     pub fn motion_event(&mut self, node: NodeId, event: &str, name: &str, elapsed: f32) {
-        let s = |v: &str| JsValue::from(JsString::from(v));
-        self.call_global("__oxide_motion", &[JsValue::from(node.0 as f64), s(event), s(name), JsValue::from(elapsed as f64)]);
+        self.call_global("__oxide_motion", &[Value::from(node.0), Value::from(event), Value::from(name), Value::from(elapsed)]);
     }
 
     /// What this renderer can decode (answers `canPlayType` and `isTypeSupported`).
@@ -461,30 +392,27 @@ impl Runtime {
     /// Delivers a media engine event to the page's media elements and source buffers.
     pub fn media_event(&mut self, e: &oxide_media::engine::Event) {
         let json = media_event_json(e);
-        self.call_global("__oxide_mediaEvent", &[JsValue::from(JsString::from(json.as_str()))]);
+        self.call_global("__oxide_mediaEvent", &[Value::from(json.as_str())]);
     }
 
     /// What became of an image (see [`HostRequest::LoadImage`]): its intrinsic size, or
     /// `None` if it failed. The `<img>`s showing it get `load` or `error`.
     pub fn image_loaded(&mut self, url: &str, size: Option<(f32, f32)>) {
         let (w, h) = size.unwrap_or((0.0, 0.0));
-        self.call_global(
-            "__oxide_imageLoaded",
-            &[JsValue::from(JsString::from(url)), JsValue::from(size.is_some()), JsValue::from(w as f64), JsValue::from(h as f64)],
-        );
+        self.call_global("__oxide_imageLoaded", &[Value::from(url), Value::from(size.is_some()), Value::from(w), Value::from(h)]);
     }
 
     /// The page is shown in an `<iframe>`: `parent` and `top` become other windows.
     pub fn set_framed(&mut self, framed: bool) {
-        self.call_global("__oxide_setFramed", &[JsValue::from(framed)]);
+        self.call_global("__oxide_setFramed", &[Value::from(framed)]);
     }
 
     /// A `postMessage` from another window (see [`MessageTarget`]): `data` is JSON,
     /// `origin` the sender's (as the browser knows it), `source` the `<iframe>` element
     /// it came through (`None`: from the parent or an ancestor).
     pub fn deliver_message(&mut self, data: &str, origin: &str, source: Option<NodeId>) {
-        let src = source.map_or(JsValue::null(), |n| JsValue::from(n.0 as f64));
-        self.call_global("__oxide_message", &[JsValue::from(JsString::from(data)), JsValue::from(JsString::from(origin)), src]);
+        let src = Value::from(source.map(|n| n.0));
+        self.call_global("__oxide_message", &[Value::from(data), Value::from(origin), src]);
     }
 
     /// The origin's `localStorage` items at startup; with `persists`, writes become
@@ -507,40 +435,28 @@ impl Runtime {
             },
             (Some(k), None) => st.local_storage.retain(|(ik, _)| ik != k),
         });
-        let s = |v: Option<String>| v.map_or(JsValue::null(), |v| JsValue::from(JsString::from(v.as_str())));
-        self.call_global("__oxide_storageEvent", &[s(key), s(old), s(new), JsValue::from(JsString::from(url))]);
+        self.call_global("__oxide_storageEvent", &[Value::from(key), Value::from(old), Value::from(new), Value::from(url)]);
     }
 
     /// WebSocket `id` connected: `open`, with the subprotocol and extensions agreed.
     pub fn ws_opened(&mut self, id: u32, protocol: &str, extensions: &str) {
-        let s = |v: &str| JsValue::from(JsString::from(v));
-        self.call_global("__oxide_ws", &[JsValue::from(id), s("open"), s(protocol), s(extensions)]);
+        self.call_global("__oxide_ws", &[Value::from(id), Value::from("open"), Value::from(protocol), Value::from(extensions)]);
     }
 
     /// A message arrived on WebSocket `id`.
     pub fn ws_message(&mut self, id: u32, data: WsData) {
-        let data: JsValue = match data {
-            WsData::Text(t) => JsValue::from(JsString::from(t.as_str())),
-            WsData::Binary(b) => match boa_engine::object::builtins::JsUint8Array::from_iter(b, &mut self.ctx) {
-                Ok(a) => a.into(),
-                Err(_) => return,
-            },
+        let data = match data {
+            WsData::Text(t) => Value::Str(t),
+            WsData::Binary(b) => Value::Bytes(b),
         };
-        self.call_global("__oxide_ws", &[JsValue::from(id), JsValue::from(js_string!("message")), data]);
+        self.call_global("__oxide_ws", &[Value::from(id), Value::from("message"), data]);
     }
 
     /// WebSocket `id` closed (`error`: it failed, or closed uncleanly).
     pub fn ws_closed(&mut self, id: u32, code: u16, reason: &str, clean: bool, error: bool) {
         self.call_global(
             "__oxide_ws",
-            &[
-                JsValue::from(id),
-                JsValue::from(js_string!("close")),
-                JsValue::from(code),
-                JsValue::from(JsString::from(reason)),
-                JsValue::from(clean),
-                JsValue::from(error),
-            ],
+            &[Value::from(id), Value::from("close"), Value::from(code), Value::from(reason), Value::from(clean), Value::from(error)],
         );
     }
 
@@ -562,26 +478,21 @@ impl Runtime {
 
     /// Loads waiting module graphs, then evaluates the roots that are ready.
     fn drive_modules(&mut self) {
-        for done in self.modules.drive(&mut self.ctx) {
+        for done in self.modules.drive(&mut self.engine) {
             let ok = match done.result {
-                Ok(module) => {
-                    let evaluated = module.link(&mut self.ctx).and_then(|()| module.evaluate(&mut self.ctx));
-                    match evaluated {
-                        Ok(p) => {
-                            modules::mark_handled(&p, &mut self.ctx);
-                            self.run_jobs();
-                            if let boa_engine::builtins::promise::PromiseState::Rejected(e) = p.state() {
-                                let msg = format!("Uncaught {}", e.display());
-                                self.report(&msg);
-                            }
-                            true
-                        }
-                        Err(e) => {
+                Ok(module) => match self.engine.evaluate_module(&module) {
+                    Ok(p) => {
+                        self.run_jobs();
+                        if let Some(e) = self.engine.rejection(&p) {
                             self.report(&format!("Uncaught {e}"));
-                            false
                         }
+                        true
                     }
-                }
+                    Err(e) => {
+                        self.report(&format!("Uncaught {e}"));
+                        false
+                    }
+                },
                 Err(e) => {
                     self.report(&e);
                     false
@@ -616,11 +527,11 @@ impl Runtime {
                         self.run_script(Some(node), &source, "inline");
                     }
                     natives::InsertedScript::Module { node, url: Some(url), .. } => {
-                        self.modules.add_external(Some(node), &url, None, false, &mut self.ctx);
+                        self.modules.add_external(Some(node), &url, None, false, &mut self.engine);
                         modules = true;
                     }
                     natives::InsertedScript::Module { node, url: None, source } => {
-                        self.modules.add_inline(Some(node), &source, false, &mut self.ctx);
+                        self.modules.add_inline(Some(node), &source, false, &mut self.engine);
                         modules = true;
                     }
                 }
@@ -686,17 +597,6 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         natives::uninstall();
-    }
-}
-
-impl ScriptEngine for Runtime {
-    type Error = String;
-
-    fn eval(&mut self, source: &str) -> Result<String, String> {
-        let r = self.ctx.eval(Source::from_bytes(source)).map_err(|e| e.to_string())?;
-        let out = r.to_string(&mut self.ctx).map_err(|e| e.to_string())?.to_std_string_escaped();
-        self.run_jobs();
-        Ok(out)
     }
 }
 

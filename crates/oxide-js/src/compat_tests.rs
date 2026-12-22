@@ -3,7 +3,7 @@
 
 use url::Url;
 
-use crate::{LogLevel, Runtime, ScriptEngine};
+use crate::{LogLevel, Runtime};
 
 fn rt(html: &str) -> Runtime {
     Runtime::new(oxide_html::parse(html), Url::parse("https://example.test/dir/page.html").unwrap(), (1024.0, 768.0))

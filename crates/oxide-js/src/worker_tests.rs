@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
-use crate::{LogLevel, Runtime, ScriptEngine, WorkerEvent, WorkerHost};
+use crate::{LogLevel, Runtime, WorkerEvent, WorkerHost};
 
 struct TestHost {
     scripts: HashMap<String, String>,

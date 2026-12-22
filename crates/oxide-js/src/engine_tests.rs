@@ -1,15 +1,11 @@
 //! Spec checks for the interpreter patches in `vendor/boa_engine` (see vendor/README.md):
 //! each fast path must behave exactly like the generic path it skips.
 
-use boa_engine::{Context, Source};
+use crate::engine::{Engine, Options};
 
 fn eval(src: &str) -> String {
-    let mut ctx = Context::default();
-    ctx.runtime_limits_mut().set_stack_size_limit(crate::VALUE_STACK_LIMIT);
-    match ctx.eval(Source::from_bytes(src)) {
-        Ok(v) => v.display().to_string(),
-        Err(e) => format!("threw {e}"),
-    }
+    let mut engine = Engine::new(Options { loader: None, budget: crate::SCRIPT_BUDGET });
+    engine.eval_to_display(src).unwrap_or_else(|e| format!("threw {e}"))
 }
 
 #[test]
