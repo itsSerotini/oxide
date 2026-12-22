@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-19):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Boa is vendored and patched (NEXT_STEPS "Phase 10"). Next: more interpreter work and the GC threshold decision, then the open YouTube gaps.** The limits of Phases 6, 7 and 9 are listed in HANDOFF §6c, §6d, §6f and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-19):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Boa is vendored and patched (NEXT_STEPS "Phase 10"). Next: more interpreter work (parser, lazy compilation), then the open YouTube gaps.** The limits of Phases 6, 7 and 9 are listed in HANDOFF §6c, §6d, §6f and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -227,7 +227,7 @@ Goal: real sites load fast. YouTube should show its content in a few seconds (to
 | Own data property updates write the slot | `mega_set` −9…−28% |
 | (rejected) inline native-call arguments | 7% slower with mimalloc |
 
-Not moved: plain calls, method calls, closures, native calls. YouTube's profile after the patches: GC ~22%, parse ~11%, `apply` re-entering the interpreter, property lookups, iterator results its ES5 code asks for with `.next()`. Next in this route: the GC threshold (user decision), `boa_parser`, lazy compilation, lazy `prototype` objects, then the dispatch loop. The options considered when choosing:
+Not moved: plain calls, method calls, closures, native calls. YouTube's profile after the patches: GC ~22%, parse ~11%, `apply` re-entering the interpreter, property lookups, iterator results its ES5 code asks for with `.next()`. Next in this route (the GC threshold is now 3×): `boa_parser`, lazy compilation, lazy `prototype` objects, then the dispatch loop. The options considered when choosing:
 
 | Option | Gain on YouTube (estimate) | Cost and risk |
 |---|---|---|
@@ -241,7 +241,7 @@ Not moved: plain calls, method calls, closures, native calls. YouTube's profile 
 | # | Symptom | Cause | Status |
 |---|---|---|---|
 | M4 | No way to measure speed changes | — | ✅ `crates/oxide-bench` (criterion, generated fixtures), run once in CI with `-- --test` |
-| 14b | YouTube busy ~18 s after load | Boa's interpreter and GC; the Windows heap took ~27% | partly: mimalloc (heap ~27% → ~10%); profiler `OXIDE_SAMPLE`; four Boa patches (above); GC threshold, parser and lazy compilation next |
+| 14b | YouTube busy ~18 s after load | Boa's interpreter and GC; the Windows heap took ~27% | partly: mimalloc (heap ~27% → ~10%); profiler `OXIDE_SAMPLE`; four Boa patches (above); GC threshold 3× (GC 4.8 → 3.2 s per load); parser and lazy compilation next |
 | — | "Page isn't responding" could appear on a normal page | Pings were answered only between tasks; a multi-second compile, or initial scripts, held them | ✅ inbox thread answers pings when the page made progress, is idle or is compiling |
 | 15 | `Worker is not defined` (reCAPTCHA) | No workers | ✅ dedicated workers; reCAPTCHA's worker starts; the captcha itself is the user's to solve |
 | — | `crypto.getRandomValues` weak | `Math.random()`, 8 bits per element | ✅ OS CSPRNG |

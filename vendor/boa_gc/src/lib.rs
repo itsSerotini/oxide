@@ -67,8 +67,9 @@ impl Default for GcConfig {
             // Start at 1MB, the nursary size for V8 is ~1-8MB and SM can be up to 16MB
             threshold: 1_048_576,
             // Oxide patch: was 70, which collects again once the heap reaches ~1.43x the
-            // live data; big apps then spend a quarter of their time marking.
-            used_space_percentage: 50,
+            // live data; big apps then spend a quarter of their time marking. 33 lets the
+            // heap grow to ~3x the live data between collections (vendor/README.md).
+            used_space_percentage: 33,
         }
     }
 }

@@ -29,14 +29,17 @@ here and reapply the change; otherwise delete this directory and the
 ## `boa_gc` 0.22.0
 
 The crates.io source of `boa_gc` 0.22.0 (license: Unlicense OR MIT) with one change, in
-`src/lib.rs`, marked "Oxide patch": `GcConfig::used_space_percentage` is 50 instead of 70.
+`src/lib.rs`, marked "Oxide patch": `GcConfig::used_space_percentage` is 33 instead of 70.
 
 After each collection the next one is due when the heap reaches live / percentage: at
 70 that's ~1.43× the live data, so a big app re-marks its whole heap every time it
 allocates another 43% of it. YouTube's renderer spent ~27% of its busy time in
 `Collector::collect`. At 50 (2× live) that halved to ~13%, total CPU for a headless
 YouTube load fell from 35.7 s to 28.5 s, and peak memory rose 20 MB (1,149 → 1,169 MB).
-33 (3×) saved nothing more and used ~90 MB more.
+Phase 8 measured 33 (3×) as saving nothing more for ~90 MB more. Phase 10 re-measured
+with per-collection timings (25 full collections per YouTube load, ~500 ms each at the
+end): at 33 the GC took 3.2 s instead of 4.8 s per load, with the peak heap ~365 → ~500 MB
+(shallow GC bytes). The user chose 3× (2026-12-22).
 
 Upstream has no way to configure this ("TODO: Add a configure later" in `GcConfig`).
 To update Boa: if `GcConfig` is configurable, set it from `oxide-js` and delete this
