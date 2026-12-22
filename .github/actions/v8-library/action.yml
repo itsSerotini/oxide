@@ -1,0 +1,32 @@
+# The prebuilt V8 library (about 41 MB) that the `v8` crate's build script downloads. It
+# looks in ~/.cargo/.rusty_v8 first and checks the file against RUSTY_V8_ARCHIVE_SHA256.
+name: V8 library
+description: Fetches the prebuilt V8 library, once per version, into the place the v8 crate looks in.
+runs:
+  using: composite
+  steps:
+    - name: Find the version
+      id: v8
+      shell: bash
+      run: |
+        version=$(sed -n 's/^v8 = "=\(.*\)"$/\1/p' Cargo.toml | tr -d '\r')
+        test -n "$version"
+        case "$RUNNER_OS" in
+          Windows) file=rusty_v8_release_x86_64-pc-windows-msvc.lib.gz ;;
+          Linux) file=librusty_v8_release_x86_64-unknown-linux-gnu.a.gz ;;
+        esac
+        # The name the build script gives a cached file: anything else becomes "_".
+        name=$(printf '%s' "v$version/$file" | sed 's/[^A-Za-z0-9]/_/g')
+        echo "url=https://github.com/denoland/rusty_v8/releases/download/v$version/$file" >> "$GITHUB_OUTPUT"
+        echo "name=$name" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      id: cache
+      with:
+        path: ~/.cargo/.rusty_v8
+        key: v8-library-${{ steps.v8.outputs.name }}
+    - name: Download
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p ~/.cargo/.rusty_v8
+        curl -fL --retry 3 -o ~/.cargo/.rusty_v8/"${{ steps.v8.outputs.name }}" "${{ steps.v8.outputs.url }}"
