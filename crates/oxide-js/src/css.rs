@@ -267,7 +267,7 @@ fn link_sheet(c: &mut Call) -> Result<Value> {
 /// `sheetText(url)` → [base, text] of a loaded sheet, without what it imports.
 fn sheet_text(c: &mut Call) -> Result<Value> {
     let url = c.str(0)?;
-    let part = with(|st| st.sheet_parts(&url)?.last().map(|p| [p.base.clone(), p.text.clone()]));
+    let part = with(|st| st.sheet_parts(&url)?.last().map(|p| [p.base.clone(), p.text.to_string()]));
     Ok(part.map(Value::list).into())
 }
 

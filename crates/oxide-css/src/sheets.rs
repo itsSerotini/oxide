@@ -11,8 +11,7 @@ use oxide_html::{Document, NodeId};
 use url::Url;
 
 use crate::media::{MediaContext, MediaList};
-use crate::parser::{ComponentValue, Rule, Stylesheet, parse_stylesheet, parse_values};
-use crate::tokenizer::Token;
+use crate::parser::{Stylesheet, parse_stylesheet_at, parse_values};
 
 /// Style elements and links one document may have (more are ignored).
 const MAX_SHEETS: usize = 2048;
@@ -22,7 +21,8 @@ const MAX_SHEETS: usize = 2048;
 pub struct SheetPart {
     /// The URL its relative URLs resolve against (after redirects).
     pub base: String,
-    pub text: String,
+    /// Shared with the rules parsed from it.
+    pub text: Arc<str>,
     /// The `@import` conditions that led to it.
     pub media: Vec<String>,
 }
@@ -41,7 +41,7 @@ enum Source {
     Link(Url),
 }
 
-type InlineKey = (String, String);
+type InlineKey = (String, Arc<str>);
 
 #[derive(Debug, Default)]
 pub struct SheetStore {
@@ -144,10 +144,7 @@ impl SheetStore {
             let sheets = parts
                 .iter()
                 .map(|p| {
-                    let mut s = parse_stylesheet(&p.text);
-                    if let Ok(base) = Url::parse(&p.base) {
-                        absolutize(&mut s, &base);
-                    }
+                    let mut s = parse_stylesheet_at(p.text.clone(), Url::parse(&p.base).ok());
                     s.conditions = p.media.iter().map(|m| MediaList::parse(&parse_values(m))).collect();
                     s
                 })
@@ -174,14 +171,10 @@ impl SheetStore {
             match source {
                 Source::Link(u) => link(u, &cond, &mut out),
                 Source::Inline(css) => {
-                    let key = (base.to_string(), css);
+                    let key = (base.to_string(), Arc::from(css));
                     let sheet = match kept.get(&key).cloned().or_else(|| inline.remove(&key)) {
                         Some(s) => s,
-                        None => {
-                            let mut s = parse_stylesheet(&key.1);
-                            absolutize(&mut s, &base);
-                            s
-                        }
+                        None => parse_stylesheet_at(key.1.clone(), Some(base.clone())),
                     };
                     for (u, m) in sheet.imports().filter(|(_, m)| could_match(m, media)) {
                         if let Ok(u) = base.join(u) {
@@ -203,53 +196,6 @@ impl SheetStore {
 /// Whether two sheet lists are the same rules under the same conditions.
 pub fn same_sheets(a: &[Stylesheet], b: &[Stylesheet]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(&a.rules, &b.rules) && a.conditions == b.conditions)
-}
-
-/// Resolves every `url()` in a stylesheet against the sheet's own URL (CSS Values §4.5),
-/// so later lookups don't need to know which sheet a value came from.
-pub fn absolutize(sheet: &mut Stylesheet, base: &Url) {
-    fn values(v: &mut [ComponentValue], base: &Url) {
-        for c in v {
-            match c {
-                ComponentValue::Token(Token::Url(u)) => {
-                    if let Ok(a) = base.join(u) {
-                        *u = a.to_string();
-                    }
-                }
-                ComponentValue::Function { name, args } if name == "url" => {
-                    for a in args.iter_mut() {
-                        if let ComponentValue::Token(Token::String(u)) = a
-                            && let Ok(abs) = base.join(u)
-                        {
-                            *u = abs.to_string();
-                        }
-                    }
-                }
-                ComponentValue::Function { args, .. } => values(args, base),
-                ComponentValue::Block { contents, .. } => values(contents, base),
-                _ => {}
-            }
-        }
-    }
-    fn rules(rs: &mut [Rule], base: &Url) {
-        for r in rs {
-            match r {
-                Rule::Style(s) => {
-                    for d in &mut s.declarations {
-                        values(&mut d.value, base);
-                    }
-                }
-                Rule::Media { rules: inner, .. } => rules(inner, base),
-                Rule::FontFace(decls) => {
-                    for d in decls {
-                        values(&mut d.value, base);
-                    }
-                }
-                Rule::Import { .. } | Rule::Keyframes(_) => {}
-            }
-        }
-    }
-    rules(Arc::<Vec<Rule>>::make_mut(&mut sheet.rules), base);
 }
 
 #[cfg(test)]

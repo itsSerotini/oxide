@@ -49,13 +49,27 @@ pub fn uses_viewport_units(sheets: &[&Stylesheet], doc: &Document) -> bool {
     }
     fn in_rules(rules: &[Rule]) -> bool {
         rules.iter().any(|r| match r {
-            Rule::Style(s) => in_decls(&s.declarations),
+            Rule::Style(s) => mentions_viewport_unit(s.block.text()) && s.block.any(|d| in_values(&d.value)),
             Rule::Media { rules, .. } => in_rules(rules),
             Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => false,
         })
     }
     sheets.iter().any(|s| in_rules(&s.rules))
         || doc.descendants(Document::ROOT).filter_map(|n| doc.element(n)?.attr("style")).any(|s| in_decls(&parse_style_attribute(s)))
+}
+
+/// Whether text could contain a viewport unit: a digit, then the unit's `v` (after an `s`,
+/// `l` or `d`). An escape could spell anything.
+fn mentions_viewport_unit(css: &str) -> bool {
+    let b = css.as_bytes();
+    b.iter().enumerate().any(|(i, c)| match c {
+        b'\\' => true,
+        b'v' | b'V' => {
+            let digit = |back: usize| i.checked_sub(back).is_some_and(|k| b[k].is_ascii_digit());
+            digit(1) || (digit(2) && matches!(b[i - 1] | 0x20, b's' | b'l' | b'd'))
+        }
+        _ => false,
+    })
 }
 
 fn is_viewport_unit(unit: &str) -> bool {
@@ -91,6 +105,9 @@ mod tests {
         assert!(!uses_viewport_units(&[&parse_stylesheet("p{width:50%;margin:1em}")], &plain));
         assert!(uses_viewport_units(&[&parse_stylesheet("@media screen { p{height:calc(100dvh - 2em)} }")], &plain));
         assert!(uses_viewport_units(&[&parse_stylesheet(":root{--w: 5vmin}")], &plain));
+        assert!(uses_viewport_units(&[&parse_stylesheet("p{width:5DVW} b{visibility:hidden}")], &plain));
+        assert!(uses_viewport_units(&[&parse_stylesheet(r"p{width:5\76 w}")], &plain));
+        assert!(!uses_viewport_units(&[&parse_stylesheet("p{background:url(a5vw)}")], &plain));
         let inline = oxide_html::parse("<p style='width: 50vw'>x</p>");
         assert!(uses_viewport_units(&[], &inline));
         assert!(!is_viewport_unit("px") && !is_viewport_unit("deg") && is_viewport_unit("SVH"));

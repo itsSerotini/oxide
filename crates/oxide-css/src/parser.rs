@@ -1,6 +1,8 @@
 //! CSS Syntax Level 3 parsing (§5): component values, rules and declarations.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use url::Url;
 
 use crate::media::MediaList;
 use crate::selector::{self, Selector};
@@ -68,10 +70,82 @@ pub struct Declaration {
     pub important: bool,
 }
 
+/// A sheet's text, with the URL its relative URLs resolve against.
+#[derive(Debug)]
+struct Source {
+    text: Arc<str>,
+    base: Option<Url>,
+}
+
+/// A style rule's declarations: a piece of the sheet's text until something needs them.
+/// Pages bring tens of thousands of rules and use a few hundred; as parsed values, the
+/// unused ones took over 20 times the memory of their text.
+#[derive(Debug, Clone)]
+pub struct Block {
+    source: Arc<Source>,
+    start: u32,
+    end: u32,
+    parsed: OnceLock<Box<[Declaration]>>,
+}
+
+impl Block {
+    /// The text between the braces.
+    pub fn text(&self) -> &str {
+        self.source.text.get(self.start as usize..self.end as usize).unwrap_or("")
+    }
+
+    /// The declarations, parsed the first time they're asked for and then kept.
+    pub fn declarations(&self) -> &[Declaration] {
+        self.parsed.get_or_init(|| self.parse().into())
+    }
+
+    fn parse(&self) -> Vec<Declaration> {
+        let mut out = parse_style_attribute(self.text());
+        if let Some(base) = &self.source.base {
+            out.iter_mut().for_each(|d| absolutize(&mut d.value, base));
+        }
+        out
+    }
+
+    /// Whether `test` holds for any declaration. Doesn't keep what it parses.
+    pub fn any(&self, test: impl FnMut(&Declaration) -> bool) -> bool {
+        match self.parsed.get() {
+            Some(d) => d.iter().any(test),
+            None => self.parse().iter().any(test),
+        }
+    }
+}
+
+/// Resolves every `url()` in a value against the sheet's own URL (CSS Values §4.5), so
+/// later lookups don't need to know which sheet a value came from.
+fn absolutize(v: &mut [ComponentValue], base: &Url) {
+    for c in v {
+        match c {
+            ComponentValue::Token(Token::Url(u)) => {
+                if let Ok(a) = base.join(u) {
+                    *u = a.to_string();
+                }
+            }
+            ComponentValue::Function { name, args } if name == "url" => {
+                for a in args.iter_mut() {
+                    if let ComponentValue::Token(Token::String(u)) = a
+                        && let Ok(abs) = base.join(u)
+                    {
+                        *u = abs.to_string();
+                    }
+                }
+            }
+            ComponentValue::Function { args, .. } => absolutize(args, base),
+            ComponentValue::Block { contents, .. } => absolutize(contents, base),
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StyleRule {
     pub selectors: Vec<Selector>,
-    pub declarations: Vec<Declaration>,
+    pub block: Block,
 }
 
 #[derive(Debug, Clone)]
@@ -132,25 +206,33 @@ impl Stylesheet {
     }
 }
 
-/// Builds the component-value tree from a token stream.
-struct Parser {
-    toks: Vec<Token>,
-    pos: usize,
+/// Builds the component-value tree from the tokens, read as they're needed.
+struct Parser<'a> {
+    tokens: Tokenizer<'a>,
+    /// The next token, if it has been looked at (`Some(None)`: the end).
+    peeked: Option<Option<Token>>,
 }
 
-impl Parser {
-    fn new(src: &str) -> Self {
-        Self { toks: Tokenizer::new(src).collect(), pos: 0 }
+/// How a rule's prelude ended.
+#[derive(PartialEq)]
+enum PreludeEnd {
+    /// At a `{`, which is consumed: the block follows.
+    Block,
+    /// At a `;`, or where the enclosing block or the sheet ends.
+    NoBlock,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { tokens: Tokenizer::new(src), peeked: None }
     }
 
-    fn peek(&self) -> Option<&Token> {
-        self.toks.get(self.pos)
+    fn peek(&mut self) -> Option<&Token> {
+        self.peeked.get_or_insert_with(|| self.tokens.next()).as_ref()
     }
 
     fn next_tok(&mut self) -> Option<Token> {
-        let t = self.toks.get(self.pos).cloned();
-        self.pos += 1;
-        t
+        self.peeked.take().unwrap_or_else(|| self.tokens.next())
     }
 
     fn component(&mut self) -> Option<ComponentValue> {
@@ -168,34 +250,46 @@ impl Parser {
         let mut out = Vec::new();
         while let Some(t) = self.peek() {
             if *t == close {
-                self.pos += 1;
+                self.next_tok();
                 break;
             }
-            if let Some(c) = self.component() {
-                out.push(c);
-            }
+            out.extend(self.component());
         }
         out
     }
 
-    fn rules(&mut self, top_level: bool) -> Vec<Rule> {
+    /// All rules up to the end of the sheet or, inside an at-rule (`!top_level`), up to
+    /// its closing brace.
+    fn rules(&mut self, top_level: bool, source: &Arc<Source>) -> Vec<Rule> {
         let mut rules = Vec::new();
-        while let Some(t) = self.peek().cloned() {
+        while let Some(t) = self.peek() {
             match t {
-                Token::Whitespace | Token::Semicolon => self.pos += 1,
-                Token::Cdo | Token::Cdc if top_level => self.pos += 1,
-                Token::AtKeyword(name) => {
-                    self.pos += 1;
-                    let (prelude, block) = self.prelude_and_block(true);
-                    if let Some(r) = at_rule(&name, &prelude, block) {
-                        rules.extend(r);
+                Token::Whitespace | Token::Semicolon => {
+                    self.next_tok();
+                }
+                Token::Cdo | Token::Cdc if top_level => {
+                    self.next_tok();
+                }
+                Token::CloseCurly if !top_level => {
+                    self.next_tok();
+                    break;
+                }
+                Token::AtKeyword(_) => {
+                    if let Some(Token::AtKeyword(name)) = self.next_tok() {
+                        self.at_rule(&name, top_level, source, &mut rules);
                     }
                 }
                 _ => {
-                    let (prelude, block) = self.prelude_and_block(false);
-                    let Some(block) = block else { continue };
+                    let (prelude, end) = self.prelude(false, top_level);
+                    if end == PreludeEnd::NoBlock {
+                        continue;
+                    }
+                    // Nothing has been looked at past the `{`.
+                    let start = self.tokens.position() as u32;
+                    let end = self.tokens.skip_block() as u32;
                     if let Some(selectors) = selector::parse_list(&prelude) {
-                        rules.push(Rule::Style(StyleRule { selectors, declarations: declarations(&block) }));
+                        let block = Block { source: source.clone(), start, end, parsed: OnceLock::new() };
+                        rules.push(Rule::Style(StyleRule { selectors, block }));
                     }
                 }
             }
@@ -203,72 +297,79 @@ impl Parser {
         rules
     }
 
-    /// Consumes a prelude up to a `{}` block (returned) or, for at-rules, a `;`.
-    fn prelude_and_block(&mut self, at_rule: bool) -> (Vec<ComponentValue>, Option<Vec<ComponentValue>>) {
+    /// Consumes a prelude up to a `{` or, for at-rules, a `;`.
+    fn prelude(&mut self, at_rule: bool, top_level: bool) -> (Vec<ComponentValue>, PreludeEnd) {
         let mut prelude = Vec::new();
         while let Some(t) = self.peek() {
             match t {
                 Token::Semicolon if at_rule => {
-                    self.pos += 1;
-                    return (prelude, None);
+                    self.next_tok();
+                    break;
                 }
                 Token::OpenCurly => {
-                    self.pos += 1;
-                    let block = self.block_contents(Token::CloseCurly);
-                    return (prelude, Some(block));
+                    self.next_tok();
+                    return (prelude, PreludeEnd::Block);
                 }
-                _ => {
-                    if let Some(c) = self.component() {
-                        prelude.push(c);
+                Token::CloseCurly if !top_level => break,
+                _ => prelude.extend(self.component()),
+            }
+        }
+        (prelude, PreludeEnd::NoBlock)
+    }
+
+    /// Parses the at-rule `name`, whose keyword has been consumed.
+    fn at_rule(&mut self, name: &str, top_level: bool, source: &Arc<Source>, out: &mut Vec<Rule>) {
+        let (prelude, end) = self.prelude(true, top_level);
+        let block = end == PreludeEnd::Block;
+        match name {
+            "media" if block => {
+                let rules = self.rules(false, source);
+                out.push(Rule::Media { media: MediaList::parse(&prelude), rules });
+            }
+            // Treated as supported for now; feature queries arrive with the properties.
+            "supports" | "layer" | "container" | "document" | "-moz-document" | "scope" | "starting-style" if block => {
+                out.extend(self.rules(false, source));
+            }
+            "font-face" if block => {
+                let mut decls = declarations(&self.block_contents(Token::CloseCurly));
+                if let Some(base) = &source.base {
+                    decls.iter_mut().for_each(|d| absolutize(&mut d.value, base));
+                }
+                out.push(Rule::FontFace(decls));
+            }
+            _ => {
+                if block {
+                    self.tokens.skip_block();
+                }
+                match name {
+                    "import" => out.extend(import(&prelude)),
+                    "keyframes" | "-webkit-keyframes" if block => {
+                        let name = prelude.iter().find(|c| !c.is_ws()).and_then(|c| match c {
+                            ComponentValue::Token(Token::String(s)) => Some(s.clone()),
+                            c => c.ident().map(str::to_string),
+                        });
+                        out.extend(name.map(Rule::Keyframes));
                     }
+                    // @page, @namespace, @counter-style… are not used yet.
+                    _ => {}
                 }
             }
         }
-        (prelude, None)
     }
 }
 
-fn at_rule(name: &str, prelude: &[ComponentValue], block: Option<Vec<ComponentValue>>) -> Option<Vec<Rule>> {
-    let nested = |block: Vec<ComponentValue>| -> Vec<Rule> {
-        // Re-parse the block's contents as a rule list.
-        let mut css = String::new();
-        block.iter().for_each(|c| c.to_css(&mut css));
-        Parser::new(&css).rules(false)
+fn import(prelude: &[ComponentValue]) -> Option<Rule> {
+    let mut it = prelude.iter().filter(|c| !c.is_ws());
+    let url = match it.next()? {
+        ComponentValue::Token(Token::Url(u) | Token::String(u)) => u.clone(),
+        ComponentValue::Function { name, args } if name == "url" => match args.iter().find(|a| !a.is_ws())? {
+            ComponentValue::Token(Token::String(u)) => u.clone(),
+            _ => return None,
+        },
+        _ => return None,
     };
-    match name {
-        "media" => {
-            let media = MediaList::parse(prelude);
-            Some(vec![Rule::Media { media, rules: nested(block?) }])
-        }
-        // Treated as supported for now; feature queries arrive with the properties.
-        "supports" | "layer" | "container" | "document" | "-moz-document" | "scope" | "starting-style" => {
-            Some(nested(block?).into_iter().collect())
-        }
-        "import" => {
-            let mut it = prelude.iter().filter(|c| !c.is_ws());
-            let url = match it.next()? {
-                ComponentValue::Token(Token::Url(u) | Token::String(u)) => u.clone(),
-                ComponentValue::Function { name, args } if name == "url" => match args.iter().find(|a| !a.is_ws())? {
-                    ComponentValue::Token(Token::String(u)) => u.clone(),
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            let rest: Vec<ComponentValue> = it.cloned().collect();
-            Some(vec![Rule::Import { url, media: MediaList::parse(&rest) }])
-        }
-        "font-face" => Some(vec![Rule::FontFace(declarations(&block?))]),
-        "keyframes" | "-webkit-keyframes" => {
-            block?;
-            let name = prelude.iter().find(|c| !c.is_ws()).and_then(|c| match c {
-                ComponentValue::Token(Token::String(s)) => Some(s.clone()),
-                c => c.ident().map(str::to_string),
-            })?;
-            Some(vec![Rule::Keyframes(name)])
-        }
-        // @keyframes, @page, @namespace, @counter-style… are not used yet.
-        _ => None,
-    }
+    let rest: Vec<ComponentValue> = it.cloned().collect();
+    Some(Rule::Import { url, media: MediaList::parse(&rest) })
 }
 
 /// Parses a declaration list (a style rule's block or a `style` attribute).
@@ -339,7 +440,19 @@ fn declaration(item: &[ComponentValue]) -> Option<Declaration> {
 }
 
 pub fn parse_stylesheet(src: &str) -> Stylesheet {
-    Stylesheet { rules: Arc::new(Parser::new(src).rules(true)), conditions: Vec::new() }
+    parse_stylesheet_at(src.into(), None)
+}
+
+/// Parses a sheet whose relative URLs resolve against `base`. Its rules share `text`.
+pub fn parse_stylesheet_at(text: Arc<str>, base: Option<Url>) -> Stylesheet {
+    // Offsets into the text are 32-bit; the network layer's size limit is far below this.
+    if u32::try_from(text.len()).is_err() {
+        return Stylesheet::default();
+    }
+    let source = Arc::new(Source { text, base });
+    let mut rules = Parser::new(&source.text).rules(true, &source);
+    rules.shrink_to_fit();
+    Stylesheet { rules: Arc::new(rules), conditions: Vec::new() }
 }
 
 /// Parses the contents of a `style="…"` attribute.
@@ -381,10 +494,10 @@ mod tests {
         assert_eq!(s.style_rule_count(), 3);
         let Rule::Style(r) = &s.rules[0] else { panic!() };
         assert_eq!(r.selectors.len(), 2);
-        assert_eq!(r.declarations.len(), 3);
-        assert!(r.declarations[1].important);
-        assert_eq!(to_css(&r.declarations[1].value), "0 auto");
-        assert_eq!(r.declarations[2].name, "--Brand");
+        assert_eq!(r.block.declarations().len(), 3);
+        assert!(r.block.declarations()[1].important);
+        assert_eq!(to_css(&r.block.declarations()[1].value), "0 auto");
+        assert_eq!(r.block.declarations()[2].name, "--Brand");
         assert!(s.imports().any(|(u, _)| u == "x.css"));
     }
 
@@ -393,7 +506,7 @@ mod tests {
         let s = parse_stylesheet("a:unknown-pseudo { color: red } b { color: blue; &:hover { color: x } top: 0 }");
         assert_eq!(s.style_rule_count(), 1);
         let Rule::Style(r) = &s.rules[0] else { panic!() };
-        let names: Vec<_> = r.declarations.iter().map(|d| d.name.as_str()).collect();
+        let names: Vec<_> = r.block.declarations().iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["color", "top"]);
     }
 
@@ -405,7 +518,63 @@ mod tests {
         let Rule::Style(r) = &rules[0] else { panic!("the rule was dropped") };
         assert_eq!(&**r.selectors[0].subject().classes.first().unwrap(), "md:w-1/2");
         assert_eq!(r.selectors[1].subject().id.as_deref(), Some("10"));
-        assert_eq!(r.declarations[0].value, [ComponentValue::Token(Token::String("a\\b\"".into()))]);
+        assert_eq!(r.block.declarations()[0].value, [ComponentValue::Token(Token::String("a\\b\"".into()))]);
+    }
+
+    #[test]
+    fn blocks_end_where_their_tokens_say() {
+        // Braces in strings, comments, escapes and unquoted URLs don't close a rule, and
+        // declarations parsed late are the ones parsed at once would have been.
+        let css = r##"a { content: "}"; b: '\'}'; /* } */ c: url(x}{/*y); d: URL( "}" ); e\}: 1; f: (}) [}] {}; g: h } b { i: #url(}) } c { x: 1e3url(}); y: z }"##;
+        let s = parse_stylesheet(css);
+        assert_eq!(s.style_rule_count(), 3);
+        let block = |i: usize| match &s.rules[i] {
+            Rule::Style(r) => r.block.text().trim(),
+            _ => panic!(),
+        };
+        assert!(block(0).ends_with("g: h"), "{}", block(0));
+        assert_eq!(block(1), "i: #url(})");
+        assert_eq!(block(2), "x: 1e3url(}); y: z");
+        // Skipping a block ends where building its values would.
+        for r in s.rules.iter() {
+            let Rule::Style(r) = r else { panic!() };
+            let whole = format!("{}}}", r.block.text());
+            let mut p = Parser::new(&whole);
+            p.block_contents(Token::CloseCurly);
+            assert_eq!(p.tokens.position(), whole.len(), "{whole}");
+        }
+        // Cut off anywhere, it still parses, and the blocks stay inside the text.
+        for end in (0..css.len()).filter(|&e| css.is_char_boundary(e)) {
+            for r in parse_stylesheet(&css[..end]).rules.iter() {
+                if let Rule::Style(r) = r {
+                    r.block.declarations();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn at_rules_end_with_their_own_brace() {
+        let s = parse_stylesheet(
+            "@media print { a{b:c} @supports (d: e) { f{g:h} } @keyframes k { from { x: y } } junk } @layer z; i{j:k} @page { l: m } n{o:p}",
+        );
+        let Rule::Media { rules, .. } = &s.rules[0] else { panic!() };
+        assert_eq!(rules.len(), 3, "{rules:?}");
+        assert!(matches!(&rules[2], Rule::Keyframes(k) if k == "k"));
+        assert_eq!(s.rules.len(), 3, "{:?}", s.rules);
+    }
+
+    #[test]
+    fn urls_resolve_against_the_sheet() {
+        let s = parse_stylesheet_at(
+            "a { background: url(i.png), image-set(url('j.png') 1x) } @font-face { src: url(f.woff) }".into(),
+            Url::parse("https://a.test/css/s.css").ok(),
+        );
+        let Rule::Style(r) = &s.rules[0] else { panic!() };
+        let css = to_css(&r.block.declarations()[0].value);
+        assert!(css.contains("https://a.test/css/i.png") && css.contains("https://a.test/css/j.png"), "{css}");
+        let Rule::FontFace(d) = &s.rules[1] else { panic!() };
+        assert!(to_css(&d[0].value).contains("https://a.test/css/f.woff"));
     }
 
     #[test]

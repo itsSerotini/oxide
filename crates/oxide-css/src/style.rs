@@ -17,7 +17,7 @@ use oxide_html::{Atom, Document, NodeId};
 use rayon::prelude::*;
 use smallvec::SmallVec;
 
-use crate::parser::{ComponentValue as CV, Declaration, Rule, Stylesheet, parse_style_attribute, parse_stylesheet};
+use crate::parser::{Block, ComponentValue as CV, Declaration, Rule, Stylesheet, parse_style_attribute, parse_stylesheet};
 use crate::selector::{ElementState, PseudoElement, Selector};
 use crate::tokenizer::Token;
 use crate::values::{self, ColorValue, LengthContext, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, keyword, significant};
@@ -1439,7 +1439,7 @@ pub struct StyleContext {
 #[derive(Clone, Copy)]
 struct IndexedRule<'a> {
     selector: &'a Selector,
-    decls: &'a [Declaration],
+    block: &'a Block,
     origin: Origin,
     order: u32,
 }
@@ -1476,7 +1476,7 @@ impl<'a> RuleIndex<'a> {
                         if self.only_state && sel.state_beyond_subject() {
                             self.beyond_subject = true;
                         }
-                        let ir = IndexedRule { selector: sel, decls: &sr.declarations, origin, order: *order };
+                        let ir = IndexedRule { selector: sel, block: &sr.block, origin, order: *order };
                         let subj = sel.subject();
                         let bucket = if let Some(id) = &subj.id {
                             self.by_id.entry(id.clone()).or_default()
@@ -1996,7 +1996,7 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
     // (level, specificity, order, index) → declaration
     let mut decls: SmallVec<[Ranked; 64]> = SmallVec::new();
     for r in &m.rules {
-        for (k, d) in r.decls.iter().enumerate() {
+        for (k, d) in r.block.declarations().iter().enumerate() {
             // Shadow-tree rules reaching a host or slotted element lose to the outer
             // tree's normal rules and win over its important ones (CSS Scoping §3.3).
             let level = match (r.origin, d.important) {

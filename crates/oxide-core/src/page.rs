@@ -288,7 +288,7 @@ pub(crate) fn fetch_sheet(
             results.sort_by_key(|(i, _)| *i);
             out.extend(results.into_iter().flat_map(|(_, parts)| parts.unwrap_or_default()));
         }
-        out.push(SheetPart { base: resp.url.to_string(), text: text.to_string(), media });
+        out.push(SheetPart { base: resp.url.to_string(), text: (&*text).into(), media });
         Some(out)
     })
 }

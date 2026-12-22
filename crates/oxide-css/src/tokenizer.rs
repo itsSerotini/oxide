@@ -123,6 +123,104 @@ impl<'a> Tokenizer<'a> {
         Self { s: src.as_bytes(), src, pos: 0 }
     }
 
+    /// Where the next token starts, in bytes.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Skips the contents of a `{}` block (after its `{`) and its closing brace, without
+    /// building tokens. Returns where the contents end.
+    ///
+    /// Braces only count where the tokenizer would see them as tokens: not in strings,
+    /// comments, escapes or unquoted URLs. A closing bracket only closes its own kind.
+    pub fn skip_block(&mut self) -> usize {
+        let mut open = vec![b'}'];
+        while let Some(c) = self.at(0) {
+            match c {
+                b'/' if self.at(1) == Some(b'*') => self.skip_comment(),
+                b'"' | b'\'' => self.skip_string(c),
+                b'#' | b'@' => {
+                    // A name that no `(` can turn into a function.
+                    self.pos += 1;
+                    if self.at(0).is_some_and(is_name) || self.valid_escape(0) {
+                        self.skip_name();
+                    }
+                }
+                c if is_name(c) || self.valid_escape(0) => {
+                    let name = self.skip_name();
+                    if name && self.at(0) == Some(b'(') {
+                        self.pos += 1;
+                        while self.at(0).is_some_and(is_ws) {
+                            self.pos += 1;
+                        }
+                        if matches!(self.at(0), Some(b'"' | b'\'')) {
+                            open.push(b')');
+                        } else {
+                            self.url();
+                        }
+                    }
+                }
+                b'(' | b'[' | b'{' => {
+                    open.push(match c {
+                        b'(' => b')',
+                        b'[' => b']',
+                        _ => b'}',
+                    });
+                    self.pos += 1;
+                }
+                c => {
+                    let at = self.pos;
+                    self.pos += 1;
+                    if open.last() == Some(&c) {
+                        open.pop();
+                        if open.is_empty() {
+                            return at;
+                        }
+                    }
+                }
+            }
+        }
+        self.pos
+    }
+
+    fn skip_comment(&mut self) {
+        let rest = &self.src[self.pos + 2..];
+        self.pos = rest.find("*/").map_or(self.s.len(), |e| self.pos + 2 + e + 2);
+    }
+
+    fn skip_string(&mut self, quote: u8) {
+        self.pos += 1;
+        while let Some(c) = self.at(0) {
+            match c {
+                b'\n' => return,
+                b'\\' if self.at(1) == Some(b'\n') => self.pos += 2,
+                b'\\' if self.at(1).is_some() => {
+                    self.pos += 1;
+                    self.escape();
+                }
+                _ => {
+                    self.pos += 1;
+                    if c == quote {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Skips a name; whether it is `url`.
+    fn skip_name(&mut self) -> bool {
+        let start = self.pos;
+        while self.at(0).is_some_and(is_name) {
+            self.pos += 1;
+        }
+        if self.valid_escape(0) {
+            self.pos = start;
+            return self.name().eq_ignore_ascii_case("url");
+        }
+        self.s[start..self.pos].eq_ignore_ascii_case(b"url")
+    }
+
     fn at(&self, off: usize) -> Option<u8> {
         self.s.get(self.pos + off).copied()
     }
@@ -331,8 +429,7 @@ impl Iterator for Tokenizer<'_> {
     fn next(&mut self) -> Option<Token> {
         // Comments.
         while self.at(0) == Some(b'/') && self.at(1) == Some(b'*') {
-            let rest = &self.src[self.pos + 2..];
-            self.pos = rest.find("*/").map_or(self.s.len(), |e| self.pos + 2 + e + 2);
+            self.skip_comment();
         }
         let c = self.at(0)?;
         let tok = match c {
