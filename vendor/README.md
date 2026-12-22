@@ -41,3 +41,13 @@ YouTube load fell from 35.7 s to 28.5 s, and peak memory rose 20 MB (1,149 → 1
 Upstream has no way to configure this ("TODO: Add a configure later" in `GcConfig`).
 To update Boa: if `GcConfig` is configurable, set it from `oxide-js` and delete this
 copy; otherwise copy the new source here and reapply the change.
+
+## `boa_engine` 0.22.0
+
+The crates.io source of `boa_engine` 0.22.0 (license: Unlicense OR MIT), vendored in
+Phase 10 to speed up the interpreter: YouTube keeps the page thread busy ~17 s, nearly
+all in Boa (HANDOFF §6g). Each change is marked "Oxide patch" in the source and listed
+here; `crates/oxide-bench` measures them (`cargo bench -p oxide-bench --bench js`).
+
+To update Boa: copy the new crates.io source here, reapply each marked change that
+upstream hasn't made, and re-run the benches and `cargo test --workspace`.

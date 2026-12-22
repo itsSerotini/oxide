@@ -147,3 +147,4 @@ debug = "line-tables-only"
 [patch.crates-io]
 boa_ast = { path = "vendor/boa_ast" }
 boa_gc = { path = "vendor/boa_gc" }
+boa_engine = { path = "vendor/boa_engine" }
