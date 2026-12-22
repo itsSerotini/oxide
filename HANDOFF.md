@@ -1,8 +1,8 @@
-# Oxide — Handoff after Phase 11
+# Oxide — Handoff after Phase 12
 
 > Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **350 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **396 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 35 (+1 ignored) · html 26 · css 41 · layout 43 · gfx 3 · media 24 · core 38 + 18 (page thread) · ui 25 · js 84 · bench 4 · oxide (bin) 9 (renderer processes) |
+| Tests per crate | net 35 (+1 ignored) · html 30 · css 49 · layout 48 · gfx 3 · media 27 · core 38 + 20 (page thread) · ui 25 · js 108 · bench 4 · oxide (bin) 9 (renderer processes) |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -43,7 +43,7 @@ OXIDE_SINGLE_PROCESS=1 OXIDE_SAMPLE=prof.txt …     # sample the page thread (r
 cargo bench -p oxide-bench                        # parse, style, restyle, layout and JavaScript benches on generated fixtures
 ```
 
-**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684` → Phase 10 on branch `claude/phase10-7bb558` (all merged, `main` at `f3e8df3`) → Phase 11 on branch `claude/phase11-5ab637` (not merged yet).
+**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684` → Phase 10 on branch `claude/phase10-7bb558` (all merged, `main` at `f3e8df3`) → Phase 11 on branch `claude/phase11-5ab637` → Phase 12 on branch `claude/phase12-934850` (Phases 11 and 12 not merged into `main` when this was written).
 
 ---
 
@@ -1118,6 +1118,47 @@ No load had a console error, a crash or a "not responding" bar. Repeat it with `
 
 ---
 
+## 6i. Phase 12: real-site compatibility
+
+Survey, fix by the number of sites affected, survey again. The before/after table is in [`NEXT_STEPS.md`](NEXT_STEPS.md) (Phase 12). Every fix has a reduction test, in `crates/oxide-js/src/compat_tests.rs` for Web APIs and beside the code otherwise.
+
+### What broke sites, and what changed
+
+- **`defaultChecked` had no setter** (react.dev, npm, nextjs.org, Twitch, DuckDuckGo: React sets it). `checked` and `selected` are now state apart from the attribute: `oxide-html/src/checked.rs`.
+- **Stylesheets added by scripts were ignored, and there was no CSSOM** (Twitch, BBC, MDN, Mercado Livre).
+  - The document says which sheets it has (`oxide-html/src/sheets.rs`: scripts' rules, constructed and adopted sheets). `SheetStore` (`oxide-css/src/sheets.rs`) turns that into the cascade's list.
+  - The broker re-assembles the list for every DOM snapshot, fetches what is missing and restyles. The renderer has a `SheetStore` too and asks the broker for a sheet's text only when a script needs rules or a computed style.
+  - A sheet from another origin must say it is `text/css`: the renderer gets to read it.
+  - `cssom.js` has the classes; `Resolver` (`oxide-css/src/style/resolve.rs`) computes one element's style for `getComputedStyle`.
+- **`script.innerHTML = code` parsed the code as HTML** (BBC): `innerHTML` now follows the element it's set on.
+- **Page scripts and our wrappers both used `__id`** (Reddit, Mercado Livre). Ours is `__oxideId`.
+- **Percentage heights came to nothing** in boxes sized by `top` and `bottom` and in stretched flex and grid items. Column flexboxes didn't shrink, or grow into `min-height`. Once YouTube could move its player to its real place, the picture was 0 px high because of this. See "Layout" below.
+- **`resize` fired before the new layout existed**, so YouTube kept its video at the old window's size. It now fires with the first layout at the new size, or after 200 ms.
+- **Smaller ones:** `NodeList`, `HTMLCollection`, `DOMTokenList`, `DOMStringMap`, `form.elements.namedItem`, constraint validation, `reportError` and window `error` events, URL setters and live `searchParams`, `signal` in `addEventListener`, `matchMedia` change events, `crypto.subtle.digest`, `blob:` scripts and fetches, legacy text encodings, `<base>` for URLs made by scripts, `data:` stylesheets and fonts, empty `navigator.plugins`. `navigator.serviceWorker` and `mediaDevices` were present but undefined; now they are absent, which is how pages test for them.
+
+### Media
+
+- **The MP4 freeze:** appending a file in pieces split B-frames from the frames they precede in decode order, and the later piece evicted samples of the earlier one. Fixed in `oxide-media/src/buffer.rs`.
+- **A video, sound or picture opened by itself** gets a page with a player (`file_document` in `page.rs`). For video and sound the document request stops at the headers.
+
+### Layout
+
+`Ctx::block_at_height` lays a box out at a height its container chose. When that height is known up front there is one pass. Otherwise an item is laid out again only if `uses_height` says its contents depend on it. Nested containers could multiply such passes, so a document has a budget (`redo_limit`, four times its boxes); past it, items get their height without a second pass.
+
+### Checked by hand, in the release app
+
+- `https://media.w3.org/2010/05/sintel/trailer.mp4` (52 s) played to its end: sound measured every second until second 53, its closing logo on screen at 48 s. It used to stop at about 10 s.
+- YouTube's watch page: picture, and sound to the end of a 45 s run. Layouts ran in only 6 separate seconds of it, so the relayouts ten times a second seen in Phase 11 didn't show up.
+- No other site was clicked through by hand.
+
+### Lessons
+
+- **The survey counts text and errors, not pictures.** Midway, YouTube's video had sound and no picture while the survey looked perfect. Look at the app after layout or style changes.
+- **Don't wrap `page_load` in a short `timeout`:** killing it kills the renderer first, which prints as "crashed" with exit code 0x8f.
+- **`Object.defineProperty` per object is slow** in anything pages create by the thousand (`DOMRect`, computed styles): it cost 0.4 s on YouTube. Use classes and plain fields.
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -1191,15 +1232,15 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 11. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
+Updated after Phase 12. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
 
 ### 8.1 Next steps
 
-Phases 8–11 are done as far as they go (§6e–§6h). What's next, by impact:
-- **Missing DOM features that break real sites** (found in Phase 11's site check, the same on both engines; §6h): a setter for `defaultChecked` (react.dev and DuckDuckGo fail on it), `CSSStyleSheet` constructors and `adoptedStyleSheets` (MDN's menus and search), `reportError`, `DOMTokenList`, `form.elements.namedItem` (Reddit), an iterable `document.fonts`. Each is small and has a site waiting for it.
+Phases 8–12 are done as far as they go (§6e–§6i). What's next, by impact:
+- **What's left of real-site compatibility:** gaps 12-1 to 12-7 in NEXT_STEPS, first YouTube's watch page and same-origin frames. A Web Platform Tests runner would find such gaps without waiting for a site to break.
 - **V8 updates:** about monthly, for security (README, "Updating V8").
 - **YouTube playback past 60 s** no longer stops where it did: on 2026-12-22 both the Boa build and the V8 build played past it, so the change isn't V8's (§6h). The attestation gaps of §6f and §6g are still there and Google may enforce them again; don't work around them.
-- **Plain MP4 files freeze after about 10 s** (both engines; §6h): the next media fix to make, since it affects any site with an ordinary `<video src>`. Progressive WebM isn't supported either.
+- **Progressive WebM** isn't supported ("unsupported media format").
 - **YouTube paint:** watch-page control bar (lays out in isolation, no box in the live page), duplicate results byline (binding order), search box end and mic button (gap 18), doubled duration badges.
 - **Milestone 4:** incremental restyle and a Bloom filter for descendant selectors (`style/large` takes ~1 s for 12k elements × 3k rules in the benches), compositor damage tracking and retained layers.
 - **Workers:** fetch/XHR, IndexedDB and WebSockets inside workers, module and shared workers, detaching transferred ArrayBuffers (V8 has `ArrayBuffer.prototype.transfer`; `messaging.js` still copies).

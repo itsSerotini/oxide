@@ -218,6 +218,7 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phase 7 — Platform and input:** ES modules, iframes with their own renderers, custom elements and Shadow DOM, multi-line text areas, caret placement, text selection, clipboard, a `<select>` popup, keyboard scrolling, inline focus rings, IME, WebSockets, persistent `localStorage`, byte-exact `fetch` bodies and canvas 2D.
 - [x] **Phases 8–10 — Real sites, video and speed:** Google and YouTube, H.264/AAC playback with Media Source Extensions, dedicated Web Workers, benchmarks.
 - [x] **Phase 11 — V8:** replaces the Boa engine; YouTube's results show in about a quarter of the time.
+- [x] **Phase 12 — Real sites:** styles added by scripts, the CSSOM and many smaller Web APIs; plain MP4 files play to the end, and video, sound and picture files open by themselves.
 
 Next is **Milestone 4: performance** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)): incremental restyle, faster large stylesheets, a compositor with damage tracking, and benchmarks.
 
@@ -227,7 +228,7 @@ A non-exhaustive list; [`HANDOFF.md`](HANDOFF.md) documents the current state in
 
 - **CSS:** no transitions, animations, rotated or skewed transforms, inset shadows or multiple background layers; Grid has no named lines or `dense` packing; `lab()`/`oklch()`/`color-mix()` are not supported.
 - **Layout:** no inline SVG; scroll containers scroll vertically only; iframe content paints above anything that overlaps the iframe in its parent.
-- **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; `offsetParent` is always the body; no `document.write`, customized built-in elements, `adoptedStyleSheets` or WebGL; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
+- **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; `offsetParent` is always the body; no `document.write`, customized built-in elements or WebGL; scripts can't reach into frames, not even their own site's; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
 - **Input:** no double-click word selection or `window.getSelection()`; no `<select multiple>` list box; textarea Up/Down follow the text's own lines, not the wrapped ones.
 - **Network:** no HTTP/3 and no content blocking; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** see [Platform status](#prerequisites) above.

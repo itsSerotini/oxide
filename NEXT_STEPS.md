@@ -279,14 +279,68 @@ Goal: YouTube in a few seconds, with nothing else getting worse. Done on branch 
 
 | # | Gap | Notes |
 |---|---|---|
-| 11-1 | Plain MP4 files freeze after ~10 s | Existed before V8. `media.w3.org/2010/05/sintel/trailer.mp4`: `readyState` falls to 2, nothing more is buffered. YouTube (MSE) isn't affected |
-| 11-2 | Missing DOM features that break real sites | `defaultChecked` setter (react.dev, DuckDuckGo), `CSSStyleSheet` constructor and `adoptedStyleSheets` (MDN), `form.elements.namedItem` (Reddit), `reportError`, `DOMTokenList`, iterable `document.fonts` |
+| 11-1 | ✅ (Phase 12) Plain MP4 files freeze after ~10 s | Existed before V8. `media.w3.org/2010/05/sintel/trailer.mp4`: `readyState` falls to 2, nothing more is buffered. YouTube (MSE) isn't affected |
+| 11-2 | ✅ (Phase 12) Missing DOM features that break real sites | `defaultChecked` setter (react.dev, DuckDuckGo), `CSSStyleSheet` constructor and `adoptedStyleSheets` (MDN), `form.elements.namedItem` (Reddit), `reportError`, `DOMTokenList`, iterable `document.fonts` |
 | 11-3 | Monthly V8 updates | For security. By hand today (README, "Updating V8"); a scheduled CI job could open the update |
 | 11-4 | The sandbox doesn't cut off the network or reading the user's files | Known since Phase 5; matters more now that pages run through a JIT |
 | 11-5 | Transferred `ArrayBuffer`s are copied, not detached | V8 has `ArrayBuffer.prototype.transfer` |
 | 11-6 | Progressive WebM | "unsupported media format" |
 
 Not touched, and not changed by V8: the watch page's control bar, the duplicate byline, animated values, incremental restyle.
+
+## Phase 12 — Real-site compatibility
+
+Goal: popular sites load and work. 24 pages were surveyed with one release build before the work and one after it (2026-12-22, `oxide --dump <url> --js`), and what broke most of them was fixed first. Done on branch `claude/phase12-934850`; HANDOFF §6i has the causes, the design and the checks.
+
+| Site | Before | After |
+|---|---|---|
+| react.dev | "client-side exception" page | loads, no errors |
+| nextjs.org/docs | "couldn't load" page | loads, no errors |
+| npmjs.com package page | blank | loads, no errors |
+| reddit.com/r/rust | blank | posts show; one error from its video player, Google sign-in refused |
+| x.com | blank | login page shows; Google sign-in refused |
+| twitch.tv | error page | channel list shows, no errors |
+| imdb.com title page | content, then replaced by an exception | loads, no errors |
+| bbc.com/news | content, but its app had crashed | loads, no errors |
+| developer.mozilla.org | content; menus and search broken | loads, no errors |
+| instagram.com | partial login page | login page, no errors |
+| github.com repository | loads, 5 errors | loads, no errors |
+| theguardian.com | loads in 29 s, two modules failed | loads, no errors |
+| g1.globo.com | loads, 4 kinds of error | loads; errors left are an ad script's and its own server's (no CORS headers on a 404) |
+| open.spotify.com | loads, not signed in | the same; a React hydration error |
+| youtube.com results | loads | loads |
+| youtube.com watch page | plays; player stuck in the page's placeholder | plays in its real place |
+| linkedin.com | loads | loads; one of the two versions it serves can't be scrolled (12-3) |
+| Wikipedia, Hacker News, Google home | load | load |
+| mercadolivre.com.br | asks for an account check | the same, script error gone |
+| duckduckgo.com results | script error on its bot check | bot check shows: **blocked** |
+| stackoverflow.com | Cloudflare check: **blocked** | the same |
+| amazon.com search | HTTP 503: **blocked** | the same |
+
+"Loads" means the main content is there and no script failed. It doesn't mean every control was tried or that the page looks as in Chrome. Bot checks were left alone.
+
+| YouTube results, median of 5, alternating | Phase 11 | Phase 12 |
+|---|---|---|
+| First result shown | 2.32 s | 2.39 s |
+| All 20 results shown | 3.2 s (4 runs; one never got there) | 3.38 s |
+| Page thread CPU | 2.00 s | 2.27 s |
+| Renderer's peak memory | 303 MB | 435 MB |
+
+Both builds are slower than Phase 11's own figures (2.03 s and 2.86 s) by about the same amount: the page or the network changed, not the engine. The extra memory is mostly not explained yet; a second copy of the page's 4 MB of CSS, which `getComputedStyle` needs in the renderer, is the likely part (12-4).
+
+**Open, in the order worth doing:**
+
+| # | Gap | Notes |
+|---|---|---|
+| 12-1 | YouTube's watch page still looks wrong in places | A grey box beside Subscribe, no title, a stretched "verified" badge, a missing control bar. Which layout the page ends in varies from load to load |
+| 12-2 | Scripts can't reach into same-origin and `about:blank` frames | `contentWindow` only has `postMessage`. Ads need it (globo's error), and so do some editors and payment forms |
+| 12-3 | One version of LinkedIn's front page can't be scrolled | Its shell has `overflow: clip` and Oxide gives it the height of the window. Not from this phase's layout changes; the cause isn't known |
+| 12-4 | Memory: +130 MB on YouTube | Measure first, then share or drop the renderer's copy of the rules |
+| 12-5 | Progressive WebM | "unsupported media format" (was 11-6) |
+| 12-6 | API stubs that do nothing | `element.animate()`, the clipboard, `insertRule` keeps selectors Oxide doesn't know, a select's `selectedIndex = -1` isn't drawn |
+| 12-7 | Google's sign-in script | `accounts.google.com/gsi/client` answers 403 to Oxide's user agent and 200 to Chrome's. Their choice, not a bug; Oxide keeps saying what it is |
+
+Next to these, and separate pieces of work: a Web Platform Tests runner (the reductions in `compat_tests.rs` show how much small gaps cost), 11-3, 11-4 and 11-5 above, and incremental restyle.
 
 ## Milestone 4 — Performance (interleave with 2–3)
 
