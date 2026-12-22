@@ -74,3 +74,9 @@ Patches (each marked "Oxide patch" in the source):
    eight-way type check per element. Mapped `arguments`, holes, accessors, array-likes,
    typed arrays and proxies keep the generic path. Small gain (~5% on 2-argument `apply`
    calls; more with long lists): most of `apply`'s cost is re-entering the interpreter.
+4. **Property updates write the slot** (`object/internal_methods/mod.rs`, `ordinary_set`):
+   when an ordinary object (ordinary `[[GetOwnProperty]]` and `[[DefineOwnProperty]]`)
+   updates its own writable data property with a non-index key, the value goes straight
+   into the slot the first lookup found, as the inline cache would write it, instead of a
+   second and third lookup and a descriptor validation. Measured: a megamorphic
+   `o.v = x` site 82.5 → 59.3 ms (−28%).

@@ -133,3 +133,50 @@ fn apply_fast_path_matches_the_spec() {
         assert_eq!(eval(src), want, "{src}");
     }
 }
+
+#[test]
+fn property_set_fast_path_matches_the_spec() {
+    // Many object shapes at one site make its inline cache megamorphic, so every set goes
+    // through ordinary_set (where the fast path is).
+    let mega = "const objs = []; for (let i = 0; i < 20; i++) { const o = {}; o['k' + i] = i; o.v = 0; objs.push(o); } \
+                function setV(o, x) { o.v = x; return o.v; }";
+    let cases = [
+        (format!("{mega} let s = 0; for (let r = 0; r < 3; r++) for (const o of objs) s += setV(o, r); s"), "60"),
+        // Non-writable and frozen: the write is ignored (sloppy) or throws (strict).
+        (format!("{mega} const o = objs[3]; Object.defineProperty(o, 'v', {{ writable: false }}); setV(o, 9)"), "0"),
+        (
+            format!(
+                "{mega} 'use strict'; const o = Object.freeze(objs[4]); try {{ (function () {{ 'use strict'; o.v = 1; }})(); 'no' }} catch (e) {{ e.name }}"
+            ),
+            "\"TypeError\"",
+        ),
+        // Sealed objects can still update existing properties.
+        (format!("{mega} const o = Object.seal(objs[5]); setV(o, 7)"), "7"),
+        // An own accessor runs its setter.
+        (
+            format!(
+                "{mega} const o = objs[6]; let got; Object.defineProperty(o, 'v', {{ set(x) {{ got = x; }}, get() {{ return 'g'; }} }}); setV(o, 5) + got"
+            ),
+            "\"g5\"",
+        ),
+        // Reflect.set with another receiver defines on the receiver, not the target.
+        ("const t = { v: 1 }; const r = {}; Reflect.set(t, 'v', 2, r); t.v + ':' + r.v".to_string(), "\"1:2\""),
+        // A setter on the prototype; a data property on the prototype is shadowed, not written.
+        (
+            "const p = { set v(x) { this.w = x * 2; } }; const o = Object.create(p); o.v = 3; o.w + ':' + Object.hasOwn(o, 'v')"
+                .to_string(),
+            "\"6:false\"",
+        ),
+        ("const p = { v: 1 }; const o = Object.create(p); o.v = 2; p.v + ':' + o.v".to_string(), "\"1:2\""),
+        // Arrays, their length and indices; globals; symbols; class fields.
+        ("const a = [1, 2, 3]; a.length = 1; a.extra = 'x'; a.extra = 'y'; a.length + a.extra".to_string(), "\"1y\""),
+        ("var gv = 1; gv = 2; globalThis.gv = 3; gv".to_string(), "3"),
+        ("const s = Symbol(); const o = { [s]: 1 }; o[s] = 2; o[s]".to_string(), "2"),
+        ("class C { f = 1; bump() { this.f = this.f + 1; return this.f; } } const c = new C(); c.bump(); c.bump()".to_string(), "3"),
+        // Mapped arguments still alias their parameter.
+        ("function f(a) { arguments[0] = 'x'; return a; } f(1)".to_string(), "\"x\""),
+    ];
+    for (src, want) in cases {
+        assert_eq!(eval(&src), want, "{src}");
+    }
+}

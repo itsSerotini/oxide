@@ -874,6 +874,23 @@ pub(crate) fn ordinary_set(
             .attributes
             .set(SlotAttributes::NOT_CACHEABLE, !obj_is_receiver);
 
+        // Oxide patch: updating an existing own writable data property of an ordinary object
+        // looked the key up twice more ([[DefineOwnProperty]] calls [[GetOwnProperty]], then
+        // inserts) and validated a descriptor. With ordinary [[GetOwnProperty]] and
+        // [[DefineOwnProperty]] the result is just the new value in the slot the lookup above
+        // found (`context.slot()`, as the inline cache would write it). Indexed keys and exotic
+        // objects (arrays, arguments, typed arrays…) keep the generic path.
+        if has_own_desc && obj_is_receiver && !matches!(key, PropertyKey::Index(_)) {
+            let vtable = obj.vtable();
+            if std::ptr::fn_addr_eq(vtable.__get_own_property__, ORDINARY_INTERNAL_METHODS.__get_own_property__)
+                && std::ptr::fn_addr_eq(vtable.__define_own_property__, ORDINARY_INTERNAL_METHODS.__define_own_property__)
+            {
+                let index = context.slot().index as usize;
+                obj.borrow_mut().properties_mut().storage[index] = value;
+                return Ok(true);
+            }
+        }
+
         // OPTIMIZATION: If obj and receiver are the same, there's no need to call [[GetOwnProperty]](P)
         //              again because it was already performed above.
         let existing_descriptor = if has_own_desc && obj_is_receiver {

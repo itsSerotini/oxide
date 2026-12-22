@@ -65,6 +65,18 @@ for (const x of arr) {
 sum;
 "#;
 
+const MEGA_SET_JS: &str = r#"
+"use strict";
+const objs = [];
+for (let i = 0; i < 16; i++) { const o = {}; o["k" + i] = i; o.v = 0; o.w = 1; objs.push(o); }
+function bump(o, x) { o.v = x; o.w = o.v + 1; return o.w; }
+let sum = 0;
+for (let i = 0; i < 100000; i++) {
+    sum += bump(objs[i & 15], i & 7);
+}
+sum;
+"#;
+
 const CLOSURES_JS: &str = r#"
 "use strict";
 function makeAdder(base) {
@@ -147,6 +159,7 @@ fn bench_js_calls(c: &mut Criterion) {
         ("method_prop", METHOD_PROP_JS),
         ("for_of_array", FOR_OF_ARRAY_JS),
         ("closures", CLOSURES_JS),
+        ("mega_set", MEGA_SET_JS),
     ];
 
     let mut group = c.benchmark_group("js_calls");
