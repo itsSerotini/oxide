@@ -955,6 +955,10 @@ fn computed_style_is_the_cascade() {
             ("getComputedStyle(d, '::before').content", "\"q\""),
             ("d.classList.add('off'); cs.display", "none"),
             ("cs.length > 80 && [...cs].includes('display') && 'color' in cs", "true"),
+            (
+                "d.style.webkitLineClamp = 2; [cs.webkitLineClamp, cs.WebkitLineClamp, d.getAttribute('style')].join('|')",
+                "2|2|-webkit-line-clamp: 2;",
+            ),
             ("try { cs.color = 'red' } catch (e) { e.name }", "NoModificationAllowedError"),
             ("getComputedStyle(document.createElement('p')).display === ''", "true"),
         ],

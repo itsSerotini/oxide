@@ -468,6 +468,8 @@
   }
 
   const kebab = (p) => (p === 'cssFloat' ? 'float' : String(p).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()));
+  // The style property a script's name stands for: `webkitLineClamp` is `-webkit-line-clamp`.
+  const cssName = (p) => kebab(p).replace(/^webkit-/, '-webkit-');
   const camel = (p) => p.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
   // Splits declarations at the semicolons outside strings, parentheses and comments.
@@ -528,15 +530,15 @@
     get(t, prop, self) {
       if (typeof prop !== 'string' || prop in t) return Reflect.get(t, prop, t);
       if (/^\d+$/.test(prop)) return t.item(Number(prop)) || undefined;
-      return t.getPropertyValue(kebab(prop));
+      return t.getPropertyValue(cssName(prop));
     },
     set(t, prop, v) {
       if (prop === 'cssText') { t.cssText = v; return true; }
       if (typeof prop !== 'string' || prop in t) { Reflect.set(t, prop, v, t); return true; }
-      t.setProperty(kebab(prop), v);
+      t.setProperty(cssName(prop), v);
       return true;
     },
-    has(t, prop) { return prop in t || (typeof prop === 'string' && (cssProperties.has(kebab(prop)) || cssProperties.has(kebab(prop).replace(/^-?(webkit|moz|ms)-/, '')))); },
+    has(t, prop) { return prop in t || (typeof prop === 'string' && (cssProperties.has(cssName(prop)) || cssProperties.has(kebab(prop).replace(/^-?(webkit|moz|ms)-/, '')))); },
   };
   // `read` gives the declarations' text, `write` replaces it (none: read-only).
   function declaration(read, write, rule) {
