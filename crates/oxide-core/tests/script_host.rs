@@ -598,3 +598,35 @@ fn css_transition_and_animation_events_fire_after_restyles() {
          transitionend:opacity:0.04:box:true animationend:pop:0.06:box:true"
     );
 }
+
+/// Styles scripts add count (they used to be ignored): `<style>` text, `insertRule`,
+/// adopted sheets and stylesheet links, whose `load` event fires.
+#[test]
+fn stylesheets_added_by_scripts_restyle_the_page() {
+    let (mut loader, _tab, _page) = load(
+        "<p id=a>a</p><p id=b>b</p><p id=c>c</p><p id=d>d</p>
+         <script>
+           const s = document.createElement('style');
+           s.textContent = '#a { color: rgb(1, 0, 0) }';
+           document.head.append(s);
+           s.sheet.insertRule('#b { color: rgb(2, 0, 0) }');
+           const sheet = new CSSStyleSheet();
+           sheet.replaceSync('#c { color: rgb(3, 0, 0) }');
+           document.adoptedStyleSheets.push(sheet);
+           const l = document.createElement('link');
+           l.rel = 'stylesheet';
+           l.href = 'data:text/css,%23d%7Bcolor%3Argb(4%2C0%2C0)%7D';
+           l.onload = () => { document.title = 'loaded ' + getComputedStyle(document.getElementById('d')).color; };
+           document.head.append(l);
+         </script>",
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = updated(&mut loader);
+        let reds = ["a", "b", "c", "d"].map(|id| snap.styles.get(by_id(&snap.document, id)).unwrap().color.r);
+        if reds == [1, 2, 3, 4] && snap.title.as_deref() == Some("loaded rgb(4, 0, 0)") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{reds:?} {:?}", snap.title);
+    }
+}

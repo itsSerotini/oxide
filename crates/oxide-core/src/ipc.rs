@@ -84,6 +84,11 @@ pub enum HostMsg {
         url: String,
         size: Option<(f32, f32)>,
     },
+    /// What became of a stylesheet a `<link>` wants (the answer to [`FromPage::LoadSheet`]).
+    SheetLoaded {
+        url: String,
+        ok: bool,
+    },
     /// Liveness probe from the broker's watchdog. The page loop answers with
     /// [`FromPage::Pong`] between tasks, so a script stuck in a loop never answers.
     Ping(u64),
@@ -160,6 +165,8 @@ pub enum ToPage {
     Module(Url, Result<String, String>),
     /// The answer to [`FromPage::LoadScriptSync`] with the same id.
     Script(u64, Result<String, String>),
+    /// The answer to [`FromPage::GetSheetSync`]: the sheet's files, if it has loaded.
+    Sheet(String, Option<Arc<Vec<oxide_css::sheets::SheetPart>>>),
 }
 
 /// A script's `fetch()`, as the browser's network side needs it.
@@ -223,6 +230,11 @@ pub enum FromPage {
     },
     /// An `<img>` shows this URL: fetch it and answer with [`HostMsg::ImageLoaded`].
     LoadImage(String),
+    /// A `<link>` wants this stylesheet: fetch it and answer with [`HostMsg::SheetLoaded`].
+    LoadSheet(String),
+    /// The text of a stylesheet that has loaded, for `getComputedStyle` and `cssRules`:
+    /// the renderer blocks until [`ToPage::Sheet`].
+    GetSheetSync(String),
     /// `document.cookie` read: the browser answers with [`ToPage::Cookie`].
     GetCookie(Url),
     SetCookie(Url, String),

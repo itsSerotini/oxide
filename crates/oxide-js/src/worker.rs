@@ -28,6 +28,7 @@ use crate::LogLevel;
 use crate::engine::{Call, Engine, Native, Options, Result, Stopper, Value};
 
 pub(crate) const MESSAGING: &str = include_str!("messaging.js");
+pub(crate) const SHARED: &str = include_str!("shared.js");
 const WORKER_PRELUDE: &str = include_str!("worker.js");
 
 /// Workers one page may have alive at once.
@@ -302,8 +303,9 @@ fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, tx: Sender<ToWorker>,
         None => return,
     }
     register(&mut engine);
-    if let Err(e) =
-        [(MESSAGING, "messaging.js"), (WORKER_PRELUDE, "worker.js")].into_iter().try_for_each(|(src, name)| eval(&mut engine, src, name))
+    if let Err(e) = [(SHARED, "shared.js"), (MESSAGING, "messaging.js"), (WORKER_PRELUDE, "worker.js")]
+        .into_iter()
+        .try_for_each(|(src, name)| eval(&mut engine, src, name))
     {
         // A broken worker prelude is a bug in Oxide, not in the page.
         hub.host.log(LogLevel::Error, format!("worker setup failed: {e}"));
@@ -555,11 +557,10 @@ fn register(engine: &mut Engine) {
         ("portSend", port_send, 3),
         ("newPortId", new_port_id, 0),
         ("importScript", import_script, 1),
-        ("urlParts", crate::natives::url_parts, 2),
         ("randomBytes", crate::natives::random_bytes, 1),
         ("close", close, 0),
         ("uncaught", uncaught, 2),
         ("info", info, 0),
     ];
-    engine.register("__oxide", table);
+    engine.register("__oxide", &[table, crate::text::NATIVES].concat());
 }

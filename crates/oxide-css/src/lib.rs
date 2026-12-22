@@ -8,6 +8,7 @@
 //! - [`style`]: the cascade — rule bucketing, parallel selector matching (rayon),
 //!   origin/importance ordering, inheritance, custom properties, computed values.
 
+pub mod cssom;
 pub mod dependence;
 pub mod grid;
 pub mod media;
@@ -15,6 +16,8 @@ pub mod motion;
 pub mod paint;
 pub mod parser;
 pub mod selector;
+pub mod serialize;
+pub mod sheets;
 pub mod style;
 pub mod tokenizer;
 pub mod values;

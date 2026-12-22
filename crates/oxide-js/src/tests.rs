@@ -63,7 +63,7 @@ fn inner_html_style_and_dataset() {
          d.dataset.fooBar = 'baz';",
         "t",
     );
-    assert_eq!(body_html(&r), r#"<div id="d" style="background-color: red" data-foo-bar="baz"><p>a</p><p>b</p></div>"#);
+    assert_eq!(body_html(&r), r#"<div id="d" style="background-color: red;" data-foo-bar="baz"><p>a</p><p>b</p></div>"#);
     assert_eq!(r.eval("d.children.length + ':' + d.style.backgroundColor + ':' + d.dataset.fooBar").unwrap(), "2:red:baz");
 }
 

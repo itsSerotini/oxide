@@ -218,6 +218,33 @@ impl Engine {
         self.attempt(|scope| Local::new(scope, script).run(scope).map(|_| ()))
     }
 
+    /// Runs a script of the page. If it throws, `handler(error, file, line, column)` hears
+    /// of it first; when that returns true, the error has been dealt with.
+    pub fn run_reporting(&mut self, script: &Script, handler: &str) -> Result<(), String> {
+        self.attempt(|scope| {
+            v8::tc_scope!(let tc, scope);
+            if Local::new(tc, script).run(tc).is_some() {
+                return Some(());
+            }
+            if tc.has_terminated() || tc.is_execution_terminating() {
+                return None;
+            }
+            let (e, at) = (tc.exception(), tc.message());
+            if let (Some(e), Some(at), Some(f)) = (e, at, global_function(tc, handler)) {
+                let file = at.get_script_resource_name(tc).unwrap_or_else(|| v8::undefined(tc).into());
+                let line = v8::Number::new(tc, at.get_line_number(tc).unwrap_or(0) as f64);
+                let column = v8::Number::new(tc, at.get_start_column() as f64 + 1.0);
+                let this = v8::undefined(tc).into();
+                v8::tc_scope!(let inner, &mut *tc);
+                if f.call(inner, this, &[e, file, line.into(), column.into()]).is_some_and(|r| r.is_true()) {
+                    return Some(());
+                }
+            }
+            tc.rethrow();
+            None
+        })
+    }
+
     /// Runs `src` and returns its value as `String()` gives it.
     pub fn eval_to_string(&mut self, src: &str) -> Result<String, String> {
         self.attempt(|scope| {

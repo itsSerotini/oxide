@@ -233,7 +233,7 @@ impl<'a> Builder<'a> {
             "input" => {
                 let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
                 match ty.as_str() {
-                    "checkbox" | "radio" => Replaced::Check { checked: e.attr("checked").is_some(), radio: ty == "radio" },
+                    "checkbox" | "radio" => Replaced::Check { checked: self.doc.is_checked(n), radio: ty == "radio" },
                     "submit" | "button" | "reset" => Replaced::Control {
                         text: e.attr("value").unwrap_or(if ty == "reset" { "Reset" } else { "Submit" }).to_string(),
                         placeholder: false,
@@ -255,11 +255,11 @@ impl<'a> Builder<'a> {
             }
             "select" => {
                 // The selected option (or the first), with a marker that it opens.
-                let options: Vec<NodeId> =
-                    self.doc.descendants(n).filter(|&c| self.doc.element(c).is_some_and(|o| &*o.name == "option")).collect();
-                let shown =
-                    options.iter().find(|&&o| self.doc.element(o).is_some_and(|e| e.attr("selected").is_some())).or(options.first());
-                let label = shown.map(|&o| self.doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                let label = self
+                    .doc
+                    .shown_option(n)
+                    .map(|o| self.doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" "))
+                    .unwrap_or_default();
                 Replaced::Control { text: format!("{label}  \u{25BE}"), placeholder: false, width: 0.0, rows: 0 }
             }
             _ => return None,

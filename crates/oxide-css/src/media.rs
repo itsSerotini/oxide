@@ -41,6 +41,12 @@ impl MediaList {
         Self { queries }
     }
 
+    /// The list as CSS text.
+    pub fn to_css(&self) -> String {
+        let query = |q: &Vec<CV>| q.iter().map(|c| crate::parser::to_css(std::slice::from_ref(c))).collect::<Vec<_>>().join(" ");
+        self.queries.iter().map(query).collect::<Vec<_>>().join(", ")
+    }
+
     /// An empty list matches everything.
     pub fn matches(&self, ctx: &MediaContext) -> bool {
         self.queries.is_empty() || self.queries.iter().any(|q| query(q, ctx))

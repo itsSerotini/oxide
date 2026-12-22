@@ -1,5 +1,7 @@
 //! CSS Syntax Level 3 parsing (§5): component values, rules and declarations.
 
+use std::sync::Arc;
+
 use crate::media::MediaList;
 use crate::selector::{self, Selector};
 use crate::tokenizer::{Token, Tokenizer};
@@ -93,7 +95,8 @@ pub enum Rule {
 
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
-    pub rules: Vec<Rule>,
+    /// Shared: a page keeps many copies of a sheet, one per snapshot that uses it.
+    pub rules: Arc<Vec<Rule>>,
     /// Media conditions the whole sheet applies under (a `<link media>` or `<style media>`,
     /// and the `@import` lists that led to it). All must match.
     pub conditions: Vec<MediaList>,
@@ -336,7 +339,7 @@ fn declaration(item: &[ComponentValue]) -> Option<Declaration> {
 }
 
 pub fn parse_stylesheet(src: &str) -> Stylesheet {
-    Stylesheet { rules: Parser::new(src).rules(true), conditions: Vec::new() }
+    Stylesheet { rules: Arc::new(Parser::new(src).rules(true)), conditions: Vec::new() }
 }
 
 /// Parses the contents of a `style="…"` attribute.
@@ -392,6 +395,17 @@ mod tests {
         let Rule::Style(r) = &s.rules[0] else { panic!() };
         let names: Vec<_> = r.declarations.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["color", "top"]);
+    }
+
+    #[test]
+    fn escaped_names_survive_nesting() {
+        // At-rule contents are parsed again from their text.
+        let s = parse_stylesheet(r#"@media screen { .md\:w-1\/2, #\31 0 { content: "a\\b\"" } }"#);
+        let Rule::Media { rules, .. } = &s.rules[0] else { panic!() };
+        let Rule::Style(r) = &rules[0] else { panic!("the rule was dropped") };
+        assert_eq!(&**r.selectors[0].subject().classes.first().unwrap(), "md:w-1/2");
+        assert_eq!(r.selectors[1].subject().id.as_deref(), Some("10"));
+        assert_eq!(r.declarations[0].value, [ComponentValue::Token(Token::String("a\\b\"".into()))]);
     }
 
     #[test]

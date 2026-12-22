@@ -345,58 +345,10 @@
   let blobUrls = 0;
   const blobStore = new Map();
 
-  class URLSearchParams {
-    constructor(init = '') {
-      def(this, '_p', []);
-      if (typeof init === 'string') {
-        for (const pair of init.replace(/^\?/, '').split('&')) {
-          if (!pair) continue;
-          const i = pair.indexOf('=');
-          const dec = (s) => { try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch (_) { return s; } };
-          this._p.push(i < 0 ? [dec(pair), ''] : [dec(pair.slice(0, i)), dec(pair.slice(i + 1))]);
-        }
-      } else if (init && typeof init === 'object') {
-        const entries = typeof init[Symbol.iterator] === 'function' ? init : Object.entries(init);
-        for (const pair of entries) {
-          this._p.push([String(pair[0]), String(pair[1])]);
-        }
-      }
-    }
-    get size() { return this._p.length; }
-    get(k) { const key = String(k); const e = this._p.find((p) => p[0] === key); return e ? e[1] : null; }
-    getAll(k) { const key = String(k); return this._p.filter((p) => p[0] === key).map((p) => p[1]); }
-    has(k) { const key = String(k); return this._p.some((p) => p[0] === key); }
-    set(k, v) { this.delete(k); this._p.push([String(k), String(v)]); }
-    append(k, v) { this._p.push([String(k), String(v)]); }
-    delete(k) { const key = String(k); this._p = this._p.filter((p) => p[0] !== key); }
-    sort() { this._p.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); }
-    forEach(f, thisArg) { for (const [k, v] of this._p) f.call(thisArg, v, k, this); }
-    entries() { return this._p[Symbol.iterator](); }
-    keys() { return this._p.map((p) => p[0])[Symbol.iterator](); }
-    values() { return this._p.map((p) => p[1])[Symbol.iterator](); }
-    [Symbol.iterator]() { return this.entries(); }
-    toString() {
-      const enc = (s) => encodeURIComponent(s).replace(/%20/g, '+').replace(/[!'()~]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-      return this._p.map(([k, v]) => enc(k) + '=' + enc(v)).join('&');
-    }
-  }
-
-  class URL {
-    constructor(u, base) {
-      const p = O.urlParts(String(u), base === undefined ? '' : String(base));
-      if (p === null) throw new TypeError(`Invalid URL: ${u}`);
-      [this.href, this.protocol, this.host, this.hostname, this.port, this.pathname, this.search, this.hash, this.origin] = p;
-      this.searchParams = new URLSearchParams(this.search);
-      this.username = '';
-      this.password = '';
-    }
-    toString() { return this.href; }
-    toJSON() { return this.href; }
-    static canParse(u, b) { return O.urlParts(String(u), b === undefined ? '' : String(b)) !== null; }
-    static parse(u, b) { try { return new URL(u, b); } catch (_) { return null; } }
-    static createObjectURL(b) { const u = 'blob:' + location.origin + '/' + (++blobUrls); blobStore.set(u, b); return u; }
-    static revokeObjectURL(u) { blobStore.delete(String(u)); }
-  }
+  const { URL, URLSearchParams, TextDecoder } = global.__oxide_shared;
+  delete global.__oxide_shared;
+  URL.createObjectURL = (b) => { const u = 'blob:' + location.origin + '/' + (++blobUrls); blobStore.set(u, b); return u; };
+  URL.revokeObjectURL = (u) => { blobStore.delete(String(u)); };
 
   // ---------------------------------------------------------------- base64
   const b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -520,53 +472,6 @@
         if (units === 2) i++;
       }
       return { read, written };
-    }
-  }
-
-  class TextDecoder {
-    constructor(label = 'utf-8', opts = {}) {
-      const l = String(label).trim().toLowerCase();
-      if (!['utf-8', 'utf8', 'unicode-1-1-utf-8'].includes(l)) {
-        throw new RangeError('TextDecoder: only UTF-8 is supported');
-      }
-      this.fatal = !!(opts && opts.fatal);
-      this.ignoreBOM = !!(opts && opts.ignoreBOM);
-    }
-    get encoding() { return 'utf-8'; }
-    decode(input) {
-      const b = input === undefined ? new Uint8Array(0) : toBytes(input);
-      if (!b) throw new TypeError('TextDecoder.decode: expected a buffer');
-      let s = '';
-      let i = 0;
-      if (!this.ignoreBOM && b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3;
-      const bad = () => {
-        if (this.fatal) throw new TypeError('The encoded data was not valid UTF-8');
-        s += '\ufffd';
-      };
-      while (i < b.length) {
-        const c = b[i];
-        let n = 0;
-        let cp = 0;
-        if (c < 0x80) { s += String.fromCharCode(c); i++; continue; }
-        if (c >= 0xc2 && c < 0xe0) { n = 1; cp = c & 31; }
-        else if (c >= 0xe0 && c < 0xf0) { n = 2; cp = c & 15; }
-        else if (c >= 0xf0 && c < 0xf5) { n = 3; cp = c & 7; }
-        else { bad(); i++; continue; }
-        let ok = true;
-        for (let k = 1; k <= n; k++) {
-          const d = b[i + k];
-          if (d === undefined || (d & 0xc0) !== 0x80) { ok = false; break; }
-          cp = (cp << 6) | (d & 63);
-        }
-        if (!ok || (n === 2 && cp < 0x800) || (n === 3 && (cp < 0x10000 || cp > 0x10ffff)) || (cp >= 0xd800 && cp < 0xe000)) {
-          bad();
-          i++;
-          continue;
-        }
-        s += String.fromCodePoint(cp);
-        i += n + 1;
-      }
-      return s;
     }
   }
 

@@ -821,3 +821,342 @@ fn crypto_random_values_fill_every_byte_from_the_os() {
     );
     assert_eq!(r.eval("crypto.randomUUID() !== crypto.randomUUID()").unwrap(), "true");
 }
+
+/// Each expression must evaluate to the text beside it.
+fn expect(r: &mut Runtime, checks: &[(&str, &str)]) {
+    for (src, want) in checks {
+        assert_eq!(r.eval(src).unwrap_or_else(|e| format!("threw {e}")), *want, "{src}");
+    }
+    assert_eq!(errors(r), Vec::<String>::new());
+}
+
+const STYLES: &str =
+    "<style id=s>a { color: red; background: url('x;y.png') } @media (min-width: 1px) { b { top: 0 } }</style><p id=p>x</p>";
+
+#[test]
+fn stylesheets_can_be_read_and_changed() {
+    // twitch, bbc and imdb read `document.styleSheets`; styled-components and emotion
+    // fill `<style>.sheet` with `insertRule`.
+    let mut r = rt(STYLES);
+    run(&mut r, "var sheet = document.getElementById('s').sheet; var p = document.getElementById('p');");
+    expect(
+        &mut r,
+        &[
+            (
+                "document.styleSheets.length + ':' + (document.styleSheets[0] === sheet) + ':' + (sheet instanceof CSSStyleSheet)",
+                "1:true:true",
+            ),
+            ("[...sheet.cssRules].map((r) => r.constructor.name + r.type).join()", "CSSStyleRule1,CSSMediaRule4"),
+            (
+                "sheet.cssRules[0].selectorText + '|' + sheet.cssRules[0].style.color + '|' + sheet.cssRules[0].style.background",
+                "a|red|url('x;y.png')",
+            ),
+            ("sheet.cssRules[1].conditionText + '|' + sheet.cssRules[1].cssRules[0].cssText", "(min-width: 1px)|b { top: 0 }"),
+            ("sheet.insertRule('p { color: rgb(1, 2, 3) }', 0) + ':' + getComputedStyle(p).color", "0:rgb(1, 2, 3)"),
+            ("sheet.cssRules[0].style.color = 'rgb(4, 5, 6)'; getComputedStyle(p).color", "rgb(4, 5, 6)"),
+            ("try { sheet.insertRule('nonsense') } catch (e) { e.name }", "SyntaxError"),
+            ("try { sheet.insertRule('a{}', 99) } catch (e) { e.name }", "IndexSizeError"),
+            ("sheet.deleteRule(0); getComputedStyle(p).color", "rgb(0, 0, 0)"),
+            ("sheet.disabled = true; sheet.disabled", "true"),
+        ],
+    );
+    let id = find_id(&r, "s");
+    assert_eq!(r.with_document(|d| d.style_text(id).into_owned()), "", "a disabled sheet has no rules");
+    run(&mut r, "sheet.disabled = false; document.getElementById('s').textContent = 'i{}';");
+    expect(&mut r, &[("document.getElementById('s').sheet !== sheet && document.styleSheets[0].cssRules[0].selectorText", "i")]);
+}
+
+#[test]
+fn constructed_stylesheets_apply_where_adopted() {
+    // mdn (Lit) and mercadolivre construct sheets.
+    let mut r = rt("<div id=h></div><p id=p>x</p>");
+    run(
+        &mut r,
+        "var css = new CSSStyleSheet(); css.replaceSync('p { width: 7px } @import \"x.css\";');
+         document.adoptedStyleSheets = [css]; var p = document.getElementById('p');
+         var root = document.getElementById('h').attachShadow({ mode: 'open' }); root.innerHTML = '<p>y</p>';",
+    );
+    expect(
+        &mut r,
+        &[
+            ("getComputedStyle(p).width + ':' + css.cssRules.length", "7px:1"),
+            ("getComputedStyle(root.firstChild).width", "auto"),
+            ("root.adoptedStyleSheets.push(css); getComputedStyle(root.firstChild).width", "7px"),
+            ("css.replaceSync('p { width: 9px }'); getComputedStyle(root.firstChild).width + getComputedStyle(p).width", "9px9px"),
+            ("document.adoptedStyleSheets = []; getComputedStyle(p).width", "auto"),
+            ("try { document.adoptedStyleSheets = [{}] } catch (e) { e.name }", "TypeError"),
+        ],
+    );
+}
+
+struct Sheets;
+impl crate::SheetSource for Sheets {
+    fn parts(&self, url: &str) -> Option<std::sync::Arc<Vec<oxide_css::sheets::SheetPart>>> {
+        let part = |text: &str| oxide_css::sheets::SheetPart { base: url.into(), text: text.into(), media: Vec::new() };
+        url.ends_with("ok.css").then(|| std::sync::Arc::new(vec![part("p { height: 5px }")]))
+    }
+}
+
+#[test]
+fn links_load_stylesheets_and_say_so() {
+    // Vite, webpack and Next.js wait for a stylesheet link's `load`; many pages switch a
+    // preload or a print sheet on from it.
+    let mut r = rt("<link id=a rel=preload as=style href=ok.css onload=\"this.onload=null;this.rel='stylesheet'\"><p id=p>x</p>");
+    r.set_sheet_source(std::sync::Arc::new(Sheets));
+    r.lifecycle("interactive");
+    let asked = |r: &mut Runtime| {
+        r.take_requests()
+            .into_iter()
+            .filter_map(|q| if let crate::HostRequest::LoadSheet { url } = q { Some(url) } else { None })
+            .collect::<Vec<_>>()
+    };
+    let ok = "https://example.test/dir/ok.css";
+    assert_eq!(asked(&mut r), [ok]);
+    expect(&mut r, &[("document.styleSheets.length", "0")]);
+    r.sheet_loaded(ok, true);
+    assert_eq!(asked(&mut r), [ok], "now as a stylesheet");
+    r.sheet_loaded(ok, true);
+    assert_eq!(asked(&mut r), Vec::<String>::new());
+    expect(
+        &mut r,
+        &[
+            ("getComputedStyle(document.getElementById('p')).height", "5px"),
+            ("document.styleSheets[0].href + document.styleSheets[0].cssRules.length", "https://example.test/dir/ok.css1"),
+        ],
+    );
+    run(
+        &mut r,
+        "window.log = []; for (const u of ['https://cdn.test/ok.css', '/no.css']) { const l = document.createElement('link'); l.rel = 'stylesheet';
+         l.onload = () => log.push('load'); l.onerror = () => log.push('error'); l.href = u; document.head.append(l); }",
+    );
+    assert_eq!(asked(&mut r), ["https://cdn.test/ok.css", "https://example.test/no.css"]);
+    r.sheet_loaded("https://cdn.test/ok.css", true);
+    r.sheet_loaded("https://example.test/no.css", false);
+    expect(&mut r, &[("log.join()", "load,error"), ("try { document.styleSheets[1].cssRules } catch (e) { e.name }", "SecurityError")]);
+}
+
+#[test]
+fn computed_style_is_the_cascade() {
+    let mut r = rt(
+        "<style>:root { --gap: 3px } .x { padding: var(--gap); font-size: 2em } .x::before { content: 'q' } .off { display: none }</style><div id=d>t</div>",
+    );
+    run(&mut r, "var d = document.getElementById('d'); var cs = getComputedStyle(d);");
+    expect(
+        &mut r,
+        &[
+            ("cs.display + cs.fontSize + cs.paddingTop", "block16px0px"),
+            (
+                "d.className = 'x'; cs.fontSize + '|' + cs['padding-top'] + '|' + cs.getPropertyValue('--gap') + '|' + cs.padding",
+                "32px|3px|3px|3px",
+            ),
+            ("getComputedStyle(d, '::before').content", "\"q\""),
+            ("d.classList.add('off'); cs.display", "none"),
+            ("cs.length > 80 && [...cs].includes('display') && 'color' in cs", "true"),
+            ("try { cs.color = 'red' } catch (e) { e.name }", "NoModificationAllowedError"),
+            ("getComputedStyle(document.createElement('p')).display === ''", "true"),
+        ],
+    );
+}
+
+#[test]
+fn checkedness_is_apart_from_the_attribute() {
+    // React assigns `defaultChecked` on every input it renders (reddit's, npm's,
+    // duckduckgo's, twitch's and nextjs.org's crashes).
+    let mut r =
+        rt("<form id=f><input id=c type=checkbox checked><input type=radio name=r value=1 checked><input type=radio name=r value=2>
+        <select name=s><option>a<option selected>b<option>c</select></form>");
+    run(&mut r, "var f = document.getElementById('f'), c = document.getElementById('c'), s = f.elements.s;");
+    expect(
+        &mut r,
+        &[
+            ("c.checked = false; c.hasAttribute('checked') + ':' + c.defaultChecked + ':' + c.matches(':checked')", "true:true:false"),
+            ("c.defaultChecked = false; c.defaultChecked = true; c.checked", "false"),
+            ("c.click(); c.checked", "true"),
+            ("f.elements.r.value + (f.elements.r[1].checked = true, f.elements.r.value)", "12"),
+            ("s.value + s.selectedIndex + (s.value = 'c') + s.selectedIndex + s.options[1].defaultSelected", "b1c2true"),
+            ("s.value = 'none'; s.selectedIndex + ':' + s.value", "-1:"),
+            ("new URLSearchParams(new FormData(f)).toString()", "r=2"),
+            ("f.reset(); [c.checked, f.elements.r.value, s.value].join()", "true,1,b"),
+            ("s.selectedOptions.length + s.querySelector(':checked').textContent", "1b"),
+        ],
+    );
+}
+
+#[test]
+fn collections_have_their_interfaces() {
+    // reddit calls `form.elements.namedItem`; globo needs DOMTokenList.
+    let mut r = rt("<form name=q><input name=email><button id=go></button></form><p class='a b'>");
+    run(&mut r, "var f = document.forms.q, p = document.querySelector('p');");
+    expect(
+        &mut r,
+        &[
+            (
+                "(f.elements.namedItem('email') === f.elements.email) + ':' + f.elements.go.id + ':' + f.elements.namedItem('x')",
+                "true:go:null",
+            ),
+            (
+                "[f.elements instanceof HTMLFormControlsCollection, f.children instanceof HTMLCollection, document.querySelectorAll('p') instanceof NodeList].join()",
+                "true,true,true",
+            ),
+            ("p.classList instanceof DOMTokenList && p.classList === p.classList && p.classList[1]", "b"),
+            ("try { p.classList.add('x y') } catch (e) { e.name + e.code }", "InvalidCharacterError5"),
+            ("p.classList.replace('a', 'c') + p.className", "truec b"),
+            ("document.createElement('link').relList.supports('modulepreload')", "true"),
+            ("p.getBoundingClientRect() instanceof DOMRect", "true"),
+            ("document.getElementsByClassName('nothing').item(0)", "null"),
+        ],
+    );
+}
+
+#[test]
+fn uncaught_errors_reach_the_window() {
+    let mut r = rt("<body></body>");
+    run(
+        &mut r,
+        "window.seen = []; window.onerror = (m, src, line, col, e) => { seen.push(m + '|' + e.message); return true; };
+         addEventListener('error', (e) => seen.push(e.constructor.name)); reportError(new TypeError('a'));
+         document.addEventListener('x', () => { throw new Error('b'); }); document.dispatchEvent(new Event('x'));",
+    );
+    expect(&mut r, &[("seen.join()", "ErrorEvent,Uncaught TypeError: a|a,ErrorEvent,Uncaught Error: b|b")]);
+}
+
+#[test]
+fn scripts_that_throw_reach_the_window_too() {
+    let mut r = rt("<body></body>");
+    run(&mut r, "window.onerror = (m, src, line, col, e) => { window.got = m + '|' + (e instanceof RangeError); };");
+    r.run_script(None, "throw new RangeError('z')", "test");
+    assert_eq!(errors(&mut r).len(), 1);
+    expect(&mut r, &[("got", "Uncaught RangeError: z|true")]);
+}
+
+#[test]
+fn url_parts_and_search_params_stay_together() {
+    let mut r = rt("<body></body>");
+    expect(
+        &mut r,
+        &[
+            (
+                "var u = new URL('https://me:pw@a.test:81/p?x=1#h'); u.searchParams.set('y', 'a b'); u.href",
+                "https://me:pw@a.test:81/p?x=1&y=a+b#h",
+            ),
+            ("u.search = '?z=2'; u.searchParams.get('z') + u.searchParams.size", "21"),
+            ("u.port = ''; u.hash = ''; u.pathname = 'q r'; u.username + u.host + u.pathname + u.hash", "mea.test/q%20r"),
+            ("u.host = 'b.test'; u.protocol = 'http'; u.toString()", "http://me:pw@b.test/q%20r?z=2"),
+            ("URL.parse('::') + ':' + (new URL('/x?', 'https://a.test').search === '')", "null:true"),
+        ],
+    );
+}
+
+#[test]
+fn listeners_can_be_removed_by_a_signal() {
+    let mut r = rt("<body></body>");
+    expect(
+        &mut r,
+        &[(
+            "var n = 0, ac = new AbortController(); addEventListener('q', () => n++, { signal: ac.signal });
+              dispatchEvent(new Event('q')); ac.abort(); dispatchEvent(new Event('q')); addEventListener('q', () => n++, { signal: ac.signal });
+              dispatchEvent(new Event('q')); n",
+            "1",
+        )],
+    );
+}
+
+#[test]
+fn absent_features_look_absent() {
+    // x.com reads `navigator.serviceWorker.controller` if the property exists at all.
+    let mut r = rt("<body></body>");
+    expect(&mut r, &[("['serviceWorker' in navigator, 'mediaDevices' in navigator].join()", "false,false")]);
+}
+
+#[test]
+fn text_decoder_knows_the_web_encodings() {
+    let mut r = rt("<body></body>");
+    expect(
+        &mut r,
+        &[
+            ("new TextDecoder('latin1').encoding + new TextDecoder('utf-16').decode(new Uint8Array([65, 0]))", "windows-1252A"),
+            (
+                "var d = new TextDecoder(); [[0xe2], [0x82], [0xac, 0x41]].map((b) => d.decode(new Uint8Array(b), { stream: true })).join('|')",
+                "||€A",
+            ),
+            ("try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([255])) } catch (e) { e.name }", "TypeError"),
+            ("try { new TextDecoder('nope') } catch (e) { e.name }", "RangeError"),
+        ],
+    );
+}
+
+#[test]
+fn media_queries_report_changes() {
+    let mut r = rt("<body></body>");
+    run(
+        &mut r,
+        "var m = matchMedia('(max-width: 600px)'), log = []; m.addEventListener('change', (e) => log.push(e.matches)); m.onchange = () => log.push('on');",
+    );
+    r.set_viewport(500.0, 700.0);
+    r.set_viewport(400.0, 700.0);
+    r.set_viewport(900.0, 700.0);
+    expect(&mut r, &[("log.join() + (m instanceof MediaQueryList)", "true,on,false,ontrue")]);
+}
+
+#[test]
+fn document_fonts_is_a_set_of_faces() {
+    let mut r = rt("<style>@font-face { font-family: 'Brand'; src: url(b.woff2) format('woff2'); font-weight: 700 }</style>");
+    expect(
+        &mut r,
+        &[
+            ("[...document.fonts].map((f) => f.family + f.weight + f.status).join()", "Brand700unloaded"),
+            ("document.fonts.check('12px Brand') + ':' + document.fonts.check('12px serif')", "false:true"),
+            (
+                "var f = new FontFace('Mine', 'url(m.woff2)'); document.fonts.add(f); document.fonts.size + ':' + document.fonts.has(f)",
+                "2:true",
+            ),
+            ("document.adoptedStyleSheets.length", "0"),
+        ],
+    );
+    assert!(r.with_document(|d| d.adopted_sheets(oxide_html::Document::ROOT).any(|css| css.contains("m.woff2"))));
+    run(&mut r, "document.fonts.load('700 12px Brand').then((l) => { window.got = l[0].status; });");
+    let id = r.take_requests().iter().find_map(|q| match q {
+        crate::HostRequest::Fetch { id, url, .. } if url.ends_with("b.woff2") => Some(*id),
+        _ => None,
+    });
+    r.complete_fetch(id.unwrap(), Ok(crate::FetchResponse { status: 200, ..Default::default() }));
+    expect(&mut r, &[("got", "loaded")]);
+}
+
+#[test]
+fn inline_styles_keep_urls_priorities_and_names() {
+    let mut r = rt("<p id=p style=\"background: url(data:image/png;base64,AA==); --Big: 1\"></p>");
+    run(&mut r, "var st = document.getElementById('p').style;");
+    expect(
+        &mut r,
+        &[
+            ("st.background + '|' + st.getPropertyValue('--Big')", "url(data:image/png;base64,AA==)|1"),
+            ("st.setProperty('color', 'red', 'important'); st.color + st.getPropertyPriority('color') + st.length", "redimportant3"),
+            ("st.cssText.endsWith('color: red !important;') && st instanceof CSSStyleDeclaration && 'color' in st", "true"),
+        ],
+    );
+}
+
+#[test]
+fn controls_validate() {
+    let mut r = rt("<form><input name=a required><input name=b type=email value=x><input name=c pattern='[0-9]+' value=12></form>");
+    run(&mut r, "var f = document.forms[0], bad = []; f.addEventListener('invalid', (e) => bad.push(e.target.name), true);");
+    expect(
+        &mut r,
+        &[
+            ("f.checkValidity() + bad.join()", "falsea,b"),
+            ("f.elements.a.validity.valueMissing + ':' + f.elements.c.validity.valid", "true:true"),
+            ("f.elements.a.value = 'z'; f.elements.b.value = 'a@b.c'; f.checkValidity()", "true"),
+            ("f.elements.a.setCustomValidity('no'); f.elements.a.validationMessage", "no"),
+        ],
+    );
+}
+
+#[test]
+fn urls_resolve_against_the_base_element() {
+    let mut r = rt("<head><base href='/other/'></head><a id=a href=x>");
+    expect(
+        &mut r,
+        &[("document.getElementById('a').href + ' ' + document.baseURI", "https://example.test/other/x https://example.test/other/")],
+    );
+}

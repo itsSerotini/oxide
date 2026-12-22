@@ -10,11 +10,13 @@
 //! Not yet: the adoption agency algorithm, active-formatting reconstruction, foster
 //! parenting and full foreign-content rules (SVG/MathML are parsed as plain elements).
 
+pub mod checked;
 pub mod dom;
 mod entities;
 pub mod form;
 mod mutate;
 pub mod shadow;
+pub mod sheets;
 pub mod tokenizer;
 pub mod tree_builder;
 

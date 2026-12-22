@@ -69,7 +69,7 @@ pub fn open(page: &Page, tab: TabId, node: NodeId) -> Option<SelectPopup> {
                     label: label_of(doc, n),
                     heading: false,
                     disabled: c.attr("disabled").is_some() || group_off,
-                    selected: c.attr("selected").is_some(),
+                    selected: doc.is_checked(n),
                     index,
                 });
                 index += 1;

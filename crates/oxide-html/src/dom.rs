@@ -101,6 +101,12 @@ pub struct Document {
     pub(crate) shadows: std::collections::HashMap<NodeId, NodeId>,
     #[serde(default)]
     pub(crate) hosts: std::collections::HashMap<NodeId, NodeId>,
+    /// Stylesheets as scripts changed them (see [`crate::sheets`]).
+    #[serde(default)]
+    pub(crate) script_sheets: std::sync::Arc<crate::sheets::ScriptSheets>,
+    /// Controls whose checkedness was set (see [`crate::checked`]).
+    #[serde(default)]
+    pub(crate) checked: std::collections::HashMap<NodeId, bool>,
 }
 
 impl Default for Document {
@@ -122,7 +128,14 @@ impl Document {
             next_sibling: None,
             data: NodeData::Document,
         });
-        Self { nodes, has_doctype: false, shadows: Default::default(), hosts: Default::default() }
+        Self {
+            nodes,
+            has_doctype: false,
+            shadows: Default::default(),
+            hosts: Default::default(),
+            script_sheets: Default::default(),
+            checked: Default::default(),
+        }
     }
 
     /// Checks the tree invariants every reader relies on: ids in range, parent, child

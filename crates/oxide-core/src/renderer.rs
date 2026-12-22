@@ -30,6 +30,9 @@ pub trait Link: Send + Sync {
     /// A classic script for a worker (blocks the calling thread until the browser answers;
     /// page and worker threads may call it at the same time).
     fn load_script(&self, url: &Url) -> Result<String, String>;
+    /// The files of a stylesheet the browser has loaded for the page (blocks until the
+    /// browser answers).
+    fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<oxide_css::sheets::SheetPart>>>;
 }
 
 struct ModuleBridge(Arc<dyn Link>);
@@ -37,6 +40,14 @@ struct ModuleBridge(Arc<dyn Link>);
 impl oxide_js::ModuleFetcher for ModuleBridge {
     fn fetch_module(&self, url: &Url) -> Result<String, String> {
         self.0.load_module(url)
+    }
+}
+
+struct SheetBridge(Arc<dyn Link>);
+
+impl oxide_js::SheetSource for SheetBridge {
+    fn parts(&self, url: &str) -> Option<Arc<Vec<oxide_css::sheets::SheetPart>>> {
+        self.0.sheet_parts(url)
     }
 }
 
@@ -158,6 +169,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     rt.set_progress(progress.clone());
     rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));
     rt.set_module_fetcher(Arc::new(ModuleBridge(link.clone())));
+    rt.set_sheet_source(Arc::new(SheetBridge(link.clone())));
     if init.framed {
         rt.set_framed(true);
     }
@@ -302,6 +314,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
         HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
         HostMsg::ModuleLoaded(url, r) => rt.module_loaded(&url, r),
+        HostMsg::SheetLoaded { url, ok } => rt.sheet_loaded(&url, ok),
         HostMsg::ImageLoaded { url, size } => rt.image_loaded(&url, size),
         HostMsg::Message { data, origin, source } => rt.deliver_message(&data, &origin, source.filter(known)),
         HostMsg::FrameLoaded(node) => {
@@ -342,6 +355,7 @@ fn service(rt: &mut Runtime, link: &dyn Link, media: &mut Engine) {
             }
             HostRequest::LoadScript { node, url } => FromPage::LoadScript { node, url },
             HostRequest::LoadModule { url } => FromPage::LoadModule { url },
+            HostRequest::LoadSheet { url } => FromPage::LoadSheet(url),
             HostRequest::LoadImage { url } => FromPage::LoadImage(url),
             HostRequest::Copy(text) => FromPage::Copy(text),
             HostRequest::OpenSelect(node) => FromPage::OpenSelect(node),
@@ -379,10 +393,14 @@ struct StdioLink {
     out: std::sync::Mutex<std::io::Stdout>,
     cookies: std::sync::Mutex<Receiver<String>>,
     modules: std::sync::Mutex<Receiver<(Url, Result<String, String>)>>,
+    sheets: std::sync::Mutex<Receiver<SheetAnswer>>,
     /// Threads waiting for a [`FromPage::LoadScriptSync`] answer, by request id.
     scripts: Arc<ScriptWaiters>,
     next_script: std::sync::atomic::AtomicU64,
 }
+
+/// A stylesheet URL and its files.
+type SheetAnswer = (String, Option<Arc<Vec<oxide_css::sheets::SheetPart>>>);
 
 type ScriptWaiters = std::sync::Mutex<std::collections::HashMap<u64, Sender<Result<String, String>>>>;
 
@@ -424,6 +442,20 @@ impl Link for StdioLink {
         self.scripts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         r
     }
+
+    fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<oxide_css::sheets::SheetPart>>> {
+        let rx = self.sheets.lock().unwrap_or_else(|e| e.into_inner());
+        self.send(FromPage::GetSheetSync(url.to_string()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok((u, parts)) if u == url => return parts,
+                // A late answer to an earlier request that timed out.
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
 }
 
 /// Entry point of `oxide --renderer`: sandbox, read the page, run it.
@@ -438,10 +470,12 @@ pub fn main() -> i32 {
     let (host_tx, host_rx) = channel::<HostMsg>();
     let (cookie_tx, cookie_rx) = channel::<String>();
     let (module_tx, module_rx) = channel::<(Url, Result<String, String>)>();
+    let (sheet_tx, sheet_rx) = channel::<SheetAnswer>();
     let link = Arc::new(StdioLink {
         out: std::sync::Mutex::new(std::io::stdout()),
         cookies: std::sync::Mutex::new(cookie_rx),
         modules: std::sync::Mutex::new(module_rx),
+        sheets: std::sync::Mutex::new(sheet_rx),
         scripts: Arc::default(),
         next_script: std::sync::atomic::AtomicU64::new(1),
     });
@@ -452,7 +486,7 @@ pub fn main() -> i32 {
         .name("oxide-renderer-in".into())
         .spawn({
             let scripts = link.scripts.clone();
-            move || pump_stdin(host_tx, cookie_tx, module_tx, &scripts)
+            move || pump_stdin(host_tx, cookie_tx, module_tx, sheet_tx, &scripts)
         })
         .expect("spawning the input thread");
     // Run the page on a thread with a large stack (deeply recursive scripts).
@@ -465,13 +499,20 @@ pub fn main() -> i32 {
     0
 }
 
-fn pump_stdin(host: Sender<HostMsg>, cookies: Sender<String>, modules: Sender<(Url, Result<String, String>)>, scripts: &ScriptWaiters) {
+fn pump_stdin(
+    host: Sender<HostMsg>,
+    cookies: Sender<String>,
+    modules: Sender<(Url, Result<String, String>)>,
+    sheets: Sender<SheetAnswer>,
+    scripts: &ScriptWaiters,
+) {
     let mut stdin = std::io::stdin().lock();
     while let Ok(Some(msg)) = read_frame::<ToPage>(&mut stdin) {
         let ok = match msg {
             ToPage::Host(m) => host.send(m).is_ok(),
             ToPage::Cookie(c) => cookies.send(c).is_ok(),
             ToPage::Module(u, m) => modules.send((u, m)).is_ok(),
+            ToPage::Sheet(u, parts) => sheets.send((u, parts)).is_ok(),
             ToPage::Script(id, r) => {
                 // A late answer (its thread timed out) has nobody waiting: drop it.
                 if let Some(tx) = scripts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {

@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::page::Page;
 use oxide_css::{Declaration, Rule, Stylesheet};
-use oxide_net::{Destination, NetClient, Request};
+use oxide_net::NetClient;
 
 /// Fonts fetched per page, and the largest one accepted.
-const MAX_FONTS: usize = 32;
+pub(crate) const MAX_FONTS: usize = 32;
 const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
 
 /// A decoded web font, ready for a font database.
@@ -48,7 +48,7 @@ impl FontStore {
 }
 
 /// One `@font-face` rule: the family and the first source Oxide can use.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FontFace {
     pub family: String,
     pub url: String,
@@ -89,7 +89,7 @@ fn pick_source(src: &Declaration) -> Option<String> {
             Some(f) => matches!(f, "woff2" | "woff" | "truetype" | "opentype" | "woff2-variations" | "truetype-variations"),
             None => {
                 let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
-                [".woff2", ".woff", ".ttf", ".otf"].iter().any(|e| path.ends_with(e))
+                ![".svg", ".eot"].iter().any(|e| path.ends_with(e))
             }
         };
         if ok {
@@ -204,19 +204,23 @@ pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
 /// Fetches and decodes the page's web fonts into `page.fonts`, calling `notify` after
 /// each one so the UI can lay the page out again.
 pub async fn load_fonts(net: &NetClient, page: Arc<Page>, notify: Arc<dyn Fn() + Send + Sync>) {
-    let faces = font_faces(&page.sheets);
+    load_faces(net, &page, font_faces(&page.sheets), &*notify).await
+}
+
+/// Fetches and decodes `faces` into `page.fonts`, calling `notify` after each one.
+pub(crate) async fn load_faces(net: &NetClient, page: &Page, faces: Vec<FontFace>, notify: &(dyn Fn() + Send + Sync)) {
     let mut set = tokio::task::JoinSet::new();
     for face in faces.into_iter().take(MAX_FONTS) {
         let Ok(url) = page.base.join(&face.url) else { continue };
         let (net, top) = (net.clone(), page.top.clone());
         set.spawn(async move {
-            let resp = net.fetch(Request::subresource(url.clone(), Destination::Style, &top), &|_, _| {}).await.ok()?;
+            let resp = crate::page::fetch_style_resource(&net, &url, &top).await.ok()?;
             if !resp.status.is_success() {
                 return None;
             }
             let body = resp.body;
             let data = tokio::task::spawn_blocking(move || decode(&body)).await.ok()??;
-            tracing::debug!(family = %face.family, url = %url, bytes = data.len(), "web font loaded");
+            tracing::debug!(family = %face.family, url = %url.as_str().get(..200).unwrap_or(url.as_str()), bytes = data.len(), "web font loaded");
             Some(WebFont { family: face.family, data: Arc::new(data) })
         });
     }
@@ -238,12 +242,13 @@ mod tests {
             "@font-face { font-family: 'Brand Sans'; src: url(a.eot?#iefix) format('embedded-opentype'), url(a.woff2) format('woff2'), url(a.woff) format('woff') }
              @media screen { @font-face { font-family: Mono; src: local(Mono), url(m.ttf) } }
              @font-face { font-family: Nope; src: url(x.svg) format('svg') }
+             @font-face { font-family: Inline; src: url(x.eot), url(data:font/woff2;base64,AAAA) }
              p { font-family: 'Brand Sans' }",
         );
         let faces = font_faces(&[s]);
         assert_eq!(
-            faces,
-            vec![FontFace { family: "Brand Sans".into(), url: "a.woff2".into() }, FontFace { family: "Mono".into(), url: "m.ttf".into() }]
+            faces.iter().map(|f| format!("{} {}", f.family, f.url)).collect::<Vec<_>>(),
+            ["Brand Sans a.woff2", "Mono m.ttf", "Inline data:font/woff2;base64,AAAA"]
         );
     }
 

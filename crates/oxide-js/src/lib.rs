@@ -12,10 +12,12 @@
 //! A runtime is tied to its thread, one per page.
 
 mod canvas;
+mod css;
 mod engine;
 mod input;
 mod modules;
 mod natives;
+mod text;
 mod worker;
 
 use std::cell::Cell;
@@ -29,12 +31,14 @@ use url::Url;
 
 use engine::{Engine, Options, Value};
 
+pub use css::SheetSource;
 pub use input::{KeyInput, Modifiers};
 pub use modules::ModuleFetcher;
 pub use natives::{CookieStore, HostRequest, LogLevel, MessageTarget, WsData};
 pub use worker::{WorkerEvent, WorkerHost};
 
 const PRELUDE: &str = include_str!("prelude.js");
+const CSSOM: &str = include_str!("cssom.js");
 /// Scripts that take longer than this (parse, compile and run) are logged at info.
 const SLOW_SCRIPT: Duration = Duration::from_millis(100);
 
@@ -135,7 +139,9 @@ impl Runtime {
         let mut engine = Engine::new(Options { loader: Some(modules.clone()), ..Options::default() });
         natives::register(&mut engine);
         // Structured clone and MessagePorts are shared with workers (worker.rs).
-        for (src, name) in [(worker::MESSAGING, "messaging.js"), (PRELUDE, "prelude.js")] {
+        for (src, name) in
+            [(worker::SHARED, "shared.js"), (worker::MESSAGING, "messaging.js"), (CSSOM, "cssom.js"), (PRELUDE, "prelude.js")]
+        {
             if let Err(e) = engine.compile(src, name).and_then(|s| engine.run(&s)) {
                 // A bug in Oxide, not in the page.
                 panic!("{name} failed: {e}");
@@ -267,7 +273,7 @@ impl Runtime {
         self.progress.compiling.store(false, Ordering::Relaxed);
         let script = compiled?;
         let compiled = t.elapsed();
-        let result = self.engine.run(&script);
+        let result = self.engine.run_reporting(&script, "__oxide_uncaught");
         let total = t.elapsed();
         let ms = |d: Duration| (d.as_secs_f64() * 1000.0).round() as u64;
         let (kb, compile, run) = (source.len() / 1024, ms(compiled), ms(total - compiled));
@@ -286,6 +292,7 @@ impl Runtime {
 
     /// `"interactive"` fires `DOMContentLoaded`; `"complete"` fires `load`.
     pub fn lifecycle(&mut self, stage: &str) {
+        natives::with(|st| st.check_links());
         self.call_global("__oxide_lifecycle", &[Value::from(stage)]);
     }
 
@@ -417,6 +424,19 @@ impl Runtime {
     pub fn image_loaded(&mut self, url: &str, size: Option<(f32, f32)>) {
         let (w, h) = size.unwrap_or((0.0, 0.0));
         self.call_global("__oxide_imageLoaded", &[Value::from(url), Value::from(size.is_some()), Value::from(w), Value::from(h)]);
+    }
+
+    /// Lets scripts read the page's stylesheets (`getComputedStyle`, `cssRules`).
+    pub fn set_sheet_source(&mut self, source: Arc<dyn SheetSource>) {
+        natives::with(|st| st.set_sheet_source(source));
+    }
+
+    /// What became of a stylesheet (see [`HostRequest::LoadSheet`]): the `<link>`s that
+    /// asked for it get `load` or `error`.
+    pub fn sheet_loaded(&mut self, url: &str, ok: bool) {
+        for n in natives::with(|st| st.sheet_settled(url)) {
+            self.fire(n, if ok { "load" } else { "error" });
+        }
     }
 
     /// The page is shown in an `<iframe>`: `parent` and `top` become other windows.

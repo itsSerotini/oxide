@@ -691,7 +691,7 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
             _ => false,
         }),
         Pseudo::AnyLink => matches!(&*e.name, "a" | "area") && e.attr("href").is_some(),
-        Pseudo::Checked => (&*e.name == "input" && e.attr("checked").is_some()) || (&*e.name == "option" && e.attr("selected").is_some()),
+        Pseudo::Checked => doc.matches_checked(el),
         Pseudo::Disabled => is_form_control(&e.name) && e.attr("disabled").is_some(),
         Pseudo::Enabled => is_form_control(&e.name) && e.attr("disabled").is_none(),
         Pseudo::Hover => state.hover.is_some_and(|h| doc.is_host_including_ancestor(el, h)),

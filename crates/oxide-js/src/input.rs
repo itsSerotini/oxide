@@ -529,6 +529,7 @@ impl Runtime {
             if value == old {
                 return None;
             }
+            st.typed.insert(f);
             st.form.values.insert(f, value);
             st.form.caret = new_caret;
             st.form.anchor = None;

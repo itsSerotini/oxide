@@ -5,10 +5,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use oxide_css::media::{MediaContext, MediaList};
-use oxide_css::parser::parse_values;
-use oxide_css::parser::{ComponentValue, Rule};
-use oxide_css::tokenizer::Token;
+use oxide_css::media::MediaContext;
+use oxide_css::sheets::{self, SheetPart, SheetStore};
 use oxide_css::{StyleContext, Styles, Stylesheet, compute_styles, parse_stylesheet};
 
 use crate::image::ImageStore;
@@ -16,7 +14,8 @@ use oxide_html::{Document, NodeId};
 use oxide_net::{Destination, NetClient, NetError, Request};
 use url::Url;
 
-const MAX_STYLESHEETS: usize = 64;
+/// Linked stylesheets fetched for a page as it loads.
+const MAX_STYLESHEETS: usize = 256;
 const MAX_IMPORT_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, Default)]
@@ -64,6 +63,11 @@ pub struct Page {
     pub players: Arc<crate::media::MediaHub>,
     /// Author stylesheets in cascade order, kept so script changes can be restyled.
     pub sheets: Arc<Vec<Stylesheet>>,
+    /// Every stylesheet loaded for the page so far; `sheets` is assembled from it.
+    pub sheet_store: Arc<SheetStore>,
+    /// The URL the document was loaded from: its links resolve against this even after
+    /// `history.pushState` changed `url`.
+    pub loaded_from: Url,
     pub media: MediaContext,
     /// Parser-inserted classic scripts in document order, already fetched.
     pub scripts: Arc<Vec<PageScript>>,
@@ -195,134 +199,76 @@ fn http_version_of(r: &oxide_net::Response) -> &'static str {
     }
 }
 
-/// Where a stylesheet comes from, in document order.
-/// Each with the media conditions it applies under (kept, so a resize can re-evaluate them).
-enum SheetSource {
-    Inline(String, Vec<MediaList>),
-    Link(Url, Vec<MediaList>),
-}
-
-fn base_url(doc: &Document, url: &Url) -> Url {
-    doc.find_element("base")
-        .and_then(|b| doc.element(b)?.attr("href").map(str::to_string))
-        .and_then(|h| url.join(&h).ok())
-        .unwrap_or_else(|| url.clone())
-}
-
-/// Whether a media list could match on a screen of some size: sheets that can't
-/// (`media=print`) aren't fetched at all; the rest are kept with their condition.
-fn could_match(list: &MediaList, ctx: &MediaContext) -> bool {
-    let sizes = [(ctx.width, ctx.height), (320.0, 568.0), (3840.0, 2160.0)];
-    sizes.iter().any(|&(width, height)| list.matches(&MediaContext { width, height, ..*ctx }))
-}
-
-/// An element's `media` attribute as conditions (`None`: it can never match).
-fn media_conditions(media: Option<&str>, ctx: &MediaContext) -> Option<Vec<MediaList>> {
-    match media.map(|m| MediaList::parse(&parse_values(m))) {
-        None => Some(Vec::new()),
-        Some(list) if could_match(&list, ctx) => Some(vec![list]),
-        Some(_) => None,
+/// Fetches a stylesheet or a font (`data:` URLs too).
+pub(crate) async fn fetch_style_resource(net: &NetClient, url: &Url, top: &Url) -> Result<oxide_net::Response, NetError> {
+    if url.scheme() == "data" {
+        let (bytes, mime) = crate::image::data_url(url.as_str()).ok_or_else(|| NetError::InvalidUrl(url.to_string()))?;
+        return Ok(oxide_net::Response::synthetic(url.clone(), &mime, bytes));
     }
+    net.fetch(Request::subresource(url.clone(), Destination::Style, top), &|_, _| {}).await
 }
 
-fn collect_sheets(doc: &Document, base: &Url, media: &MediaContext) -> Vec<SheetSource> {
-    let mut out = Vec::new();
-    for n in doc.descendants(Document::ROOT) {
-        let Some(e) = doc.element(n) else { continue };
-        match &*e.name {
-            "style" => {
-                if let Some(cond) = media_conditions(e.attr("media"), media) {
-                    out.push(SheetSource::Inline(doc.text_content(n), cond));
-                }
-            }
-            "link" => {
-                let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
-                let is_sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");
-                let alternate = rel.split_ascii_whitespace().any(|r| r == "alternate");
-                if is_sheet
-                    && !alternate
-                    && e.attr("disabled").is_none()
-                    && let Some(cond) = media_conditions(e.attr("media"), media)
-                    && let Some(u) = e.attr("href").and_then(|h| base.join(h.trim()).ok())
-                {
-                    out.push(SheetSource::Link(u, cond));
-                }
-            }
-            _ => {}
-        }
-        if out.len() >= MAX_STYLESHEETS {
-            break;
-        }
-    }
-    out
+/// Whether a response may be used as a stylesheet. Another origin's must say it is one:
+/// the renderer gets to read a sheet's text, and shouldn't get to read anything else.
+fn is_css(content_type: Option<&str>) -> bool {
+    let essence = content_type.unwrap_or("").split(';').next().unwrap_or("").trim();
+    essence.is_empty() || essence.eq_ignore_ascii_case("text/css")
 }
 
-struct Fetched {
-    sheets: Vec<Stylesheet>,
-    bytes: usize,
-    failures: usize,
+#[cfg(test)]
+#[test]
+fn only_stylesheets_pass_as_css() {
+    assert!(is_css(None) && is_css(Some("Text/CSS; charset=utf-8")));
+    assert!(!is_css(Some("application/json")) && !is_css(Some("text/html")));
 }
 
-/// Fetches a stylesheet and, recursively, its `@import`s; returns them in cascade order.
-fn fetch_sheet(
+/// Fetches a stylesheet and, recursively, its `@import`s, in cascade order (`None`: the
+/// sheet itself failed). `media`: the import conditions that led here.
+pub(crate) fn fetch_sheet(
     net: NetClient,
     url: Url,
     top: Url,
-    media: MediaContext,
-    conditions: Vec<MediaList>,
+    ctx: MediaContext,
+    media: Vec<String>,
     depth: usize,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Fetched> + Send>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<SheetPart>>> + Send>> {
     Box::pin(async move {
-        let req = Request::subresource(url.clone(), Destination::Style, &top);
-        let resp = match net.fetch(req, &|_, _| {}).await {
+        let resp = match fetch_style_resource(&net, &url, &top).await {
             Ok(r) if r.status.is_success() => r,
             Ok(r) => {
                 tracing::debug!(url = %url, status = %r.status, "stylesheet HTTP error");
-                return Fetched { sheets: Vec::new(), bytes: 0, failures: 1 };
+                return None;
             }
             Err(e) => {
                 tracing::debug!(url = %url, error = %e, "stylesheet failed");
-                return Fetched { sheets: Vec::new(), bytes: 0, failures: 1 };
+                return None;
             }
         };
-        let bytes = resp.body.len();
+        if !is_css(resp.content_type()) && resp.url.origin() != top.origin() {
+            tracing::debug!(url = %url, content_type = ?resp.content_type(), "not a stylesheet");
+            return None;
+        }
         let text = oxide_net::charset::decode(&resp.body, resp.content_type(), false).0;
-        let sheet_url = resp.url.clone();
-        let sheet = tokio::task::spawn_blocking(move || {
-            let mut s = parse_stylesheet(&text);
-            absolutize(&mut s, &sheet_url);
-            s
-        })
-        .await
-        .unwrap_or_default();
-        let mut out = Fetched { sheets: Vec::new(), bytes, failures: 0 };
-        if depth < MAX_IMPORT_DEPTH {
-            let imports: Vec<(Url, MediaList)> = sheet
-                .imports()
-                .filter(|(_, m)| could_match(m, &media))
-                .filter_map(|(u, m)| Some((resp.url.join(u).ok()?, m.clone())))
-                .collect();
+        let mut out = Vec::new();
+        // Only sheets that mention `@import` are parsed for them here.
+        if depth < MAX_IMPORT_DEPTH && text.contains("@import") {
+            let sheet = parse_stylesheet(&text);
             let mut set = tokio::task::JoinSet::new();
-            for (i, (u, m)) in imports.into_iter().enumerate() {
-                let mut cond = conditions.clone();
+            for (i, (u, m)) in sheet.imports().filter(|(_, m)| sheets::could_match(m, &ctx)).enumerate() {
+                let Ok(u) = resp.url.join(u) else { continue };
+                let mut media = media.clone();
                 if !m.is_empty() {
-                    cond.push(m);
+                    media.push(m.to_css());
                 }
-                let fut = fetch_sheet(net.clone(), u, top.clone(), media, cond, depth + 1);
+                let fut = fetch_sheet(net.clone(), u, top.clone(), ctx, media, depth + 1);
                 set.spawn(async move { (i, fut.await) });
             }
-            let mut results: Vec<(usize, Fetched)> = set.join_all().await;
+            let mut results = set.join_all().await;
             results.sort_by_key(|(i, _)| *i);
-            for (_, f) in results {
-                out.sheets.extend(f.sheets);
-                out.bytes += f.bytes;
-                out.failures += f.failures;
-            }
+            out.extend(results.into_iter().flat_map(|(_, parts)| parts.unwrap_or_default()));
         }
-        let mut sheet = sheet;
-        sheet.conditions = conditions;
-        out.sheets.push(sheet);
-        out
+        out.push(SheetPart { base: resp.url.to_string(), text: text.to_string(), media });
+        Some(out)
     })
 }
 
@@ -411,46 +357,38 @@ pub async fn load_page_with(
     // 3. Stylesheets, fetched concurrently, kept in document order.
     progress(0.7);
     let t = Instant::now();
-    let base = base_url(&document, &final_url);
-    let sources = collect_sheets(&document, &base, &media);
+    let base = sheets::base_url(&document, &final_url);
+    let store = Arc::new(SheetStore::default());
     let mut set = tokio::task::JoinSet::new();
-    let mut inline: Vec<(usize, String, Vec<MediaList>)> = Vec::new();
-    for (i, s) in sources.into_iter().enumerate() {
-        match s {
-            SheetSource::Inline(css, cond) => inline.push((i, css, cond)),
-            SheetSource::Link(u, cond) => {
-                let fut = fetch_sheet(net.clone(), u, top.clone(), media, cond, 0);
-                set.spawn(async move { (i, fut.await) });
-            }
-        }
+    for u in store.assemble(&document, &final_url, &media).missing.into_iter().take(MAX_STYLESHEETS) {
+        let fut = fetch_sheet(net.clone(), u.clone(), top.clone(), media, Vec::new(), 0);
+        let store = store.clone();
+        set.spawn(async move {
+            let parts = fut.await;
+            let size = parts.as_ref().map(|p| p.iter().map(|p| p.text.len()).sum::<usize>());
+            let _ = tokio::task::spawn_blocking(move || store.insert(u.as_str(), parts)).await;
+            size
+        });
     }
     let total_links = set.len().max(1);
-    let mut fetched: Vec<(usize, Fetched)> = Vec::new();
+    let mut done = 0;
     while let Some(r) = set.join_next().await {
-        if let Ok(r) = r {
-            fetched.push(r);
+        match r {
+            Ok(Some(bytes)) => stats.subresource_bytes += bytes,
+            _ => stats.stylesheet_failures += 1,
         }
-        progress(0.7 + 0.2 * fetched.len() as f32 / total_links as f32);
+        done += 1;
+        progress(0.7 + 0.2 * done as f32 / total_links as f32);
     }
-    for (i, css, cond) in inline {
-        let b = base.clone();
-        let sheet = tokio::task::spawn_blocking(move || {
-            let mut s = parse_stylesheet(&css);
-            absolutize(&mut s, &b);
-            s.conditions = cond;
-            s
+    let (document, sheets) = {
+        let (store, url) = (store.clone(), final_url.clone());
+        tokio::task::spawn_blocking(move || {
+            let sheets = store.assemble(&document, &url, &media).sheets;
+            (document, sheets)
         })
         .await
-        .unwrap_or_default();
-        fetched.push((i, Fetched { sheets: vec![sheet], bytes: 0, failures: 0 }));
-    }
-    fetched.sort_by_key(|(i, _)| *i);
-    let mut sheets: Vec<Stylesheet> = Vec::new();
-    for (_, f) in fetched {
-        stats.subresource_bytes += f.bytes;
-        stats.stylesheet_failures += f.failures;
-        sheets.extend(f.sheets);
-    }
+        .map_err(|e| NetError::Http(format!("style task failed: {e}")))?
+    };
     stats.subresources = t.elapsed();
     stats.stylesheets = sheets.len();
     stats.style_rules = sheets.iter().map(Stylesheet::style_rule_count).sum();
@@ -492,7 +430,7 @@ pub async fn load_page_with(
     );
 
     Ok(Page {
-        url: final_url,
+        url: final_url.clone(),
         top,
         base,
         images: Arc::new(ImageStore::default()),
@@ -500,6 +438,8 @@ pub async fn load_page_with(
         players: Default::default(),
         sheets,
         media,
+        sheet_store: store,
+        loaded_from: final_url,
         scripts,
         status,
         http_version,
@@ -636,66 +576,5 @@ impl Page {
             }
         }
         out
-    }
-}
-
-/// Resolves every `url()` in a stylesheet against the sheet's own URL (CSS Values §4.5),
-/// so later lookups don't need to know which sheet a value came from.
-fn absolutize(sheet: &mut Stylesheet, base: &Url) {
-    fn values(v: &mut [ComponentValue], base: &Url) {
-        for c in v {
-            match c {
-                ComponentValue::Token(Token::Url(u)) => {
-                    if let Ok(a) = base.join(u) {
-                        *u = a.to_string();
-                    }
-                }
-                ComponentValue::Function { name, args } if name == "url" => {
-                    for a in args.iter_mut() {
-                        if let ComponentValue::Token(Token::String(u)) = a
-                            && let Ok(abs) = base.join(u)
-                        {
-                            *u = abs.to_string();
-                        }
-                    }
-                }
-                ComponentValue::Function { args, .. } => values(args, base),
-                ComponentValue::Block { contents, .. } => values(contents, base),
-                _ => {}
-            }
-        }
-    }
-    fn rules(rs: &mut [Rule], base: &Url) {
-        for r in rs {
-            match r {
-                Rule::Style(s) => {
-                    for d in &mut s.declarations {
-                        values(&mut d.value, base);
-                    }
-                }
-                Rule::Media { rules: inner, .. } => rules(inner, base),
-                Rule::FontFace(decls) => {
-                    for d in decls {
-                        values(&mut d.value, base);
-                    }
-                }
-                Rule::Import { .. } | Rule::Keyframes(_) => {}
-            }
-        }
-    }
-    rules(&mut sheet.rules, base);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stylesheet_urls_resolve_against_the_sheet() {
-        let mut s = parse_stylesheet("a { background: url(img/x.png) } @media screen { b { mask-image: url('/m.svg') } }");
-        absolutize(&mut s, &Url::parse("https://cdn.example/css/site.css").unwrap());
-        let css = format!("{s:?}");
-        assert!(css.contains("https://cdn.example/css/img/x.png"), "{css}");
-        assert!(css.contains("https://cdn.example/m.svg"), "{css}");
     }
 }

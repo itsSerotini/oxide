@@ -81,6 +81,11 @@ pub enum HostRequest {
         data: String,
         target_origin: String,
     },
+    /// A `<link>` wants this stylesheet: load it if it hasn't been, and answer with
+    /// [`crate::Runtime::sheet_loaded`].
+    LoadSheet {
+        url: String,
+    },
     /// An `<img>` shows this URL: answer with [`crate::Runtime::image_loaded`].
     LoadImage {
         url: String,
@@ -158,6 +163,12 @@ pub(crate) struct State {
     pub url: Url,
     pub viewport: (f32, f32),
     pub dirty: bool,
+    /// Counts changes to the document, and to what decides its stylesheets.
+    pub generation: u64,
+    pub sheet_generation: u64,
+    /// The URL the document was loaded from (`url` changes with `pushState`).
+    pub loaded_from: Url,
+    pub styles: crate::css::Styles,
     pub requests: Vec<HostRequest>,
     pub console: Vec<(LogLevel, String)>,
     timers: BinaryHeap<Timer>,
@@ -184,6 +195,8 @@ pub(crate) struct State {
     pub estate: ElementState,
     /// Typed values, focus and caret.
     pub form: FormState,
+    /// Fields whose value the user edited last (length limits only bind those).
+    pub typed: std::collections::HashSet<NodeId>,
     /// The focused field's value when it gained focus (for `change` on blur).
     pub focus_value: Option<String>,
     /// Element state or form values changed since the last publish.
@@ -213,9 +226,13 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
     STATE.with_borrow_mut(|s| {
         *s = Some(State {
             doc,
-            url,
             viewport,
             dirty: false,
+            generation: 0,
+            sheet_generation: 0,
+            loaded_from: url.clone(),
+            url,
+            styles: Default::default(),
             requests: Vec::new(),
             console: Vec::new(),
             timers: BinaryHeap::new(),
@@ -232,6 +249,7 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             canvases: Default::default(),
             estate: ElementState::default(),
             form: FormState::default(),
+            typed: Default::default(),
             focus_value: None,
             interaction_dirty: false,
             cookies: None,
@@ -289,11 +307,11 @@ impl State {
 // ---------------------------------------------------------------------------------------
 // Argument helpers
 
-fn valid(doc: &Document, id: NodeId) -> bool {
+pub(crate) fn valid(doc: &Document, id: NodeId) -> bool {
     id.index() < doc.len()
 }
 
-fn id_arg(c: &Call, i: usize) -> Option<NodeId> {
+pub(crate) fn id_arg(c: &Call, i: usize) -> Option<NodeId> {
     c.num(i).filter(|&n| n >= 0.0).map(|n| NodeId(n as u32))
 }
 
@@ -305,12 +323,12 @@ fn id_val(id: Option<NodeId>) -> Value {
     id.map(|i| i.0).into()
 }
 
-fn ids(v: impl IntoIterator<Item = NodeId>) -> Value {
+pub(crate) fn ids(v: impl IntoIterator<Item = NodeId>) -> Value {
     Value::list(v.into_iter().map(|i| i.0))
 }
 
 /// Runs `f` on the node if the id is valid, else returns `default`.
-fn on_node<R>(c: &Call, default: R, f: impl FnOnce(&mut State, NodeId) -> R) -> R {
+pub(crate) fn on_node<R>(c: &Call, default: R, f: impl FnOnce(&mut State, NodeId) -> R) -> R {
     let Some(id) = id_arg(c, 0) else { return default };
     with(|st| if valid(&st.doc, id) { f(st, id) } else { default })
 }
@@ -385,7 +403,9 @@ fn set_attr(c: &mut Call) -> Result<Value> {
     on_node(c, (), |st, id| {
         record_attr(st, id, &name);
         st.doc.set_attr(id, &name, &value);
-        st.dirty = true;
+        st.sheet_node_changed(id);
+        st.check_link(id);
+        st.touch();
     });
     Ok(Value::Undefined)
 }
@@ -397,7 +417,9 @@ fn remove_attr(c: &mut Call) -> Result<Value> {
             record_attr(st, id, &name);
         }
         st.doc.remove_attr(id, &name);
-        st.dirty = true;
+        st.sheet_node_changed(id);
+        st.check_link(id);
+        st.touch();
     });
     Ok(Value::Undefined)
 }
@@ -555,7 +577,8 @@ fn set_text(c: &mut Call) -> Result<Value> {
         } else {
             replace_children(st, id, |st| st.doc.set_text_content(id, &t));
         }
-        st.dirty = true;
+        st.sheet_node_changed(id);
+        st.touch();
     });
     Ok(Value::Undefined)
 }
@@ -573,7 +596,8 @@ fn set_inner_html(c: &mut Call) -> Result<Value> {
     on_node(c, (), |st, id| {
         trace(st, "setInnerHTML", id);
         replace_children(st, id, |st| st.doc.set_inner_html(id, &html));
-        st.dirty = true;
+        st.sheet_node_changed(id);
+        st.touch();
         queue_scripts(st, id, true);
     });
     Ok(Value::Undefined)
@@ -616,7 +640,9 @@ fn insert_before(c: &mut Call) -> Result<Value> {
             track_connection(st, child, was_connected);
         }
         if ok {
-            st.dirty = true;
+            st.sheet_node_changed(parent);
+            st.sheet_node_changed(child);
+            st.touch();
             if let Some(op) = old_parent {
                 record_children(st, op, Vec::new(), vec![child], old_siblings.0, old_siblings.1);
             }
@@ -656,6 +682,7 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool) {
         return;
     }
     let candidates: Vec<NodeId> = std::iter::once(root).chain(st.doc.descendants(root)).collect();
+    let base = st.base();
     for n in candidates {
         let Some(e) = st.doc.element(n) else { continue };
         if &*e.name != "script" {
@@ -670,7 +697,7 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool) {
         if (src.is_none() && by_parser) || !st.started_scripts.insert(n) {
             continue;
         }
-        let url = src.as_deref().and_then(|s| st.url.join(s).ok()).map(|u| u.to_string());
+        let url = src.as_deref().and_then(|s| base.join(s).ok()).map(|u| u.to_string());
         match (module, url) {
             (true, url) => {
                 let source = if url.is_none() { st.doc.text_content(n) } else { String::new() };
@@ -693,12 +720,15 @@ fn remove(c: &mut Call) -> Result<Value> {
         let was_connected = st.doc.is_connected(id);
         trace(st, "remove", id);
         let (parent, prev, next) = (st.doc.node(id).parent, st.doc.node(id).prev_sibling, st.doc.node(id).next_sibling);
+        if let Some(p) = parent {
+            st.sheet_node_changed(p);
+        }
         st.doc.detach(id);
         track_connection(st, id, was_connected);
         if let Some(p) = parent {
             record_children(st, p, Vec::new(), vec![id], prev, next);
         }
-        st.dirty = true;
+        st.touch();
     });
     Ok(Value::Undefined)
 }
@@ -712,8 +742,13 @@ fn track_connection(st: &mut State, root: NodeId, was_connected: bool) {
     }
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        if st.doc.element(n).is_some_and(|e| e.name.contains('-')) {
-            st.ce_reactions.push((n, now));
+        match st.doc.element(n).map(|e| &*e.name) {
+            Some("style" | "link" | "base") => {
+                st.sheet_generation += 1;
+                st.check_link(n);
+            }
+            Some(name) if name.contains('-') => st.ce_reactions.push((n, now)),
+            _ => {}
         }
         if let Some(r) = st.doc.shadow_root(n) {
             stack.push(r);
@@ -729,7 +764,7 @@ fn attach_shadow(c: &mut Call) -> Result<Value> {
         if st.doc.shadow_root(host).is_some() || st.doc.shadow_host(host).is_some() {
             return None;
         }
-        st.dirty = true;
+        st.touch();
         Some(st.doc.attach_shadow(host))
     });
     Ok(id_val(id))
@@ -796,7 +831,11 @@ fn take_ce_reactions(_: &mut Call) -> Result<Value> {
 
 fn clone_node(c: &mut Call) -> Result<Value> {
     let deep = c.truthy(1);
-    Ok(id_val(on_node(c, None, |st, id| Some(st.doc.clone_node(id, deep)))))
+    Ok(id_val(on_node(c, None, |st, id| {
+        let copy = st.doc.clone_node(id, deep);
+        st.doc.copy_checked(id, copy);
+        Some(copy)
+    })))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -858,7 +897,7 @@ fn set_title(c: &mut Call) -> Result<Value> {
             }
         };
         st.doc.set_text_content(el, &t);
-        st.dirty = true;
+        st.touch();
     });
     Ok(Value::Undefined)
 }
@@ -872,37 +911,13 @@ fn href(_: &mut Call) -> Result<Value> {
 
 fn resolve(c: &mut Call) -> Result<Value> {
     let u = c.str(0)?;
-    Ok(with(|st| st.url.join(&u).map(|u| s(u.as_str())).unwrap_or_else(|_| s(&u))))
-}
-
-/// `urlParts(url, base)` → [href, protocol, host, hostname, port, pathname, search, hash, origin]
-/// or null for an invalid URL.
-pub(crate) fn url_parts(c: &mut Call) -> Result<Value> {
-    let input = c.str(0)?;
-    let base = c.str(1)?;
-    let parsed = if base.is_empty() { Url::parse(&input) } else { Url::parse(&base).and_then(|b| b.join(&input)) };
-    let Ok(u) = parsed else { return Ok(Value::Null) };
-    let host = u.host_str().unwrap_or("").to_string();
-    let port = u.port().map(|p| p.to_string()).unwrap_or_default();
-    let full_host = if port.is_empty() { host.clone() } else { format!("{host}:{port}") };
-    let parts = [
-        u.as_str().to_string(),
-        format!("{}:", u.scheme()),
-        full_host,
-        host,
-        port,
-        u.path().to_string(),
-        u.query().map(|q| format!("?{q}")).unwrap_or_default(),
-        u.fragment().map(|f| format!("#{f}")).unwrap_or_default(),
-        u.origin().ascii_serialization(),
-    ];
-    Ok(Value::list(parts.iter().map(|p| s(p))))
+    Ok(with(|st| st.base().join(&u).map(|u| s(u.as_str())).unwrap_or_else(|_| s(&u))))
 }
 
 fn navigate(c: &mut Call) -> Result<Value> {
     let u = c.str(0)?;
     with(|st| {
-        if let Ok(abs) = st.url.join(&u) {
+        if let Ok(abs) = st.base().join(&u) {
             st.requests.push(HostRequest::Navigate(abs.to_string()));
         }
     });
@@ -1486,7 +1501,6 @@ pub(crate) fn register(engine: &mut Engine) {
         ("setTitle", set_title, 1),
         ("href", href, 0),
         ("resolve", resolve, 1),
-        ("urlParts", url_parts, 2),
         ("navigate", navigate, 1),
         ("setUrl", set_url, 1),
         ("viewport", viewport, 0),
@@ -1541,6 +1555,7 @@ pub(crate) fn register(engine: &mut Engine) {
         ("takeChanged", take_changed, 1),
         ("getValue", get_value, 1),
         ("setValue", set_value, 2),
+        ("valueEdited", value_edited, 1),
         ("caret", caret, 0),
         ("setCaret", set_caret, 2),
         ("selectionRange", selection_range, 0),
@@ -1548,7 +1563,8 @@ pub(crate) fn register(engine: &mut Engine) {
         ("isFocusable", is_focusable, 1),
         ("hovered", hovered, 0),
     ];
-    engine.register("__oxide", table);
+    let table = [table, crate::css::NATIVES, crate::text::NATIVES].concat();
+    engine.register("__oxide", &table);
 }
 
 /// `OXIDE_TRACE_DOM=1`: logs destructive DOM operations (debugging aid).
@@ -1599,6 +1615,7 @@ impl State {
             self.form.caret = v.chars().count();
             self.form.anchor = None;
         }
+        self.typed.remove(&n);
         self.form.values.insert(n, v);
         self.interaction_dirty = true;
     }
@@ -1630,6 +1647,10 @@ fn take_changed(c: &mut Call) -> Result<Value> {
 
 fn get_value(c: &mut Call) -> Result<Value> {
     Ok(s(&on_node(c, String::new(), |st, id| st.value(id))))
+}
+
+fn value_edited(c: &mut Call) -> Result<Value> {
+    Ok(on_node(c, false, |st, id| st.typed.contains(&id)).into())
 }
 
 fn set_value(c: &mut Call) -> Result<Value> {

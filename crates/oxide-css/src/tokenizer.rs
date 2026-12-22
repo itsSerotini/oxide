@@ -30,31 +30,48 @@ pub enum Token {
     CloseCurly,
 }
 
+/// Writes a name as CSS text (CSSOM "serialize an identifier"): `md:flex` is `md\:flex`.
+/// `ident`: it must not start with a digit either.
+fn escape(name: &str, ident: bool, out: &mut String) {
+    use std::fmt::Write as _;
+    for (i, c) in name.chars().enumerate() {
+        let lead = i == 0 || (i == 1 && name.starts_with('-'));
+        if (ident && lead && c.is_ascii_digit()) || c.is_ascii_control() {
+            let _ = write!(out, "\\{:x} ", c as u32);
+        } else {
+            if !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()) || name == "-" {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+}
+
 impl Token {
     /// Serialises back to CSS text (used after `var()` substitution).
     pub fn to_css(&self, out: &mut String) {
         use std::fmt::Write as _;
         match self {
-            Token::Ident(s) => out.push_str(s),
+            Token::Ident(s) => escape(s, true, out),
             Token::Function(s) => {
-                out.push_str(s);
+                escape(s, true, out);
                 out.push('(');
             }
             Token::AtKeyword(s) => {
                 out.push('@');
-                out.push_str(s);
+                escape(s, true, out);
             }
-            Token::Hash(s, _) => {
+            Token::Hash(s, id) => {
                 out.push('#');
-                out.push_str(s);
+                escape(s, *id, out);
             }
             Token::String(s) => {
                 out.push('"');
-                out.push_str(&s.replace('"', "\\\""));
+                out.push_str(&s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\a "));
                 out.push('"');
             }
             Token::Url(s) => {
-                let _ = write!(out, "url(\"{s}\")");
+                let _ = write!(out, "url(\"{}\")", s.replace('\\', "\\\\").replace('"', "\\\""));
             }
             Token::BadString | Token::BadUrl => {}
             Token::Delim(c) => out.push(*c),

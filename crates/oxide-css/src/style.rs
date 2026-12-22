@@ -7,6 +7,8 @@
 //!    importance, specificity and source order, resolves custom properties and `var()`,
 //!    expands shorthands and computes values against the parent (inheritance).
 
+pub mod resolve;
+
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -52,6 +54,32 @@ pub enum Display {
 impl Display {
     pub fn is_inline_level(self) -> bool {
         matches!(self, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Display::None => "none",
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::InlineBlock => "inline-block",
+            Display::FlowRoot => "flow-root",
+            Display::Flex => "flex",
+            Display::InlineFlex => "inline-flex",
+            Display::Grid => "grid",
+            Display::InlineGrid => "inline-grid",
+            Display::ListItem => "list-item",
+            Display::Table => "table",
+            Display::InlineTable => "inline-table",
+            Display::TableRowGroup => "table-row-group",
+            Display::TableHeaderGroup => "table-header-group",
+            Display::TableFooterGroup => "table-footer-group",
+            Display::TableRow => "table-row",
+            Display::TableCell => "table-cell",
+            Display::TableColumnGroup => "table-column-group",
+            Display::TableColumn => "table-column",
+            Display::TableCaption => "table-caption",
+            Display::Contents => "contents",
+        }
     }
 
     fn blockify(self) -> Self {
@@ -1665,11 +1693,23 @@ fn build_index<'a>(
     index
 }
 
-/// The stylesheets of each shadow tree: its `<style>` elements, parsed (and cached, as
-/// every instance of a component usually carries the same styles).
+/// The stylesheets of each shadow tree: its `<style>` elements and the sheets it adopted,
+/// parsed (and cached, as every instance of a component usually carries the same styles).
 fn shadow_sheets(doc: &Document) -> Vec<(NodeId, Vec<Arc<Stylesheet>>)> {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, Arc<Stylesheet>>>> = OnceLock::new();
+    fn parsed(cache: &Mutex<HashMap<String, Arc<Stylesheet>>>, text: &str) -> Arc<Stylesheet> {
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = c.get(text) {
+            return s.clone();
+        }
+        if c.len() > 512 {
+            c.clear();
+        }
+        let s = Arc::new(parse_stylesheet(text));
+        c.insert(text.to_string(), s.clone());
+        s
+    }
     if !doc.has_shadow_roots() {
         return Vec::new();
     }
@@ -1680,15 +1720,10 @@ fn shadow_sheets(doc: &Document) -> Vec<(NodeId, Vec<Arc<Stylesheet>>)> {
         let mut sheets = Vec::new();
         for n in doc.descendants(root) {
             if doc.element(n).is_some_and(|e| &*e.name == "style") {
-                let text = doc.text_content(n);
-                let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-                if c.len() > 512 {
-                    c.clear();
-                }
-                let sheet = c.entry(text).or_insert_with_key(|t| Arc::new(crate::parser::parse_stylesheet(t))).clone();
-                sheets.push(sheet);
+                sheets.push(parsed(cache, &doc.style_text(n)));
             }
         }
+        sheets.extend(doc.adopted_sheets(root).map(|css| parsed(cache, css)));
         out.push((root, sheets));
     }
     out

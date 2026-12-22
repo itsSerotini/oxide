@@ -19,6 +19,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use oxide_css::sheets::{SheetPart, same_sheets};
 use oxide_css::{StyleContext, Stylesheet, compute_styles, restyle_for_state};
 use oxide_js::{FetchResponse, LogLevel};
 pub use oxide_js::{KeyInput, Modifiers};
@@ -68,7 +69,7 @@ impl PageSender {
             PageSender::Thread(tx) => match msg {
                 ToPage::Host(m) => tx.send(m).is_ok(),
                 // Thread renderers read cookies and sync modules directly and never get an Init over the wire.
-                ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::Init(_) => true,
+                ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::Sheet(..) | ToPage::Init(_) => true,
             },
             PageSender::Process(stdin) => {
                 let mut w = stdin.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,6 +147,8 @@ enum BrokerMsg {
     /// The user's answer to an unresponsive page.
     Wait,
     Stop,
+    /// A stylesheet this broker fetched has settled (it is in the page's store).
+    SheetLoaded(String),
     /// The page's viewport changed size (or another media feature changed).
     Viewport(oxide_css::media::MediaContext),
 }
@@ -157,6 +160,7 @@ struct ThreadLink {
     rt: tokio::runtime::Handle,
     page: Url,
     top: Url,
+    sheets: Arc<oxide_css::sheets::SheetStore>,
 }
 
 impl Link for ThreadLink {
@@ -174,6 +178,10 @@ impl Link for ThreadLink {
 
     fn load_script(&self, url: &Url) -> Result<String, String> {
         self.rt.block_on(fetch_script_text(&self.net, url.clone(), &self.top))
+    }
+
+    fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<SheetPart>>> {
+        self.sheets.parts(url)
     }
 }
 
@@ -214,6 +222,7 @@ pub fn spawn(
                 rt: rt.clone(),
                 page: page.url.clone(),
                 top: page.top.clone(),
+                sheets: page.sheet_store.clone(),
             });
             std::thread::Builder::new()
                 .name(format!("oxide-js-{}", tab.0))
@@ -230,6 +239,10 @@ pub fn spawn(
     };
     let page_for_images = page.clone();
     let broker = Broker {
+        me: broker_tx.clone(),
+        sheets_requested: Default::default(),
+        sheets_awaited: Default::default(),
+        fonts_requested: crate::fonts::font_faces(&page_for_images.sheets).into_iter().collect(),
         tab,
         nav,
         page,
@@ -330,6 +343,13 @@ fn launch(
 
 struct Broker {
     tab: TabId,
+    /// This broker's own inbox, for work it finishes elsewhere.
+    me: Sender<BrokerMsg>,
+    /// Stylesheets fetched since the page loaded, and those a `<link>` waits to hear of.
+    sheets_requested: std::collections::HashSet<String>,
+    sheets_awaited: std::collections::HashSet<String>,
+    /// Web fonts fetched, by the page loader or here.
+    fonts_requested: std::collections::HashSet<crate::fonts::FontFace>,
     nav: u64,
     /// The latest snapshot (sent or not): styles diff against it.
     page: Arc<Page>,
@@ -344,8 +364,8 @@ struct Broker {
     closing: Arc<AtomicBool>,
     /// The tab's DevTools log (console output, blocked requests).
     log: Option<SharedLog>,
-    /// Whether the current document's styles use viewport units, keyed by document.
-    viewport_units: Option<(usize, bool)>,
+    /// Whether the current document's styles use viewport units, keyed by document and sheets.
+    viewport_units: Option<((usize, usize), bool)>,
     storage: Arc<crate::storage::LocalStorage>,
     /// Whose `localStorage` the page uses (`None`: an opaque origin).
     storage_key: Option<crate::storage::StorageKey>,
@@ -372,6 +392,8 @@ struct Broker {
 
 /// Images one page may have the browser fetch (beyond those it loaded with).
 const MAX_PAGE_IMAGES: usize = 2000;
+/// Stylesheets one page may have the browser fetch (beyond those it loaded with).
+const MAX_PAGE_SHEETS: usize = 1000;
 /// Largest single byte range the broker will fetch for a progressive media element.
 const MAX_MEDIA_FETCH: u64 = 4 << 20;
 /// Maximum concurrent progressive media range fetches per page.
@@ -514,6 +536,83 @@ impl Broker {
         });
     }
 
+    /// Fetches a stylesheet into the page's store (once).
+    fn fetch_sheet(&mut self, url: Url) {
+        if self.sheets_requested.len() >= MAX_PAGE_SHEETS || !self.sheets_requested.insert(url.to_string()) {
+            return;
+        }
+        let (net, top, store, me, media) =
+            (self.net.clone(), self.page.top.clone(), self.page.sheet_store.clone(), self.me.clone(), self.page.media);
+        self.rt.spawn(async move {
+            let parts = crate::page::fetch_sheet(net, url.clone(), top, media, Vec::new(), 0).await;
+            let u = url.to_string();
+            let _ = tokio::task::spawn_blocking(move || store.insert(&u, parts)).await;
+            let _ = me.send(BrokerMsg::SheetLoaded(url.into()));
+        });
+    }
+
+    /// A `<link>` of the page wants stylesheet `url` (untrusted: any string).
+    fn load_sheet(&mut self, url: String) {
+        let parsed = Url::parse(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "data"));
+        let settled = match &parsed {
+            Some(u) if self.sheets_requested.contains(u.as_str()) || self.sheets_requested.len() < MAX_PAGE_SHEETS => {
+                self.page.sheet_store.outcome(u.as_str())
+            }
+            _ => Some(false),
+        };
+        match (settled, parsed) {
+            (Some(ok), _) => {
+                self.to_page.send(ToPage::Host(HostMsg::SheetLoaded { url, ok }));
+            }
+            (None, Some(u)) => {
+                self.sheets_awaited.insert(u.to_string());
+                self.fetch_sheet(u);
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Restyles the current document if the sheets it has changed (one of them loaded).
+    fn sheets_changed(&mut self) {
+        let p = self.page.clone();
+        let sheets = p.sheet_store.assemble(&p.document, &p.loaded_from, &p.media).sheets;
+        if same_sheets(&sheets, &p.sheets) {
+            return;
+        }
+        let t = Instant::now();
+        let refs: Vec<&Stylesheet> = sheets.iter().collect();
+        let styles = Arc::new(compute_styles(&p.document, &refs, &StyleContext { media: p.media, state: p.styles.state }));
+        let snapshot = Arc::new(Page { styles, sheets: Arc::new(sheets), scripts: Arc::new(Vec::new()), ..(*p).clone() });
+        self.motion.restyled(Instant::now(), Some(&p.styles), &snapshot.styles, &snapshot.document, &snapshot.sheets);
+        self.page = snapshot.clone();
+        crate::svg::rasterize_inline(&snapshot.document, &snapshot.styles, &snapshot.images, &mut self.svgs);
+        self.fetch_new_images(&snapshot);
+        self.fetch_new_fonts(&snapshot);
+        tracing::debug!(tab = self.tab.0, ms = t.elapsed().as_secs_f32() * 1000.0, "restyled for a stylesheet");
+        let _ = self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
+        (self.wake)();
+    }
+
+    /// Fetches web fonts that stylesheets added since the page loaded declare.
+    fn fetch_new_fonts(&mut self, page: &Arc<Page>) {
+        let faces: Vec<_> = crate::fonts::font_faces(&page.sheets)
+            .into_iter()
+            .filter(|f| self.fonts_requested.len() < crate::fonts::MAX_FONTS && self.fonts_requested.insert(f.clone()))
+            .collect();
+        if faces.is_empty() {
+            return;
+        }
+        let (net, page, events, wake, tab, nav) =
+            (self.net.clone(), page.clone(), self.events.clone(), self.wake.clone(), self.tab, self.nav);
+        self.rt.spawn(async move {
+            let notify = move || {
+                let _ = events.send(LoadEvent::ImagesUpdated { tab, nav });
+                wake();
+            };
+            crate::fonts::load_faces(&net, &page, faces, &notify).await;
+        });
+    }
+
     fn report_unresponsive(&self, unresponsive: bool) {
         let _ = self.events.send(LoadEvent::Unresponsive { tab: self.tab, nav: self.nav, unresponsive });
         (self.wake)();
@@ -533,6 +632,7 @@ impl Broker {
         batch.extend(rx.try_iter());
         let mut pending: Option<(Option<Arc<oxide_html::Document>>, Url, oxide_css::ElementState, oxide_html::FormState)> = None;
         let mut viewport = None;
+        let mut sheet_loaded = false;
         for m in batch {
             match m {
                 BrokerMsg::Page(FromPage::Update { document, url, state, form }) => {
@@ -569,6 +669,13 @@ impl Broker {
                     self.handle(other);
                 }
                 BrokerMsg::Viewport(m) => viewport = Some(m),
+                BrokerMsg::SheetLoaded(url) => {
+                    if self.sheets_awaited.remove(&url) {
+                        let ok = self.page.sheet_store.outcome(&url) == Some(true);
+                        self.to_page.send(ToPage::Host(HostMsg::SheetLoaded { url, ok }));
+                    }
+                    sheet_loaded = true;
+                }
                 BrokerMsg::Wait => {
                     if self.watchdog.wait(Instant::now()) {
                         self.report_unresponsive(false);
@@ -589,6 +696,9 @@ impl Broker {
         }
         if let Some((d, u, s, f)) = pending.take() {
             self.publish(d, u, s, f);
+        }
+        if sheet_loaded {
+            self.sheets_changed();
         }
         if let Some(m) = viewport {
             self.resize(m);
@@ -738,6 +848,11 @@ impl Broker {
                 });
             }
             FromPage::LoadImage(url) => self.load_image(url),
+            FromPage::LoadSheet(url) => self.load_sheet(url),
+            FromPage::GetSheetSync(url) => {
+                let parts = self.page.sheet_store.parts(&url);
+                self.to_page.send(ToPage::Sheet(url, parts));
+            }
             // Classic scripts, like `<script src>`: readable cross-origin (`importScripts`).
             FromPage::LoadScriptSync { id, url } => {
                 let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.top.clone());
@@ -908,7 +1023,7 @@ impl Broker {
         self.to_page.send(ToPage::Host(HostMsg::Resize(media.width, media.height)));
         let refs: Vec<&Stylesheet> = p.sheets.iter().collect();
         let size_changed = (p.media.width, p.media.height) != (media.width, media.height);
-        let doc_key = Arc::as_ptr(&p.document) as usize;
+        let doc_key = (Arc::as_ptr(&p.document) as usize, Arc::as_ptr(&p.sheets) as usize);
         let vp_units = match self.viewport_units {
             Some((k, v)) if k == doc_key => v,
             _ => {
@@ -946,8 +1061,17 @@ impl Broker {
         let p = self.page.clone();
         // `history.pushState` may change the URL, never the origin.
         let url = if self.same_origin(&url) { url } else { p.url.clone() };
-        let refs: Vec<&Stylesheet> = p.sheets.iter().collect();
         let ctx = StyleContext { media: p.media, state };
+        // Scripts add stylesheets: the document says which it has now.
+        let mut sheets = p.sheets.clone();
+        if let Some(d) = &document {
+            let now = p.sheet_store.assemble(d, &p.loaded_from, &p.media);
+            if !same_sheets(&now.sheets, &sheets) {
+                sheets = Arc::new(now.sheets);
+            }
+            now.missing.into_iter().for_each(|u| self.fetch_sheet(u));
+        }
+        let refs: Vec<&Stylesheet> = sheets.iter().collect();
         let dom = document.is_some();
         let (document, styles, restyled) = match document {
             Some(document) => {
@@ -977,7 +1101,9 @@ impl Broker {
             images: p.images.clone(),
             fonts: p.fonts.clone(),
             players: p.players.clone(),
-            sheets: p.sheets.clone(),
+            sheets,
+            sheet_store: p.sheet_store.clone(),
+            loaded_from: p.loaded_from.clone(),
             media: p.media,
             // Already executed: snapshots never rerun scripts.
             scripts: Arc::new(Vec::new()),
@@ -986,6 +1112,9 @@ impl Broker {
         self.page = snapshot.clone();
         let svgs = crate::svg::rasterize_inline(&snapshot.document, &snapshot.styles, &snapshot.images, &mut self.svgs);
         self.fetch_new_images(&snapshot);
+        if !Arc::ptr_eq(&snapshot.sheets, &p.sheets) {
+            self.fetch_new_fonts(&snapshot);
+        }
         if !visible {
             if svgs {
                 let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
