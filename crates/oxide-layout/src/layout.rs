@@ -1,6 +1,8 @@
-//! The layout algorithms. Every box is laid out once into a [`Fragment`] with
-//! coordinates relative to its parent, so parents can position children after sizing
-//! them (flex, tables, centring) without re-running layout.
+//! The layout algorithms. Every box is laid out into a [`Fragment`] with coordinates
+//! relative to its parent, so parents can position children after sizing them (flex,
+//! tables, centring) without re-running layout. Only a flex or grid item whose container
+//! settles on another height than its own, and whose contents depend on that, is laid
+//! out a second time.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -64,7 +66,18 @@ pub fn layout_document_with(
     stats.box_time = t.elapsed();
 
     let t = Instant::now();
-    let mut ctx = Ctx { m, doc, form, intrinsic: HashMap::new(), pieces: HashMap::new(), abs: Vec::new() };
+    let mut ctx = Ctx {
+        m,
+        doc,
+        form,
+        intrinsic: HashMap::new(),
+        pieces: HashMap::new(),
+        abs: Vec::new(),
+        forced_h: None,
+        redoing: 0,
+        redone: 0,
+        redo_limit: 4 * stats.boxes + 64,
+    };
     ctx.abs.push(AbsFrame { owner: std::ptr::null(), pending: Vec::new() });
     let mut bfc = Bfc::default();
     let m_root = margins(&root.style, viewport_w);
@@ -196,6 +209,103 @@ fn clamp_intrinsic_width(s: &ComputedStyle, w: f32) -> f32 {
 fn definite(l: LPA, base: Option<f32>) -> Option<f32> {
     let l = l.lp()?;
     if l.percent != 0.0 { Some(l.resolve(base?)) } else { Some(l.px) }
+}
+
+/// Clamps a border-box height by `min-height` and `max-height`.
+fn clamp_height(s: &ComputedStyle, h: f32, cb_w: f32, cb_h: Option<f32>) -> f32 {
+    let outer = |l: LPA| definite(l, cb_h).map(|v| border_box_height(s, v, cb_w));
+    let h = outer(s.max_height.map_or(LPA::Auto, LPA::Lp)).map_or(h, |max| h.min(max));
+    outer(s.min_height).map_or(h, |min| h.max(min))
+}
+
+/// Whether a container may set this box's height. Tables and replaced elements have
+/// sizes of their own.
+fn takes_height(b: &LayoutBox) -> bool {
+    !matches!(b.kind, BoxKind::Table | BoxKind::Replaced(_))
+}
+
+/// Whether anything inside `b` is laid out differently when its height changes.
+fn uses_height(b: &LayoutBox) -> bool {
+    fn percent(s: &ComputedStyle) -> bool {
+        let p = |l: LPA| l.lp().is_some_and(|l| l.percent != 0.0);
+        p(s.height) || p(s.min_height) || s.max_height.is_some_and(|l| l.percent != 0.0)
+    }
+    fn children(b: &LayoutBox) -> impl Iterator<Item = &LayoutBox> {
+        let inline = if let BoxKind::Inline(items) = &b.kind { items.as_slice() } else { &[] };
+        let atomics = inline.iter().filter_map(|i| if let InlineItem::Atomic { lbox, .. } = i { Some(&**lbox) } else { None });
+        b.children.iter().chain(atomics)
+    }
+    fn flows(b: &LayoutBox) -> bool {
+        children(b).any(|c| percent(&c.style) || (c.node.is_none() && flows(c)))
+    }
+    fn positions(b: &LayoutBox) -> bool {
+        children(b).any(|c| c.is_out_of_flow() || (c.style.position == Position::Static && positions(c)))
+    }
+    let s = &b.style;
+    matches!(b.kind, BoxKind::Flex)
+        || s.overflow_x != Overflow::Visible
+        || s.overflow_y != Overflow::Visible
+        || flows(b)
+        || (s.position != Position::Static && positions(b))
+}
+
+/// A flex item along the main axis; sizes are of its border box.
+struct Flexible {
+    base: f32,
+    min: f32,
+    max: f32,
+    grow: f32,
+    shrink: f32,
+}
+
+/// Shares `space` among flex items (CSS Flexbox §9.7).
+fn flex_sizes(items: &[Flexible], space: f32) -> Vec<f32> {
+    let hyp = |i: &Flexible| i.base.min(i.max).max(i.min);
+    let growing = items.iter().map(hyp).sum::<f32>() < space;
+    let factor = |i: &Flexible| if growing { i.grow } else { i.shrink * i.base };
+    let mut sizes: Vec<f32> = items.iter().map(hyp).collect();
+    let mut open: Vec<usize> = (0..items.len())
+        .filter(|&k| {
+            let i = &items[k];
+            factor(i) > 0.0 && if growing { i.base <= sizes[k] } else { i.base >= sizes[k] }
+        })
+        .collect();
+    let mut first_free = None;
+    while !open.is_empty() {
+        let used: f32 = (0..items.len()).map(|k| if open.contains(&k) { items[k].base } else { sizes[k] }).sum();
+        let mut free = space - used;
+        let initial = *first_free.get_or_insert(free);
+        // Factors under 1 in all ask for only that part of the space.
+        let asked: f32 = open.iter().map(|&k| if growing { items[k].grow } else { items[k].shrink }).sum();
+        if asked < 1.0 && (initial * asked).abs() < free.abs() {
+            free = initial * asked;
+        }
+        if (growing && free <= 0.0) || (!growing && free >= 0.0) {
+            open.iter().for_each(|&k| sizes[k] = hyp(&items[k]));
+            break;
+        }
+        let total: f32 = open.iter().map(|&k| factor(&items[k])).sum();
+        let mut violation = 0.0;
+        let tried: Vec<(usize, f32, f32)> = open
+            .iter()
+            .map(|&k| {
+                let want = items[k].base + free * factor(&items[k]) / total;
+                let got = want.min(items[k].max).max(items[k].min);
+                violation += got - want;
+                (k, want, got)
+            })
+            .collect();
+        // Items that hit a limit keep it, and the rest share again.
+        open.clear();
+        for (k, want, got) in tried {
+            sizes[k] = got;
+            let settled = violation.abs() < 0.01 || (violation > 0.0 && got > want) || (violation < 0.0 && got < want);
+            if !settled {
+                open.push(k);
+            }
+        }
+    }
+    sizes
 }
 
 fn collapse(a: f32, b: f32) -> f32 {
@@ -472,6 +582,13 @@ struct Ctx<'t, 'm> {
     intrinsic: HashMap<*const LayoutBox, (f32, f32)>,
     pieces: HashMap<*const LayoutBox, Rc<Vec<Piece>>>,
     abs: Vec<AbsFrame<'t>>,
+    /// The border-box height the next [`Ctx::block`] call gives its box.
+    forced_h: Option<f32>,
+    /// How many second passes the current box is inside of, the boxes laid out in such
+    /// passes so far, and how many of those there may be.
+    redoing: u32,
+    redone: usize,
+    redo_limit: usize,
 }
 
 /// A text run being accumulated on a line: (text, x, width, style, link, decoration).
@@ -501,6 +618,7 @@ impl<'t> Ctx<'t, '_> {
         forced_w: Option<f32>,
         absorb_top: bool,
     ) -> Fragment {
+        let forced_h = self.forced_h.take();
         let s = &*b.style;
         let bd = border(s);
         let pd = padding(s, cb_w);
@@ -533,15 +651,22 @@ impl<'t> Ctx<'t, '_> {
             bb_w = clamp_width(s, bb_w, cb_w);
         }
         let mut content_w = (bb_w - bd.h() - pd.h()).max(0.0);
+        if self.redoing > 0 {
+            self.redone += 1;
+        }
 
         let new_bfc = establishes_bfc(b);
         let mut own_bfc = Bfc::default();
         let (bfc, origin) = if new_bfc { (&mut own_bfc, (0.0, 0.0)) } else { (bfc, at) };
         let content_origin = (origin.0 + bd.l + pd.l, origin.1 + bd.t + pd.t);
-        let spec_h = definite(s.height, cb_h).map(|h| match s.box_sizing {
+        let content_of = |h: f32| match s.box_sizing {
             BoxSizing::BorderBox => (h - bd.v() - pd.v()).max(0.0),
             BoxSizing::ContentBox => h,
-        });
+        };
+        let spec_h = match forced_h {
+            Some(h) => Some((h - bd.v() - pd.v()).max(0.0)),
+            None => definite(s.height, cb_h).map(content_of),
+        };
 
         let positioned = s.position != Position::Static;
         if positioned {
@@ -558,12 +683,25 @@ impl<'t> Ctx<'t, '_> {
                 h
             }
             BoxKind::Inline(items) => {
-                let (h, base) = self.inline(b, items, content_w, spec_h, bfc, content_origin, off, &mut frag);
+                // An anonymous box isn't a containing block: percentages look through it.
+                let base_h = if b.node.is_none() { spec_h.or(cb_h) } else { spec_h };
+                let (h, base) = self.inline(b, items, content_w, base_h, bfc, content_origin, off, &mut frag);
                 frag.baseline = base;
                 h
             }
-            BoxKind::Flex if grid::is_grid(b) => self.grid(b, content_w, spec_h, off, &mut frag),
-            BoxKind::Flex => self.flex(b, content_w, spec_h, off, &mut frag),
+            BoxKind::Flex => {
+                let h = self.flex_or_grid(b, content_w, spec_h, off, &mut frag);
+                // `min-height` leaves space to share out as well (`min-height: 100vh` with
+                // a growing middle).
+                match definite(s.min_height, cb_h).map(content_of) {
+                    Some(min) if spec_h.is_none() && min > h + 0.5 && self.may_redo() => {
+                        frag.children.clear();
+                        frag.baseline = None;
+                        self.redo(|c| c.flex_or_grid(b, content_w, Some(min), off, &mut frag))
+                    }
+                    _ => h,
+                }
+            }
             BoxKind::Table => {
                 let (w, h) = self.table(b, cb_w, content_w, forced_w.is_some() || s.width.lp().is_some(), off, &mut frag);
                 content_w = w;
@@ -639,11 +777,13 @@ impl<'t> Ctx<'t, '_> {
             content_h = content_h.max(own_bfc.bottom() - (bd.t + pd.t));
         }
         let mut h = spec_h.unwrap_or(content_h);
-        if let Some(max) = definite(s.max_height.map_or(LPA::Auto, LPA::Lp), cb_h) {
-            h = h.min(max);
-        }
-        if let Some(min) = definite(s.min_height, cb_h) {
-            h = h.max(min);
+        if forced_h.is_none() {
+            if let Some(max) = definite(s.max_height.map_or(LPA::Auto, LPA::Lp), cb_h) {
+                h = h.min(content_of(max));
+            }
+            if let Some(min) = definite(s.min_height, cb_h) {
+                h = h.max(content_of(min));
+            }
         }
         bb_w = content_w + bd.h() + pd.h();
         frag.rect.w = bb_w;
@@ -685,6 +825,57 @@ impl<'t> Ctx<'t, '_> {
             }
         }
         frag
+    }
+
+    fn flex_or_grid(&mut self, b: &'t LayoutBox, content_w: f32, spec_h: Option<f32>, off: (f32, f32), frag: &mut Fragment) -> f32 {
+        if grid::is_grid(b) { self.grid(b, content_w, spec_h, off, frag) } else { self.flex(b, content_w, spec_h, off, frag) }
+    }
+
+    /// Like [`Ctx::block`] for a box in a formatting context of its own whose border-box
+    /// height its container has settled: percentages and stretched children inside it
+    /// have that height to go by.
+    fn block_at_height(&mut self, b: &'t LayoutBox, cb: (f32, Option<f32>), w: Option<f32>, h: f32) -> Fragment {
+        self.forced_h = Some(h.max(0.0));
+        self.block(b, cb.0, cb.1, &mut Bfc::default(), (0.0, 0.0), w, false)
+    }
+
+    /// Whether boxes may still be laid out twice. Nested containers can multiply such
+    /// passes, so a document gets a fixed amount of them.
+    fn may_redo(&self) -> bool {
+        self.redone < self.redo_limit
+    }
+
+    /// Lays something out a second time. Its absolutely positioned boxes are waiting for
+    /// their containing blocks already: the new entries replace those.
+    fn redo<R>(&mut self, layout: impl FnOnce(&mut Self) -> R) -> R {
+        let before: Vec<usize> = self.abs.iter().map(|f| f.pending.len()).collect();
+        self.redoing += 1;
+        let r = layout(self);
+        self.redoing -= 1;
+        for (frame, n) in self.abs.iter_mut().zip(before) {
+            for p in frame.pending.split_off(n) {
+                match frame.pending.iter_mut().find(|q| std::ptr::eq(q.b, p.b)) {
+                    Some(q) => *q = p,
+                    None => frame.pending.push(p),
+                }
+            }
+        }
+        r
+    }
+
+    /// Gives an item that was laid out at its own height (`f`) the height `h` its
+    /// container settled on, laying it out again if anything inside depends on it.
+    fn set_height(&mut self, b: &'t LayoutBox, cb: (f32, Option<f32>), w: Option<f32>, f: &mut Fragment, h: f32) {
+        if (f.rect.h - h).abs() < 0.5 {
+            return;
+        }
+        if !takes_height(b) {
+            f.rect.h = h.max(f.rect.h);
+        } else if uses_height(b) && self.may_redo() {
+            *f = self.redo(|c| c.block_at_height(b, cb, w, h));
+        } else {
+            f.rect.h = h;
+        }
     }
 
     /// The top margin of `b` after collapsing with its first in-flow child's.
@@ -834,11 +1025,19 @@ impl<'t> Ctx<'t, '_> {
                 self.shrink_to_fit(b, avail, cb.w)
             }
         };
-        let mut f = self.block(b, cb.w, Some(cb.h), &mut Bfc::default(), (0.0, 0.0), Some(w), false);
-        if s.height.is_auto()
-            && let (Some(t), Some(bo)) = (t, bo)
-        {
-            f.rect.h = (cb.h - t - bo - mg.t - mg.b).max(f.rect.h);
+        let between = match (t, bo) {
+            (Some(t), Some(bo)) if s.height.is_auto() => Some(cb.h - t - bo - mg.t - mg.b),
+            _ => None,
+        };
+        let mut f = match between {
+            Some(h) if takes_height(b) => {
+                let h = clamp_height(s, h.max(0.0), cb.w, Some(cb.h));
+                self.block_at_height(b, (cb.w, Some(cb.h)), Some(w), h)
+            }
+            _ => self.block(b, cb.w, Some(cb.h), &mut Bfc::default(), (0.0, 0.0), Some(w), false),
+        };
+        if let Some(h) = between {
+            f.rect.h = f.rect.h.max(if takes_height(b) { 0.0 } else { h });
         }
         f.rect.x = match (l, r) {
             (Some(l), _) => cb.x + l + mg.l,
@@ -1491,8 +1690,22 @@ impl<'t> Ctx<'t, '_> {
                 // Lay out items at their main sizes.
                 let mut frags: Vec<Fragment> = Vec::new();
                 let mut cross = 0.0f32;
+                let stretches = |b: &LayoutBox, mg: &Margins| {
+                    let align = match b.style.align_self {
+                        Alignment::Auto => s.align_items,
+                        a => a,
+                    };
+                    matches!(align, Alignment::Normal | Alignment::Stretch) && b.style.height.is_auto() && !mg.auto_t && !mg.auto_b
+                };
                 for it in &its[range.clone()] {
-                    let f = self.block(it.b, content_w, spec_h, &mut Bfc::default(), (0.0, 0.0), Some(it.target.max(0.0)), false);
+                    let w = Some(it.target.max(0.0));
+                    let f = match spec_h.filter(|_| single_line && takes_height(it.b) && stretches(it.b, &it.mg)) {
+                        Some(h) => {
+                            let h = clamp_height(&it.b.style, h - it.mg.t - it.mg.b, content_w, spec_h);
+                            self.block_at_height(it.b, (content_w, spec_h), w, h)
+                        }
+                        None => self.block(it.b, content_w, spec_h, &mut Bfc::default(), (0.0, 0.0), w, false),
+                    };
                     cross = cross.max(f.rect.h + it.mg.t + it.mg.b);
                     frags.push(f);
                 }
@@ -1526,8 +1739,9 @@ impl<'t> Ctx<'t, '_> {
                     let cy = match align {
                         Alignment::Center => (cross - item_cross) / 2.0,
                         Alignment::FlexEnd | Alignment::End | Alignment::SelfEnd => cross - item_cross,
-                        Alignment::Normal | Alignment::Stretch if it.b.style.height.is_auto() && !it.mg.auto_t && !it.mg.auto_b => {
-                            f.rect.h = (cross - it.mg.t - it.mg.b).max(f.rect.h);
+                        _ if stretches(it.b, &it.mg) => {
+                            let h = clamp_height(&it.b.style, cross - it.mg.t - it.mg.b, content_w, spec_h);
+                            self.set_height(it.b, (content_w, spec_h), Some(it.target.max(0.0)), f, h);
                             0.0
                         }
                         _ => 0.0,
@@ -1572,7 +1786,8 @@ impl<'t> Ctx<'t, '_> {
             y
         } else {
             // Column direction.
-            let mut frags: Vec<(Fragment, Margins, &LayoutBox)> = Vec::new();
+            let mut frags: Vec<(Fragment, Margins, &'t LayoutBox)> = Vec::new();
+            let mut flexible: Vec<Flexible> = Vec::new();
             for c in items {
                 let mg = margins(&c.style, content_w);
                 let align = match c.style.align_self {
@@ -1586,22 +1801,31 @@ impl<'t> Ctx<'t, '_> {
                 } else {
                     self.shrink_to_fit(c, (content_w - mg.l - mg.r).max(0.0), content_w)
                 };
-                let f = self.block(c, content_w, None, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
+                let f = self.block(c, content_w, spec_h, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
+                let st = &c.style;
+                let outer = |l: LPA| definite(l, spec_h).map(|h| border_box_height(st, h, content_w));
+                // The automatic minimum is the content's height; an item with a height of
+                // its own keeps that (its content isn't measured apart).
+                let min = outer(st.min_height).unwrap_or(if st.overflow_y == Overflow::Visible { f.rect.h } else { 0.0 });
+                flexible.push(Flexible {
+                    base: outer(st.flex_basis).filter(|_| spec_h.is_some()).unwrap_or(f.rect.h),
+                    min,
+                    max: outer(st.max_height.map_or(LPA::Auto, LPA::Lp)).unwrap_or(f32::MAX).max(min),
+                    grow: st.flex_grow,
+                    shrink: st.flex_shrink,
+                });
                 frags.push((f, mg, c));
             }
             let gaps = row_gap * frags.len().saturating_sub(1) as f32;
-            let sum: f32 = frags.iter().map(|(f, mg, _)| f.rect.h + mg.t + mg.b).sum::<f32>() + gaps;
-            let mut free = spec_h.map_or(0.0, |h| h - sum);
-            if free > 0.0 {
-                let grow: f32 = frags.iter().map(|(_, _, c)| c.style.flex_grow).sum();
-                if grow > 0.0 {
-                    for (f, _, c) in &mut frags {
-                        f.rect.h += free * c.style.flex_grow / grow.max(1.0);
-                    }
-                    free = 0.0;
+            if let Some(h) = spec_h {
+                let around: f32 = frags.iter().map(|(_, mg, _)| mg.t + mg.b).sum();
+                for ((f, _, c), size) in frags.iter_mut().zip(flex_sizes(&flexible, h - gaps - around)) {
+                    let w = f.rect.w;
+                    self.set_height(c, (content_w, spec_h), Some(w), f, size);
                 }
             }
-            let free = free.max(0.0);
+            let sum: f32 = frags.iter().map(|(f, mg, _)| f.rect.h + mg.t + mg.b).sum::<f32>() + gaps;
+            let free = spec_h.map_or(0.0, |h| h - sum).max(0.0);
             let k = frags.len() as f32;
             let (mut y, between) = match s.justify_content {
                 Alignment::FlexEnd | Alignment::End => (free, 0.0),
@@ -2781,5 +3005,90 @@ mod tests {
         assert_eq!((underline.x - t[0].1, underline.w), (5.0, 15.0), "under the three composed characters");
         let caret = rects.iter().find(|r| r.w == 1.0 && r.h > 1.0).expect("a caret");
         assert_eq!(caret.x - t[0].1, 20.0, "the caret follows the composition");
+    }
+
+    /// The heights (and tops) of the elements with these ids.
+    fn heights(html: &str, ids: &[&str]) -> Vec<(f32, f32)> {
+        let doc = oxide_html::parse(&format!("<!doctype html><body style='margin:0'>{html}</body>"));
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let boxes = d.element_boxes();
+        let of = |id: &&str| {
+            let n = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(*id))).unwrap();
+            boxes.iter().find(|(b, _)| *b == n).map(|(_, r)| (r[3], r[1])).unwrap_or_else(|| panic!("{id} has no box"))
+        };
+        ids.iter().map(of).collect()
+    }
+
+    #[test]
+    fn percentage_heights_resolve_in_boxes_sized_by_their_insets() {
+        // YouTube's player: `inset: 0` inside a ratio box, then `height: 100%` all the way.
+        let h = heights(
+            "<div style='position:relative'><div style='padding-top:50%'></div>\
+             <div id=a style='position:absolute;top:0;right:0;bottom:0;left:0'>\
+             <div id=b style='height:100%'><div id=c style='height:50%'>x</div></div></div></div>",
+            &["a", "b", "c"],
+        );
+        assert_eq!(h, [(200.0, 0.0), (200.0, 0.0), (100.0, 0.0)]);
+    }
+
+    #[test]
+    fn stretched_flex_and_grid_items_have_a_height_for_their_contents() {
+        // A definite container, one sized by its tallest item, and grid rows.
+        let h = heights(
+            "<div style='display:flex;height:100px'><div style='width:20px'><div id=a style='height:100%'>x</div></div></div>\
+             <div style='display:flex'><div style='height:80px;width:9px'>x</div><div style='width:20px'><div id=b style='height:50%'>x</div></div></div>\
+             <div style='display:grid;height:60px;grid-template-rows:1fr'><div><div id=c style='height:50%'>x</div></div></div>\
+             <div style='display:flex;height:90px'><div style='display:flex;align-items:center'><div id=d style='height:30px'>x</div></div></div>",
+            &["a", "b", "c", "d"],
+        );
+        assert_eq!(h, [(100.0, 0.0), (40.0, 100.0), (30.0, 180.0), (30.0, 270.0)]);
+    }
+
+    #[test]
+    fn column_flexboxes_share_grow_and_shrink_their_height() {
+        // An app shell: a header, and a pane that scrolls instead of growing the page.
+        let h = heights(
+            "<div style='display:flex;flex-direction:column;height:300px'><div id=a style='height:50px'>x</div>\
+             <div id=b style='flex:1;overflow:auto'><div style='height:900px'>x</div></div></div>\
+             <div style='display:flex;flex-direction:column;height:100px'><div id=c style='flex:1'>x<br>x</div>\
+             <div id=d style='flex:1'><div id=e style='height:100%'>x</div></div></div>",
+            &["a", "b", "c", "d", "e"],
+        );
+        assert_eq!(h, [(50.0, 0.0), (250.0, 50.0), (50.0, 300.0), (50.0, 350.0), (50.0, 350.0)]);
+        // `min-height` leaves space to grow into as well: the sticky footer.
+        let h = heights(
+            "<div style='display:flex;flex-direction:column;min-height:600px'><div id=a style='flex-grow:1'>x</div><div id=b style='height:40px'>x</div></div>",
+            &["a", "b"],
+        );
+        assert_eq!(h, [(560.0, 0.0), (40.0, 560.0)]);
+    }
+
+    #[test]
+    fn a_second_pass_keeps_one_of_each_positioned_box() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0;position:relative'><div style='display:flex'><div style='height:80px;width:9px'></div>\
+             <div style='overflow:hidden;width:50px'><div style='position:absolute;left:0;bottom:0;width:7px;height:7px;background:rgb(1,2,3)'></div></div></div></body>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let painted = d.items.iter().filter(|i| matches!(i, PaintItem::Rect { color, .. } if color.b == 3)).count();
+        assert_eq!(painted, 1);
+    }
+
+    #[test]
+    fn deeply_nested_stretching_stays_affordable() {
+        let (mut open, mut close) = (String::new(), String::new());
+        for i in 0..40 {
+            let dir = if i % 2 == 0 { "row" } else { "column" };
+            open += &format!(
+                "<div style='display:flex;flex-direction:{dir}'><div style='height:{}px'></div><div style='overflow:hidden'>",
+                2000 - i * 9
+            );
+            close += "</div></div>";
+        }
+        let t = Instant::now();
+        heights(&format!("{open}<p id=a>x</p>{close}"), &[]);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 }

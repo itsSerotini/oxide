@@ -410,11 +410,19 @@ impl<'t> Ctx<'t, '_> {
         let row_y = track_offsets(&row_sizes, row_gap, spec_h, s.align_content);
 
         // 5. Place and align.
-        for ((mut f, h), (it, a)) in frags.into_iter().zip(items.iter().zip(&placed)) {
+        for ((mut f, mut h), (&it, a)) in frags.into_iter().zip(items.iter().zip(&placed)) {
             let st = &it.style;
             let m = margins(st, content_w);
             let area_w = span_w(a);
             let area_h = row_sizes[a.rows.clone()].iter().sum::<f32>() + row_gap * (a.rows.len().saturating_sub(1)) as f32;
+            // A percentage height is a share of the area, which is only known now.
+            if let Some(v) = st.height.lp().filter(|l| l.percent != 0.0) {
+                let want = super::border_box_height(st, v.resolve(area_h), area_w);
+                let want = super::clamp_height(st, want, area_w, Some(area_h));
+                let w = Some(f.rect.w);
+                self.set_height(it, (area_w, Some(area_h)), w, &mut f, want);
+                h = f.rect.h + m.t + m.b;
+            }
             let align = match st.align_self {
                 Alignment::Auto => s.align_items,
                 x => x,
@@ -427,7 +435,9 @@ impl<'t> Ctx<'t, '_> {
                 Alignment::Center => (area_h - h) / 2.0,
                 Alignment::End | Alignment::FlexEnd | Alignment::SelfEnd => area_h - h,
                 Alignment::Normal | Alignment::Stretch if st.height.is_auto() && !m.auto_t && !m.auto_b => {
-                    f.rect.h = (area_h - m.t - m.b).max(f.rect.h);
+                    let h = super::clamp_height(st, area_h - m.t - m.b, area_w, Some(area_h));
+                    let w = Some(f.rect.w);
+                    self.set_height(it, (area_w, Some(area_h)), w, &mut f, h);
                     0.0
                 }
                 _ => 0.0,
