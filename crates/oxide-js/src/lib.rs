@@ -113,6 +113,11 @@ impl Progress {
         self.idle.store(idle, Ordering::Relaxed);
     }
 
+    /// Marks bounded work that isn't running page code (the renderer's startup).
+    pub fn set_compiling(&self, on: bool) {
+        self.compiling.store(on, Ordering::Relaxed);
+    }
+
     fn task_done(&self) {
         self.tasks.fetch_add(1, Ordering::Relaxed);
     }
@@ -210,6 +215,11 @@ impl Runtime {
     /// The page thread's progress, for answering hang pings from another thread.
     pub fn progress(&self) -> Arc<Progress> {
         self.progress.clone()
+    }
+
+    /// Shares `progress` with a thread that started before the runtime existed.
+    pub fn set_progress(&mut self, progress: Arc<Progress>) {
+        self.progress = progress;
     }
 
     fn call_global(&mut self, name: &str, args: &[JsValue]) {

@@ -253,6 +253,7 @@ pub fn spawn(
         images_awaited: Default::default(),
         media_fetches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         motion: crate::motion::Scheduler::default(),
+        ready: matches!(mode, RendererMode::Thread),
     };
     if let Some(key) = storage_key {
         let tx = broker.to_page.clone();
@@ -364,6 +365,9 @@ struct Broker {
     media_fetches: Arc<std::sync::atomic::AtomicUsize>,
     /// Transition and animation events waiting to be sent to the page.
     motion: crate::motion::Scheduler,
+    /// The renderer said it's up (`FromPage::Ready`; thread renderers always are). The
+    /// watchdog's clock starts then, so a slow process start isn't taken for a hang.
+    ready: bool,
 }
 
 /// Images one page may have the browser fetch (beyond those it loaded with).
@@ -423,7 +427,8 @@ impl Broker {
             for (player, epoch, time, playing) in self.page.players.due_reports() {
                 self.to_page.send(ToPage::Host(HostMsg::MediaClock { player, epoch, time, playing }));
             }
-            match self.watchdog.tick(Instant::now()) {
+            let action = if self.ready { self.watchdog.tick(Instant::now()) } else { WatchAction::None };
+            match action {
                 WatchAction::None => {}
                 WatchAction::Ping(seq) => {
                     self.to_page.send(ToPage::Host(HostMsg::Ping(seq)));
@@ -673,6 +678,7 @@ impl Broker {
     fn handle(&mut self, msg: FromPage) {
         match msg {
             FromPage::Ready(r) => {
+                self.ready = true;
                 tracing::info!(
                     tab = self.tab.0,
                     low_integrity = r.low_integrity,

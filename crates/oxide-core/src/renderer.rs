@@ -141,7 +141,19 @@ fn answer_and_forward(rx: Receiver<HostMsg>, tx: Sender<Inbox>, progress: &oxide
 pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     crate::sampler::start_if_requested();
     let start = Instant::now();
+    // The inbox thread answers hang pings from the start: building the runtime (the
+    // prelude, the media probe) is Oxide's own bounded work, and can take a while on a
+    // loaded machine.
+    let progress = Arc::new(oxide_js::Progress::default());
+    progress.set_compiling(true);
+    let (inbox_tx, inbox) = channel::<Inbox>();
+    {
+        let tx = inbox_tx.clone();
+        let (progress, link) = (progress.clone(), link.clone());
+        let _ = std::thread::Builder::new().name("oxide-page-inbox".into()).spawn(move || answer_and_forward(rx, tx, &progress, &*link));
+    }
     let mut rt = Runtime::new((*init.document).clone(), init.url.clone(), init.viewport);
+    rt.set_progress(progress.clone());
     rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));
     rt.set_module_fetcher(Arc::new(ModuleBridge(link.clone())));
     if init.framed {
@@ -149,17 +161,11 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     }
     rt.set_local_storage(init.local_storage.clone().unwrap_or_default(), init.local_storage.is_some());
 
-    // The browser's messages and the media engine's events arrive on one channel.
-    let (inbox_tx, inbox) = channel::<Inbox>();
-    {
-        let tx = inbox_tx.clone();
-        let (progress, link) = (rt.progress(), link.clone());
-        let _ = std::thread::Builder::new().name("oxide-page-inbox".into()).spawn(move || answer_and_forward(rx, tx, &progress, &*link));
-    }
     rt.set_worker_host(Arc::new(WorkerBridge { link: link.clone(), inbox: std::sync::Mutex::new(inbox_tx.clone()) }));
     let caps = oxide_media::decode::probe();
     rt.set_media_caps(caps.clone());
     let mut media = Engine::new(caps, Arc::new(MediaOut { inbox: std::sync::Mutex::new(inbox_tx), link: link.clone() }));
+    progress.set_compiling(false);
 
     // Classic scripts in document order, then module scripts (deferred, also in
     // document order once their imports have loaded).
@@ -192,7 +198,6 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     service(&mut rt, &*link, &mut media);
     publish(&mut rt, &*link);
 
-    let progress = rt.progress();
     loop {
         progress.set_idle(true);
         let msg = match rt.next_deadline() {
