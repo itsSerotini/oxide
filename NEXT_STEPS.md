@@ -342,6 +342,49 @@ Both builds are slower than Phase 11's own figures (2.03 s and 2.86 s) by about 
 
 Next to these, and separate pieces of work: a Web Platform Tests runner (the reductions in `compat_tests.rs` show how much small gaps cost), 11-3, 11-4 and 11-5 above, and incremental restyle.
 
+## Phase 13 — YouTube's watch page, and memory
+
+Goal: the watch page looks and works right, and YouTube's memory comes back down. Done on branch `claude/phase13-a5b353` (2026-12-22); HANDOFF §6j has the causes, the design and the checks.
+
+| Watch page | Before | After |
+|---|---|---|
+| Title | missing | shows |
+| Grey box beside Subscribe | there | gone |
+| "Verified" badge | stretched | right size |
+| Control bar | missing | shows on hover |
+| Player's size | varied from load to load | the same in every load checked |
+| Play/pause, time, mute and volume, fullscreen and Esc | couldn't be reached | work |
+| Seeking | couldn't be reached | works in the part that has loaded (13-1) |
+| Playback past about 48 s | stops | stops (13-1) |
+
+| YouTube results, medians, alternating | Phase 11 | Phase 12 | Phase 13 |
+|---|---|---|---|
+| Complete loads of 10 | 5 (its renderer crashed in the others) | 10 | 10 |
+| First result shown | 2.02 s | 2.15 s | 2.09 s |
+| All 20 results shown | 2.68 s | 2.89 s | 2.92 s |
+| Page thread CPU | 1.66 s | 1.86 s | 1.83 s |
+| Renderer's peak memory (range) | 308 MB (301–404) | 423 MB (413–428) | 345 MB (334–370) |
+
+The time added since Phase 11 is mostly work it didn't do: `getComputedStyle` answers for real (~50 ms) and scripts can force a layout (~40 ms).
+
+The Phase 12 survey was run again on both builds: no site lost content and the script errors are the same. Reddit and IMDb show less text because `-webkit-line-clamp` now works; LinkedIn's page can be scrolled in both of its versions (12-3).
+
+Closed: 12-1, 12-3, 12-4.
+
+**Open, in the order worth doing:**
+
+| # | Gap | Notes |
+|---|---|---|
+| 13-1 | YouTube stops at about 48 s with "Something went wrong" | Its server refuses the rest of the video (HTTP 403). The Phase 12 build stops at the same point on the same day, so it's YouTube's attestation again, not a bug here. Not worked around |
+| 12-2 | Scripts can't reach into same-origin and `about:blank` frames | As in Phase 12 |
+| 13-2 | One load in about 60 ran away: YouTube kept loading results (196 of them, 15 s of CPU) | Seen once in a build made during this phase, never explained. Observers saw half-finished layouts then and no longer do; it hasn't come back in about 35 loads since, which is too few to be sure |
+| 13-3 | `document.elementFromPoint` always answers `null`; `scrollHeight` and `scrollWidth` of an element that scrolls are its visible size | Menus, drag and drop, and lists that load more use them |
+| 13-4 | A forced layout measures text by average letter widths | The page's fonts are in the browser process. A box as wide as its text can be some pixels off until the next layout |
+| 13-5 | Small things on the watch page | The description's "more" is at the end of the wrong line; elements inside an SVG measure 0×0 |
+| 12-5, 12-6, 12-7 | WebM, API stubs, Google's sign-in script | As in Phase 12 |
+
+Separate pieces of work: the Web Platform Tests runner (two of this phase's bugs, `1fr` tracks and auto margins, are plain CSS that such tests would have caught), 11-3 to 11-5, and incremental restyle, which would make forced layouts cheap too.
+
 ## Milestone 4 — Performance (interleave with 2–3)
 
 Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low memory per tab.

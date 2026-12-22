@@ -152,6 +152,7 @@ cargo run -- --dump <url> --click <selector>        # also click an element thro
 | `OXIDE_SINGLE_PROCESS` | Run pages on threads instead of renderer processes |
 | `OXIDE_TRACE_DOM` | Log destructive DOM operations performed by scripts |
 | `OXIDE_SAMPLE` | Profile the page thread into this file (Windows release builds, with `OXIDE_SINGLE_PROCESS=1`) |
+| `OXIDE_CAPTURE` | Testing: keep the window off-screen and write its next frame to this PNG whenever `<file>.want` exists |
 | `OXIDE_V8_FLAGS` | Flags for V8, e.g. `--jitless` |
 
 ### Tests
@@ -219,6 +220,7 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phases 8–10 — Real sites, video and speed:** Google and YouTube, H.264/AAC playback with Media Source Extensions, dedicated Web Workers, benchmarks.
 - [x] **Phase 11 — V8:** replaces the Boa engine; YouTube's results show in about a quarter of the time.
 - [x] **Phase 12 — Real sites:** styles added by scripts, the CSSOM and many smaller Web APIs; plain MP4 files play to the end, and video, sound and picture files open by themselves.
+- [x] **Phase 13 — YouTube's watch page:** its title, buttons and player controls show and work; ellipses, line clamping and grids that scroll; less memory for pages with much CSS.
 
 Next is **Milestone 4: performance** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)): incremental restyle, faster large stylesheets, a compositor with damage tracking, and benchmarks.
 

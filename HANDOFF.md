@@ -1,8 +1,8 @@
-# Oxide — Handoff after Phase 12
+# Oxide — Handoff after Phase 13
 
 > Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
@@ -37,13 +37,14 @@ cargo run -- news.ycombinator.com example.com     # open URLs in tabs at startup
 cargo run -- --dump <url> [--width N] [--lines N] # headless fetch → parse → style → layout; prints timings + styled DOM
 cargo run -- --dump <url> --js                    # same, through the real loader + script thread, after scripts settle
 cargo run -- --dump <url> --click <selector>      # also click an element via page JS; prints navigations and hit-test result
-cargo run -- --dump <url> --js --eval <js> --net    # evaluate in the settled page; list its requests (also --wait, --settle, --timeout, --height, --resize WxH, --no-follow; §6e–§6f)
+cargo run -- --dump <url> --js --eval <js> --net    # evaluate in the settled page; list its requests (also --wait, --settle, --timeout, --height, --resize WxH, --profile DIR, --no-follow; §6e–§6f, §6j)
 OXIDE_TRACE_DOM=1 …                               # log destructive DOM operations from scripts (remove/move/innerHTML/textContent)
 OXIDE_SINGLE_PROCESS=1 OXIDE_SAMPLE=prof.txt …     # sample the page thread (release build; §6g) and write its hottest functions to prof.txt
+OXIDE_CAPTURE=shot.png …                          # off-screen window; writes its next frame when shot.png.want exists (§6j)
 cargo bench -p oxide-bench                        # parse, style, restyle, layout and JavaScript benches on generated fixtures
 ```
 
-**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684` → Phase 10 on branch `claude/phase10-7bb558` (all merged, `main` at `f3e8df3`) → Phase 11 on branch `claude/phase11-5ab637` → Phase 12 on branch `claude/phase12-934850` (Phases 11 and 12 not merged into `main` when this was written).
+**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684` → Phase 10 on branch `claude/phase10-7bb558` (all merged, `main` at `f3e8df3`) → Phase 11 on branch `claude/phase11-5ab637` → Phase 12 on branch `claude/phase12-934850` → Phase 13 on branch `claude/phase13-a5b353` (Phases 11 to 13 not merged into `main` when this was written).
 
 ---
 
@@ -1159,6 +1160,58 @@ Survey, fix by the number of sites affected, survey again. The before/after tabl
 
 ---
 
+## 6j. Phase 13: YouTube's watch page, and memory
+
+The results are in [`NEXT_STEPS.md`](NEXT_STEPS.md) (Phase 13). Every fix has a reduction test beside the code or in `compat_tests.rs`.
+
+### Why the watch page looked wrong
+
+- **Which layout it ended in was a race.** YouTube narrows its sidebar and then measures the room left for the player. Geometry came from the browser's last layout, so the answer depended on whether one had come in between. Now such a measurement is laid out first (below). A second reason isn't a bug: YouTube serves visitors different page designs.
+- **Custom elements** (title, badge): a copied element upgraded too late, and reactions didn't queue per element.
+- **Layout:** transparent boxes lost their geometry; an SVG with a `viewBox` and one size lost its ratio; positioned boxes without offsets went to the wrong place; an SVG with nothing to draw painted a grey placeholder.
+- **Flexbox:** items that overflow a centred box stick out on both sides; white space makes no item. **Buttons** are as wide as their contents and centre them. `margin: auto` centres boxes narrowed by `max-width`.
+- **`text-overflow: ellipsis` and `-webkit-line-clamp`** were missing.
+- **`onfullscreenchange`** didn't exist, and YouTube picks its event by looking for it.
+
+### Layouts that scripts force (`oxide-js/src/measure.rs`)
+
+- When a script measures a box that it restyled since the last layout, or that is inside such a box, or any box after a resize, the renderer runs the same cascade and layout itself before answering. The browser's own layout replaces that one soon after.
+- `Document::revision` travels with every snapshot and comes back with its layout. That tells a late layout of an older document from a current one.
+- **Budget:** 400 ms at once, then 5 % of the page's life; at least 250 ms after user input and 800 ms after a resize. Past it, the last layout answers. YouTube's results page forces 3 to 5.
+- **Observers read finished layouts only** (`finishedRect`). When they went through the same call as scripts they caused two thirds of the forced layouts.
+- Not covered: boxes that weren't in the last layout, and those moved by a change beside them. Text is measured with average letter widths.
+
+### Memory
+
+Peak in the renderer on YouTube's results page went from 423 to 345 MB. About 200 MB of it is V8's.
+
+- **Parsed CSS** (4 MB of source): 114 to 14 MB. Declarations are parsed when first used, and selectors no longer keep room inline for parts few have.
+- **The cascade** kept three 32-slot rule lists for every node ever made. Now only for nodes in the tree, each as long as it is.
+- **Custom properties:** an element that set one copied all of its parent's. `CustomProperties` now holds its own and links to the inherited ones.
+- `cargo run --release -p oxide-bench --example css_memory -- <file.css>` prints what a stylesheet costs.
+
+### Grid
+
+A `1fr` track was never smaller than its content. Items that scroll or have a `min-width` / `min-height` allow it to be (CSS Grid §6.6), and `auto` tracks stretch (§12.8). App shells depend on this: nothing in LinkedIn's could be scrolled.
+
+### Tools
+
+- **`OXIDE_CAPTURE=<file.png>`** keeps the window off-screen and out of fullscreen. Whenever `<file.png>.want` exists it writes the next frame to the file and removes the marker. The window takes posted mouse and key messages, so controls can be tried without disturbing the desktop. It isn't muted.
+- **`--dump`** keeps laying the page out between `--eval` steps, takes `--resize` there too, and `--profile <dir>` uses a copy of a browser profile (the same cookies, so the same YouTube design).
+
+### Checked in the release app
+
+- Watch page: title, badge, Subscribe, buttons, comments and related videos; every control in the table; the bar's size after leaving fullscreen.
+- The MP4 trailer played to its end with sound (52 s). YouTube played with picture and sound until its server stopped it at about 48 s.
+
+### Lessons
+
+- **Post input to the window of class `Window Class`.** winit has a hidden helper window; messages sent there vanish, which looked like broken controls.
+- **A fix for looks can cost memory.** Forced layouts took back all that smaller CSS had saved, until they were measured by switching them off.
+- **Check unusual survey numbers against the cause.** Reddit's text halved because it asks for six-line previews.
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -1232,16 +1285,15 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 12. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
+Updated after Phase 13. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
 
 ### 8.1 Next steps
 
-Phases 8–12 are done as far as they go (§6e–§6i). What's next, by impact:
-- **What's left of real-site compatibility:** gaps 12-1 to 12-7 in NEXT_STEPS, first YouTube's watch page and same-origin frames. A Web Platform Tests runner would find such gaps without waiting for a site to break.
+Phases 8–13 are done as far as they go (§6e–§6j). What's next, by impact:
+- **What's left of real-site compatibility:** the open gaps of Phases 12 and 13 in NEXT_STEPS, first same-origin frames. A Web Platform Tests runner would find such gaps without waiting for a site to break.
 - **V8 updates:** about monthly, for security (README, "Updating V8").
-- **YouTube playback past 60 s** no longer stops where it did: on 2026-12-22 both the Boa build and the V8 build played past it, so the change isn't V8's (§6h). The attestation gaps of §6f and §6g are still there and Google may enforce them again; don't work around them.
+- **YouTube playback stops at about 48 s again** (2026-12-22, evening), on the Phase 12 and Phase 13 builds alike; earlier that day builds played past 60 s (§6h). Its server answers 403: the attestation of §6f and §6g. Don't work around it.
 - **Progressive WebM** isn't supported ("unsupported media format").
-- **YouTube paint:** watch-page control bar (lays out in isolation, no box in the live page), duplicate results byline (binding order), search box end and mic button (gap 18), doubled duration badges.
 - **Milestone 4:** incremental restyle and a Bloom filter for descendant selectors (`style/large` takes ~1 s for 12k elements × 3k rules in the benches), compositor damage tracking and retained layers.
 - **Workers:** fetch/XHR, IndexedDB and WebSockets inside workers, module and shared workers, detaching transferred ArrayBuffers (V8 has `ArrayBuffer.prototype.transfer`; `messaging.js` still copies).
 - **Transitions:** animate values (opacity and transform first), `transitioncancel`, `animationiteration`.
@@ -1305,7 +1357,6 @@ Phases 8–12 are done as far as they go (§6e–§6i). What's next, by impact:
 
 **Phase 10**
 - **Geometry is lazy.** The browser sends element boxes only for nodes the page has asked about. A one-shot `--eval` of `getBoundingClientRect()` on a node nothing measured before returns zeros: evaluate twice with a `--wait` in between.
-- **`getComputedStyle` is a stub** (it reads the `style` attribute). Use `--dump`'s styled tree (display, size, colours, opacity, visibility) or a reduction page.
 - **Reductions:** `--dump` doesn't load `file://`. Pass a `data:text/html,…` URL (PowerShell: `[uri]::EscapeDataString`), which can still link real stylesheets.
 - **Profiling:** a release build plus `OXIDE_SINGLE_PROCESS=1 OXIDE_SAMPLE=<file>`. dbghelp needs the PDB next to the exe (`target/release/oxide.pdb`).
 - **Worker threads** share nothing with the page engine: everything crosses as a string through the `Hub`. New worker APIs go in `worker.js` with natives in `worker.rs`; anything a page and a worker share (structured clone, ports) goes in `messaging.js`.
