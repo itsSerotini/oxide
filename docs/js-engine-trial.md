@@ -1,6 +1,6 @@
 # JavaScript engine trial: Boa, QuickJS-ng or V8
 
-Date: 2026-12-22. Code: [`trials/js-engines`](../trials/js-engines/README.md). This is a trial: the browser still uses Boa, and nothing in the main workspace changed.
+Date: 2026-12-22. **Outcome: V8 was adopted in Phase 11** (HANDOFF §6h has the measurements of the real integration). This is the trial's report as written, when the browser still used Boa. Its code, the `trials/js-engines` folder, and the patched Boa under `vendor/` were removed afterwards; both are in Git at commit `80b4c64`.
 
 ## Recommendation
 

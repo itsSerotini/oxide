@@ -1,8 +1,8 @@
-# Oxide — Handoff after Phase 10
+# Oxide — Handoff after Phase 11
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **341 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **350 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 35 (+1 ignored) · html 26 · css 41 · layout 43 · gfx 3 · media 24 · core 38 + 18 (page thread) · ui 25 · js 75 · bench 4 · oxide (bin) 9 (renderer processes) |
+| Tests per crate | net 35 (+1 ignored) · html 26 · css 41 · layout 43 · gfx 3 · media 24 · core 38 + 18 (page thread) · ui 25 · js 84 · bench 4 · oxide (bin) 9 (renderer processes) |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -40,10 +40,10 @@ cargo run -- --dump <url> --click <selector>      # also click an element via pa
 cargo run -- --dump <url> --js --eval <js> --net    # evaluate in the settled page; list its requests (also --wait, --settle, --timeout, --height, --resize WxH, --no-follow; §6e–§6f)
 OXIDE_TRACE_DOM=1 …                               # log destructive DOM operations from scripts (remove/move/innerHTML/textContent)
 OXIDE_SINGLE_PROCESS=1 OXIDE_SAMPLE=prof.txt …     # sample the page thread (release build; §6g) and write its hottest functions to prof.txt
-cargo bench -p oxide-bench                        # parse, style, restyle, layout and Boa benches on generated fixtures
+cargo bench -p oxide-bench                        # parse, style, restyle, layout and JavaScript benches on generated fixtures
 ```
 
-**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684` → Phase 10 on branch `claude/phase10-7bb558` (none merged yet).
+**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684` → Phase 10 on branch `claude/phase10-7bb558` (all merged, `main` at `f3e8df3`) → Phase 11 on branch `claude/phase11-5ab637` (not merged yet).
 
 ---
 
@@ -75,7 +75,7 @@ oxide/
     ├── oxide-html/   src/{lib,dom,tokenizer,tree_builder,entities,mutate,form,shadow}.rs, tests/tree.rs
     ├── oxide-css/    src/{lib,tokenizer,parser,selector,media,values,style}.rs
     ├── oxide-layout/ src/{lib,boxes,layout,display,text}.rs + layout/{grid,field}.rs
-    └── oxide-js/     src/{lib,natives,input,modules,canvas}.rs + prelude.js   # Boa runtime, DOM bindings, input
+    └── oxide-js/     src/{lib,engine,natives,input,modules,worker,canvas}.rs + engine/v8.rs + *.js   # V8 runtime, DOM bindings, input
 ```
 
 | Crate | Responsibility | Key deps (versions from root `Cargo.toml`) | Internal deps |
@@ -88,7 +88,7 @@ oxide/
 | `oxide-html` | tokenizer, tree builder, arena DOM | string_cache 0.8, smallvec 1.15 | — |
 | `oxide-css` | CSS syntax, selectors, media queries, values, cascade | rayon 1.12, smallvec | html |
 | `oxide-layout` | box tree, layout algorithms, display list | — | html, css |
-| `oxide-js` | Boa runtime, event loop primitives, DOM bindings (`natives.rs` + `prelude.js`), ES modules, input, canvas 2D | boa_engine 0.22, tiny-skia 0.12, fontdb 0.23, ttf-parser 0.25 | html, css |
+| `oxide-js` | V8 behind an engine interface (`engine.rs`), event loop primitives, DOM bindings (`natives.rs` + `prelude.js`), ES modules, workers, input, canvas 2D | v8 158.1.0 (V8 15.8, prebuilt), tiny-skia 0.12, fontdb 0.23, ttf-parser 0.25 | html, css |
 
 Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is commented with the NEXT_STEPS milestone that will use it; they cost nothing until used):
 - `quinn 0.11`, `h3 0.0.9` and `h3-quinn` (HTTP/3)
@@ -552,7 +552,7 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
 *This list was written after Phase 3; items fixed later are marked. Current JS and input gaps are in §6 ("Phase 4 gaps").*
 
 - **Markers:** there is no `todo!()` or `unimplemented!()`. A few `unreachable!()` calls guard invariants (`rg 'unreachable!'` lists them).
-- **JS:** *fixed in Phase 4* (Boa, §6).
+- **JS:** *fixed in Phase 4* (§6; V8 since Phase 11, §6h).
 - **Interactivity:** pointer, keyboard, focus, `:hover`/`:focus`/`:active` and form editing *were added in Phase 4*. Still missing: text selection, find-in-page, fragment (`#anchor`) scrolling, `target=_blank` handling, middle-click to open a tab.
 - **DOM:** *mutable since Phase 4* (`mutate.rs`). `NodeId`s stay append-only (detached nodes remain in the arena), and each published `Page` snapshot is immutable inside an `Arc`.
 - **HTML parser gaps:** adoption agency/formatting reconstruction, foster parenting, `<template>` contents, foreign-content rules, the full entity table, quirks/limited-quirks detection (only "has a doctype").
@@ -593,7 +593,7 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
 
 **Threading model.**
 - `Loader::drain` sees `LoadEvent::Done(Ok(page))`. If `page.scripts` is non-empty, it calls `script::spawn` (`crates/oxide-core/src/script.rs`).
-- `spawn` starts a thread `oxide-js-{tab}` with a 16 MB stack. The thread owns an `oxide_js::Runtime`, which is `!Send` because of Boa, and a mutable clone of the document.
+- `spawn` starts a thread `oxide-js-{tab}` with a 16 MB stack. The thread owns an `oxide_js::Runtime`, which is `!Send`, and a mutable clone of the document.
 - The UI keeps painting the immutable `Arc<Page>`. Whenever scripts dirty the DOM, the thread restyles its copy (`compute_styles` with `page.sheets`/`media`) and sends `LoadEvent::Updated { tab, nav, page }`. `Browser::apply_load_event` swaps the page in when `nav` still matches. Layout caches key on the `Arc`, so a snapshot relays out automatically.
 - **Host lifetimes:**
   - The `Loader.hosts` map holds one `ScriptHandle` (an mpsc `Sender<HostMsg>`) per tab.
@@ -610,10 +610,10 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
    4. `service()`.
    5. Publish if the DOM is dirty.
 
-Microtasks (promises) run after each job via Boa's job queue.
+Microtasks (promises) run after each job, when `Engine::run_jobs` says so.
 
 **Runtime API** (`crates/oxide-js/src/lib.rs`):
-- Engine: Boa 0.22, `default-features = false, features = ["annex-b"]`.
+- Engine: V8 (§6h).
 - `Runtime::new(doc, url, viewport)`
 - `run_script`, `mark_script`, `lifecycle`
 - `dispatch_click(node)`, `fire(node, kind)`
@@ -762,7 +762,7 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
 - **`Vary`**: the client builds its request headers before the cache lookup (`client.rs`, `outgoing`). `HttpCache::get_for` / `store_for` record the request headers a response's `Vary` names and only answer matching requests. One variant is kept per URL, and `Vary: *` is never stored. `Cache/http.db` v2 adds a `vary` column and drops pre-`Vary` entries whose responses vary.
 - **Migrations** can be SQL (`Migration::Sql`) or Rust (`Migration::Code`, for changes SQL can't express).
 - **IPC** frames are `postcard` (bincode 1.x was unmaintained). `read_frame` allocates only as bytes arrive and refuses trailing bytes. A test feeds it 20,000 mutated or random frames.
-- **Loop limit:** Boa's loop-iteration limit is `oxide_js::LOOP_ITERATION_LIMIT` (2^28, about 20 s). It ends runaway loops in renderer *threads*, which the watchdog can't kill. `try/catch` can't swallow it.
+- **Time limit:** one task may run script for `oxide_js::SCRIPT_BUDGET` (20 s; §6h). It ends runaway loops in renderer *threads*, which the watchdog can't kill. `try/catch` can't swallow it.
 
 **Clear browsing data** (`oxide-ui/src/clear_data.rs`, palette or `Ctrl+Shift+Del`):
 - A modal sheet with a time range and three checkboxes: history, cookies and cached files.
@@ -780,7 +780,7 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
   - **The picker** (`Ctrl+Shift+C`) runs in `devtools::page_overlay`, which `pages::web` calls after painting. It withdraws that frame's page actions, so the page gets no input while picking, and it outlines the hovered or selected element on the overlay layer.
   - **Console** keys (typing, Enter, Up/Down history, Esc) are handled in `app.rs::on_key` while `devtools.input_focused`.
   - **Network** shows status, method, name, type, size, time and a waterfall measured from the navigation's start.
-- **Limits:** the console shows values with Boa's `display()`, with no object inspection. There's no style editing. The tree is read-only.
+- **Limits:** the console shows values as one line of text (`engine/v8/display.rs`), with no object inspection. There's no style editing. The tree is read-only.
 
 - **Remaining for Phase 5:**
   - sandboxing on macOS and Linux, and an AppContainer token on Windows (renderers already have no network of their own: the broker makes every request)
@@ -830,9 +830,9 @@ Done on top of Phase 5, in NEXT_STEPS Milestone 2 order. Each item has unit test
 Done on branch `phase7` in NEXT_STEPS Milestone 3 order, one commit per item (the input sub-items each have their own, except caret placement and selection, which share code). Unit tests sit next to the code; end-to-end ones are in `crates/oxide-core/tests/script_host.rs` (thread mode) and `crates/oxide/tests/renderer_process.rs` (real processes).
 
 - **7.1 ES modules** (`oxide-js/src/modules.rs`).
-  - Boa's loader hook must answer at once (its job executor can't keep a pending future across `run_jobs` calls), and the renderer never blocks on the network. So a `<script type=module>` graph loads **in rounds**: the hook finds a module missing, requests it (`HostRequest::LoadModule` → `FromPage::LoadModule` → `HostMsg::ModuleLoaded`) and fails the load; each answer retries every waiting root. Siblings are fetched in parallel; each round discovers one level.
+  - The engine's module hook must answer at once, and the renderer never blocks on the network. So a `<script type=module>` graph loads **in rounds**: the hook finds a module missing, requests it (`HostRequest::LoadModule` → `FromPage::LoadModule` → `HostMsg::ModuleLoaded`) and fails the load; each answer retries every waiting root. Siblings are fetched in parallel; each round discovers one level.
   - **`import()`** can't be retried (its promise is the page's), so a dynamic import of an unloaded module fetches it **synchronously** through `ModuleFetcher` (`FromPage::LoadModuleSync`, answered by `ToPage::Module(url, result)` on a separate channel, like cookies). The page blocks meanwhile (20 s timeout).
-  - Module URLs are stored as each Boa module's `path`, which gives relative resolution and `import.meta.url`. Import maps (`imports`, exact and prefix keys) resolve bare specifiers.
+  - Each module keeps its URL, which gives relative resolution and `import.meta.url`. Import maps (`imports`, exact and prefix keys) resolve bare specifiers.
   - Parser-inserted modules are deferred, run in document order after classic scripts, and `DOMContentLoaded` waits for them (`run_page` loop). `nomodule` scripts no longer run.
   - The broker fetches modules in CORS mode and refuses non-JavaScript MIME types (`script.rs::fetch_module`).
   - Dynamically inserted inline scripts (classic and module) now run at the next checkpoint; inline scripts parsed by `innerHTML`/`DOMParser` never run.
@@ -1004,7 +1004,7 @@ Built on branch `claude/phase10-7bb558` (cut from `claude/phase9-464684`), one c
 
 **Speed changes**
 - **mimalloc** is the global allocator (browser, renderers, benches): the heap's share fell to ~10%, page-thread busy time 15.8 → 14.6 s, HTML/CSS parse, style and layout benches 25–45% faster.
-- **Hang detection no longer misfires on big scripts.** The renderer's inbox thread answers the watchdog's pings itself when the page finished a task since the ping, is idle, or is inside Boa's parser/compiler (`oxide_js::Progress`). Running code never counts, so `while (true) {}` is still reported and stopped. Before, a multi-second bundle compile (or the initial scripts, which run before the page loop) could raise the "not responding" bar or the 30 s kill.
+- **Hang detection no longer misfires on big scripts.** The renderer's inbox thread answers the watchdog's pings itself when the page finished a task since the ping, is idle, or is parsing or compiling a script (`oxide_js::Progress`). Running code never counts, so `while (true) {}` is still reported and stopped. Before, a multi-second bundle compile (or the initial scripts, which run before the page loop) could raise the "not responding" bar or the 30 s kill.
 - **Boa patches (the user chose to vendor and patch Boa).** `vendor/boa_engine` is an unmodified copy of 0.22.0 (commit `b55fa97`) plus marked patches, each with spec checks in `crates/oxide-js/src/engine_tests.rs` and Boa's own 1,098 unit tests passing (run from a scratch copy: the vendored crate can't be tested as a non-member): declaration instantiation checks names in O(1); `for-of`/spread/destructuring over arrays skip the iterator result objects (−40% on `for-of`); `apply` copies dense argument arrays (−5%); updating an own data property writes its slot directly (−9…−28% on megamorphic sets). Back-to-back A/B runs show untouched paths unchanged. Rejected: popping native-call arguments into an inline array (7% slower with mimalloc). `vendor/README.md` lists each patch.
 - **GC threshold 3× (the user's choice):** `vendor/boa_gc` now lets the heap grow to 3× the live data between collections (`used_space_percentage` 33, was 50). Measured on YouTube: GC 4.8 → 3.2 s per load, peak GC heap ~365 → ~500 MB. The GC costs two full-heap passes per collection (root counting and marking), so collecting less often is what helps.
 
@@ -1036,6 +1036,87 @@ Built on branch `claude/phase10-7bb558` (cut from `claude/phase9-464684`), one c
 - Mini-guide labels (gap 17) are hidden by YouTube itself (`no-labels`, `rail`, `hidden` on `.title`), in Chromium too: not a bug.
 - The search box (gap 18) still lacks its rounded end and mic button, and duration badges paint twice ("2:292:29").
 - `--dump` doesn't feed image sizes to layout (images there lay out 0 px tall); the app does.
+
+## 6h. Phase 11: V8 replaces Boa
+
+Built on branch `claude/phase11-5ab637`. The user approved the move after the [engine trial](docs/js-engine-trial.md): 88% or more of the page thread's time on YouTube's results was Boa itself. Boa, its patched copies under `vendor/` and the trial's code are gone (the trial's code is in Git at `80b4c64`).
+
+**Result.** YouTube's results page (`/results?search_query=rust`), live, sandboxed renderer, release builds of `main` (`f3e8df3`) and of this branch taking turns on an idle machine; median of 7 [range]:
+
+| | Boa | V8 |
+|---|---|---|
+| Document fetched | 1.18 s [1.10–1.29] | 1.20 s [1.15–1.57] |
+| First result shown | 5.29 s [5.15–5.52] | **2.03 s** [1.97–2.40] |
+| All 20 results shown | 11.14 s [10.60–11.94] | **2.86 s** [2.71–3.20] |
+| 95% of the page's work done | 15.30 s [14.59–16.50] | **3.29 s** [3.13–3.59] |
+| Page thread CPU | 14.34 s [13.50–15.70] | **1.59 s** [1.52–2.06] |
+| Whole renderer CPU | 14.42 s [13.55–15.75] | 2.31 s [2.31–2.70] |
+| Renderer's peak working set | 1,156 MB [1,110–1,252] | **311 MB** [302–394] |
+| `oxide.exe` | 26.1 MB | 64.7 MB |
+| Clean release build of `oxide`, one run each | 200 s | 127 s, with the 41 MB download |
+
+No load had a console error, a crash or a "not responding" bar. Repeat it with `crates/oxide-bench/examples/page_load.rs`; YouTube sometimes sends only 18 or 19 results (Oxide shows all it gets), and the tool then waits for the 20th until its 75 s limit, so leave that load out.
+
+### How it's built
+
+- **`oxide-js/src/engine.rs` is Oxide's own interface to its engine**, and everything outside it is engine-neutral. Natives are `fn(&mut Call) -> Result<Value>`: arguments are read through `Call`, answers are plain data. They can't hold engine handles, so scopes and garbage collection stay inside the engine module.
+- **`engine/v8.rs`** implements it on the [`v8`](https://crates.io/crates/v8) crate; `engine/v8/` has `platform.rs` (V8's own tasks), `limits.rs`, `modules.rs` and `display.rs` (console values).
+- **An isolate is entered only while it's used**, so a thread can hold several `Runtime`s. The trial's stand-in couldn't, which is why `unsupported_sources_fail_with_an_error` failed there.
+- **Tasks:** microtasks run only when Oxide asks. V8's foreground tasks (finished WebAssembly compiles, finalizers) queue per engine; `Runtime::wake_with` wakes the page loop (`Inbox::Engine`) and `next_deadline`/`run_timers` cover them.
+- **`document.all`** needs V8's `MarkAsUndetectable`, which the crate doesn't wrap: `v8.rs` calls the C++ function by its symbol. An update that changes it fails to link.
+- **`Intl`'s locale** is `en-US`, like `navigator.language`. The time zone is the system's, also inside the sandbox.
+- **`WebAssembly.compileStreaming`/`instantiateStreaming`** are in the prelude (bodies arrive whole). `SharedArrayBuffer` is hidden, as in Chrome without cross-origin isolation.
+
+### Limits: what a page can't do
+
+| | Limit | What happens |
+|---|---|---|
+| One task's script time | `SCRIPT_BUDGET`, 20 s, not counting compiling and network waits | The task ends with an error `catch` can't see; the next one runs |
+| Heap | 2 GiB per engine (`limits::HEAP_LIMIT`), below the sandbox job's 4 GB | The page ends: "the page ran out of memory". Other tabs and the browser go on. If script allocates another 2 GiB before it stops, V8 ends the renderer process |
+| Stack | From the thread's real bounds, 8 MB at most | `RangeError` |
+| A worker in an endless loop | — | `terminate()` or closing the page stops it at once |
+
+- A thread per engine keeps the time (`oxide-js-budget`); it sleeps while no script runs. Hang detection (§6b) is unchanged and independent.
+- **V8 bug worked around:** the loop-unrolling pass of V8 15.8's optimiser also removes interruption checks from loops it finds short, and it misjudged endless loops around a short one: `for (;;) new Array(1000)` couldn't be stopped by anything. `platform.rs` turns that pass off (`--no-turboshaft-loop-unrolling`). Measured cost: loops of a few fixed iterations take 1.5× as long; other loops, strings and objects the same.
+
+### The two tests that failed in the trial
+
+- `unsupported_sources_fail_with_an_error`: passes unchanged (several engines per thread, above).
+- `a_page_compiling_a_big_script_is_left_alone`: same assertions, with 600,000 functions instead of 250,000: V8 compiled the old script within the threshold the test has to outlast.
+
+### Profiler
+
+`OXIDE_SAMPLE` crashed or hung in 3 of the trial's 6 runs. It used Windows' unwinder, which takes a lock the suspended thread may hold (V8 registers and frees code all the time) and reads wherever a wrong frame points. `sampler.rs` now unwinds by itself: a module list read while nothing is suspended, the modules' unwind tables, and only addresses inside the thread's stack. Frames of V8's generated code are followed by frame pointer and shown together as `[compiled JavaScript]`. 9 of 9 runs on YouTube were clean, three at a time.
+
+### Build
+
+- `v8 = "=158.1.0"` is pinned; its build script downloads the prebuilt library (41 MB) and checks the SHA-256 in `.cargo/config.toml`, which was compared with the one GitHub publishes. The Rust bindings come inside the crate. CI fetches the library once per version (`.github/actions/v8-library`).
+- **Static C runtime** for the whole program, as in V8's library: this removed the trial's `LNK4098` warning.
+- MSRV stays 1.91, checked. README "Updating V8" has the update steps; `licenses/V8.txt` the notices to ship.
+
+### Checked by hand
+
+**Pages.** 16 pages went through the sandboxed renderer with `--dump --js` on both builds: Google home and search, YouTube home, results and a watch page, Wikipedia, MDN, GitHub, BBC, Hacker News, DuckDuckGo, Stack Overflow, Reddit, the Guardian, react.dev and g1.globo.com. V8 broke none. The script errors left are the same on both and come from DOM features Oxide lacks (§8.1); DuckDuckGo gets further on V8 because it needs `Intl`. react.dev and the BBC show their own "client-side exception" message on both.
+
+**On screen**, in the release app: Google home, YouTube home, results and a watch page, MDN and Wikipedia paint. What looks wrong was the same on Boa where compared (the watch page's grey boxes by Subscribe and missing title, MDN's black "In this article" list). Google search answers with its reCAPTCHA page; solving it is the user's to do and wasn't tried.
+
+**Video:**
+- YouTube's watch page plays with picture, captions and sound; one run was followed to 100 s.
+- **The stop after 45–60 s is gone on both builds**: the Boa build had sound to 160 s in the same session. Something changed on YouTube's side, not in the engine.
+- **Autoplay failed once** in 66 app starts on V8: the player stayed at its play button for the whole 160 s of that run. The likely cause is a bug in `prelude.js` found while looking for it: YouTube's `playing` handler loads another source, and Oxide then rejected the first `play()` promise with `AbortError`, which reads as "autoplay is blocked", and went on firing events for the old source. That is fixed (`a_playing_handler_can_load_something_else`), and 25 of 25 starts played afterwards. At one failure in 66 that doesn't prove the cause, and Boa's rate wasn't measured.
+- **A plain MP4 plays with picture and sound but freezes after about 10 s**, on both builds: `readyState` falls to 2 and nothing more is buffered (W3C's 52 s Sintel trailer). Progressive WebM reports "unsupported media format".
+
+**In the sandbox:** the JIT works, the time zone is right, and asynchronous WebAssembly runs. A page that allocates without end lost only its own renderer.
+
+### Limits and open points
+
+- **Security updates:** V8 needs a new version about every month. Nothing automates it.
+- **JIT in the sandbox:** the renderer allows generated code. If Windows' dynamic-code policy is added to the sandbox later, V8 needs `--jitless` (`OXIDE_V8_FLAGS` can try it) and WebAssembly goes away.
+- **The crate's V8 is built without V8's own memory cage** ("V8 sandbox"). Oxide's process sandbox is what contains a V8 exploit; it doesn't cut off the network or reads of the user's files yet (Phase 5's open item), which matters more with a JIT.
+- **Startup snapshot:** a new page still compiles and runs the prelude (about 7–10 ms).
+- Linux and macOS stay untested.
+
+---
 
 ## 7. Icon assets & icon rendering
 
@@ -1110,16 +1191,18 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 10. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
+Updated after Phase 11. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
 
 ### 8.1 Next steps
 
-Phases 8–10 are done as far as they go (§6e, §6f, §6g). What's next, by impact:
-- **JavaScript speed (the main gap).** YouTube keeps the page thread busy ~17 s, nearly all in Boa's interpreter and GC. The user chose to vendor and patch Boa; the patches so far (§6g) help specific paths (array iteration, megamorphic sets, `apply`) but YouTube's profile is flat: what's left is spread over the dispatch loop, property lookups, GC (~22%) and parsing (~11%). Next, by size (the GC threshold is now 3×, §6g): vendoring `boa_parser` to speed up the lexer and parser, lazy compilation of function bodies, a lazily created `prototype` for function objects, and a tighter dispatch loop (registers kept across instructions, fewer bounds checks), which is a large change. A different engine (QuickJS-ng, V8) remains the route to a several-fold gain.
-- **YouTube attestation:** find why BotGuard's VM doesn't complete in Boa (hook YouTube's error logger earlier in the load, compare the VM's environment probes). Only standard APIs may be added; nothing may get around the check.
+Phases 8–11 are done as far as they go (§6e–§6h). What's next, by impact:
+- **Missing DOM features that break real sites** (found in Phase 11's site check, the same on both engines; §6h): a setter for `defaultChecked` (react.dev and DuckDuckGo fail on it), `CSSStyleSheet` constructors and `adoptedStyleSheets` (MDN's menus and search), `reportError`, `DOMTokenList`, `form.elements.namedItem` (Reddit), an iterable `document.fonts`. Each is small and has a site waiting for it.
+- **V8 updates:** about monthly, for security (README, "Updating V8").
+- **YouTube playback past 60 s** no longer stops where it did: on 2026-12-22 both the Boa build and the V8 build played past it, so the change isn't V8's (§6h). The attestation gaps of §6f and §6g are still there and Google may enforce them again; don't work around them.
+- **Plain MP4 files freeze after about 10 s** (both engines; §6h): the next media fix to make, since it affects any site with an ordinary `<video src>`. Progressive WebM isn't supported either.
 - **YouTube paint:** watch-page control bar (lays out in isolation, no box in the live page), duplicate results byline (binding order), search box end and mic button (gap 18), doubled duration badges.
 - **Milestone 4:** incremental restyle and a Bloom filter for descendant selectors (`style/large` takes ~1 s for 12k elements × 3k rules in the benches), compositor damage tracking and retained layers.
-- **Workers:** fetch/XHR, IndexedDB and WebSockets inside workers, module and shared workers, detaching transferred ArrayBuffers, interrupting a worker stuck in a loop.
+- **Workers:** fetch/XHR, IndexedDB and WebSockets inside workers, module and shared workers, detaching transferred ArrayBuffers (V8 has `ArrayBuffer.prototype.transfer`; `messaging.js` still copies).
 - **Transitions:** animate values (opacity and transform first), `transitioncancel`, `animationiteration`.
 - **Phase 9 follow-ups (limits listed in §6f):** WebM demuxer (VP9/Opus when OS MFTs exist), incremental network body streaming for `Response.body`, shared memory and GPU NV12→RGBA for high-res video, audio time-stretching for rates ≠ 1, frame fullscreen, non-Windows decoding/audio, HDR.
 
@@ -1174,7 +1257,7 @@ Phases 8–10 are done as far as they go (§6e, §6f, §6g). What's next, by imp
 **Phase 7**
 - **Frame ids are tab ids.** Anything keyed by `TabId` (layouts, scroll, selections, hosts, DevTools logs) also sees frames. Check `frames::is_frame` before treating an id as a browser tab, and route new per-page events through `FrameTree::dispatch` in `app.rs`.
 - **New renderer → browser messages** follow the same rule as before: the broker decides whose origin, storage, socket or canvas it is. Never accept an origin, URL partition or element type from the renderer (see `FromPage::Storage`, `WsOpen`, `Canvas`, `PostMessage`).
-- **Boa's module hook is synchronous.** Don't make `Modules::load_now` return a pending future: Boa's job executor would spin on it.
+- **The module hook (`engine::Loader`) is synchronous.** V8 asks for every import while it links a graph: `Modules` must have the sources by then (graphs load in rounds, §6d).
 - **The clipboard belongs to the UI process.** Renderers can't reach it (sandbox job), and a renderer's `Copy` is only honoured right after the user's Ctrl+C/X.
 - **Canvas bitmaps don't bump `ImageStore::version`** (`insert_quiet`), so animations don't relayout. Anything that affects layout must still use `insert`.
 - **Line endings again.** `cargo fmt` and multi-line `perl` edits can leave files with LF or mixed endings; Git normalizes them, but later CRLF-anchored patterns then miss. Normalize touched files (`sed -i 's/\r$//; s/$/\r/'`) or write patterns with `\r?\n`.
@@ -1188,6 +1271,13 @@ Phases 8–10 are done as far as they go (§6e, §6f, §6g). What's next, by imp
 - **The page loop doesn't answer pings anymore;** the inbox thread does, from `oxide_js::Progress`. Code that does long non-JS work on the page thread should count as a task (`call_global`) or mark itself, or the watchdog will report the page.
 - **Compare with Chromium** in the desktop app's built-in browser (its JS tool reads YouTube's DOM and classes), before assuming a YouTube difference is Oxide's bug (the mini-guide labels weren't).
 
+**Phase 11**
+- **Natives never hold engine handles.** They take a `Call` and return plain data (`Value`) or an `Error`. Keep it that way: it's why nothing outside `engine/v8*` needs V8's scopes or unsafe code.
+- **Anything slow that isn't script** inside a task (network waits, compiling) goes through `Limits::exempt`, or it uses up the page's time limit.
+- **Don't re-enable `--turboshaft-loop-unrolling`** without `the_time_limit_stops_every_kind_of_loop` passing: with it, V8 15.8 compiles some endless loops with no way to stop them.
+- **The whole program links the static C runtime** (`.cargo/config.toml`), as V8's library does. `RUSTFLAGS` in the environment replaces that setting and brings `LNK4098` back.
+- **An engine out of memory is finished.** `Runtime::out_of_memory` turns true and no script runs again; the page loop must end the page.
+
 **Profile and persistence**
 - **Profile location.** It defaults to `%LOCALAPPDATA%\Oxide\Profile`. When launched from the Claude desktop app, `%LOCALAPPDATA%` may be virtualised to the app's private copy. Set `OXIDE_PROFILE` to a fixed folder when the session must be shared between launches.
 - **Schema versioning.** `browser.db`, `cookies.db` (v2), `Cache/http.db` (v2) and `Local Storage.db` (v1) keep their version in `PRAGMA user_version`, applied by `oxide_net::schema::migrate` from each store's `MIGRATIONS` list (`profile.rs`, `cookies.rs`, `cache.rs`, `storage.rs`). A step is SQL or Rust (`Migration::Code`).
@@ -1197,7 +1287,7 @@ Phases 8–10 are done as far as they go (§6e, §6f, §6g). What's next, by imp
 - **Save timing.** The session is saved at most every 2 s and on a clean close; a crash or kill loses the last couple of seconds. History and bookmarks are written immediately.
 
 **Web compatibility**
-- **Phase 8 debugging recipes.** `--dump --js --eval` runs in the live page after it settles; give slow pages `--settle 45000 --timeout 240` (settled means no new DOM snapshot for that long, and YouTube publishes nothing during its ~20 s compile). YouTube catches errors inside its scheduler (`yt.logging.errors.log`): if something silently doesn't render, call the component's method from `--eval` to surface the error. A temporary `console.log(new Error().stack)` in the prelude (Boa has stacks) finds who sets an attribute; don't commit it. Fetch the site's scripts with curl to read code at an error's `line:col`. The renderer logs each classic script's size and parse, compile and run time ("slow script" at info when over 100 ms, else "script" at debug).
+- **Phase 8 debugging recipes.** `--dump --js --eval` runs in the live page after it settles; give slow pages `--settle 45000 --timeout 240` (settled means no new DOM snapshot for that long, and YouTube publishes nothing during its ~20 s compile). YouTube catches errors inside its scheduler (`yt.logging.errors.log`): if something silently doesn't render, call the component's method from `--eval` to surface the error. A temporary `console.log(new Error().stack)` in the prelude finds who sets an attribute; don't commit it. Fetch the site's scripts with curl to read code at an error's `line:col`. The renderer logs each classic script's size and parse, compile and run time ("slow script" at info when over 100 ms, else "script" at debug).
 - **Answer feature tests for what is implemented.** `CSS.supports`, `canPlayType`, missing interfaces: pages pick code paths from them, and claiming support for something Oxide doesn't render (clip-path, transitions) sends them down paths that wait forever (YouTube's guide waited for `transitionend`).
 - **Interfaces belong on their prototypes.** Polyfills (ShadyDOM, Polymer) read and patch descriptors on specific interface prototypes, and some only define a method when the base lacks it. New element members go on the interface that has them in the spec (`give`/`reflect` in the prelude), not on `Element.prototype`.
 - **`Vary` keeps one variant per URL.** Requests that alternate between variants (for example a document and an image at one URL) refetch each time. Store several variants if that shows up in practice.
@@ -1208,7 +1298,7 @@ Phases 8–10 are done as far as they go (§6e, §6f, §6g). What's next, by imp
   - `--click <selector>` clicks an element through the page's JS.
   - `OXIDE_LOG=info,js=debug` logs page console output.
   - `OXIDE_TRACE_DOM=1` logs destructive DOM operations.
-  - Boa's errors lack function names, so locate failures by script URL and `line:col`.
+  - Uncaught errors name the script and carry a stack (`OXIDE_LOG=debug` logs it).
 
 **Repository conventions**
 - **Commits never include Claude attribution** (no `Co-Authored-By` lines); this is the owner's standing rule. The workflow has been: work on `main`, branch before committing, then fast-forward `main` and delete the branch once approved.

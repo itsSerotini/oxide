@@ -17,7 +17,7 @@ A web browser engine and shell written from scratch in Rust, with a GPU renderin
 
 ## Overview
 
-Oxide is an experimental browser in which every stage of the page pipeline, from the HTML tokenizer to the layout engine, is written for this project. Third-party crates supply the foundations — `hyper` and `rustls` for transport, `wgpu` and `glyphon` for the GPU and text, Boa for JavaScript, SQLite for storage — while parsing, the cascade, layout, painting and the browser UI are Oxide's own.
+Oxide is an experimental browser in which every stage of the page pipeline, from the HTML tokenizer to the layout engine, is written for this project. Third-party crates supply the foundations — `hyper` and `rustls` for transport, `wgpu` and `glyphon` for the GPU and text, V8 for JavaScript and WebAssembly, SQLite for storage — while parsing, the cascade, layout, painting and the browser UI are Oxide's own.
 
 The browser chrome is a custom immediate-mode UI drawn by the same `wgpu` renderer as page content: a collapsible, resizable sidebar with tree-style tabs and workspaces, a floating command palette, split view and a zen mode. All chrome visuals come from a single set of design tokens.
 
@@ -64,7 +64,9 @@ What is implemented today, by subsystem.
 - On-demand rendering with FIFO (vsync) presentation; an idle window draws nothing.
 
 **JavaScript and interaction** (`oxide-js`, `oxide-core`)
-- Boa-based runtime with a per-page event loop: timers, `requestAnimationFrame`, promises and microtasks, `DOMContentLoaded` and `load`.
+- V8 with a per-page event loop: timers, `requestAnimationFrame`, promises and microtasks, `DOMContentLoaded` and `load`.
+- WebAssembly (including streaming compilation), `Intl`, and dedicated Web Workers.
+- A time limit per script task and a memory limit per page: a runaway page fails alone.
 - ES modules (`<script type=module>`, `import`, dynamic `import()`, import maps), custom elements and Shadow DOM.
 - DOM bindings for nodes, events (capture and bubble), `classList`, `dataset`, `style`, `innerHTML`, `MutationObserver`, `fetch`/`XMLHttpRequest` with byte-exact bodies, `URL`, `FormData`, `Blob`, `TextEncoder`/`TextDecoder`, `localStorage` (persisted per origin), `WebSocket`, canvas 2D and more.
 - Iframes as separate browsing contexts with their own renderer; `postMessage` between frames goes through the browser, which checks origins.
@@ -103,7 +105,7 @@ URL ─► oxide-net ─► oxide-html ─► oxide-css ─► oxide-layout ─�
 | [`oxide-html`](crates/oxide-html) | HTML tokenizer, tree builder, arena DOM and its mutation API, form state |
 | [`oxide-css`](crates/oxide-css) | CSS tokenizer and parser, selectors, media queries, values, cascade |
 | [`oxide-layout`](crates/oxide-layout) | Box generation, layout algorithms, display list |
-| [`oxide-js`](crates/oxide-js) | JavaScript runtime on Boa, native DOM primitives and the JS prelude that builds the Web API |
+| [`oxide-js`](crates/oxide-js) | JavaScript runtime on V8 behind Oxide's own engine interface, native DOM primitives and the JS prelude that builds the Web API |
 
 All third-party dependencies are pinned once in the root [`Cargo.toml`](Cargo.toml) and inherited by the member crates.
 
@@ -113,13 +115,14 @@ All third-party dependencies are pinned once in the root [`Cargo.toml`](Cargo.to
 
 - **Rust** 1.91 or newer (edition 2024), installed via [rustup](https://rustup.rs).
 - **A C compiler.** `aws-lc-rs` (TLS) and the bundled SQLite are compiled from C sources: MSVC Build Tools on Windows, Xcode Command Line Tools on macOS, `gcc` or `clang` on Linux.
+- **Internet access for the first build.** The `v8` crate's build script downloads V8 as a prebuilt library (41 MB) from [denoland/rusty_v8](https://github.com/denoland/rusty_v8/releases), using `curl`, Python or Deno. Its SHA-256 is pinned in [`.cargo/config.toml`](.cargo/config.toml), and a file that doesn't match fails the build. To build offline, put the file somewhere and set `RUSTY_V8_ARCHIVE` to its path.
 - **A GPU driver supported by `wgpu`:** Vulkan or DirectX 12 on Windows, Metal on macOS, Vulkan on Linux.
 - **Linux only:** the `winit` windowing libraries, for example on Debian/Ubuntu:
   ```sh
   sudo apt install libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev mesa-vulkan-drivers
   ```
 
-> **Platform status.** Oxide is developed and tested on Windows 11. The macOS window code has not been compiled, Linux is untested, and the renderer sandbox is applied only on Windows.
+> **Platform status.** Oxide is developed and tested on Windows 11. On another platform or CPU, set `RUSTY_V8_ARCHIVE_SHA256` to the hash of that platform's V8 file (the pinned one is for x86-64 Windows). The macOS window code has not been compiled, Linux is untested, and the renderer sandbox is applied only on Windows.
 
 ### Build and run
 
@@ -148,6 +151,8 @@ cargo run -- --dump <url> --click <selector>        # also click an element thro
 | `OXIDE_PROFILE` | Profile folder (default: `%LOCALAPPDATA%\Oxide\Profile` on Windows, the XDG data directory elsewhere) |
 | `OXIDE_SINGLE_PROCESS` | Run pages on threads instead of renderer processes |
 | `OXIDE_TRACE_DOM` | Log destructive DOM operations performed by scripts |
+| `OXIDE_SAMPLE` | Profile the page thread into this file (Windows release builds, with `OXIDE_SINGLE_PROCESS=1`) |
+| `OXIDE_V8_FLAGS` | Flags for V8, e.g. `--jitless` |
 
 ### Tests
 
@@ -158,6 +163,17 @@ cargo clippy --workspace --all-targets
 ```
 
 On Windows, a running `oxide.exe` locks the binary and makes builds of the `oxide` crate fail with "Access is denied"; close the browser first, or use `cargo test --workspace --exclude oxide`.
+
+### Updating V8
+
+V8 gets security fixes about once a month, and a browser should follow them. To update:
+
+1. In the root `Cargo.toml`, set `v8 = "=<version>"` to the newest [`v8` release](https://crates.io/crates/v8).
+2. On that version's [GitHub release](https://github.com/denoland/rusty_v8/releases), copy the published SHA-256 of `rusty_v8_release_x86_64-pc-windows-msvc.lib.gz` into `.cargo/config.toml`, and that of `librusty_v8_release_x86_64-unknown-linux-gnu.a.gz` into `.github/workflows/ci.yml`.
+3. Run `cargo test --workspace`, clippy and `cargo +1.91 check --workspace --all-targets`. The crate declares no minimum Rust version, so an update can raise it.
+4. Try without `--no-turboshaft-loop-unrolling` in `crates/oxide-js/src/engine/v8/platform.rs`: if `the_time_limit_stops_every_kind_of_loop` passes, V8 fixed that bug and the flag can go.
+5. Check that [`licenses/V8.txt`](licenses/V8.txt) still covers what the library contains, and update the version in it.
+6. Load a few real sites, and play a video.
 
 ### Keyboard shortcuts
 
@@ -188,7 +204,7 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phase 1 — Shell and rendering foundation:** `winit` window, `wgpu` renderer, text, design tokens, immediate-mode UI, sidebar, tabs and workspaces, command palette, split view, zen mode.
 - [x] **Phase 2 — Networking and parsing:** HTTP/1.1 and HTTP/2 with TLS, HTTPS-Only, cache, cookies, HTML5 parsing, CSS parsing and the cascade.
 - [x] **Phase 3 — Layout and painting:** block, inline, float, flex, table and positioned layout, display list, GPU painting, images, links.
-- [x] **Phase 4 — JavaScript and interaction:** Boa runtime, per-tab event loop, DOM bindings, pointer/keyboard/focus events, form controls and submission, CORS.
+- [x] **Phase 4 — JavaScript and interaction:** script runtime (Boa then, V8 since Phase 11), per-tab event loop, DOM bindings, pointer/keyboard/focus events, form controls and submission, CORS.
 - [x] **Phase 5 — Isolation, persistence and tooling** *(sandboxing beyond Windows still open)*
   - [x] Renderer processes with IPC and crash recovery
   - [x] Windows sandbox (Low integrity, dropped privileges, job object)
@@ -200,6 +216,8 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
   - [ ] Sandboxing on macOS and Linux, and at the network level
 - [x] **Phase 6 — Layout fidelity and responsiveness:** media queries on resize, geometry APIs from real layout, off-thread layout, gradients, shadows, transforms, web fonts, CSS Grid, justify, word breaking, `rowspan`, `border-collapse`, scroll containers.
 - [x] **Phase 7 — Platform and input:** ES modules, iframes with their own renderers, custom elements and Shadow DOM, multi-line text areas, caret placement, text selection, clipboard, a `<select>` popup, keyboard scrolling, inline focus rings, IME, WebSockets, persistent `localStorage`, byte-exact `fetch` bodies and canvas 2D.
+- [x] **Phases 8–10 — Real sites, video and speed:** Google and YouTube, H.264/AAC playback with Media Source Extensions, dedicated Web Workers, benchmarks.
+- [x] **Phase 11 — V8:** replaces the Boa engine; YouTube's results show in about a quarter of the time.
 
 Next is **Milestone 4: performance** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)): incremental restyle, faster large stylesheets, a compositor with damage tracking, and benchmarks.
 
@@ -227,4 +245,4 @@ Oxide is at an early stage, and the internal APIs change often. Before larger ch
 
 ## License
 
-Oxide is licensed under the [Mozilla Public License 2.0](LICENSE.txt).
+Oxide is licensed under the [Mozilla Public License 2.0](LICENSE.txt). It contains V8, whose licences are in [`licenses/V8.txt`](licenses/V8.txt); ship that file with every build.

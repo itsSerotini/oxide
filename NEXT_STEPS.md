@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-19):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Boa is vendored and patched (NEXT_STEPS "Phase 10"). Next: more interpreter work (parser, lazy compilation), then the open YouTube gaps.** The limits of Phases 6, 7 and 9 are listed in HANDOFF §6c, §6d, §6f and §8.1. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-22):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Next: plain MP4 playback past 10 s, then the missing DOM features listed under "Phase 11".** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -43,7 +43,7 @@ Do the correctness and security items first because they're small. DevTools is t
 ### 1.1 ✅ Renderer hang detection (security/robustness, small)
 - Done: ping/pong watchdog (`oxide-core/src/watchdog.rs`). After 10 s a "This page isn't responding — Wait / Stop page" bar appears. After 30 s, or on Stop, the renderer is killed and the tab shows "This page stopped responding". Process tests cover kill, Wait/Stop and no false alarms. Details are in HANDOFF §6b.
 - The bar is shown for any unresponsive tab, background tabs included (they're only visible when selected). The 30 s auto-stop applies to all of them.
-- ✅ Backstop for renderer *threads* (`OXIDE_SINGLE_PROCESS`), which can't be killed: Boa's loop-iteration limit of 2^28 (about 20 s) ends runaway loops.
+- ✅ Backstop for renderer *threads* (`OXIDE_SINGLE_PROCESS`), which can't be killed: a time limit of 20 s of script per task ends runaway loops (since Phase 11; Boa counted loop iterations).
 
 ### 1.2 ✅ Cookie site correctness: public-suffix list (security)
 - Replace `site_of` with an eTLD+1 lookup via the public-suffix list (done with the `psl` crate, compiled in; `cookies.db` v2 recomputes stored partitions).
@@ -215,7 +215,7 @@ Goal: real sites load fast. YouTube should show its content in a few seconds (to
 - **Paint: byline and badges fixed;** the mini-guide is YouTube's own icon-only design. The control bar, a duplicate byline and the search box remain.
 - **Transitions/animations:** the events fire on time; values don't animate yet.
 
-### The JavaScript engine: vendored and patched Boa (chosen 2026-12-21)
+### The JavaScript engine: vendored and patched Boa (chosen 2026-12-21, replaced by V8 in Phase 11)
 
 `vendor/boa_engine` (0.22.0, commit `b55fa97`) carries marked patches, each with spec checks in `crates/oxide-js/src/engine_tests.rs` and Boa's 1,098 unit tests passing:
 
@@ -236,7 +236,7 @@ Not moved: plain calls, method calls, closures, native calls. YouTube's profile 
 | Switch to QuickJS-ng (rquickjs) | Several times faster interpreter, low memory | Rewrite `oxide-js`'s natives (~1.7k lines) and Boa-specific parts (`[[IsHTMLDDA]]` for `document.all`, module loader hooks, job queue, unhandled rejections); C dependency built with `cc`; the prelude and worker JS stay |
 | Switch to V8 (rusty_v8) | JIT: an order of magnitude on hot code | Same rewrite; a large prebuilt C++ static library, slower builds, sandbox review of a JIT in the renderer |
 
-**Measured since (2026-12-22):** a trial ran the unmodified browser on all three engines. YouTube's results took 11.1 s of loading on Boa, 4.1 s on QuickJS-ng and 2.5 s on V8. It recommends V8; the decision is open. See [docs/js-engine-trial.md](docs/js-engine-trial.md).
+**Measured since (2026-12-22):** a trial ran the unmodified browser on all three engines. YouTube's results took 11.1 s of loading on Boa, 4.1 s on QuickJS-ng and 2.5 s on V8. It recommended V8, and the user chose it: Phase 11, below. See [docs/js-engine-trial.md](docs/js-engine-trial.md).
 
 ### Gap analysis
 
@@ -260,18 +260,43 @@ Not moved: plain calls, method calls, closures, native calls. YouTube's profile 
 
 - YouTube: ~17 s of page-thread work per load (Chrome: a few hundred ms of JIT-compiled work); parse ~4–5 MB/s; GC marks the whole heap 25 times per load.
 - Style: no Bloom filter or incremental restyle after DOM mutations (`style/large` ~1 s for 12k elements × 3k rules).
-- Workers: no fetch/XHR, IndexedDB or WebSockets inside workers; no module or shared workers; transferred ArrayBuffers are copied, not detached; a worker stuck in a loop runs until Boa's loop limit.
+- Workers: no fetch/XHR, IndexedDB or WebSockets inside workers; no module or shared workers; transferred ArrayBuffers are copied, not detached; ~~a worker stuck in a loop runs until Boa's loop limit~~ (Phase 11: `terminate()` stops it).
 - Transitions don't animate values; no `transitioncancel` or `animationiteration`.
+
+## Phase 11 — V8 replaces Boa
+
+Goal: YouTube in a few seconds, with nothing else getting worse. Done on branch `claude/phase11-5ab637`; HANDOFF §6h has the design, limits, checks and full measurements.
+
+| YouTube results, median of 7 | Boa | V8 |
+|---|---|---|
+| First result shown | 5.29 s | 2.03 s |
+| All 20 results shown | 11.14 s | 2.86 s |
+| Page thread CPU | 14.34 s | 1.59 s |
+| Renderer's peak memory | 1,156 MB | 311 MB |
+| `oxide.exe` | 26.1 MB | 64.7 MB |
+
+**Open, in the order worth doing:**
+
+| # | Gap | Notes |
+|---|---|---|
+| 11-1 | Plain MP4 files freeze after ~10 s | Existed before V8. `media.w3.org/2010/05/sintel/trailer.mp4`: `readyState` falls to 2, nothing more is buffered. YouTube (MSE) isn't affected |
+| 11-2 | Missing DOM features that break real sites | `defaultChecked` setter (react.dev, DuckDuckGo), `CSSStyleSheet` constructor and `adoptedStyleSheets` (MDN), `form.elements.namedItem` (Reddit), `reportError`, `DOMTokenList`, iterable `document.fonts` |
+| 11-3 | Monthly V8 updates | For security. By hand today (README, "Updating V8"); a scheduled CI job could open the update |
+| 11-4 | The sandbox doesn't cut off the network or reading the user's files | Known since Phase 5; matters more now that pages run through a JIT |
+| 11-5 | Transferred `ArrayBuffer`s are copied, not detached | V8 has `ArrayBuffer.prototype.transfer` |
+| 11-6 | Progressive WebM | "unsupported media format" |
+
+Not touched, and not changed by V8: the watch page's control bar, the duplicate byline, animated values, incremental restyle.
 
 ## Milestone 4 — Performance (interleave with 2–3)
 
 Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low memory per tab.
 
 - **Incremental restyle** after DOM mutations (today every mutation re-runs a ~35 ms cascade), plus a Bloom filter for descendant selectors.
-- **Large JavaScript (found in Phase 8):** with the `boa_ast` patch (`vendor/README.md`) YouTube's bundle parses in 2.2 s and compiles in 0.8 s (was 8.3 s + 9.4 s). Left: Boa parses at ~4 MB/s; `boa_engine`'s declaration instantiation still checks names with `Vec::contains` (quadratic, but only for much bigger functions); and ~18 s of YouTube's scheduled jobs in the interpreter. Options: a sampling profile of Boa's VM, lazy compilation of function bodies, caching compiled code per script URL and hash.
+- ✅ **Large JavaScript (found in Phase 8):** V8 (Phase 11) compiles lazily; YouTube's whole results page takes 1.6 s of page-thread time. Left: a startup snapshot of the prelude (7–10 ms per page) and caching compiled code per script.
 - **Large CSS:** YouTube's 3.8 MB now parses and styles in ~150 ms (measured 2026-12-18), down from the ~2 s noted earlier; re-measure before working on it. `cssparser` is still pinned and unused.
 - **Compositor:** damage tracking, retained page layers or tiles so scrolling doesn't re-emit every item, an image atlas and mipmaps.
-- ✅ **Benchmarks:** `crates/oxide-bench` (Phase 10): criterion benches for parse, cascade, restyle, layout and Boa on generated fixtures, run once in CI.
+- ✅ **Benchmarks:** `crates/oxide-bench` (Phase 10): criterion benches for parse, cascade, restyle, layout and JavaScript on generated fixtures, run once in CI.
 
 ## Milestone 5 — Remaining items from the original vision
 
