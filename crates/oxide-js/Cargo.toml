@@ -7,12 +7,13 @@ license.workspace = true
 description = "JavaScript runtime with DOM bindings, events, timers and fetch requests."
 
 [features]
-default = ["boa"]
+# The previous engine, while V8 is checked against it: `--features oxide-js/boa`.
 boa = ["dep:boa_engine"]
 
 [dependencies]
 serde.workspace = true
 boa_engine = { workspace = true, optional = true }
+v8.workspace = true
 getrandom.workspace = true
 tracing.workspace = true
 oxide-html.workspace = true
@@ -22,6 +23,9 @@ url.workspace = true
 tiny-skia.workspace = true
 fontdb.workspace = true
 ttf-parser.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-sys.workspace = true
 
 [lints]
 workspace = true

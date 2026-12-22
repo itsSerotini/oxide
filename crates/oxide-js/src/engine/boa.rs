@@ -32,6 +32,14 @@ fn iterations(budget: Duration) -> u64 {
     ((budget.as_secs_f64() / 20.0 * (1u64 << 28) as f64) as u64).max(1000)
 }
 
+/// Boa can't be stopped from outside.
+#[derive(Clone)]
+pub(crate) struct Stopper;
+
+impl Stopper {
+    pub fn stop(&self) {}
+}
+
 pub(crate) struct Engine {
     ctx: Context,
     hooks: Rc<Hooks>,
@@ -137,6 +145,24 @@ impl Engine {
         Self { ctx, hooks }
     }
 
+    pub fn stopper(&self) -> Stopper {
+        Stopper
+    }
+
+    pub fn out_of_memory(&self) -> bool {
+        false
+    }
+
+    pub fn wake_with(&mut self, _: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+
+    pub fn next_task(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    pub fn run_tasks(&mut self, _: std::time::Instant) -> bool {
+        false
+    }
+
     pub fn set_budget(&mut self, budget: Duration) {
         self.ctx.runtime_limits_mut().set_loop_iteration_limit(iterations(budget));
     }
@@ -161,8 +187,8 @@ impl Engine {
         Ok(s)
     }
 
-    pub fn run(&mut self, script: &Script) -> Result<Value, String> {
-        script.evaluate(&mut self.ctx).map(|v| from_js(&v)).map_err(|e| e.to_string())
+    pub fn run(&mut self, script: &Script) -> Result<(), String> {
+        script.evaluate(&mut self.ctx).map(|_| ()).map_err(|e| e.to_string())
     }
 
     pub fn eval_to_string(&mut self, src: &str) -> Result<String, String> {

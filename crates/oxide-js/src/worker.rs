@@ -13,8 +13,7 @@
 //! transfers one end to the page).
 //!
 //! Limits: no `fetch`/XHR, IndexedDB or WebSockets inside workers yet; transferred
-//! `ArrayBuffer`s are copied, not detached; a worker stuck in a loop can't be stopped
-//! before Boa's loop-iteration limit ends it (`terminate()` takes effect between tasks).
+//! `ArrayBuffer`s are copied, not detached; no shared memory.
 
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -26,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use crate::LogLevel;
-use crate::engine::{Call, Engine, Native, Options, Result, Value};
+use crate::engine::{Call, Engine, Native, Options, Result, Stopper, Value};
 
 pub(crate) const MESSAGING: &str = include_str!("messaging.js");
 const WORKER_PRELUDE: &str = include_str!("worker.js");
@@ -58,8 +57,17 @@ pub enum WorkerEvent {
 }
 
 enum ToWorker {
-    Message { data: String, ports: Vec<u64> },
-    Port { port: u64, data: String, ports: Vec<u64> },
+    Message {
+        data: String,
+        ports: Vec<u64>,
+    },
+    Port {
+        port: u64,
+        data: String,
+        ports: Vec<u64>,
+    },
+    /// The engine has tasks to run.
+    Wake,
     Terminate,
 }
 
@@ -76,9 +84,25 @@ pub struct Hub {
     next_port: AtomicU64,
 }
 
+struct Handle {
+    tx: Sender<ToWorker>,
+    /// Set once the worker's engine exists.
+    stopper: Option<Stopper>,
+}
+
+impl Handle {
+    /// Ends the worker, even in the middle of a task.
+    fn terminate(self) {
+        let _ = self.tx.send(ToWorker::Terminate);
+        if let Some(s) = self.stopper {
+            s.stop();
+        }
+    }
+}
+
 #[derive(Default)]
 struct HubState {
-    workers: HashMap<u32, Sender<ToWorker>>,
+    workers: HashMap<u32, Handle>,
     ports: HashMap<u64, Owner>,
 }
 
@@ -110,8 +134,8 @@ impl Hub {
                 self.host.to_page(e);
             }
             (Owner::Worker(w), Routed::Worker(m)) => {
-                if let Some(tx) = st.workers.get(&w) {
-                    let _ = tx.send(m);
+                if let Some(h) = st.workers.get(&w) {
+                    let _ = h.tx.send(m);
                 }
             }
             _ => {}
@@ -147,7 +171,7 @@ impl Hub {
             if st.workers.len() >= MAX_WORKERS || st.workers.contains_key(&id) {
                 return false;
             }
-            st.workers.insert(id, tx);
+            st.workers.insert(id, Handle { tx: tx.clone(), stopper: None });
         }
         let hub = self.clone();
         let spawned = std::thread::Builder::new()
@@ -156,7 +180,7 @@ impl Hub {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let init = Init { id, url, name, navigator };
-                run(&hub, init, source, rx);
+                run(&hub, init, source, tx, rx);
                 hub.lock().workers.remove(&id);
             });
         if spawned.is_err() {
@@ -166,17 +190,17 @@ impl Hub {
         true
     }
 
-    /// `worker.terminate()`: the worker stops before its next task.
+    /// `worker.terminate()`: the worker stops at once.
     pub(crate) fn terminate(&self, id: u32) {
-        if let Some(tx) = self.lock().workers.remove(&id) {
-            let _ = tx.send(ToWorker::Terminate);
+        if let Some(h) = self.lock().workers.remove(&id) {
+            h.terminate();
         }
     }
 
     /// Stops every worker (the page is going away).
     pub(crate) fn shutdown(&self) {
-        for (_, tx) in self.lock().workers.drain() {
-            let _ = tx.send(ToWorker::Terminate);
+        for (_, h) in self.lock().workers.drain() {
+            h.terminate();
         }
     }
 
@@ -253,7 +277,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(|s| f(s.as_mut().expect("worker state is installed on this thread")))
 }
 
-fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, rx: Receiver<ToWorker>) {
+fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, tx: Sender<ToWorker>, rx: Receiver<ToWorker>) {
     let (id, url) = (init.id, init.url.clone());
     let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
     STATE.with_borrow_mut(|s| {
@@ -270,7 +294,13 @@ fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, rx: Receiver<ToWorker
             closing: false,
         })
     });
-    let mut engine = Engine::new(Options { loader: None, budget: crate::SCRIPT_BUDGET });
+    let mut engine = Engine::new(Options::default());
+    engine.wake_with(Arc::new(move || drop(tx.send(ToWorker::Wake))));
+    match hub.lock().workers.get_mut(&id) {
+        Some(h) => h.stopper = Some(engine.stopper()),
+        // Terminated already.
+        None => return,
+    }
     register(&mut engine);
     if let Err(e) =
         [(MESSAGING, "messaging.js"), (WORKER_PRELUDE, "worker.js")].into_iter().try_for_each(|(src, name)| eval(&mut engine, src, name))
@@ -297,10 +327,11 @@ fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, rx: Receiver<ToWorker
         }
     }
     loop {
-        if with(|st| st.closing) {
+        if with(|st| st.closing) || engine.out_of_memory() {
             break;
         }
-        let next = with(|st| st.timers.peek().map(|t| t.due));
+        let timer = with(|st| st.timers.peek().map(|t| t.due));
+        let next = [timer, engine.next_task()].into_iter().flatten().min();
         let msg = match next {
             Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
                 Ok(m) => Some(m),
@@ -322,7 +353,10 @@ fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, rx: Receiver<ToWorker
                 let ports = Value::list(ports);
                 call(&mut engine, "__oxide_portMessage", &[Value::from(port), Value::from(data), ports]);
             }
-            None => {}
+            Some(ToWorker::Wake) | None => {}
+        }
+        if engine.run_tasks(Instant::now()) {
+            run_jobs(&mut engine);
         }
         for timer in due_timers(Instant::now()) {
             call(&mut engine, "__oxide_fireTimer", &[Value::from(timer)]);
@@ -506,7 +540,7 @@ fn close(_: &mut Call) -> Result<Value> {
 
 fn info(_: &mut Call) -> Result<Value> {
     let (url, name, nav) = with(|st| (st.url.to_string(), st.name.clone(), st.navigator.clone()));
-    let items = [url, name, nav].map(|s| Value::from(s));
+    let items = [url, name, nav].map(Value::from);
     Ok(Value::list(items))
 }
 

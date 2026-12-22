@@ -217,7 +217,7 @@ pub fn spawn(
             });
             std::thread::Builder::new()
                 .name(format!("oxide-js-{}", tab.0))
-                // Deeply recursive scripts need room; Boa also enforces a recursion limit.
+                // Deeply recursive scripts need room; the engine also enforces a recursion limit.
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || run_page(init, host_rx, link))
                 .ok()?;
@@ -555,6 +555,13 @@ impl Broker {
                         self.report_unresponsive(false);
                     }
                 }
+                BrokerMsg::Page(FromPage::OutOfMemory) => {
+                    let reason = "the page ran out of memory".to_string();
+                    tracing::warn!(tab = self.tab.0, url = %self.page.url, "{reason}");
+                    let _ = self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
+                    (self.wake)();
+                    return false;
+                }
                 BrokerMsg::Page(other) => {
                     if let Some((d, u, s, f)) = pending.take() {
                         self.publish(d, u, s, f);
@@ -778,7 +785,7 @@ impl Broker {
                     (self.wake)();
                 }
             }
-            FromPage::Pong(_) => unreachable!("pongs are handled in run_batch()"),
+            FromPage::Pong(_) | FromPage::OutOfMemory => unreachable!("handled in run_batch()"),
             FromPage::WsOpen { id, url, protocols } => self.ws_open(id, url, protocols),
             FromPage::WsSend { id, data } => {
                 use oxide_net::websocket::{MAX_MESSAGE, Outgoing};

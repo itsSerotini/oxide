@@ -11,12 +11,14 @@ publish = false
 # Only the criterion targets below are benchmarks.
 bench = false
 
-# The fixture generators need nothing; the benches use the crates they measure.
-[dev-dependencies]
+# The fixtures need nothing but a page; the benches use the crates they measure.
+[dependencies]
 oxide-html.workspace = true
+oxide-js.workspace = true
+
+[dev-dependencies]
 oxide-css.workspace = true
 oxide-layout.workspace = true
-boa_engine.workspace = true
 criterion.workspace = true
 mimalloc.workspace = true
 

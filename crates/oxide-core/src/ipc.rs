@@ -233,6 +233,8 @@ pub enum FromPage {
     },
     /// The answer to [`HostMsg::Ping`].
     Pong(u64),
+    /// The page's scripts used up the memory a page may have; the renderer has stopped.
+    OutOfMemory,
     /// `scrollTo` / `scrollIntoView`: scroll the page to this position (CSS px).
     ScrollTo {
         x: f32,

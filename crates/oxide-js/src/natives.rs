@@ -941,7 +941,7 @@ fn rect(c: &mut Call) -> Result<Value> {
 /// `[scrollX, scrollY, pageWidth, pageHeight]`.
 fn scroll_state(_: &mut Call) -> Result<Value> {
     let ((x, y), (w, h)) = with(|st| (st.scroll, st.page_size));
-    Ok(Value::list([x, y, w, h].map(|v| Value::from(v))))
+    Ok(Value::list([x, y, w, h].map(Value::from)))
 }
 
 /// `scrollTo(x, y)`: asks the browser to scroll the page.
@@ -1203,7 +1203,7 @@ pub(crate) fn random_bytes(c: &mut Call) -> Result<Value> {
     let n = c.num(0).filter(|n| n.is_finite()).unwrap_or(0.0).clamp(0.0, 65536.0) as usize;
     let mut buf = vec![0u8; n];
     getrandom::fill(&mut buf).map_err(|e| Error::Plain(format!("no random source: {e}")))?;
-    Ok(Value::list(buf.into_iter().map(|b| Value::from(b))))
+    Ok(Value::list(buf.into_iter().map(Value::from)))
 }
 
 fn log(c: &mut Call) -> Result<Value> {
@@ -1235,7 +1235,7 @@ fn fetch(c: &mut Call) -> Result<Value> {
     let method = c.str(1)?.to_ascii_uppercase();
     let binary = c.truthy(4);
     let body = body_bytes(c, 2, binary)?;
-    let headers = c.strs(3)?.chunks_exact(2).map(|kv| (kv[0].clone(), kv[1].clone())).collect();
+    let headers = c.strs(3)?.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
     let mode = c.opt_str(5)?.unwrap_or_else(|| "cors".into());
     let credentials = c.opt_str(6)?.unwrap_or_else(|| "same-origin".into());
     let id = with(|st| {
@@ -1394,7 +1394,7 @@ fn cv_text(c: &mut Call) -> Result<Value> {
 fn cv_measure(c: &mut Call) -> Result<Value> {
     let font = crate::canvas::parse_font(&c.str(0)?).unwrap_or_else(|| crate::canvas::parse_font("10px sans-serif").expect("valid"));
     let (w, asc, desc) = crate::canvas::measure(&font, &c.str(1)?);
-    Ok(Value::list([w, asc, desc].map(|v| Value::from(v))))
+    Ok(Value::list([w, asc, desc].map(Value::from)))
 }
 
 /// `cvGet(id, x, y, w, h)` → Uint8Array of un-premultiplied RGBA.

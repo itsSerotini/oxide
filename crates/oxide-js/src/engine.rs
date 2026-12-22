@@ -8,13 +8,19 @@
 //! - [`Module`]s and the [`Loader`] that finds a module's imports.
 
 #[cfg(feature = "boa")]
-#[path = "engine/boa.rs"]
-mod imp;
+mod boa;
+#[cfg(not(feature = "boa"))]
+mod v8;
 
 use std::rc::Rc;
 use std::time::Duration;
 
-pub(crate) use imp::{Call, Cx, Engine, Module};
+#[cfg(not(feature = "boa"))]
+use self::v8 as imp;
+#[cfg(feature = "boa")]
+use boa as imp;
+
+pub(crate) use imp::{Call, Cx, Engine, Module, Stopper};
 
 /// A native function, called from script.
 pub(crate) type Native = fn(&mut Call) -> Result<Value>;
@@ -26,6 +32,14 @@ pub(crate) struct Options {
     pub loader: Option<Rc<dyn Loader>>,
     /// How long one task may run script before it's stopped (see [`crate::SCRIPT_BUDGET`]).
     pub budget: Duration,
+    /// The most memory the heap may take (`None`: the default).
+    pub heap_limit: Option<usize>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { loader: None, budget: crate::SCRIPT_BUDGET, heap_limit: None }
+    }
 }
 
 /// Finds the modules a module graph needs.

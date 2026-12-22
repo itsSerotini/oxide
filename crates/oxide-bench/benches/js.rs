@@ -1,5 +1,6 @@
-//! Criterion benchmarks for `boa_engine` JavaScript parsing, bytecode compilation, execution,
-//! end-to-end bundle evaluation, and hot call/property/iteration/closure microbenchmarks.
+//! Criterion benchmarks for JavaScript as pages run it: `oxide_js::Runtime`, with a new
+//! page (not timed) for every run. A bundle, and hot calls, property accesses, iteration and
+//! closures.
 
 use std::hint::black_box;
 
@@ -7,9 +8,8 @@ use std::hint::black_box;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use boa_engine::{Context, Script, Source};
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use oxide_bench::js_bundle;
+use oxide_bench::{js_bundle, page};
 
 const PLAIN_CALLS_JS: &str = r#"
 "use strict";
@@ -109,54 +109,14 @@ fn bench_js_bundle(c: &mut Criterion) {
     group.sample_size(10);
     group.throughput(Throughput::Bytes(src.len() as u64));
 
-    group.bench_function("parse", |b| {
-        b.iter_batched(
-            Context::default,
-            |mut ctx| {
-                let script = Script::parse(Source::from_bytes(black_box(src.as_str())), None, &mut ctx).expect("parse bundle");
-                black_box((script, ctx))
-            },
-            BatchSize::PerIteration,
-        );
-    });
-
-    group.bench_function("compile", |b| {
-        b.iter_batched(
-            || {
-                let mut ctx = Context::default();
-                let script = Script::parse(Source::from_bytes(src.as_str()), None, &mut ctx).expect("parse bundle");
-                (ctx, script)
-            },
-            |(mut ctx, script)| {
-                let cb = script.codeblock(&mut ctx).expect("compile bundle");
-                black_box((cb, ctx))
-            },
-            BatchSize::PerIteration,
-        );
-    });
-
-    group.bench_function("run", |b| {
-        b.iter_batched(
-            || {
-                let mut ctx = Context::default();
-                let script = Script::parse(Source::from_bytes(src.as_str()), None, &mut ctx).expect("parse bundle");
-                script.codeblock(&mut ctx).expect("compile bundle");
-                (ctx, script)
-            },
-            |(mut ctx, script)| {
-                let val = script.evaluate(&mut ctx).expect("evaluate bundle");
-                black_box((val, ctx))
-            },
-            BatchSize::PerIteration,
-        );
-    });
-
+    // The engine compiles functions when they're first called, so compiling and running
+    // can't be told apart.
     group.bench_function("eval_all", |b| {
         b.iter_batched(
-            Context::default,
-            |mut ctx| {
-                let val = ctx.eval(Source::from_bytes(black_box(src.as_str()))).expect("eval bundle");
-                black_box((val, ctx))
+            page,
+            |mut page| {
+                let value = page.eval(black_box(&src)).expect("eval bundle");
+                (value, page)
             },
             BatchSize::PerIteration,
         );
@@ -182,10 +142,10 @@ fn bench_js_calls(c: &mut Criterion) {
     for (name, script) in cases {
         group.bench_function(name, |b| {
             b.iter_batched(
-                Context::default,
-                |mut ctx| {
-                    let val = ctx.eval(Source::from_bytes(black_box(script))).expect("eval microbench");
-                    black_box((val, ctx))
+                page,
+                |mut page| {
+                    let value = page.eval(black_box(script)).expect("eval microbench");
+                    (value, page)
                 },
                 BatchSize::PerIteration,
             );

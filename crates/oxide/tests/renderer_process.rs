@@ -190,8 +190,8 @@ fn a_page_compiling_a_big_script_is_left_alone() {
     let tab = TabId(6);
     // A bundle-sized script: parsing and compiling it takes longer than the 600 ms
     // threshold, but the parser always ends, so the page isn't hung.
-    let mut script = String::with_capacity(8 << 20);
-    for i in 0..250_000 {
+    let mut script = String::with_capacity(20 << 20);
+    for i in 0..600_000 {
         script.push_str(&format!("function f{i}(a){{return a+{i}}}\n"));
     }
     script.push_str("document.getElementById('n').textContent = f9(1);");

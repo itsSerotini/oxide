@@ -78,6 +78,8 @@ enum Inbox {
     Media(MediaEvent),
     /// From one of the page's workers.
     Worker(oxide_js::WorkerEvent),
+    /// The script engine has work for the page's thread (`Runtime::wake_with`).
+    Engine,
     /// The browser dropped the page (its channel closed).
     Closed,
 }
@@ -162,6 +164,12 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     rt.set_local_storage(init.local_storage.clone().unwrap_or_default(), init.local_storage.is_some());
 
     rt.set_worker_host(Arc::new(WorkerBridge { link: link.clone(), inbox: std::sync::Mutex::new(inbox_tx.clone()) }));
+    {
+        let tx = std::sync::Mutex::new(inbox_tx.clone());
+        rt.wake_with(Arc::new(move || {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::Engine);
+        }));
+    }
     let caps = oxide_media::decode::probe();
     rt.set_media_caps(caps.clone());
     let mut media = Engine::new(caps, Arc::new(MediaOut { inbox: std::sync::Mutex::new(inbox_tx), link: link.clone() }));
@@ -199,6 +207,11 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     publish(&mut rt, &*link);
 
     loop {
+        // No script can run any more: end this page (the browser reports why).
+        if rt.out_of_memory() {
+            link.send(FromPage::OutOfMemory);
+            return;
+        }
         progress.set_idle(true);
         let msg = match rt.next_deadline() {
             Some(d) => match inbox.recv_timeout(d.saturating_duration_since(Instant::now())) {
@@ -218,6 +231,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
         for m in batch {
             match m {
                 Inbox::Closed => return,
+                Inbox::Engine => {} // `run_timers` below runs it
                 Inbox::Media(e) => rt.media_event(&e),
                 Inbox::Worker(e) => rt.worker_event(e),
                 Inbox::Host(HostMsg::Eval(src)) => {

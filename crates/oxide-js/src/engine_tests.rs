@@ -4,7 +4,7 @@
 use crate::engine::{Engine, Options};
 
 fn eval(src: &str) -> String {
-    let mut engine = Engine::new(Options { loader: None, budget: crate::SCRIPT_BUDGET });
+    let mut engine = Engine::new(Options::default());
     engine.eval_to_display(src).unwrap_or_else(|e| format!("threw {e}"))
 }
 

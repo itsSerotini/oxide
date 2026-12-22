@@ -132,7 +132,7 @@ impl Runtime {
     pub fn new(doc: Document, url: Url, viewport: (f32, f32)) -> Self {
         natives::install(doc, url, viewport);
         let modules = Rc::new(modules::Modules::default());
-        let mut engine = Engine::new(Options { loader: Some(modules.clone()), budget: SCRIPT_BUDGET });
+        let mut engine = Engine::new(Options { loader: Some(modules.clone()), ..Options::default() });
         natives::register(&mut engine);
         // Structured clone and MessagePorts are shared with workers (worker.rs).
         for (src, name) in [(worker::MESSAGING, "messaging.js"), (PRELUDE, "prelude.js")] {
@@ -267,7 +267,7 @@ impl Runtime {
         self.progress.compiling.store(false, Ordering::Relaxed);
         let script = compiled?;
         let compiled = t.elapsed();
-        let result = self.engine.run(&script).map(|_| ());
+        let result = self.engine.run(&script);
         let total = t.elapsed();
         let ms = |d: Duration| (d.as_secs_f64() * 1000.0).round() as u64;
         let (kb, compile, run) = (source.len() / 1024, ms(compiled), ms(total - compiled));
@@ -303,12 +303,29 @@ impl Runtime {
         self.call_global("__oxide_fire", &[Value::from(node.0), Value::from(kind)]);
     }
 
+    /// When [`Runtime::run_timers`] next has something to do.
     pub fn next_deadline(&self) -> Option<Instant> {
-        natives::with(|st| st.next_deadline())
+        let timer = natives::with(|st| st.next_deadline());
+        [timer, self.engine.next_task()].into_iter().flatten().min()
     }
 
-    /// Runs every timer due at `now`.
+    /// `wake` is called, from any thread, when the engine has work for the page's thread
+    /// (a finished WebAssembly compile, say): [`Runtime::next_deadline`] changed.
+    pub fn wake_with(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.engine.wake_with(wake);
+    }
+
+    /// The page's scripts used up the memory a page may have. Nothing runs any more: the
+    /// host should end the page.
+    pub fn out_of_memory(&self) -> bool {
+        self.engine.out_of_memory()
+    }
+
+    /// Runs every timer due at `now`, and the engine's own tasks.
     pub fn run_timers(&mut self, now: Instant) -> usize {
+        if self.engine.run_tasks(now) {
+            self.run_jobs();
+        }
         let due = natives::with(|st| st.take_due(now));
         for id in &due {
             self.call_global("__oxide_fireTimer", &[Value::from(*id)]);
@@ -604,6 +621,8 @@ impl Drop for Runtime {
 mod compat_tests;
 #[cfg(test)]
 mod engine_tests;
+#[cfg(all(test, not(feature = "boa")))]
+mod limits_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

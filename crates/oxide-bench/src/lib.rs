@@ -450,6 +450,12 @@ pub fn js_bundle(functions: usize) -> String {
     out
 }
 
+/// An empty page to run scripts in.
+pub fn page() -> oxide_js::Runtime {
+    let url = "https://bench.test/".parse().expect("a valid URL");
+    oxide_js::Runtime::new(oxide_html::parse("<body></body>"), url, (1280.0, 800.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,8 +482,7 @@ mod tests {
     #[test]
     fn js_bundle_evaluates_to_number() {
         let src = js_bundle(200);
-        let mut ctx = boa_engine::Context::default();
-        let v = ctx.eval(boa_engine::Source::from_bytes(&src)).unwrap();
-        assert!(v.is_number());
+        let value = page().eval(&src).unwrap();
+        assert!(value.parse::<f64>().is_ok(), "{value}");
     }
 }
