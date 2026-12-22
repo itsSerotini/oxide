@@ -236,6 +236,8 @@ Not moved: plain calls, method calls, closures, native calls. YouTube's profile 
 | Switch to QuickJS-ng (rquickjs) | Several times faster interpreter, low memory | Rewrite `oxide-js`'s natives (~1.7k lines) and Boa-specific parts (`[[IsHTMLDDA]]` for `document.all`, module loader hooks, job queue, unhandled rejections); C dependency built with `cc`; the prelude and worker JS stay |
 | Switch to V8 (rusty_v8) | JIT: an order of magnitude on hot code | Same rewrite; a large prebuilt C++ static library, slower builds, sandbox review of a JIT in the renderer |
 
+**Measured since (2026-12-22):** a trial ran the unmodified browser on all three engines. YouTube's results took 11.1 s of loading on Boa, 4.1 s on QuickJS-ng and 2.5 s on V8. It recommends V8; the decision is open. See [docs/js-engine-trial.md](docs/js-engine-trial.md).
+
 ### Gap analysis
 
 | # | Symptom | Cause | Status |

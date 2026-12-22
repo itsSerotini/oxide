@@ -1,0 +1,19 @@
+# Stands in for `boa_engine` through [patch.crates-io], hence the name and version.
+[package]
+name = "boa_engine"
+version = "0.22.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[features]
+annex-b = []
+
+[dependencies]
+# The low-level bindings of `rquickjs` (QuickJS-ng, compiled from C with `cc`).
+rquickjs-sys = "=0.15.0"
+libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
+smallvec = "1.15"
+
+# Its own workspace, so the main one never sees it.
+[workspace]

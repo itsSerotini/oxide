@@ -1,0 +1,83 @@
+# Oxide's JavaScript engine trial: boa. See ../README.md.
+[package]
+name = "oxide-trial-boa"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MPL-2.0"
+publish = false
+autobins = false
+autotests = false
+
+[features]
+default = ["boa"]
+boa = []
+
+# The browser itself, unmodified; only `boa_engine` differs (the patch below).
+[[bin]]
+name = "oxide"
+path = "../../../crates/oxide/src/main.rs"
+test = false
+
+[[bin]]
+name = "engine-bench"
+path = "../bench/main.rs"
+test = false
+
+# Oxide's own tests against this engine.
+[[test]]
+name = "oxide_js"
+path = "../../../crates/oxide-js/src/lib.rs"
+
+[[test]]
+name = "renderer_process"
+path = "../../../crates/oxide/tests/renderer_process.rs"
+
+[dependencies]
+oxide-bench = { path = "../../../crates/oxide-bench" }
+oxide-core = { path = "../../../crates/oxide-core" }
+oxide-css = { path = "../../../crates/oxide-css" }
+oxide-gfx = { path = "../../../crates/oxide-gfx" }
+oxide-html = { path = "../../../crates/oxide-html" }
+oxide-js = { path = "../../../crates/oxide-js" }
+oxide-layout = { path = "../../../crates/oxide-layout" }
+oxide-media = { path = "../../../crates/oxide-media" }
+oxide-net = { path = "../../../crates/oxide-net" }
+oxide-ui = { path = "../../../crates/oxide-ui" }
+anyhow = "1.0"
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
+fontdb = "0.23"
+getrandom = "0.3"
+mimalloc = { version = "0.1.52", default-features = false }
+serde = { version = "1", features = ["derive", "rc"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+ttf-parser = "0.25"
+url = { version = "2.5", features = ["serde"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+boa_gc = "0.22"
+
+[patch.crates-io]
+# What Oxide ships: its own patched Boa.
+boa_ast = { path = "../../../vendor/boa_ast" }
+boa_gc = { path = "../../../vendor/boa_gc" }
+boa_engine = { path = "../../../vendor/boa_engine" }
+
+# Same as the main workspace.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("boa", "v8", "quickjs"))'] }
+
+[workspace]
