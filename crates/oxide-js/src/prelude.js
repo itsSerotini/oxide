@@ -2272,25 +2272,35 @@
   });
   // Clones keep what the arena can't express: fragments stay fragments, SVG elements
   // stay SVG, and templates bring their contents.
-  Node.prototype.cloneNode = function (deep) {
-    if (isShadowRoot(this)) throw new DOMException('ShadowRoot nodes are not clonable.', 'NotSupportedError');
-    const id = O.cloneNode(this.__oxideId, !!deep);
-    if (fragments.has(this.__oxideId)) fragments.add(id);
-    if (svgCreated.has(this.__oxideId)) svgCreated.add(id);
+  function copyNode(node, deep) {
+    if (isShadowRoot(node)) throw new DOMException('ShadowRoot nodes are not clonable.', 'NotSupportedError');
+    const id = O.cloneNode(node.__oxideId, !!deep);
+    if (fragments.has(node.__oxideId)) fragments.add(id);
+    if (svgCreated.has(node.__oxideId)) svgCreated.add(id);
     const clone = wrap(id);
     if (deep) {
-      const from = [this.__oxideId, ...O.elementsNamed('template', this.__oxideId)];
+      const from = [node.__oxideId, ...O.elementsNamed('template', node.__oxideId)];
       const to = [id, ...O.elementsNamed('template', id)];
       for (let i = 0; i < from.length && i < to.length; i++) {
         const src = templateContents.get(from[i]);
-        if (src !== undefined && O.nodeName(to[i]) === 'TEMPLATE') templateContent(to[i]).appendChild(wrap(src).cloneNode(true));
+        if (src !== undefined && O.nodeName(to[i]) === 'TEMPLATE') templateContent(to[i]).appendChild(copyNode(wrap(src), true));
       }
     }
+    return clone;
+  }
+  // Custom elements in a copy made for the page's document are upgraded before the call
+  // returns: Polymer sets properties on them right after `importNode`, and one set before
+  // the upgrade hides the class's accessor for good. Copies for inert documents stay plain.
+  Node.prototype.cloneNode = function (deep) {
+    const clone = copyNode(this, deep);
+    if (ceRegistry.size && nodeDocument(this.__oxideId) === document) ceUpgradeTree(clone);
     return clone;
   };
   Document.prototype.importNode = function (node, deep) {
     if (node === document || (node && node.nodeType === 9)) throw new DOMException('The node provided is a document.', 'NotSupportedError');
-    return node.cloneNode(!!deep);
+    const copy = copyNode(node, deep);
+    if (ceRegistry.size && this === document) ceUpgradeTree(copy);
+    return copy;
   };
   Document.prototype.adoptNode = function (node) {
     if (node && node.nodeType === 9) throw new DOMException('The node provided is a document.', 'NotSupportedError');
@@ -3612,7 +3622,8 @@
   const ceRegistry = new Map(); // name -> { name, ctor, observed }
   const ceByCtor = new Map();   // constructor -> definition
   const ceWaiting = new Map();  // name -> [resolve]
-  const ceState = new WeakMap(); // element -> 'upgraded' | 'failed'
+  const ceState = new WeakMap(); // element -> 'upgrading' | 'upgraded' | 'failed'
+  const ceQueues = new Map();   // element -> its reactions still to run, oldest first
   let ceUpgrading = null;       // the element an upgrade's constructor must return
   const ceReserved = ['annotation-xml', 'color-profile', 'font-face', 'font-face-src', 'font-face-uri', 'font-face-format', 'font-face-name', 'missing-glyph'];
   const validCEName = (n) => /^[a-z][a-z0-9._\u00b7\u00c0-\uffff-]*-[a-z0-9._\u00b7\u00c0-\uffff-]*$/.test(n) && !ceReserved.includes(n);
@@ -3639,42 +3650,68 @@
     }
   }
 
+  // Each element has its own reaction queue (HTML, "custom element reactions"). A callback
+  // that changes the tree again runs what its change queued before it goes on, starting
+  // with what the element still had waiting: each reaction runs once, in order.
+  function ceEnqueue(el, ...reaction) {
+    const q = ceQueues.get(el);
+    if (q) q.push(reaction); else ceQueues.set(el, [reaction]);
+  }
+  function ceRun(el) {
+    for (let q; (q = ceQueues.get(el)) !== undefined;) {
+      const [name, ...args] = q.shift();
+      if (!q.length) ceQueues.delete(el);
+      if (name === 'upgrade') ceUpgrade(el); else ceCall(el, name, ...args);
+    }
+  }
+
   function ceUpgrade(el) {
     if (ceState.has(el)) return;
     const def = ceRegistry.get(el.localName);
     if (!def) return;
-    ceState.set(el, 'upgraded');
+    ceState.set(el, 'upgrading');
+    for (const a of el.getAttributeNames()) {
+      if (def.observed.includes(a)) ceEnqueue(el, 'attributeChangedCallback', a, null, O.getAttr(el.__oxideId, a));
+    }
+    if (el.isConnected) ceEnqueue(el, 'connectedCallback');
     ceUpgrading = el;
     try {
       const r = new def.ctor();
       if (r !== el) throw new TypeError('A custom element constructor must not return another object');
     } catch (e) {
       ceUpgrading = null;
+      ceQueues.delete(el);
       ceState.set(el, 'failed');
       reportError(e);
       return;
     }
     ceUpgrading = null;
-    for (const a of def.observed) {
-      const v = O.getAttr(el.__oxideId, a);
-      if (v !== null) ceCall(el, 'attributeChangedCallback', a, null, v);
+    ceState.set(el, 'upgraded');
+    ceRun(el);
+  }
+
+  // Upgrades what is defined in a tree, in tree order.
+  function ceUpgradeTree(root) {
+    for (const id of [root.__oxideId, ...O.elementsNamed('-', root.__oxideId)]) {
+      const el = wrap(id);
+      if (ceRegistry.has(el.localName)) ceUpgrade(el);
     }
-    if (el.isConnected) ceCall(el, 'connectedCallback');
   }
 
   // Connection changes recorded by the DOM natives, in order.
   function ceFlush() {
     if (!ceRegistry.size) { O.takeCeReactions(); return; }
+    const due = [];
     for (const [id, connected] of O.takeCeReactions()) {
       const el = wrap(id);
       if (!ceRegistry.has(el.localName)) continue;
-      if (connected) {
-        if (!ceState.has(el)) ceUpgrade(el);
-        else if (ceState.get(el) === 'upgraded' && O.isConnected(id)) ceCall(el, 'connectedCallback');
-      } else if (ceState.get(el) === 'upgraded' && !O.isConnected(id)) {
-        ceCall(el, 'disconnectedCallback');
-      }
+      const state = ceState.get(el);
+      if (state === 'upgraded') ceEnqueue(el, connected ? 'connectedCallback' : 'disconnectedCallback');
+      else if (state === undefined && connected) ceEnqueue(el, 'upgrade');
+      else continue;
+      due.push(el);
     }
+    for (const el of due) ceRun(el);
   }
   global.__oxide_ceFlush = ceFlush;
   // Reactions run when the DOM call that caused them returns.
@@ -3697,7 +3734,7 @@
       const el = observed(id, n);
       const old = el ? O.getAttr(id, n) : null;
       const r = setAttr.call(O, id, name, value);
-      if (el) ceCall(el, 'attributeChangedCallback', n, old, String(value));
+      if (el) { ceEnqueue(el, 'attributeChangedCallback', n, old, String(value)); ceRun(el); }
       return r;
     };
     O.removeAttr = function (id, name) {
@@ -3705,7 +3742,7 @@
       const el = observed(id, n);
       const old = el ? O.getAttr(id, n) : null;
       const r = removeAttr.call(O, id, name);
-      if (el && old !== null) ceCall(el, 'attributeChangedCallback', n, old, null);
+      if (el && old !== null) { ceEnqueue(el, 'attributeChangedCallback', n, old, null); ceRun(el); }
       return r;
     };
   }
@@ -3735,12 +3772,7 @@
       if (d) return Promise.resolve(d.ctor);
       return new Promise((resolve) => { const l = ceWaiting.get(name) || []; l.push(resolve); ceWaiting.set(name, l); });
     }
-    upgrade(root) {
-      for (const id of [root.__oxideId, ...O.elementsNamed('*', root.__oxideId)]) {
-        const el = wrap(id);
-        if (ceRegistry.has(el.localName)) ceUpgrade(el);
-      }
-    }
+    upgrade(root) { ceUpgradeTree(root); }
   }
   const customElements = new CustomElementRegistry();
   {

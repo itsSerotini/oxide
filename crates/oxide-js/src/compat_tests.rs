@@ -1261,3 +1261,73 @@ fn resize_handlers_measure_the_new_layout() {
     r.set_layout([(d, [0.0, 0.0, 500.0, 10.0])], (500.0, 600.0));
     expect(&mut r, &[("seen.join()", "500:500")]);
 }
+
+#[test]
+fn custom_element_reactions_run_once_each_and_in_order() {
+    // An element reached twice (its container's callback re-inserts it while it still
+    // waits for its own) was connected twice: YouTube's Subscribe button drew its
+    // contents double.
+    let mut r = rt("<body><div id=a></div><div id=b></div></body>");
+    run(
+        &mut r,
+        "window.log = [];
+         customElements.define('x-in', class extends HTMLElement {
+           static observedAttributes = ['k'];
+           connectedCallback() { log.push('in+'); }
+           disconnectedCallback() { log.push('in-'); }
+           attributeChangedCallback(n, o, v) { log.push(o + '>' + v); }
+         });
+         customElements.define('x-out', class extends HTMLElement {
+           connectedCallback() { log.push('out+'); const c = this.firstChild; c.setAttribute('k', 1); c.remove(); this.appendChild(c); log.push('end'); }
+         });
+         window.take = () => log.splice(0).join();
+         window.out = document.createElement('x-out'); out.appendChild(document.createElement('x-in'));
+         document.getElementById('a').appendChild(out);",
+    );
+    expect(
+        &mut r,
+        &[
+            // What waited for the inner element runs before the changes made to it.
+            ("take()", "out+,in+,null>1,in-,in+,end"),
+            // A move is a removal and an insertion.
+            ("(document.getElementById('b').appendChild(out.firstChild), take())", "in-,in+"),
+            // Not upgraded yet: attributes, then the connection.
+            ("(document.getElementById('a').innerHTML = '<x-in k=2></x-in>', take())", "null>2,in+"),
+            // Siblings in tree order.
+            ("(document.getElementById('b').innerHTML = '<x-in k=1></x-in><x-in k=2></x-in>', take())", "in-,null>1,in+,null>2,in+"),
+        ],
+    );
+}
+
+#[test]
+fn copies_of_custom_elements_are_upgraded_before_the_call_returns() {
+    // Polymer stamps a template with `importNode` and then sets properties on what it
+    // got. Set before the upgrade they'd hide the class's accessors: YouTube's video
+    // title never showed.
+    let mut r =
+        rt("<body><template id=t><div><x-t></x-t><template><x-t></x-t></template></div></template><div id=live><x-t></x-t></div></body>");
+    run(
+        &mut r,
+        "window.made = 0;
+         customElements.define('x-t', class extends HTMLElement {
+           constructor() { super(); made++; }
+           set text(v) { this.shown = v; }
+           connectedCallback() { this.connected = (this.connected || 0) + 1; }
+         });
+         window.before = made; window.t = document.getElementById('t');
+         window.copy = document.importNode(t.content, true); window.x = copy.querySelector('x-t');
+         window.afterImport = made; x.text = 'title';",
+    );
+    expect(
+        &mut r,
+        &[
+            ("before + ':' + afterImport", "1:2"),
+            ("x.shown + ':' + Object.hasOwn(x, 'text') + ':' + x.connected", "title:false:undefined"),
+            ("(document.body.appendChild(copy), x.connected + ':' + made)", "1:2"),
+            // `cloneNode` upgrades copies for the page's document, not a template's contents.
+            ("(document.getElementById('live').cloneNode(true), made)", "3"),
+            ("(t.content.cloneNode(true), t.cloneNode(true), made)", "3"),
+            ("(document.importNode(x, false) instanceof customElements.get('x-t')) + ':' + made", "true:4"),
+        ],
+    );
+}

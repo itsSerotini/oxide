@@ -637,6 +637,10 @@ fn insert_before(c: &mut Call) -> Result<Value> {
         let old_siblings = (st.doc.node(child).prev_sibling, st.doc.node(child).next_sibling);
         let ok = st.doc.insert_before(parent, child, reference);
         if ok {
+            // A move is a removal and an insertion to the custom elements in it.
+            if was_connected && st.doc.is_connected(child) {
+                track_move(st, child);
+            }
             track_connection(st, child, was_connected);
         }
         if ok {
@@ -743,8 +747,7 @@ fn track_connection(st: &mut State, root: NodeId, was_connected: bool) {
     if now == was_connected {
         return;
     }
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
+    for n in shadow_including(&st.doc, root) {
         match st.doc.element(n).map(|e| &*e.name) {
             Some("style" | "link" | "base") => {
                 st.sheet_generation += 1;
@@ -753,11 +756,32 @@ fn track_connection(st: &mut State, root: NodeId, was_connected: bool) {
             Some(name) if name.contains('-') => st.ce_reactions.push((n, now)),
             _ => {}
         }
-        if let Some(r) = st.doc.shadow_root(n) {
-            stack.push(r);
-        }
-        stack.extend(st.doc.children(n));
     }
+}
+
+/// Records that the custom elements in `root`'s subtree left the document and came back.
+fn track_move(st: &mut State, root: NodeId) {
+    let custom: Vec<NodeId> =
+        shadow_including(&st.doc, root).into_iter().filter(|&n| st.doc.element(n).is_some_and(|e| e.name.contains('-'))).collect();
+    st.ce_reactions.extend(custom.iter().map(|&n| (n, false)));
+    st.ce_reactions.extend(custom.iter().map(|&n| (n, true)));
+}
+
+/// `root` and its descendants, shadow trees included, in tree order. Template contents
+/// are inert, neither connected nor upgraded: they aren't part of it.
+fn shadow_including(doc: &Document, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        out.push(n);
+        if doc.element(n).is_none_or(|e| &*e.name != "template") {
+            let first = stack.len();
+            stack.extend(doc.children(n));
+            stack[first..].reverse();
+        }
+        stack.extend(doc.shadow_root(n));
+    }
+    out
 }
 
 /// `attachShadow(host)` → the shadow root's id (`null` if it can't have one).
@@ -790,11 +814,17 @@ fn assigned_slot(c: &mut Call) -> Result<Value> {
     Ok(id_val(on_node(c, None, |st, n| if st.doc.has_shadow_roots() { st.doc.assigned_slot(n) } else { None })))
 }
 
-/// `elementsNamed(name, root?)`: elements called `name` (`*`: all) under `root` (default:
-/// the document), shadow trees included, in tree order.
+/// `elementsNamed(name, root?)`: elements called `name` (`*`: all, `-`: names a custom
+/// element can have) under `root` (default: the document), shadow trees included, in
+/// tree order.
 fn elements_named(c: &mut Call) -> Result<Value> {
     let name = c.str(0)?;
     let root = id_arg(c, 1).unwrap_or(Document::ROOT);
+    let matches = |n: &str| match &*name {
+        "*" => true,
+        "-" => n.contains('-'),
+        name => n == name,
+    };
     let list = with(|st| {
         if !valid(&st.doc, root) {
             return Vec::new();
@@ -808,7 +838,7 @@ fn elements_named(c: &mut Call) -> Result<Value> {
             if out.len() > st.doc.len() {
                 break;
             }
-            if st.doc.element(n).is_some_and(|e| name == "*" || *e.name == *name) && st.doc.shadow_host(n).is_none() {
+            if st.doc.element(n).is_some_and(|e| matches(&e.name)) && st.doc.shadow_host(n).is_none() {
                 out.push(n);
             }
             // Template contents are inert: never upgraded, never found.
