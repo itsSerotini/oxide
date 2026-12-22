@@ -1177,22 +1177,33 @@
     s.playPromises = [];
     for (const p of ps) ok ? p.resolve() : p.reject(err);
   }
-  // Ready state transitions and the events the spec ties to them.
+  // Playback runs: `playing`, then the promises. They're taken before the event, so a
+  // handler that loads something else (YouTube's does) can't turn them into rejections.
+  function notifyPlaying(el, s) {
+    const ps = s.playPromises;
+    s.playPromises = [];
+    fireMedia(el, 'playing');
+    for (const p of ps) p.resolve();
+  }
+  // Ready state transitions and the events the spec ties to them. A handler may load
+  // something else: the rest belongs to the old resource, then.
   function setReady(el, s, ready) {
     const old = s.ready;
     if (ready === old) return;
     s.ready = ready;
+    const { player } = s;
+    const current = () => s.ready === ready && s.player === player;
     if (old < 1 && ready >= 1) {
       if (s.source && Number.isNaN(s.duration) && Number.isFinite(s.source._duration)) s.duration = s.source._duration;
       fireMedia(el, 'durationchange');
-      fireMedia(el, 'loadedmetadata');
+      if (current()) fireMedia(el, 'loadedmetadata');
     }
-    if (old < 2 && ready >= 2) fireMedia(el, 'loadeddata');
-    if (old < 3 && ready >= 3) {
+    if (old < 2 && ready >= 2 && current()) fireMedia(el, 'loadeddata');
+    if (old < 3 && ready >= 3 && current()) {
       fireMedia(el, 'canplay');
-      if (!s.paused) { fireMedia(el, 'playing'); settlePlay(s, true); }
+      if (!s.paused && current()) notifyPlaying(el, s);
     }
-    if (old < 4 && ready >= 4) fireMedia(el, 'canplaythrough');
+    if (old < 4 && ready >= 4 && current()) fireMedia(el, 'canplaythrough');
     if (old >= 3 && ready < 3 && !s.paused && !s.ended) fireMedia(el, 'waiting');
   }
   function timeupdate(el, s, force) {
@@ -1369,7 +1380,7 @@
         if (s.player) O.mediaCmd('play', s.player);
         fireMedia(this, 'play');
         if (s.ready < 3) fireMedia(this, 'waiting');
-        else { fireMedia(this, 'playing'); settlePlay(s, true); }
+        else notifyPlaying(this, s);
       } else if (s.ready >= 3) settlePlay(s, true);
       return p;
     },

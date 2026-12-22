@@ -325,8 +325,7 @@ fn css_namespace_answers_for_what_oxide_implements() {
 
 #[test]
 fn deep_recursion_with_many_locals_runs() {
-    // Google's search check recursed deep enough to exhaust Boa's default value stack
-    // (10,240 values) well before the frame limit.
+    // Google's search check recurses deep, with many locals in each call.
     let mut r = rt("<body></body>");
     run(
         &mut r,
@@ -472,8 +471,7 @@ fn images_load_and_report_their_size() {
 #[test]
 fn a_function_with_many_vars_loads_in_linear_time() {
     // Bundlers wrap a whole app in one function: YouTube's 9.8 MB bundle has thousands of
-    // `var`s in one scope. Boa's scopes scanned their bindings for every lookup, so this
-    // took ~15 s (quadratic) before the patch in vendor/boa_ast; now well under 1 s.
+    // `var`s in one scope, so nothing may take time quadratic in them.
     let n = 30_000;
     let mut src = String::from("(function (_) {");
     for i in 0..n {
@@ -611,6 +609,27 @@ fn media_source_drives_the_element_through_its_states() {
     // A decode error is the element's error.
     r.media_event(&Event::Error { player, message: "bad stream".into() });
     assert_eq!(r.eval("v.error.code + ':' + v.error.message").unwrap(), "3:bad stream");
+}
+
+#[test]
+fn a_playing_handler_can_load_something_else() {
+    use oxide_media::engine::{Command, Event};
+    // YouTube's player does this when it starts. The play() promise was already due to
+    // resolve (a rejection reads as "autoplay is blocked"), and nothing more is fired
+    // for the old resource.
+    let mut r = media_rt("<body><video id=v src='/a.mp4'></video></body>");
+    run(
+        &mut r,
+        "window.log = []; const v = document.getElementById('v');
+         for (const t of ['canplay', 'playing', 'emptied', 'canplaythrough']) v.addEventListener(t, () => log.push(t));
+         v.addEventListener('playing', () => { v.src = '/b.mp4'; }, { once: true });
+         v.play().then(() => log.push('resolved'), (e) => log.push(e.name));",
+    );
+    let player =
+        media_cmds(&mut r).iter().find_map(|c| if let Command::AttachUrl { player, .. } = c { Some(*player) } else { None }).unwrap();
+    r.media_event(&Event::State { player, ready: 4, buffered: vec![(0.0, 2.0)] });
+    tick(&mut r);
+    assert_eq!(r.eval("log.join()").unwrap(), "canplay,playing,emptied,resolved");
 }
 
 #[test]
