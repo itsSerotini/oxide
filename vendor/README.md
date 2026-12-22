@@ -51,3 +51,11 @@ here; `crates/oxide-bench` measures them (`cargo bench -p oxide-bench --bench js
 
 To update Boa: copy the new crates.io source here, reapply each marked change that
 upstream hasn't made, and re-run the benches and `cargo test --workspace`.
+
+Patches (each marked "Oxide patch" in the source):
+
+1. **Declaration names as hash sets** (`bytecompiler/declarations.rs`): the name lists of
+   global, eval and function declaration instantiation are `NameSet`s (ordered `Vec` plus
+   `FxHashSet`) instead of `Vec<Sym>` searched with `contains`, which was O(N²) in the
+   names of one script or function. Measured: a function with 40,000 `var`s and 40,000
+   function declarations loads in 5.3 s instead of 6.8 s.

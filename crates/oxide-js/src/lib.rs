@@ -693,6 +693,8 @@ impl ScriptEngine for Runtime {
 #[cfg(test)]
 mod compat_tests;
 #[cfg(test)]
+mod engine_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod worker_tests;
