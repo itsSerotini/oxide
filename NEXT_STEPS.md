@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-22):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Next: plain MP4 playback past 10 s, then the missing DOM features listed under "Phase 11".** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-23):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Next: Phase 14, then 15 to 17 (see "Phases 14–17").** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -384,6 +384,53 @@ Closed: 12-1, 12-3, 12-4.
 | 12-5, 12-6, 12-7 | WebM, API stubs, Google's sign-in script | As in Phase 12 |
 
 Separate pieces of work: the Web Platform Tests runner (two of this phase's bugs, `1fr` tracks and auto margins, are plain CSS that such tests would have caught), 11-3 to 11-5, and incremental restyle, which would make forced layouts cheap too.
+
+## Phases 14–17 — the plan (registered 2026-12-23)
+
+In this order. Numbers in brackets are the gaps listed above.
+
+| Phase | Goal | Why now |
+|---|---|---|
+| **14 — Using websites** | Pages work when people use them, not only when they load | Phases 12 and 13 checked mostly loading; the gaps left are in clicking, menus, long lists and frames |
+| **15 — Stronger security** | A page process that has been taken over can't read the user's files or use the network by itself | Before everyday browsing or signing in to accounts: pages run through a JIT now |
+| **16 — Everyday features** | Downloads, ad blocker, WebM video, an installer | What people miss first when they use Oxide every day |
+| **17 — Smoothness** | Only what changed is restyled, laid out and painted again | Every change to a page still restyles all of it |
+
+### Phase 14 — Using websites
+
+| # | Task | Done when |
+|---|---|---|
+| 14-1 | Hit testing and scroll sizes for scripts: `elementFromPoint`, `elementsFromPoint`, `scrollWidth`/`scrollHeight` (13-3) | They give the right answers for overlapping, clipped, scrolled and transformed boxes; menus, drag and drop and lists that load more work on real sites |
+| 14-2 | Scripts reach into same-origin and `about:blank` frames (12-2) | `contentWindow`, `contentDocument` and `parent` work within an origin; other origins stay closed to them, with tests for both |
+| 14-3 | Web Platform Tests runner for a chosen subset: `css/`, `html/syntax`, `dom/` | One command runs it headless; the known results are recorded, and CI fails when a test that passed stops passing |
+| 14-4 | A hands-on check of about 10 sites, without signing in: search, open menus, scroll, fill in forms | A table with what works on each before and after; the most common failures are fixed |
+
+### Phase 15 — Stronger security
+
+| # | Task | Done when |
+|---|---|---|
+| 15-1 | The renderer's sandbox cuts off the network and reading the user's files (11-4) | A test process inside the sandbox can't open a socket or a file of the user's; video, audio and fonts still work |
+| 15-2 | V8 updates (11-3) | A scheduled job prepares the monthly update for review |
+| 15-3 | Messages from page processes are treated as hostile | Every message is checked against what that page may ask for, and the decoding is fuzzed |
+
+### Phase 16 — Everyday features
+
+| # | Task | Done when |
+|---|---|---|
+| 16-1 | Downloads | A file can be saved, followed, cancelled and opened from the UI |
+| 16-2 | Ad blocker (`adblock`) | Filter lists load and update; it can be turned off per site |
+| 16-3 | WebM video (12-5) | WebM files and streams play with sound |
+| 16-4 | Windows installer | Installs, updates and removes Oxide cleanly |
+
+### Phase 17 — Smoothness
+
+| # | Task | Done when |
+|---|---|---|
+| 17-1 | Incremental restyle and layout, with a Bloom filter for descendant selectors | A small change on YouTube costs a fraction of today's ~35 ms cascade |
+| 17-2 | Retained layers and damage tracking in the compositor | Scrolling a big page stays under 8.33 ms a frame |
+| 17-3 | CSS values animate (transitions, animations, `element.animate()`) | Values change over time, not only the events |
+
+**Not in a phase, because it isn't ours to fix:** YouTube refusing the rest of a video after about 48 s (13-1) and Google's sign-in script (12-7). Oxide says what it is and doesn't work around such checks.
 
 ## Milestone 4 — Performance (interleave with 2–3)
 
