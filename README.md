@@ -74,7 +74,7 @@ What is implemented today, by subsystem.
 - Pointer, focus and keyboard events routed to the page; editable text fields with click-to-place caret, selection, copy/cut/paste and IME; a `<select>` popup; keyboard scrolling; checkboxes, radios, labels and GET/POST form submission.
 
 **Process isolation and persistence**
-- Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `postcard` frames, which the browser decodes as untrusted input. Networking, cookies, styling, layout and painting stay in the browser process.
+- Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `postcard` frames, which the browser decodes as untrusted input. On Windows that process has no network and can't read your files. Networking, cookies, styling, layout and painting stay in the browser process.
 - On Windows, renderers drop their privileges, run at Low integrity and sit in a job object with memory and UI limits. A crashed renderer shows a recovery page without affecting other tabs; a hung one is flagged after 10 s (Wait / Stop page) and stopped after 30 s.
 - A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists), persistent cookies and each site's `localStorage` (partitioned by top-level site). The previous session is restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies with site storage.
 
@@ -213,13 +213,13 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phase 4 — JavaScript and interaction:** script runtime (Boa then, V8 since Phase 11), per-tab event loop, DOM bindings, pointer/keyboard/focus events, form controls and submission, CORS.
 - [x] **Phase 5 — Isolation, persistence and tooling** *(sandboxing beyond Windows still open)*
   - [x] Renderer processes with IPC and crash recovery
-  - [x] Windows sandbox (Low integrity, dropped privileges, job object)
+  - [x] Windows sandbox (Low integrity, dropped privileges, job object; since Phase 15 an AppContainer without network or access to your files)
   - [x] SQLite profile: history, bookmarks, session restore, persistent cookies
   - [x] Disk-backed HTTP cache
   - [x] Docked DevTools (DOM tree, computed styles, element picker, console, network log)
   - [x] UI for clearing browsing data
   - [x] Renderer hang detection
-  - [ ] Sandboxing on macOS and Linux, and at the network level
+  - [ ] Sandboxing on macOS and Linux
 - [x] **Phase 6 — Layout fidelity and responsiveness:** media queries on resize, geometry APIs from real layout, off-thread layout, gradients, shadows, transforms, web fonts, CSS Grid, justify, word breaking, `rowspan`, `border-collapse`, scroll containers.
 - [x] **Phase 7 — Platform and input:** ES modules, iframes with their own renderers, custom elements and Shadow DOM, multi-line text areas, caret placement, text selection, clipboard, a `<select>` popup, keyboard scrolling, inline focus rings, IME, WebSockets, persistent `localStorage`, byte-exact `fetch` bodies and canvas 2D.
 - [x] **Phases 8–10 — Real sites, video and speed:** Google and YouTube, H.264/AAC playback with Media Source Extensions, dedicated Web Workers, benchmarks.
@@ -227,8 +227,9 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phase 12 — Real sites:** styles added by scripts, the CSSOM and many smaller Web APIs; plain MP4 files play to the end, and video, sound and picture files open by themselves.
 - [x] **Phase 13 — YouTube's watch page:** its title, buttons and player controls show and work; ellipses, line clamping and grids that scroll; less memory for pages with much CSS.
 - [x] **Phase 14 — Using websites:** menus, dialogs, search boxes and lists that load more work on real sites; scripts reach frames of their own origin; web platform tests in CI.
+- [x] **Phase 15 — Stronger security:** page processes without network or access to your files, checks on all they say, pages that can't end the browser, and a monthly V8 update job.
 
-Next is **Phase 15: stronger security**, then everyday features and smoothness (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
+Next is **Phase 16: everyday features**, then smoothness (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
 
 ## Known limitations
 

@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-23):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Phase 14 (using websites) is done on branch `claude/phase14-c43072`. Next: Phase 15 (stronger security), then 16 and 17 (see "Phases 14–17").** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-23):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Phase 14 (using websites) is done and on `main`. Phase 15 (stronger security) is done on branch `claude/phase15-b1e736`. Next: Phase 16 (everyday features), then 17 (see "Phases 14–17").** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -281,8 +281,8 @@ Goal: YouTube in a few seconds, with nothing else getting worse. Done on branch 
 |---|---|---|
 | 11-1 | ✅ (Phase 12) Plain MP4 files freeze after ~10 s | Existed before V8. `media.w3.org/2010/05/sintel/trailer.mp4`: `readyState` falls to 2, nothing more is buffered. YouTube (MSE) isn't affected |
 | 11-2 | ✅ (Phase 12) Missing DOM features that break real sites | `defaultChecked` setter (react.dev, DuckDuckGo), `CSSStyleSheet` constructor and `adoptedStyleSheets` (MDN), `form.elements.namedItem` (Reddit), `reportError`, `DOMTokenList`, iterable `document.fonts` |
-| 11-3 | Monthly V8 updates | For security. By hand today (README, "Updating V8"); a scheduled CI job could open the update |
-| 11-4 | The sandbox doesn't cut off the network or reading the user's files | Known since Phase 5; matters more now that pages run through a JIT |
+| 11-3 | ✅ (Phase 15) Monthly V8 updates | For security. By hand today (README, "Updating V8"); a scheduled CI job could open the update |
+| 11-4 | ✅ (Phase 15) The sandbox doesn't cut off the network or reading the user's files | Known since Phase 5; matters more now that pages run through a JIT |
 | 11-5 | Transferred `ArrayBuffer`s are copied, not detached | V8 has `ArrayBuffer.prototype.transfer` |
 | 11-6 | Progressive WebM | "unsupported media format" |
 
@@ -468,7 +468,7 @@ Closed: 12-2, 13-3, and the runner.
 | # | Gap | Notes |
 |---|---|---|
 | 14-A | Forced layouts lay out the whole page | +14% page thread CPU and +36% renderer CPU on YouTube. Phase 17-1 makes them cheap |
-| 14-B | "Mute tab" only changes its icon | Nothing reads `Tab::muted`, so the tab still sounds. Older than this phase; small |
+| 14-B | ✅ (Phase 15) "Mute tab" only changes its icon | Nothing reads `Tab::muted`, so the tab still sounds. Older than this phase; small |
 | 14-C | The popover API (`popover`, `popovertarget`) and `command`/`commandfor` | More and more menus use them. `inert` is only reflected |
 | 14-D | Ranges (`dom/ranges`) and the selection built on them | Editors use them |
 | 14-E | History: a frame's navigations aren't steps of the tab's history; `history.length` counts only the document's own entries; state is lost on reload | Also `window.open` returns `null`, and `target` naming a frame is ignored |
@@ -486,10 +486,43 @@ Closed: 12-2, 13-3, and the runner.
 
 | # | Task | Done when |
 |---|---|---|
-| 15-1 | The renderer's sandbox cuts off the network and reading the user's files (11-4) | A test process inside the sandbox can't open a socket or a file of the user's; video, audio and fonts still work |
-| 15-2 | V8 updates (11-3) | A scheduled job prepares the monthly update for review |
-| 15-3 | Messages from page processes are treated as hostile | Every message is checked against what that page may ask for, and the decoding is fuzzed |
-| 15-4 | A page can't take the whole browser down with deep nesting. Found while reviewing Phase 14, and older than it: 1,000 nested `<div>`s, or thousands of nested `calc()`, `var()`, `:is()` or `:has()` (1,000 for `:has(:is(`), overflow the stack of `oxide --dump`'s browser process (CSS parsing and selectors on the `oxide-broker` thread, and the main thread after the page's scripts). Not tried in the window | Nesting is limited where HTML and CSS are parsed, as other browsers do, and hostile pages of each kind lose at most their own tab |
+| 15-1 | ✅ The renderer's sandbox cuts off the network and reading the user's files (11-4) | A test process inside the sandbox can't open a socket or a file of the user's; video, audio and fonts still work |
+| 15-2 | ✅ V8 updates (11-3) | A scheduled job prepares the monthly update for review |
+| 15-3 | ✅ Messages from page processes are treated as hostile | Every message is checked against what that page may ask for, and the decoding is fuzzed |
+| 15-4 | ✅ A page can't take the whole browser down with deep nesting. Found while reviewing Phase 14, and older than it: 1,000 nested `<div>`s, or thousands of nested `calc()`, `var()`, `:is()` or `:has()` (1,000 for `:has(:is(`), overflow the stack of `oxide --dump`'s browser process (CSS parsing and selectors on the `oxide-broker` thread, and the main thread after the page's scripts). Not tried in the window | Nesting is limited where HTML and CSS are parsed, as other browsers do, and hostile pages of each kind lose at most their own tab |
+
+Done on branch `claude/phase15-b1e736` (2026-12-23); HANDOFF §6l has the threat model, the design, the check for every message and the limits. Its goal holds on Windows: a taken-over page process reads none of the user's files, has no network, and can end its own tab at most.
+
+- **15-1:** each page process starts in an AppContainer of its own. A test shows files, sockets (loopback too), programs and the browser's memory refused inside and working outside.
+- **15-2:** the workflow is written, and its script was tried here. **GitHub hasn't run it**; that takes `main`.
+- **15-3:** every message has its check, room for messages is limited, and thousands of random ones do no harm. Found on the way: a fetch redirected to another site gave the page its body; a `Max-Age` near the largest number ended the browser (by reading, not reproduced); a click in one tab let another open tabs; a frame could read the page around it as a style sheet.
+- **15-4:** of twelve hostile pages, seven ended the old build's `--dump`; none ends the new one, nor the window.
+
+**Regressions.** YouTube's results page, 5 loads of each build in turn (medians). It gave both builds 15 to 19 results this time, and the script watches from the start of the page, so compare the columns with each other and not with Phase 14's table:
+
+| | Phase 14 | Phase 15 |
+|---|---|---|
+| First result shown | 0.96 s | 0.81 s |
+| All results shown | 1.93 s | 1.79 s |
+| Renderer CPU, all threads | 3.55 s | 3.30 s |
+| Renderer's peak memory | 382 MB | 378 MB |
+| Browser CPU | 4.09 s | 3.48 s |
+| Browser's peak memory | 307 MB | 310 MB |
+
+The differences are within what single runs vary; nothing got slower. A page process is ready after 11 ms (10 before). Of 17 pages, none lost content, and YouTube's watch page plays in both builds. nytimes.com and amazon.com show their bot checks to both.
+
+**Open, in the order worth doing:**
+
+| # | Gap | Notes |
+|---|---|---|
+| 15-A | The first run of the V8 workflow | Start it by hand after the merge (*Actions → V8 update*); with 158.1.0 being the newest it should say so and stop |
+| 15-B | The browser process parses what pages send | HTML, CSS, images, fonts and SVG. Moving image and font decoding out would shrink what a hostile file can reach |
+| 15-C | Renderers can make `win32k` calls and read files every program may | Media Foundation needs the first; a less privileged AppContainer may do for the second |
+| 15-D | No coverage-guided fuzzing | The message test repeats fixed seeds |
+| 15-E | Canvas text can't use fonts installed for one user | The browser would have to hand them over |
+| 15-F | Text straight inside `display: table` isn't shown | Older than this phase; found with nested tables |
+| 15-G | One web platform test page fails now and then | `attribute-case/semantics.html`, on its own: 4 of 15 runs with the Phase 14 build, 5 of 15 with this one. Three tries in a row can fail and turn CI red. Its subtests differ between runs, not their number |
+| 1.6 | macOS and Linux | No confinement at all |
 
 ### Phase 16 — Everyday features
 

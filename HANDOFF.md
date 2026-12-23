@@ -1,8 +1,8 @@
-# Oxide — Handoff after Phase 14
+# Oxide — Handoff after Phase 15
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, and §6l, §1 and §8 the same day for Phase 15. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
@@ -13,7 +13,7 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **506 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **529 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
 | Tests per crate | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
 | `cargo run --release -p oxide-wpt` | web platform tests: 23,255 of 42,722 subtests pass (§6k); CI fails when one that passed stops passing |
@@ -738,11 +738,11 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
 **Process isolation (Phase 5):**
 - **Renderer** (`renderer.rs`): `run_page(PageInit, Receiver<HostMsg>, Arc<dyn Link>)` is the page loop (the old script thread, minus networking and styling).
   - `Link::send(FromPage)` and `Link::get_cookie` are the renderer's only channel to the browser.
-  - `renderer::main()` is the process entry (`oxide --renderer`, dispatched first in `crates/oxide/src/main.rs`). It sandboxes itself, reads `ToPage::Init`, then pumps stdin. Cookie answers go to a dedicated channel so `document.cookie` can block.
+  - `renderer::main()` is the process entry (`oxide --renderer`, dispatched first in `crates/oxide/src/main.rs`). *Since Phase 15 the browser starts it confined (§6l).* It checks its sandbox, reads `ToPage::Init`, then pumps stdin. Cookie answers go to a dedicated channel so `document.cookie` can block.
 - **IPC** (`ipc.rs`):
   - `ToPage { Init, Host(HostMsg), Cookie }`.
   - `FromPage { Ready(SandboxReport), Update { document?, url, state, form }, Navigate, Fetch, LoadScript, GetCookie, SetCookie, Log, ScriptsRan }`.
-  - Frames are a `u32` length plus `postcard`, capped at 512 MB. DOM, form, element-state, key and fetch types derive serde.
+  - Frames are a `u32` length plus `postcard`, capped at 512 MB (128 MB from a renderer since Phase 15). DOM, form, element-state, key and fetch types derive serde.
 - **Browser side** (`script.rs`):
   - `spawn(..., &RendererMode, Option<&Job>)` starts either a thread (`ThreadLink`) or a process (`launch`: `CREATE_NO_WINDOW`, assigned to the job, `Init` written to stdin, a reader thread feeding the broker).
   - The `Broker` thread coalesces updates, restyles (`compute_styles` / `restyle_for_state`) and publishes `LoadEvent::Updated`. It also performs fetches (CORS) and script loads, answers cookie requests only for the page's origin, ignores cross-origin URL changes, and turns an unexpected exit into `LoadEvent::Crashed`.
@@ -1113,7 +1113,7 @@ No load had a console error, a crash or a "not responding" bar. Repeat it with `
 ### Limits and open points
 
 - **Security updates:** V8 needs a new version about every month. Nothing automates it.
-- **JIT in the sandbox:** the renderer allows generated code. If Windows' dynamic-code policy is added to the sandbox later, V8 needs `--jitless` (`OXIDE_V8_FLAGS` can try it) and WebAssembly goes away.
+- **JIT in the sandbox:** the renderer allows generated code. (Phase 15, §6l: AppContainer, no network, no user files.) If Windows' dynamic-code policy is added to the sandbox later, V8 needs `--jitless` (`OXIDE_V8_FLAGS` can try it) and WebAssembly goes away.
 - **The crate's V8 is built without V8's own memory cage** ("V8 sandbox"). Oxide's process sandbox is what contains a V8 exploit; it doesn't cut off the network or reads of the user's files yet (Phase 5's open item), which matters more with a JIT.
 - **Startup snapshot:** a new page still compiles and runs the prelude (about 7–10 ms).
 - Linux and macOS stay untested.
@@ -1284,6 +1284,99 @@ Typing fast into IMDb's search box dropped letters in the app, in the old build 
 
 ---
 
+## 6l. Phase 15: stronger security
+
+### Threat model
+
+A page is hostile, and may take over its own process: V8 compiles code at run time, and a bug there is a matter of time. What must hold even then:
+
+1. The process reads none of the user's files and reaches no network by itself. It gets what the browser hands it.
+2. What it says to the browser is worth nothing until checked. It is told only what a page of its origin may know, and the browser alone decides which origin that is (`origin.rs`).
+3. Neither it nor a page's plain content takes the browser down. The tab is what can be lost.
+
+**Not covered:** bugs in Windows' kernel or in the parts of the browser process that take a page's bytes (HTML, CSS, images, fonts, SVG and layout run there, in safe Rust except for a few dependencies); what a process can learn by timing; a tab that uses CPU within its limits; two frames of one origin, which share a process on purpose (§6k); macOS and Linux, where there is no confinement at all (1.6).
+
+### The sandbox (`sandbox.rs`)
+
+`start` creates the renderer inside its confinement, so there is no moment without it:
+
+- **An AppContainer of its own**, with no capability. Windows refuses it connections (loopback too), the user's files and registry, and other processes. Each renderer has a random identity, so they are strangers to each other.
+- **The job object**, from the first instruction on: dies with the browser, 4 GB, no clipboard, desktop or global atoms.
+- **Three inherited handles** (its pipes and error output), a few environment variables (`SYSTEMROOT`, …, `OXIDE_*`), no child processes, and Windows' mitigations that JIT code allows.
+- **Then it checks** (`lower_current_process`): privileges removed, AppContainer and low integrity confirmed, a write refused. If anything is missing it exits with code 3 before it reads a page. If the browser can't create all this, the tab doesn't load. **There is no weaker fallback**; before, a renderer that couldn't be confined ran anyway with a line in the log.
+
+*The container is a token, not an installed profile.* `CreateProcess` accepts an AppContainer only if `CreateAppContainerProfile` installed it: a folder and registry keys, about 10 ms for each page, and leftovers when the browser is ended. `NtCreateLowBoxToken` makes the same token and leaves nothing; it is undocumented, and Chromium uses it. Both ways gave the same answers in the test. No administrator is needed.
+
+*One privilege stays:* `SeChangeNotifyPrivilege` (passing through folders). Dropping all of them, as before, works for an ordinary process; in an AppContainer it makes Windows' own files unreachable, and the first signs are Winsock error 10107 and a silent exit.
+
+`crates/oxide-core/tests/sandbox.rs` starts itself the way renderers are started and tries: a file and the folder of the user's, writing, TCP and UDP on loopback, a program, the environment, the browser's memory. All of it works outside and is refused inside; video and audio decoders and optimised JavaScript are the same in both. An address on the internet was tried by hand (refused with error 10013).
+
+**Limits:** files every program may read (`C:\Windows`, `Program Files`) can be read. Fonts installed for one user only aren't found by canvas text (pages' text is drawn by the browser, and has them). `win32k` calls aren't blocked, because Media Foundation needs them. A debug build's renderer has no console: its log shows only if the browser's error output is a file or pipe.
+
+### Messages from a page's process (`guard.rs`, `script.rs`)
+
+**Room.** Messages wait in a budget (64 MiB from each renderer, 64 MiB of events towards the window, 256 of a renderer's requests at a time): when it is used up the browser reads no further, and the renderer waits on its pipe. Towards the renderer a thread of its own writes (`Outbox`); one that doesn't read 256 MiB is stopped, where the window used to wait for it. A frame has at most 128 MiB, and a document 4 million nodes, counted while decoding.
+
+| Message | What is checked |
+|---|---|
+| all | size, decoding, a document id that this process has; a bad one ends the process |
+| `Ready` | nothing depends on it |
+| `Update` | the tree is a tree and at most 512 deep; focus, hover, fullscreen, modals and form values name nodes there are; the caret is within the text; the URL has the page's origin, or the old one stays |
+| `Navigate` | parsed; `http(s)`, `data`, `about` only; 256 KiB; the loader decides the new origin |
+| `OpenTab`, `Fullscreen` | `http(s)`; an element there is; **a click or key within 5 s in that page or a frame of it** (it was: in any tab) |
+| `History` | the page's own origin; the parsed URL is passed on, not the text; 200 changes in 10 s |
+| `Fetch` | the origin the browser knows, CORS and preflight **at every redirect**, `null` as origin after a second one, `Authorization` dropped; forbidden headers and methods |
+| `LoadScript`, `LoadScriptSync` | another origin's body only if it can be a script: not JSON, HTML, XML, CSV or media, nor against `nosniff` |
+| `LoadModule`, `LoadModuleSync` | CORS |
+| `LoadSheet`, `GetSheetSync` | another origin's body only as `text/css` (or untyped); own origin means the document's, not the tab's; 1,000 for a page |
+| `LoadImage` | only its size is told; 2,000 for a page, 2 GiB of pixels |
+| `MediaFetch` | another origin's only if it isn't text, JSON, XML, HTML or PDF; 4 MiB, 16 at a time |
+| `GetCookie`, `SetCookie` | the page's origin, never `HttpOnly`; 4 KiB, 180 for a site, 400 days |
+| `Storage` | applied to the page's origin, whatever it says; quota |
+| `WsOpen`, `WsSend`, `WsClose` | the browser sets `Origin`; 64 MiB a message; codes a page may send |
+| `Canvas` | a `<canvas>` of the page; as many bytes as the size needs; 8,192 px a side |
+| `MediaSink`, `MediaVideo`, `MediaAudio` | a `<video>` or `<audio>` of the page; sizes, rates and sample counts; 64 players, 90 pictures each, 1.5 GiB; 32 sound streams in 10 s; NaN and infinite numbers |
+| `ScrollTo`, `Pointer` | finite numbers, nodes there are, 1,000 wheel listeners. The `revision` isn't checked: it only moves this page's own view |
+| `OpenSelect` | a `<select>` of the page |
+| `Copy` | only right after the user pressed copy or cut in that page; 16 MiB |
+| `PostMessage` | the browser says who sent it and compares the target's origin; 16 MiB |
+| `Log`, `EvalResult` | text for the log, 64 KiB a line; the log has a limit |
+| `Pong`, `ScriptsRan`, `OutOfMemory` | they speak about this process only |
+
+`a_broker_takes_any_message` sends a real broker 9,600 messages with anything in them, a part with bits flipped: it is alive afterwards or has ended the page, and what it passes on is in order. Generated from fixed seeds, so it repeats; it is not a coverage-guided fuzzer.
+
+**Leads that turned out harmless.** A sandboxed page's blank child runs in its parent's process for a moment: only there, with an opaque origin of its own as far as the browser is concerned (by reading the code). Running into V8's heap limit in three ways costs the tab, never the browser (`floods`).
+
+### Deep and exploding pages
+
+Three lines of defence; each held on its own in tests:
+
+- **Limits where content comes in.** Elements 512 deep, as Chrome does (the rest become siblings, so nothing is lost); CSS values 128 deep, rules 100; selectors, `var()` (depth and size), SVG, `@import`, WOFF size, spans, table columns, canvas sides, glyph sizes. Lengths and numbers are finite.
+- **Big stacks.** Threads that style, lay out or paint have 64 MiB (`oxide_css::style::STACK_SIZE`); the deepest trees the limits allow need less than 16.
+- **Unwinding.** Release builds use `panic = "unwind"` again (cost: none measurable). A panic in a page's broker, layout or paint is caught there, and that tab shows the crash page. Renderers still end at any panic.
+
+Work is limited too: a layout gives up after 10 s, a display list after 300 million steps or 4 million items.
+
+`crates/oxide/tests/hostile_pages.rs` has the pages; each loads in a process that plays the browser, and an ordinary page must load after it.
+
+### V8 updates
+
+`.github/workflows/v8-update.yml` (README, "Updating V8"). The jobs that run the new release's code can only read the repository; the one that pushes runs none of it and makes the change again itself. The Linux hash moved to `.github/v8-linux.sha256`, because a workflow's token can't change workflows. **GitHub has not run it yet:** a new workflow can be started, and is scheduled, only once it is on `main`. Tried here: the script, from 158.0.0 to 158.1.0, which found both hashes the repository already had. Not tried: the YAML itself, the permissions, the push.
+
+### Checked
+
+- Hostile pages in the release app, off screen: twelve of them, each beside an ordinary tab; the window lived and painted. The same pages with `--dump`: seven overflowed the stack of the build before, none do now.
+- 17 pages with both builds, YouTube results by turns: numbers in NEXT_STEPS. The watch page plays in both.
+- "Mute tab" (14-B) sets the volume of the tab's sound streams to zero. Tested up to the volume that is set; nobody listened.
+
+### Lessons
+
+- **Write the table of checks early.** Writing down what `LoadSheet` may read showed that a frame could read the page around it.
+- **Run the web platform tests for limits.** One nests `@scope` 90 deep; the first limit was 64.
+- **Test a refusal together with its success outside.** Without it, a sandbox test passes when the probe itself is broken. It was, at first.
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -1357,13 +1450,13 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 14. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
+Updated after Phase 15. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
 
 ### 8.1 Next steps
 
-Phases 8–14 are done as far as they go (§6e–§6k). Phase 15 (stronger security) is next. What's next, by impact:
+Phases 8–15 are done as far as they go (§6e–§6l). Phase 16 (everyday features) is next. What's next, by impact:
 - **What's left of real-site compatibility:** the open gaps of Phases 12 to 14 in NEXT_STEPS. `oxide-wpt -- <folder> -v` shows such gaps without waiting for a site to break.
-- **V8 updates:** about monthly, for security (README, "Updating V8").
+- **V8 updates:** a monthly job leaves them on a branch (README, "Updating V8"). Watch its first run after the merge.
 - **YouTube playback stops at about 48 s again** (2026-12-22, evening), on the Phase 12 and Phase 13 builds alike; earlier that day builds played past 60 s (§6h). Its server answers 403: the attestation of §6f and §6g. Don't work around it.
 - **Progressive WebM** isn't supported ("unsupported media format").
 - **Milestone 4:** incremental restyle and a Bloom filter for descendant selectors (`style/large` takes ~1 s for 12k elements × 3k rules in the benches), compositor damage tracking and retained layers.
