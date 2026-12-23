@@ -2550,6 +2550,7 @@ dependencies = [
  "resvg",
  "rusqlite",
  "serde",
+ "simplecss",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",

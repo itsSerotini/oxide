@@ -1359,6 +1359,12 @@ Work is limited too: a layout gives up after 10 s, a display list after 300 mill
 
 `crates/oxide/tests/hostile_pages.rs` has the pages; each loads in a process that plays the browser, and an ordinary page must load after it.
 
+### SVGs draw no files (`svg.rs`)
+
+SVGs are drawn in the browser process, by `usvg` and `resvg`. By default `usvg` opens whatever path an `<image href>` names, a network share too, so any page could have the unconfined process read an SVG from the disk or contact another computer. Found when the phase was reviewed; as old as SVG support. `tree` now gives it a resolver that takes SVGs in `data:` addresses only, one level deep. **Never call `usvg` with its default resolvers.**
+
+An SVG is measured before it is drawn (`expanded`). Every reference counts: several in one attribute, those in `style`, and those of `<style>` sheets, matched with `simplecss` as `usvg` does. Patterns that each use the one before twice doubled the time to draw with each level.
+
 ### V8 updates
 
 `.github/workflows/v8-update.yml` (README, "Updating V8"). The jobs that run the new release's code can only read the repository; the one that pushes runs none of it and makes the change again itself. The Linux hash moved to `.github/v8-linux.sha256`, because a workflow's token can't change workflows. **GitHub has not run it yet:** a new workflow can be started, and is scheduled, only once it is on `main`. Tried here: the script, from 158.0.0 to 158.1.0, which found both hashes the repository already had. Not tried: the YAML itself, the permissions, the push.

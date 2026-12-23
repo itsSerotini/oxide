@@ -194,7 +194,15 @@ fn write_node(doc: &Document, n: NodeId, depth: usize, color: Option<(u8, u8, u8
 /// Parses an SVG. `None` if it is no valid one, or one made to exhaust the browser:
 /// elements in each other thousands deep, or a few that refer to each other so that they
 /// stand for millions.
+///
+/// Pictures inside it come from `data:` addresses only: this runs in the browser process,
+/// where the library would open any file or network share an `<image>` names.
 pub(crate) fn tree(bytes: &[u8]) -> Option<usvg::Tree> {
+    tree_within(bytes, MAX_EXPANDED, true)
+}
+
+/// `room`: how many elements it may stand for. `pictures`: whether SVGs inside it are drawn.
+fn tree_within(bytes: &[u8], room: usize, pictures: bool) -> Option<usvg::Tree> {
     use std::io::Read;
     let mut unpacked = Vec::new();
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
@@ -210,8 +218,18 @@ pub(crate) fn tree(bytes: &[u8]) -> Option<usvg::Tree> {
     let options = roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: MAX_EXPANDED as u32, ..Default::default() };
     let doc = roxmltree::Document::parse_with_options(text, options).ok()?;
     let ids = doc.descendants().filter_map(|n| Some((n.attribute("id")?, n))).collect();
-    expanded(doc.root(), &ids, &mut HashMap::new(), 0)?;
-    usvg::Tree::from_xmltree(&doc, &usvg::Options::default(), &usvg::Resolvers::default()).ok()
+    let refers = References { ids, styled: styled(&doc)?, room };
+    let (size, _) = expanded(doc.root(), &refers, &mut HashMap::new(), 0)?;
+    // Each element could be one more copy of a picture.
+    let each = room / size.max(1);
+    let image_href = usvg::ImageHrefResolver {
+        resolve_data: Box::new(move |mime, data, _, _| match mime {
+            "image/svg+xml" | "text/plain" if pictures => tree_within(&data, each, false).map(usvg::ImageKind::SVG),
+            _ => None,
+        }),
+        resolve_string: Box::new(|_, _, _| None),
+    };
+    usvg::Tree::from_xmltree(&doc, &usvg::Options::default(), &usvg::Resolvers { image_href }).ok()
 }
 
 /// How deep the elements of an XML document nest, without parsing it for real (parsers
@@ -258,11 +276,74 @@ fn xml_depth(text: &str) -> Option<usize> {
     Some(deepest)
 }
 
+/// What the elements of an SVG refer to.
+struct References<'a, 'i> {
+    ids: HashMap<&'a str, roxmltree::Node<'a, 'i>>,
+    /// By element: the values its `<style>` sheets give it that refer to something.
+    styled: HashMap<roxmltree::NodeId, Vec<&'a str>>,
+    room: usize,
+}
+
+/// An element, for the style sheet parser `usvg` uses.
+struct Styled<'a, 'i>(roxmltree::Node<'a, 'i>);
+
+impl simplecss::Element for Styled<'_, '_> {
+    fn parent_element(&self) -> Option<Self> {
+        self.0.parent_element().map(Styled)
+    }
+    fn prev_sibling_element(&self) -> Option<Self> {
+        self.0.prev_sibling_element().map(Styled)
+    }
+    fn has_local_name(&self, name: &str) -> bool {
+        self.0.tag_name().name() == name
+    }
+    fn attribute_matches(&self, name: &str, operator: simplecss::AttributeOperator<'_>) -> bool {
+        self.0.attribute(name).is_some_and(|v| operator.matches(v))
+    }
+    fn pseudo_class_matches(&self, class: simplecss::PseudoClass<'_>) -> bool {
+        matches!(class, simplecss::PseudoClass::FirstChild) && self.prev_sibling_element().is_none()
+    }
+}
+
+/// [`References::styled`]. `None`: too much to look through.
+fn styled<'a>(doc: &'a roxmltree::Document<'_>) -> Option<HashMap<roxmltree::NodeId, Vec<&'a str>>> {
+    let mut sheet = simplecss::StyleSheet::new();
+    for n in doc.descendants().filter(|n| n.tag_name().name() == "style") {
+        sheet.parse_more(n.text().unwrap_or(""));
+    }
+    sheet.rules.retain(|r| r.declarations.iter().any(|d| d.value.contains("url(")));
+    let mut out: HashMap<_, Vec<_>> = HashMap::new();
+    if sheet.rules.is_empty() {
+        return Some(out);
+    }
+    let elements = doc.descendants().filter(|n| n.is_element());
+    if elements.clone().count().saturating_mul(sheet.rules.len()) > 20 * MAX_EXPANDED {
+        return None;
+    }
+    for n in elements {
+        for r in sheet.rules.iter().filter(|r| r.selector.matches(&Styled(n))) {
+            out.entry(n.id()).or_default().extend(r.declarations.iter().map(|d| d.value).filter(|v| v.contains("url(")));
+        }
+    }
+    Some(out)
+}
+
+/// The names an attribute's or a property's value refers to: `#name`, and every `url(#name)`.
+fn names(value: &str) -> impl Iterator<Item = &str> {
+    let end = |s: &'_ str| s.find(['"', '\'', ')', ' ']).unwrap_or(s.len());
+    let whole = value.trim().strip_prefix('#').map(|id| &id[..end(id)]);
+    let urls = value.split("url(").skip(1).filter_map(move |r| {
+        let id = r.trim_start_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace()).strip_prefix('#')?;
+        Some(&id[..end(id)])
+    });
+    whole.into_iter().chain(urls)
+}
+
 /// How many elements `n` stands for, with what it refers to (`<use>`, patterns, masks)
 /// counted wherever it does, and how deep they nest. `None`: too many, or too deep.
 fn expanded<'a, 'i>(
     n: roxmltree::Node<'a, 'i>,
-    ids: &HashMap<&'a str, roxmltree::Node<'a, 'i>>,
+    refers: &References<'a, 'i>,
     known: &mut HashMap<roxmltree::NodeId, (usize, usize)>,
     depth: usize,
 ) -> Option<(usize, usize)> {
@@ -274,20 +355,14 @@ fn expanded<'a, 'i>(
     }
     // One that refers to itself is counted once: usvg leaves such references out.
     known.insert(n.id(), (1, 1));
-    let named = |v: &'a str| {
-        let id = v
-            .trim()
-            .strip_prefix('#')
-            .or_else(|| v.split_once("url(").and_then(|(_, r)| r.trim_start_matches(['"', '\'', ' ']).strip_prefix('#')));
-        id.and_then(|id| ids.get(id.split(['"', '\'', ')', ' ']).next()?))
-    };
-    let referred = n.attributes().filter_map(|a| named(a.value())).copied();
+    let styled = refers.styled.get(&n.id()).into_iter().flatten().copied();
+    let referred = n.attributes().map(|a| a.value()).chain(styled).flat_map(names).filter_map(|id| refers.ids.get(id)).copied();
     let (mut size, mut levels) = (1usize, 0);
     for c in n.children().filter(|c| c.is_element()).chain(referred) {
-        let (s, l) = expanded(c, ids, known, depth + 1)?;
+        let (s, l) = expanded(c, refers, known, depth + 1)?;
         size += s;
         levels = levels.max(l);
-        if size > MAX_EXPANDED {
+        if size > refers.room {
             return None;
         }
     }
@@ -494,5 +569,71 @@ mod tests {
         // The root's own fill attribute is kept (CSS on the root itself isn't applied yet).
         let own = doc.descendants(Document::ROOT).find(|&d| doc.element(d).is_some_and(|e| e.id.as_deref() == Some("own"))).unwrap();
         assert!(markup(&doc, own, None, styles.get(own).unwrap().fill).contains("fill=\"red\""));
+    }
+
+    /// An SVG of 50 by 50 with `defs` (style sheets too) and `body`.
+    fn drawn(defs: &str, body: &str) -> Option<crate::image::DecodedImage> {
+        let s = format!("<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'><defs>{defs}</defs>{body}</svg>");
+        rasterize_svg(s.as_bytes(), 50)
+    }
+
+    fn red(img: &crate::image::DecodedImage) -> bool {
+        img.pixels.chunks(4).any(|p| p[0] > 200 && p[1] < 50)
+    }
+
+    /// Patterns that each paint with the one before, twice.
+    #[test]
+    fn references_of_every_kind_are_counted() {
+        let make = |levels: usize, refers: &dyn Fn(usize) -> String, rule: &dyn Fn(usize) -> String| {
+            let mut defs = String::new();
+            for i in 0..levels {
+                let by = if i == 0 { "fill='red'".into() } else { refers(i - 1) };
+                defs += &format!(
+                    "<pattern id='p{i}' width='9' height='9' patternUnits='userSpaceOnUse'><rect class='c{i}' width='5' height='5' {by}/></pattern>"
+                );
+            }
+            let css: String = (1..levels).map(rule).collect();
+            drawn(&format!("<style>{css}</style>{defs}"), &format!("<rect width='50' height='50' fill='url(#p{})'/>", levels - 1))
+        };
+        let none = |_: usize| String::new();
+        let kinds = |levels| {
+            [
+                make(levels, &|i| format!("fill='url(#p{i})' stroke='url(#p{i})'"), &none),
+                make(levels, &|i| format!("style='fill:url(#p{i});stroke:url( \"#p{i}\")'"), &none),
+                make(levels, &none, &|i| format!("pattern > .c{i} {{ fill: url(#p{0}); stroke: url(#p{0}) }}", i - 1)),
+            ]
+        };
+        for (i, img) in kinds(4).iter().enumerate() {
+            assert!(img.as_ref().is_some_and(red), "{i} is drawn");
+        }
+        for (i, img) in kinds(40).iter().enumerate() {
+            assert!(img.is_none(), "{i} is refused");
+        }
+    }
+
+    /// The browser process draws these: a page must not have it open what it names.
+    #[test]
+    fn pictures_in_a_picture_never_come_from_the_disk() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'><rect width='50' height='50' fill='red'/></svg>";
+        let file = std::env::temp_dir().join(format!("oxide-svg-test-{}.svg", std::process::id()));
+        std::fs::write(&file, svg).unwrap();
+        let image = |href: &str| drawn("", &format!("<image href='{href}' width='50' height='50'/>")).unwrap();
+        let path = file.display().to_string();
+        let shown =
+            [image(&path), image(&path.replace('\\', "/")), image(url::Url::from_file_path(&file).unwrap().as_str())].map(|i| red(&i));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(shown, [false; 3]);
+        let data = |s: &str| format!("data:image/svg+xml,{}", s.bytes().map(|b| format!("%{b:02X}")).collect::<String>());
+        assert!(red(&image(&data(svg))));
+        // One in another in another, and one that stands for more than there is room for.
+        let around = |href: &str| {
+            format!("<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'><image href='{href}' width='50' height='50'/></svg>")
+        };
+        assert!(!red(&image(&data(&around(&data(svg))))));
+        let copies: String = (1..30).map(|i| format!("<g id='g{i}'><use href='#g{0}'/><use href='#g{0}'/></g>", i - 1)).collect();
+        let many = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'><rect id='g0' width='50' height='50' fill='red'/>{copies}</svg>"
+        );
+        assert!(!red(&image(&data(&many))));
     }
 }

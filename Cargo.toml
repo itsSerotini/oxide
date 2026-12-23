@@ -111,6 +111,7 @@ adblock = { version = "0.13", default-features = false }   # planned: content bl
 # --- Phase 2/3: parsing, style, layout ---
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico", "bmp"] }
 resvg = { version = "0.51", default-features = false }
+simplecss = "0.2.2"         # the style sheet parser usvg uses: SVGs are measured before they are drawn
 base64 = "0.22"
 percent-encoding = "2.3"
 rayon = "1.12"

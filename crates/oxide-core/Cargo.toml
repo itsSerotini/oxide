@@ -21,6 +21,7 @@ tracing.workspace = true
 thiserror.workspace = true
 image.workspace = true
 resvg.workspace = true
+simplecss.workspace = true
 base64.workspace = true
 percent-encoding.workspace = true
 rusqlite.workspace = true

@@ -522,6 +522,8 @@ The differences are within what single runs vary; nothing got slower. A page pro
 | 15-E | Canvas text can't use fonts installed for one user | The browser would have to hand them over |
 | 15-F | Text straight inside `display: table` isn't shown | Older than this phase; found with nested tables |
 | 15-G | One web platform test page fails now and then | `attribute-case/semantics.html`, on its own: 4 of 15 runs with the Phase 14 build, 5 of 15 with this one. Three tries in a row can fail and turn CI red. Its subtests differ between runs, not their number |
+| 15-H | **`SameSite` cookies ignore which frame asks. First in line** | By reading the code: the cookie jar compares the address only with the tab's page. A frame of another site (an ad) can send requests to the page around it with its `Strict` and `Lax` cookies, as if the user had. It can't read the answers. The jar has to know who asks. Older than this phase |
+| 15-I | Smaller points from the review, by reading the code | Another origin's untyped file passes as a style sheet; hang detection starts only once a renderer says `Ready`; a page can close another tab's open `<select>` list; one click allows fullscreen again for 5 s; style sheets have no limit in bytes for a page |
 | 1.6 | macOS and Linux | No confinement at all |
 
 ### Phase 16 — Everyday features

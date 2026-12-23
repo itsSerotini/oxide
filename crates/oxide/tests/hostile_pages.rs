@@ -304,3 +304,18 @@ fn deep_ordinary_pages_are_shown_whole() {
         .join(" ");
     assert!(text.contains("at the bottom") && text.contains("after it"), "{text}");
 }
+
+/// A long selector inside a long selector: matching goes as deep as all of them together.
+#[test]
+fn long_selectors_in_each_other() {
+    let page = |wrap: &str, levels: usize, compounds: usize| {
+        let more = " + i".repeat(compounds - 1);
+        let selector = (0..levels).fold(format!("i{more}"), |s, _| format!("{wrap}({s}){more}"));
+        format!("<title>x</title><style>{selector} {{ color: red }}</style><p>{}</p>", "<i></i>".repeat((levels + 1) * compounds + 10))
+    };
+    survive(&[
+        ("20 of 100", page(":is", 20, 100), None),
+        ("60 of 400", page(":is", 60, 400), None),
+        ("90 of 500, :not(:not())", page(":not(:not", 40, 500).replace(") +", ")) +"), None),
+    ]);
+}
