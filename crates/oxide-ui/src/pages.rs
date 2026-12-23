@@ -25,7 +25,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         && shell.select.is_none()
         && let Some(m) = ui.input.mouse.filter(|m| frame.contains(*m))
     {
-        if shell.views.contains_key(&tab.id) {
+        if shell.drawn.contains_key(&tab.id) {
             crate::scrolling::wheel(shell, tab.id, m, (ui.input.scroll_x, ui.input.scroll));
         } else {
             *shell.page_scroll.entry(tab.id).or_insert(0.0) += ui.input.scroll;
@@ -49,7 +49,12 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
             "oxide://tokens" => design_system(ui, frame, scroll),
             "oxide://newtab" => new_tab(ui, frame),
             "oxide://about" => about(ui, frame, scroll),
-            _ => web(ui, shell, tab, frame, scroll, actions),
+            _ => {
+                ui.begin_page(crate::chrome::LAYER_BASE);
+                let height = web(ui, shell, tab, frame, scroll, actions);
+                ui.end_page();
+                height
+            }
         }
     };
     shell.page_height.insert(tab.id, height);
@@ -75,6 +80,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         ui.fill(Rect::new(frame.x + radius, frame.y, w, tk.size.progress), p.accent, tk.radius.full);
         ui.wants_redraw = true;
     }
+    ui.set_layer(crate::chrome::LAYER_BASE);
 }
 
 /// A floating bar over a page that stopped responding: *Wait* restarts the watchdog's
@@ -565,7 +571,9 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
             let selection = shell.selections.entry(tab.id).or_default();
             let height = crate::webview::paint(ui, tab.id, page, &list, frame, &scrolled, actions, &mut embeds, selection);
             let mut rects = Vec::new();
+            let top = ui.layer();
             frames(ui, shell, tab.id, tab.nav, embeds, actions, &mut rects);
+            ui.begin_page(top);
             shell.frame_rects.insert(tab.id, rects);
             crate::devtools::page_overlay(ui, shell, tab.id, page, &list, frame, &scrolled, actions, first_action);
             height
@@ -593,7 +601,12 @@ fn frames(
         let (id, nav, load) = (f.id, f.nav, f.load.clone());
         let prev = ui.push_clip(e.clip.intersect(&e.rect));
         let visible = e.rect.intersect(&ui.clip());
-        if visible.w > 0.0 && visible.h > 0.0 {
+        ui.begin_page(e.layer);
+        // Something of the page around it may be on top, where the pointer is.
+        let was_covered = ui.covered;
+        let topmost = |m: Point| shell.with_scrolled(parent, |l, s| l.hit_at_scrolled(m.x - e.page.0, m.y - e.page.1, s)).flatten();
+        ui.covered |= ui.input.mouse.filter(|m| visible.contains(*m)).is_some_and(|m| topmost(m) != Some(e.node));
+        if visible.w > 0.0 && visible.h > 0.0 && !ui.covered {
             rects.push((id, visible));
         }
         match load {
@@ -642,6 +655,7 @@ fn frames(
                 );
             }
         }
+        ui.covered = was_covered;
         ui.restore_clip(prev);
     }
 }

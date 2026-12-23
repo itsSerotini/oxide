@@ -185,7 +185,7 @@ pub fn wheel_targets(g: &Geometry, x: f32, y: f32, delta: (f32, f32), s: &Scroll
 /// The pages under the pointer, innermost first: frames as drawn last frame, then the tab.
 fn pages_at(shell: &Shell, tab: TabId, m: Point) -> Vec<(TabId, Rect)> {
     let frames = shell.frame_rects.get(&tab).into_iter().flatten().rev().filter(|(_, r)| r.contains(m)).copied();
-    let own = shell.views.get(&tab).map(|(r, _)| (tab, *r));
+    let own = shell.drawn.get(&tab).map(|(r, _)| (tab, *r));
     frames.chain(own).collect()
 }
 
@@ -196,7 +196,7 @@ pub fn wheel(shell: &mut Shell, tab: TabId, m: Point, delta: (f32, f32)) {
     // Only the innermost page's own elements can have it.
     let Some(&(page, _)) = pages.first() else { return };
     let mut id = None;
-    if let (Some((nav, doc)), Some(layout), Some(&(view, scroll))) = (shell.page_of(page), shell.layouts.get(&page), shell.views.get(&page))
+    if let (Some((nav, doc)), Some(layout), Some(&(view, scroll))) = (shell.page_of(page), shell.layouts.get(&page), shell.drawn.get(&page))
     {
         let at = shell.scrolling.positions(page, nav);
         let of = |n: NodeId| at.get(&n).copied().unwrap_or_default();
@@ -233,7 +233,7 @@ pub fn settle(shell: &mut Shell, tab: TabId) {
 /// Scrolls what is under the pointer, from the inside out.
 fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
     for (page, _) in pages_at(shell, tab, m) {
-        let Some(&(view, scroll)) = shell.views.get(&page) else { continue };
+        let Some(&(view, scroll)) = shell.drawn.get(&page) else { continue };
         let Some((nav, _)) = shell.page_of(page) else { continue };
         let Some(list) = shell.layouts.get(&page).map(|l| l.list.clone()) else { continue };
         let at = shell.scrolling.positions(page, nav);

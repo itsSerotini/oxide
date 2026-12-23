@@ -125,6 +125,9 @@ pub enum Align {
     End,
 }
 
+/// Layers a frame's pages may use.
+pub const PAGE_LAYERS: usize = 64;
+
 pub struct Ui<'a> {
     pub scene: &'a mut Scene,
     pub text: &'a mut TextSystem,
@@ -134,6 +137,11 @@ pub struct Ui<'a> {
     pub now: Instant,
     pub cursor: CursorKind,
     layer: usize,
+    /// In a page: the text on this layer. A layer's text is above its boxes, so a box
+    /// that covers some goes on the next one.
+    under: Option<Vec<Rect>>,
+    /// The pointer is over something above what is being drawn: nothing reacts to it.
+    pub covered: bool,
     clip: Rect,
     next_hot: Option<Id>,
     focus_order: Vec<Id>,
@@ -162,6 +170,8 @@ impl<'a> Ui<'a> {
             now,
             cursor: CursorKind::Default,
             layer: 0,
+            under: None,
+            covered: false,
             clip: Rect::EVERYTHING,
             next_hot: None,
             focus_order: {
@@ -203,6 +213,31 @@ impl<'a> Ui<'a> {
         self.layer = layer;
     }
 
+    /// From here on things are drawn in order: what comes later covers earlier text too.
+    pub fn begin_page(&mut self, layer: usize) {
+        self.layer = layer.min(PAGE_LAYERS - 1);
+        self.under = Some(Vec::new());
+    }
+
+    pub fn end_page(&mut self) {
+        self.under = None;
+    }
+
+    pub fn layer(&self) -> usize {
+        self.layer
+    }
+
+    /// Something opaque is about to cover `r`.
+    fn cover(&mut self, r: Rect) {
+        if let Some(under) = &mut self.under
+            && self.layer + 1 < PAGE_LAYERS
+            && under.iter().any(|t| t.x < r.right() && r.x < t.right() && t.y < r.bottom() && r.y < t.bottom())
+        {
+            under.clear();
+            self.layer += 1;
+        }
+    }
+
     pub fn clip(&self) -> Rect {
         self.clip
     }
@@ -232,7 +267,7 @@ impl<'a> Ui<'a> {
 
     pub fn interact(&mut self, id: Id, rect: Rect, focusable: bool) -> Response {
         let r = rect.intersect(&self.clip);
-        let over = self.input.mouse.is_some_and(|m| r.contains(m));
+        let over = !self.covered && self.input.mouse.is_some_and(|m| r.contains(m));
         if over {
             self.next_hot = Some(id);
         }
@@ -266,8 +301,13 @@ impl<'a> Ui<'a> {
     // ---- painting -----------------------------------------------------------------------
 
     pub fn quad(&mut self, q: Quad) {
-        let clip = self.clip;
-        self.scene.layer(self.layer).under.push(q.clip(clip));
+        let q = q.clip(self.clip);
+        if self.under.is_some()
+            && let Some(r) = q.covers()
+        {
+            self.cover(r);
+        }
+        self.scene.layer(self.layer).under.push(q);
     }
 
     /// Painted after this layer's text (fade masks).
@@ -283,6 +323,7 @@ impl<'a> Ui<'a> {
         if d.clip.w <= 0.0 || d.clip.h <= 0.0 {
             return;
         }
+        self.cover(d.rect.intersect(&d.clip));
         let layer = self.scene.layer(self.layer);
         let mark = layer.under.len();
         layer.images.push((mark, d));
@@ -326,6 +367,13 @@ impl<'a> Ui<'a> {
         }
         let (key, m) = self.text.layout(style, s);
         let clip = self.clip;
+        if let Some(under) = &mut self.under {
+            // The glyphs, without the space between lines (neighbours' boxes reach into it).
+            let r = Rect::new(x, y + m.height * 0.2, m.width, m.height * 0.6).intersect(&clip);
+            if r.w > 0.0 && r.h > 0.0 {
+                under.push(r);
+            }
+        }
         self.scene.layer(self.layer).text.push(TextItem { key, x, y, clip, color });
         m
     }

@@ -1,0 +1,147 @@
+//! The window's frames, drawn without a GPU: what a page's input does, and in which
+//! order things are painted.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use oxide_core::loader::LoadEvent;
+use oxide_core::script::PointerAsk;
+use oxide_core::{Browser, TabId};
+use oxide_gfx::{Point, Rect, Scene, TextSystem};
+use oxide_html::NodeId;
+
+use crate::shell::{Action, PageEvent, Shell};
+use crate::tokens::ThemeMode;
+use crate::ui::{Input, Ui, UiState};
+
+struct Window {
+    shell: Shell,
+    scene: Scene,
+    text: TextSystem,
+    input: Input,
+    state: UiState,
+    tab: TabId,
+}
+
+impl Window {
+    fn new(html: &str) -> Self {
+        let mut shell = Shell::with_browser(ThemeMode::Dark, Browser::with_demo_session());
+        shell.sidebar_open = false;
+        let url = oxide_net::Url::parse(&format!("data:text/html,<style>body{{margin:0}}</style>{html}")).unwrap();
+        let tab = shell.browser.open_tab(url.as_str());
+        shell.browser.activate(tab);
+        let nav = shell.browser.tab(tab).unwrap().nav;
+        let page = Arc::new(oxide_core::page::load_blocking(url, oxide_css::media::MediaContext::default()).unwrap());
+        shell.browser.apply_load_event(LoadEvent::Done { tab, nav, result: Ok(page) });
+        let (scene, text) = (Scene::default(), TextSystem::new());
+        let mut w = Self { shell, scene, text, input: Input::default(), state: UiState::default(), tab };
+        w.frame();
+        w.frame();
+        w
+    }
+
+    /// Draws a frame and returns what the page heard.
+    fn frame(&mut self) -> Vec<PageEvent> {
+        let mut actions = Vec::new();
+        let theme = self.shell.theme();
+        let mut ui = Ui::new(&mut self.scene, &mut self.text, theme, &self.input, &mut self.state, Instant::now());
+        crate::chrome::build(&mut ui, &mut self.shell, 1000.0, 800.0, &mut actions);
+        ui.finish();
+        self.input.end_frame();
+        actions.into_iter().filter_map(|a| if let Action::PageInput { event, .. } = a { Some(event) } else { None }).collect()
+    }
+
+    fn view(&self) -> Rect {
+        self.shell.views[&self.tab].0
+    }
+
+    fn id(&self, id: &str) -> NodeId {
+        let doc = self.shell.page_of(self.tab).unwrap().1.document.clone();
+        doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap()
+    }
+
+    /// Points at (x, y) of the page.
+    fn point(&mut self, x: f32, y: f32) {
+        let v = self.view();
+        self.input.mouse = Some(Point { x: v.x + x, y: v.y + y });
+        self.input.mouse_moved = true;
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, dy: f32) {
+        self.point(x, y);
+        self.input.scroll = dy;
+        self.frame();
+    }
+
+    fn at(&self, id: &str) -> f32 {
+        let nav = self.shell.browser.tab(self.tab).unwrap().nav;
+        self.shell.scrolling.positions(self.tab, nav).get(&self.id(id)).map_or(0.0, |p| p.1)
+    }
+
+    fn page_at(&self) -> f32 {
+        self.shell.page_scroll.get(&self.tab).copied().unwrap_or(0.0)
+    }
+}
+
+const LIST: &str = "<div id=l style='height:100px;overflow:auto'><div style='height:300px'></div></div><div style='height:3000px'></div>";
+
+#[test]
+fn the_wheel_scrolls_what_is_under_it() {
+    let mut w = Window::new(LIST);
+    w.wheel(20.0, 50.0, 48.0);
+    assert_eq!((w.at("l"), w.page_at()), (48.0, 0.0));
+    assert_eq!(w.shell.scrolling.take_changed(), [(w.tab, w.id("l"), (0.0, 48.0))], "the page hears about it");
+    w.wheel(20.0, 400.0, 48.0);
+    assert_eq!((w.at("l"), w.page_at()), (48.0, 48.0), "beside the list the page scrolls");
+}
+
+#[test]
+fn the_wheel_waits_where_the_page_may_want_it() {
+    let mut w = Window::new(LIST);
+    let nav = w.shell.browser.tab(w.tab).unwrap().nav;
+    let l = w.id("l");
+    w.shell.scrolling.ask(w.tab, nav, PointerAsk::WheelListeners(vec![l]));
+    for (scroll, end) in [(false, 0.0), (true, 48.0)] {
+        w.wheel(20.0, 50.0, 48.0);
+        let id = w.shell.scrolling.take_wheels()[0].id.expect("the page is asked");
+        w.shell.scrolling.ask(w.tab, nav, PointerAsk::WheelDone { id, scroll });
+        w.frame();
+        assert_eq!(w.at("l"), end);
+        assert!(!w.shell.scrolling.waiting());
+    }
+}
+
+#[test]
+fn what_covers_text_is_painted_over_it() {
+    let w = Window::new(
+        "<div style='height:40px'>under</div>\
+         <div style='position:absolute;top:0;width:200px;height:40px;background:red'>over</div>",
+    );
+    let v = w.view();
+    let layer = |x: f32| {
+        let on = |t: &oxide_gfx::TextItem| t.x >= v.x + x && t.y >= v.y && t.y < v.y + 40.0;
+        w.scene.layers().iter().enumerate().filter(|(_, l)| l.text.iter().any(on)).map(|(i, _)| i).collect::<Vec<_>>()
+    };
+    let texts = layer(0.0);
+    assert_eq!(texts.len(), 2, "each text has its layer");
+    let red = |q: &oxide_gfx::Quad| q.covers().is_some_and(|r| (r.w, r.h) == (200.0, 40.0));
+    let boxed = w.scene.layers().iter().position(|l| l.under.iter().any(red)).unwrap();
+    assert_eq!(boxed, texts[1], "the box is above the first text and below its own");
+}
+
+#[test]
+fn a_press_in_the_page_reports_until_its_release() {
+    let mut w = Window::new("<div id=a style='height:100px'></div>");
+    let a = w.id("a");
+    w.point(20.0, 50.0);
+    w.frame();
+    (w.input.pressed, w.input.down) = (true, true);
+    assert!(w.frame().contains(&PageEvent::Down(Some(a), 0)));
+    // Out of the window's page and up there.
+    w.input.mouse = Some(Point { x: 500.0, y: 2.0 });
+    w.input.mouse_moved = true;
+    w.frame();
+    (w.input.released, w.input.down) = (true, false);
+    let events = w.frame();
+    assert!(events.contains(&PageEvent::Up(None, 0)), "{events:?}");
+}

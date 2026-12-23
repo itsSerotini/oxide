@@ -12,7 +12,8 @@ use crate::shell::{Action, Shell, WindowAction};
 use crate::ui::{Align, CursorKind, Ui, id};
 
 pub const LAYER_BASE: usize = 0;
-pub const LAYER_OVERLAY: usize = 1;
+/// Above the layers pages use (`Ui::begin_page`).
+pub const LAYER_OVERLAY: usize = crate::ui::PAGE_LAYERS;
 
 /// Builds one frame of chrome for a `w`×`h` logical window.
 pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Action>) {
@@ -33,7 +34,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
 
     // Viewport frame(s), with DevTools docked underneath when open.
     // Pages record where they're drawn as they paint (select popups anchor to them).
-    shell.views.clear();
+    shell.drawn = std::mem::take(&mut shell.views);
     let area = Rect::new(sidebar_w, top_h, w - sidebar_w - inset, h - top_h - inset);
     crate::devtools::begin_frame(shell);
     let dock_t = ui.animate(id("devtools"), if shell.devtools.open { 1.0 } else { 0.0 }, tk.motion.base);

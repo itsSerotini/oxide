@@ -257,7 +257,14 @@ pub struct Embed {
     pub rect: Rect,
     /// The clip in effect where it was painted.
     pub clip: Rect,
+    /// The first of the layers left free for it: what the page paints later is above.
+    pub layer: usize,
+    /// Where the page around it starts on screen (its origin, scrolled).
+    pub page: (f32, f32),
 }
+
+/// Layers left free for a frame's page.
+const EMBED_LAYERS: usize = 6;
 
 /// A position in a page's text: a text item of the display list and a char offset.
 type TextPos = (usize, usize);
@@ -451,7 +458,9 @@ pub fn paint(
                 let (x, y) = to_screen(rect.x, rect.y);
                 let r = Rect::new(x, y, rect.w, rect.h);
                 if page.document.element(*node).is_some_and(|e| &*e.name == "iframe") {
-                    embeds.push(Embed { node: *node, rect: r, clip: ui.clip() });
+                    let layer = ui.layer() + 1;
+                    embeds.push(Embed { node: *node, rect: r, clip: ui.clip(), layer, page: (frame.x, frame.y - scroll) });
+                    ui.begin_page(layer + EMBED_LAYERS);
                     continue;
                 }
                 if page.document.element(*node).is_some_and(|e| &*e.name == "video") {

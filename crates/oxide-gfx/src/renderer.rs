@@ -237,10 +237,11 @@ impl Gfx {
         self.quads.upload(&self.device, &self.queue, &self.scratch, size, self.scale);
         self.images.prepare(&self.device, &self.queue, scene.layers().iter().flat_map(|l| l.images.iter().map(|(_, d)| d)));
 
-        while self.text_renderers.len() < scene.layers().len() {
-            self.text_renderers.push(TextRenderer::new(&mut self.atlas, &self.device, wgpu::MultisampleState::default(), None));
-        }
-        for (i, layer) in scene.layers().iter().enumerate() {
+        // Many layers have no text: only the others need a renderer, in order.
+        for (i, layer) in scene.layers().iter().filter(|l| !l.text.is_empty()).enumerate() {
+            if self.text_renderers.len() <= i {
+                self.text_renderers.push(TextRenderer::new(&mut self.atlas, &self.device, wgpu::MultisampleState::default(), None));
+            }
             stats.texts += layer.text.len();
             self.text.prepare(
                 &mut self.text_renderers[i],
@@ -272,6 +273,7 @@ impl Gfx {
                 multiview_mask: None,
             });
             let mut image_index = 0u32;
+            let mut text_index = 0;
             for (i, layer) in scene.layers().iter().enumerate() {
                 let (under, over) = ranges[i].clone();
                 // Quads up to each image's mark, then the image, then the rest.
@@ -284,10 +286,11 @@ impl Gfx {
                     cursor = end;
                 }
                 self.quads.draw(&mut pass, cursor..under.end);
-                if !layer.text.is_empty()
-                    && let Err(err) = self.text_renderers[i].render(&self.atlas, &self.viewport, &mut pass)
-                {
-                    tracing::warn!(?err, "text render failed");
+                if !layer.text.is_empty() {
+                    if let Err(err) = self.text_renderers[text_index].render(&self.atlas, &self.viewport, &mut pass) {
+                        tracing::warn!(?err, "text render failed");
+                    }
+                    text_index += 1;
                 }
                 self.quads.draw(&mut pass, over);
             }

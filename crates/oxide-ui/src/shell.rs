@@ -162,6 +162,8 @@ pub struct Shell {
     pub select: Option<crate::select_popup::SelectPopup>,
     /// Where each page (tab or frame) was drawn this frame, and its scroll.
     pub views: HashMap<TabId, (oxide_gfx::Rect, f32)>,
+    /// The same for the frame before the one being drawn: what the pointer was aimed at.
+    pub drawn: HashMap<TabId, (oxide_gfx::Rect, f32)>,
     pub list_scroll: f32,
     pub sidebar_drag: Option<(f32, f32)>,
     pub maximized: bool,
@@ -198,6 +200,7 @@ impl Shell {
             selections: HashMap::new(),
             select: None,
             views: HashMap::new(),
+            drawn: HashMap::new(),
             list_scroll: 0.0,
             sidebar_drag: None,
             maximized: false,

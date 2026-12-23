@@ -23,6 +23,14 @@ pub struct Quad {
 }
 
 impl Quad {
+    /// What it covers, unless it is invisible.
+    pub fn covers(&self) -> Option<Rect> {
+        let visible = self.color[3] > 0.0 || self.color2[3] > 0.0 || (self.border_color[3] > 0.0 && self.params[1] > 0.0);
+        let [x, y, w, h] = self.rect;
+        let [cx, cy, cw, ch] = self.clip;
+        visible.then(|| Rect::new(x, y, w, h).intersect(&Rect::new(cx, cy, cw, ch)))
+    }
+
     fn base(rect: Rect, color: Color, kind: f32) -> Self {
         let c = color.to_array();
         let e = Rect::EVERYTHING;
