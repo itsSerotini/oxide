@@ -675,6 +675,8 @@ fn frames(
                 }
             }
             oxide_core::frames::FrameLoad::Loading => ui.fill(e.rect, Color::WHITE, 0.0),
+            // An ad that isn't there, or a file that was saved, needs no words.
+            oxide_core::frames::FrameLoad::Failed(PageError::Net(oxide_net::NetError::Blocked) | PageError::File(_)) => {}
             oxide_core::frames::FrameLoad::Failed(err) => {
                 // A quiet notice in the frame's box; the page around it keeps working.
                 let p = *ui.theme.p();

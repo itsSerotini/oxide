@@ -49,6 +49,8 @@ const MIGRATIONS: &[Migration] = &[
          received INTEGER NOT NULL, total INTEGER, state TEXT NOT NULL, finished INTEGER
      );",
     ),
+    // v3: what the user has set.
+    Migration::Sql("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -154,6 +156,19 @@ impl Profile {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// What the user has set `key` to.
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), ProfileError> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
         Ok(())
     }
 

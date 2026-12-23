@@ -43,6 +43,8 @@ pub struct ConsoleEntry {
 pub struct TabLog {
     pub console: VecDeque<ConsoleEntry>,
     pub network: VecDeque<NetRecord>,
+    /// Requests the ad blocker stopped.
+    pub blocked: usize,
     /// When the navigation started (the network waterfall's origin).
     pub started: Instant,
     /// Bumped on every change, so the UI can tell when to redraw.
@@ -53,7 +55,7 @@ pub type SharedLog = Arc<Mutex<TabLog>>;
 
 impl Default for TabLog {
     fn default() -> Self {
-        Self { console: VecDeque::new(), network: VecDeque::new(), started: Instant::now(), version: 0 }
+        Self { console: VecDeque::new(), network: VecDeque::new(), blocked: 0, started: Instant::now(), version: 0 }
     }
 }
 
@@ -75,6 +77,7 @@ impl TabLog {
         if self.network.len() == LOG_CAPACITY {
             self.network.pop_front();
         }
+        self.blocked += usize::from(record.blocked);
         self.network.push_back(record);
         self.version += 1;
     }

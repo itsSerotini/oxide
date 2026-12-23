@@ -375,11 +375,11 @@ impl FrameTree {
                 match result {
                     // It goes on as it was, or stays empty. The page around it hears of
                     // no load, as elsewhere, but its own `load` must not wait.
-                    Err(PageError::File(_)) => {
+                    Err(PageError::File(file)) => {
                         let first = before.is_none();
                         match before {
                             Some((nav, page)) => (f.nav, f.load) = (nav, FrameLoad::Loaded(page)),
-                            None => f.load = FrameLoad::Failed(PageError::UnsupportedContent("file".into())),
+                            None => f.load = FrameLoad::Failed(PageError::File(file)),
                         }
                         if first {
                             loader.send(parent, HostMsg::FrameLoaded { node, remote: true });

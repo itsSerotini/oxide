@@ -25,6 +25,7 @@ bytes.workspace = true
 url.workspace = true
 cookie.workspace = true
 psl.workspace = true
+adblock.workspace = true
 encoding_rs.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true

@@ -216,7 +216,7 @@ pub(crate) async fn load_faces(net: &NetClient, page: &Page, faces: Vec<FontFace
         let Ok(url) = page.base.join(&face.url) else { continue };
         let (net, asker) = (net.clone(), page.asker.clone());
         set.spawn(async move {
-            let resp = crate::page::fetch_style_resource(&net, &url, &asker).await.ok()?;
+            let resp = crate::page::fetch_style_resource(&net, &url, oxide_net::Destination::Font, &asker).await.ok()?;
             if !resp.status.is_success() {
                 return None;
             }

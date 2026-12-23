@@ -31,6 +31,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     let radius = tk.radius.md * framed;
 
     ui.set_layer(LAYER_BASE);
+    shell.shield_button = Rect::default();
 
     // Viewport frame(s), with DevTools docked underneath when open.
     // Pages record where they're drawn as they paint (select popups anchor to them).
@@ -53,6 +54,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
 
     ui.set_layer(LAYER_OVERLAY);
     crate::downloads::draw(ui, shell, w, h, actions);
+    crate::shield::draw(ui, shell, w, actions);
     crate::select_popup::draw(ui, shell, w, h, actions);
     crate::page_menu::draw(ui, shell, w, h, actions);
     palette(ui, shell, w, h, actions);
@@ -520,7 +522,7 @@ fn new_tab_row(ui: &mut Ui, r: Rect, actions: &mut Vec<Action>) {
 // ---------------------------------------------------------------------------------------
 // Compact top bar
 
-fn top_bar(ui: &mut Ui, shell: &Shell, r: Rect, sb_t: f32, actions: &mut Vec<Action>) {
+fn top_bar(ui: &mut Ui, shell: &mut Shell, r: Rect, sb_t: f32, actions: &mut Vec<Action>) {
     let tk = ui.theme.tokens;
     let p = *ui.theme.p();
     let bg = p.bg_sidebar;
@@ -562,6 +564,7 @@ fn top_bar(ui: &mut Ui, shell: &Shell, r: Rect, sb_t: f32, actions: &mut Vec<Act
     let has_tab = shell.browser.active_tab().is_some();
     let split_on = shell.browser.workspace().split.is_some();
     let bookmarked = shell.is_bookmarked();
+    let (shield, shield_on) = (shell.shield.filters.is_some(), crate::shield::is_on(shell));
     for (key, icon, action, on) in [
         ("top.more", Icon::More, Action::OpenPalette(None, Target::NewTab), false),
         ("top.split", Icon::Columns, Action::Run(Command::ToggleSplit), split_on),
@@ -574,6 +577,23 @@ fn top_bar(ui: &mut Ui, shell: &Shell, r: Rect, sb_t: f32, actions: &mut Vec<Act
         }
         if ui.icon_button(id(key), icon, br, if on { p.bg_surface } else { bg }, has_tab || key == "top.more").clicked {
             actions.push(action);
+        }
+        right -= tk.space.s1;
+    }
+    if shield {
+        right -= b;
+        let br = Rect::new(right, by, b, b);
+        shell.shield_button = br;
+        if ui.icon_button(id("top.shield"), Icon::Shield, br, bg, true).clicked {
+            actions.push(Action::Run(Command::AdBlocker));
+        }
+        // Struck through where it is off.
+        if !shield_on {
+            let c = br.center();
+            for i in 0..16 {
+                let d = i as f32 - 7.5;
+                ui.fill(Rect::new(c.x + d - 0.75, c.y + d - 0.75, 1.5, 1.5), p.text_primary, 0.5);
+            }
         }
         right -= tk.space.s1;
     }

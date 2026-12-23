@@ -161,6 +161,10 @@ impl NetClient {
         let mut ws_url = http.clone();
         ws_url.set_scheme(if secure { "wss" } else { "ws" }).map_err(|_| NetError::InvalidUrl(url.to_string()))?;
         ws_url.set_fragment(None);
+        if self.is_blocked(&ws_url, crate::Destination::Socket, (Some(&by.top), Some(&by.document)), &http::Method::GET).await {
+            self.report_blocked(&ws_url);
+            return Err(NetError::Blocked);
+        }
         let host = http.host_str().ok_or_else(|| NetError::InvalidUrl(url.to_string()))?.to_string();
         let port = http.port_or_known_default().unwrap_or(if secure { 443 } else { 80 });
 

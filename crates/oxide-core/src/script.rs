@@ -691,7 +691,8 @@ impl Broker {
             return;
         }
         let t = Instant::now();
-        let refs: Vec<&Stylesheet> = sheets.iter().collect();
+        let hide = p.hiding.as_ref().map(|h| h.current());
+        let refs: Vec<&Stylesheet> = sheets.iter().chain(hide.as_deref()).collect();
         let styles = Arc::new(compute_styles(&p.document, &refs, &StyleContext { media: p.media, state: p.styles.state }));
         let snapshot = Arc::new(Page { styles, sheets: Arc::new(sheets), scripts: Arc::new(Vec::new()), ..(*p).clone() });
         self.motion.restyled(Instant::now(), Some(&p.styles), &snapshot.styles, &snapshot.document, &snapshot.sheets);
@@ -1015,7 +1016,7 @@ impl Broker {
                     (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.asker.clone());
                 let (log, wake) = (self.log.clone(), self.wake.clone());
                 self.request(held, async move {
-                    let r = js_fetch(&net, request, &page, &asker).await;
+                    let r = js_fetch(&net, request, Destination::Fetch, &page, &asker).await;
                     // Requests the same-origin policy blocked, as browsers report them.
                     if let (Err(e), Some(log)) = (&r, &log)
                         && e.contains("CORS")
@@ -1248,7 +1249,8 @@ impl Broker {
             return;
         }
         self.to_page.send(ToPage::Host(HostMsg::Resize(media.width, media.height)));
-        let refs: Vec<&Stylesheet> = p.sheets.iter().collect();
+        let hide = p.hiding.as_ref().map(|h| h.current());
+        let refs: Vec<&Stylesheet> = p.sheets.iter().chain(hide.as_deref()).collect();
         let size_changed = (p.media.width, p.media.height) != (media.width, media.height);
         let doc_key = (Arc::as_ptr(&p.document) as usize, Arc::as_ptr(&p.sheets) as usize);
         let vp_units = match self.viewport_units {
@@ -1298,7 +1300,8 @@ impl Broker {
             }
             now.missing.into_iter().for_each(|u| self.fetch_sheet(u));
         }
-        let refs: Vec<&Stylesheet> = sheets.iter().collect();
+        let hide = p.hiding.as_ref().map(|h| document.as_ref().map_or_else(|| h.current(), |d| h.sheet(d)));
+        let refs: Vec<&Stylesheet> = sheets.iter().chain(hide.as_deref()).collect();
         let dom = document.is_some();
         let (document, styles, restyled) = match document {
             Some(document) => {
@@ -1331,6 +1334,7 @@ impl Broker {
             images: p.images.clone(),
             fonts: p.fonts.clone(),
             players: p.players.clone(),
+            hiding: p.hiding.clone(),
             sheets,
             sheet_store: p.sheet_store.clone(),
             loaded_from: p.loaded_from.clone(),
@@ -1395,7 +1399,7 @@ pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: 
         mode: "cors".into(),
         credentials: "same-origin".into(),
     };
-    let r = js_fetch(net, req, page, asker).await?;
+    let r = js_fetch(net, req, Destination::Script, page, asker).await?;
     if !(200..300).contains(&r.status) {
         return Err(format!("HTTP {}", r.status));
     }
@@ -1461,7 +1465,9 @@ fn cors_allows(r: &oxide_net::Response, origin: &str, credentials: bool) -> bool
 ///   need an approving `OPTIONS` preflight unless they're "simple", and their responses
 ///   are only exposed with a matching `Access-Control-Allow-Origin`;
 /// - `no-cors` requests get an opaque response (status 0, no body or headers).
-async fn js_fetch(net: &NetClient, mut req: JsFetch, page: &Url, asker: &Asker) -> Result<FetchResponse, String> {
+///
+/// `what`: a script, or anything else the page fetches.
+async fn js_fetch(net: &NetClient, mut req: JsFetch, what: Destination, page: &Url, asker: &Asker) -> Result<FetchResponse, String> {
     let mut url = Url::parse(&req.url).map_err(|e| e.to_string())?;
     if url.scheme() == "data" {
         let (b, mime) = crate::image::data_url(url.as_str()).ok_or("invalid data: URL")?;
@@ -1502,7 +1508,7 @@ async fn js_fetch(net: &NetClient, mut req: JsFetch, page: &Url, asker: &Asker) 
 
         // CORS preflight for non-simple cross-origin requests.
         if !same_origin && !opaque && !simple {
-            let mut pre = Request::subresource(url.clone(), Destination::Script, asker).with_body(oxide_net::Method::OPTIONS, None, None);
+            let mut pre = Request::subresource(url.clone(), what, asker).with_body(oxide_net::Method::OPTIONS, None, None);
             pre.follow = false;
             pre.credentials = false;
             let unsafe_headers: Vec<String> =
@@ -1532,7 +1538,7 @@ async fn js_fetch(net: &NetClient, mut req: JsFetch, page: &Url, asker: &Asker) 
             }
         }
 
-        let mut request = Request::subresource(url.clone(), Destination::Script, asker).with_body(method.clone(), body.clone(), None);
+        let mut request = Request::subresource(url.clone(), what, asker).with_body(method.clone(), body.clone(), None);
         request.headers = req.headers.clone();
         request.follow = false;
         request.credentials = credentials;
@@ -2141,7 +2147,7 @@ mod hostile_tests {
             let url = page.join(path).unwrap().to_string();
             let (mode, credentials) = ("cors".into(), "same-origin".into());
             let req = FetchRequest { url, method: "GET".into(), body: None, headers, mode, credentials };
-            rt.block_on(js_fetch(&net, req, &page, &Asker::page(&page))).map(|r| String::from_utf8(r.body).unwrap())
+            rt.block_on(js_fetch(&net, req, Destination::Fetch, &page, &Asker::page(&page))).map(|r| String::from_utf8(r.body).unwrap())
         };
         assert_eq!(get("/same", Vec::new()).as_deref(), Ok("own"));
         assert_eq!(get("/open", Vec::new()).as_deref(), Ok("shared"));

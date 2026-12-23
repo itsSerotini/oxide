@@ -72,6 +72,8 @@ pub struct Page {
     pub fonts: Arc<crate::fonts::FontStore>,
     /// Media elements' decoded pictures and clocks, shared by script snapshots.
     pub players: Arc<crate::media::MediaHub>,
+    /// What the ad blocker hides in it.
+    pub hiding: Option<Arc<crate::hiding::Hiding>>,
     /// Author stylesheets in cascade order, kept so script changes can be restyled.
     pub sheets: Arc<Vec<Stylesheet>>,
     /// Every stylesheet loaded for the page so far; `sheets` is assembled from it.
@@ -235,13 +237,18 @@ fn http_version_of(r: &oxide_net::Response) -> &'static str {
     }
 }
 
-/// Fetches a stylesheet or a font (`data:` URLs too).
-pub(crate) async fn fetch_style_resource(net: &NetClient, url: &Url, asker: &Asker) -> Result<oxide_net::Response, NetError> {
+/// Fetches a stylesheet or a font, as `what` says (`data:` URLs too).
+pub(crate) async fn fetch_style_resource(
+    net: &NetClient,
+    url: &Url,
+    what: Destination,
+    asker: &Asker,
+) -> Result<oxide_net::Response, NetError> {
     if url.scheme() == "data" {
         let (bytes, mime) = crate::image::data_url(url.as_str()).ok_or_else(|| NetError::InvalidUrl(url.to_string()))?;
         return Ok(oxide_net::Response::synthetic(url.clone(), &mime, bytes));
     }
-    net.fetch(Request::subresource(url.clone(), Destination::Style, asker), &|_, _| {}).await
+    net.fetch(Request::subresource(url.clone(), what, asker), &|_, _| {}).await
 }
 
 /// Types shown as the text they are.
@@ -325,7 +332,7 @@ fn fetch_sheet_in(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<SheetPart>>> + Send>> {
     Box::pin(async move {
         let turn = load.turns.acquire().await.ok()?;
-        let resp = match fetch_style_resource(&net, &url, &asker).await {
+        let resp = match fetch_style_resource(&net, &url, Destination::Style, &asker).await {
             Ok(r) if r.status.is_success() => r,
             Ok(r) => {
                 tracing::debug!(url = %url, status = %r.status, "stylesheet HTTP error");
@@ -453,9 +460,10 @@ pub async fn load_page_with(
     let asker = match &frame {
         // In a page of another site, or in a frame of one, it is nobody's.
         Some(f) => {
-            Asker { top: f.around.top.clone(), site: if f.around.site == principal.site() { principal.site() } else { String::new() } }
+            let site = if f.around.site == principal.site() { principal.site() } else { String::new() };
+            Asker { top: f.around.top.clone(), site, document: loaded_from.clone() }
         }
-        None => Asker { top: final_url.clone(), site: principal.site() },
+        None => Asker { top: final_url.clone(), site: principal.site(), document: final_url.clone() },
     };
     let status = resp.status.as_u16();
     let http_version = http_version_of(&resp);
@@ -538,9 +546,11 @@ pub async fn load_page_with(
     progress(0.92);
     let t = Instant::now();
     let sheets = Arc::new(sheets);
-    let sheets_for_style = sheets.clone();
+    let hiding = crate::hiding::Hiding::of(net.filters(), &loaded_from, &asker.top).await;
+    let (sheets_for_style, hides) = (sheets.clone(), hiding.clone());
     let (document, styles) = tokio::task::spawn_blocking(move || {
-        let refs: Vec<&Stylesheet> = sheets_for_style.iter().collect();
+        let hide = hides.map(|h| h.sheet(&document));
+        let refs: Vec<&Stylesheet> = sheets_for_style.iter().chain(hide.as_deref()).collect();
         let styles = compute_styles(&document, &refs, &StyleContext { media, ..Default::default() });
         (document, styles)
     })
@@ -577,6 +587,7 @@ pub async fn load_page_with(
         images: Arc::new(ImageStore::default()),
         fonts: Default::default(),
         players: Default::default(),
+        hiding,
         sheets,
         media,
         sheet_store: store,

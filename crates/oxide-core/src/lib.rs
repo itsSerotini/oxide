@@ -10,6 +10,7 @@ pub mod downloads;
 pub mod fonts;
 pub mod frames;
 mod guard;
+pub mod hiding;
 pub mod image;
 pub mod ipc;
 pub mod loader;

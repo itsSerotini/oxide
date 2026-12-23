@@ -300,6 +300,15 @@ impl Loader {
         self.storage.clear_all();
     }
 
+    /// Filters what pages request from now on, with the lists in `dir`, which are kept up
+    /// to date there.
+    pub fn start_filters(&mut self, dir: std::path::PathBuf) -> oxide_net::filter::Filters {
+        let filters = oxide_net::filter::Filters::new(dir);
+        filters.start(self.rt.handle(), self.net.clone(), self.wake.clone());
+        self.net = self.net.with_filters(filters.clone());
+        filters
+    }
+
     /// The files the user saves.
     pub fn downloads(&self) -> &crate::downloads::Downloads {
         &self.downloads

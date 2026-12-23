@@ -1954,7 +1954,7 @@ fn build_index<'a>(
         if !s.applies(&ctx.media) {
             continue;
         }
-        index.add_sheet(s, Origin::Author, ctx, &mut order);
+        index.add_sheet(s, if s.over_all { Origin::UserAgent } else { Origin::Author }, ctx, &mut order);
     }
     index
 }

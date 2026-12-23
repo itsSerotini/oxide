@@ -23,6 +23,7 @@ pub mod palette;
 pub mod scrolling;
 pub mod select_popup;
 pub mod shell;
+pub mod shield;
 pub mod tokens;
 pub mod ui;
 pub mod webview;

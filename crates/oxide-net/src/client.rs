@@ -33,8 +33,13 @@ pub enum Destination {
     Document,
     Style,
     Image,
+    /// `fetch`, `XMLHttpRequest` and the like.
+    Fetch,
+    Font,
     Script,
     Media,
+    /// A WebSocket.
+    Socket,
     /// A file the user saves.
     Download,
 }
@@ -45,7 +50,7 @@ impl Destination {
             Destination::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             Destination::Style => "text/css,*/*;q=0.1",
             Destination::Image => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
-            Destination::Script | Destination::Media | Destination::Download => "*/*",
+            _ => "*/*",
         }
     }
 }
@@ -58,6 +63,8 @@ pub struct Request {
     pub top_level: Option<Url>,
     /// The site that asks, as [`Asker::site`] has it; `None` if the user does.
     pub asked_by: Option<String>,
+    /// The document that asks, as [`Asker::document`] has it.
+    pub document: Option<Url>,
     pub method: Method,
     pub body: Option<Bytes>,
     /// Extra request headers (from scripts or forms). Headers the browser controls
@@ -78,6 +85,7 @@ impl Request {
             destination: Destination::Document,
             top_level: None,
             asked_by: None,
+            document: None,
             method: Method::GET,
             body: None,
             headers: Vec::new(),
@@ -93,6 +101,7 @@ impl Request {
             destination,
             top_level: Some(asker.top.clone()),
             asked_by: Some(asker.site.clone()),
+            document: Some(asker.document.clone()),
             method: Method::GET,
             body: None,
             headers: Vec::new(),
@@ -231,6 +240,8 @@ pub struct NetRecord {
     pub elapsed: Duration,
     pub from_cache: bool,
     pub error: Option<String>,
+    /// The ad blocker stopped it.
+    pub blocked: bool,
 }
 
 /// Receives a [`NetRecord`] for every request made through a client that has it.
@@ -241,6 +252,8 @@ pub struct NetClient {
     inner: Arc<Inner>,
     /// Per-tab request log (DevTools); clones made with [`NetClient::with_observer`].
     observer: Option<NetObserver>,
+    filters: Option<crate::filter::Filters>,
+    timeout: Duration,
 }
 
 struct Inner {
@@ -283,13 +296,62 @@ impl NetClient {
                 mode,
             }),
             observer: None,
+            filters: None,
+            timeout: TIMEOUT,
         }
     }
 
     /// The same client (connections, cache, cookies), reporting every request it makes
     /// to `observer`.
     pub fn with_observer(&self, observer: NetObserver) -> Self {
-        Self { inner: self.inner.clone(), observer: Some(observer) }
+        Self { observer: Some(observer), ..self.clone() }
+    }
+
+    /// The same client, with an ad blocker that every request of a page passes.
+    pub fn with_filters(&self, filters: crate::filter::Filters) -> Self {
+        Self { filters: Some(filters), ..self.clone() }
+    }
+
+    /// The same client, more patient, or less: how long a whole request may take.
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
+        Self { timeout, ..self.clone() }
+    }
+
+    /// Tells the observer of a WebSocket that wasn't opened.
+    pub(crate) fn report_blocked(&self, url: &Url) {
+        if let Some(observer) = &self.observer {
+            observer(NetRecord {
+                method: "GET".into(),
+                url: url.to_string(),
+                destination: Destination::Socket,
+                status: None,
+                bytes: 0,
+                started: Instant::now(),
+                elapsed: Duration::ZERO,
+                from_cache: false,
+                error: Some(NetError::Blocked.to_string()),
+                blocked: true,
+            });
+        }
+    }
+
+    pub fn filters(&self) -> Option<&crate::filter::Filters> {
+        self.filters.as_ref()
+    }
+
+    /// Whether the ad blocker stops a request. `top` is the page the user is on: without
+    /// one, the request is for the page itself, or the browser's own. `document` asks.
+    pub(crate) async fn is_blocked(
+        &self,
+        url: &Url,
+        destination: Destination,
+        (top, document): (Option<&Url>, Option<&Url>),
+        method: &Method,
+    ) -> bool {
+        match (&self.filters, top) {
+            (Some(f), Some(top)) => f.blocks(url, destination, top, document.unwrap_or(top), method.as_str()).await,
+            _ => false,
+        }
     }
 
     pub fn https_mode(&self) -> HttpsMode {
@@ -379,7 +441,7 @@ impl NetClient {
         is_file: &(dyn Fn(&Response) -> bool + Send + Sync),
     ) -> Result<Fetched, NetError> {
         let asked = self.observer.as_ref().map(|_| (req.method.to_string(), req.url.to_string(), req.destination, Instant::now()));
-        let result = match tokio::time::timeout(TIMEOUT, self.fetch_inner(req, progress, is_file)).await {
+        let result = match tokio::time::timeout(self.timeout, self.fetch_inner(req, progress, is_file)).await {
             Ok(r) => r,
             Err(_) => Err(NetError::Timeout),
         };
@@ -398,6 +460,7 @@ impl NetClient {
                 elapsed: started.elapsed(),
                 from_cache: ok.is_some_and(|r| r.from_cache),
                 error: result.as_ref().err().map(ToString::to_string),
+                blocked: matches!(result, Err(NetError::Blocked)),
             });
         }
         result
@@ -419,10 +482,15 @@ impl NetClient {
         let mut body_bytes = req.body.clone();
         let mut extra = req.headers.clone();
         loop {
+            // Each address on the way, or a redirect would lead past it.
+            if self.is_blocked(&url, req.destination, (req.top_level.as_ref(), req.document.as_ref()), &method).await {
+                tracing::debug!(%url, "blocked");
+                return Err(NetError::Blocked);
+            }
             let by = req.asked_by.clone();
             let (top, ask) = match req.top_level.clone() {
                 Some(top) => {
-                    let ask = Asker { top: top.clone(), site: by.unwrap_or_default() }.ask(&url);
+                    let ask = Asker { site: by.unwrap_or_default(), ..Asker::page(&top) }.ask(&url);
                     (top, ask)
                 }
                 None => (url.clone(), Ask::for_tab(by.as_deref(), &url, !method.is_safe())),
@@ -465,6 +533,8 @@ impl NetClient {
             let cached = if method == Method::GET && !is_range { self.inner.cache.lock().get_for(&key, &outgoing) } else { None };
             if let Some(c) = &cached
                 && c.is_fresh(Instant::now())
+                // Then only the server's word counts (RFC 9111 §5.2.1.4).
+                && outgoing.get(header::CACHE_CONTROL).is_none_or(|v| v != "no-cache")
             {
                 progress(c.body.len() as u64, Some(c.body.len() as u64));
                 return Ok(whole(Response {

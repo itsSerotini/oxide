@@ -4,14 +4,16 @@
 //!   pooled connections, redirects, HTTPS-Only upgrades, a memory [`cache`] and a
 //!   partitioned [`cookies`] jar.
 //! - [`charset`]: HTML encoding sniffing.
+//! - [`filter`]: the ad blocker, which every request passes.
 //!
-//! Planned: HTTP/3 (`quinn` + `h3`), disk cache, content blocking, DNS prefetch.
+//! Planned: HTTP/3 (`quinn` + `h3`), disk cache, DNS prefetch.
 
 pub mod cache;
 pub mod charset;
 mod client;
 pub mod cookies;
 mod download;
+pub mod filter;
 pub mod schema;
 pub mod websocket;
 
@@ -75,6 +77,8 @@ pub enum NetError {
     BodyTooLarge,
     #[error("HTTP error: {0}")]
     Http(String),
+    #[error("the ad blocker stopped this request")]
+    Blocked,
 }
 
 impl NetError {
@@ -90,6 +94,7 @@ impl NetError {
             NetError::Timeout => "Connection timed out",
             NetError::BodyTooLarge => "Page too large",
             NetError::Http(_) => "Network error",
+            NetError::Blocked => "Blocked",
         }
     }
 }

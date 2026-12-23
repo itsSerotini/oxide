@@ -123,6 +123,11 @@ struct Cancel {
 pub struct Handoff(Arc<Mutex<Option<(Download, Request)>>>);
 
 impl Handoff {
+    /// Nobody wants it: its connection is closed.
+    pub fn refuse(&self) {
+        self.0.lock().take();
+    }
+
     pub(crate) fn new(d: Download, asked: Request) -> Self {
         Self(Arc::new(Mutex::new(Some((d, asked)))))
     }

@@ -174,6 +174,8 @@ pub struct Stylesheet {
     /// Media conditions the whole sheet applies under (a `<link media>` or `<style media>`,
     /// and the `@import` lists that led to it). All must match.
     pub conditions: Vec<MediaList>,
+    /// The browser's own, for this page: its important rules beat all of the page's.
+    pub over_all: bool,
 }
 
 impl Stylesheet {
@@ -509,7 +511,7 @@ pub fn parse_stylesheet_at(text: Arc<str>, base: Option<Url>) -> Stylesheet {
     let source = Arc::new(Source { text, base });
     let mut rules = Parser::new(&source.text).rules(true, &source);
     rules.shrink_to_fit();
-    Stylesheet { rules: Arc::new(rules), conditions: Vec::new() }
+    Stylesheet { rules: Arc::new(rules), conditions: Vec::new(), over_all: false }
 }
 
 /// Parses the contents of a `style="…"` attribute.

@@ -110,6 +110,7 @@ pub enum Action {
     ClearData(crate::clear_data::ClearData),
     /// What the user does with a download (`app.rs` has the list).
     Download(crate::downloads::DownloadAction),
+    Shield(crate::shield::ShieldAction),
     /// A choice in the menu of a page's link or picture (`app.rs`).
     PageMenu {
         tab: TabId,
@@ -184,6 +185,9 @@ pub struct Shell {
     pub native_traffic_lights: bool,
     pub clear_data: crate::clear_data::ClearDataSheet,
     pub downloads: crate::downloads::DownloadsPanel,
+    pub shield: crate::shield::Shield,
+    /// Where the ad blocker's button is.
+    pub shield_button: oxide_gfx::Rect,
     pub page_menu: Option<crate::page_menu::PageMenu>,
     pub devtools: crate::devtools::DevTools,
 }
@@ -224,6 +228,8 @@ impl Shell {
             native_traffic_lights: cfg!(target_os = "macos"),
             clear_data: Default::default(),
             downloads: Default::default(),
+            shield: Default::default(),
+            shield_button: oxide_gfx::Rect::default(),
             page_menu: None,
             devtools: Default::default(),
         }
@@ -305,6 +311,7 @@ impl Shell {
             | Action::ClearData(_)
             | Action::SelectOption { .. }
             | Action::Download(_)
+            | Action::Shield(_)
             | Action::PageMenu { .. }
             | Action::DevTools(_) => {}
             Action::OpenSelect { tab, node } => {
@@ -423,6 +430,7 @@ impl Shell {
             Command::OpenDesignSystem => self.open_internal("oxide://tokens"),
             Command::About => self.open_internal("oxide://about"),
             Command::ClearBrowsingData => self.clear_data.open = true,
+            Command::AdBlocker => self.shield.open = !self.shield.open,
             Command::Downloads => self.downloads.open = !self.downloads.open,
             Command::ToggleDevTools => self.devtools.toggle(),
             Command::PickElement => self.devtools.toggle_picker(),

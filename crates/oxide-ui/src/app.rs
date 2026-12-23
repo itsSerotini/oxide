@@ -178,6 +178,10 @@ impl App {
         if let Some(p) = &profile {
             loader.downloads().restore(p.downloads().unwrap_or_default());
             shell.downloads.items = loader.downloads().items();
+            let filters = loader.start_filters(p.dir().join("Filters"));
+            filters.set_on(p.setting("blocker.on").as_deref() != Some("0"));
+            filters.set_off_sites(p.setting("blocker.off-sites").unwrap_or_default().lines().map(str::to_string));
+            shell.shield.filters = Some(filters);
         }
         loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
         // Page layout runs on its own thread; it wakes the event loop when one is ready.
@@ -243,6 +247,8 @@ impl ApplicationHandler<Wake> for App {
             w.shell.downloads.set(w.loader.downloads().items());
             changed = true;
         }
+        // News of its lists comes this way.
+        changed |= w.shell.shield.open;
         for ev in w.loader.drain() {
             use oxide_core::loader::LoadEvent;
             use oxide_core::page::PageError;
@@ -527,6 +533,12 @@ impl WindowState {
             (true, Some(t)) => self.loader.devtools_log(t.id),
             _ => None,
         };
+        if self.shell.shield.open {
+            let tab = self.shell.browser.active_tab().map(|t| t.id);
+            let frames = self.shell.frames.all().map(|f| f.id).filter(|&f| tab.is_some_and(|t| self.shell.frames.within(f, t)));
+            let logs = tab.into_iter().chain(frames).filter_map(|t| self.loader.devtools_log(t));
+            self.shell.shield.blocked = logs.map(|l| l.lock().blocked).sum();
+        }
         let mut actions = Vec::new();
         let outcome = {
             let mut ui = Ui::new(&mut self.scene, &mut self.gfx.text, theme, &self.input, &mut self.ui_state, now);
@@ -664,7 +676,11 @@ impl WindowState {
     fn save_file(&mut self, tab: TabId, nav: u64, file: &oxide_core::downloads::Handoff, led: Option<Instant>) {
         let (by, click) = match self.shell.frames.get(tab) {
             Some(f) if f.nav == nav && f.may_download() => (Some(f.around.site.clone()), self.click_in(tab)),
-            Some(_) => return,
+            Some(_) => {
+                // Its connection must not wait for the frame to go.
+                file.refuse();
+                return;
+            }
             None => match self.shell.browser.tab_any(tab).filter(|t| t.nav == nav) {
                 Some(t) => (t.place(t.cursor).asked_by, led),
                 None => return,
@@ -706,6 +722,30 @@ impl WindowState {
         }
         self.shell.downloads.set(list.items());
         self.window.request_redraw();
+    }
+
+    fn shield_action(&mut self, a: crate::shield::ShieldAction, event_loop: &ActiveEventLoop) {
+        use crate::shield::ShieldAction as S;
+        let Some(filters) = self.shell.shield.filters.clone() else { return };
+        match a {
+            S::Update => return filters.update_now(),
+            S::All(on) => filters.set_on(on),
+            S::Site(on) => {
+                if let Some(u) = self.shell.browser.active_tab().and_then(|t| oxide_net::Url::parse(t.url()).ok()) {
+                    filters.set_on_for(&u, on);
+                }
+            }
+        }
+        if let Some(p) = &self.profile {
+            let saved = p
+                .set_setting("blocker.on", if filters.is_on() { "1" } else { "0" })
+                .and_then(|()| p.set_setting("blocker.off-sites", &filters.off_sites().join("\n")));
+            if let Err(e) = saved {
+                tracing::warn!(error = %e, "couldn't save the ad blocker's settings");
+            }
+        }
+        // The page shows it at once.
+        self.apply(Action::Run(Command::Reload), event_loop);
     }
 
     fn menu_action(&mut self, tab: TabId, act: crate::page_menu::MenuAction) {
@@ -938,6 +978,7 @@ impl WindowState {
                 return;
             }
             Action::Download(a) => return self.download_action(a, event_loop),
+            Action::Shield(a) => return self.shield_action(a, event_loop),
             Action::PageMenu { tab, act } => return self.menu_action(tab, act),
             Action::ClearData(choice) => {
                 self.clear_browsing_data(choice);
@@ -1244,6 +1285,11 @@ impl WindowState {
                 }
                 _ => self.shell.page_menu = None,
             }
+            return;
+        }
+
+        if self.shell.shield.open && event.logical_key == Key::Named(NamedKey::Escape) {
+            self.shell.shield.open = false;
             return;
         }
 

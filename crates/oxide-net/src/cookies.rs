@@ -53,12 +53,14 @@ pub struct Asker {
     /// The site of the document and of all those around it. Empty if they aren't of one:
     /// a frame of another site, and what is in it, make no requests as the page's own.
     pub site: String,
+    /// The document itself, or the one it is a part of (`about:` ones). For the ad blocker.
+    pub document: Url,
 }
 
 impl Asker {
     /// The page of a tab.
     pub fn page(url: &Url) -> Self {
-        Self { top: url.clone(), site: site_of(url) }
+        Self { top: url.clone(), site: site_of(url), document: url.clone() }
     }
 
     /// What a request of its to `url` is.
@@ -440,7 +442,7 @@ mod tests {
         assert_eq!(jar.header_for(&bank, &bank, Ask::for_tab(Some("bank.test"), &bank, true)).as_deref(), all);
         assert_eq!(sent(&mut jar, &u("https://bank.test/pay"), &bank).as_deref(), all);
         // A frame of another site in that page.
-        let ad = Asker { top: bank.clone(), site: String::new() };
+        let ad = Asker { site: String::new(), ..Asker::page(&bank) };
         assert_eq!(jar.header_for(&bank, &bank, ad.ask(&bank)).as_deref(), Some("none=1"));
         assert_eq!(jar.script_cookies(&bank, &ad), "none=1");
         // Another site's link, and its form.
@@ -671,7 +673,7 @@ mod tests {
 
     #[test]
     fn frame_script_cookies_are_partitioned_by_the_top_level_site() {
-        let inside = |top: &Url| Asker { top: top.clone(), site: String::new() };
+        let inside = |top: &Url| Asker { site: String::new(), ..Asker::page(top) };
         let mut jar = CookieJar::default();
         let widget = u("https://widget.example/frame");
         let (a, b) = (u("https://a.test/"), u("https://b.test/"));

@@ -8,7 +8,7 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--type <text>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>]";
+const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--type <text>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>] [--filters <dir>]";
 /// Marks a `--wait` among the evals (they run in order).
 const WAIT: &str = "\u{0}wait ";
 const RESIZE: &str = "\u{0}resize ";
@@ -69,6 +69,7 @@ fn main() -> anyhow::Result<()> {
             "--no-follow" => opts.follow = false,
             "--net" => opts.net = true,
             // Cookies and storage of a browser profile (nothing is kept without one).
+            "--filters" => opts.filters = it.next().map(std::path::PathBuf::from),
             "--profile" => opts.profile = it.next().map(std::path::PathBuf::from),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -78,6 +79,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let Some(url) = url else { anyhow::bail!(USAGE) };
+    anyhow::ensure!(opts.js || opts.filters.is_none(), "--filters needs --js");
     // Laying a deep page out takes more stack than a main thread has everywhere.
     let run = move || dump(&url, &opts);
     let thread = std::thread::Builder::new().name("oxide-dump".into()).stack_size(oxide_css::style::STACK_SIZE).spawn(run)?;
@@ -98,6 +100,8 @@ struct DumpOptions {
     click: Option<String>,
     /// Expressions evaluated in the page after it settles; their values are printed.
     eval: Vec<String>,
+    /// Block ads with the lists in this folder (it is filled if it is empty).
+    filters: Option<std::path::PathBuf>,
     /// How long the page must stay unchanged to count as settled.
     settle_ms: u64,
     /// Overall time limit for loading (all navigations together).
@@ -115,6 +119,7 @@ impl Default for DumpOptions {
             height: None,
             resize: None,
             profile: None,
+            filters: None,
             lines: 200,
             js: false,
             click: None,
@@ -142,6 +147,14 @@ fn load_with_scripts(
     use std::time::{Duration, Instant};
     let mut loader = Loader::with_profile(oxide_net::HttpsMode::HttpsOnly, std::sync::Arc::new(|| {}), opts.profile.as_deref())?;
     loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
+    if let Some(dir) = &opts.filters {
+        let filters = loader.start_filters(dir.clone());
+        let until = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < until && (filters.status().updating) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("filters: {:?}", filters.status());
+    }
     let tab = oxide_core::TabId(1);
     let mut nav = 1;
     loader.start(tab, nav, url, media);
