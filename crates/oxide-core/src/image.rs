@@ -22,6 +22,8 @@ const MAX_DIM: u32 = 4096;
 /// Images fetched per page.
 const MAX_IMAGES: usize = 160;
 const CONCURRENCY: usize = 8;
+/// Most bytes of decoded pixels one page may have.
+const MAX_BYTES: usize = 2 << 30;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -55,6 +57,8 @@ pub struct DecodedImage {
 #[derive(Debug, Default)]
 pub struct ImageStore {
     map: Mutex<HashMap<String, Arc<DecodedImage>>>,
+    /// Bytes of all their pixels.
+    bytes: std::sync::atomic::AtomicUsize,
     /// URLs that couldn't be fetched or decoded (pages get an `error` event for them).
     failed: Mutex<std::collections::HashSet<String>>,
     version: AtomicU64,
@@ -85,9 +89,24 @@ impl ImageStore {
         }
     }
 
+    /// Adds an image, unless the page has too much of them.
+    fn put(&self, m: &mut HashMap<String, Arc<DecodedImage>>, url: String, img: Arc<DecodedImage>) -> bool {
+        let old = m.get(&url).map_or(0, |i| i.pixels.len());
+        let now = self.bytes.load(Ordering::Relaxed).saturating_sub(old) + img.pixels.len();
+        let fits = now <= MAX_BYTES;
+        if fits {
+            self.bytes.store(now, Ordering::Relaxed);
+            m.insert(url, img);
+        }
+        fits
+    }
+
     pub fn insert(&self, url: String, img: Arc<DecodedImage>) {
         if let Ok(mut m) = self.map.lock() {
-            m.insert(url, img);
+            if !self.put(&mut m, url.clone(), img) {
+                drop(m);
+                return self.mark_failed(url);
+            }
             self.version.fetch_add(1, Ordering::Release);
         }
     }
@@ -96,7 +115,7 @@ impl ImageStore {
     /// layout, like a `<canvas>` bitmap (its box is sized by its attributes).
     pub fn insert_quiet(&self, url: String, img: Arc<DecodedImage>) {
         if let Ok(mut m) = self.map.lock() {
-            m.insert(url, img);
+            self.put(&mut m, url, img);
         }
     }
 

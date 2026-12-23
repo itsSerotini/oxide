@@ -90,9 +90,38 @@ impl Node {
     }
 }
 
+/// Reads a document's nodes, as many as a page may have. A few bytes stand for a node, so
+/// they are counted as they come.
+fn nodes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Node>, D::Error> {
+    struct Nodes;
+    impl<'de> serde::de::Visitor<'de> for Nodes {
+        type Value = Vec<Node>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a document's nodes")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Node>, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+            while let Some(n) = seq.next_element()? {
+                if out.len() >= MAX_NODES {
+                    return Err(serde::de::Error::custom("too many nodes"));
+                }
+                out.push(n);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Nodes)
+}
+
+/// Most nodes in a document that comes from a page's process.
+const MAX_NODES: usize = 4_000_000;
+
 /// A parsed document. Node 0 is always the document node.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Document {
+    #[serde(deserialize_with = "nodes")]
     pub(crate) nodes: Vec<Node>,
     /// Which state of a page's document this is: scripts' changes are published to the
     /// browser as increasing revisions, and layouts say which one they are of.
@@ -260,8 +289,9 @@ impl Document {
         self.nodes.len() <= 1
     }
 
+    /// The node at `id`; the document node if there is none (an id of another revision).
     pub fn node(&self, id: NodeId) -> &Node {
-        &self.nodes[id.index()]
+        self.nodes.get(id.index()).unwrap_or(&self.nodes[0])
     }
 
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {

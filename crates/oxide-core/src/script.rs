@@ -16,7 +16,6 @@
 //! Dropping the [`ScriptHandle`] closes the renderer.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -33,7 +32,9 @@ use url::Url;
 
 use crate::TabId;
 use crate::devtools::{ConsoleSource, SharedLog};
-use crate::ipc::{FetchRequest, FromPage, PageInit, ToPage, read_frame, write_frame};
+pub use crate::guard::Queued;
+use crate::guard::{Budget, Events, INBOUND, MAX_URL, Outbox, REQUESTS, Rate, Ticket};
+use crate::ipc::{FetchRequest, FromPage, MAX_FROM_PAGE, PageInit, ToPage, frame, read_sized, write_frame};
 pub use crate::ipc::{HostMsg, PointerAsk};
 use crate::loader::{LoadEvent, Waker};
 use crate::origin::Principal;
@@ -73,7 +74,7 @@ struct PageSender {
 #[derive(Clone)]
 enum Sink {
     Thread(Sender<(u64, ToPage)>),
-    Process(Arc<Mutex<std::process::ChildStdin>>),
+    Process(Arc<Outbox>),
 }
 
 impl PageSender {
@@ -84,10 +85,7 @@ impl PageSender {
                 ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::Sheet(..) => true,
                 msg => tx.send((self.doc, msg)).is_ok(),
             },
-            Sink::Process(stdin) => {
-                let mut w = stdin.lock().unwrap_or_else(|e| e.into_inner());
-                write_frame(&mut *w, &(self.doc, msg)).is_ok()
-            }
+            Sink::Process(out) => frame(&(self.doc, msg)).is_ok_and(|f| out.send(f)),
         }
     }
 }
@@ -112,9 +110,9 @@ impl Documents {
 
     /// Hands a renderer's message to the broker of the document it is about. A renderer
     /// can only speak for documents it was given.
-    fn deliver(&self, doc: u64, msg: FromPage) {
+    fn deliver(&self, doc: u64, msg: FromPage, held: Option<Ticket>) {
         if let Some(r) = self.routes().get(&doc) {
-            let _ = r.broker.send(BrokerMsg::Page(msg));
+            let _ = r.broker.send(BrokerMsg::Page(msg, held));
         }
     }
 }
@@ -198,7 +196,8 @@ impl Drop for ScriptHandle {
 // cost an allocation each for nothing.
 #[allow(clippy::large_enum_variant)]
 enum BrokerMsg {
-    Page(FromPage),
+    /// With its place among the renderer's messages that wait.
+    Page(FromPage, Option<Ticket>),
     /// The renderer process ended without being asked to.
     Exited(String),
     /// The user's answer to an unresponsive page.
@@ -223,7 +222,7 @@ struct ThreadLink {
 
 impl Link for ThreadLink {
     fn send(&self, msg: FromPage) {
-        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).send(BrokerMsg::Page(msg));
+        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).send(BrokerMsg::Page(msg, None));
     }
 
     fn get_cookie(&self, url: &Url) -> String {
@@ -235,7 +234,7 @@ impl Link for ThreadLink {
     }
 
     fn load_script(&self, url: &Url) -> Result<String, String> {
-        self.rt.block_on(fetch_script_text(&self.net, url.clone(), &self.top))
+        self.rt.block_on(fetch_script_text(&self.net, url.clone(), self.page.url(), &self.top))
     }
 
     fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<SheetPart>>> {
@@ -251,11 +250,12 @@ impl Link for ThreadLink {
 /// Starts the renderer for `page` and its broker, or with `attach` has the renderer of the
 /// parent run it too, for that `<iframe>` element of its document. `None` if that fails.
 #[allow(clippy::too_many_arguments)]
+/// Starts a page's renderer and its broker, which sends to `events`.
 pub fn spawn(
     page: Arc<Page>,
     tab: TabId,
     nav: u64,
-    events: Sender<LoadEvent>,
+    events: Sender<Queued>,
     wake: Waker,
     net: NetClient,
     rt: tokio::runtime::Handle,
@@ -334,10 +334,12 @@ pub fn spawn(
         tab,
         nav,
         page,
-        events,
+        events: Events::new(events, closing.clone()),
         wake,
         net,
         rt,
+        requests: Arc::new(tokio::sync::Semaphore::new(REQUESTS)),
+        history: Rate::new(200, Duration::from_secs(10)),
         to_page: to_page.clone(),
         started: Instant::now(),
         watchdog: Watchdog::new(watchdog),
@@ -375,7 +377,7 @@ pub fn spawn(
             let (events, wake) = (broker.events.clone(), broker.wake.clone());
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| broker.run(broker_rx))).is_err() {
                 let reason = "Oxide couldn't process it".to_string();
-                let _ = events.send(LoadEvent::Crashed { tab, nav, reason });
+                events.send_now(LoadEvent::Crashed { tab, nav, reason });
                 wake();
             }
         })
@@ -420,14 +422,27 @@ fn launch(
         let _ = child.kill();
         return None;
     }
-    let _ = stdin.flush();
     let documents = documents.clone();
+    let give_up = {
+        let (broker, closing) = (broker.clone(), closing.clone());
+        move || {
+            if !closing.load(Ordering::SeqCst) {
+                let _ = broker.send(BrokerMsg::Exited("the page's process stopped taking input".into()));
+            }
+        }
+    };
+    let out = Outbox::new(format!("oxide-renderer-in-{}", tab.0), stdin, give_up).ok()?;
     std::thread::Builder::new()
         .name(format!("oxide-renderer-out-{}", tab.0))
         .spawn(move || {
+            let inbound = Budget::new(INBOUND);
             let reason = loop {
-                match read_frame::<(u64, FromPage)>(&mut stdout) {
-                    Ok(Some((doc, m))) => documents.deliver(doc, m),
+                match read_sized::<(u64, FromPage)>(&mut stdout, MAX_FROM_PAGE) {
+                    // Even the smallest takes some memory, and work.
+                    Ok(Some(((doc, m), size))) => match inbound.take(size + 1024, &closing) {
+                        Some(held) => documents.deliver(doc, m, Some(held)),
+                        None => return,
+                    },
                     Ok(None) => break "the renderer process exited".to_string(),
                     Err(e) => break format!("the renderer sent a bad message ({e})"),
                 }
@@ -437,7 +452,7 @@ fn launch(
             }
         })
         .ok()?;
-    Some((PageSender { doc: 0, to: Sink::Process(Arc::new(Mutex::new(stdin))) }, child))
+    Some((PageSender { doc: 0, to: Sink::Process(Arc::new(out)) }, child))
 }
 
 struct Broker {
@@ -452,7 +467,11 @@ struct Broker {
     nav: u64,
     /// The latest snapshot (sent or not): styles diff against it.
     page: Arc<Page>,
-    events: Sender<LoadEvent>,
+    events: Events,
+    /// Lets so many requests run at a time.
+    requests: Arc<tokio::sync::Semaphore>,
+    /// Changes to the tab's history, as many as other browsers take.
+    history: Rate,
     wake: Waker,
     net: NetClient,
     rt: tokio::runtime::Handle,
@@ -471,7 +490,7 @@ struct Broker {
     /// This broker's subscription to storage changes.
     storage_id: u64,
     /// The page's open WebSockets: what to send on each.
-    sockets: std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<oxide_net::websocket::Outgoing>>,
+    sockets: std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<(oxide_net::websocket::Outgoing, Option<Ticket>)>>,
     /// What each inline <svg> was last rasterised from.
     svgs: crate::svg::SvgCache,
     /// Images the page loader fetches for the page as loaded.
@@ -489,6 +508,8 @@ struct Broker {
     ready: bool,
 }
 
+/// Longest console message kept.
+const MAX_LOG: usize = 64 << 10;
 /// Images one page may have the browser fetch (beyond those it loaded with).
 const MAX_PAGE_IMAGES: usize = 2000;
 /// Stylesheets one page may have the browser fetch (beyond those it loaded with).
@@ -515,7 +536,7 @@ impl Broker {
         // Animations the page as loaded runs.
         self.motion.restyled(Instant::now(), None, &p.styles, &p.document, &p.sheets);
         if crate::svg::rasterize_inline(&p.document, &p.styles, &p.images, &mut self.svgs) {
-            let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+            self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
             (self.wake)();
         }
         loop {
@@ -630,7 +651,7 @@ impl Broker {
         self.rt.spawn(async move {
             let size = crate::image::fetch_image(&net, &url, &top, &images).await;
             if size.is_some() {
-                let _ = events.send(LoadEvent::ImagesUpdated { tab, nav });
+                events.send_now(LoadEvent::ImagesUpdated { tab, nav });
                 wake();
             }
             to_page.send(ToPage::Host(HostMsg::ImageLoaded { url: url.into(), size }));
@@ -690,7 +711,7 @@ impl Broker {
         self.fetch_new_images(&snapshot);
         self.fetch_new_fonts(&snapshot);
         tracing::debug!(tab = self.tab.0, ms = t.elapsed().as_secs_f32() * 1000.0, "restyled for a stylesheet");
-        let _ = self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
+        self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
         (self.wake)();
     }
 
@@ -707,7 +728,7 @@ impl Broker {
             (self.net.clone(), page.clone(), self.events.clone(), self.wake.clone(), self.tab, self.nav);
         self.rt.spawn(async move {
             let notify = move || {
-                let _ = events.send(LoadEvent::ImagesUpdated { tab, nav });
+                events.send_now(LoadEvent::ImagesUpdated { tab, nav });
                 wake();
             };
             crate::fonts::load_faces(&net, &page, faces, &notify).await;
@@ -715,14 +736,14 @@ impl Broker {
     }
 
     fn report_unresponsive(&self, unresponsive: bool) {
-        let _ = self.events.send(LoadEvent::Unresponsive { tab: self.tab, nav: self.nav, unresponsive });
+        self.events.send(LoadEvent::Unresponsive { tab: self.tab, nav: self.nav, unresponsive });
         (self.wake)();
     }
 
     /// Reports the page as stopped; the UI then drops the [`ScriptHandle`], which kills
     /// the renderer process. (A renderer thread can't be killed: it's left to finish.)
     fn stop_hung(&self, by_user: bool) {
-        let _ = self.events.send(LoadEvent::Hung { tab: self.tab, nav: self.nav, by_user });
+        self.events.send(LoadEvent::Hung { tab: self.tab, nav: self.nav, by_user });
         (self.wake)();
     }
 
@@ -736,7 +757,7 @@ impl Broker {
         let mut sheet_loaded = false;
         for m in batch {
             match m {
-                BrokerMsg::Page(FromPage::Update { document, url, state, form }) => {
+                BrokerMsg::Page(FromPage::Update { document, url, state, form }, _) => {
                     let doc = document.or_else(|| pending.take().and_then(|p| p.0));
                     // Untrusted input: a renderer that sends a broken page is stopped
                     // before anything walks it.
@@ -744,30 +765,30 @@ impl Broker {
                     if let Err(e) = check_update(doc.as_deref(), against, &state, &form) {
                         tracing::warn!(tab = self.tab.0, url = %self.page.url, "renderer sent an invalid page: {e}");
                         let reason = format!("the renderer sent an invalid page ({e})");
-                        let _ = self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
+                        self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
                         (self.wake)();
                         return false;
                     }
                     pending = Some((doc, url, state, form));
                 }
-                BrokerMsg::Page(FromPage::Pong(seq)) => {
+                BrokerMsg::Page(FromPage::Pong(seq), _) => {
                     if self.watchdog.pong(seq) {
                         tracing::info!(tab = self.tab.0, "page is responding again");
                         self.report_unresponsive(false);
                     }
                 }
-                BrokerMsg::Page(FromPage::OutOfMemory) => {
+                BrokerMsg::Page(FromPage::OutOfMemory, _) => {
                     let reason = "the page ran out of memory".to_string();
                     tracing::warn!(tab = self.tab.0, url = %self.page.url, "{reason}");
-                    let _ = self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
+                    self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
                     (self.wake)();
                     return false;
                 }
-                BrokerMsg::Page(other) => {
+                BrokerMsg::Page(other, held) => {
                     if let Some((d, u, s, f)) = pending.take() {
                         self.publish(d, u, s, f);
                     }
-                    self.handle(other);
+                    self.handle(other, held);
                 }
                 BrokerMsg::Viewport(m) => viewport = Some(m),
                 BrokerMsg::SheetLoaded(url) => {
@@ -789,7 +810,7 @@ impl Broker {
                 }
                 BrokerMsg::Exited(reason) => {
                     tracing::warn!(tab = self.tab.0, url = %self.page.url, "{reason}");
-                    let _ = self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
+                    self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
                     (self.wake)();
                     return false;
                 }
@@ -881,15 +902,29 @@ impl Broker {
             to_page.send(ToPage::Host(HostMsg::MediaData { player, id, result: Err("too many concurrent media fetches".into()) }));
             return;
         }
-        let (net, top, counter) = (self.net.clone(), self.page.top.clone(), self.media_fetches.clone());
+        let (net, page, top, counter) =
+            (self.net.clone(), self.page.principal.url().clone(), self.page.top.clone(), self.media_fetches.clone());
         self.rt.spawn(async move {
-            let result = fetch_media_range(&net, parsed, &top, start, end).await;
+            let result = fetch_media_range(&net, parsed, &page, &top, start, end).await;
             counter.fetch_sub(1, Ordering::Relaxed);
             to_page.send(ToPage::Host(HostMsg::MediaData { player, id, result }));
         });
     }
 
-    fn handle(&mut self, msg: FromPage) {
+    /// Runs a request for the page, once it is its turn. `held`: what the page's message
+    /// takes of the room for them, until it is done.
+    fn request(&self, held: Option<Ticket>, work: impl Future<Output = ()> + Send + 'static) {
+        let turns = self.requests.clone();
+        self.rt.spawn(async move {
+            let _turn = turns.acquire_owned().await;
+            work.await;
+            drop(held);
+        });
+    }
+
+    /// Does what the page's process asks, if it may. HANDOFF has the list of messages and
+    /// what is checked for each.
+    fn handle(&mut self, msg: FromPage, held: Option<Ticket>) {
         match msg {
             FromPage::Ready(r) => {
                 self.ready = true;
@@ -904,32 +939,45 @@ impl Broker {
             }
             FromPage::Update { .. } => unreachable!("updates are batched in run()"),
             FromPage::Navigate { url, post, replace, sandbox } => {
-                let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post, replace, sandbox });
+                // Where a page may lead, and nothing of the browser's own.
+                let to = Url::parse(&url).or_else(|_| self.page.url.join(&url)).ok();
+                let to = to.filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "about") && u.as_str().len() <= MAX_URL);
+                let Some(url) = to.map(String::from) else { return };
+                self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post, replace, sandbox });
                 (self.wake)();
             }
             FromPage::OpenTab(url) => {
                 // What a link may lead to, and nothing of the browser's own.
-                if Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "https" | "http")) {
-                    let _ = self.events.send(LoadEvent::OpenTab { tab: self.tab, nav: self.nav, url });
+                if let Some(url) = Url::parse(&url).ok().filter(|u| matches!(u.scheme(), "https" | "http")).map(String::from)
+                    && url.len() <= MAX_URL
+                {
+                    self.events.send(LoadEvent::OpenTab { tab: self.tab, nav: self.nav, url });
                     (self.wake)();
                 }
             }
-            FromPage::History(change) => {
+            FromPage::History(mut change) => {
                 use oxide_js::HistoryChange::{Push, Replace};
                 // A page may change its URL, never to another origin's.
-                if let Push { url, .. } | Replace { url, .. } = &change
-                    && !Url::parse(url).is_ok_and(|u| oxide_js::may_become(&self.page.url, &u))
-                {
+                if let Push { url, .. } | Replace { url, .. } = &mut change {
+                    let to = Url::parse(url).ok().filter(|u| oxide_js::may_become(&self.page.url, u) && u.as_str().len() <= MAX_URL);
+                    // As parsed: what was sent may hold line breaks and such.
+                    match to {
+                        Some(u) => *url = u.into(),
+                        None => return,
+                    }
+                }
+                if !self.history.allow(Instant::now()) {
+                    tracing::debug!(tab = self.tab.0, "history changes too fast");
                     return;
                 }
-                let _ = self.events.send(LoadEvent::History { tab: self.tab, nav: self.nav, change });
+                self.events.send(LoadEvent::History { tab: self.tab, nav: self.nav, change });
                 (self.wake)();
             }
             FromPage::Fetch { id, request } => {
                 let (net, tx, page, top) =
                     (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.top.clone());
                 let (log, wake) = (self.log.clone(), self.wake.clone());
-                self.rt.spawn(async move {
+                self.request(held, async move {
                     let r = js_fetch(&net, request, &page, &top).await;
                     // Requests the same-origin policy blocked, as browsers report them.
                     if let (Err(e), Some(log)) = (&r, &log)
@@ -942,10 +990,11 @@ impl Broker {
                 });
             }
             FromPage::LoadScript { node, url } => {
-                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.top.clone());
-                self.rt.spawn(async move {
+                let (net, tx, page, top) =
+                    (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.top.clone());
+                self.request(held, async move {
                     let r = match Url::parse(&url) {
-                        Ok(u) => fetch_script_text(&net, u, &top).await,
+                        Ok(u) => fetch_script_text(&net, u, &page, &top).await,
                         Err(e) => Err(e.to_string()),
                     };
                     tx.send(ToPage::Host(HostMsg::ScriptLoaded(node, url, r)));
@@ -956,7 +1005,7 @@ impl Broker {
             FromPage::LoadModule { url } => {
                 let (net, tx, page, top) =
                     (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.top.clone());
-                self.rt.spawn(async move {
+                self.request(held, async move {
                     let r = match Url::parse(&url) {
                         Ok(u) => fetch_module(&net, &u, &page, &top).await,
                         Err(e) => Err(e.to_string()),
@@ -972,16 +1021,17 @@ impl Broker {
             }
             // Classic scripts, like `<script src>`: readable cross-origin (`importScripts`).
             FromPage::LoadScriptSync { id, url } => {
-                let (net, tx, top) = (self.net.clone(), self.to_page.clone(), self.page.top.clone());
-                self.rt.spawn(async move {
-                    let r = fetch_script_text(&net, url, &top).await;
+                let (net, tx, page, top) =
+                    (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.top.clone());
+                self.request(held, async move {
+                    let r = fetch_script_text(&net, url, &page, &top).await;
                     tx.send(ToPage::Script(id, r));
                 });
             }
             FromPage::LoadModuleSync(url) => {
                 let (net, tx, page, top) =
                     (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.top.clone());
-                self.rt.spawn(async move {
+                self.request(held, async move {
                     let r = fetch_module(&net, &url, &page, &top).await;
                     tx.send(ToPage::Module(url, r));
                 });
@@ -996,7 +1046,8 @@ impl Broker {
                     self.net.set_document_cookie_in(&url, &self.page.top, &value);
                 }
             }
-            FromPage::Log(level, msg) => {
+            FromPage::Log(level, mut msg) => {
+                msg.truncate(msg.floor_char_boundary(MAX_LOG));
                 match level {
                     LogLevel::Error => tracing::warn!(target: "js", url = %self.page.url, "{msg}"),
                     LogLevel::Warn => tracing::info!(target: "js", "{msg}"),
@@ -1014,7 +1065,7 @@ impl Broker {
                 // Untrusted: only finite, non-negative positions.
                 if x.is_finite() && y.is_finite() {
                     let (x, y) = (x.max(0.0), y.max(0.0));
-                    let _ = self.events.send(LoadEvent::ScrollTo { tab: self.tab, nav: self.nav, x, y });
+                    self.events.send(LoadEvent::ScrollTo { tab: self.tab, nav: self.nav, x, y });
                     (self.wake)();
                 }
             }
@@ -1022,7 +1073,7 @@ impl Broker {
                 // Untrusted: only this page's elements, and real positions.
                 let doc = &self.page.document;
                 let ask = match ask {
-                    PointerAsk::ScrollElement { x, y, .. } if !x.is_finite() || !y.is_finite() => return,
+                    PointerAsk::ScrollElement { node, x, y, .. } if !x.is_finite() || !y.is_finite() || node.index() >= doc.len() => return,
                     PointerAsk::ScrollElement { node, x, y, revision } => {
                         PointerAsk::ScrollElement { node, x: x.max(0.0), y: y.max(0.0), revision }
                     }
@@ -1033,7 +1084,7 @@ impl Broker {
                     }
                     ask => ask,
                 };
-                let _ = self.events.send(LoadEvent::Pointer { tab: self.tab, nav: self.nav, ask });
+                self.events.send(LoadEvent::Pointer { tab: self.tab, nav: self.nav, ask });
                 (self.wake)();
             }
             FromPage::Pong(_) | FromPage::OutOfMemory => unreachable!("handled in run_batch()"),
@@ -1047,14 +1098,14 @@ impl Broker {
                     _ => Outgoing::Close(Some(1009), String::new()),
                 };
                 if let Some(tx) = self.sockets.get(&id) {
-                    let _ = tx.send(msg);
+                    let _ = tx.send((msg, held));
                 }
             }
             FromPage::WsClose { id, code, reason } => {
                 let code = code.filter(|c| *c == 1000 || (3000..=4999).contains(c));
                 let reason: String = reason.chars().take(123).collect();
                 if let Some(tx) = self.sockets.get(&id) {
-                    let _ = tx.send(oxide_net::websocket::Outgoing::Close(code, reason));
+                    let _ = tx.send((oxide_net::websocket::Outgoing::Close(code, reason), held));
                 }
             }
             FromPage::Storage { key, value } => {
@@ -1071,12 +1122,15 @@ impl Broker {
                 }
             }
             FromPage::OpenSelect(node) => {
-                let _ = self.events.send(LoadEvent::OpenSelect { tab: self.tab, nav: self.nav, node });
+                if self.page.document.get_element(node).is_none_or(|e| &*e.name != "select") {
+                    return;
+                }
+                self.events.send(LoadEvent::OpenSelect { tab: self.tab, nav: self.nav, node });
                 (self.wake)();
             }
             FromPage::Copy(text) => {
                 if text.len() <= 16 << 20 {
-                    let _ = self.events.send(LoadEvent::Copy { tab: self.tab, nav: self.nav, text });
+                    self.events.send(LoadEvent::Copy { tab: self.tab, nav: self.nav, text });
                     (self.wake)();
                 }
             }
@@ -1084,7 +1138,7 @@ impl Broker {
                 // Untrusted: only an element of this page.
                 let ok = node.is_none_or(|n| self.page.document.get_element(n).is_some());
                 if ok {
-                    let _ = self.events.send(LoadEvent::Fullscreen { tab: self.tab, nav: self.nav, on: node.is_some() });
+                    self.events.send(LoadEvent::Fullscreen { tab: self.tab, nav: self.nav, on: node.is_some() });
                     (self.wake)();
                 }
             }
@@ -1092,19 +1146,19 @@ impl Broker {
                 // Untrusted: a sink only opens for a <video> or <audio> of this page.
                 let doc = self.page.document.clone();
                 self.page.players.command(player, cmd, |n| doc.get_element(n).is_some_and(|e| matches!(&*e.name, "video" | "audio")));
-                let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
                 (self.wake)();
             }
             FromPage::MediaVideo { player, epoch, frame } => {
                 if self.page.players.video(player, epoch, frame) {
                     // A new intrinsic size: lay the page out again.
                     self.page.images.touch();
-                    let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                    self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
                     (self.wake)();
                 }
                 // The UI repaints on its own while a clock runs; this shows paused pictures.
                 if !self.page.players.animating() {
-                    let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                    self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
                     (self.wake)();
                 }
             }
@@ -1126,14 +1180,14 @@ impl Broker {
                         pixels: pixels.into(),
                     };
                     p.images.insert_quiet(crate::image::canvas_key(node), Arc::new(img));
-                    let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                    self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
                     (self.wake)();
                 }
             }
             FromPage::PostMessage { target, data, target_origin } => {
                 // Untrusted: the browser decides who receives it, and with which origin.
                 if data.len() <= 16 << 20 && target_origin.len() <= 2048 {
-                    let _ = self.events.send(LoadEvent::PostMessage { tab: self.tab, nav: self.nav, target, data, target_origin });
+                    self.events.send(LoadEvent::PostMessage { tab: self.tab, nav: self.nav, target, data, target_origin });
                     (self.wake)();
                 }
             }
@@ -1181,7 +1235,7 @@ impl Broker {
         let snapshot = Arc::new(Page { media, styles, scripts: Arc::new(Vec::new()), ..(*p).clone() });
         self.page = snapshot.clone();
         tracing::debug!(tab = self.tab.0, width = media.width, ms = t.elapsed().as_secs_f32() * 1000.0, "restyled for the viewport");
-        let _ = self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
+        self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
         (self.wake)();
     }
 
@@ -1255,13 +1309,13 @@ impl Broker {
         }
         if !visible {
             if svgs {
-                let _ = self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
                 (self.wake)();
             }
             return;
         }
         tracing::debug!(tab = self.tab.0, dom, restyled = ?restyled, ms = t.elapsed().as_secs_f32() * 1000.0, "page snapshot");
-        let _ = self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
+        self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
         (self.wake)();
     }
 }
@@ -1279,7 +1333,8 @@ fn check_update(
         d.validate()?;
     }
     let n = against.len();
-    let ids = [state.hover, state.active, state.focus, form.focus].into_iter().flatten().chain(form.values.keys().copied());
+    let ids = [state.hover, state.active, state.focus, state.fullscreen, form.focus].into_iter().chain(state.modals);
+    let ids = ids.flatten().chain(form.values.keys().copied());
     for id in ids {
         if id.index() >= n {
             return Err(format!("state names node {} of {n}", id.0));
@@ -1315,7 +1370,7 @@ pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, top: &U
 }
 
 /// JavaScript MIME type essences (MIME Sniffing §4.6).
-fn is_javascript_mime(essence: &str) -> bool {
+pub(crate) fn is_javascript_mime(essence: &str) -> bool {
     matches!(
         essence,
         "text/javascript"
@@ -1368,8 +1423,8 @@ fn cors_allows(r: &oxide_net::Response, origin: &str, credentials: bool) -> bool
 ///   need an approving `OPTIONS` preflight unless they're "simple", and their responses
 ///   are only exposed with a matching `Access-Control-Allow-Origin`;
 /// - `no-cors` requests get an opaque response (status 0, no body or headers).
-async fn js_fetch(net: &NetClient, req: JsFetch, page: &Url, top: &Url) -> Result<FetchResponse, String> {
-    let url = Url::parse(&req.url).map_err(|e| e.to_string())?;
+async fn js_fetch(net: &NetClient, mut req: JsFetch, page: &Url, top: &Url) -> Result<FetchResponse, String> {
+    let mut url = Url::parse(&req.url).map_err(|e| e.to_string())?;
     if url.scheme() == "data" {
         let (b, mime) = crate::image::data_url(url.as_str()).ok_or("invalid data: URL")?;
         return Ok(FetchResponse {
@@ -1383,67 +1438,108 @@ async fn js_fetch(net: &NetClient, req: JsFetch, page: &Url, top: &Url) -> Resul
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("{}: URL scheme is not supported", url.scheme()));
     }
-    let method = oxide_net::Method::from_bytes(req.method.as_bytes()).map_err(|_| format!("invalid method {}", req.method))?;
-    let origin = page.origin().ascii_serialization();
-    let same_origin = url.origin() == page.origin();
-    if !same_origin && req.mode == "same-origin" {
-        return Err("cross-origin request in same-origin mode".into());
-    }
-    let opaque = !same_origin && req.mode == "no-cors";
-    if opaque && !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
-        return Err(format!("{method} is not allowed in no-cors mode"));
-    }
-    let credentials = match req.credentials.as_str() {
-        "omit" => false,
-        "include" => true,
-        _ => same_origin,
-    };
-    let simple = matches!(method.as_str(), "GET" | "HEAD" | "POST") && req.headers.iter().all(|(k, v)| cors_safelisted(k, v));
-
-    // CORS preflight for non-simple cross-origin requests.
-    if !same_origin && !opaque && !simple {
-        let mut pre = Request::subresource(url.clone(), Destination::Script, top).with_body(oxide_net::Method::OPTIONS, None, None);
-        pre.credentials = false;
-        let unsafe_headers: Vec<String> =
-            req.headers.iter().filter(|(k, v)| !cors_safelisted(k, v)).map(|(k, _)| k.to_ascii_lowercase()).collect();
-        pre.browser_headers.push(("origin".into(), origin.clone()));
-        pre.browser_headers.push(("access-control-request-method".into(), method.to_string()));
-        if !unsafe_headers.is_empty() {
-            pre.browser_headers.push(("access-control-request-headers".into(), unsafe_headers.join(",")));
+    let mut method = oxide_net::Method::from_bytes(req.method.as_bytes()).map_err(|_| format!("invalid method {}", req.method))?;
+    let mut origin = page.origin().ascii_serialization();
+    let mut body = req.body.take().map(Into::into);
+    // Each redirect is a request of its own to the policy: a page's own server may send it
+    // anywhere. Once another origin was involved, the response is that origin's to share.
+    let (mut crossed, mut hops) = (false, 0);
+    let (r, same_origin, opaque, credentials) = loop {
+        let here = url.origin() == page.origin();
+        crossed |= !here;
+        let same_origin = !crossed;
+        if !same_origin && req.mode == "same-origin" {
+            return Err("cross-origin request in same-origin mode".into());
         }
-        let r = tokio::time::timeout(Duration::from_secs(30), net.fetch(pre, &|_, _| {}))
-            .await
-            .map_err(|_| "preflight timeout".to_string())?
-            .map_err(|e| e.to_string())?;
-        let list = |name: &str| -> Vec<String> {
-            header(&r, name).unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+        let opaque = !same_origin && req.mode == "no-cors";
+        if opaque && !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+            return Err(format!("{method} is not allowed in no-cors mode"));
+        }
+        let credentials = match req.credentials.as_str() {
+            "omit" => false,
+            "include" => true,
+            _ => here,
         };
-        let methods = list("access-control-allow-methods");
-        let allowed_headers = list("access-control-allow-headers");
-        let wildcard = !credentials;
-        let method_ok = matches!(method.as_str(), "GET" | "HEAD" | "POST")
-            || methods.iter().any(|m| m.eq_ignore_ascii_case(method.as_str()))
-            || (wildcard && methods.iter().any(|m| m == "*"));
-        let headers_ok =
-            unsafe_headers.iter().all(|h| allowed_headers.contains(h) || (wildcard && allowed_headers.iter().any(|a| a == "*")));
-        if !r.status.is_success() || !cors_allows(&r, &origin, credentials) || !method_ok || !headers_ok {
-            return Err(format!("CORS preflight for {url} was not approved"));
-        }
-    }
+        let simple = matches!(method.as_str(), "GET" | "HEAD" | "POST") && req.headers.iter().all(|(k, v)| cors_safelisted(k, v));
 
-    let mut request = Request::subresource(url.clone(), Destination::Script, top).with_body(method, req.body.map(Into::into), None);
-    request.headers = req.headers;
-    request.credentials = credentials;
-    if !same_origin || !matches!(request.method.as_str(), "GET" | "HEAD") {
-        request.browser_headers.push(("origin".into(), origin.clone()));
-    }
-    let fetch = net.fetch(request, &|_, _| {});
-    let r = tokio::time::timeout(Duration::from_secs(30), fetch).await.map_err(|_| "timeout".to_string())?.map_err(|e| e.to_string())?;
+        // CORS preflight for non-simple cross-origin requests.
+        if !same_origin && !opaque && !simple {
+            let mut pre = Request::subresource(url.clone(), Destination::Script, top).with_body(oxide_net::Method::OPTIONS, None, None);
+            pre.follow = false;
+            pre.credentials = false;
+            let unsafe_headers: Vec<String> =
+                req.headers.iter().filter(|(k, v)| !cors_safelisted(k, v)).map(|(k, _)| k.to_ascii_lowercase()).collect();
+            pre.browser_headers.push(("origin".into(), origin.clone()));
+            pre.browser_headers.push(("access-control-request-method".into(), method.to_string()));
+            if !unsafe_headers.is_empty() {
+                pre.browser_headers.push(("access-control-request-headers".into(), unsafe_headers.join(",")));
+            }
+            let r = tokio::time::timeout(Duration::from_secs(30), net.fetch(pre, &|_, _| {}))
+                .await
+                .map_err(|_| "preflight timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+            let list = |name: &str| -> Vec<String> {
+                header(&r, name).unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+            };
+            let methods = list("access-control-allow-methods");
+            let allowed_headers = list("access-control-allow-headers");
+            let wildcard = !credentials;
+            let method_ok = matches!(method.as_str(), "GET" | "HEAD" | "POST")
+                || methods.iter().any(|m| m.eq_ignore_ascii_case(method.as_str()))
+                || (wildcard && methods.iter().any(|m| m == "*"));
+            let headers_ok =
+                unsafe_headers.iter().all(|h| allowed_headers.contains(h) || (wildcard && allowed_headers.iter().any(|a| a == "*")));
+            if !r.status.is_success() || !cors_allows(&r, &origin, credentials) || !method_ok || !headers_ok {
+                return Err(format!("CORS preflight for {url} was not approved"));
+            }
+        }
+
+        let mut request = Request::subresource(url.clone(), Destination::Script, top).with_body(method.clone(), body.clone(), None);
+        request.headers = req.headers.clone();
+        request.follow = false;
+        request.credentials = credentials;
+        if !same_origin || !matches!(request.method.as_str(), "GET" | "HEAD") {
+            request.browser_headers.push(("origin".into(), origin.clone()));
+        }
+        let fetch = net.fetch(request, &|_, _| {});
+        let r =
+            tokio::time::timeout(Duration::from_secs(30), fetch).await.map_err(|_| "timeout".to_string())?.map_err(|e| e.to_string())?;
+        // What another origin answers is only for pages it lets in, redirects too.
+        if !same_origin && !opaque && !cors_allows(&r, &origin, credentials) {
+            return Err(format!("CORS: {url} did not allow access from {origin}"));
+        }
+        let next = if r.status.is_redirection() { header(&r, "location") } else { None };
+        let Some(next) = next else { break (r, same_origin, opaque, credentials) };
+        hops += 1;
+        if hops > 20 {
+            return Err("too many redirects".into());
+        }
+        let mut next = r.url.join(next).map_err(|e| e.to_string())?;
+        if next.scheme() == "http" && r.url.scheme() == "https" {
+            // As the network client does: a page over HTTPS doesn't go back to HTTP.
+            let _ = next.set_scheme("https");
+        }
+        if !matches!(next.scheme(), "http" | "https") {
+            return Err(format!("{}: redirected to a URL whose scheme is not supported", next.scheme()));
+        }
+        if next.origin() != url.origin() {
+            // Another origin mustn't get what was for this one, nor learn who asks once a
+            // third is involved.
+            req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            if url.origin() != page.origin() {
+                origin = "null".into();
+            }
+        }
+        let s = r.status.as_u16();
+        if (s == 303 && method != oxide_net::Method::HEAD) || (matches!(s, 301 | 302) && method == oxide_net::Method::POST) {
+            method = oxide_net::Method::GET;
+            body = None;
+            req.headers.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("content-"));
+        }
+        url = next;
+    };
     if opaque {
         return Ok(FetchResponse { status: 0, status_text: String::new(), url: String::new(), body: Vec::new(), headers: Vec::new() });
-    }
-    if !same_origin && !cors_allows(&r, &origin, credentials) {
-        return Err(format!("CORS: {url} did not allow access from {origin}"));
     }
     // Cross-origin responses expose only safelisted headers and those the server lists.
     let exposed: Vec<String> =
@@ -1472,7 +1568,14 @@ async fn js_fetch(net: &NetClient, req: JsFetch, page: &Url, top: &Url) -> Resul
 
 /// Fetches byte range `[start, end)` (`end` exclusive, already capped) for progressive
 /// media playback using `Range` headers (or slices a `data:` URL).
-async fn fetch_media_range(net: &NetClient, url: Url, top: &Url, start: u64, end: u64) -> Result<oxide_media::engine::MediaChunk, String> {
+async fn fetch_media_range(
+    net: &NetClient,
+    url: Url,
+    page: &Url,
+    top: &Url,
+    start: u64,
+    end: u64,
+) -> Result<oxide_media::engine::MediaChunk, String> {
     use oxide_media::engine::MediaChunk;
     if url.scheme() == "data" {
         let (b, _) = crate::image::data_url(url.as_str()).ok_or("invalid data: URL")?;
@@ -1490,6 +1593,9 @@ async fn fetch_media_range(net: &NetClient, url: Url, top: &Url, start: u64, end
         .await
         .map_err(|_| "media fetch timeout".to_string())?
         .map_err(|e| e.to_string())?;
+    if !crate::guard::may_play(&resp, page) {
+        return Err(format!("{} is no media", resp.url));
+    }
     let status = resp.status.as_u16();
     match status {
         206 => {
@@ -1603,11 +1709,11 @@ mod document_tests {
         let (broker, inbox) = channel();
         documents.routes().insert(0, Route { broker, link: None });
         for doc in [1, 7, u64::MAX] {
-            documents.deliver(doc, FromPage::Pong(doc));
+            documents.deliver(doc, FromPage::Pong(doc), None);
         }
         assert!(inbox.try_recv().is_err());
-        documents.deliver(0, FromPage::Pong(5));
-        assert!(matches!(inbox.try_recv(), Ok(BrokerMsg::Page(FromPage::Pong(5)))));
+        documents.deliver(0, FromPage::Pong(5), None);
+        assert!(matches!(inbox.try_recv(), Ok(BrokerMsg::Page(FromPage::Pong(5), _))));
     }
 
     /// Whatever the loader asks, a document of another origin isn't put in a renderer.
@@ -1647,5 +1753,323 @@ mod document_tests {
         let host = run(page.clone(), None).unwrap();
         assert!(run(load("data:text/html,other"), Some((&host, node))).is_none());
         assert!(run(page, Some((&host, node))).is_some_and(|h| h.is_attached()));
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    use oxide_css::ElementState;
+    use oxide_html::FormState;
+    use oxide_js::{HistoryChange, MessageTarget, WsData};
+    use oxide_media::engine::SinkCmd;
+
+    fn runtime(mode: oxide_net::HttpsMode) -> (tokio::runtime::Runtime, NetClient) {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let net = {
+            let _g = rt.enter();
+            NetClient::new(mode)
+        };
+        (rt, net)
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn of<T: Clone>(&mut self, all: &[T]) -> T {
+            all[self.next() as usize % all.len()].clone()
+        }
+
+        fn node(&mut self) -> NodeId {
+            NodeId(self.of(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 500, u32::MAX]))
+        }
+
+        fn float(&mut self) -> f32 {
+            self.of(&[0.0, -1.0, 7.5, 1e30, f32::MAX, f32::MIN, f32::NAN, f32::INFINITY, f32::NEG_INFINITY])
+        }
+
+        fn num(&mut self) -> i64 {
+            self.of(&[0, 1, -1, 40_000, i64::MAX, i64::MIN, i64::MAX - 1])
+        }
+
+        fn text(&mut self) -> String {
+            let long = "é".repeat(100_000);
+            self.of(&["", "a", "\n\0\u{7f}", "a=b; Max-Age=9223372036854775807", "text/html", "get", "é", long.as_str()]).to_string()
+        }
+
+        fn url(&mut self) -> String {
+            // No name resolves: nothing here leaves the computer.
+            self.of(&[
+                "",
+                "x",
+                "data:text/html,<p>x",
+                "data:,\nx",
+                "https://no.invalid/a",
+                "http://no.invalid:0/",
+                "oxide://settings",
+                "file:///C:/Windows/win.ini",
+                "javascript:1",
+                "about:blank",
+                "ws://no.invalid/",
+                "https://[::",
+            ])
+            .to_string()
+        }
+
+        fn message(&mut self) -> FromPage {
+            let (node, id) = (self.node(), self.of(&[0u32, 1, 2, u32::MAX]));
+            match self.next() % 32 {
+                0 | 1 => {
+                    let html = self.of(&["<p>a", "<video><canvas><select><option>", "<svg><g><rect></svg><input><textarea>", ""]);
+                    let mut modals = [None; oxide_css::selector::MAX_MODALS];
+                    modals[0] = Some(NodeId(self.next() as u32 % 6));
+                    FromPage::Update {
+                        document: (self.next().is_multiple_of(2)).then(|| Arc::new(oxide_html::parse(html))),
+                        url: Url::parse("data:text/html,x#frag").unwrap(),
+                        state: ElementState { hover: Some(NodeId(3)), modals, ..Default::default() },
+                        form: FormState { focus: Some(NodeId(4)), caret: usize::MAX, anchor: Some(usize::MAX), ..Default::default() },
+                    }
+                }
+                2 => FromPage::Navigate { url: self.url(), post: None, replace: false, sandbox: Some(self.text()) },
+                3 => FromPage::History(match self.next() % 4 {
+                    0 => HistoryChange::Push { url: self.url(), entry: id },
+                    1 => HistoryChange::Replace { url: self.url(), entry: id },
+                    2 => HistoryChange::At(id),
+                    _ => HistoryChange::Go(self.of(&[0, -1, i32::MAX, i32::MIN])),
+                }),
+                4 => FromPage::OpenTab(self.url()),
+                5 => FromPage::Fetch {
+                    id,
+                    request: FetchRequest {
+                        url: self.url(),
+                        method: self.text(),
+                        body: None,
+                        headers: vec![(self.text(), self.text())],
+                        mode: self.text(),
+                        credentials: self.text(),
+                    },
+                },
+                6 => FromPage::LoadScript { node, url: self.url() },
+                7 => FromPage::LoadModule { url: self.url() },
+                8 => FromPage::LoadImage(self.url()),
+                9 => FromPage::LoadSheet(self.url()),
+                10 => FromPage::GetSheetSync(self.url()),
+                11 => FromPage::SetCookie(Url::parse("https://site.example/").unwrap(), self.text()),
+                12 => FromPage::GetCookie(Url::parse("https://site.example/").unwrap()),
+                13 => FromPage::Log(LogLevel::Log, self.text()),
+                14 => FromPage::Pong(self.next()),
+                15 => FromPage::ScrollTo { x: self.float(), y: self.float() },
+                16 => FromPage::Pointer(match self.next() % 4 {
+                    0 => PointerAsk::ScrollElement { node, x: self.float(), y: self.float(), revision: u64::MAX },
+                    1 => PointerAsk::WheelListeners(vec![node; 5000]),
+                    2 => PointerAsk::WheelDone { id, scroll: true },
+                    _ => PointerAsk::PressTaken,
+                }),
+                17 => FromPage::EvalResult(Ok(self.text())),
+                18 => FromPage::Copy(self.text()),
+                19 => FromPage::OpenSelect(node),
+                20 => FromPage::Storage { key: Some(self.text()), value: Some(self.text()) },
+                21 => FromPage::WsOpen { id, url: self.url(), protocols: vec![self.text()] },
+                22 => FromPage::WsSend { id, data: WsData::Text(self.text()) },
+                23 => FromPage::WsClose { id, code: Some(self.next() as u16), reason: self.text() },
+                24 => FromPage::Fullscreen(Some(node)),
+                25 => FromPage::MediaSink { player: id, cmd: SinkCmd::Open { node: node.0 as _ } },
+                26 => {
+                    let cmd = match self.next() % 8 {
+                        0 => SinkCmd::Close,
+                        1 => SinkCmd::Start { epoch: 0, time: self.num(), has_audio: true },
+                        2 => SinkCmd::Play,
+                        3 => SinkCmd::Pause,
+                        4 => SinkCmd::Stall(false),
+                        5 => SinkCmd::Rate(self.float() as _),
+                        6 => SinkCmd::Volume(self.float() as _),
+                        _ => SinkCmd::End(self.num()),
+                    };
+                    FromPage::MediaSink { player: id, cmd }
+                }
+                27 => {
+                    let (width, height) = self.of(&[(4, 2), (4, 3), (0, 2), (u32::MAX, u32::MAX), (1 << 16, 1 << 16)]);
+                    let frame = oxide_media::decode::VideoFrame { pts: self.num(), duration: self.num(), width, height, nv12: vec![9; 12] };
+                    FromPage::MediaVideo { player: id, epoch: 0, frame }
+                }
+                // As many samples as there are channels never add up here: no device opens.
+                28 => {
+                    let chunk = oxide_media::decode::AudioChunk { pts: self.num(), rate: 48_000, channels: 7, samples: vec![f32::NAN; 3] };
+                    FromPage::MediaAudio { player: id, epoch: 0, chunk }
+                }
+                29 => FromPage::MediaFetch { player: id, id, url: self.url(), start: self.next(), end: self.next() },
+                30 => {
+                    let (width, height) = self.of(&[(1, 1), (0, 1), (1 << 16, 1 << 16), (8193, 1), (u32::MAX, 1)]);
+                    FromPage::Canvas { node, width, height, pixels: vec![1; 4] }
+                }
+                _ => {
+                    let target = self.of(&[MessageTarget::Parent, MessageTarget::Top, MessageTarget::Child(node)]);
+                    FromPage::PostMessage { target, data: self.text(), target_origin: self.url() }
+                }
+            }
+        }
+    }
+
+    /// Thousands of messages with anything in them, as built and with bytes changed on the
+    /// way: the page may end for them, the browser takes no harm, and what it passes on to
+    /// the window is in order.
+    #[test]
+    fn a_broker_takes_any_message() {
+        let (rt, net) = runtime(oxide_net::HttpsMode::HttpsOnly);
+        let html = "data:text/html,<p>a<video></video><canvas></canvas><select><option>o</select><input>";
+        let url = Url::parse(html).unwrap();
+        let page = rt.block_on(crate::page::load_page_with(&net, url, None, None, Default::default(), Arc::new(|_| {}))).unwrap();
+        let site = Url::parse("https://site.example/").unwrap();
+        let page = Arc::new(Page { principal: Principal::of(&site), top: site, ..page });
+        let (mut updates, mut ended) = (0, 0);
+        for seed in 1..=24u64 {
+            let (tx, rx) = channel();
+            let host = spawn(
+                page.clone(),
+                TabId(1),
+                1,
+                tx,
+                Arc::new(|| {}),
+                net.clone(),
+                rt.handle().clone(),
+                &RendererMode::Thread,
+                None,
+                Default::default(),
+                None,
+                crate::storage::LocalStorage::open(None),
+                None,
+            )
+            .unwrap();
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            for i in 0..400 {
+                let mut msg = rng.message();
+                // Half of the pages also get messages with a few bits flipped.
+                if seed % 2 == 0 && i % 4 == 0 {
+                    let mut bytes = frame(&(0u64, msg)).unwrap();
+                    let at = 5 + rng.next() as usize % (bytes.len() - 5);
+                    bytes[at] ^= 1 << (rng.next() % 8);
+                    match read_sized::<(u64, FromPage)>(&mut &bytes[..], MAX_FROM_PAGE) {
+                        Ok(Some(((_, m), _))) => msg = m,
+                        _ => continue,
+                    }
+                    // A changed address could be a real one: not from a test.
+                    let text = format!("{msg:?}");
+                    if text.contains("http") || text.contains("ws:") {
+                        continue;
+                    }
+                }
+                host.documents.deliver(0, msg, None);
+            }
+            // The user stops the page: the broker is there to hear it, or has ended it.
+            host.stop();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("an end").0 {
+                    LoadEvent::Hung { .. } => break,
+                    LoadEvent::Crashed { reason, .. } => {
+                        assert!(reason.contains("invalid page"), "seed {seed}: {reason}");
+                        ended += 1;
+                        break;
+                    }
+                    LoadEvent::Navigate { url, .. } | LoadEvent::OpenTab { url, .. } => {
+                        assert!(["https", "http", "data", "about"].contains(&Url::parse(&url).unwrap().scheme()), "{url}");
+                    }
+                    LoadEvent::History { change: HistoryChange::Push { url, .. } | HistoryChange::Replace { url, .. }, .. } => {
+                        assert!(!url.contains('\n') && Url::parse(&url).is_ok(), "{url}");
+                    }
+                    LoadEvent::OpenSelect { node, .. } => assert!(node.index() < 20),
+                    LoadEvent::Updated { .. } => updates += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(updates > 0 && ended < 24, "{updates} updates, {ended} ended");
+    }
+
+    #[test]
+    fn state_names_only_nodes_there_are() {
+        let doc = oxide_html::parse("<p>a</p>");
+        let form = FormState::default();
+        let far = Some(NodeId(900));
+        let full = ElementState { fullscreen: far, ..Default::default() };
+        let mut modal = ElementState::default();
+        modal.modals[2] = far;
+        assert!(check_update(None, &doc, &full, &form).is_err() && check_update(None, &doc, &modal, &form).is_err());
+    }
+
+    /// A server that answers each request with what `answer` says for its first line and head.
+    fn server(answer: impl Fn(&str) -> String + Send + 'static) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { return };
+                let (mut head, mut buf) = (Vec::new(), [0; 2048]);
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => head.extend(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = s.write_all(answer(&String::from_utf8_lossy(&head)).as_bytes());
+            }
+        });
+        port
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{body}", body.len())
+    }
+
+    /// A page's own server can redirect its `fetch()` anywhere: what another origin
+    /// answers is still only for those that origin lets in.
+    #[test]
+    fn a_redirect_opens_no_other_origin() {
+        let (rt, net) = runtime(oxide_net::HttpsMode::Permissive);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heard = seen.clone();
+        let other = server(move |head| {
+            heard.lock().unwrap().push(head.to_ascii_lowercase());
+            match head {
+                h if h.contains(" /open") => reply("200 OK", "access-control-allow-origin: *\r\n", "shared"),
+                _ => reply("200 OK", "", "private"),
+            }
+        });
+        let own = server(move |head| {
+            let to = |path: &str| reply("302 Found", &format!("location: http://127.0.0.1:{other}{path}\r\n"), "");
+            match head.split(' ').nth(1).unwrap_or("") {
+                "/open" => to("/open"),
+                "/private" => to("/private"),
+                "/same" => reply("302 Found", "location: /end\r\n", ""),
+                "/loop" => reply("302 Found", "location: /loop\r\n", ""),
+                _ => reply("200 OK", "", "own"),
+            }
+        });
+        let page = Url::parse(&format!("http://127.0.0.1:{own}/")).unwrap();
+        let get = |path: &str, headers: Vec<(String, String)>| {
+            let url = page.join(path).unwrap().to_string();
+            let (mode, credentials) = ("cors".into(), "same-origin".into());
+            let req = FetchRequest { url, method: "GET".into(), body: None, headers, mode, credentials };
+            rt.block_on(js_fetch(&net, req, &page, &page)).map(|r| String::from_utf8(r.body).unwrap())
+        };
+        assert_eq!(get("/same", Vec::new()).as_deref(), Ok("own"));
+        assert_eq!(get("/open", Vec::new()).as_deref(), Ok("shared"));
+        let e = get("/private", Vec::new()).unwrap_err();
+        assert!(e.contains("CORS"), "{e}");
+        assert!(get("/loop", Vec::new()).unwrap_err().contains("redirects"));
+        assert!(seen.lock().unwrap().iter().all(|h| h.contains(&format!("origin: http://127.0.0.1:{own}"))));
+        // Headers that need asking first don't follow a redirect unasked.
+        seen.lock().unwrap().clear();
+        assert!(get("/private", vec![("x-secret".into(), "1".into())]).is_err());
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() == 1 && seen[0].starts_with("options") && !seen[0].contains("x-secret: 1"), "{seen:?}");
     }
 }

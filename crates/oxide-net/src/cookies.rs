@@ -48,10 +48,17 @@ pub struct CookieJar {
     store: Option<rusqlite::Connection>,
 }
 
+/// Longest a cookie is kept, whatever it says (RFC 6265bis §5.5).
+const MAX_AGE: Duration = Duration::from_secs(400 * 24 * 3600);
+/// Largest cookie (name and value).
+const MAX_COOKIE: usize = 4096;
+/// Most cookies of a domain in a partition: the oldest go first.
+const MAX_PER_DOMAIN: usize = 180;
+
 /// An `Instant` for a wall-clock time (Unix ms); past times map to now (expired).
 fn instant_from_unix_ms(ms: i64) -> Instant {
     let now_ms = crate::cache::unix_ms(std::time::SystemTime::now());
-    Instant::now() + Duration::from_millis((ms - now_ms).max(0) as u64)
+    Instant::now() + Duration::from_millis(ms.saturating_sub(now_ms).max(0) as u64).min(MAX_AGE)
 }
 
 /// The site of a URL: its registrable domain (eTLD+1) per the public-suffix list, so
@@ -121,6 +128,10 @@ impl CookieJar {
     /// Stores a `Set-Cookie` header received for `url` while browsing `top_level`.
     pub fn set_from_header(&mut self, url: &Url, top_level: &Url, header: &str) {
         let Ok(c) = Cookie::parse(header.to_string()) else { return };
+        let long = |s: Option<&str>| s.is_some_and(|s| s.len() > 1024);
+        if c.name().len() + c.value().len() > MAX_COOKIE || long(c.path()) || long(c.domain()) {
+            return;
+        }
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         let (domain, host_only) = match c.domain() {
             Some(d) => {
@@ -149,7 +160,7 @@ impl CookieJar {
         let expires = match (c.max_age(), c.expires_datetime()) {
             (Some(age), _) => {
                 let secs = age.whole_seconds();
-                Some(if secs <= 0 { Instant::now() } else { Instant::now() + Duration::from_secs(secs as u64) })
+                Some(Instant::now() + Duration::from_secs(secs.max(0) as u64).min(MAX_AGE))
             }
             (None, Some(at)) => {
                 let ms = at.unix_timestamp_nanos() / 1_000_000;
@@ -174,6 +185,12 @@ impl CookieJar {
         let live = stored.expires.is_none_or(|e| e > Instant::now());
         self.persist(&stored, live);
         if live {
+            let same = |o: &StoredCookie| o.domain == stored.domain && o.partition == stored.partition;
+            while self.cookies.iter().filter(|o| same(o)).count() >= MAX_PER_DOMAIN {
+                let Some(i) = self.cookies.iter().position(same) else { break };
+                let old = self.cookies.remove(i);
+                self.persist(&old, false);
+            }
             self.cookies.push(stored);
         }
     }
@@ -470,6 +487,24 @@ mod tests {
         assert_eq!(rows, 1);
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cookies_have_limits() {
+        let url = Url::parse("https://a.test/").unwrap();
+        let mut jar = CookieJar::default();
+        for age in ["Max-Age=9223372036854775807", "Expires=Fri, 31 Dec 9999 23:59:59 GMT"] {
+            jar.set_from_header(&url, &url, &format!("a=1; {age}"));
+            assert!(jar.cookies[0].expires.unwrap() <= Instant::now() + MAX_AGE, "{age}");
+        }
+        jar.set_from_header(&url, &url, "a=1; Max-Age=-9223372036854775808");
+        assert!(jar.cookies.is_empty());
+        jar.set_from_header(&url, &url, &format!("big={}", "x".repeat(5000)));
+        for i in 0..500 {
+            jar.set_from_header(&url, &url, &format!("c{i}=1"));
+        }
+        assert_eq!(jar.cookies.len(), MAX_PER_DOMAIN);
+        assert_eq!(jar.cookies.last().unwrap().name, "c499");
     }
 
     #[test]

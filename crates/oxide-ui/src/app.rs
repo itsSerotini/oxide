@@ -84,7 +84,7 @@ struct WindowState {
     copy_request: Option<(TabId, Instant)>,
     /// When the user last pressed a mouse button or key in a page: pages may only go
     /// fullscreen right after.
-    page_input_at: Option<Instant>,
+    page_input_at: Option<(TabId, Instant)>,
     /// The tab whose element is shown fullscreen (the window is in zen mode for it).
     page_fullscreen: Option<TabId>,
     /// The pointer position last sent to a page.
@@ -240,7 +240,10 @@ impl ApplicationHandler<Wake> for App {
             };
             // New tabs only as the user acts: no page opens them by itself.
             if let LoadEvent::OpenTab { tab, nav, url } = &ev {
-                let gesture = w.page_input_at.take_if(|at| at.elapsed() < Duration::from_secs(5)).is_some();
+                let gesture = {
+                    let frames = &w.shell.frames;
+                    w.page_input_at.take_if(|(t, at)| at.elapsed() < Duration::from_secs(5) && frames.within(*t, *tab)).is_some()
+                };
                 if gesture && w.shell.page_of(*tab).is_some_and(|(n, _)| n == *nav) {
                     w.shell.browser.open_tab(url);
                     changed = true;
@@ -258,7 +261,7 @@ impl ApplicationHandler<Wake> for App {
             // interacted with it; otherwise (and for frames) the page hears it was refused.
             if let LoadEvent::Fullscreen { tab, nav, on } = ev {
                 let current = w.shell.browser.active_tab().is_some_and(|t| t.id == tab && t.nav == nav);
-                let gesture = w.page_input_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+                let gesture = w.page_input_at.is_some_and(|(t, at)| at.elapsed() < Duration::from_secs(5) && w.shell.frames.within(t, tab));
                 if on && current && gesture {
                     w.page_fullscreen = Some(tab);
                     if !w.shell.zen {
@@ -276,8 +279,10 @@ impl ApplicationHandler<Wake> for App {
                 continue;
             }
             // A copy or cut in the page: onto the clipboard if the user just asked for one.
-            if let LoadEvent::Copy { tab, text, .. } = ev {
-                if w.copy_request.is_some_and(|(t, at)| t == tab && at.elapsed() < Duration::from_secs(2)) {
+            if let LoadEvent::Copy { tab, nav, text } = ev {
+                if w.shell.page_of(tab).is_some_and(|(n, _)| n == nav)
+                    && w.copy_request.is_some_and(|(t, at)| t == tab && at.elapsed() < Duration::from_secs(2))
+                {
                     w.copy_request = None;
                     set_clipboard(&text);
                 }
@@ -530,6 +535,16 @@ impl WindowState {
         let frames = &self.shell.frames;
         self.loader.retain(|t| live.contains(&t) || frames.get(t).is_some());
         self.shell.scrolling.retain(|t| live.contains(&t) || frames.get(t).is_some());
+        // Frames come and go as long as their page is open.
+        let s = &mut self.shell;
+        let gone = |t: &TabId| oxide_core::frames::is_frame(*t) && s.frames.get(*t).is_none();
+        s.layouts.retain(|t, _| !gone(t));
+        s.page_scroll.retain(|t, _| !gone(t));
+        s.page_height.retain(|t, _| !gone(t));
+        s.frame_rects.retain(|t, _| !gone(t));
+        s.selections.retain(|t, _| !gone(t));
+        s.views.retain(|t, _| !gone(t));
+        s.drawn.retain(|t, _| !gone(t));
 
         for (tab, entry) in self.shell.browser.take_traversals() {
             self.loader.send(tab, oxide_core::script::HostMsg::Traverse(entry));
@@ -647,7 +662,7 @@ impl WindowState {
                     if button == 0 {
                         pressed_page = Some(tab);
                     }
-                    self.page_input_at = Some(Instant::now());
+                    self.page_input_at = Some((tab, Instant::now()));
                     self.loader.send(tab, HostMsg::PointerDown(n, button));
                 }
                 PageEvent::Up(n, button) => {
@@ -681,7 +696,7 @@ impl WindowState {
             return false;
         }
         if down {
-            self.page_input_at = Some(Instant::now());
+            self.page_input_at = Some((tab, Instant::now()));
         }
         let key = oxide_core::script::KeyInput {
             key: match (&event.logical_key, event.text.as_deref()) {

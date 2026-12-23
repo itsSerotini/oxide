@@ -8,6 +8,7 @@
 pub mod devtools;
 pub mod fonts;
 pub mod frames;
+mod guard;
 pub mod image;
 pub mod ipc;
 pub mod loader;
@@ -84,6 +85,8 @@ pub struct Place {
 
 /// Entries a tab keeps; the oldest go first.
 const MAX_HISTORY: usize = 100;
+/// Visited pages the browser keeps at hand; the oldest go first.
+const MAX_VISITED: usize = 50_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TabId(pub u64);
@@ -533,9 +536,15 @@ impl Browser {
         }
     }
 
-    fn visited(&mut self, h: HistoryEntry) {
+    fn visited(&mut self, mut h: HistoryEntry) {
+        // Pages choose both: what is kept for good has limits.
+        if h.url.len() > 8192 {
+            return;
+        }
+        h.title = h.title.chars().take(1024).collect();
         self.history.retain(|x| x.url != h.url);
         self.history.insert(0, h.clone());
+        self.history.truncate(MAX_VISITED);
         self.changes.push(session::ProfileChange::Visit(h));
     }
 

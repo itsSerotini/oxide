@@ -127,7 +127,7 @@ impl AudioOut {
     pub fn position(&self) -> Option<Micros> {
         let base = self.shared.q.lock().unwrap_or_else(|e| e.into_inner()).base_pts?;
         let played = self.shared.played.load(Ordering::Relaxed);
-        Some(base + (played as i128 * 1_000_000 / self.rate as i128) as Micros)
+        Some(base.saturating_add((played as i128 * 1_000_000 / self.rate as i128) as Micros))
     }
 
     /// Seconds of audio queued but not yet written to the device.
@@ -266,7 +266,8 @@ mod wasapi {
                                 let out = std::slice::from_raw_parts_mut(p as *mut f32, n * ch);
                                 let vol = f32::from_bits(s.volume.load(Ordering::Relaxed));
                                 for (o, v) in out.iter_mut().zip(q.samples.drain(..n * ch)) {
-                                    *o = v * vol;
+                                    // The samples come from a page.
+                                    *o = if v.is_finite() { (v * vol).clamp(-1.0, 1.0) } else { 0.0 };
                                 }
                                 let _ = d.render.ReleaseBuffer(n as u32, 0);
                                 if q.base_pts.is_none() {

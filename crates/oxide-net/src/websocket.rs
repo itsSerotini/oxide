@@ -81,8 +81,9 @@ pub enum Incoming {
 impl Connection {
     /// Runs the connection until it closes: messages from `out` are sent, messages
     /// received go to `on_in`, which is told last how it ended. If `out` closes (the
-    /// page went away), the connection closes with 1001 "going away".
-    pub async fn pump(self, mut out: tokio::sync::mpsc::UnboundedReceiver<Outgoing>, mut on_in: impl FnMut(Incoming)) {
+    /// page went away), the connection closes with 1001 "going away". What comes with a
+    /// message (`T`) is dropped once it is sent.
+    pub async fn pump<T>(self, mut out: tokio::sync::mpsc::UnboundedReceiver<(Outgoing, T)>, mut on_in: impl FnMut(Incoming)) {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
         use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -95,6 +96,7 @@ impl Connection {
             let deadline = closing.map(|t| t + Duration::from_secs(5));
             tokio::select! {
                 cmd = out.recv(), if closing.is_none() => {
+                    let (cmd, _held) = cmd.map_or((None, None), |(c, t)| (Some(c), Some(t)));
                     let sent = match cmd {
                         Some(Outgoing::Text(t)) => socket.send(Message::Text(t.into())).await,
                         Some(Outgoing::Binary(b)) => socket.send(Message::Binary(b.into())).await,

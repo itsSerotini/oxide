@@ -42,6 +42,9 @@ pub const MAX_DEPTH: u8 = 4;
 /// Frames per document at most.
 pub const MAX_FRAMES_PER_PAGE: usize = 16;
 
+/// Frames per tab at most, whichever documents they are in.
+const MAX_FRAMES_PER_TAB: usize = 128;
+
 /// Whether `id` names a frame rather than a tab.
 pub fn is_frame(id: TabId) -> bool {
     id.0 >= FRAME_ID_BASE
@@ -136,6 +139,18 @@ impl FrameTree {
         self.frames.get(&id).map_or(0, |f| f.depth)
     }
 
+    /// Whether `frame` is `of` or a frame inside it, however deep.
+    pub fn within(&self, frame: TabId, of: TabId) -> bool {
+        let mut at = Some(frame);
+        while let Some(id) = at {
+            if id == of {
+                return true;
+            }
+            at = self.frames.get(&id).map(|f| f.parent);
+        }
+        false
+    }
+
     fn root_of(&self, id: TabId) -> TabId {
         self.frames.get(&id).map_or(id, |f| f.root)
     }
@@ -200,6 +215,9 @@ impl FrameTree {
                     }
                 }
                 None => {
+                    if self.frames.values().filter(|f| f.root == root).count() >= MAX_FRAMES_PER_TAB {
+                        break;
+                    }
                     self.next_id += 1;
                     self.next_nav += 1;
                     let id = TabId(FRAME_ID_BASE + self.next_id);

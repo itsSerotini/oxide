@@ -17,10 +17,13 @@ use oxide_media::decode::{AudioChunk, VideoFrame};
 use oxide_media::engine::SinkCmd;
 use parking_lot::Mutex;
 
+use crate::guard::Rate;
 use crate::image::{DecodedImage, new_image_id};
 
 /// Pictures waiting to be shown, per element (the decoder runs ~1 s ahead).
 const MAX_QUEUED_FRAMES: usize = 90;
+/// Bytes of pictures queued at most, for all of a page's players.
+const MAX_QUEUED_BYTES: usize = 1536 << 20;
 /// Largest picture accepted from a renderer.
 const MAX_SIDE: u32 = 4096;
 /// How often the renderer hears the clock while it runs.
@@ -49,7 +52,7 @@ impl Clock {
     fn now(&self, at: Instant) -> Micros {
         let mut t = self.base;
         if self.running() {
-            t += (at.saturating_duration_since(self.since).as_secs_f64() * self.rate * 1e6) as Micros;
+            t = t.saturating_add((at.saturating_duration_since(self.since).as_secs_f64() * self.rate * 1e6) as Micros);
         }
         match self.end {
             Some(e) => t.min(e.max(self.base)),
@@ -83,6 +86,8 @@ struct Sink {
 #[derive(Default)]
 pub struct MediaHub {
     sinks: Mutex<HashMap<u32, Sink>>,
+    /// Sound streams opened lately.
+    opened: Mutex<Option<Rate>>,
 }
 
 impl std::fmt::Debug for MediaHub {
@@ -99,7 +104,9 @@ impl MediaHub {
         let mut sinks = self.sinks.lock();
         if let SinkCmd::Open { node } = cmd {
             let node = NodeId(u32::try_from(node).unwrap_or(u32::MAX));
-            if is_media(node) && sinks.len() < 64 {
+            if is_media(node) && (sinks.len() < 64 || sinks.contains_key(&player)) {
+                // An element shows one player's pictures: the newest's.
+                sinks.retain(|_, s| s.node != node);
                 sinks.insert(
                     player,
                     Sink {
@@ -161,6 +168,7 @@ impl MediaHub {
                 s.clock.rate = r;
             }
             SinkCmd::Rate(_) => {}
+            SinkCmd::Volume(v) if v.is_nan() => {}
             SinkCmd::Volume(v) => {
                 s.volume = v.clamp(0.0, 1.0);
                 if let Some(a) = &s.audio {
@@ -200,6 +208,13 @@ impl MediaHub {
         while s.frames.len() > MAX_QUEUED_FRAMES {
             s.frames.pop_front();
         }
+        let all = |sinks: &HashMap<u32, Sink>| sinks.values().flat_map(|s| &s.frames).map(|f| f.nv12.len()).sum::<usize>();
+        while all(&sinks) > MAX_QUEUED_BYTES {
+            // The newest of this player's go: a page that plays what it shows never gets here.
+            if sinks.get_mut(&player).and_then(|s| s.frames.pop_back()).is_none() {
+                break;
+            }
+        }
         changed
     }
 
@@ -220,8 +235,20 @@ impl MediaHub {
         }
         let format = (chunk.rate, chunk.channels);
         if s.audio.as_ref().is_none_or(|a| a.format() != format || a.failed()) {
-            s.audio = None;
-            match oxide_media::audio::AudioOut::new(chunk.rate, chunk.channels) {
+            let old = s.audio.take();
+            // Opening one can take a while: the window mustn't wait for the lock, nor a page
+            // open them without end.
+            drop(sinks);
+            drop(old);
+            let now = Instant::now();
+            let opened = if self.opened.lock().get_or_insert_with(|| Rate::new(32, Duration::from_secs(10))).allow(now) {
+                oxide_media::audio::AudioOut::new(chunk.rate, chunk.channels)
+            } else {
+                Err("too many streams".into())
+            };
+            sinks = self.sinks.lock();
+            let Some(s) = sinks.get_mut(&player).filter(|s| s.epoch == epoch) else { return };
+            match opened {
                 Ok(a) => {
                     tracing::info!(player, rate = chunk.rate, channels = chunk.channels, "sound stream opened");
                     a.set_volume(s.volume);
@@ -235,7 +262,7 @@ impl MediaHub {
                 }
             }
         }
-        if let Some(a) = &s.audio {
+        if let Some(a) = sinks.get(&player).and_then(|s| s.audio.as_ref()) {
             a.push(chunk.pts, &chunk.samples);
         }
     }

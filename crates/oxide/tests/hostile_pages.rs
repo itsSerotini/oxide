@@ -234,6 +234,34 @@ fn sizes_and_counts_that_explode() {
     ]);
 }
 
+/// Pages that send more than anyone could take, or run out of memory.
+#[test]
+fn floods() {
+    let run = |s: &str| format!("<title>x</title><p>x</p><script>{s}; document.title = 'done'</script>");
+    let done = Some("done");
+    survive(&[
+        ("history", run("for (let i = 0; i < 20000; i++) history.pushState(null, '', '#' + i)"), done),
+        ("console", run("for (let i = 0; i < 300; i++) console.log('x'.repeat(1e6))"), done),
+        ("messages", run("for (let i = 0; i < 200; i++) parent.postMessage('x'.repeat(1e7), '*')"), done),
+        ("requests", run("for (let i = 0; i < 20000; i++) fetch('data:,' + i)"), done),
+        (
+            "cookies and storage",
+            run(
+                "for (let i = 0; i < 2000; i++) { try { document.cookie = i + '=1; Max-Age=9223372036854775807'; localStorage[i] = i } catch {} }",
+            ),
+            done,
+        ),
+        ("documents", run("for (let i = 0; i < 200; i++) document.body.append(document.createElement('iframe'))"), done),
+        ("memory in arrays", run("const all = []; for (;;) all.push(new Array(1e6).fill(1.5))"), done),
+        (
+            "memory in strings",
+            run("let s = 'abc'; const all = []; for (;;) { s = s + s.slice(0, 1e6) + all.length; all.push([...s.slice(0, 1e6)]) }"),
+            done,
+        ),
+        ("memory in buffers", run("const all = []; try { for (;;) all.push(new Uint8Array(1e8).fill(1)) } catch {}"), done),
+    ]);
+}
+
 /// As deep as elements are shown, in the layouts that take most of the stack.
 #[test]
 fn deepest_layouts() {

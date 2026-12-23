@@ -62,6 +62,8 @@ pub struct Request {
     pub browser_headers: Vec<(String, String)>,
     /// Send and store cookies (false for cross-origin script requests).
     pub credentials: bool,
+    /// Follow redirects (else the response is the redirect itself).
+    pub follow: bool,
 }
 
 impl Request {
@@ -75,6 +77,7 @@ impl Request {
             headers: Vec::new(),
             browser_headers: Vec::new(),
             credentials: true,
+            follow: true,
         }
     }
 
@@ -88,6 +91,7 @@ impl Request {
             headers: Vec::new(),
             browser_headers: Vec::new(),
             credentials: true,
+            follow: true,
         }
     }
 
@@ -469,7 +473,8 @@ impl NetClient {
                 }
             }
 
-            if parts.status.is_redirection() && parts.status != StatusCode::NOT_MODIFIED {
+            let redirect = parts.status.is_redirection() && parts.status != StatusCode::NOT_MODIFIED;
+            if redirect && req.follow {
                 let loc = parts.headers.get(header::LOCATION).and_then(|v| v.to_str().ok());
                 if let Some(loc) = loc {
                     redirects += 1;
@@ -550,7 +555,7 @@ impl NetClient {
                 parts.headers.remove(header::CONTENT_ENCODING);
                 parts.headers.remove(header::CONTENT_LENGTH);
             }
-            if method == Method::GET && !is_range {
+            if method == Method::GET && !is_range && !redirect {
                 self.inner.cache.lock().store_for(&key, parts.status.as_u16(), &parts.headers, &body, &outgoing);
             }
             tracing::debug!(

@@ -385,17 +385,29 @@ pub enum FromPage {
 
 /// Frames larger than this are refused (a corrupt or hostile length prefix).
 const MAX_FRAME: u32 = 512 * 1024 * 1024;
+/// The same for what a renderer sends. The largest thing it has to is a canvas's pixels.
+pub(crate) const MAX_FROM_PAGE: u32 = 128 * 1024 * 1024;
+
+/// `msg` with its length in front.
+pub(crate) fn frame<T: Serialize>(msg: &T) -> std::io::Result<Vec<u8>> {
+    let mut bytes = postcard::to_extend(msg, vec![0; 4]).map_err(std::io::Error::other)?;
+    let len = u32::try_from(bytes.len() - 4).map_err(|_| std::io::Error::other("frame too large"))?;
+    bytes[..4].copy_from_slice(&len.to_le_bytes());
+    Ok(bytes)
+}
 
 pub fn write_frame<T: Serialize>(w: &mut impl Write, msg: &T) -> std::io::Result<()> {
-    let bytes = postcard::to_stdvec(msg).map_err(std::io::Error::other)?;
-    let len = u32::try_from(bytes.len()).map_err(|_| std::io::Error::other("frame too large"))?;
-    w.write_all(&len.to_le_bytes())?;
-    w.write_all(&bytes)?;
+    w.write_all(&frame(msg)?)?;
     w.flush()
 }
 
 /// Reads one frame; `Ok(None)` at a clean end of stream.
 pub fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut impl Read) -> std::io::Result<Option<T>> {
+    Ok(read_sized(r, MAX_FRAME)?.map(|(msg, _)| msg))
+}
+
+/// [`read_frame`], at most `most` bytes; also says how many there were.
+pub(crate) fn read_sized<T: for<'de> Deserialize<'de>>(r: &mut impl Read, most: u32) -> std::io::Result<Option<(T, usize)>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len) {
         Ok(()) => {}
@@ -403,7 +415,7 @@ pub fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut impl Read) -> std::io::R
         Err(e) => return Err(e),
     }
     let len = u32::from_le_bytes(len);
-    if len > MAX_FRAME {
+    if len > most {
         return Err(std::io::Error::other(format!("frame of {len} bytes refused")));
     }
     // Grow with the data actually sent, so a large length prefix alone allocates nothing.
@@ -412,7 +424,7 @@ pub fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut impl Read) -> std::io::R
     if buf.len() != len as usize {
         return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated frame"));
     }
-    decode(&buf).map(Some)
+    decode(&buf).map(|msg| Some((msg, buf.len())))
 }
 
 /// Decodes one frame body; the whole body must be one message.

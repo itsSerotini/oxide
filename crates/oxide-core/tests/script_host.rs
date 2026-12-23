@@ -689,7 +689,7 @@ fn local_storage_is_shared_by_an_origins_pages_and_announced() {
         let mut seen: std::collections::HashMap<u64, String> = Default::default();
         while !want.iter().all(|(t, w)| seen.get(t).map(String::as_str) == Some(*w)) {
             assert!(Instant::now() < deadline, "timed out: {seen:?}");
-            if let Ok(LoadEvent::Updated { tab, page, .. }) = rx.recv_timeout(Duration::from_millis(50)) {
+            if let Ok((LoadEvent::Updated { tab, page, .. }, _)) = rx.recv_timeout(Duration::from_millis(50)) {
                 seen.insert(tab.0, page.title.clone().unwrap_or_default());
             }
         }
@@ -766,7 +766,7 @@ fn websockets_run_through_the_broker() {
         assert!(Instant::now() < deadline, "timed out");
         match rx.recv_timeout(Duration::from_millis(50)) {
             // close() without a code: the echoed close frame has none either (1005).
-            Ok(LoadEvent::Updated { page, .. }) if page.title.as_deref() == Some("ping|0,200,255 closed 1005") => break,
+            Ok((LoadEvent::Updated { page, .. }, _)) if page.title.as_deref() == Some("ping|0,200,255 closed 1005") => break,
             _ => {}
         }
     }

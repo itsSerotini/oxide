@@ -148,7 +148,7 @@ async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, page: &Url, 
                     let source = if module {
                         crate::script::fetch_module(&net, &u, &page, &top).await
                     } else {
-                        fetch_script_text(&net, u, &top).await
+                        fetch_script_text(&net, u, &page, &top).await
                     };
                     (i, PageScript { node, name, source, module, external: true })
                 });
@@ -163,8 +163,9 @@ async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, page: &Url, 
     out.into_iter().flatten().collect()
 }
 
-/// Fetches one script as text (used for parser and dynamically inserted scripts).
-pub async fn fetch_script_text(net: &NetClient, url: Url, top: &Url) -> Result<String, String> {
+/// Fetches one script as text (used for parser and dynamically inserted scripts) for a
+/// document whose origin `page` names.
+pub async fn fetch_script_text(net: &NetClient, url: Url, page: &Url, top: &Url) -> Result<String, String> {
     if url.scheme() == "data" {
         return crate::image::data_url(url.as_str())
             .map(|(b, _)| String::from_utf8_lossy(&b).into_owned())
@@ -172,7 +173,13 @@ pub async fn fetch_script_text(net: &NetClient, url: Url, top: &Url) -> Result<S
     }
     let req = Request::subresource(url, Destination::Script, top);
     match net.fetch(req, &|_, _| {}).await {
-        Ok(r) if r.status.is_success() => Ok(oxide_net::charset::decode(&r.body, r.content_type(), false).0),
+        Ok(r) if r.status.is_success() => match crate::guard::may_run(&r, page)? {
+            true => Ok(oxide_net::charset::decode(&r.body, r.content_type(), false).0),
+            false => {
+                tracing::debug!(url = %r.url, "not a script");
+                Ok(String::new())
+            }
+        },
         Ok(r) => Err(format!("HTTP {}", r.status)),
         Err(e) => Err(e.to_string()),
     }

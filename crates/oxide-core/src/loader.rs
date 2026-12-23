@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::TabId;
 use crate::devtools::{ConsoleSource, SharedLog, TabLog};
+use crate::guard::Queued;
 use crate::page::{FrameLoad, Page, PageError};
 use crate::script::{HostMsg, ScriptHandle};
 use crate::watchdog::WatchdogConfig;
@@ -135,7 +136,7 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 struct Unfinished {
     tab: TabId,
     nav: u64,
-    tx: Sender<LoadEvent>,
+    tx: Sender<Queued>,
     wake: Waker,
 }
 
@@ -143,7 +144,7 @@ impl Drop for Unfinished {
     fn drop(&mut self) {
         if std::thread::panicking() {
             let result = Err(PageError::Crashed("Oxide couldn't process this page. Reload to try again.".into()));
-            let _ = self.tx.send(LoadEvent::Done { tab: self.tab, nav: self.nav, result });
+            let _ = self.tx.send((LoadEvent::Done { tab: self.tab, nav: self.nav, result }, None));
             (self.wake)();
         }
     }
@@ -152,8 +153,8 @@ impl Drop for Unfinished {
 pub struct Loader {
     rt: Runtime,
     net: NetClient,
-    tx: Sender<LoadEvent>,
-    rx: Receiver<LoadEvent>,
+    tx: Sender<Queued>,
+    rx: Receiver<Queued>,
     wake: Waker,
     tasks: HashMap<TabId, AbortHandle>,
     /// One renderer (thread or process) per loaded tab.
@@ -325,7 +326,7 @@ impl Loader {
             // Throttle to ~2% steps so a fast download doesn't flood the UI thread.
             let step = (p * 50.0) as u32;
             if last.swap(step, std::sync::atomic::Ordering::Relaxed) != step {
-                let _ = progress_tx.send(LoadEvent::Progress { tab, nav, progress: p });
+                let _ = progress_tx.send((LoadEvent::Progress { tab, nav, progress: p }, None));
                 progress_wake();
             }
         });
@@ -334,7 +335,7 @@ impl Loader {
             let unfinished = Unfinished { tab, nav, tx: tx.clone(), wake: wake.clone() };
             let result = crate::page::load_page_with(&net, url, post, frame, media, progress).await.map(Arc::new);
             let page = result.as_ref().ok().cloned();
-            let _ = tx.send(LoadEvent::Done { tab, nav, result });
+            let _ = tx.send((LoadEvent::Done { tab, nav, result }, None));
             drop(unfinished);
             wake();
             // Images stream in after the page is shown; repaint at most every 50 ms.
@@ -346,14 +347,14 @@ impl Loader {
                         && l.elapsed() >= std::time::Duration::from_millis(50)
                     {
                         *l = std::time::Instant::now();
-                        let _ = itx.send(LoadEvent::ImagesUpdated { tab, nav });
+                        let _ = itx.send((LoadEvent::ImagesUpdated { tab, nav }, None));
                         iwake();
                     }
                 };
                 // Fonts and images stream in together; each arrival relays the page out.
                 let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
                 tokio::join!(crate::fonts::load_fonts(&net, page.clone(), notify.clone()), crate::image::load_images(&net, page, notify));
-                let _ = tx.send(LoadEvent::ImagesUpdated { tab, nav });
+                let _ = tx.send((LoadEvent::ImagesUpdated { tab, nav }, None));
                 wake();
             }
         });
@@ -383,7 +384,7 @@ impl Loader {
     /// The window couldn't show a page (its layout or painting panicked): its tab gets the
     /// crash page, like one whose process died.
     pub fn crash(&self, tab: TabId, nav: u64, reason: &str) {
-        let _ = self.tx.send(LoadEvent::Crashed { tab, nav, reason: reason.to_string() });
+        let _ = self.tx.send((LoadEvent::Crashed { tab, nav, reason: reason.to_string() }, None));
         (self.wake)();
     }
 
@@ -399,7 +400,7 @@ impl Loader {
     /// script thread.
     pub fn drain(&mut self) -> Vec<LoadEvent> {
         // Tasks stay registered after `Done`: they keep loading images until replaced.
-        let events: Vec<LoadEvent> = self.rx.try_iter().collect();
+        let events: Vec<LoadEvent> = self.rx.try_iter().map(|(e, _)| e).collect();
         for e in &events {
             // A hung renderer is stopped right away: dropping its handle kills the process.
             if let LoadEvent::Hung { tab, nav, .. } = e
