@@ -14,6 +14,7 @@ use crate::decode::{AudioChunk, AudioDecoder, VideoDecoder, VideoFrame};
 use crate::mime::{Caps, ContentType};
 use crate::mp4::{CodecConfig, Micros, Parsed, Sample, SegmentParser, Track, TrackKind};
 use crate::progressive::{Progressive, Step};
+use crate::{Container, webm};
 
 pub type PlayerId = u32;
 
@@ -48,6 +49,11 @@ pub enum Command {
     },
     AddSourceBuffer {
         ms: u32,
+        sb: u32,
+        mime: String,
+    },
+    /// `SourceBuffer.changeType`: what is appended next is of this type.
+    ChangeType {
         sb: u32,
         mime: String,
     },
@@ -164,6 +170,11 @@ pub enum Event {
     LoadedMeta {
         player: PlayerId,
         info: InitInfo,
+    },
+    /// A file that didn't say how long it is ended at this time.
+    Duration {
+        player: PlayerId,
+        duration: f64,
     },
     /// A progressive media URL couldn't be loaded or isn't a supported format
     /// (`MEDIA_ERR_SRC_NOT_SUPPORTED`).
@@ -299,9 +310,39 @@ struct Source {
     sbs: Vec<u32>,
 }
 
+/// The parser of a source buffer's container.
+enum Demuxer {
+    Mp4(SegmentParser),
+    WebM(Box<webm::Parser>),
+}
+
+impl Demuxer {
+    fn of(mime: &str) -> Self {
+        match ContentType::parse(mime).and_then(|t| t.container()) {
+            Some(Container::WebM) => Demuxer::WebM(Box::default()),
+            _ => Demuxer::Mp4(SegmentParser::new()),
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> Result<Vec<Parsed>, String> {
+        match self {
+            Demuxer::Mp4(p) => p.push(data),
+            Demuxer::WebM(p) => p.push(data),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Demuxer::Mp4(p) => p.reset(),
+            Demuxer::WebM(p) => p.reset(),
+        }
+    }
+}
+
 struct Buffer {
     ms: u32,
-    parser: SegmentParser,
+    parser: Demuxer,
     offset: Micros,
     window: (Micros, Micros),
     /// Init segments seen (the config id the next samples get).
@@ -340,10 +381,17 @@ impl Engine {
                 src.sbs.push(sb);
                 self.buffers.insert(
                     sb,
-                    Buffer { ms, parser: SegmentParser::new(), offset: 0, window: (0, Micros::MAX), generation: 0, failed: false },
+                    Buffer { ms, parser: Demuxer::of(&mime), offset: 0, window: (0, Micros::MAX), generation: 0, failed: false },
                 );
                 if let Some(p) = src.player.and_then(|p| self.players.get(&p)) {
                     p.shared.lock().waiting_init.push(sb);
+                }
+            }
+            Command::ChangeType { sb, mime } => {
+                if let Some(b) = self.buffers.get_mut(&sb)
+                    && crate::mime::is_type_supported(&mime, &self.caps)
+                {
+                    b.parser = Demuxer::of(&mime);
                 }
             }
             Command::RemoveSourceBuffer { sb } => {
@@ -404,6 +452,7 @@ impl Engine {
             }
             Command::SetDuration { .. } => {}
             Command::EndOfStream { ms } => {
+                self.release_held(ms);
                 if let Some(p) = self.player_of(ms) {
                     p.shared.lock().eos = true;
                     p.shared.cv.notify_all();
@@ -510,6 +559,9 @@ impl Engine {
         if let Some(info) = step.meta {
             self.out.event(Event::LoadedMeta { player, info });
         }
+        if let Some(duration) = step.duration {
+            self.out.event(Event::Duration { player, duration });
+        }
         if let Some(msg) = step.unsupported {
             self.out.event(Event::Unsupported { player, message: msg });
             return;
@@ -529,8 +581,7 @@ impl Engine {
             self.out.event(Event::Appended { sb, buffered: Vec::new(), init: None, error: Some("no such source buffer".into()) });
             return;
         };
-        let parsed =
-            if b.failed { Err("the source buffer failed earlier".to_string()) } else { b.parser.push(data).map_err(|e| e.to_string()) };
+        let parsed = if b.failed { Err("the source buffer failed earlier".to_string()) } else { b.parser.push(data) };
         let (ms, offset, window) = (b.ms, b.offset, b.window);
         let parsed = match parsed {
             Ok(p) => p,
@@ -631,6 +682,22 @@ impl Engine {
         }
         self.out.event(Event::Appended { sb, buffered: ranges_secs(&buffered), init, error: None });
         self.refresh_source(ms);
+    }
+
+    /// A WebM frame lasts until the next: at the end of the stream the last ones come out.
+    fn release_held(&mut self, ms: u32) {
+        let Some(shared) = self.player_of(ms).map(|p| p.shared.clone()) else { return };
+        for (&sb, b) in self.buffers.iter_mut().filter(|(_, b)| b.ms == ms && !b.failed) {
+            let Demuxer::WebM(p) = &mut b.parser else { continue };
+            for mut s in p.finish() {
+                s.config = b.generation;
+                let mut st = shared.lock();
+                let slot = st.slots.iter_mut().find(|x| x.sb == sb && x.configs.last().is_some_and(|t| t.id == s.track));
+                if let Some(slot) = slot {
+                    slot.buf.append(vec![s], b.offset, b.window);
+                }
+            }
+        }
     }
 
     fn set_paused(&mut self, player: PlayerId, paused: bool) {

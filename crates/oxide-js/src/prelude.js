@@ -2197,6 +2197,7 @@
       if (!MediaSource.isTypeSupported(String(type))) throw new DOMException('The type provided is unsupported.', 'NotSupportedError');
       this._check();
       this._type = String(type);
+      O.mediaCmd('changeType', this._id, this._type);
     }
     _done(ev) {
       // An answer for an operation that abort() already ended.
@@ -2252,6 +2253,10 @@
         setReady(el, s, ev.ready);
         break;
       }
+      case 'duration':
+        s.duration = ev.duration;
+        fireMedia(el, 'durationchange');
+        break;
       case 'resize':
         if (s.width !== ev.width || s.height !== ev.height) { s.width = ev.width; s.height = ev.height; fireMedia(el, 'resize'); }
         break;

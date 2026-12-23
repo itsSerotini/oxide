@@ -1,4 +1,5 @@
-//! Progressive MP4 playback over byte-range fetches: locates and parses `moov` (whether
+//! Progressive playback over byte-range fetches. WebM files are read in order (`stream.rs`).
+//! For MP4: locates and parses `moov` (whether
 //! at the start or end of the file), then feeds samples from `Movie.tables` into the
 //! engine's track buffers on demand as playback advances or seeks.
 
@@ -8,17 +9,18 @@ use crate::buffer::TrackBuffer;
 use crate::engine::{AUDIO_BUDGET, InitInfo, MediaChunk, PState, Slot, VIDEO_BUDGET, secs};
 use crate::mime::Caps;
 use crate::mp4::{self, Micros, Sample, SampleRef, Track, TrackKind};
+use crate::stream::Stream;
 
 /// Initial range request size: holds `ftyp` + `moov` + initial `mdat` for typical faststart files.
-const PROBE_SIZE: u64 = 256 << 10;
+pub(crate) const PROBE_SIZE: u64 = 256 << 10;
 /// Range request size while streaming media samples.
-const CHUNK_SIZE: u64 = 512 << 10;
+pub(crate) const CHUNK_SIZE: u64 = 512 << 10;
 /// Largest `moov` box accepted from an untrusted file.
 const MAX_MOOV: u64 = 32 << 20;
 /// Largest single byte-range request the engine asks the browser for.
 const MAX_FETCH_CHUNK: u64 = 4 << 20;
 /// How far ahead of playback position progressive fetching buffers samples.
-const READAHEAD: Micros = 6_000_000;
+pub(crate) const READAHEAD: Micros = 6_000_000;
 /// Maximum top-level boxes scanned before giving up on finding `moov`.
 const MAX_SCAN_HOPS: u32 = 32;
 /// Recent fetched byte chunks kept in memory (covers interleaved and non-interleaved tracks).
@@ -36,9 +38,20 @@ struct ProgTrack {
 }
 
 enum Phase {
-    Scanning { offset: u64, hops: u32 },
-    ReadingMoov { moov_off: u64, moov_size: u64, buf: Vec<u8> },
-    Playing { tracks: Vec<ProgTrack> },
+    Scanning {
+        offset: u64,
+        hops: u32,
+    },
+    ReadingMoov {
+        moov_off: u64,
+        moov_size: u64,
+        buf: Vec<u8>,
+    },
+    Playing {
+        tracks: Vec<ProgTrack>,
+    },
+    /// A WebM file.
+    Stream(Box<Stream>),
     Failed,
 }
 
@@ -50,6 +63,8 @@ pub(crate) struct Step {
     pub unsupported: Option<String>,
     pub error: Option<String>,
     pub notify: bool,
+    /// The file's length turned out to be this (seconds), at its end.
+    pub duration: Option<f64>,
 }
 
 pub(crate) struct Progressive {
@@ -138,6 +153,12 @@ impl Progressive {
                 }
                 let view_start = (offset - chunk.offset) as usize;
                 let view = &chunk.data[view_start..];
+                if offset == 0 && crate::webm::looks_like_webm(view) {
+                    let mut stream = Box::new(Stream::new());
+                    let step = stream.on_data(&chunk, self.file_len, caps, st);
+                    self.phase = Phase::Stream(stream);
+                    return self.stream_step(step);
+                }
                 if offset == 0 && !looks_like_mp4(view) {
                     self.phase = Phase::Failed;
                     return Step { unsupported: Some("unsupported media format".into()), ..Step::default() };
@@ -209,8 +230,21 @@ impl Progressive {
                 self.cache_put(chunk.offset, chunk.data);
                 self.pump(st, Some(flight.start))
             }
+            Phase::Stream(stream) => {
+                let step = stream.on_data(&chunk, self.file_len, caps, st);
+                self.stream_step(step)
+            }
             Phase::Failed => Step::default(),
         }
+    }
+
+    /// Makes requests of what the reader of a WebM file wants.
+    fn stream_step(&mut self, mut step: Step) -> Step {
+        if step.error.is_some() || step.unsupported.is_some() {
+            self.phase = Phase::Failed;
+        }
+        step.fetch = step.fetch.map(|(_, start, end)| self.request(start, end));
+        step
     }
 
     fn finish_moov(&mut self, moov_box: &[u8], caps: &Caps, st: &mut PState) -> Step {
@@ -273,6 +307,13 @@ impl Progressive {
 
     /// Updates sample cursors after a seek to `t` and starts fetching if needed.
     pub fn on_seek(&mut self, t: Micros, st: &mut PState) -> Step {
+        if let Phase::Stream(stream) = &mut self.phase {
+            let (step, moved) = stream.on_seek(t, self.file_len, self.in_flight.is_some(), st);
+            if moved {
+                self.in_flight = None;
+            }
+            return self.stream_step(step);
+        }
         let Phase::Playing { tracks } = &mut self.phase else {
             return Step::default();
         };
@@ -313,6 +354,10 @@ impl Progressive {
     /// Feeds already-cached samples into `st.slots` up to `position + READAHEAD`, sets
     /// `st.eos` at the end, and requests the next byte range if needed.
     pub fn pump(&mut self, st: &mut PState, just_fetched: Option<u64>) -> Step {
+        if let Phase::Stream(stream) = &mut self.phase {
+            let step = stream.pump(self.file_len, self.in_flight.is_some(), st);
+            return self.stream_step(step);
+        }
         let pos = st.position;
         let target = pos.saturating_add(READAHEAD);
         let mut fed = false;

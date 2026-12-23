@@ -263,3 +263,133 @@ fn decodes_aac_from_the_os_encoder() {
     assert!(rms > 0.15 && rms < 0.4, "rms {rms}");
     assert!(chunks.windows(2).all(|w| w[0].pts < w[1].pts));
 }
+
+/// Two seconds and a half or so of VP9 from the Store package's encoder.
+pub(crate) fn encode_vp9(count: u32) -> Option<Vec<Sample>> {
+    init_thread().ok()?;
+    let to = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_VP90 };
+    let t = enum_mft(MFT_CATEGORY_VIDEO_ENCODER, None, Some(to)).ok()??;
+    // SAFETY: attribute calls on objects we own.
+    unsafe {
+        let out = media_type(MFMediaType_Video, MFVideoFormat_VP90).ok()?;
+        out.SetUINT64(&MF_MT_FRAME_SIZE, ((W as u64) << 32) | H as u64).ok()?;
+        out.SetUINT64(&MF_MT_FRAME_RATE, (30u64 << 32) | 1).ok()?;
+        out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1).ok()?;
+        out.SetUINT32(&MF_MT_AVG_BITRATE, 800_000).ok()?;
+        out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).ok()?;
+        t.SetOutputType(0, &out, 0).ok()?;
+        let inp = media_type(MFMediaType_Video, MFVideoFormat_NV12).ok()?;
+        inp.SetUINT64(&MF_MT_FRAME_SIZE, ((W as u64) << 32) | H as u64).ok()?;
+        inp.SetUINT64(&MF_MT_FRAME_RATE, (30u64 << 32) | 1).ok()?;
+        inp.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1).ok()?;
+        inp.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).ok()?;
+        t.SetInputType(0, &inp, 0).ok()?;
+    }
+    let mut m = Mft::start(t).ok()?;
+    let mut out = Vec::new();
+    let take = |m: &mut Mft, out: &mut Vec<Vec<u8>>| loop {
+        match m.output().ok()? {
+            Out::Sample(s) => out.push(bytes_of(&s).ok()?),
+            Out::NeedInput => return Some(()),
+            Out::Changed => m.stream_info().ok()?,
+        }
+    };
+    for i in 0..count {
+        let s = sample_from(&picture(i), i as i64 * 33_333, 33_333, false).ok()?;
+        while !m.input(&s).ok()? {
+            take(&mut m, &mut out)?;
+        }
+        take(&mut m, &mut out)?;
+    }
+    m.drain_message();
+    take(&mut m, &mut out)?;
+    Some(
+        out.into_iter()
+            .enumerate()
+            .map(|(i, f)| {
+                // `frame_type` of the uncompressed header (profile 0, a frame that is there).
+                let key = f[0] >> 6 == 2 && f[0] & 0b1100 == 0;
+                let t = i as i64 * 33_333;
+                Sample { track: 1, dts: t, pts: t, duration: 33_333, key, data: Arc::from(f), config: 0 }
+            })
+            .collect(),
+    )
+}
+
+/// Silence in Opus packets of 20 ms, and their `OpusHead`: Windows has no Opus encoder.
+pub(crate) fn opus_silence(count: usize) -> (Vec<u8>, Vec<Sample>) {
+    let head = b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0".to_vec();
+    let packets = (0..count as i64).map(|i| {
+        let (t, data) = (i * 20_000, Arc::from([0xf8, 0xff, 0xfe]));
+        Sample { track: 2, dts: t, pts: t, duration: 20_000, key: true, data, config: 0 }
+    });
+    (head, packets.collect())
+}
+
+#[test]
+fn decodes_vp9_from_the_os_encoder() {
+    let Some(samples) = encode_vp9(30) else {
+        eprintln!("no VP9 encoder on this machine: skipped");
+        return;
+    };
+    let cfg = CodecConfig { kind: CodecKind::Vp9, config: Vec::new() };
+    // As it is found outside the sandbox, and as inside.
+    for t in [find(CodecKind::Vp9).unwrap().unwrap(), from_store(CodecKind::Vp9).unwrap()] {
+        let mut d = VideoDecoder::with(t, &cfg, &track(TrackKind::Video, cfg.clone())).unwrap();
+        for round in 0..2 {
+            let mut frames = Vec::new();
+            for s in &samples {
+                frames.extend(d.push(s).unwrap());
+            }
+            frames.extend(d.drain().unwrap());
+            assert_eq!(frames.len(), 30, "round {round}");
+            let f = &frames[5];
+            assert_eq!((f.width, f.height, f.nv12.len()), (W, H, (W * H * 3 / 2) as usize));
+            let y = |x: u32| f.nv12[(100 * W + x) as usize];
+            assert!(y(5 * 16 + 8) > 200 && y(2) < 50, "{} {}", y(88), y(2));
+            d.flush();
+        }
+    }
+}
+
+#[test]
+fn decodes_opus() {
+    let (head, packets) = opus_silence(50);
+    // WebM's header, and the same as MP4 writes it.
+    let dops = [0u8, 2, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 0];
+    assert_eq!(opus_head(&dops).unwrap(), head);
+    assert!(opus_head(b"OpusHead\x01").is_none() && opus_head(&dops[..10]).is_none());
+    let cfg = CodecConfig { kind: CodecKind::Opus, config: head };
+    let mut d = AudioDecoder::new(&cfg, &track(TrackKind::Audio, cfg.clone())).unwrap();
+    let mut chunks = Vec::new();
+    for s in &packets {
+        chunks.extend(d.push(s).unwrap());
+    }
+    chunks.extend(d.drain().unwrap());
+    assert!(chunks.iter().all(|c| (c.rate, c.channels) == (48_000, 2)));
+    let all: Vec<f32> = chunks.iter().flat_map(|c| c.samples.iter().copied()).collect();
+    let seconds = all.len() as f32 / 2.0 / 48_000.0;
+    assert!((0.95..1.05).contains(&seconds), "{seconds}");
+    assert!(all.iter().all(|v| v.abs() < 0.001));
+}
+
+#[test]
+fn vorbis_headers_are_unlaced_for_the_decoder() {
+    let packed = [&[2u8, 3, 255, 1][..], b"abc", &[7; 256], b"setup"].concat();
+    let ud = vorbis_format(&packed, 44_100, 2).unwrap();
+    let words: Vec<u32> = ud[..24].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    assert_eq!(words, [2, 44_100, 0, 3, 256, 5]);
+    assert_eq!(&ud[24..27], b"abc");
+    for bad in [&b""[..], &[1, 1, 1, 1], &[2, 255, 255], &[2, 9, 9, 1, 2, 3], &[2, 1, 1, 5, 5]] {
+        assert!(vorbis_format(bad, 44_100, 2).is_none(), "{bad:?}");
+    }
+}
+
+#[test]
+fn store_decoders_are_made_without_being_listed() {
+    // What the sandboxed renderer does; the same codecs must be there both ways.
+    for c in [CodecKind::Vp8, CodecKind::Vp9, CodecKind::Av1, CodecKind::Vorbis] {
+        assert_eq!(from_store(c).is_some(), find(c).unwrap().is_some(), "{c:?}");
+    }
+    assert!(package_folder("Oxide.NoSuchPackage_8wekyb3d8bbwe").is_none());
+}

@@ -228,6 +228,16 @@ pub fn is_type_supported(ty: &str, caps: &Caps) -> bool {
     answer(&ct, caps, true) == Support::Probably
 }
 
+/// Pictures are taken with 8 bits and 4:2:0 colour: other profiles aren't played.
+fn eight_bit(entry: &str) -> bool {
+    let f: Vec<&str> = entry.split('.').collect();
+    match f[0].to_ascii_lowercase().as_str() {
+        "vp09" => f.get(1) == Some(&"00") && f.get(3) == Some(&"08"),
+        "av01" => f.get(1) == Some(&"0") && f.get(3) == Some(&"08"),
+        _ => true,
+    }
+}
+
 fn answer(ct: &ContentType, caps: &Caps, mse: bool) -> Support {
     let Some(container) = ct.container() else { return Support::No };
     if !caps.can_demux(container) {
@@ -242,7 +252,7 @@ fn answer(ct: &ContentType, caps: &Caps, mse: bool) -> Support {
     let audio_only = ct.essence.starts_with("audio/");
     for entry in codecs {
         let Some(c) = codec_of(entry) else { return Support::No };
-        if !fits(container, c) || !caps.can_decode(c) || (audio_only && c.is_video()) {
+        if !fits(container, c) || !caps.can_decode(c) || (audio_only && c.is_video()) || !eight_bit(entry) {
             return Support::No;
         }
     }
@@ -291,6 +301,19 @@ mod tests {
         assert_eq!(can_play_type(r#"audio/mp4; codecs="avc1.42E01E""#, &c), Support::No);
         assert_eq!(can_play_type("application/x-mpegurl", &c), Support::No);
         assert_eq!(can_play_type(r#"video/mp4; codecs="vp09.00.10.08""#, &c), Support::No);
+    }
+
+    #[test]
+    fn webm_is_answered_by_what_decodes() {
+        let c = Caps { codecs: vec![CodecKind::Vp9, CodecKind::Opus], containers: vec![Container::Mp4, Container::WebM] };
+        assert_eq!(can_play_type("video/webm", &c), Support::Maybe);
+        for ty in [r#"video/webm; codecs="vp9, opus""#, r#"audio/webm; codecs="opus""#, r#"video/mp4; codecs="vp09.00.51.08""#] {
+            assert!(is_type_supported(ty, &c), "{ty}");
+        }
+        // No decoder here; pictures of 10 bits; the wrong container.
+        for ty in [r#"video/webm; codecs="vp8""#, r#"video/webm; codecs="vp09.02.51.10""#, r#"video/webm; codecs="avc1.4d401e""#] {
+            assert!(!is_type_supported(ty, &c), "{ty}");
+        }
     }
 
     #[test]

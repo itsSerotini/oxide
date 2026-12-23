@@ -1,5 +1,5 @@
 //! Media for Oxide: MIME and codec strings (`canPlayType`, `isTypeSupported`), MP4
-//! demuxing, MSE track buffers, OS decoders and colour conversion. Container parsing and
+//! and WebM demuxing, MSE track buffers, OS decoders and colour conversion. Container parsing and
 //! decoding run in the sandboxed renderer; HANDOFF §6f has the architecture.
 
 pub mod audio;
@@ -10,6 +10,8 @@ pub mod engine;
 pub mod mime;
 pub mod mp4;
 mod progressive;
+mod stream;
+pub mod webm;
 pub mod yuv;
 
 pub use mime::{Caps, CodecKind, Container, Support};

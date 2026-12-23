@@ -39,14 +39,61 @@ impl std::fmt::Display for DecodeError {
 
 /// What this machine decodes and this build demuxes.
 pub fn probe() -> Caps {
-    let mut caps = Caps { codecs: Vec::new(), containers: vec![Container::Mp4] };
+    let mut caps = Caps { codecs: Vec::new(), containers: vec![Container::Mp4, Container::WebM] };
     #[cfg(windows)]
     {
         caps.codecs = mf::available();
     }
     // Only codecs the demuxers and decoder glue below handle.
-    caps.codecs.retain(|c| matches!(c, CodecKind::H264 | CodecKind::Aac));
+    caps.codecs.retain(|c| !matches!(c, CodecKind::Hevc | CodecKind::Mp3 | CodecKind::Flac));
     caps
+}
+
+/// An `OpusHead` (RFC 7845), as WebM has it; MP4's `dOps` says the same with its numbers the
+/// other way round and without the name.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn opus_head(config: &[u8]) -> Option<Vec<u8>> {
+    if config.starts_with(b"OpusHead") {
+        return (config.len() >= 19).then(|| config.to_vec());
+    }
+    let [version, channels, skip0, skip1, r0, r1, r2, r3, gain0, gain1, ref mapping @ ..] = *config else { return None };
+    if version != 0 || mapping.is_empty() {
+        return None;
+    }
+    let mut out = b"OpusHead\x01".to_vec();
+    out.extend([channels, skip1, skip0, r3, r2, r1, r0, gain1, gain0]);
+    out.extend_from_slice(mapping);
+    Some(out)
+}
+
+/// `VORBISFORMAT2` and the three header packets, from Matroska's laced ones.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn vorbis_format(private: &[u8], rate: u32, channels: u16) -> Option<Vec<u8>> {
+    let (&count, mut rest) = private.split_first()?;
+    if count != 2 {
+        return None;
+    }
+    let mut sizes = [0usize; 3];
+    for size in &mut sizes[..2] {
+        loop {
+            let (&b, r) = rest.split_first()?;
+            rest = r;
+            *size += b as usize;
+            if b < 255 {
+                break;
+            }
+        }
+    }
+    sizes[2] = rest.len().checked_sub(sizes[0].checked_add(sizes[1])?)?;
+    if sizes.contains(&0) || rest.len() > 1 << 20 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(24 + rest.len());
+    for n in [channels as u32, rate, 0].into_iter().chain(sizes.map(|s| s as u32)) {
+        out.extend(n.to_le_bytes());
+    }
+    out.extend_from_slice(rest);
+    Some(out)
 }
 
 #[cfg(all(test, windows))]
@@ -92,9 +139,13 @@ mod mf {
     use super::*;
     use crate::mp4::{avcc_parameter_sets, to_annex_b};
     use std::sync::OnceLock;
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
-    use windows::core::GUID;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    use windows::Win32::System::WinRT::IActivationFactory;
+    use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR, s};
 
     fn err(what: &str, e: windows::core::Error) -> DecodeError {
         DecodeError(format!("{what}: {e}"))
@@ -130,7 +181,7 @@ mod mf {
             Mp3 => (a, MFAudioFormat_MP3),
             Opus => (a, MFAudioFormat_Opus),
             Flac => (a, MFAudioFormat_FLAC),
-            Vorbis => return None,
+            Vorbis => (a, MFAudioFormat_Vorbis),
         };
         Some((cat, major, sub))
     }
@@ -138,7 +189,70 @@ mod mf {
     /// A synchronous software decoder transform for `c`.
     fn find(c: CodecKind) -> Result<Option<IMFTransform>, DecodeError> {
         let Some((cat, major, sub)) = subtype(c) else { return Ok(None) };
-        enum_mft(cat, Some(MFT_REGISTER_TYPE_INFO { guidMajorType: major, guidSubtype: sub }), None)
+        if let Some(t) = enum_mft(cat, Some(MFT_REGISTER_TYPE_INFO { guidMajorType: major, guidSubtype: sub }), None)? {
+            return Ok(Some(t));
+        }
+        Ok(from_store(c))
+    }
+
+    /// A decoder that comes with Windows as a Microsoft Store package. `MFTEnumEx` doesn't
+    /// list those in the renderer's sandbox, but Windows lets every AppContainer read and
+    /// run their files, so the transform is made from its library, as Windows would do it.
+    /// Only packages of Microsoft's own publisher id, which are where only Windows writes.
+    fn from_store(c: CodecKind) -> Option<IMFTransform> {
+        let (family, library, class) = match c {
+            CodecKind::Vp8 | CodecKind::Vp9 => {
+                ("Microsoft.VP9VideoExtensions_8wekyb3d8bbwe", "msvp9dec_store.dll", "WebmMfVp8DecLib.MSMfVp9Dec")
+            }
+            CodecKind::Av1 => ("Microsoft.AV1VideoExtension_8wekyb3d8bbwe", "av1decodermft_store.dll", "AV1DecMft"),
+            CodecKind::Vorbis => ("Microsoft.WebMediaExtensions_8wekyb3d8bbwe", "FFmpegDecoder.dll", "FFmpegDecoder.FFmpegDecoderMFT"),
+            _ => return None,
+        };
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        init_thread().ok()?;
+        let path = std::path::Path::new(&package_folder(family)?).join(arch).join(library);
+        type Factory = unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut std::ffi::c_void) -> HRESULT;
+        // SAFETY: the library stays loaded, so the function and what it makes stay valid. The
+        // entry point is WinRT's documented one: it takes a class name (an HSTRING, which is
+        // one pointer and lives over the call) and gives a factory that we own.
+        unsafe {
+            let module = LoadLibraryExW(&HSTRING::from(path.as_path()), None, LOAD_WITH_ALTERED_SEARCH_PATH).ok()?;
+            let entry = GetProcAddress(module, s!("DllGetActivationFactory"))?;
+            let entry = std::mem::transmute::<unsafe extern "system" fn() -> isize, Factory>(entry);
+            let class = HSTRING::from(class);
+            let mut factory = std::ptr::null_mut();
+            entry(std::mem::transmute_copy(&class), &mut factory).ok().ok()?;
+            if factory.is_null() {
+                return None;
+            }
+            IActivationFactory::from_raw(factory).ActivateInstance().ok()?.cast().ok()
+        }
+    }
+
+    /// Where a package of this family is installed for the user.
+    fn package_folder(family: &str) -> Option<std::ffi::OsString> {
+        use std::os::windows::ffi::OsStringExt;
+        let family = HSTRING::from(family);
+        let (mut count, mut len) = (0, 0);
+        // SAFETY: the first call asks for sizes; the second gets buffers of them, and its
+        // names point into `text`, which outlives them.
+        unsafe {
+            let r = GetPackagesByPackageFamily(&family, &mut count, None, &mut len, None);
+            if r != ERROR_INSUFFICIENT_BUFFER || count == 0 {
+                return None;
+            }
+            let mut names = vec![PWSTR::null(); count as usize];
+            let mut text = vec![0u16; len as usize];
+            GetPackagesByPackageFamily(&family, &mut count, Some(names.as_mut_ptr()), &mut len, Some(PWSTR(text.as_mut_ptr())))
+                .ok()
+                .ok()?;
+            let name = names.first().filter(|n| !n.is_null())?;
+            let mut size = 1024;
+            let mut path = vec![0u16; size as usize];
+            GetPackagePathByFullName(*name, &mut size, Some(PWSTR(path.as_mut_ptr()))).ok().ok()?;
+            let end = path.iter().position(|&c| c == 0)?;
+            Some(std::ffi::OsString::from_wide(&path[..end]))
+        }
     }
 
     /// The first synchronous transform of `cat` taking `input` and producing `output`.
@@ -187,7 +301,7 @@ mod mf {
         CACHE
             .get_or_init(|| {
                 use CodecKind::*;
-                [H264, Hevc, Vp8, Vp9, Av1, Aac, Mp3, Opus, Flac].into_iter().filter(|&c| matches!(find(c), Ok(Some(_)))).collect()
+                [H264, Vp8, Vp9, Av1, Aac, Opus, Vorbis].into_iter().filter(|&c| matches!(find(c), Ok(Some(_)))).collect()
             })
             .clone()
     }
@@ -366,7 +480,10 @@ mod mf {
 
     impl VideoDecoder {
         pub fn new(cfg: &CodecConfig, track: &Track) -> Result<Self, DecodeError> {
-            let t = find(cfg.kind)?.ok_or_else(|| DecodeError(format!("no {:?} decoder", cfg.kind)))?;
+            Self::with(find(cfg.kind)?.ok_or_else(|| DecodeError(format!("no {:?} decoder", cfg.kind)))?, cfg, track)
+        }
+
+        fn with(t: IMFTransform, cfg: &CodecConfig, track: &Track) -> Result<Self, DecodeError> {
             let (_, major, sub) = subtype(cfg.kind).ok_or_else(|| DecodeError("unsupported codec".into()))?;
             let (mut params, mut nal_len) = (Vec::new(), 4);
             if cfg.kind == CodecKind::H264 {
@@ -499,19 +616,28 @@ mod mf {
             let t = find(cfg.kind)?.ok_or_else(|| DecodeError(format!("no {:?} decoder", cfg.kind)))?;
             let (_, major, sub) = subtype(cfg.kind).ok_or_else(|| DecodeError("unsupported codec".into()))?;
             let input = media_type(major, sub)?;
-            let rate = track.sample_rate.max(8000);
+            // Opus always decodes at 48 kHz, whatever was recorded.
+            let rate = if cfg.kind == CodecKind::Opus { 48_000 } else { track.sample_rate.max(8000) };
             let channels = track.channels.clamp(1, 8);
+            let user_data = match cfg.kind {
+                // Raw AAC frames; the user data is HEAACWAVEINFO's tail (payload type 0,
+                // profile 0xFE "unknown", then reserved fields) plus the AudioSpecificConfig.
+                CodecKind::Aac => Some([&[0u8, 0, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0], &cfg.config[..]].concat()),
+                CodecKind::Opus => Some(opus_head(&cfg.config).ok_or_else(|| DecodeError("bad Opus header".into()))?),
+                CodecKind::Vorbis => {
+                    Some(vorbis_format(&cfg.config, rate, channels).ok_or_else(|| DecodeError("bad Vorbis headers".into()))?)
+                }
+                _ => None,
+            };
             // SAFETY: attribute writes on our own media type, then handing it to the transform.
             unsafe {
                 let _ = input.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
                 let _ = input.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32);
                 if cfg.kind == CodecKind::Aac {
-                    // Raw AAC frames; the user data is HEAACWAVEINFO's tail (payload type 0,
-                    // profile 0xFE "unknown", then reserved fields) plus the AudioSpecificConfig.
                     let _ = input.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0);
-                    let mut ud = vec![0u8, 0, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-                    ud.extend_from_slice(&cfg.config);
-                    input.SetBlob(&MF_MT_USER_DATA, &ud).map_err(|e| err("SetBlob", e))?;
+                }
+                if let Some(ud) = &user_data {
+                    input.SetBlob(&MF_MT_USER_DATA, ud).map_err(|e| err("SetBlob", e))?;
                 }
                 t.SetInputType(0, &input, 0).map_err(|e| err("SetInputType", e))?;
             }

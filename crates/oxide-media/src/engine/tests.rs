@@ -277,3 +277,149 @@ fn plays_progressive_mp4_with_real_h264_and_aac() {
         e.command(Command::Detach { player });
     }
 }
+
+#[cfg(windows)]
+mod webm {
+    use super::*;
+    use crate::decode::mf_tests::{encode_vp9, opus_silence};
+    use crate::webm::tests::{cluster, ebml, el, info, simple, tracks, with_index};
+
+    fn caps() -> Caps {
+        Caps { codecs: vec![CodecKind::Vp9, CodecKind::Opus], containers: vec![Container::WebM] }
+    }
+
+    /// Its time in milliseconds, and itself.
+    type Cluster = (u64, Vec<u8>);
+
+    /// Four seconds of pictures and sound: a cluster for each keyframe.
+    fn clip() -> Option<(Vec<u8>, Vec<Cluster>)> {
+        let video = encode_vp9(120)?;
+        let (head, sound) = opus_silence(200);
+        let mut keys: Vec<i64> = video.iter().filter(|s| s.key).map(|s| s.pts).collect();
+        if keys.len() < 2 {
+            eprintln!("the encoder made one keyframe only");
+        }
+        keys.push(i64::MAX);
+        let clusters = keys.windows(2).map(|k| {
+            let mut all: Vec<&Sample> = video.iter().chain(&sound).filter(|s| (k[0]..k[1]).contains(&s.pts)).collect();
+            all.sort_by_key(|s| s.pts);
+            let ms = k[0] / 1000;
+            let blocks: Vec<Vec<u8>> = all.iter().map(|s| simple(s.track as u8, (s.pts / 1000 - ms) as i16, s.key, &s.data)).collect();
+            (ms as u64, cluster(ms as u64, &blocks))
+        });
+        Some((tracks(Some((1, b"V_VP9", b"")), Some((2, b"A_OPUS", &head)), (320, 240)), clusters.collect()))
+    }
+
+    #[test]
+    fn plays_and_seeks_in_a_file() {
+        let Some((tracks, clusters)) = clip() else {
+            eprintln!("no VP9 encoder: skipped");
+            return;
+        };
+        // With an index, with one that points to nowhere, without one, and with no duration.
+        let plain = [ebml(), el(0x1853_8067, &[info(None), tracks.clone(), clusters.iter().flat_map(|c| c.1.clone()).collect()].concat())];
+        let files =
+            [with_index(tracks.clone(), Some(4000.0), &clusters, false), with_index(tracks, Some(4000.0), &clusters, true), plain.concat()];
+        for (i, file) in files.iter().enumerate() {
+            let rec = Arc::new(Rec::default());
+            let mut e = Engine::new(caps(), rec.clone());
+            e.command(Command::AttachUrl { player: 1, node: 9, url: "https://a.test/clip".into() });
+            assert!(serve_fetches(&mut e, &rec, file, 4 << 10) > 3);
+            rec.wait("preroll", |r| r.frames.lock().unwrap().len() >= 25 && r.audio.lock().unwrap().len() > 10);
+            let ev = rec.take_events();
+            let meta = ev.iter().find_map(|e| if let Event::LoadedMeta { info, .. } = e { Some(info.clone()) } else { None }).unwrap();
+            assert_eq!((meta.width, meta.height, meta.has_video, meta.has_audio), (320, 240, true, true));
+            if i == 2 {
+                assert!(meta.duration.is_infinite());
+                assert!(ev.iter().any(|e| matches!(e, Event::Duration { duration, .. } if (3.9..4.1).contains(duration))), "{ev:?}");
+            } else {
+                assert_eq!(meta.duration, 4.0);
+            }
+            assert!(ev.iter().any(|e| matches!(e, Event::State { ready: 4, .. })), "{ev:?}");
+            e.command(Command::Play { player: 1 });
+            for (epoch, to) in [(1, 3.5), (2, 0.5)] {
+                e.command(Command::Seek { player: 1, time: to });
+                serve_fetches(&mut e, &rec, file, 4 << 10);
+                rec.wait("the seek", |r| r.frames.lock().unwrap().iter().filter(|f| f.0 == epoch).count() >= 10);
+                let at = (to * 1e6) as i64;
+                assert!(rec.frames.lock().unwrap().iter().filter(|f| f.0 == epoch).all(|f| f.1 + 40_000 > at));
+            }
+            e.command(Command::Seek { player: 1, time: 3.5 });
+            serve_fetches(&mut e, &rec, file, 4 << 10);
+            e.clock(1, 3, 3_990_000, true);
+            assert!(rec.take_events().iter().any(|e| matches!(e, Event::Ended { .. })), "file {i}");
+        }
+    }
+
+    #[test]
+    fn a_seek_before_the_file_is_known_and_one_past_what_was_read() {
+        let Some((tracks, clusters)) = clip() else { return };
+        // Far apart: the second half isn't read ahead of time.
+        let later: Vec<(u64, Vec<u8>)> = (0..12u64)
+            .map(|i| {
+                let blocks: Vec<Vec<u8>> = (0..100i16).map(|n| simple(2, n * 20, true, &[0xf8, 0xff, 0xfe])).collect();
+                (i * 2000, cluster(i * 2000, &blocks))
+            })
+            .collect();
+        assert!(!clusters.is_empty() && !tracks.is_empty());
+        let sound = crate::webm::tests::tracks(None, Some((2, b"A_OPUS", &opus_silence(0).0)), (0, 0));
+        for index in [true, false] {
+            let file = if index {
+                with_index(sound.clone(), Some(24_000.0), &later, false)
+            } else {
+                [ebml(), el(0x1853_8067, &[info(Some(24_000.0)), sound.clone(), later.iter().flat_map(|c| c.1.clone()).collect()].concat())]
+                    .concat()
+            };
+            let rec = Arc::new(Rec::default());
+            let mut e = Engine::new(caps(), rec.clone());
+            e.command(Command::AttachUrl { player: 1, node: 9, url: "https://a.test/clip".into() });
+            e.command(Command::Seek { player: 1, time: 15.0 });
+            let mut read = 0;
+            for _ in 0..200 {
+                for (p, id, _, start, end) in rec.take_fetches() {
+                    let end = (end as usize).min(file.len()).min(start as usize + 1000);
+                    let data = file[start as usize..end].to_vec();
+                    read += data.len();
+                    e.media_data(p, id, Ok(MediaChunk { offset: start, total: Some(file.len() as u64), data }));
+                }
+            }
+            rec.wait("sound", |r| !r.audio.lock().unwrap().is_empty());
+            let first = rec.audio.lock().unwrap()[0];
+            assert!((14_900_000..15_100_000).contains(&first.1), "{first:?}");
+            assert!(rec.take_events().iter().any(|e| matches!(e, Event::Seeked { .. })));
+            if index {
+                assert!(read < file.len(), "the index saves reading: {read} of {}", file.len());
+            }
+        }
+    }
+
+    #[test]
+    fn plays_an_appended_stream_to_its_end() {
+        let Some((tracks, clusters)) = clip() else { return };
+        let rec = Arc::new(Rec::default());
+        let mut e = Engine::new(caps(), rec.clone());
+        e.command(Command::AttachSource { player: 1, node: 9, ms: 1 });
+        e.command(Command::AddSourceBuffer { ms: 1, sb: 1, mime: r#"video/webm; codecs="vp9,opus""#.into() });
+        // The segment's size isn't known, as in a live stream.
+        let init = [ebml(), vec![0x18, 0x53, 0x80, 0x67, 0xff], info(None), tracks].concat();
+        e.command(Command::Append { sb: 1, data: init });
+        let ev = rec.take_events();
+        assert!(matches!(appended(&ev)[0], Event::Appended { init: Some(i), .. } if i.duration.is_nan() && i.has_audio), "{ev:?}");
+        for (_, c) in &clusters {
+            let half = c.len() / 2;
+            e.command(Command::Append { sb: 1, data: c[..half].to_vec() });
+            e.command(Command::Append { sb: 1, data: c[half..].to_vec() });
+        }
+        let ev = rec.take_events();
+        assert!(appended(&ev).iter().all(|e| matches!(e, Event::Appended { error: None, .. })), "{ev:?}");
+        e.command(Command::EndOfStream { ms: 1 });
+        rec.wait("preroll", |r| r.frames.lock().unwrap().len() >= 25 && r.audio.lock().unwrap().len() > 10);
+        e.command(Command::Play { player: 1 });
+        e.clock(1, 0, 3_990_000, true);
+        assert!(rec.take_events().iter().any(|e| matches!(e, Event::Ended { .. })));
+        // What isn't WebM ends in an append error.
+        e.command(Command::AddSourceBuffer { ms: 1, sb: 2, mime: r#"audio/webm; codecs="opus""#.into() });
+        e.command(Command::Append { sb: 2, data: init_segment() });
+        assert!(matches!(appended(&rec.take_events())[0], Event::Appended { sb: 2, error: Some(_), .. }));
+    }
+}

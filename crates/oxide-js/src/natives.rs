@@ -252,7 +252,7 @@ pub(crate) struct State {
     /// Counts changes of the positions and of the viewport.
     pub scroll_epoch: u64,
     /// What `canPlayType` / `isTypeSupported` can answer yes to (none in tests).
-    pub media_caps: oxide_media::Caps,
+    pub media_caps: fn() -> oxide_media::Caps,
     /// Routes messages to and from this page's dedicated workers (none until the host
     /// provides a [`crate::worker::WorkerHost`]: tests without one get no `Worker`s).
     pub workers: Option<std::sync::Arc<crate::worker::Hub>>,
@@ -337,7 +337,7 @@ pub(crate) fn install_frame(doc: Document, url: Url, viewport: (f32, f32), initi
     s.initial = initial;
     with(|p| {
         s.cookies = p.cookies.clone();
-        s.media_caps = p.media_caps.clone();
+        s.media_caps = p.media_caps;
         s.script_host = p.script_host.clone();
         s.local_storage = p.local_storage.clone();
         s.loaded_from = p.base();
@@ -445,7 +445,7 @@ impl State {
             scroll: (0.0, 0.0),
             element_scroll: Default::default(),
             scroll_epoch: 0,
-            media_caps: oxide_media::Caps::default(),
+            media_caps: oxide_media::Caps::default,
             workers: None,
             script_host: None,
             modules: Rc::default(),
@@ -2180,14 +2180,14 @@ fn path_of(doc: &Document, n: NodeId) -> Vec<NodeId> {
 /// `mediaCanPlay(type)`: `canPlayType`'s answer.
 fn media_can_play(c: &mut Call) -> Result<Value> {
     let ty = c.str(0)?;
-    let answer = with(|st| oxide_media::mime::can_play_type(&ty, &st.media_caps));
+    let answer = with(|st| oxide_media::mime::can_play_type(&ty, &(st.media_caps)()));
     Ok(Value::from(answer.as_str()))
 }
 
 /// `mediaTypeSupported(type)`: `MediaSource.isTypeSupported`.
 fn media_type_supported(c: &mut Call) -> Result<Value> {
     let ty = c.str(0)?;
-    Ok(Value::from(with(|st| oxide_media::mime::is_type_supported(&ty, &st.media_caps))))
+    Ok(Value::from(with(|st| oxide_media::mime::is_type_supported(&ty, &(st.media_caps)()))))
 }
 
 /// `mediaCmd(op, a, b, c, d)`: queues a media engine command (ids are the prelude's).
@@ -2202,6 +2202,7 @@ fn media_cmd(c: &mut Call) -> Result<Value> {
         "attachUrl" => C::AttachUrl { player: x, node: num(2)? as u64, url: c.str(3)? },
         "detach" => C::Detach { player: x },
         "addSourceBuffer" => C::AddSourceBuffer { ms: x, sb: id(num(2)?), mime: c.str(3)? },
+        "changeType" => C::ChangeType { sb: x, mime: c.str(2)? },
         "removeSourceBuffer" => C::RemoveSourceBuffer { sb: x },
         "append" => {
             let Some(data) = c.bytes(2)? else { return Ok(Value::Undefined) };

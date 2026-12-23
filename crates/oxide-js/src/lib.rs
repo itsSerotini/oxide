@@ -440,8 +440,9 @@ impl Runtime {
         self.call_global("__oxide_motion", &[Value::from(node.0), Value::from(event), Value::from(name), Value::from(elapsed)]);
     }
 
-    /// What this renderer can decode (answers `canPlayType` and `isTypeSupported`).
-    pub fn set_media_caps(&mut self, caps: oxide_media::Caps) {
+    /// What this renderer can decode (answers `canPlayType` and `isTypeSupported`): asked
+    /// when a page first wants to know, since looking for decoders takes a while.
+    pub fn set_media_caps(&mut self, caps: fn() -> oxide_media::Caps) {
         natives::with(|st| st.media_caps = caps);
     }
 
@@ -913,6 +914,7 @@ fn media_event_json(e: &oxide_media::engine::Event) -> String {
             info.has_video,
             info.has_audio
         ),
+        E::Duration { player, duration } => format!("{{\"type\":\"duration\",\"player\":{player},\"duration\":{}}}", n(*duration)),
         E::Unsupported { player, message } => format!("{{\"type\":\"unsupported\",\"player\":{player},\"message\":{}}}", s(message)),
     }
 }

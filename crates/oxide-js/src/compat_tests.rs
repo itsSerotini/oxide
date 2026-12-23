@@ -489,7 +489,7 @@ fn a_function_with_many_vars_loads_in_linear_time() {
 
 fn media_rt(html: &str) -> Runtime {
     let mut r = rt(html);
-    r.set_media_caps(oxide_media::Caps {
+    r.set_media_caps(|| oxide_media::Caps {
         codecs: vec![oxide_media::CodecKind::H264, oxide_media::CodecKind::Aac],
         containers: vec![oxide_media::Container::Mp4],
     });

@@ -227,7 +227,6 @@ struct Doc {
 struct Renderer {
     rt: Runtime,
     docs: Vec<Doc>,
-    caps: oxide_media::Caps,
     inbox: Sender<(u64, Inbox)>,
 }
 
@@ -254,7 +253,7 @@ pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>
         let engine = Mailbox::new(0, &inbox_tx);
         rt.wake_with(Arc::new(move || engine.send(Inbox::Engine)));
     }
-    let mut r = Renderer { rt, docs: Vec::new(), caps: oxide_media::decode::probe(), inbox: inbox_tx };
+    let mut r = Renderer { rt, docs: Vec::new(), inbox: inbox_tx };
     let page = Doc {
         no: 0,
         realm: 0,
@@ -325,7 +324,7 @@ impl Renderer {
         }
         rt.set_local_storage(init.local_storage.clone().unwrap_or_default(), init.local_storage.is_some());
         rt.set_worker_host(Arc::new(WorkerBridge { link: link.clone(), inbox: Mailbox::new(doc.no, &self.inbox) }));
-        rt.set_media_caps(self.caps.clone());
+        rt.set_media_caps(oxide_media::decode::probe);
         ready();
 
         let (no, loaded) = (doc.no, doc.load == Load::Done);
@@ -531,9 +530,9 @@ impl Renderer {
                     if matches!(cmd, oxide_media::engine::Command::AttachSource { .. } | oxide_media::engine::Command::AttachUrl { .. }) {
                         self.publish(no);
                     }
-                    let (caps, inbox) = (&self.caps, &self.inbox);
+                    let inbox = &self.inbox;
                     let out = || Arc::new(MediaOut { inbox: Mailbox::new(no, inbox), link: link.clone() });
-                    self.docs[i].media.get_or_insert_with(|| Engine::new(caps.clone(), out())).command(cmd);
+                    self.docs[i].media.get_or_insert_with(|| Engine::new(oxide_media::decode::probe(), out())).command(cmd);
                 }
                 HostRequest::Navigate(_) | HostRequest::Replace(_) | HostRequest::Submit { .. } => {
                     let sandbox = self.sandbox_around(i);
