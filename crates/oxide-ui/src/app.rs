@@ -521,6 +521,7 @@ impl WindowState {
 
     /// Hands navigations queued by the model to the loader.
     fn dispatch_loads(&mut self) {
+        self.shell.browser.apply_mute(&self.shell.frames);
         // Closed and hibernated tabs lose their loads and script threads.
         let b = &self.shell.browser;
         let live: std::collections::HashSet<oxide_core::TabId> = b

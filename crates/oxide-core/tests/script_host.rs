@@ -921,3 +921,26 @@ fn a_video_file_opened_as_a_page_gets_a_player() {
     let video = page.document.find_element("video").and_then(|v| page.document.element(v)).expect("a player");
     assert_eq!(video.attr("src"), Some(url.as_str()));
 }
+
+#[test]
+fn muting_a_tab_silences_its_page_and_frames() {
+    let mut browser = oxide_core::Browser::with_demo_session();
+    let (one, two) = (browser.open_tab("https://a.test/"), browser.open_tab("https://b.test/"));
+    let (mut loader, _, page) = load("<title>t</title><iframe srcdoc='<p>child</p>'></iframe>");
+    let (_other_loader, _, other) = load("<p>x</p>");
+    browser.tab_mut(one).unwrap().load = oxide_core::LoadState::Loaded(page.clone());
+    browser.tab_mut(two).unwrap().load = oxide_core::LoadState::Loaded(other.clone());
+    let mut frames = oxide_core::frames::FrameTree::default();
+    run_frames(&mut loader, &mut frames, one, page.clone(), |_, f| f.all().any(|f| f.page().is_some()));
+    let child = frames.all().find_map(|f| f.page().cloned()).unwrap();
+    for muted in [true, false] {
+        browser.switch_workspace(0);
+        browser.tab_mut(one).unwrap().muted = muted;
+        // Another workspace shown changes nothing.
+        for shown in [0, 1] {
+            browser.switch_workspace(shown);
+            browser.apply_mute(&frames);
+            assert_eq!([&page, &child, &other].map(|p| p.players.is_muted()), [muted, muted, false]);
+        }
+    }
+}

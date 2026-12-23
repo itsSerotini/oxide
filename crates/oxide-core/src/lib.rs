@@ -571,6 +571,22 @@ impl Browser {
         self.essentials.iter_mut().chain(self.workspaces[ws].tabs.iter_mut()).find(|t| t.id == id)
     }
 
+    /// Silences the pages of muted tabs, frames included, and lets the others be heard.
+    pub fn apply_mute(&self, frames: &frames::FrameTree) {
+        // Of every workspace: tabs play on in those not shown.
+        let tabs = || self.essentials.iter().chain(self.workspaces.iter().flat_map(|w| &w.tabs));
+        for t in tabs() {
+            if let Some(p) = t.page() {
+                p.players.set_muted(t.muted);
+            }
+        }
+        for f in frames.all() {
+            if let Some(p) = f.page() {
+                p.players.set_muted(tabs().any(|t| t.id == f.root && t.muted));
+            }
+        }
+    }
+
     pub fn active_tab(&self) -> Option<&Tab> {
         self.workspace().active.and_then(|id| self.tab(id))
     }

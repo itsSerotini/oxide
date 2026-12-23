@@ -88,6 +88,8 @@ pub struct MediaHub {
     sinks: Mutex<HashMap<u32, Sink>>,
     /// Sound streams opened lately.
     opened: Mutex<Option<Rate>>,
+    /// The user muted the tab. The page isn't told, and plays on.
+    muted: AtomicBool,
 }
 
 impl std::fmt::Debug for MediaHub {
@@ -97,6 +99,26 @@ impl std::fmt::Debug for MediaHub {
 }
 
 impl MediaHub {
+    /// Whether the page is heard at all, whatever volume it asks for.
+    pub fn set_muted(&self, muted: bool) {
+        if self.muted.swap(muted, Ordering::SeqCst) != muted {
+            for s in self.sinks.lock().values() {
+                if let Some(a) = &s.audio {
+                    a.set_volume(self.loudness(s.volume));
+                }
+            }
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::SeqCst)
+    }
+
+    /// How loud a sound stream plays for the volume its page gave it.
+    fn loudness(&self, volume: f32) -> f32 {
+        if self.is_muted() { 0.0 } else { volume }
+    }
+
     /// A sink command from the renderer. `is_media` says whether a node is a `<video>` or
     /// `<audio>` element of the page (checked before a sink is opened for it).
     pub fn command(&self, player: u32, cmd: SinkCmd, is_media: impl Fn(NodeId) -> bool) {
@@ -172,7 +194,7 @@ impl MediaHub {
             SinkCmd::Volume(v) => {
                 s.volume = v.clamp(0.0, 1.0);
                 if let Some(a) = &s.audio {
-                    a.set_volume(s.volume);
+                    a.set_volume(self.loudness(s.volume));
                 }
             }
             SinkCmd::End(e) => s.clock.end = Some(e),
@@ -251,7 +273,7 @@ impl MediaHub {
             match opened {
                 Ok(a) => {
                     tracing::info!(player, rate = chunk.rate, channels = chunk.channels, "sound stream opened");
-                    a.set_volume(s.volume);
+                    a.set_volume(self.loudness(s.volume));
                     a.set_playing(s.clock.running());
                     s.audio = Some(a);
                 }
@@ -414,6 +436,16 @@ mod tests {
         assert!(!r[0].3);
         hub.command(1, SinkCmd::Close, media);
         assert!(hub.is_empty());
+    }
+
+    #[test]
+    fn a_muted_tab_is_silent_at_any_volume() {
+        let hub = MediaHub::default();
+        assert_eq!(hub.loudness(0.7), 0.7);
+        hub.set_muted(true);
+        assert_eq!(hub.loudness(0.7), 0.0);
+        hub.set_muted(false);
+        assert_eq!(hub.loudness(0.7), 0.7);
     }
 
     #[test]
