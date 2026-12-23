@@ -4980,6 +4980,12 @@
     location: global.location, fetch: (u) => startFetch(u, {}), base64: (b) => btoa(byteString(b)), eventHandler,
     loaded: () => (readyState === 'complete' ? Promise.resolve() : new Promise((r) => global.addEventListener('load', r, { once: true }))),
   });
+  // Rules scripts change are handed over together, a little later; what depends on them can't
+  // be measured before that.
+  for (const name of ['rect', 'pageRect', 'metrics', 'hitTest', 'scrollers', 'scrollState', 'scrollTo', 'elScroll', 'setElScroll']) {
+    const measure = O[name];
+    O[name] = (...args) => { cssom.flush(); return measure(...args); };
+  }
   delete global.__oxide_cssom;
   documentFonts = cssom.fonts;
   Object.assign(global, cssom.globals);

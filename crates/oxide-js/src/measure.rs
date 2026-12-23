@@ -12,7 +12,8 @@
 //! An element made since the last layout (or measured before the first one) is laid out
 //! when it is measured too, and so is
 //! one whose content changed when its scroll size is (`list.scrollTop = list.scrollHeight`
-//! after adding a line). They get less of the time: pages that build themselves measure
+//! after adding a line), or any after a script changed the rules of a stylesheet (Twitch
+//! adds the rules for a tag while making it, then measures it). They get less of the time: pages that build themselves measure
 //! many new elements, most of which nobody will see at that size.
 //!
 //! Not covered: boxes moved by a change beside them, and those sized by a custom property
@@ -51,6 +52,8 @@ pub(crate) struct Measuring {
     restyled: HashMap<NodeId, (u64, bool)>,
     /// Nodes whose children or text a script changed, with the revision that has it.
     grown: HashMap<NodeId, u64>,
+    /// The revision that has the last change a script made to the stylesheets' rules.
+    sheets: Option<u64>,
     /// How many nodes each published revision has that no layout came for yet.
     published: VecDeque<(u64, usize)>,
     /// The viewport changed.
@@ -68,6 +71,7 @@ impl Default for Measuring {
         Self {
             restyled: HashMap::new(),
             grown: HashMap::new(),
+            sheets: None,
             published: VecDeque::new(),
             resized: false,
             forced: None,
@@ -116,6 +120,12 @@ impl State {
         *e = (at, e.1 && inside);
     }
 
+    /// A script changed the rules of a stylesheet, or which ones there are.
+    pub fn script_changed_sheets(&mut self) {
+        self.sheet_generation += 1;
+        self.measuring.sheets = Some(self.doc.revision + 1);
+    }
+
     /// The children or the text of `id` changed.
     pub fn mark_grown(&mut self, id: NodeId) {
         let at = self.doc.revision + 1;
@@ -157,6 +167,7 @@ impl State {
         m.resized &= !fits;
         m.restyled.retain(|_, (r, _)| *r > revision);
         m.grown.retain(|_, r| *r > revision);
+        m.sheets.take_if(|r| *r <= revision);
         m.forced.take_if(|f| f.revision <= revision && fits);
     }
 
@@ -170,7 +181,7 @@ impl State {
         let up = |n: NodeId| std::iter::successors(Some(n), |&n| self.doc.node(n).parent.or_else(|| self.doc.shadow_host(n)));
         if id != Document::ROOT && self.box_now(id).is_none() {
             // Hidden elements have none either, but they were there for the last layout.
-            if id.index() >= self.laid_now().nodes && self.doc.is_connected(id) {
+            if (m.sheets.is_some() || id.index() >= self.laid_now().nodes) && self.doc.is_connected(id) {
                 self.force_layout(0.5);
             }
             return;
@@ -178,7 +189,9 @@ impl State {
         let restyled = |n: NodeId| m.restyled.get(&n).is_some_and(|(_, inside)| !inside || n != id);
         if m.resized || (!m.restyled.is_empty() && up(id).any(restyled)) {
             self.force_layout(1.0);
-        } else if content && m.grown.keys().chain(m.restyled.keys()).any(|&n| n == Document::ROOT || up(n).any(|a| a == id)) {
+        } else if m.sheets.is_some()
+            || content && m.grown.keys().chain(m.restyled.keys()).any(|&n| n == Document::ROOT || up(n).any(|a| a == id))
+        {
             self.force_layout(0.5);
         }
     }
@@ -186,7 +199,10 @@ impl State {
     /// Lays the page out if a script has changed anything about it.
     pub fn bring_all_up_to_date(&mut self) {
         let m = &self.measuring;
-        if self.laid.page != (0.0, 0.0) && self.viewport.0 >= 1.0 && (m.resized || !m.restyled.is_empty() || !m.grown.is_empty()) {
+        if self.laid.page != (0.0, 0.0)
+            && self.viewport.0 >= 1.0
+            && (m.resized || m.sheets.is_some() || !m.restyled.is_empty() || !m.grown.is_empty())
+        {
             self.force_layout(0.5);
         }
     }
@@ -206,6 +222,7 @@ impl State {
         self.measuring.forced = Some(Forced { revision: self.revision_now(), laid });
         self.measuring.restyled.clear();
         self.measuring.grown.clear();
+        self.measuring.sheets = None;
         self.measuring.resized = false;
         self.measuring.spent += t.elapsed();
         tracing::debug!(ms = t.elapsed().as_secs_f32() * 1000.0, "layout forced by a script");

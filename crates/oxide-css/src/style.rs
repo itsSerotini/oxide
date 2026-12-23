@@ -684,6 +684,18 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "margin-inline" => &["margin-left", "margin-right"],
         "padding-block" => &["padding-top", "padding-bottom"],
         "padding-inline" => &["padding-left", "padding-right"],
+        "inset-inline" => &["left", "right"],
+        "inset-block" => &["top", "bottom"],
+        "border-inline-width" => &["border-left-width", "border-right-width"],
+        "border-inline-style" => &["border-left-style", "border-right-style"],
+        "border-inline-color" => &["border-left-color", "border-right-color"],
+        "border-block-width" => &["border-top-width", "border-bottom-width"],
+        "border-block-style" => &["border-top-style", "border-bottom-style"],
+        "border-block-color" => &["border-top-color", "border-bottom-color"],
+        "border-inline" | "border-block" => {
+            let sides = if name == "border-inline" { ["border-left", "border-right"] } else { ["border-top", "border-bottom"] };
+            return Some(sides.iter().filter_map(|s| expand(s, v, wide)).flatten().collect());
+        }
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => &[],
         _ => return None,
     };
@@ -700,7 +712,22 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             let [t, r, b, l] = sides_expand(v)?;
             longhands.iter().map(|s| s.to_string()).zip([t, r, b, l]).collect()
         }
-        "margin-block" | "margin-inline" | "padding-block" | "padding-inline" | "overflow" | "gap" | "grid-gap" | "place-content" => {
+        "inset-inline"
+        | "inset-block"
+        | "border-inline-width"
+        | "border-inline-style"
+        | "border-inline-color"
+        | "border-block-width"
+        | "border-block-style"
+        | "border-block-color"
+        | "margin-block"
+        | "margin-inline"
+        | "padding-block"
+        | "padding-inline"
+        | "overflow"
+        | "gap"
+        | "grid-gap"
+        | "place-content" => {
             let (a, b) = match sig.as_slice() {
                 [a] => (pair(a), pair(a)),
                 [a, b] => (pair(a), pair(b)),
@@ -2333,6 +2360,14 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
     if is_root || s.float != Float::None || matches!(s.position, Position::Absolute | Position::Fixed) || parent_is_container {
         s.display = s.display.blockify();
     }
+    // A box that scrolls one way does both ways (CSS Overflow §3.1).
+    let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+    let with = |o: Overflow, other: Overflow| match o {
+        Overflow::Visible if scrolls(other) => Overflow::Auto,
+        Overflow::Clip if scrolls(other) => Overflow::Hidden,
+        o => o,
+    };
+    (s.overflow_x, s.overflow_y) = (with(s.overflow_x, s.overflow_y), with(s.overflow_y, s.overflow_x));
     for (style, width) in [
         (s.border_style.top, &mut s.border_width.top),
         (s.border_style.right, &mut s.border_width.right),
@@ -2509,6 +2544,45 @@ fn unprefix(name: &str) -> &str {
         "-webkit-mask-position" => "mask-position",
         "-webkit-mask-repeat" => "mask-repeat",
         "-webkit-background-size" => "background-size",
+        // Logical properties, for text that runs from left to right and top to bottom.
+        "inline-size" => "width",
+        "block-size" => "height",
+        "min-inline-size" => "min-width",
+        "min-block-size" => "min-height",
+        "max-inline-size" => "max-width",
+        "max-block-size" => "max-height",
+        "margin-inline-start" => "margin-left",
+        "margin-inline-end" => "margin-right",
+        "margin-block-start" => "margin-top",
+        "margin-block-end" => "margin-bottom",
+        "padding-inline-start" => "padding-left",
+        "padding-inline-end" => "padding-right",
+        "padding-block-start" => "padding-top",
+        "padding-block-end" => "padding-bottom",
+        "inset-inline-start" => "left",
+        "inset-inline-end" => "right",
+        "inset-block-start" => "top",
+        "inset-block-end" => "bottom",
+        "border-inline-start" => "border-left",
+        "border-inline-end" => "border-right",
+        "border-block-start" => "border-top",
+        "border-block-end" => "border-bottom",
+        "border-inline-start-width" => "border-left-width",
+        "border-inline-end-width" => "border-right-width",
+        "border-block-start-width" => "border-top-width",
+        "border-block-end-width" => "border-bottom-width",
+        "border-inline-start-style" => "border-left-style",
+        "border-inline-end-style" => "border-right-style",
+        "border-block-start-style" => "border-top-style",
+        "border-block-end-style" => "border-bottom-style",
+        "border-inline-start-color" => "border-left-color",
+        "border-inline-end-color" => "border-right-color",
+        "border-block-start-color" => "border-top-color",
+        "border-block-end-color" => "border-bottom-color",
+        "border-start-start-radius" => "border-top-left-radius",
+        "border-start-end-radius" => "border-top-right-radius",
+        "border-end-start-radius" => "border-bottom-left-radius",
+        "border-end-end-radius" => "border-bottom-right-radius",
         n => n,
     }
 }
@@ -2782,6 +2856,36 @@ mod tests {
     fn invalid_background_shorthand_is_ignored() {
         let (d, s) = styles("<div id=a>x</div>", "#a { background: #f00 } #a { background: frobnicate(1) #00f }");
         assert_eq!(by_id(&d, &s, "a").background(), Rgba::rgb(0xff0000));
+    }
+
+    #[test]
+    fn a_box_that_scrolls_one_way_scrolls_both() {
+        let of = |css: &str| {
+            let doc = oxide_html::parse(&format!("<div style='{css}'></div>"));
+            let styles = compute_styles(&doc, &[], &StyleContext::default());
+            let s = styles.get(doc.find_element("div").unwrap()).unwrap();
+            (s.overflow_x, s.overflow_y)
+        };
+        assert_eq!(of("overflow-y:hidden"), (Overflow::Auto, Overflow::Hidden));
+        assert_eq!(of("overflow-x:auto;overflow-y:clip"), (Overflow::Auto, Overflow::Hidden));
+        assert_eq!(of("overflow-x:clip"), (Overflow::Clip, Overflow::Visible));
+    }
+
+    #[test]
+    fn logical_properties_set_the_physical_ones() {
+        let doc = oxide_html::parse(
+            "<div style='padding-block-end:50%;margin-inline:auto 2px;inset-inline-start:3px;inset-block:4px;border-inline:1px solid red;
+              border-block-end:2px solid;border-start-end-radius:5px;max-inline-size:9px;padding-left:1px;padding-inline-start:6px'></div>",
+        );
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let s = styles.get(doc.find_element("div").unwrap()).unwrap();
+        assert_eq!((s.padding.bottom.percent, s.padding.left.px), (50.0, 6.0));
+        assert_eq!((s.margin.left, s.margin.right), (LPA::Auto, LPA::Lp(LP::px(2.0))));
+        assert_eq!((s.inset.left, s.inset.top, s.inset.bottom), (LPA::Lp(LP::px(3.0)), LPA::Lp(LP::px(4.0)), LPA::Lp(LP::px(4.0))));
+        let b = s.border_width;
+        assert_eq!((b.left, b.right, b.top, b.bottom), (1.0, 1.0, 0.0, 2.0));
+        assert_eq!(s.max_width, Some(LP::px(9.0)));
+        assert!(supports("margin-inline-start", "auto") && !supports("inset-inline", "red"));
     }
 
     #[test]

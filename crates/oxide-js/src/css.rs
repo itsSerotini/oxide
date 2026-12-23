@@ -78,7 +78,7 @@ impl State {
             _ => self.doc.node(n).parent,
         };
         if owner.is_some_and(|o| is_sheet_element(&self.doc, o)) {
-            self.sheet_generation += 1;
+            self.script_changed_sheets();
         }
     }
 
@@ -239,7 +239,7 @@ fn set_sheet_text(c: &mut Call) -> Result<Value> {
     let css = c.str(1)?;
     on_node(c, (), |st, id| {
         st.doc.set_style_text(id, &css);
-        st.sheet_generation += 1;
+        st.script_changed_sheets();
         st.touch();
     });
     Ok(Value::Undefined)
@@ -251,7 +251,7 @@ fn set_constructed_sheet(c: &mut Call) -> Result<Value> {
     if let Some(id) = c.num(0) {
         with(|st| {
             st.doc.set_constructed_sheet(id as u32, &css);
-            st.sheet_generation += 1;
+            st.script_changed_sheets();
             st.touch();
         });
     }
@@ -263,7 +263,7 @@ fn set_adopted_sheets(c: &mut Call) -> Result<Value> {
     let sheets: Vec<u32> = c.nums(1)?.into_iter().map(|n| n as u32).collect();
     on_node(c, (), |st, id| {
         st.doc.set_adopted_sheets(id, sheets);
-        st.sheet_generation += 1;
+        st.script_changed_sheets();
         st.touch();
     });
     Ok(Value::Undefined)

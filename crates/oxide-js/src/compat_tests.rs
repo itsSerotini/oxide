@@ -1339,6 +1339,22 @@ fn resize_handlers_measure_the_new_layout() {
 }
 
 #[test]
+fn measuring_after_new_rules_lays_the_page_out() {
+    // Twitch adds the rules for a tag's classes while it makes the tag, and measures it
+    // before the browser gets to lay it out.
+    let mut r = rt(
+        "<!doctype html><style>body{margin:0}</style><style id=s></style><div id=a><div id=b class=tag><b style='display:inline-block;width:30px'>x</b></div></div>",
+    );
+    r.set_viewport(1000.0, 600.0);
+    let b = find_id(&r, "b");
+    r.set_layout([(b, [0.0, 0.0, 1000.0, 10.0])], (1000.0, 600.0));
+    run(&mut r, "window.width = () => document.getElementById('b').getBoundingClientRect().width;");
+    expect(&mut r, &[("width()", "1000")]);
+    // In one go: rules are handed over later than that by themselves.
+    expect(&mut r, &[("(document.getElementById('s').sheet.insertRule('.tag{display:inline-block}', 0), width())", "30")]);
+}
+
+#[test]
 fn measuring_what_was_just_restyled_lays_it_out() {
     // YouTube's watch page: a custom property on the page narrows the sidebar, and the
     // player is measured right after. It read the size of the layout before.
