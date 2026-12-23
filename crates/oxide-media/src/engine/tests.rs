@@ -316,11 +316,12 @@ mod webm {
             eprintln!("no VP9 encoder: skipped");
             return;
         };
-        // With an index, with one that points to nowhere, without one, and with no duration.
+        // With an index, with ones that point into something or behind the end, without
+        // one and with no duration.
         let plain = [ebml(), el(0x1853_8067, &[info(None), tracks.clone(), clusters.iter().flat_map(|c| c.1.clone()).collect()].concat())];
-        let files =
-            [with_index(tracks.clone(), Some(4000.0), &clusters, false), with_index(tracks, Some(4000.0), &clusters, true), plain.concat()];
-        for (i, file) in files.iter().enumerate() {
+        let files = [0, 3, 1 << 40].map(|off| with_index(tracks.clone(), Some(4000.0), &clusters, off)).into_iter().chain([plain.concat()]);
+        for (i, file) in files.enumerate() {
+            let file = &file;
             let rec = Arc::new(Rec::default());
             let mut e = Engine::new(caps(), rec.clone());
             e.command(Command::AttachUrl { player: 1, node: 9, url: "https://a.test/clip".into() });
@@ -329,7 +330,7 @@ mod webm {
             let ev = rec.take_events();
             let meta = ev.iter().find_map(|e| if let Event::LoadedMeta { info, .. } = e { Some(info.clone()) } else { None }).unwrap();
             assert_eq!((meta.width, meta.height, meta.has_video, meta.has_audio), (320, 240, true, true));
-            if i == 2 {
+            if i == 3 {
                 assert!(meta.duration.is_infinite());
                 assert!(ev.iter().any(|e| matches!(e, Event::Duration { duration, .. } if (3.9..4.1).contains(duration))), "{ev:?}");
             } else {
@@ -365,7 +366,7 @@ mod webm {
         let sound = crate::webm::tests::tracks(None, Some((2, b"A_OPUS", &opus_silence(0).0)), (0, 0));
         for index in [true, false] {
             let file = if index {
-                with_index(sound.clone(), Some(24_000.0), &later, false)
+                with_index(sound.clone(), Some(24_000.0), &later, 0)
             } else {
                 [ebml(), el(0x1853_8067, &[info(Some(24_000.0)), sound.clone(), later.iter().flat_map(|c| c.1.clone()).collect()].concat())]
                     .concat()
@@ -417,6 +418,25 @@ mod webm {
         e.command(Command::Play { player: 1 });
         e.clock(1, 0, 3_990_000, true);
         assert!(rec.take_events().iter().any(|e| matches!(e, Event::Ended { .. })));
+        // Tracks that change within one append: each frame goes with its own. The frame a
+        // `changeType` or an abort finds waiting isn't lost.
+        e.command(Command::AttachSource { player: 2, node: 9, ms: 2 });
+        e.command(Command::AddSourceBuffer { ms: 2, sb: 3, mime: r#"video/webm; codecs="vp9""#.into() });
+        let video = |private: &[u8]| {
+            let head = [ebml(), vec![0x18, 0x53, 0x80, 0x67, 0xff], info(None)].concat();
+            [head, crate::webm::tests::tracks(Some((1, b"V_VP9", private)), None, (2, 2))].concat()
+        };
+        let one = |ms: u64| cluster(ms, &[simple(1, 0, true, b"x"), simple(1, 40, false, b"y")]);
+        e.command(Command::Append { sb: 3, data: [video(b"1"), one(0), video(b"2"), one(80), video(b"3"), one(160)].concat() });
+        let shared = e.players[&2].shared.clone();
+        let configs: Vec<_> = shared.lock().slots[0].configs.iter().map(|t| t.codec.clone().unwrap().config).collect();
+        assert_eq!(configs, [b"1", b"2", b"3"]);
+        let unsized_cluster = [&[0x1f, 0x43, 0xb6, 0x75, 0xff, 0xe7, 0x81, 240][..], &simple(1, 0, true, b"z")].concat();
+        e.command(Command::Append { sb: 3, data: unsized_cluster });
+        e.command(Command::ChangeType { sb: 3, mime: r#"video/webm; codecs="vp9""#.into() });
+        let end = shared.lock().slots[0].buf.buffered().last().unwrap().1;
+        assert_eq!(end, 280_000);
+        rec.take_events();
         // What isn't WebM ends in an append error.
         e.command(Command::AddSourceBuffer { ms: 1, sb: 2, mime: r#"audio/webm; codecs="opus""#.into() });
         e.command(Command::Append { sb: 2, data: init_segment() });

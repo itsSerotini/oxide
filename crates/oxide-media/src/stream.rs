@@ -62,7 +62,7 @@ impl Stream {
         let parsed = self.parser.push(data);
         if let Some(t) = self.index_for {
             // Whatever came of it, the index isn't asked for again.
-            if self.parser.index_at().is_some() && parsed.is_ok() && self.read < MAX_HEAD {
+            if self.parser.at_index() && parsed.is_ok() && self.read < MAX_HEAD {
                 return self.pump(len, false, st);
             }
             if self.parser.index_at().is_some() {
@@ -78,7 +78,6 @@ impl Stream {
                 // An index that names a wrong place: without it, seeking is only slower.
                 if let Some((t, ..)) = self.seek
                     && self.parser.drop_index()
-                    && self.parser.place_of(t).is_some()
                 {
                     self.go_to(t, st);
                     return self.pump(len, false, st);
@@ -117,6 +116,11 @@ impl Stream {
         Step { meta: step.meta, notify: true, ..more }
     }
 
+    /// Whether it is known what the file holds.
+    pub fn has_tracks(&self) -> bool {
+        !self.tracks.is_empty()
+    }
+
     fn fail(&self, why: &str) -> Step {
         if self.tracks.is_empty() {
             Step { unsupported: Some(why.into()), ..Step::default() }
@@ -138,7 +142,12 @@ impl Stream {
         st.slots.clear();
         for t in &chosen {
             self.tracks.push((t.id, t.kind));
-            st.slots.push(Slot { sb: 0, kind: t.kind, configs: vec![(*t).clone()], buf: TrackBuffer::new(t.kind == TrackKind::Video) });
+            st.slots.push(Slot {
+                sb: 0,
+                kind: t.kind,
+                configs: vec![std::sync::Arc::new((*t).clone())],
+                buf: TrackBuffer::new(t.kind == TrackKind::Video),
+            });
         }
         self.knows_duration = movie.duration.is_some();
         let v = chosen.iter().find(|t| t.kind == TrackKind::Video);
@@ -196,8 +205,17 @@ impl Stream {
             return self.pump(len, false, st);
         }
         let last = self.parser.finish();
-        self.feed(last, st);
-        self.seek = None;
+        if self.feed(last, st) {
+            return self.pump(len, false, st);
+        }
+        if let Some((t, ..)) = self.seek.take()
+            && self.run.is_none()
+            && self.parser.drop_index()
+        {
+            // The index named a place behind the end.
+            self.go_to(t, st);
+            return self.pump(len, false, st);
+        }
         self.ended = true;
         st.eos = true;
         let end = st.slots.iter().filter_map(|s| s.buf.buffered().last().map(|r| r.1)).max();
@@ -219,7 +237,7 @@ impl Stream {
         {
             let target = st.position.saturating_add(READAHEAD);
             let there = st.slots.iter().all(|s| s.buf.buffered_end_from(st.position).is_some());
-            if front > target && (there || front > target.saturating_add(PATIENCE)) {
+            if front > target && self.seek.is_none() && (there || front > target.saturating_add(PATIENCE)) {
                 return Step::default();
             }
         }
@@ -236,6 +254,7 @@ impl Stream {
         if read && self.index_for.is_none() && st.slots.iter().all(|s| s.buf.buffered_end_from(t).is_some()) {
             // It is there, and reading goes on where it was.
             st.eos = self.ended;
+            self.seek = None;
             return (self.pump(len, in_flight, st), false);
         }
         self.run = None;
@@ -252,9 +271,9 @@ impl Stream {
     }
 
     fn go_to(&mut self, t: Micros, st: &mut PState) {
-        // Without any cluster yet it goes on where it is, at the start.
-        if let Some(at) = self.parser.place_of(t) {
-            self.read_from(at, t, MAX_BACK, st);
+        match self.parser.place_of(t) {
+            Some(at) => self.read_from(at, t, MAX_BACK, st),
+            None => self.parser.start_over(),
         }
     }
 

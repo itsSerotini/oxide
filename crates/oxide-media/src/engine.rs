@@ -260,8 +260,15 @@ pub(crate) struct Slot {
     pub(crate) sb: u32,
     pub(crate) kind: TrackKind,
     /// Track info of each init segment seen (index = `Sample::config`).
-    pub(crate) configs: Vec<Track>,
+    pub(crate) configs: Vec<Arc<Track>>,
     pub(crate) buf: TrackBuffer,
+}
+
+impl Slot {
+    /// The track's number in the init segment that frames with this config belong to.
+    fn track_of(&self, config: u32) -> Option<u32> {
+        self.configs.get((config as usize).checked_sub(1)?).map(|t| t.id)
+    }
 }
 
 /// A player's state, shared with its decode thread.
@@ -347,6 +354,8 @@ struct Buffer {
     window: (Micros, Micros),
     /// Init segments seen (the config id the next samples get).
     generation: u32,
+    /// The last init segment had a single track: whatever a fragment calls it, it is that.
+    one_track: bool,
     failed: bool,
 }
 
@@ -381,13 +390,23 @@ impl Engine {
                 src.sbs.push(sb);
                 self.buffers.insert(
                     sb,
-                    Buffer { ms, parser: Demuxer::of(&mime), offset: 0, window: (0, Micros::MAX), generation: 0, failed: false },
+                    Buffer {
+                        ms,
+                        parser: Demuxer::of(&mime),
+                        offset: 0,
+                        window: (0, Micros::MAX),
+                        generation: 0,
+                        one_track: false,
+                        failed: false,
+                    },
                 );
                 if let Some(p) = src.player.and_then(|p| self.players.get(&p)) {
                     p.shared.lock().waiting_init.push(sb);
                 }
             }
             Command::ChangeType { sb, mime } => {
+                self.release_held(|b, _| b == sb);
+                self.require_key(sb);
                 if let Some(b) = self.buffers.get_mut(&sb)
                     && crate::mime::is_type_supported(&mime, &self.caps)
                 {
@@ -430,17 +449,17 @@ impl Engine {
                 }
             }
             Command::Abort { sb } => {
+                self.release_held(|b, _| b == sb);
+                self.require_key(sb);
                 if let Some(b) = self.buffers.get_mut(&sb) {
                     b.parser.reset();
-                    let ms = b.ms;
-                    if let Some(p) = self.player_of(ms) {
-                        for s in p.shared.lock().slots.iter_mut().filter(|s| s.sb == sb) {
-                            s.buf.require_key();
-                        }
-                    }
                 }
             }
             Command::SetTimestampOffset { sb, offset } => {
+                // A frame waiting for its end belongs to the old offset.
+                if self.buffers.get(&sb).is_some_and(|b| b.offset != micros(offset)) {
+                    self.release_held(|b, _| b == sb);
+                }
                 if let Some(b) = self.buffers.get_mut(&sb) {
                     b.offset = micros(offset);
                 }
@@ -452,7 +471,7 @@ impl Engine {
             }
             Command::SetDuration { .. } => {}
             Command::EndOfStream { ms } => {
-                self.release_held(ms);
+                self.release_held(|_, m| m == ms);
                 if let Some(p) = self.player_of(ms) {
                     p.shared.lock().eos = true;
                     p.shared.cv.notify_all();
@@ -596,7 +615,7 @@ impl Engine {
         let player = self.sources.get(&ms).and_then(|s| s.player).and_then(|p| self.players.get(&p).map(|pl| (p, pl.shared.clone())));
         // Samples are buffered even without a player (they wait for an attach).
         let mut generation = b.generation;
-        let mut pending_tracks: Vec<Track> = Vec::new();
+        let mut pending_tracks: Vec<(u32, Track)> = Vec::new();
         let mut samples: Vec<Sample> = Vec::new();
         for p in parsed {
             match p {
@@ -616,7 +635,11 @@ impl Engine {
                         has_video: v.is_some(),
                         has_audio: playable.iter().any(|t| t.kind == TrackKind::Audio),
                     });
-                    pending_tracks.extend(playable.into_iter().cloned());
+                    b.one_track = movie.tracks.len() == 1;
+                    // Of several tracks of a kind, the first is played.
+                    for kind in [TrackKind::Video, TrackKind::Audio] {
+                        pending_tracks.extend(playable.iter().find(|t| t.kind == kind).map(|t| (generation, (*t).clone())));
+                    }
                 }
                 Parsed::Samples(s) => {
                     for mut x in s {
@@ -627,6 +650,7 @@ impl Engine {
             }
         }
         b.generation = generation;
+        let one_track = b.one_track;
         if let Some(e) = error {
             b.failed = true;
             self.out.event(Event::Appended { sb, buffered: Vec::new(), init: None, error: Some(e) });
@@ -635,7 +659,8 @@ impl Engine {
         let mut buffered = Vec::new();
         if let Some((_, shared)) = &player {
             let mut st = shared.lock();
-            for t in pending_tracks {
+            for (generation, t) in pending_tracks {
+                let t = Arc::new(t);
                 st.waiting_init.retain(|&s| s != sb);
                 match st.slots.iter_mut().find(|s| s.sb == sb && s.kind == t.kind) {
                     Some(slot) => {
@@ -644,20 +669,19 @@ impl Engine {
                         slot.configs.push(t);
                     }
                     None => {
-                        let mut configs = vec![t.clone(); generation as usize - 1];
                         let kind = t.kind;
-                        configs.push(t);
+                        let configs = vec![t; generation as usize];
                         st.slots.push(Slot { sb, kind, configs, buf: TrackBuffer::new(kind == TrackKind::Video) });
                     }
                 }
             }
             let position = st.position;
             // Samples go to the slot of their track's kind in this source buffer.
-            let kinds: Vec<(u32, TrackKind)> =
-                st.slots.iter().filter(|s| s.sb == sb).filter_map(|s| s.configs.last().map(|t| (t.id, s.kind))).collect();
+            let mine: Vec<&Slot> = st.slots.iter().filter(|s| s.sb == sb).collect();
             let mut by_kind: HashMap<TrackKind, Vec<Sample>> = HashMap::new();
             for s in samples {
-                let kind = kinds.iter().find(|(id, _)| *id == s.track).map(|(_, k)| *k).or_else(|| (kinds.len() == 1).then(|| kinds[0].1));
+                let kind = mine.iter().find(|x| x.track_of(s.config) == Some(s.track)).map(|x| x.kind);
+                let kind = kind.or_else(|| (one_track && mine.len() == 1).then(|| mine[0].kind));
                 if let Some(k) = kind {
                     by_kind.entry(k).or_default().push(s);
                 }
@@ -685,18 +709,29 @@ impl Engine {
     }
 
     /// A WebM frame lasts until the next: at the end of the stream the last ones come out.
-    fn release_held(&mut self, ms: u32) {
-        let Some(shared) = self.player_of(ms).map(|p| p.shared.clone()) else { return };
-        for (&sb, b) in self.buffers.iter_mut().filter(|(_, b)| b.ms == ms && !b.failed) {
+    /// So do those of a source buffer whose parser starts afresh. `which` gets the source
+    /// buffer and its media source.
+    fn release_held(&mut self, which: impl Fn(u32, u32) -> bool) {
+        for (&sb, b) in self.buffers.iter_mut().filter(|(sb, b)| which(**sb, b.ms) && !b.failed) {
+            let player = self.sources.get(&b.ms).and_then(|s| s.player).and_then(|p| self.players.get(&p));
+            let Some(shared) = player.map(|p| p.shared.clone()) else { continue };
             let Demuxer::WebM(p) = &mut b.parser else { continue };
             for mut s in p.finish() {
                 s.config = b.generation;
                 let mut st = shared.lock();
-                let slot = st.slots.iter_mut().find(|x| x.sb == sb && x.configs.last().is_some_and(|t| t.id == s.track));
+                let slot = st.slots.iter_mut().find(|x| x.sb == sb && x.track_of(s.config) == Some(s.track));
                 if let Some(slot) = slot {
                     slot.buf.append(vec![s], b.offset, b.window);
                 }
             }
+        }
+    }
+
+    /// The next frame of a source buffer has to be a keyframe.
+    fn require_key(&mut self, sb: u32) {
+        let Some(p) = self.buffers.get(&sb).map(|b| b.ms).and_then(|ms| self.player_of(ms)) else { return };
+        for s in p.shared.lock().slots.iter_mut().filter(|s| s.sb == sb) {
+            s.buf.require_key();
         }
     }
 
@@ -853,7 +888,7 @@ fn next_sample(st: &PState, kind: TrackKind, cursor: Option<Micros>) -> Option<(
         None => slot.buf.get(slot.buf.seek_index(st.position)?)?,
     };
     let cfg = slot.configs.get((s.config as usize).saturating_sub(1)).or(slot.configs.last())?;
-    Some((s.clone(), cfg.clone()))
+    Some((s.clone(), (**cfg).clone()))
 }
 
 /// A decoder and where it is.
@@ -1005,20 +1040,31 @@ fn decode_loop(player: PlayerId, shared: Arc<Shared>, out: Arc<dyn Output>) {
 
 fn decode_video(lane: &mut Lane<VideoDecoder>, s: &Sample, t: &Track) -> Result<Vec<VideoFrame>, String> {
     let cfg = t.codec.clone().ok_or("no codec")?;
+    let mut out = Vec::new();
     if lane.dec.as_ref().is_none_or(|(_, g, c)| *g != s.config && *c != cfg) {
+        // What the one before still holds.
+        if let Some((mut old, ..)) = lane.dec.take() {
+            out = old.drain().unwrap_or_default();
+        }
         lane.dec = Some((VideoDecoder::new(&cfg, t).map_err(|e| e.to_string())?, s.config, cfg));
     }
     let (d, _, _) = lane.dec.as_mut().ok_or("no decoder")?;
-    d.push(s).map_err(|e| e.to_string())
+    out.extend(d.push(s).map_err(|e| e.to_string())?);
+    Ok(out)
 }
 
 fn decode_audio(lane: &mut Lane<AudioDecoder>, s: &Sample, t: &Track) -> Result<Vec<AudioChunk>, String> {
     let cfg = t.codec.clone().ok_or("no codec")?;
+    let mut out = Vec::new();
     if lane.dec.as_ref().is_none_or(|(_, g, c)| *g != s.config && *c != cfg) {
+        if let Some((mut old, ..)) = lane.dec.take() {
+            out = old.drain().unwrap_or_default();
+        }
         lane.dec = Some((AudioDecoder::new(&cfg, t).map_err(|e| e.to_string())?, s.config, cfg));
     }
     let (d, _, _) = lane.dec.as_mut().ok_or("no decoder")?;
-    d.push(s).map_err(|e| e.to_string())
+    out.extend(d.push(s).map_err(|e| e.to_string())?);
+    Ok(out)
 }
 
 #[cfg(test)]

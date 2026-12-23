@@ -141,6 +141,22 @@ fn clusters_of_unknown_size_end_at_the_next() {
 }
 
 #[test]
+fn frames_come_out_before_the_tracks_of_the_next_segment() {
+    let mut p = Parser::new();
+    let open_cluster = open(id::CLUSTER, &[num(id::TIMESTAMP, 0), simple(1, 0, true, b"a")].concat());
+    let parsed = p.push(&[header_bytes(), open_cluster, header_bytes(), second(0, true)].concat()).unwrap();
+    assert!(
+        matches!(&parsed[..], [Parsed::Init(_), Parsed::Samples(a), Parsed::Init(_), Parsed::Samples(_)] if a.len() == 1),
+        "{parsed:?}"
+    );
+    // Half a header, then an abort: its tracks are forgotten.
+    let mut p = Parser::new();
+    p.push(&[ebml(), open(id::SEGMENT, &[]), tracks(Some(VP9), None, (2, 2))].concat()).unwrap();
+    p.reset();
+    assert!(p.push(&second(0, true)).is_err());
+}
+
+#[test]
 fn an_abort_goes_on_with_a_cluster() {
     let mut p = Parser::new();
     p.push(&header_bytes()).unwrap();
@@ -240,13 +256,14 @@ fn survives_garbage() {
     }
 }
 
-/// A file with its index at the end and what points there at the start.
-pub(crate) fn with_index(tracks: Vec<u8>, duration: Option<f64>, clusters: &[(u64, Vec<u8>)], wrong: bool) -> Vec<u8> {
+/// A file with its index at the end and what points there at the start; the places in it
+/// are `off` too far.
+pub(crate) fn with_index(tracks: Vec<u8>, duration: Option<f64>, clusters: &[(u64, Vec<u8>)], off: u64) -> Vec<u8> {
     let seek = |at: u64| el(id::SEEK_HEAD, &el(id::SEEK, &[el(id::SEEK_ID, &id::CUES.to_be_bytes()), num(id::SEEK_POSITION, at)].concat()));
     let mut body = [seek(0), info(duration), tracks].concat();
     let mut cues = Vec::new();
     for (ms, c) in clusters {
-        let at = body.len() as u64 + if wrong { 3 } else { 0 };
+        let at = body.len() as u64 + off;
         cues.extend(el(id::CUE_POINT, &[num(id::CUE_TIME, *ms), el(id::CUE_TRACK_POSITIONS, &num(id::CUE_CLUSTER_POSITION, at))].concat()));
         body.extend_from_slice(c);
     }
@@ -259,7 +276,7 @@ pub(crate) fn with_index(tracks: Vec<u8>, duration: Option<f64>, clusters: &[(u6
 #[test]
 fn the_index_tells_where_to_go() {
     let file =
-        with_index(tracks(Some(VP9), None, (2, 2)), None, &[(0, second(0, true)), (1000, second(1, true)), (2000, second(2, true))], false);
+        with_index(tracks(Some(VP9), None, (2, 2)), None, &[(0, second(0, true)), (1000, second(1, true)), (2000, second(2, true))], 0);
     let mut p = Parser::new();
     p.push(&file[..600]).unwrap();
     let at = p.index_at().unwrap();

@@ -201,6 +201,8 @@ pub struct Parser {
     cluster_at: u64,
     cues: Vec<(Micros, u64)>,
     cues_at: Option<u64>,
+    /// The index was no good: it isn't looked at again.
+    no_index: bool,
 }
 
 impl Default for Parser {
@@ -228,12 +230,19 @@ impl Parser {
             cluster_at: 0,
             cues: Vec::new(),
             cues_at: None,
+            no_index: false,
         }
     }
 
     /// Forgets a started element, as `SourceBuffer.abort()` asks: next comes a cluster, or
     /// another initialisation segment.
     pub fn reset(&mut self) {
+        if std::mem::take(&mut self.fresh) {
+            // The initialisation segment wasn't complete.
+            self.tracks.clear();
+            self.states.clear();
+        }
+        self.clusters.clear();
         self.continue_at(0);
     }
 
@@ -272,10 +281,21 @@ impl Parser {
         self.cues_at.filter(|_| self.cues.is_empty())
     }
 
+    /// Whether what is read is still the index, after going to where it should be.
+    pub fn at_index(&self) -> bool {
+        self.index_at().is_some_and(|i| self.at <= i)
+    }
+
     /// The file's index turned out to be wrong, or can't be had. False: there was none.
     pub fn drop_index(&mut self) -> bool {
+        self.no_index = true;
         self.cues_at = None;
         !std::mem::take(&mut self.cues).is_empty()
+    }
+
+    /// Goes back to the start of the segment.
+    pub fn start_over(&mut self) {
+        self.continue_at(self.segment_at);
     }
 
     /// Where to read from to play at `t`: the last known cluster that starts at or before it.
@@ -325,6 +345,7 @@ impl Parser {
         r?;
         self.buf = buf;
         self.buf.drain(..p);
+        self.at = start.saturating_add(p as u64);
         if !samples.is_empty() {
             out.push(Parsed::Samples(samples));
         }
@@ -378,7 +399,7 @@ impl Parser {
                         if left.is_some_and(|l| size.is_none_or(|s| s.saturating_add(head as u64) > l)) {
                             return Err(Error("a WebM element is larger than its parent"));
                         }
-                        let Some(content) = whole(MAX_BLOCK)? else { return Ok(0) };
+                        let Some(content) = whole(if id == id::TIMESTAMP { 8 } else { MAX_BLOCK })? else { return Ok(0) };
                         match id {
                             id::TIMESTAMP => {
                                 self.cluster_time = uint(content)?;
@@ -419,6 +440,7 @@ impl Parser {
                 self.clusters.clear();
                 self.cues.clear();
                 self.cues_at = None;
+                self.no_index = false;
                 self.duration = None;
                 self.informed = false;
                 self.scale = 1_000_000;
@@ -446,7 +468,7 @@ impl Parser {
                 self.seek_head(content)?;
                 Ok(head + content.len())
             }
-            (id::CUES, _) if size.is_some_and(|s| s <= MAX_META) => {
+            (id::CUES, _) if !self.no_index && size.is_some_and(|s| s <= MAX_META) => {
                 let Some(content) = whole(MAX_META)? else { return Ok(0) };
                 // A broken index only makes seeking slower.
                 if self.index(content).is_err() {
@@ -459,9 +481,7 @@ impl Parser {
                 if self.states.is_empty() && self.tracks.is_empty() {
                     return Err(Error("WebM media before its tracks"));
                 }
-                if std::mem::take(&mut self.fresh) {
-                    out.push(Parsed::Init(Movie { tracks: self.tracks.clone(), duration: self.duration, tables: Vec::new() }));
-                }
+                self.hand_out_tracks(out, samples);
                 self.level = Level::Cluster(size);
                 self.cluster_at = self.at;
                 self.cluster_time = 0;
@@ -474,11 +494,20 @@ impl Parser {
         .inspect(|_| {
             // The tracks and what `Info` says of them can come in either order, but MSE
             // wants to know of them before the first cluster.
-            if self.fresh && self.informed {
-                self.fresh = false;
-                out.push(Parsed::Init(Movie { tracks: self.tracks.clone(), duration: self.duration, tables: Vec::new() }));
+            if self.informed {
+                self.hand_out_tracks(out, samples);
             }
         })
+    }
+
+    /// Reports the tracks once, after the frames of the ones before them.
+    fn hand_out_tracks(&mut self, out: &mut Vec<Parsed>, samples: &mut Vec<Sample>) {
+        if std::mem::take(&mut self.fresh) {
+            if !samples.is_empty() {
+                out.push(Parsed::Samples(std::mem::take(samples)));
+            }
+            out.push(Parsed::Init(Movie { tracks: self.tracks.clone(), duration: self.duration, tables: Vec::new() }));
+        }
     }
 
     /// Remembers a cluster, if it is in order: else it would be of no use to look up.
@@ -625,7 +654,7 @@ impl Parser {
                     _ => {}
                 }
             }
-            if what == id::CUES as u64 {
+            if what == id::CUES as u64 && !self.no_index {
                 self.cues_at = at.and_then(|a| a.checked_add(self.segment_at));
             }
         }

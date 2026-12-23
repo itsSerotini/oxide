@@ -130,7 +130,11 @@ impl Progressive {
         let chunk = match result {
             Ok(c) => c,
             Err(e) => {
-                let before_meta = matches!(self.phase, Phase::Scanning { .. } | Phase::ReadingMoov { .. });
+                let before_meta = match &self.phase {
+                    Phase::Scanning { .. } | Phase::ReadingMoov { .. } => true,
+                    Phase::Stream(s) => !s.has_tracks(),
+                    _ => false,
+                };
                 self.phase = Phase::Failed;
                 return if before_meta {
                     Step { unsupported: Some(e), ..Step::default() }
@@ -294,7 +298,7 @@ impl Progressive {
             st.slots.push(Slot {
                 sb: 0,
                 kind: pt.track.kind,
-                configs: vec![pt.track.clone()],
+                configs: vec![Arc::new(pt.track.clone())],
                 buf: TrackBuffer::new(pt.track.kind == TrackKind::Video),
             });
         }
