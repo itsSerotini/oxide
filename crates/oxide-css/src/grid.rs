@@ -197,6 +197,70 @@ pub fn template_areas(v: &[CV]) -> Option<Option<Arc<GridAreas>>> {
     Some(Some(Arc::new(GridAreas { rows: rows.len(), cols, areas })))
 }
 
+/// `grid-template`, and with `all` `grid`: the values of `grid-template-rows`, `-columns`
+/// and `-areas`, then `grid-auto-rows`, `-columns` and `-flow`.
+pub fn shorthand(v: &[CV], all: bool) -> Option<[Vec<CV>; 6]> {
+    let word = |s: &str| vec![CV::Token(Token::Ident(s.into()))];
+    let is = |c: &CV, s: &str| c.ident().is_some_and(|k| k.eq_ignore_ascii_case(s));
+    let is_string = |c: &CV| matches!(c, CV::Token(Token::String(_)));
+    let mut out = [word("none"), word("none"), word("none"), word("auto"), word("auto"), word("row")];
+    let parts: Vec<Vec<CV>> = slash_parts(v).into_iter().map(|p| p.into_iter().cloned().collect()).collect();
+    if parts.iter().any(Vec::is_empty) {
+        return None;
+    }
+    if all && let [rows, columns] = parts.as_slice() {
+        // The side with `auto-flow` gives the automatic tracks, the other one the template.
+        let flows = |side: &[CV]| side.iter().any(|c| is(c, "auto-flow"));
+        let tracks = |side: &[CV]| -> Vec<CV> { side.iter().filter(|c| !is(c, "auto-flow") && !is(c, "dense")).cloned().collect() };
+        let across = flows(columns);
+        if across || flows(rows) {
+            let (auto, template) = if across { (columns, rows) } else { (rows, columns) };
+            if flows(template) {
+                return None;
+            }
+            out[usize::from(!across)] = template.clone();
+            let tracks = tracks(auto);
+            if !tracks.is_empty() {
+                out[if across { 4 } else { 3 }] = tracks;
+            }
+            out[5] = word(if across { "column" } else { "row" });
+            return Some(out);
+        }
+    }
+    match parts.as_slice() {
+        [one] if one.len() == 1 && is(&one[0], "none") => {}
+        [rows, rest @ ..] if rest.len() < 2 && rows.iter().any(is_string) => {
+            // A string for each row, each with a size or none.
+            let (mut areas, mut sizes, mut sized) = (Vec::new(), Vec::new(), true);
+            for c in rows {
+                if is_string(c) {
+                    if !sized {
+                        sizes.extend(word("auto"));
+                    }
+                    areas.push(c.clone());
+                    sized = false;
+                } else if !matches!(c, CV::Block { open: '[', .. }) {
+                    if sized {
+                        return None;
+                    }
+                    sizes.push(c.clone());
+                    sized = true;
+                }
+            }
+            if !sized {
+                sizes.extend(word("auto"));
+            }
+            (out[0], out[2]) = (sizes, areas);
+            if let [columns] = rest {
+                out[1] = columns.clone();
+            }
+        }
+        [rows, columns] => (out[0], out[1]) = (rows.clone(), columns.clone()),
+        _ => return None,
+    }
+    Some(out)
+}
+
 /// One `grid-row-start` (etc.) value.
 pub fn grid_line(parts: &[&CV]) -> Option<GridLine> {
     let int = |c: &CV| match c {

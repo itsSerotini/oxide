@@ -291,7 +291,8 @@ impl<'a> Builder<'a> {
     fn field_text(&self, n: NodeId) -> (String, bool) {
         let value = self.form.value(self.doc, n);
         if value.is_empty() {
-            let ph = self.doc.element(n).and_then(|e| e.attr("placeholder")).unwrap_or("");
+            let own = || self.doc.element(n).and_then(|e| e.attr("placeholder"));
+            let ph = oxide_html::form::date_format(self.doc, n).or_else(own).unwrap_or("");
             return (ph.to_string(), true);
         }
         if oxide_html::form::is_password(self.doc, n) {

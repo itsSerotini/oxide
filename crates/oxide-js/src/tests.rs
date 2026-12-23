@@ -1190,3 +1190,15 @@ fn canvas_2d_draws_and_reads_back() {
     let (_, w, h, px) = frames.iter().find(|f| f.1 == 8).unwrap();
     assert_eq!((*w, *h, px.len()), (8, 20, 8 * 20 * 4), "resizing cleared it to the new size");
 }
+
+#[test]
+fn date_and_time_fields_take_typing() {
+    let mut r = rt("<body><input id=t type=time max=18:00><input id=d type=date value=2026-02-30></body>");
+    r.eval("t.focus(); window.seen = []; t.oninput = () => seen.push(t.value || t.validity.badInput)").unwrap();
+    for c in "19:30".chars() {
+        r.insert_text(&c.to_string());
+    }
+    assert_eq!(r.eval("seen.join() + t.validity.rangeOverflow + '|' + d.value").unwrap(), "true,true,true,true,19:30true|");
+    r.eval("t.value = 'soon'").unwrap();
+    assert_eq!(r.eval("t.value + t.validity.badInput").unwrap(), "false");
+}

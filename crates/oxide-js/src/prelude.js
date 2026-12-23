@@ -1525,6 +1525,12 @@
         v.rangeOverflow = !!max && n > Number(max);
       }
     }
+    if (['date', 'time', 'month', 'week', 'datetime-local'].includes(ty)) {
+      const min = el.getAttribute('min'), max = el.getAttribute('max');
+      v.badInput = value === '' && O.hasText(el.__oxideId);
+      v.rangeUnderflow = value !== '' && !!min && value < min;
+      v.rangeOverflow = value !== '' && !!max && value > max;
+    }
     if (value !== '' && O.valueEdited(el.__oxideId)) {
       v.tooLong = el.maxLength >= 0 && value.length > el.maxLength;
       v.tooShort = el.minLength > 0 && value.length < el.minLength;
@@ -2294,11 +2300,6 @@
       }
     }
   };
-  Object.assign(H.HTMLDialogElement.prototype, {
-    show() { this.open = true; },
-    showModal() { this.open = true; },
-    close(v) { if (!this.open) return; this.open = false; if (v !== undefined) this.returnValue = String(v); this.dispatchEvent(new Event('close')); },
-  });
 
   // SVG. The DOM keeps no namespaces, so an element is SVG when it was created in the
   // SVG namespace or sits under an <svg> (where the parser put it).

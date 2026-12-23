@@ -45,6 +45,71 @@ impl FormState {
     }
 }
 
+/// For an `<input>` of a date or time type: how a value is written.
+pub fn date_format(doc: &Document, n: NodeId) -> Option<&'static str> {
+    let e = doc.element(n).filter(|e| &*e.name == "input")?;
+    Some(match e.attr("type")?.to_ascii_lowercase().as_str() {
+        "date" => "yyyy-mm-dd",
+        "time" => "hh:mm",
+        "month" => "yyyy-mm",
+        "week" => "yyyy-Www",
+        "datetime-local" => "yyyy-mm-ddThh:mm",
+        _ => return None,
+    })
+}
+
+/// What scripts and the form get for a date or time field's text: the value it stands
+/// for, or nothing while that's incomplete or no such date.
+pub fn date_value(format: &str, text: &str) -> String {
+    let number = |s: &str, digits: usize| (s.len() == digits && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u32>().ok())?;
+    let year = |s: &str| number(s, s.len().max(4)).filter(|&y| y > 0);
+    let leap = |y: u32| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let month = |s: &str| {
+        let (y, m) = s.split_once('-')?;
+        Some((year(y)?, number(m, 2).filter(|m| (1..=12).contains(m))?))
+    };
+    let date = |s: &str| {
+        let (ym, d) = s.rsplit_once('-')?;
+        let (y, m) = month(ym)?;
+        let days = match m {
+            2 => 28 + u32::from(leap(y)),
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        number(d, 2).filter(|d| (1..=days).contains(d))
+    };
+    let time = |s: &str| {
+        let mut parts = s.split(':');
+        let (h, m, seconds) = (parts.next()?, parts.next()?, parts.next());
+        let whole = seconds.map(|s| s.split_once('.').map_or((s, "0"), |(s, f)| (s, f)));
+        let fits = number(h, 2)? < 24
+            && number(m, 2)? < 60
+            && parts.next().is_none()
+            && whole.is_none_or(|(s, f)| number(s, 2).is_some_and(|s| s < 60) && f.len() <= 3 && number(f, f.len().max(1)).is_some());
+        fits.then_some(0)
+    };
+    let week = |s: &str| {
+        let (y, w) = s.split_once("-W")?;
+        let y = year(y)?;
+        // Years starting on a Thursday, and leap years on a Wednesday, have 53 weeks.
+        let first = (y - 1) as u64;
+        let weekday = (first + first / 4 - first / 100 + first / 400) % 7; // of 1 January, 0 = Monday
+        let weeks = 52 + u32::from(weekday == 3 || (weekday == 2 && leap(y)));
+        number(w, 2).filter(|w| (1..=weeks).contains(w))
+    };
+    let ok = match format {
+        "yyyy-mm-dd" => date(text).is_some(),
+        "hh:mm" => time(text).is_some(),
+        "yyyy-mm" => month(text).is_some(),
+        "yyyy-Www" => week(text).is_some(),
+        _ => match text.split_once(['T', ' ']) {
+            Some((d, t)) if date(d).is_some() && time(t).is_some() => return format!("{d}T{t}"),
+            _ => false,
+        },
+    };
+    if ok { text.to_string() } else { String::new() }
+}
+
 /// The value a control has before anyone types into it.
 pub fn default_value(doc: &Document, n: NodeId) -> String {
     match doc.element(n) {
@@ -64,7 +129,20 @@ pub fn is_text_field(doc: &Document, n: NodeId) -> bool {
         "textarea" => true,
         "input" => matches!(
             e.attr("type").map(str::to_ascii_lowercase).as_deref(),
-            None | Some("" | "text" | "search" | "email" | "url" | "tel" | "password" | "number")
+            None | Some(
+                "" | "text"
+                    | "search"
+                    | "email"
+                    | "url"
+                    | "tel"
+                    | "password"
+                    | "number"
+                    | "date"
+                    | "time"
+                    | "month"
+                    | "week"
+                    | "datetime-local"
+            )
         ),
         _ => false,
     }
@@ -95,4 +173,39 @@ pub fn mask(value: &str) -> String {
 /// Whether `n` is a password input (its value is drawn masked).
 pub fn is_password(doc: &Document, n: NodeId) -> bool {
     doc.element(n).is_some_and(|e| &*e.name == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password")))
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::date_value;
+
+    #[test]
+    fn only_whole_dates_and_times_are_values() {
+        let ok = [
+            ("yyyy-mm-dd", "2024-02-29"),
+            ("hh:mm", "09:30"),
+            ("hh:mm", "09:30:05.25"),
+            ("yyyy-mm", "2026-12"),
+            ("yyyy-Www", "2026-W53"),
+            ("yyyy-mm-ddThh:mm", "2026-01-31T23:59"),
+        ];
+        for (format, text) in ok {
+            assert_eq!(date_value(format, text), text);
+        }
+        assert_eq!(date_value("yyyy-mm-ddThh:mm", "2026-01-31 23:59"), "2026-01-31T23:59");
+        let bad = [
+            ("yyyy-mm-dd", "2023-02-29"),
+            ("yyyy-mm-dd", "2026-1-01"),
+            ("yyyy-mm-dd", ""),
+            ("hh:mm", "24:00"),
+            ("hh:mm", "9:3"),
+            ("hh:mm", "09:30:05."),
+            ("yyyy-mm", "2026-13"),
+            ("yyyy-Www", "2025-W53"),
+            ("yyyy-mm-ddThh:mm", "2026-01-31"),
+        ];
+        for (format, text) in bad {
+            assert_eq!(date_value(format, text), "", "{text}");
+        }
+    }
 }

@@ -8,10 +8,11 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>]";
+const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--type <text>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>]";
 /// Marks a `--wait` among the evals (they run in order).
 const WAIT: &str = "\u{0}wait ";
 const RESIZE: &str = "\u{0}resize ";
+const TYPE: &str = "\u{0}type ";
 
 fn main() -> anyhow::Result<()> {
     // A renderer process (started by the browser): its own minimal entry point.
@@ -53,6 +54,8 @@ fn main() -> anyhow::Result<()> {
             }
             // Between evals: let the page run for this many milliseconds.
             "--wait" => opts.eval.extend(it.next().map(|ms| format!("{WAIT}{ms}"))),
+            // Between evals: keys go to the focused element, 60 ms apart (`\n` is Enter).
+            "--type" => opts.eval.extend(it.next().map(|s| format!("{TYPE}{s}"))),
             "--width" => opts.width = it.next().and_then(|w| w.parse().ok()).unwrap_or(opts.width),
             "--height" => opts.height = it.next().and_then(|h| h.parse().ok()),
             // Between evals too: the window changes size.
@@ -209,9 +212,21 @@ fn load_with_scripts(
         }
     }
     for src in &opts.eval {
-        if let Some(ms) = src.strip_prefix(WAIT) {
-            let until = Instant::now() + Duration::from_millis(ms.parse().unwrap_or(0));
+        let typed: Option<Vec<char>> = src.strip_prefix(TYPE).map(|t| t.replace("\\n", "\n").chars().collect());
+        let wait = src.strip_prefix(WAIT).map(|ms| ms.parse().unwrap_or(0));
+        if let Some(ms) = wait.or(typed.as_ref().map(|t| 60 * t.len() as u64)) {
+            let started = Instant::now();
+            let until = started + Duration::from_millis(ms);
+            let mut keys = typed.iter().flatten().enumerate().peekable();
             while Instant::now() < until {
+                while let Some((_, c)) = keys.next_if(|(i, _)| started.elapsed() >= Duration::from_millis(60 * *i as u64)) {
+                    let key = if *c == '\n' { "Enter".to_string() } else { c.to_string() };
+                    let text = Some(if *c == '\n' { "\r".to_string() } else { key.clone() });
+                    let key = oxide_core::script::KeyInput { key, code: String::new(), text, mods: Default::default(), repeat: false };
+                    for down in [true, false] {
+                        loader.send(tab, oxide_core::script::HostMsg::Key { down, key: key.clone() });
+                    }
+                }
                 for e in loader.drain() {
                     if let LoadEvent::Updated { nav: n, page: p, .. } = e
                         && n == nav
@@ -222,7 +237,7 @@ fn load_with_scripts(
                 tell_geometry(&loader, tab, &page, &media, &mut text, &mut laid_out);
                 std::thread::sleep(Duration::from_millis(20));
             }
-            println!("waited {ms} ms");
+            println!("{} {ms} ms", if typed.is_some() { "typed for" } else { "waited" });
             continue;
         }
         if let Some(size) = src.strip_prefix(RESIZE) {

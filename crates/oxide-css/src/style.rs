@@ -647,6 +647,10 @@ fn sides_expand(v: &[CV]) -> Option<[Vec<CV>; 4]> {
 
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 
+/// What `grid` sets; `grid-template` only the first three.
+const GRID: &[&str] =
+    &["grid-template-rows", "grid-template-columns", "grid-template-areas", "grid-auto-rows", "grid-auto-columns", "grid-auto-flow"];
+
 /// Expands a shorthand into longhands; `None` if `name` is not a shorthand.
 fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<CV>)>> {
     let longhands: &[&str] = match name {
@@ -664,6 +668,8 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "grid-row" => &["grid-row-start", "grid-row-end"],
         "grid-column" => &["grid-column-start", "grid-column-end"],
         "grid-area" => &["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"],
+        "grid-template" => &GRID[..3],
+        "grid" => GRID,
         "place-self" => &["align-self", "justify-self"],
         "flex-flow" => &["flex-direction", "flex-wrap"],
         "list-style" => &["list-style-type", "list-style-position"],
@@ -706,6 +712,10 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             let a = pair(sig.first()?);
             let b = sig.get(1).map_or_else(|| a.clone(), |b| pair(b));
             vec![(longhands[0].into(), a), (longhands[1].into(), b)]
+        }
+        "grid-template" | "grid" => {
+            let values = crate::grid::shorthand(v, name == "grid").unwrap_or_default();
+            longhands.iter().map(|s| s.to_string()).zip(values).collect()
         }
         "grid-row-gap" | "grid-column-gap" => vec![(longhands[0].into(), v.to_vec())],
         "grid-row" | "grid-column" | "grid-area" => {
@@ -2772,6 +2782,31 @@ mod tests {
     fn invalid_background_shorthand_is_ignored() {
         let (d, s) = styles("<div id=a>x</div>", "#a { background: #f00 } #a { background: frobnicate(1) #00f }");
         assert_eq!(by_id(&d, &s, "a").background(), Rgba::rgb(0xff0000));
+    }
+
+    #[test]
+    fn grid_template_shorthands_expand() {
+        let of = |shorthand: &str, longhands: &str| {
+            let doc = oxide_html::parse(&format!("<div style='grid-auto-rows:9px;{shorthand}'></div><div style='{longhands}'></div>"));
+            let styles = compute_styles(&doc, &[], &StyleContext::default());
+            let [a, b] = doc.elements_by_tag("div").map(|n| styles.get(n).unwrap().clone()).collect::<Vec<_>>().try_into().unwrap();
+            let grid = |s: &ComputedStyle| {
+                let rows = (s.grid_template_rows.clone(), s.grid_auto_rows.clone(), s.grid_auto_flow_column);
+                (rows, s.grid_template_columns.clone(), s.grid_auto_columns.clone(), s.grid_template_areas.clone())
+            };
+            assert_eq!(grid(&a), grid(&b), "{shorthand}");
+        };
+        // As Next.js's documentation lays itself out.
+        of(
+            "grid-template: \"a b\" [x] \"a c\" 1fr / minmax(5px, 1fr) 2px",
+            "grid-auto-rows:9px;grid-template-areas:\"a b\" \"a c\";grid-template-rows:auto 1fr;grid-template-columns:minmax(5px, 1fr) 2px",
+        );
+        of("grid-template: 1px 2px / 3px", "grid-auto-rows:9px;grid-template-rows:1px 2px;grid-template-columns:3px");
+        of("grid-template: 1px", "grid-auto-rows:9px");
+        of("grid: none", "");
+        of("grid: \"a\" 5px / 6px", "grid-template-areas:\"a\";grid-template-rows:5px;grid-template-columns:6px");
+        of("grid: auto-flow dense 4px / 1fr 2fr", "grid-auto-rows:4px;grid-template-columns:1fr 2fr");
+        of("grid: 7px / auto-flow", "grid-template-rows:7px;grid-auto-flow:column");
     }
 
     #[test]

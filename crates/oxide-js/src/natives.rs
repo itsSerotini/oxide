@@ -1992,6 +1992,7 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("setFocus", set_focus_native, 2),
         ("takeChanged", take_changed, 1),
         ("getValue", get_value, 1),
+        ("hasText", has_text, 1),
         ("setValue", set_value, 2),
         ("valueEdited", value_edited, 1),
         ("caret", caret, 0),
@@ -2100,7 +2101,19 @@ fn take_changed(c: &mut Call) -> Result<Value> {
 }
 
 fn get_value(c: &mut Call) -> Result<Value> {
-    Ok(s(&on_node(c, String::new(), |st, id| st.value(id))))
+    let get = |st: &mut State, id| {
+        let text = st.value(id);
+        match oxide_html::form::date_format(&st.doc, id) {
+            Some(f) => oxide_html::form::date_value(f, &text),
+            None => text,
+        }
+    };
+    Ok(s(&on_node(c, String::new(), get)))
+}
+
+/// `hasText(id)`: whether a field shows text, be it a value or not (half a date isn't).
+fn has_text(c: &mut Call) -> Result<Value> {
+    Ok(on_node(c, false, |st, id| !st.value(id).is_empty()).into())
 }
 
 fn value_edited(c: &mut Call) -> Result<Value> {
@@ -2109,7 +2122,10 @@ fn value_edited(c: &mut Call) -> Result<Value> {
 
 fn set_value(c: &mut Call) -> Result<Value> {
     let v = c.str(1)?;
-    on_node(c, (), |st, id| st.set_value(id, v));
+    on_node(c, (), |st, id| {
+        let v = oxide_html::form::date_format(&st.doc, id).map_or_else(|| v.clone(), |f| oxide_html::form::date_value(f, &v));
+        st.set_value(id, v);
+    });
     Ok(Value::Undefined)
 }
 
