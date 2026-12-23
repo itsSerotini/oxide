@@ -1211,3 +1211,15 @@ fn a_checkbox_in_a_link_doesnt_follow_it() {
     r.eval("b.click()").unwrap();
     assert_eq!(r.eval("location.hash").unwrap(), "#there");
 }
+
+#[test]
+fn elements_are_globals_by_id_and_name() {
+    let mut r = rt("<body><img name=pic><p id=one></p></body>");
+    assert_eq!(r.eval("[typeof two, pic.tagName, one.tagName].join()").unwrap(), "undefined,IMG,P");
+    r.eval("one.id = 'two'").unwrap();
+    assert_eq!(r.eval("[typeof one, two.tagName].join()").unwrap(), "undefined,P");
+    r.eval("document.body.insertAdjacentHTML('beforeend', '<b id=three></b>')").unwrap();
+    assert_eq!(r.eval("three.tagName").unwrap(), "B");
+    r.eval("three.remove()").unwrap();
+    assert_eq!(r.eval("typeof three").unwrap(), "undefined");
+}

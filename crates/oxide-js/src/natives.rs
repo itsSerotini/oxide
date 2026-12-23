@@ -200,8 +200,9 @@ pub(crate) struct State {
     pub sheet_generation: u64,
     /// How many of the generations only changed an attribute.
     pub attribute_changes: u64,
-    /// Names no element has, as of a generation (see [`named_element`]).
-    unnamed: (u64, std::collections::HashSet<String>),
+    /// Every id and `name` seen on an element, and how many nodes were looked at (see
+    /// [`named_element`]).
+    pub names_seen: (usize, std::collections::HashSet<String>),
     /// The URL the document was loaded from (`url` changes with `pushState`).
     pub loaded_from: Url,
     pub styles: crate::css::Styles,
@@ -412,7 +413,7 @@ impl State {
             generation: 0,
             sheet_generation: 0,
             attribute_changes: 0,
-            unnamed: Default::default(),
+            names_seen: Default::default(),
             loaded_from: url.clone(),
             principal: url.origin().is_tuple().then(|| url.clone()),
             url,
@@ -602,6 +603,9 @@ fn set_attr(c: &mut Call) -> Result<Value> {
         record_attr(st, id, &name);
         st.mark_restyled(id, &name, Some(&value));
         st.doc.set_attr(id, &name, &value);
+        if name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name") {
+            st.names_seen.1.insert(value.clone());
+        }
         st.sheet_node_changed(id);
         st.check_link(id);
         st.touch_attribute();
@@ -1196,22 +1200,24 @@ fn by_id(c: &mut Call) -> Result<Value> {
 fn named_element(c: &mut Call) -> Result<Value> {
     let want = c.str(0)?;
     Ok(id_val(with(|st| {
-        if st.unnamed.0 != st.generation {
-            st.unnamed = (st.generation, Default::default());
+        // Pages look up globals that don't exist all the time: only a name that some
+        // element has had is worth a walk.
+        let (looked, seen) = &mut st.names_seen;
+        for i in *looked..st.doc.len() {
+            if let Some(e) = st.doc.element(NodeId(i as u32)) {
+                seen.extend(["id", "name"].iter().filter_map(|a| e.attr(a)).map(str::to_string));
+            }
         }
-        if want.is_empty() || st.unnamed.1.contains(&want) {
+        *looked = st.doc.len();
+        if want.is_empty() || !seen.contains(&want) {
             return None;
         }
-        let found = st.doc.descendants(Document::ROOT).find(|&n| {
+        st.doc.descendants(Document::ROOT).find(|&n| {
             st.doc.element(n).is_some_and(|e| {
                 e.id.as_deref() == Some(want.as_str())
                     || matches!(&*e.name, "embed" | "form" | "iframe" | "img" | "object") && e.attr("name") == Some(want.as_str())
             })
-        });
-        if found.is_none() {
-            st.unnamed.1.insert(want);
-        }
-        found
+        })
     })))
 }
 

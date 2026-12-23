@@ -129,6 +129,8 @@ fn scripts(doc: &Document, grown: &[Grown], out: &mut Vec<NodeId>) {
 
 impl State {
     fn write(&mut self, html: &str, writer: Option<NodeId>) -> Vec<NodeId> {
+        // `<html>` and `<body>` can get attributes later than they're made.
+        self.names_seen = Default::default();
         // Another script's writing starts somewhere else.
         if self.stream.as_ref().is_none_or(|s| s.place.is_some() && s.writer != writer) {
             let Some(w) = writer.filter(|&w| valid(&self.doc, w)) else { return Vec::new() };
