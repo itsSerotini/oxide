@@ -345,7 +345,7 @@ fn node_label(doc: &Document, n: NodeId, open: bool) -> String {
             format!("\"{short}{}\"", if t.chars().count() > 96 { "…" } else { "" })
         }
         NodeData::Comment(c) => format!("<!--{}-->", c.chars().take(64).collect::<String>()),
-        NodeData::Doctype { name } => format!("<!DOCTYPE {name}>"),
+        NodeData::Doctype { name, .. } => format!("<!DOCTYPE {name}>"),
         NodeData::Document => "#document".into(),
     }
 }

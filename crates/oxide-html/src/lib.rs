@@ -2,13 +2,8 @@
 //!
 //! [`parse`] runs a byte-oriented [`tokenizer`] (data, RCDATA, RAWTEXT, script data,
 //! tags, attributes, comments, doctype, character references) into a [`tree_builder`]
-//! that implements the error-recovery behaviour real pages depend on: implied
-//! `html`/`head`/`body`, auto-closing `p`/`li`/`dd`/`dt`/`option`/headings, implied
-//! table sections, void elements and the "any other end tag" recovery for misnesting.
+//! that follows the standard, error recovery included, as real pages depend on it.
 //! The result is an arena [`Document`] with interned names.
-//!
-//! Not yet: the adoption agency algorithm, active-formatting reconstruction, foster
-//! parenting and full foreign-content rules (SVG/MathML are parsed as plain elements).
 
 pub mod checked;
 pub mod dom;

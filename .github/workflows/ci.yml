@@ -37,6 +37,15 @@ jobs:
         run: cargo test --workspace
       - name: Benchmarks (quick run, keeps them compiling and working)
         run: cargo bench -p oxide-bench -- --test
+      # The tests themselves are fetched: a pinned commit's folders, see subset.txt.
+      - name: Fetched web-platform-tests
+        uses: actions/cache@v4
+        with:
+          path: target/wpt
+          key: wpt-${{ hashFiles('crates/oxide-wpt/subset.txt') }}
+      - name: Web platform tests (nothing that passed may stop passing)
+        timeout-minutes: 20
+        run: cargo run -p oxide-wpt -- --jobs 4
 
   # The declared `rust-version` in Cargo.toml must actually build.
   msrv:

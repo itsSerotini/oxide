@@ -176,8 +176,8 @@ impl LayoutWorker {
     }
 }
 
-fn run_layout(text: &mut TextSystem, page: &Arc<Page>, nav: u64, width: f32, height: f32, images: u64) -> CachedLayout {
-    let t = Instant::now();
+/// Lays a page out in a viewport.
+pub fn lay_out(text: &mut TextSystem, page: &Page, width: f32, height: f32) -> (DisplayList, oxide_layout::LayoutStats) {
     register_fonts(text, page);
     let mut m = PageMeasurer::new(text);
     let sizes = |n: NodeId| match page.document.element(n).is_some_and(|e| &*e.name == "video") {
@@ -185,7 +185,12 @@ fn run_layout(text: &mut TextSystem, page: &Arc<Page>, nav: u64, width: f32, hei
         true => page.players.size_of(n),
         false => node_image(page, n).map(|i| (i.width, i.height)),
     };
-    let (list, stats) = oxide_layout::layout_document_with(&page.document, &page.styles, &page.form, width, height, &mut m, &sizes);
+    oxide_layout::layout_document_with(&page.document, &page.styles, &page.form, width, height, &mut m, &sizes)
+}
+
+fn run_layout(text: &mut TextSystem, page: &Arc<Page>, nav: u64, width: f32, height: f32, images: u64) -> CachedLayout {
+    let t = Instant::now();
+    let (list, stats) = lay_out(text, page, width, height);
     let time = t.elapsed();
     tracing::info!(
         url = %page.url,

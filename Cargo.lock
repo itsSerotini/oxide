@@ -2676,6 +2676,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxide-wpt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mimalloc",
+ "oxide-core",
+ "oxide-css",
+ "oxide-gfx",
+ "oxide-html",
+ "oxide-layout",
+ "oxide-net",
+ "oxide-ui",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "page_size"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

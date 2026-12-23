@@ -1533,6 +1533,8 @@ struct RuleIndex<'a> {
     only_state: bool,
     /// Some indexed state selector has its state pseudo-class outside the subject.
     beyond_subject: bool,
+    /// Or outside of the subject's ancestors (`:has(:focus)`, `input:focus + label`).
+    beyond_subtree: bool,
 }
 
 impl<'a> RuleIndex<'a> {
@@ -1552,6 +1554,7 @@ impl<'a> RuleIndex<'a> {
                         if self.only_state && sel.state_beyond_subject() {
                             self.beyond_subject = true;
                         }
+                        self.beyond_subtree |= self.only_state && sel.state_beyond_subtree();
                         let ir = IndexedRule { selector: sel, block: &sr.block, origin, order: *order };
                         let subj = sel.subject();
                         let bucket = if let Some(id) = &subj.id {
@@ -1889,9 +1892,6 @@ fn style_parent(doc: &Document, id: NodeId) -> Option<NodeId> {
 /// Updates `styles` for a change of element state (`ctx.state` vs `styles.state`):
 /// only elements whose state-dependent rules match differently are restyled, together
 /// with their subtrees (for inheritance). Returns how many elements were restyled.
-///
-/// Not covered: state selectors reaching siblings (`a:hover + b`), which need a full
-/// [`compute_styles`].
 pub fn restyle_for_state(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext, styles: &mut Styles) -> usize {
     let old = styles.state;
     let new = ctx.state;
@@ -1927,6 +1927,10 @@ pub fn restyle_for_state(doc: &Document, author: &[&Stylesheet], ctx: &StyleCont
         })
     };
     let mut roots: Vec<NodeId> = Vec::new();
+    if state_indexes.iter().any(|i| i.beyond_subtree) {
+        roots = doc.descendants(Document::ROOT).filter(|&n| doc.element(n).is_some() && differs(n)).collect();
+        return restyle_subtrees(doc, author, ctx, styles, &roots);
+    }
     for &c in &changed {
         if reaches_descendants {
             // `.menu:hover .item`: descendants can change without the element changing.
@@ -2703,11 +2707,12 @@ mod tests {
     #[test]
     fn state_restyle_matches_a_full_cascade() {
         let doc = oxide_html::parse(
-            "<!doctype html><ul class=menu><li id=a><a id=l href=#>x<b id=b>y</b></a></li><li id=c><input id=i></li></ul><p id=p>z</p>",
+            "<!doctype html><ul class=menu><li id=a><a id=l href=#>x<b id=b>y</b></a></li><li id=c><input id=i><b>n</b></li></ul><p id=p>z</p>",
         );
         let sheet = parse_stylesheet(
             "a:hover { color: rgb(255, 0, 0) } li:hover > a { text-decoration: underline }
              .menu:hover #p, .menu:hover li { background-color: rgb(0, 0, 255) }
+             input:focus + b, #a:has(:active) { text-decoration: underline } ul:has(b:hover) { color: rgb(3, 3, 3) } input:focus ~ b { color: rgb(4, 4, 4) }
              input:focus { border-color: rgb(0, 255, 0) } li:focus-within { color: rgb(1, 2, 3) }
              a:active::after { content: '!' }",
         );

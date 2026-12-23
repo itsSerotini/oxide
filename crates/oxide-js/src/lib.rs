@@ -690,6 +690,11 @@ impl Runtime {
     /// The browser laid the document's `revision` out. Geometry APIs answer from this until
     /// the next layout, or until a script measures what it has just changed: those keep
     /// seeing the newer document, while observers see this layout.
+    /// Whether the browser has laid the document out.
+    pub fn laid_out(&self) -> bool {
+        natives::with(|st| st.laid.page != (0.0, 0.0))
+    }
+
     pub fn set_geometry(&mut self, revision: u64, geometry: std::sync::Arc<oxide_layout::Geometry>, page: (f32, f32)) {
         natives::with(|st| {
             let nodes = st.nodes_in(revision);

@@ -538,7 +538,7 @@ impl Runtime {
                 return None;
             }
             st.typed.insert(f);
-            st.form.values.insert(f, value);
+            st.store_value(f, value);
             st.mark_grown(f);
             st.form.caret = new_caret;
             st.form.anchor = None;

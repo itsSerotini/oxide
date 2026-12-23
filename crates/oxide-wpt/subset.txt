@@ -1,0 +1,26 @@
+# The part of web-platform-tests Oxide runs: the commit, the folders with tests, then
+# `+` folders tests need files from and `-` tests that aren't run.
+commit 49149ef7b34f6396953be2ec1a33c493db5c7877
+dom/abort
+dom/collections
+dom/events
+dom/lists
+dom/nodes
+dom/ranges
+dom/traversal
+html/syntax/parsing
+html/syntax/parsing-html-fragments
+html/syntax/serializing-html-fragments
+css/css-cascade
+css/css-flexbox
+css/css-position
+css/css-variables
+css/cssom
+css/cssom-view
+css/selectors
++ resources
++ common
++ fonts
++ html/resources
++ css/support
+- html/syntax/parsing/html5lib_url.html

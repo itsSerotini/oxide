@@ -185,6 +185,21 @@ fn answer_and_forward(rx: Receiver<(u64, ToPage)>, tx: Sender<(u64, Inbox)>, pro
     }
 }
 
+/// How far a document is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Load {
+    /// Its scripts are running, or modules are on their way.
+    Scripts,
+    /// `DOMContentLoaded` has fired. `load` waits for the first layout, as handlers measure
+    /// things; but not for long, as nobody lays out what isn't shown.
+    Layout(Instant),
+    /// `load` has fired.
+    Done,
+}
+
+/// How long `load` waits for a layout.
+const LAYOUT_WAIT: Duration = Duration::from_millis(500);
+
 /// One document: the page's own, or that of a same-origin frame.
 struct Doc {
     /// Its number, which its messages carry.
@@ -196,8 +211,7 @@ struct Doc {
     link: Arc<dyn Link>,
     /// Decodes for its media elements, once it has any.
     media: Option<Engine>,
-    /// `load` has fired.
-    loaded: bool,
+    load: Load,
     scripts: usize,
     start: Instant,
 }
@@ -234,7 +248,8 @@ pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>
         rt.wake_with(Arc::new(move || engine.send(Inbox::Engine)));
     }
     let mut r = Renderer { rt, docs: Vec::new(), caps: oxide_media::decode::probe(), inbox: inbox_tx };
-    let page = Doc { no: 0, realm: 0, place: None, link: link.clone(), media: None, loaded: false, scripts: init.scripts.len(), start };
+    let page =
+        Doc { no: 0, realm: 0, place: None, link: link.clone(), media: None, load: Load::Scripts, scripts: init.scripts.len(), start };
     r.start(page, &init, || progress.set_compiling(false));
 
     loop {
@@ -244,7 +259,11 @@ pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>
             return;
         }
         progress.set_idle(true);
-        let msg = match r.rt.next_deadline() {
+        let waiting = r.docs.iter().filter_map(|d| match d.load {
+            Load::Layout(until) => Some(until),
+            _ => None,
+        });
+        let msg = match r.rt.next_deadline().into_iter().chain(waiting).min() {
             Some(d) => match inbox.recv_timeout(d.saturating_duration_since(Instant::now())) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -291,7 +310,7 @@ impl Renderer {
         rt.set_media_caps(self.caps.clone());
         ready();
 
-        let (no, loaded) = (doc.no, doc.loaded);
+        let (no, loaded) = (doc.no, doc.load == Load::Done);
         self.docs.push(doc);
         // Classic scripts in document order, then module scripts (deferred, also in
         // document order once their imports have loaded).
@@ -315,9 +334,12 @@ impl Renderer {
     fn settle(&mut self) {
         // Frames' scripts reach each other: any of them may have work for the browser.
         let all: Vec<u64> = self.docs.iter().map(|d| d.no).collect();
-        for no in all {
+        for &no in &all {
             self.service(no);
             self.finish_loading(no);
+        }
+        for no in all {
+            self.service(no);
             self.publish(no);
         }
         self.rt.select(0);
@@ -333,17 +355,24 @@ impl Renderer {
     /// `DOMContentLoaded` waits for module scripts, whose imports arrive in the loop.
     fn finish_loading(&mut self, no: u64) {
         let Some(i) = self.select(no) else { return };
-        if self.docs[i].loaded || self.rt.modules_pending() {
-            return;
+        match self.docs[i].load {
+            Load::Scripts if !self.rt.modules_pending() => {
+                self.docs[i].load = Load::Layout(Instant::now() + LAYOUT_WAIT);
+                self.rt.lifecycle("interactive");
+                self.service(no);
+                self.publish(no);
+                let d = &self.docs[i];
+                d.link.send(FromPage::ScriptsRan { count: d.scripts, ms: d.start.elapsed().as_millis() as u64 });
+            }
+            Load::Layout(until) if self.rt.laid_out() || Instant::now() >= until => {
+                self.docs[i].load = Load::Done;
+                self.rt.lifecycle("complete");
+                self.service(no);
+                self.publish(no);
+                self.frame_loaded(i);
+            }
+            _ => {}
         }
-        self.docs[i].loaded = true;
-        self.rt.lifecycle("interactive");
-        self.rt.lifecycle("complete");
-        self.service(no);
-        self.publish(no);
-        let d = &self.docs[i];
-        d.link.send(FromPage::ScriptsRan { count: d.scripts, ms: d.start.elapsed().as_millis() as u64 });
-        self.frame_loaded(i);
     }
 
     /// `load` at the `<iframe>` element that shows document `i`.
@@ -430,7 +459,16 @@ impl Renderer {
         let Some((realm, loaded)) = self.rt.open_frame(self.docs[p].realm, node, doc) else { return };
         let rt = &self.rt;
         self.docs.retain(|d| rt.is_open(d.realm));
-        let doc = Doc { no, realm, place: Some((parent, node)), link, media: None, loaded, scripts: init.scripts.len(), start };
+        let doc = Doc {
+            no,
+            realm,
+            place: Some((parent, node)),
+            link,
+            media: None,
+            load: if loaded { Load::Done } else { Load::Scripts },
+            scripts: init.scripts.len(),
+            start,
+        };
         self.start(doc, init, || ());
         if loaded && let Some(i) = self.find(no) {
             self.frame_loaded(i);

@@ -9,7 +9,8 @@
 //! box after the viewport changed, is laid out here before it is measured, by the same cascade and layout. Only text is measured
 //! more simply: the page's fonts are in the browser. Its layout replaces this one soon.
 //!
-//! An element made since the last layout is laid out when it is measured too, and so is
+//! An element made since the last layout (or measured before the first one) is laid out
+//! when it is measured too, and so is
 //! one whose content changed when its scroll size is (`list.scrollTop = list.scrollHeight`
 //! after adding a line). They get less of the time: pages that build themselves measure
 //! many new elements, most of which nobody will see at that size.
@@ -163,7 +164,7 @@ impl State {
     /// scrolls to.
     pub fn bring_up_to_date(&mut self, id: NodeId, content: bool) {
         let m = &self.measuring;
-        if self.laid.page == (0.0, 0.0) || self.viewport.0 < 1.0 {
+        if self.viewport.0 < 1.0 {
             return;
         }
         let up = |n: NodeId| std::iter::successors(Some(n), |&n| self.doc.node(n).parent.or_else(|| self.doc.shadow_host(n)));

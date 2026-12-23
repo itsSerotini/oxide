@@ -46,7 +46,15 @@ pub fn selected_attributes<'a>(sheets: impl IntoIterator<Item = &'a Stylesheet>)
                 }
             }
             for p in &c.pseudos {
-                if let Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(Some(l)) = p {
+                let more: &[&str] = match p {
+                    Pseudo::Lang(_) => &["lang"],
+                    Pseudo::Rtl(_) => &["dir"],
+                    Pseudo::Open => &["open"],
+                    Pseudo::PlaceholderShown => &["placeholder", "value"],
+                    _ => &[],
+                };
+                out.extend(more.iter().map(|a| Atom::from(*a)));
+                if let Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) | Pseudo::Host(Some(l)) = p {
                     in_selectors(l, out);
                 }
             }

@@ -18,6 +18,18 @@ impl Document {
         })
     }
 
+    /// Whether a text field has nothing in it.
+    pub fn is_blank(&self, n: NodeId) -> bool {
+        self.blank.get(&n).copied().unwrap_or_else(|| crate::form::default_value(self, n).is_empty())
+    }
+
+    /// A text field's value was set; `blank`: to nothing. Returns whether that is new.
+    pub fn set_blank(&mut self, n: NodeId, blank: bool) -> bool {
+        let was = self.is_blank(n);
+        self.blank.insert(n, blank);
+        was != blank
+    }
+
     /// Sets a control's own state; `None` goes back to what its attribute says.
     pub fn set_checked(&mut self, n: NodeId, on: Option<bool>) {
         match on {

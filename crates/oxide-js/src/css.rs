@@ -64,6 +64,12 @@ impl State {
         self.generation += 1;
     }
 
+    /// Like [`Self::touch`], when only an attribute changed.
+    pub fn touch_attribute(&mut self) {
+        self.touch();
+        self.attribute_changes += 1;
+    }
+
     /// `n` changed (its attributes, text or children): if that can change the document's
     /// stylesheets, they are looked up again.
     pub fn sheet_node_changed(&mut self, n: NodeId) {

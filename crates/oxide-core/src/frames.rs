@@ -165,7 +165,13 @@ impl FrameTree {
         for id in stale {
             self.close(id, loader);
         }
-        let media = MediaContext { width: 300.0, height: 150.0, ..page.media };
+        // Its size as far as its styles say, until it is laid out: scripts in it measure.
+        let media = |node: NodeId| {
+            let style = page.styles.get(node);
+            let px = |v: oxide_css::values::LengthPercentageAuto, or: f32| v.lp().filter(|l| l.percent == 0.0).map_or(or, |l| l.px);
+            let size = |v: Option<oxide_css::values::LengthPercentageAuto>, or: f32| v.map_or(or, |v| px(v, or));
+            MediaContext { width: size(style.map(|s| s.width), 300.0), height: size(style.map(|s| s.height), 150.0), ..page.media }
+        };
         let root = self.root_of(parent);
         let outer = self.frames.get(&parent).map(|f| f.sandbox).unwrap_or_default();
         let load = |node: NodeId, source: &Source| crate::page::FrameLoad {
@@ -185,7 +191,7 @@ impl FrameTree {
                         f.load = FrameLoad::Loading;
                         let load = load(node, &src);
                         f.sandbox = load.sandbox;
-                        loader.start_frame(id, f.nav, src.url, load, (parent, node), media);
+                        loader.start_frame(id, f.nav, src.url, load, (parent, node), media(node));
                     }
                 }
                 None => {
@@ -196,7 +202,7 @@ impl FrameTree {
                     tracing::debug!(frame = id.0, src = %src.url, "frame load");
                     let load = load(node, &src);
                     let sandbox = load.sandbox;
-                    loader.start_frame(id, nav, src.url.clone(), load, (parent, node), media);
+                    loader.start_frame(id, nav, src.url.clone(), load, (parent, node), media(node));
                     self.frames
                         .insert(id, Frame { id, parent, parent_nav, node, root, src, sandbox, nav, load: FrameLoad::Loading, depth });
                     self.by_element.insert((parent, parent_nav, node), id);

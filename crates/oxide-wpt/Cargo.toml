@@ -1,0 +1,24 @@
+[package]
+name = "oxide-wpt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Runs a pinned subset of web-platform-tests in Oxide, without a window."
+publish = false
+
+[dependencies]
+oxide-core.workspace = true
+oxide-css.workspace = true
+oxide-gfx.workspace = true
+oxide-html.workspace = true
+oxide-layout.workspace = true
+oxide-net.workspace = true
+oxide-ui.workspace = true
+anyhow.workspace = true
+mimalloc.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

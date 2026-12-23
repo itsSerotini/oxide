@@ -18,6 +18,12 @@ pub enum Combinator {
     Slotted,
 }
 
+impl Combinator {
+    fn is_sibling(&self) -> bool {
+        matches!(self, Combinator::NextSibling | Combinator::SubsequentSibling)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttrOp {
     Exists,
@@ -71,7 +77,20 @@ pub enum Pseudo {
     Host(Option<Vec<Selector>>),
     /// `:fullscreen`: the page's fullscreen element (element state).
     Fullscreen,
-    /// Recognised but unsupported (`:visited`, `:has()`…): never matches.
+    /// `:has(…)`: relative selectors, whose leftmost compound is [`Pseudo::Anchor`].
+    Has(Vec<Selector>),
+    /// The element that a `:has()` is on.
+    Anchor,
+    /// `:scope`: where a query starts, the root otherwise.
+    Scope,
+    /// `:defined`: not a custom element that is yet to be defined.
+    Defined,
+    PlaceholderShown,
+    Open,
+    Lang(Vec<String>),
+    /// `:dir(rtl)` (true) or `:dir(ltr)`.
+    Rtl(bool),
+    /// Recognised but unsupported (`:visited`, `:invalid`…): never matches.
     Never,
 }
 
@@ -129,9 +148,9 @@ impl Compound {
         s += B * (self.classes.len() + self.attrs.len()) as u32;
         for p in &self.pseudos {
             s += match p {
-                Pseudo::Not(l) | Pseudo::Is(l) => max_spec(l),
+                Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Has(l) => max_spec(l),
                 Pseudo::Host(Some(l)) => B + max_spec(l),
-                Pseudo::Where(_) => 0,
+                Pseudo::Where(_) | Pseudo::Anchor => 0,
                 _ => B,
             };
         }
@@ -166,7 +185,21 @@ fn parse_forgiving(input: &[CV]) -> Vec<Selector> {
 }
 
 fn parse_complex(input: &[CV]) -> Option<Selector> {
-    let mut compounds: Vec<Compound> = Vec::new();
+    parse_after(input, None)
+}
+
+/// The arguments of `:has()`: as if each began with the element it is on.
+fn parse_relative(input: &[CV]) -> Option<Vec<Selector>> {
+    let inner = |p: &Pseudo| matches!(p, Pseudo::Has(_));
+    let anchor = || Compound { pseudos: vec![Pseudo::Anchor], ..Default::default() };
+    let parse = |part: &[CV]| parse_after(trim(part), Some(anchor()));
+    let list: Vec<Selector> = input.split(|c| matches!(c, CV::Token(Token::Comma))).map(parse).collect::<Option<_>>()?;
+    let bad = |s: &Selector| s.compounds.len() < 2 || s.pseudo_element.is_some() || s.compounds.iter().any(|c| c.pseudos.iter().any(inner));
+    (!list.iter().any(bad)).then_some(list)
+}
+
+fn parse_after(input: &[CV], anchor: Option<Compound>) -> Option<Selector> {
+    let mut compounds: Vec<Compound> = anchor.into_iter().collect();
     let mut combinators: Vec<Combinator> = Vec::new();
     let mut cur = Compound::default();
     let mut has_cur = false;
@@ -189,6 +222,8 @@ fn parse_complex(input: &[CV]) -> Option<Selector> {
                 return None; // leading combinator
             }
             cur.attrs.shrink_to_fit();
+            // The one that takes the most work comes last.
+            cur.pseudos.sort_by_key(|p| matches!(p, Pseudo::Has(_)));
             cur.pseudos.shrink_to_fit();
             compounds.push(std::mem::take(cur));
             *has = false;
@@ -387,11 +422,14 @@ fn parse_pseudo_class(name: &str) -> Option<Pseudo> {
         "read-only" => Pseudo::ReadOnly,
         "read-write" => Pseudo::ReadWrite,
         "host" => Pseudo::Host(None),
+        "scope" => Pseudo::Scope,
+        "defined" => Pseudo::Defined,
+        "placeholder-shown" => Pseudo::PlaceholderShown,
+        "open" => Pseudo::Open,
         "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
         // Valid but not tracked: never match.
-        "visited" | "target" | "target-within" | "checked-within" | "invalid" | "valid" | "placeholder-shown" | "default"
-        | "indeterminate" | "defined" | "modal" | "open" | "popover-open" | "autofill" | "user-invalid" | "user-valid" | "in-range"
-        | "out-of-range" | "playing" | "paused" | "scope" => Pseudo::Never,
+        "visited" | "target" | "target-within" | "checked-within" | "invalid" | "valid" | "default" | "indeterminate" | "modal"
+        | "popover-open" | "autofill" | "user-invalid" | "user-valid" | "in-range" | "out-of-range" | "playing" | "paused" => Pseudo::Never,
         _ => return None,
     })
 }
@@ -418,7 +456,21 @@ fn parse_pseudo_fn(name: &str, args: &[CV]) -> Option<Pseudo> {
             Pseudo::NthLastOfType(a, b)
         }
         "host" => Pseudo::Host(Some(parse_list(trim(args))?)),
-        "has" | "lang" | "dir" | "host-context" | "state" => Pseudo::Never,
+        "has" => Pseudo::Has(parse_relative(args)?),
+        "lang" => Pseudo::Lang(
+            args.split(|c| matches!(c, CV::Token(Token::Comma)))
+                .map(|a| match trim(a) {
+                    [CV::Token(Token::Ident(s) | Token::String(s))] => Some(s.to_ascii_lowercase()),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?,
+        ),
+        "dir" => match trim(args) {
+            [CV::Token(Token::Ident(s))] if s.eq_ignore_ascii_case("rtl") => Pseudo::Rtl(true),
+            [CV::Token(Token::Ident(s))] if s.eq_ignore_ascii_case("ltr") => Pseudo::Rtl(false),
+            _ => Pseudo::Never,
+        },
+        "host-context" | "state" => Pseudo::Never,
         _ => return None,
     })
 }
@@ -465,8 +517,8 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
     if a == 0 {
         return index == b;
     }
-    let diff = index - b;
-    diff % a == 0 && diff / a >= 0
+    let diff = i64::from(index) - i64::from(b);
+    diff % i64::from(a) == 0 && diff / i64::from(a) >= 0
 }
 
 /// The parent an ancestor combinator steps to: a shadow tree's top elements step to
@@ -492,10 +544,16 @@ pub struct ElementState {
     pub focus_visible: bool,
     /// The element shown fullscreen (`requestFullscreen`), matching `:fullscreen`.
     pub fullscreen: Option<NodeId>,
+    /// While matching: what `:scope` is, and the element whose `:has()` is looked at.
+    #[serde(skip)]
+    pub scope: Option<NodeId>,
+    #[serde(skip)]
+    pub anchor: Option<NodeId>,
 }
 
 impl ElementState {
-    pub const NONE: ElementState = ElementState { hover: None, active: None, focus: None, focus_visible: false, fullscreen: None };
+    pub const NONE: ElementState =
+        ElementState { hover: None, active: None, focus: None, focus_visible: false, fullscreen: None, scope: None, anchor: None };
 
     /// The elements whose state differs between `self` and `other`: the parts of the
     /// hover/active/focus ancestor chains below their common ancestors.
@@ -554,10 +612,48 @@ impl Selector {
     pub fn state_beyond_subject(&self) -> bool {
         self.compounds.iter().enumerate().any(|(i, c)| {
             c.pseudos.iter().any(|p| match p {
-                Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(Selector::is_state_dependent),
+                Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) => l.iter().any(Selector::is_state_dependent),
                 _ => i > 0 && pseudo_is_dynamic(p),
             })
         })
+    }
+
+    /// Whether a state change can change matches of elements that are not inside of the one
+    /// it is on: `:has(:focus)`, `input:focus + label`.
+    pub fn state_beyond_subtree(&self) -> bool {
+        fn has(p: &Pseudo) -> bool {
+            match p {
+                Pseudo::Has(l) => l.iter().any(Selector::is_state_dependent),
+                Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(Selector::state_beyond_subtree),
+                _ => false,
+            }
+        }
+        self.compounds.iter().any(|c| c.pseudos.iter().any(has))
+            || (1..self.compounds.len()).any(|i| {
+                self.compounds[i].pseudos.iter().any(pseudo_is_dynamic) && self.combinators[..i].iter().any(Combinator::is_sibling)
+            })
+    }
+
+    /// Whether `anchor` has an element this relative selector describes.
+    fn matches_from(&self, doc: &Document, state: &ElementState, anchor: NodeId) -> bool {
+        let state = &ElementState { anchor: Some(anchor), ..*state };
+        let direct = self.compounds.len() == 2;
+        let is = |n: NodeId| self.match_from(0, doc, state, n);
+        match self.combinators.last() {
+            Some(Combinator::Child) if direct => doc.children(anchor).any(is),
+            Some(c @ (Combinator::NextSibling | Combinator::SubsequentSibling)) => {
+                let next = std::iter::successors(doc.next_element_sibling(anchor), |&s| doc.next_element_sibling(s));
+                let only = if *c == Combinator::NextSibling
+                    && !self.combinators[..self.combinators.len() - 1].iter().any(Combinator::is_sibling)
+                {
+                    1
+                } else {
+                    usize::MAX
+                };
+                next.take(only).any(|s| is(s) || (!direct && doc.descendants(s).any(is)))
+            }
+            _ => doc.descendants(anchor).any(is),
+        }
     }
 
     fn match_from(&self, idx: usize, doc: &Document, state: &ElementState, el: NodeId) -> bool {
@@ -608,7 +704,13 @@ fn attr_matches(a: &AttrSelector, value: Option<&str>) -> bool {
         AttrOp::Exists => true,
         AttrOp::Equals => eq(v, want),
         AttrOp::Includes => !want.is_empty() && v.split_ascii_whitespace().any(|w| eq(w, want)),
-        AttrOp::DashMatch => eq(v, want) || (v.len() > want.len() && eq(&v[..want.len()], want) && v.as_bytes()[want.len()] == b'-'),
+        AttrOp::DashMatch => {
+            eq(v, want)
+                || (v.len() > want.len()
+                    && v.is_char_boundary(want.len())
+                    && eq(&v[..want.len()], want)
+                    && v.as_bytes()[want.len()] == b'-')
+        }
         AttrOp::Prefix => !want.is_empty() && v.len() >= want.len() && v.is_char_boundary(want.len()) && eq(&v[..want.len()], want),
         AttrOp::Suffix => {
             !want.is_empty() && v.len() >= want.len() && v.is_char_boundary(v.len() - want.len()) && eq(&v[v.len() - want.len()..], want)
@@ -659,7 +761,7 @@ fn compound_matches(c: &Compound, doc: &Document, state: &ElementState, el: Node
 fn pseudo_is_dynamic(p: &Pseudo) -> bool {
     match p {
         Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin | Pseudo::Fullscreen => true,
-        Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(Selector::is_state_dependent),
+        Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) => l.iter().any(Selector::is_state_dependent),
         _ => false,
     }
 }
@@ -696,8 +798,8 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
         }),
         Pseudo::AnyLink => matches!(&*e.name, "a" | "area") && e.attr("href").is_some(),
         Pseudo::Checked => doc.matches_checked(el),
-        Pseudo::Disabled => is_form_control(&e.name) && e.attr("disabled").is_some(),
-        Pseudo::Enabled => is_form_control(&e.name) && e.attr("disabled").is_none(),
+        Pseudo::Disabled => is_form_control(&e.name) && is_disabled(doc, el),
+        Pseudo::Enabled => is_form_control(&e.name) && !is_disabled(doc, el),
         Pseudo::Hover => state.hover.is_some_and(|h| doc.is_host_including_ancestor(el, h)),
         Pseudo::Active => state.active.is_some_and(|a| doc.is_host_including_ancestor(el, a)),
         Pseudo::Focus => state.focus == Some(el),
@@ -714,8 +816,55 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
         Pseudo::ReadOnly => !pseudo_matches(&Pseudo::ReadWrite, doc, state, el),
         Pseudo::Not(list) => !list.iter().any(|s| s.matches_in(doc, state, el)),
         Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| s.matches_in(doc, state, el)),
+        Pseudo::Has(list) => list.iter().any(|s| s.matches_from(doc, state, el)),
+        Pseudo::Anchor => state.anchor == Some(el),
+        Pseudo::Scope => state.scope.map_or_else(|| doc.node(el).parent == Some(Document::ROOT), |s| s == el),
+        Pseudo::Defined => doc.is_defined(&e.name),
+        Pseudo::PlaceholderShown => {
+            (is_text_field(e) || &*e.name == "textarea") && e.attr("placeholder").is_some_and(|p| !p.is_empty()) && doc.is_blank(el)
+        }
+        Pseudo::Open => matches!(&*e.name, "details" | "dialog") && e.attr("open").is_some(),
+        Pseudo::Lang(wanted) => {
+            let of = |n: NodeId| doc.element(n).and_then(|e| e.attr("lang"));
+            let Some(lang) = std::iter::once(el).chain(doc.ancestors(el)).find_map(of) else { return false };
+            let lang = lang.to_ascii_lowercase();
+            wanted
+                .iter()
+                .any(|w| lang.strip_prefix(w.as_str()).is_some_and(|rest| !w.is_empty() && (rest.is_empty() || rest.starts_with('-'))))
+        }
+        Pseudo::Rtl(rtl) => {
+            let of = |n: NodeId| {
+                doc.element(n).and_then(|e| e.attr("dir")).filter(|d| d.eq_ignore_ascii_case("rtl") || d.eq_ignore_ascii_case("ltr"))
+            };
+            std::iter::once(el).chain(doc.ancestors(el)).find_map(of).is_some_and(|d| d.eq_ignore_ascii_case("rtl")) == *rtl
+        }
         Pseudo::Never => false,
     }
+}
+
+/// Whether a control is disabled, by itself or with the group it is in.
+fn is_disabled(doc: &Document, el: NodeId) -> bool {
+    let has = |n: NodeId, name: &str| doc.element(n).is_some_and(|e| &*e.name == name && e.attr("disabled").is_some());
+    let Some(e) = doc.element(el) else { return false };
+    if e.attr("disabled").is_some() {
+        return true;
+    }
+    if &*e.name == "option" {
+        return doc.parent_element(el).is_some_and(|p| has(p, "optgroup"));
+    }
+    if &*e.name == "optgroup" {
+        return false;
+    }
+    // Its first legend stays usable: that's where the box to turn a fieldset on goes.
+    let mut inner = el;
+    for up in doc.ancestors(el) {
+        let legend = || doc.children(up).find(|&c| doc.element(c).is_some_and(|e| &*e.name == "legend"));
+        if has(up, "fieldset") && legend() != Some(inner) {
+            return true;
+        }
+        inner = up;
+    }
+    false
 }
 
 fn is_form_control(name: &str) -> bool {
@@ -774,6 +923,7 @@ mod tests {
         assert_eq!(p("3"), Some((0, 3)));
         assert_eq!(p("n"), Some((1, 0)));
         assert!(nth_matches(2, 1, 3) && !nth_matches(2, 1, 4));
+        assert!(!nth_matches(-1, i32::MIN, 1));
         assert!(nth_matches(-1, 3, 1) && nth_matches(-1, 3, 3) && !nth_matches(-1, 3, 4));
     }
 
@@ -796,5 +946,56 @@ mod tests {
         assert!(sel("html:root").matches(&doc, doc.document_element().unwrap()));
         assert!(!sel("a::before").matches(&doc, find("a", 0)));
         assert!(sel("[href^='/' i]").matches(&doc, find("a", 0)));
+    }
+
+    #[test]
+    fn has_looks_at_what_is_inside_and_after() {
+        let doc = oxide_html::parse(
+            "<div id=a class=x><p class=p><b class=q></b></p></div><div id=b class=x><i class=q></i></div><h1 class=n></h1><h2><u class=p></u></h2>",
+        );
+        let ids = |s: &str| {
+            let s = sel(s);
+            doc.descendants(Document::ROOT)
+                .filter(|&n| s.matches(&doc, n))
+                .filter_map(|n| doc.element(n)?.id.as_deref())
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        assert_eq!(ids(".x:has(.q)"), "ab");
+        assert_eq!(ids(".x:has(> .q)"), "b");
+        assert_eq!(ids(".x:has(.p .q)"), "a", "`.p` has to be inside too");
+        assert_eq!(ids(".x:has(+ .n)"), "b");
+        assert_eq!(ids(".x:has(~ h2 .p)"), "ab");
+        assert_eq!(ids(".x:has(+ .n + h2 .p)"), "b");
+        assert_eq!(ids(".x:not(:has(.p))"), "b");
+        assert_eq!(ids("body:has(h1) .x:has(i, table)"), "b");
+        assert_eq!(spec(".x:has(#a, .b)"), (1, 1, 0));
+        for s in [":has()", ":has(> )", ":has(a:has(b))", ":has(a::before)", ":has(a, :nope)"] {
+            assert!(parse_list(&parse_values(s)).is_none(), "{s} should be invalid");
+        }
+    }
+
+    #[test]
+    fn language_direction_and_odd_values() {
+        let doc = oxide_html::parse(
+            "<main lang=en-US dir=rtl><p title='a\u{308}-'></p></main><details open></details><x-y></x-y><fieldset disabled><legend><input></legend><button></button></fieldset>",
+        );
+        let find = |tag: &str| doc.elements_by_tag(tag).next().unwrap();
+        for (s, tag, want) in [
+            (":lang(fr, en)", "p", true),
+            (":lang(e)", "p", false),
+            (":dir(rtl)", "p", true),
+            (":dir(ltr)", "details", true),
+            (":open", "details", true),
+            (":disabled", "button", true),
+            (":enabled", "input", true),
+            (":defined", "p", true),
+            (":defined", "x-y", false),
+            // The end of the wanted value is inside of a character here.
+            ("[title|=ab]", "p", false),
+            ("[title|=a\u{308}]", "p", true),
+        ] {
+            assert_eq!(sel(s).matches(&doc, find(tag)), want, "{s}");
+        }
     }
 }

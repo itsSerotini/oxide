@@ -12,6 +12,7 @@ members = [
     "crates/oxide-ui",
     "crates/oxide-media",
     "crates/oxide-bench",
+    "crates/oxide-wpt",
 ]
 default-members = ["crates/oxide"]
 

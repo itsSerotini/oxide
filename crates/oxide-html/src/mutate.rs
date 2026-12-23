@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use smallvec::SmallVec;
 
 use crate::dom::{Atom, Attr, Document, ElementData, NodeData, NodeId};
+use crate::tree_builder::{Ns, TreeBuilder};
 
 fn is_void(n: &str) -> bool {
     matches!(n, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
@@ -164,9 +165,12 @@ impl Document {
     /// children. A script's or stylesheet's code is text, whatever `<` it has in it.
     pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
         let name = self.element(node).map(|e| e.name.clone());
+        let ns = self.namespace(node);
         let text = match name.as_deref() {
-            Some("script" | "style" | "xmp" | "iframe" | "noembed" | "noframes") => Some(html.to_string()),
-            Some("textarea" | "title") if !self.in_foreign(node) => {
+            Some("script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext") if ns == Ns::Html => {
+                Some(html.to_string())
+            }
+            Some("textarea" | "title") if ns == Ns::Html => {
                 let mut s = String::with_capacity(html.len());
                 crate::tokenizer::push_decoded(&mut s, html, false);
                 Some(s)
@@ -181,9 +185,16 @@ impl Document {
             }
             return;
         }
-        let frag = crate::tree_builder::TreeBuilder::fragment(self.in_foreign(node)).run(crate::tokenizer::Tokenizer::new(html));
+        let context = match name.as_deref() {
+            // A document fragment, which stands for a template's contents: any element may
+            // be at its top.
+            Some("oxide-fragment") => "template",
+            Some(n) => n,
+            None => "body",
+        };
+        let frag = TreeBuilder::fragment(context, ns).run(crate::tokenizer::Tokenizer::new(html));
         self.clear_children(node);
-        let Some(body) = frag.find_element("body") else { return };
+        let Some(body) = frag.document_element() else { return };
         let kids: Vec<NodeId> = frag.children(body).collect();
         for k in kids {
             let c = self.import(&frag, k);
@@ -191,17 +202,18 @@ impl Document {
         }
     }
 
-    /// Whether the content of this element is SVG or MathML, where `/>` closes any element.
-    fn in_foreign(&self, node: NodeId) -> bool {
+    /// The namespace of an element, which its ancestors tell.
+    fn namespace(&self, node: NodeId) -> Ns {
         let mut at = Some(node);
         while let Some(n) = at {
             match self.element(n).map(|e| &*e.name) {
-                Some("svg" | "math") => return true,
-                Some("foreignobject" | "foreignObject") => return false,
+                Some("svg") => return Ns::Svg,
+                Some("math") => return Ns::MathMl,
+                Some("foreignobject") if n != node => return Ns::Html,
                 _ => at = self.node(n).parent,
             }
         }
-        false
+        Ns::Html
     }
 
     /// Serialises a node's children (`innerHTML`) or the node itself (`outerHTML`).
@@ -222,14 +234,14 @@ impl Document {
             NodeData::Element(e) => {
                 let _ = write!(out, "<{}", e.name);
                 for a in &e.attrs {
-                    let v = a.value.replace('&', "&amp;").replace('"', "&quot;");
+                    let v = a.value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;");
                     let _ = write!(out, " {}=\"{v}\"", a.name);
                 }
                 out.push('>');
                 if is_void(&e.name) {
                     return;
                 }
-                let raw = matches!(&*e.name, "script" | "style");
+                let raw = matches!(&*e.name, "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext");
                 for c in self.children(node) {
                     if raw {
                         if let Some(t) = self.node(c).text() {
@@ -247,7 +259,7 @@ impl Document {
             NodeData::Comment(c) => {
                 let _ = write!(out, "<!--{c}-->");
             }
-            NodeData::Doctype { name } => {
+            NodeData::Doctype { name, .. } => {
                 let _ = write!(out, "<!DOCTYPE {name}>");
             }
             NodeData::Document => {

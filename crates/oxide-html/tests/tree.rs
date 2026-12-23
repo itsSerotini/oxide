@@ -120,7 +120,8 @@ fn misnested_inline_recovers() {
         "bold "
         <i>
           "both"
-      " italic?"
+      <i>
+        " italic?"
 "#,
     );
 }
@@ -253,4 +254,69 @@ fn never_panics_on_garbage() {
     ] {
         let _ = parse(s).dump();
     }
+}
+
+#[test]
+fn formatting_around_blocks_is_split() {
+    assert_tree(
+        "<!doctype html><a href=x>1<div>2<p>3</a>4",
+        r#"
+<!DOCTYPE html>
+<html>
+  <head>
+  <body>
+    <a href="x">
+      "1"
+    <div>
+      <a href="x">
+        "2"
+      <p>
+        <a href="x">
+          "3"
+        "4"
+"#,
+    );
+}
+
+#[test]
+fn what_a_table_cannot_hold_goes_in_front() {
+    assert_tree(
+        "<!doctype html><table>a<tr><div>b</div><td>c</table>",
+        r#"
+<!DOCTYPE html>
+<html>
+  <head>
+  <body>
+    "a"
+    <div>
+      "b"
+    <table>
+      <tbody>
+        <tr>
+          <td>
+            "c"
+"#,
+    );
+}
+
+#[test]
+fn doctypes_choose_the_mode() {
+    let quirks = |s: &str| !parse(s).has_doctype;
+    assert!(quirks("<p>") && quirks("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\"><p>") && quirks("<!doctype x>"));
+    assert!(!quirks("<!doctype html>"));
+    assert!(!quirks("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">"));
+}
+
+#[test]
+fn fragments_know_their_context() {
+    let mut d = parse("<!doctype html><table><tbody></table><select></select><div></div>");
+    let mut set = |tag: &str, html: &str| {
+        let n = d.find_element(tag).unwrap();
+        d.set_inner_html(n, html);
+        d.serialize(n, false)
+    };
+    assert_eq!(set("tbody", "<tr><td>1<td>2"), "<tr><td>1</td><td>2</td></tr>");
+    assert_eq!(set("table", "<tr><td>1"), "<tbody><tr><td>1</td></tr></tbody>");
+    assert_eq!(set("div", "<tr><td>1</td></tr><p>x"), "1<p>x</p>");
+    assert_eq!(set("select", "<option>a<option>b"), "<option>a</option><option>b</option>");
 }

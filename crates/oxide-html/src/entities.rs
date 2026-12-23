@@ -1,301 +1,20 @@
-//! Character references. Covers numeric references (with the Windows-1252 remapping the
-//! spec requires for 0x80–0x9F) and the named references that occur on real pages; the
-//! full 2,231-entry table is generated in a later pass.
+//! Character references: numeric ones (with the Windows-1252 remapping the standard
+//! requires for 0x80–0x9F) and all 2,231 named ones (`entities.txt`, the standard's table).
 
-/// Named references, sorted by name for binary search. `(name, replacement)`.
-static NAMED: &[(&str, &str)] = &[
-    ("AElig", "Æ"),
-    ("Aacute", "Á"),
-    ("Acirc", "Â"),
-    ("Agrave", "À"),
-    ("Alpha", "Α"),
-    ("Aring", "Å"),
-    ("Atilde", "Ã"),
-    ("Auml", "Ä"),
-    ("Beta", "Β"),
-    ("Ccedil", "Ç"),
-    ("Chi", "Χ"),
-    ("Dagger", "‡"),
-    ("Delta", "Δ"),
-    ("ETH", "Ð"),
-    ("Eacute", "É"),
-    ("Ecirc", "Ê"),
-    ("Egrave", "È"),
-    ("Epsilon", "Ε"),
-    ("Eta", "Η"),
-    ("Euml", "Ë"),
-    ("Gamma", "Γ"),
-    ("Iacute", "Í"),
-    ("Icirc", "Î"),
-    ("Igrave", "Ì"),
-    ("Iota", "Ι"),
-    ("Iuml", "Ï"),
-    ("Kappa", "Κ"),
-    ("Lambda", "Λ"),
-    ("Mu", "Μ"),
-    ("Ntilde", "Ñ"),
-    ("Nu", "Ν"),
-    ("OElig", "Œ"),
-    ("Oacute", "Ó"),
-    ("Ocirc", "Ô"),
-    ("Ograve", "Ò"),
-    ("Omega", "Ω"),
-    ("Omicron", "Ο"),
-    ("Oslash", "Ø"),
-    ("Otilde", "Õ"),
-    ("Ouml", "Ö"),
-    ("Phi", "Φ"),
-    ("Pi", "Π"),
-    ("Prime", "″"),
-    ("Psi", "Ψ"),
-    ("Rho", "Ρ"),
-    ("Scaron", "Š"),
-    ("Sigma", "Σ"),
-    ("THORN", "Þ"),
-    ("Tau", "Τ"),
-    ("Theta", "Θ"),
-    ("Uacute", "Ú"),
-    ("Ucirc", "Û"),
-    ("Ugrave", "Ù"),
-    ("Upsilon", "Υ"),
-    ("Uuml", "Ü"),
-    ("Xi", "Ξ"),
-    ("Yacute", "Ý"),
-    ("Yuml", "Ÿ"),
-    ("Zeta", "Ζ"),
-    ("aacute", "á"),
-    ("acirc", "â"),
-    ("acute", "´"),
-    ("aelig", "æ"),
-    ("agrave", "à"),
-    ("alpha", "α"),
-    ("amp", "&"),
-    ("and", "∧"),
-    ("ang", "∠"),
-    ("apos", "'"),
-    ("aring", "å"),
-    ("asymp", "≈"),
-    ("atilde", "ã"),
-    ("auml", "ä"),
-    ("bdquo", "„"),
-    ("beta", "β"),
-    ("brvbar", "¦"),
-    ("bull", "•"),
-    ("cap", "∩"),
-    ("ccedil", "ç"),
-    ("cedil", "¸"),
-    ("cent", "¢"),
-    ("check", "✓"),
-    ("chi", "χ"),
-    ("circ", "ˆ"),
-    ("clubs", "♣"),
-    ("colon", ":"),
-    ("comma", ","),
-    ("cong", "≅"),
-    ("copy", "©"),
-    ("crarr", "↵"),
-    ("cup", "∪"),
-    ("curren", "¤"),
-    ("dArr", "⇓"),
-    ("dagger", "†"),
-    ("darr", "↓"),
-    ("deg", "°"),
-    ("delta", "δ"),
-    ("diams", "♦"),
-    ("divide", "÷"),
-    ("dollar", "$"),
-    ("eacute", "é"),
-    ("ecirc", "ê"),
-    ("egrave", "è"),
-    ("empty", "∅"),
-    ("emsp", "\u{2003}"),
-    ("ensp", "\u{2002}"),
-    ("epsilon", "ε"),
-    ("equals", "="),
-    ("equiv", "≡"),
-    ("eta", "η"),
-    ("eth", "ð"),
-    ("euml", "ë"),
-    ("euro", "€"),
-    ("exist", "∃"),
-    ("fnof", "ƒ"),
-    ("forall", "∀"),
-    ("frac12", "½"),
-    ("frac14", "¼"),
-    ("frac34", "¾"),
-    ("frasl", "⁄"),
-    ("gamma", "γ"),
-    ("ge", "≥"),
-    ("grave", "`"),
-    ("gt", ">"),
-    ("hArr", "⇔"),
-    ("harr", "↔"),
-    ("hearts", "♥"),
-    ("hellip", "…"),
-    ("hyphen", "‐"),
-    ("iacute", "í"),
-    ("icirc", "î"),
-    ("iexcl", "¡"),
-    ("igrave", "ì"),
-    ("infin", "∞"),
-    ("int", "∫"),
-    ("iota", "ι"),
-    ("iquest", "¿"),
-    ("isin", "∈"),
-    ("iuml", "ï"),
-    ("kappa", "κ"),
-    ("lArr", "⇐"),
-    ("lambda", "λ"),
-    ("lang", "⟨"),
-    ("laquo", "«"),
-    ("larr", "←"),
-    ("lceil", "⌈"),
-    ("lcub", "{"),
-    ("ldquo", "“"),
-    ("le", "≤"),
-    ("lfloor", "⌊"),
-    ("lowast", "∗"),
-    ("lowbar", "_"),
-    ("loz", "◊"),
-    ("lpar", "("),
-    ("lrm", "\u{200E}"),
-    ("lsaquo", "‹"),
-    ("lsqb", "["),
-    ("lsquo", "‘"),
-    ("lt", "<"),
-    ("macr", "¯"),
-    ("mdash", "—"),
-    ("micro", "µ"),
-    ("middot", "·"),
-    ("minus", "−"),
-    ("mu", "μ"),
-    ("nabla", "∇"),
-    ("nbsp", "\u{A0}"),
-    ("ndash", "–"),
-    ("ne", "≠"),
-    ("ni", "∋"),
-    ("not", "¬"),
-    ("notin", "∉"),
-    ("nsub", "⊄"),
-    ("ntilde", "ñ"),
-    ("nu", "ν"),
-    ("num", "#"),
-    ("oacute", "ó"),
-    ("ocirc", "ô"),
-    ("oelig", "œ"),
-    ("ograve", "ò"),
-    ("oline", "‾"),
-    ("omega", "ω"),
-    ("omicron", "ο"),
-    ("oplus", "⊕"),
-    ("or", "∨"),
-    ("ordf", "ª"),
-    ("ordm", "º"),
-    ("oslash", "ø"),
-    ("otilde", "õ"),
-    ("otimes", "⊗"),
-    ("ouml", "ö"),
-    ("para", "¶"),
-    ("part", "∂"),
-    ("percnt", "%"),
-    ("period", "."),
-    ("permil", "‰"),
-    ("perp", "⊥"),
-    ("phi", "φ"),
-    ("pi", "π"),
-    ("piv", "ϖ"),
-    ("plus", "+"),
-    ("plusmn", "±"),
-    ("pound", "£"),
-    ("prime", "′"),
-    ("prod", "∏"),
-    ("prop", "∝"),
-    ("psi", "ψ"),
-    ("quest", "?"),
-    ("quot", "\""),
-    ("rArr", "⇒"),
-    ("radic", "√"),
-    ("rang", "⟩"),
-    ("raquo", "»"),
-    ("rarr", "→"),
-    ("rceil", "⌉"),
-    ("rcub", "}"),
-    ("rdquo", "”"),
-    ("reg", "®"),
-    ("rfloor", "⌋"),
-    ("rho", "ρ"),
-    ("rlm", "\u{200F}"),
-    ("rpar", ")"),
-    ("rsaquo", "›"),
-    ("rsqb", "]"),
-    ("rsquo", "’"),
-    ("sbquo", "‚"),
-    ("scaron", "š"),
-    ("sdot", "⋅"),
-    ("sect", "§"),
-    ("semi", ";"),
-    ("shy", "\u{AD}"),
-    ("sigma", "σ"),
-    ("sigmaf", "ς"),
-    ("sim", "∼"),
-    ("sol", "/"),
-    ("spades", "♠"),
-    ("sub", "⊂"),
-    ("sube", "⊆"),
-    ("sum", "∑"),
-    ("sup", "⊃"),
-    ("sup1", "¹"),
-    ("sup2", "²"),
-    ("sup3", "³"),
-    ("supe", "⊇"),
-    ("szlig", "ß"),
-    ("tau", "τ"),
-    ("there4", "∴"),
-    ("theta", "θ"),
-    ("thetasym", "ϑ"),
-    ("thinsp", "\u{2009}"),
-    ("thorn", "þ"),
-    ("tilde", "˜"),
-    ("times", "×"),
-    ("trade", "™"),
-    ("uArr", "⇑"),
-    ("uacute", "ú"),
-    ("uarr", "↑"),
-    ("ucirc", "û"),
-    ("ugrave", "ù"),
-    ("uml", "¨"),
-    ("upsih", "ϒ"),
-    ("upsilon", "υ"),
-    ("uuml", "ü"),
-    ("verbar", "|"),
-    ("xi", "ξ"),
-    ("yacute", "ý"),
-    ("yen", "¥"),
-    ("yuml", "ÿ"),
-    ("zeta", "ζ"),
-    ("zwj", "\u{200D}"),
-    ("zwnj", "\u{200C}"),
-];
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
-/// References browsers accept without a trailing semicolon (legacy subset).
-static LEGACY: &[&str] = &["amp", "lt", "gt", "quot", "nbsp", "copy", "reg", "AMP", "LT", "GT", "QUOT"];
-
-pub fn lookup(name: &str) -> Option<&'static str> {
-    if let Ok(i) = NAMED.binary_search_by(|(n, _)| (*n).cmp(name)) {
-        return Some(NAMED[i].1);
-    }
-    match name {
-        "AMP" => Some("&"),
-        "LT" => Some("<"),
-        "GT" => Some(">"),
-        "QUOT" => Some("\""),
-        _ => None,
-    }
+/// Names as they may follow `&`: with their `;`, and without where that's allowed.
+fn named() -> &'static HashMap<&'static str, String> {
+    static TABLE: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let chars = |v: &str| v.split(' ').filter_map(|c| char::from_u32(u32::from_str_radix(c, 16).ok()?)).collect();
+        include_str!("entities.txt").lines().filter_map(|l| l.split_once('\t')).map(|(name, v)| (name, chars(v))).collect()
+    })
 }
 
-pub fn legacy(name: &str) -> bool {
-    LEGACY.contains(&name)
-}
+/// The longest name.
+const MAX_NAME: usize = 32;
 
 /// The replacement for a numeric reference, per the spec's table.
 pub fn numeric(code: u32) -> char {
@@ -334,29 +53,20 @@ pub fn decode(s: &str, in_attribute: bool) -> Option<(Replacement, usize)> {
         }
         return Some((Replacement::Char(numeric(code)), used));
     }
-    let len = b.iter().take_while(|c| c.is_ascii_alphanumeric()).count().min(32);
-    if len == 0 {
-        return None;
-    }
-    let name = &s[..len];
+    let len = b.iter().take_while(|c| c.is_ascii_alphanumeric()).count().min(MAX_NAME);
+    let table = named();
     if b.get(len) == Some(&b';')
-        && let Some(r) = lookup(name)
+        && let Some(r) = table.get(&s[..=len])
     {
         return Some((Replacement::Str(r), len + 1));
     }
-    // Legacy semicolon-less forms, longest prefix first (e.g. "&copy2024").
-    for end in (2..=len).rev() {
-        let n = &name[..end];
-        if legacy(n) {
-            // In attributes, "&amp=" style continuations stay literal (spec rule).
-            let next = b.get(end).copied();
-            if in_attribute && next.is_some_and(|c| c == b'=' || c.is_ascii_alphanumeric()) {
-                return None;
-            }
-            return lookup(n).map(|r| (Replacement::Str(r), end));
-        }
+    // Old names also work without a semicolon, the longest first (`&copy2024`).
+    let (end, r) = (2..=len).rev().find_map(|end| table.get(&s[..end]).map(|r| (end, r)))?;
+    // In attributes, `&amp=` and `&ampx` stay as they are.
+    if in_attribute && b.get(end).is_some_and(|c| *c == b'=' || c.is_ascii_alphanumeric()) {
+        return None;
     }
-    None
+    Some((Replacement::Str(r), end))
 }
 
 pub enum Replacement {
@@ -369,8 +79,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_is_sorted() {
-        assert!(NAMED.windows(2).all(|w| w[0].0 < w[1].0), "NAMED must stay sorted");
+    fn names() {
+        assert_eq!(named().len(), 2231);
+        assert!(named().keys().all(|k| k.len() <= MAX_NAME + 1));
+        let text = |s: &str, attr| match decode(s, attr) {
+            Some((Replacement::Str(r), n)) => format!("{r}{}", &s[n..]),
+            _ => format!("&{s}"),
+        };
+        assert_eq!(text("Gopf;x", false), "𝔾x");
+        assert_eq!(text("notit;", false), "¬it;");
+        assert_eq!(text("notin;", false), "∉");
+        assert_eq!(text("copy=1", true), "&copy=1");
+        assert_eq!(text("Gopf", false), "&Gopf");
     }
 
     #[test]

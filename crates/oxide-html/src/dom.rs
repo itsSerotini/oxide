@@ -54,7 +54,7 @@ impl ElementData {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum NodeData {
     Document,
-    Doctype { name: String },
+    Doctype { name: String, public_id: String, system_id: String },
     Element(ElementData),
     Text(String),
     Comment(String),
@@ -98,7 +98,7 @@ pub struct Document {
     /// browser as increasing revisions, and layouts say which one they are of.
     #[serde(default)]
     pub revision: u64,
-    /// Whether a standards-mode doctype was seen (no quirks mode yet).
+    /// Whether a standards-mode doctype was seen (otherwise: quirks mode).
     pub has_doctype: bool,
     /// Shadow roots by host, and hosts by shadow root (see [`crate::shadow`]).
     #[serde(default)]
@@ -111,6 +111,12 @@ pub struct Document {
     /// Controls whose checkedness was set (see [`crate::checked`]).
     #[serde(default)]
     pub(crate) checked: std::collections::HashMap<NodeId, bool>,
+    /// Text fields whose value was set, and whether that left them empty.
+    #[serde(default)]
+    pub(crate) blank: std::collections::HashMap<NodeId, bool>,
+    /// The custom elements there are.
+    #[serde(default)]
+    defined: std::collections::HashSet<Atom>,
 }
 
 impl Default for Document {
@@ -121,6 +127,16 @@ impl Default for Document {
 
 impl Document {
     pub const ROOT: NodeId = NodeId(0);
+
+    /// Notes that scripts have defined a custom element.
+    pub fn define(&mut self, name: &str) {
+        self.defined.insert(Atom::from(name));
+    }
+
+    /// Whether there are elements of this name: names with a dash are for scripts to define.
+    pub fn is_defined(&self, name: &str) -> bool {
+        !name.contains('-') || self.defined.contains(&Atom::from(name))
+    }
 
     pub fn new() -> Self {
         let mut nodes = Vec::with_capacity(1024);
@@ -140,6 +156,8 @@ impl Document {
             hosts: Default::default(),
             script_sheets: Default::default(),
             checked: Default::default(),
+            blank: Default::default(),
+            defined: Default::default(),
         }
     }
 
@@ -366,7 +384,7 @@ impl Document {
                 NodeData::Comment(t) => {
                     let _ = writeln!(out, "{pad}<!-- {t} -->");
                 }
-                NodeData::Doctype { name } => {
+                NodeData::Doctype { name, .. } => {
                     let _ = writeln!(out, "{pad}<!DOCTYPE {name}>");
                 }
                 NodeData::Document => {}

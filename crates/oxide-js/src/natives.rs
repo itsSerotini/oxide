@@ -178,6 +178,10 @@ pub(crate) struct State {
     /// Counts changes to the document, and to what decides its stylesheets.
     pub generation: u64,
     pub sheet_generation: u64,
+    /// How many of the generations only changed an attribute.
+    pub attribute_changes: u64,
+    /// Names no element has, as of a generation (see [`named_element`]).
+    unnamed: (u64, std::collections::HashSet<String>),
     /// The URL the document was loaded from (`url` changes with `pushState`).
     pub loaded_from: Url,
     pub styles: crate::css::Styles,
@@ -387,6 +391,8 @@ impl State {
             dirty: false,
             generation: 0,
             sheet_generation: 0,
+            attribute_changes: 0,
+            unnamed: Default::default(),
             loaded_from: url.clone(),
             principal: url.origin().is_tuple().then(|| url.clone()),
             url,
@@ -529,7 +535,7 @@ fn node_name(c: &mut Call) -> Result<Value> {
         NodeData::Text(_) => "#text".into(),
         NodeData::Comment(_) => "#comment".into(),
         NodeData::Document => "#document".into(),
-        NodeData::Doctype { name } => name.clone(),
+        NodeData::Doctype { name, .. } => name.clone(),
     });
     Ok(s(&n))
 }
@@ -578,7 +584,7 @@ fn set_attr(c: &mut Call) -> Result<Value> {
         st.doc.set_attr(id, &name, &value);
         st.sheet_node_changed(id);
         st.check_link(id);
-        st.touch();
+        st.touch_attribute();
     });
     Ok(Value::Undefined)
 }
@@ -1102,7 +1108,8 @@ fn qsa(c: &mut Call) -> Result<Value> {
     let Some(list) = selectors(&sel) else { return Ok(Value::Null) };
     let found: Vec<NodeId> = on_node(c, Vec::new(), |st, scope| {
         let doc = &st.doc;
-        let it = doc.descendants(scope).filter(|&n| doc.node(n).is_element() && list.iter().any(|s| s.matches_in(doc, &st.estate, n)));
+        let state = ElementState { scope: Some(scope).filter(|&s| doc.node(s).is_element()), ..st.estate };
+        let it = doc.descendants(scope).filter(|&n| doc.node(n).is_element() && list.iter().any(|s| s.matches_in(doc, &state, n)));
         if first { it.take(1).collect() } else { it.collect() }
     });
     Ok(ids(found))
@@ -1111,7 +1118,39 @@ fn qsa(c: &mut Call) -> Result<Value> {
 fn matches(c: &mut Call) -> Result<Value> {
     let sel = c.str(1)?;
     let Some(list) = selectors(&sel) else { return Ok(Value::Null) };
-    Ok(Value::from(on_node(c, false, |st, id| list.iter().any(|s| s.matches_in(&st.doc, &st.estate, id)))))
+    // `closest` asks for ancestors, with the element it began at as `:scope`.
+    let scope = id_arg(c, 2);
+    Ok(Value::from(on_node(c, false, |st, id| {
+        let state = ElementState { scope: scope.or(Some(id)), ..st.estate };
+        list.iter().any(|s| s.matches_in(&st.doc, &state, id))
+    })))
+}
+
+/// `version(tree)`: a number that is another one once the document has changed; `tree`:
+/// more of it than an attribute.
+fn version(c: &mut Call) -> Result<Value> {
+    let tree = c.truthy(0);
+    Ok(Value::from(with(|st| if tree { st.generation - st.attribute_changes } else { st.generation }) as f64))
+}
+
+/// `laidOut()`: whether the browser has.
+fn laid_out(_: &mut Call) -> Result<Value> {
+    Ok(with(|st| st.laid.page != (0.0, 0.0)).into())
+}
+
+/// `quirks()`: whether the page has no doctype, or an old one.
+fn quirks(_: &mut Call) -> Result<Value> {
+    Ok(with(|st| !st.doc.has_doctype).into())
+}
+
+/// `define(name)`: there is a custom element of this name now.
+fn define(c: &mut Call) -> Result<Value> {
+    let name = c.str(0)?;
+    with(|st| {
+        st.doc.define(&name);
+        st.touch();
+    });
+    Ok(Value::Undefined)
 }
 
 fn by_id(c: &mut Call) -> Result<Value> {
@@ -1119,6 +1158,46 @@ fn by_id(c: &mut Call) -> Result<Value> {
     let found =
         with(|st| st.doc.descendants(Document::ROOT).find(|&n| st.doc.element(n).is_some_and(|e| e.id.as_deref() == Some(want.as_str()))));
     Ok(id_val(found))
+}
+
+/// `namedElement(name)`: the first element that scripts can use as `window[name]`: any
+/// with that `id`, some kinds with that `name`. Pages ask for globals that don't exist all
+/// the time, so names that lead nowhere are remembered until the document changes.
+fn named_element(c: &mut Call) -> Result<Value> {
+    let want = c.str(0)?;
+    Ok(id_val(with(|st| {
+        if st.unnamed.0 != st.generation {
+            st.unnamed = (st.generation, Default::default());
+        }
+        if want.is_empty() || st.unnamed.1.contains(&want) {
+            return None;
+        }
+        let found = st.doc.descendants(Document::ROOT).find(|&n| {
+            st.doc.element(n).is_some_and(|e| {
+                e.id.as_deref() == Some(want.as_str())
+                    || matches!(&*e.name, "embed" | "form" | "iframe" | "img" | "object") && e.attr("name") == Some(want.as_str())
+            })
+        });
+        if found.is_none() {
+            st.unnamed.1.insert(want);
+        }
+        found
+    })))
+}
+
+/// `createDoctype(name, publicId, systemId)`
+fn create_doctype(c: &mut Call) -> Result<Value> {
+    let (name, public_id, system_id) = (c.str(0)?, c.str(1)?, c.str(2)?);
+    Ok(id_val(Some(with(|st| st.doc.create(NodeData::Doctype { name, public_id, system_id })))))
+}
+
+/// `doctypeId(node, system)`: its public or system ID.
+fn doctype_id(c: &mut Call) -> Result<Value> {
+    let system = c.truthy(1);
+    Ok(s(&on_node(c, String::new(), |st, id| match &st.doc.node(id).data {
+        NodeData::Doctype { public_id, system_id, .. } => if system { system_id } else { public_id }.clone(),
+        _ => String::new(),
+    })))
 }
 
 fn doc_el(_: &mut Call) -> Result<Value> {
@@ -1776,6 +1855,13 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("qsa", qsa, 3),
         ("matches", matches, 2),
         ("byId", by_id, 1),
+        ("define", define, 1),
+        ("laidOut", laid_out, 0),
+        ("quirks", quirks, 0),
+        ("version", version, 1),
+        ("namedElement", named_element, 1),
+        ("createDoctype", create_doctype, 3),
+        ("doctypeId", doctype_id, 2),
         ("docEl", doc_el, 0),
         ("head", head, 0),
         ("body", body, 0),
@@ -1901,9 +1987,18 @@ impl State {
             self.form.anchor = None;
         }
         self.typed.remove(&n);
-        self.form.values.insert(n, v);
+        self.store_value(n, v);
         self.interaction_dirty = true;
         self.mark_grown(n);
+    }
+
+    /// Keeps a field's value. Whether there is any can matter to `:placeholder-shown`.
+    pub fn store_value(&mut self, n: NodeId, v: String) {
+        let changed = self.doc.set_blank(n, v.is_empty());
+        self.form.values.insert(n, v);
+        if changed && self.doc.element(n).is_some_and(|e| e.attr("placeholder").is_some()) {
+            self.touch();
+        }
     }
 }
 

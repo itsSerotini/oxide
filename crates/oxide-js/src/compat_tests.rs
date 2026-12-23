@@ -1380,3 +1380,110 @@ fn copies_of_custom_elements_are_upgraded_before_the_call_returns() {
         ],
     );
 }
+
+#[test]
+fn elements_are_variables_of_the_window() {
+    let mut r = rt("<div id=box></div><form name=login></form><iframe name=inner></iframe><p id=name></p><p id=mine></p><script></script>");
+    run(&mut r, "var mine = 1; window.seen = typeof nowhere;");
+    expect(
+        &mut r,
+        &[
+            ("box === document.getElementById('box') && window.login === document.forms[0] && 'box' in window", "true"),
+            ("frames.inner === document.querySelector('iframe').contentWindow", "true"),
+            ("[mine, seen, 'nowhere' in window, typeof window.nowhere].join()", "1,undefined,false,undefined"),
+            ("(() => { const d = document.createElement('i'); d.id = 'later'; document.body.append(d); return later === d; })()", "true"),
+            ("(box = 5, window.box)", "5"),
+        ],
+    );
+}
+
+#[test]
+fn body_handlers_are_the_windows_and_inline_code_sees_its_element() {
+    let mut r = rt(
+        "<body onload=\"window.log = 'load' + (this === window)\"><form id=f><input id=i value=v onclick=\"value += f.id + elements.length + (this === i)\"></form>",
+    );
+    r.lifecycle("interactive");
+    r.lifecycle("complete");
+    run(
+        &mut r,
+        "document.getElementById('i').click(); document.body.onresize = () => { log += 'resize'; }; dispatchEvent(new Event('resize'))",
+    );
+    expect(&mut r, &[("log + document.getElementById('i').value", "loadtrueresizevf1true")]);
+}
+
+#[test]
+fn a_parsed_document_is_whole() {
+    let mut r = rt("<!DOCTYPE html PUBLIC 'p' 's'>");
+    expect(
+        &mut r,
+        &[
+            (
+                "[document.doctype.publicId, document.doctype.systemId, document.implementation.createDocumentType('a', 'b', 'c').systemId].join()",
+                "p,s,c",
+            ),
+            (
+                "(() => { const d = new DOMParser().parseFromString('<title>t</title><link rel=x><p>1<table><tr><td>2', 'text/html');
+                  return d.title + d.head.innerHTML + d.body.innerHTML; })()",
+                "t<title>t</title><link rel=\"x\"><p>1</p><table><tbody><tr><td>2</td></tr></tbody></table>",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn selectors_know_scope_definitions_and_placeholders() {
+    let mut r = rt("<ul id=u><li><ul><li id=in></li></ul></li></ul><x-late></x-late><input id=q placeholder=Search>");
+    expect(
+        &mut r,
+        &[
+            ("document.getElementById('u').querySelectorAll(':scope > li').length", "1"),
+            ("document.getElementById('in').closest(':not(:scope)').localName", "ul"),
+            ("document.querySelector(':scope').localName", "html"),
+            ("document.querySelectorAll('ul:has(ul) > li:has(#in)').length", "1"),
+            ("document.querySelector(':not(:defined)').localName", "x-late"),
+            ("customElements.define('x-late', class extends HTMLElement {}), document.querySelector(':not(:defined)')", "null"),
+            (
+                "(() => { const seen = () => q.matches(':placeholder-shown'), a = seen(); q.value = 'x'; const b = seen(); q.value = ''; return [a, b, seen()].join(); })()",
+                "true,false,true",
+            ),
+            ("document.compatMode", "BackCompat"),
+        ],
+    );
+}
+
+#[test]
+fn collections_follow_the_document() {
+    let mut r = rt("<ul id=u><li class=x>1</li><li class=x name=n>2</li></ul>");
+    run(
+        &mut r,
+        "window.u = document.getElementById('u'); window.x = document.getElementsByClassName('x'); window.li = u.getElementsByTagName('li');
+         window.kids = u.children; window.fixed = document.querySelectorAll('.x');",
+    );
+    expect(
+        &mut r,
+        &[
+            ("[x.length, li.length, kids.length, u.childNodes.length].join()", "2,2,2,2"),
+            ("x.n === li[1] && x.namedItem('n') === x.item(1) && 1 in x && !(2 in x)", "true"),
+            ("(u.append(document.createElement('li')), [x.length, li.length, kids.length, fixed.length].join())", "2,3,3,2"),
+            // The loop that never ends with a list that stays as it is.
+            ("(() => { let n = 0; while (x.length && n < 9) { x[0].classList.remove('x'); n++; } return n; })()", "2"),
+            ("u.children === kids && Array.from(kids).length + ',' + [...kids].length + ',' + [].concat(kids).length", "3,3,1"),
+            ("(() => { while (u.firstChild) u.childNodes[0].remove(); return li.length + kids.length; })()", "0"),
+        ],
+    );
+}
+
+#[test]
+fn nodes_only_go_where_they_may() {
+    let mut r = rt("<!doctype html><p id=p>t</p>");
+    let name = |src: &str| format!("(() => {{ try {{ {src}; return 'fine'; }} catch (e) {{ return e.name; }} }})()");
+    for (src, want) in [
+        ("p.firstChild.appendChild(document.createElement('b'))", "HierarchyRequestError"),
+        ("p.appendChild(document.implementation.createDocumentType('a', '', ''))", "HierarchyRequestError"),
+        ("document.appendChild(document.createTextNode('x'))", "HierarchyRequestError"),
+        ("p.insertBefore(document.createElement('b'), document.body)", "NotFoundError"),
+        ("p.insertBefore(document.createElement('b'), p.firstChild)", "fine"),
+    ] {
+        expect(&mut r, &[(&name(src), want)]);
+    }
+}

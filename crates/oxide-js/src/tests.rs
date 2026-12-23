@@ -455,7 +455,7 @@ fn runaway_loops_are_stopped_and_later_scripts_still_run() {
 fn geometry_comes_from_the_browsers_layout() {
     let mut r = rt("<body><div id=a>a</div><div id=far>far</div><span id=none></span></body>");
     let (a, far) = (find(&r, "a"), find(&r, "far"));
-    // Before any layout: no boxes, and observers count everything as visible.
+    // Before any layout, observers count everything as visible, and measuring makes one.
     r.run_script(
         None,
         "window.seen = []; new IntersectionObserver((es) => es.forEach(e => seen.push(e.target.id + ':' + e.isIntersecting))).observe(document.getElementById('far'));
@@ -463,7 +463,7 @@ fn geometry_comes_from_the_browsers_layout() {
         "t.js",
     );
     r.run_timers(Instant::now() + Duration::from_millis(5));
-    assert_eq!(r.with_document(|d| d.title()), Some("0".into()));
+    assert_eq!(r.with_document(|d| d.title()), Some("1008".into()));
 
     r.set_layout([(a, [8.0, 10.0, 300.0, 20.0]), (far, [8.0, 2000.0, 300.0, 20.0])], (1024.0, 3000.0));
     r.run_script(
