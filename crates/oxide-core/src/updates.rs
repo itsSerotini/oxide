@@ -165,12 +165,14 @@ impl Updates {
         let dir = c.dir.join(UPDATES);
         let to = dir.join(format!("oxide-{}.exe", release.version));
         let newer = release.version > this_version();
+        // One that is ready is kept until there is another.
+        let ready = self.0.ready.lock().as_ref().map(|r| r.0.clone());
         // Those of versions that are installed by now, or that were never used.
         for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             // Other windows may be getting it just now.
             let age = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
             let coming = f.path().extension().is_some_and(|e| e == "part") && age < LEFT;
-            if !coming && (!newer || f.path() != to) && f.file_name().to_str().is_some_and(is_update) {
+            if !coming && (!newer || (f.path() != to && Some(f.path()) != ready)) && f.file_name().to_str().is_some_and(is_update) {
                 let _ = std::fs::remove_file(f.path());
             }
         }
@@ -351,6 +353,10 @@ mod tests {
             assert!(cfg!(not(windows)) || std::fs::write(&path, b"A package").is_err(), "nobody can change it now");
             drop(held);
         }
+        // A newer one that can't be had leaves it as it is.
+        let next = Release { version: Version(100, 0, 0), sha256: [1; 32], ..good.clone() };
+        assert!(look(sign(&next)).await.is_err());
+        assert!(path.exists());
         // An old note doesn't take it back.
         let old = sign(&Release { version: Version(98, 0, 0), ..good.clone() });
         assert_eq!(look(old).await, Ok(Some(good.version)));

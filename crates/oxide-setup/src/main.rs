@@ -58,7 +58,7 @@ mod setup {
 
     /// It went wrong, and the user knows.
     #[derive(Debug)]
-    struct Told;
+    struct Told(i32);
 
     impl std::fmt::Display for Told {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -80,8 +80,10 @@ mod setup {
         match result {
             Ok(()) => 0,
             Err(e) if e.is::<Cancelled>() => 3,
-            Err(e) if e.is::<Told>() => 1,
             Err(e) => {
+                if let Some(Told(code)) = e.downcast_ref() {
+                    return *code;
+                }
                 if !quiet {
                     dialog(&format!("That didn't work: {e:#}."), MB_ICONERROR);
                 }
@@ -132,16 +134,14 @@ mod setup {
         }
         // The user was in the middle of something: they get their browser back, whichever.
         match done {
+            // If they didn't close its other windows, it is still open.
+            Err(e) if o.quiet || e.is::<Cancelled>() => Err(e),
+            Ok(()) if o.quiet => Ok(()),
             Ok(()) => open_browser(&place),
             Err(e) => {
-                // If they didn't close its other windows, it is still open.
-                if !e.is::<Cancelled>() {
-                    if !o.quiet {
-                        dialog(&format!("Oxide couldn't be updated: {e:#}.\n\nThe version you have still works."), MB_ICONWARNING);
-                    }
-                    let _ = open_browser(&place);
-                }
-                Err(Told.into())
+                dialog(&format!("Oxide couldn't be updated: {e:#}.\n\nThe version you have still works."), MB_ICONWARNING);
+                let _ = open_browser(&place);
+                Err(Told(if e.is::<InUse>() { 2 } else { 1 }).into())
             }
         }
     }

@@ -178,7 +178,8 @@ impl FrameTree {
         false
     }
 
-    fn root_of(&self, id: TabId) -> TabId {
+    /// The tab a frame is in; a tab is its own.
+    pub fn root_of(&self, id: TabId) -> TabId {
         self.frames.get(&id).map_or(id, |f| f.root)
     }
 

@@ -198,7 +198,8 @@ pub fn install<F: Read + Seek>(place: &Place, package: &mut Package<F>) -> Resul
     for need in [BROWSER, SETUP] {
         ensure!(package.files.iter().any(|f| f.name == need), "the package has no {need}");
     }
-    let new = !place.browser().exists();
+    // Then nothing of the user's is there, nor a version that works or can be mended.
+    let new = fs::read_dir(&place.dir).map_or(true, |mut d| d.next().is_none());
     if !place.dir.join(SETUP).exists() && fs::read_dir(&place.dir).is_ok_and(|mut d| d.any(|f| f.is_ok_and(|f| !is_ours(&f.file_name())))) {
         bail!("{} has other files in it", place.dir.display());
     }
@@ -215,7 +216,10 @@ pub fn install<F: Read + Seek>(place: &Place, package: &mut Package<F>) -> Resul
     };
     let result = put();
     clean(".new");
-    clean(".old");
+    // After a failure there is one only if it couldn't be put back.
+    if result.is_ok() {
+        clean(".old");
+    }
     if result.is_err() && new {
         let _ = remove_files(place);
         let _ = fs::remove_file(place.dir.join(SETUP));
@@ -250,7 +254,7 @@ fn swap(paths: &[PathBuf]) -> Result<()> {
     for p in paths {
         gone(fs::remove_file(with(p, ".old"))).with_context(|| format!("{} can't be replaced", p.display()))?;
     }
-    for p in paths {
+    for (i, p) in paths.iter().enumerate() {
         let old = with(p, ".old");
         let one = || -> std::io::Result<()> {
             if p.exists() && fs::hard_link(p, &old).is_err() {
@@ -259,7 +263,9 @@ fn swap(paths: &[PathBuf]) -> Result<()> {
             fs::rename(with(p, ".new"), p)
         };
         if let Err(e) = one() {
-            swap_back(paths);
+            // Another name for what is still there.
+            let _ = fs::remove_file(&old);
+            swap_back(&paths[..i]);
             return Err(e).with_context(|| format!("{} can't be replaced", p.display()));
         }
     }
@@ -270,8 +276,12 @@ fn swap(paths: &[PathBuf]) -> Result<()> {
 fn swap_back(paths: &[PathBuf]) {
     for p in paths {
         let old = with(p, ".old");
-        if old.exists() {
-            let _ = fs::rename(old, p);
+        // A virus scanner may look at the new one just now.
+        for _ in 0..20 {
+            if !old.exists() || fs::rename(&old, p).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
