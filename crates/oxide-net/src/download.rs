@@ -14,6 +14,30 @@ use crate::client::Response;
 
 /// How long a server may send nothing.
 const STALL: Duration = Duration::from_secs(60);
+/// Compressed bytes are taken in steps of this size, and one step may give at most so
+/// much: a few bytes can stand for gigabytes, which must not come at once.
+const STEP: usize = 4 << 10;
+const MAX_STEP: usize = 64 << 20;
+/// A file compressed more often than this is saved as it comes.
+const MAX_CODINGS: usize = 2;
+
+/// What a decoder writes to.
+#[derive(Default)]
+struct Sink(Vec<u8>);
+
+impl Write for Sink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + b.len() > MAX_STEP {
+            return Err(std::io::Error::other("it is compressed beyond reason"));
+        }
+        self.0.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// What a document request came to.
 pub enum Fetched {
@@ -25,6 +49,8 @@ pub struct Download {
     /// All but the body.
     pub head: Response,
     source: Source,
+    /// Came, but wasn't decoded yet.
+    waiting: Bytes,
     codings: Vec<Coding>,
     /// Bytes the server says it sends, and those that came.
     announced: Option<u64>,
@@ -40,20 +66,20 @@ enum Source {
 
 /// Undoes one `Content-Encoding`, as the bytes come.
 enum Coding {
-    Gzip(Box<flate2::write::MultiGzDecoder<Vec<u8>>>),
-    Zlib(Box<flate2::write::ZlibDecoder<Vec<u8>>>),
-    Raw(Box<flate2::write::DeflateDecoder<Vec<u8>>>),
+    Gzip(Box<flate2::write::MultiGzDecoder<Sink>>),
+    Zlib(Box<flate2::write::ZlibDecoder<Sink>>),
+    Raw(Box<flate2::write::DeflateDecoder<Sink>>),
     /// `deflate`, until its first bytes tell which of the two it is.
     Deflate(Vec<u8>),
-    Brotli(Box<brotli_decompressor::DecompressorWriter<Vec<u8>>>),
+    Brotli(Box<brotli_decompressor::DecompressorWriter<Sink>>),
 }
 
 impl Coding {
     fn of(name: &str) -> Option<Self> {
         Some(match name.trim().to_ascii_lowercase().as_str() {
-            "gzip" | "x-gzip" => Coding::Gzip(Box::new(flate2::write::MultiGzDecoder::new(Vec::new()))),
+            "gzip" | "x-gzip" => Coding::Gzip(Box::new(flate2::write::MultiGzDecoder::new(Sink::default()))),
             "deflate" => Coding::Deflate(Vec::new()),
-            "br" => Coding::Brotli(Box::new(brotli_decompressor::DecompressorWriter::new(Vec::new(), 64 << 10))),
+            "br" => Coding::Brotli(Box::new(brotli_decompressor::DecompressorWriter::new(Sink::default(), 64 << 10))),
             _ => return None,
         })
     }
@@ -65,28 +91,28 @@ impl Coding {
             let zlib = a & 0x0f == 8 && (u16::from(a) << 8 | u16::from(c)).is_multiple_of(31);
             let first = std::mem::take(first);
             *self = if zlib {
-                Coding::Zlib(Box::new(flate2::write::ZlibDecoder::new(Vec::new())))
+                Coding::Zlib(Box::new(flate2::write::ZlibDecoder::new(Sink::default())))
             } else {
-                Coding::Raw(Box::new(flate2::write::DeflateDecoder::new(Vec::new())))
+                Coding::Raw(Box::new(flate2::write::DeflateDecoder::new(Sink::default())))
             };
             return self.push(&first);
         }
         Ok(match self {
             Coding::Gzip(d) => {
                 d.write_all(b)?;
-                std::mem::take(d.get_mut())
+                std::mem::take(&mut d.get_mut().0)
             }
             Coding::Zlib(d) => {
                 d.write_all(b)?;
-                std::mem::take(d.get_mut())
+                std::mem::take(&mut d.get_mut().0)
             }
             Coding::Raw(d) => {
                 d.write_all(b)?;
-                std::mem::take(d.get_mut())
+                std::mem::take(&mut d.get_mut().0)
             }
             Coding::Brotli(d) => {
                 d.write_all(b)?;
-                std::mem::take(d.get_mut())
+                std::mem::take(&mut d.get_mut().0)
             }
             Coding::Deflate(_) => Vec::new(),
         })
@@ -97,13 +123,13 @@ impl Coding {
         match self {
             Coding::Gzip(mut d) => {
                 d.try_finish()?;
-                Ok(std::mem::take(d.get_mut()))
+                Ok(std::mem::take(&mut d.get_mut().0))
             }
-            Coding::Zlib(d) => d.finish(),
-            Coding::Raw(d) => d.finish(),
+            Coding::Zlib(d) => Ok(d.finish()?.0),
+            Coding::Raw(d) => Ok(d.finish()?.0),
             Coding::Brotli(mut d) => {
                 d.close()?;
-                Ok(std::mem::take(d.get_mut()))
+                Ok(std::mem::take(&mut d.get_mut().0))
             }
             Coding::Deflate(first) => Ok(first),
         }
@@ -118,16 +144,20 @@ impl Download {
         // Servers that call a `.gz` file a file *and* its coding: it is the file that's wanted.
         let gz = get(&header::CONTENT_TYPE).is_some_and(|t| t.contains("gzip") || t.contains("x-tgz") || t.contains("x-gunzip"));
         // The last one applied comes off first.
-        let codings: Vec<Coding> = if gz { Vec::new() } else { encoding.split(',').rev().filter_map(Coding::of).collect() };
+        let codings: Vec<Coding> = if gz || encoding.split(',').count() > MAX_CODINGS {
+            Vec::new()
+        } else {
+            encoding.split(',').rev().filter_map(Coding::of).collect()
+        };
         if !codings.is_empty() {
             head.headers.remove(header::CONTENT_LENGTH);
         }
-        Self { head, source: Source::Net(Box::new(body)), codings, announced, got: 0 }
+        Self { head, source: Source::Net(Box::new(body)), waiting: Bytes::new(), codings, announced, got: 0 }
     }
 
     pub(crate) fn whole(mut head: Response) -> Self {
         let body = std::mem::take(&mut head.body);
-        Self { head, announced: Some(body.len() as u64), source: Source::Whole(body), codings: Vec::new(), got: 0 }
+        Self { head, announced: Some(body.len() as u64), source: Source::Whole(body), waiting: Bytes::new(), codings: Vec::new(), got: 0 }
     }
 
     /// The file's length, if it is known before all of it is there.
@@ -139,6 +169,16 @@ impl Download {
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, NetError> {
         let bad = |e: std::io::Error| NetError::Http(format!("the file arrived damaged: {e}"));
         loop {
+            if !self.waiting.is_empty() {
+                let mut data = self.waiting.split_to(STEP.min(self.waiting.len())).to_vec();
+                for c in &mut self.codings {
+                    data = c.push(&data).map_err(bad)?;
+                }
+                if !data.is_empty() {
+                    return Ok(Some(data.into()));
+                }
+                continue;
+            }
             let data = match &mut self.source {
                 Source::End => return Ok(None),
                 Source::Whole(b) => {
@@ -174,13 +214,7 @@ impl Download {
             if self.codings.is_empty() {
                 return Ok(Some(data));
             }
-            let mut data = data.to_vec();
-            for c in &mut self.codings {
-                data = c.push(&data).map_err(bad)?;
-            }
-            if !data.is_empty() {
-                return Ok(Some(data.into()));
-            }
+            self.waiting = data;
         }
     }
 }
@@ -188,6 +222,19 @@ impl Download {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bombs_dont_go_off() {
+        // 200 MB of zeros, compressed twice: some hundred bytes.
+        let mut once = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        (0..200).for_each(|_| once.write_all(&[0; 1 << 20]).unwrap());
+        let mut twice = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        twice.write_all(&once.finish().unwrap()).unwrap();
+        let twice = twice.finish().unwrap();
+        let (mut a, mut b) = (Coding::of("gzip").unwrap(), Coding::of("gzip").unwrap());
+        let r = twice.chunks(STEP).try_for_each(|c| b.push(&a.push(c)?).map(|out| assert!(out.len() <= MAX_STEP)));
+        assert!(r.is_err());
+    }
 
     #[test]
     fn codings_come_off_piece_by_piece() {

@@ -56,6 +56,18 @@ mod setup {
 
     impl std::error::Error for Cancelled {}
 
+    /// It went wrong, and the user knows.
+    #[derive(Debug)]
+    struct Told;
+
+    impl std::fmt::Display for Told {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("it was said before")
+        }
+    }
+
+    impl std::error::Error for Told {}
+
     pub fn run() -> i32 {
         // Libraries only from Windows' own folder, whatever lies beside this program.
         // SAFETY: a plain call.
@@ -68,6 +80,7 @@ mod setup {
         match result {
             Ok(()) => 0,
             Err(e) if e.is::<Cancelled>() => 3,
+            Err(e) if e.is::<Told>() => 1,
             Err(e) => {
                 if !quiet {
                     dialog(&format!("That didn't work: {e:#}."), MB_ICONERROR);
@@ -102,11 +115,34 @@ mod setup {
         if let Some(pid) = o.wait {
             install::wait_for(pid, Duration::from_secs(60));
         }
+        let _alone = install::alone(&place)?;
         let me = std::env::current_exe()?;
-        let package = if o.remove { None } else { Package::open(std::io::BufReader::new(std::fs::File::open(&me)?))? };
-        match package {
-            Some(p) => add(o, &place, p),
-            None => remove(o, &place),
+        // The one in Oxide's folder has nothing to install. Any other without a package was
+        // damaged on its way, and must not take Oxide away for that.
+        let installed =
+            std::fs::canonicalize(&place.dir).ok().zip(std::fs::canonicalize(&me).ok()).is_some_and(|(d, m)| m.parent() == Some(&d));
+        if o.remove || (installed && !o.quiet && !o.update) {
+            return remove(o, &place);
+        }
+        let done = Package::open(std::io::BufReader::new(std::fs::File::open(&me)?))
+            .and_then(|p| p.context("this setup program is damaged; download it again"))
+            .and_then(|p| add(o, &place, p));
+        if !o.update {
+            return done;
+        }
+        // The user was in the middle of something: they get their browser back, whichever.
+        match done {
+            Ok(()) => open_browser(&place),
+            Err(e) => {
+                // If they didn't close its other windows, it is still open.
+                if !e.is::<Cancelled>() {
+                    if !o.quiet {
+                        dialog(&format!("Oxide couldn't be updated: {e:#}.\n\nThe version you have still works."), MB_ICONWARNING);
+                    }
+                    let _ = open_browser(&place);
+                }
+                Err(Told.into())
+            }
         }
     }
 
@@ -149,18 +185,8 @@ mod setup {
                 return Err(Cancelled.into());
             }
         }
-        let done = closed(o.quiet, || install::install(place, &mut p));
-        if o.update {
-            // The user was in the middle of something: they get their browser back, whichever.
-            if let Err(e) = &done
-                && !e.is::<Cancelled>()
-            {
-                dialog(&format!("Oxide couldn't be updated: {e:#}.\n\nThe version you have still works."), MB_ICONWARNING);
-            }
-            return open_browser(place);
-        }
-        done?;
-        if !o.quiet && dialog(&format!("Oxide {} is installed. Open it now?", p.version), MB_YESNO | MB_ICONINFORMATION) {
+        closed(o.quiet, || install::install(place, &mut p))?;
+        if !o.quiet && !o.update && dialog(&format!("Oxide {} is installed. Open it now?", p.version), MB_YESNO | MB_ICONINFORMATION) {
             open_browser(place)?;
         }
         Ok(())
@@ -184,6 +210,6 @@ mod setup {
             let more = if clean { "" } else { "\n\nIts folders have other files in them, which were left there." };
             dialog(&format!("Oxide was removed.{more}"), MB_ICONINFORMATION);
         }
-        Ok(())
+        install::vanish(place)
     }
 }

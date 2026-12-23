@@ -45,7 +45,13 @@ fn end_of_program(f: &mut (impl Read + Seek)) -> Result<u64> {
     let sections = usize::from(u16::from_le_bytes([head[6], head[7]]));
     let optional = u64::from(u16::from_le_bytes([head[20], head[21]]));
     let table = at(pe + 24 + optional, sections * 40)?;
-    let ends = table.as_chunks::<40>().0.iter().map(|s| u64::from(u32_at(s, 16)) + u64::from(u32_at(s, 20)));
+    let ends = table
+        .as_chunks::<40>()
+        .0
+        .iter()
+        .map(|s| (u64::from(u32_at(s, 16)), u64::from(u32_at(s, 20))))
+        .filter(|s| s.0 > 0)
+        .map(|s| s.0 + s.1);
     ends.max().context("a program without sections")
 }
 
@@ -54,10 +60,26 @@ fn plain(name: &str) -> bool {
     !name.is_empty() && name.len() < 64 && !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+/// A program without the signature Windows found in it (Authenticode), which wouldn't be
+/// true any more with files behind it. The package can be signed anew.
+fn unsigned(program: &[u8]) -> Result<Vec<u8>> {
+    let end = end_of_program(&mut std::io::Cursor::new(program))? as usize;
+    let mut out = program.get(..end).context("not a whole program")?.to_vec();
+    let pe = u32::from_le_bytes(out[60..64].try_into()?) as usize;
+    let optional = usize::from(u16::from_le_bytes(out[pe + 20..pe + 22].try_into()?));
+    // The certificate table's entry, in the header of a 64-bit program.
+    let at = pe + 24 + 144;
+    let signed = optional >= 152 && out[pe + 24..pe + 26] == [0x0b, 0x02] && out[at..at + 8] != [0; 8];
+    if signed {
+        out[at..at + 8].fill(0);
+    }
+    ensure!(signed || end == program.len(), "the setup program already has something behind it");
+    Ok(out)
+}
+
 /// Writes `program` with `files` behind it.
 pub fn write(program: &[u8], version: Version, files: &[(&str, Vec<u8>)], out: &mut impl Write) -> Result<()> {
-    let end = end_of_program(&mut std::io::Cursor::new(program))? as usize;
-    ensure!(end == program.len(), "the setup program already has something behind it");
+    let program = unsigned(program)?;
     let mut index = Index { version: version.to_string(), files: Vec::new() };
     let mut data = Vec::new();
     for (name, bytes) in files {
@@ -70,7 +92,7 @@ pub fn write(program: &[u8], version: Version, files: &[(&str, Vec<u8>)], out: &
         index.files.push(Entry { name: name.to_string(), size: bytes.len() as u64, packed: (data.len() - from) as u64, sha256 });
     }
     let index = postcard::to_stdvec(&index)?;
-    out.write_all(program)?;
+    out.write_all(&program)?;
     out.write_all(MAGIC)?;
     out.write_all(&u32::try_from(index.len())?.to_le_bytes())?;
     out.write_all(&index)?;
@@ -101,6 +123,8 @@ impl<F: Read + Seek> Package<F> {
         file.read_exact(&mut index).context("the package is damaged")?;
         let index: Index = postcard::from_bytes(&index).context("the package is damaged")?;
         ensure!(index.files.iter().all(|f| plain(&f.name) && f.size <= MAX_FILE), "the package is damaged");
+        let twice = |(i, f): (usize, &Entry)| index.files[..i].iter().any(|g| g.name.eq_ignore_ascii_case(&f.name));
+        ensure!(!index.files.iter().enumerate().any(twice), "the package is damaged");
         Ok(Some(Self { file, data: end + 12 + u64::from(len), version: index.version.parse()?, files: index.files }))
     }
 
@@ -171,6 +195,33 @@ mod tests {
         assert!(p.unpack("c", &mut Vec::new()).is_err());
         assert!(Package::open(Cursor::new(program())).unwrap().is_none());
         assert!(write(&packed(), Version(1, 2, 3), &[], &mut Vec::new()).is_err(), "packed twice");
+    }
+
+    /// The program inside can be signed, and then the whole again.
+    #[test]
+    fn a_signature_comes_off_before_files_go_in() {
+        let optional = 240;
+        let mut p = program();
+        p.truncate(64 + 24);
+        p[64 + 20] = optional as u8;
+        let mut header = vec![0u8; optional];
+        header[..2].copy_from_slice(&[0x0b, 0x02]);
+        p.extend_from_slice(&header);
+        let (start, table) = (p.len() + 40, 64 + 24 + 144);
+        let mut s = [0u8; 40];
+        s[16] = 16;
+        s[20..24].copy_from_slice(&(start as u32).to_le_bytes());
+        p.extend_from_slice(&s);
+        p.resize(start + 16, 1);
+        let plain = p.clone();
+        p[table..table + 4].copy_from_slice(&(plain.len() as u32).to_le_bytes());
+        p[table + 4..table + 8].copy_from_slice(&500u32.to_le_bytes());
+        p.extend_from_slice(&[3; 500]);
+        assert_eq!(unsigned(&p).unwrap(), plain);
+        let mut out = Vec::new();
+        write(&p, Version(1, 2, 3), &[("a.txt", b"hello".to_vec())], &mut out).unwrap();
+        out.extend_from_slice(&[4; 500]);
+        assert!(Package::open(Cursor::new(out)).unwrap().is_some());
     }
 
     #[test]

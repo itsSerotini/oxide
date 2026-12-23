@@ -180,9 +180,10 @@ impl App {
         if let Some(p) = &profile {
             loader.downloads().restore(p.downloads().unwrap_or_default());
             shell.downloads.items = loader.downloads().items();
-            let filters = loader.start_filters(p.dir().join("Filters"));
-            filters.set_on(p.setting("blocker.on").as_deref() != Some("0"));
-            filters.set_off_sites(p.setting("blocker.off-sites").unwrap_or_default().lines().map(str::to_string));
+            let filters = loader.start_filters(p.dir().join("Filters"), |f| {
+                f.set_on(p.setting("blocker.on").as_deref() != Some("0"));
+                f.set_off_sites(p.setting("blocker.off-sites").unwrap_or_default().lines().map(str::to_string));
+            });
             shell.shield.filters = Some(filters);
         }
         shell.update.updates = Some(loader.start_updates());
@@ -272,6 +273,12 @@ impl ApplicationHandler<Wake> for App {
                 let click = w.click_in(*tab);
                 w.clicks.led(*tab, click);
             }
+            if let LoadEvent::History { tab, change, .. } = &ev
+                && change.is_go()
+            {
+                let click = w.click_in(*tab);
+                w.clicks.took_back(*tab, click);
+            }
             // Frames update their own tree; messages between windows are delivered there.
             let browser = &w.shell.browser;
             let page_of = |t: oxide_core::TabId| match browser.tab(t).map(|t| (t.nav, &t.load)) {
@@ -284,14 +291,20 @@ impl ApplicationHandler<Wake> for App {
                 continue;
             };
             // New tabs only as the user acts: no page opens them by itself.
-            if let LoadEvent::OpenTab { tab, nav, url } = &ev {
+            if let LoadEvent::OpenTab { tab, nav, url, no_downloads } = &ev {
                 let gesture = {
                     let frames = &w.shell.frames;
-                    w.page_input_at.take_if(|(t, at)| at.elapsed() < Duration::from_secs(5) && frames.within(*t, *tab)).is_some()
+                    w.page_input_at.take_if(|(t, at)| at.elapsed() < Duration::from_secs(5) && frames.within(*t, *tab))
                 };
-                if gesture && let Some((_, page)) = w.shell.page_of(*tab).filter(|(n, _)| n == nav) {
+                if let Some((_, at)) = gesture
+                    && let Some((_, page)) = w.shell.page_of(*tab).filter(|(n, _)| n == nav)
+                {
                     let new = w.shell.browser.open_tab_for(url, Some(page.site()));
-                    w.clicks.led(new, Some(Instant::now()));
+                    // The same click: it is good for one file, here or there.
+                    w.clicks.led(new, Some(at));
+                    if *no_downloads {
+                        w.clicks.forbid(new);
+                    }
                     changed = true;
                 }
                 continue;
@@ -681,7 +694,7 @@ impl WindowState {
     }
 
     /// Saves what a tab or frame loaded, a file. `led`: the click that led there.
-    fn save_file(&mut self, tab: TabId, nav: u64, file: &oxide_core::downloads::Handoff, led: Option<Instant>) {
+    fn save_file(&mut self, tab: TabId, nav: u64, file: &oxide_core::downloads::Handoff, (led, back): (Option<Instant>, bool)) {
         let (by, click) = match self.shell.frames.get(tab) {
             Some(f) if f.nav == nav && f.may_download() => (Some(f.around.site.clone()), self.click_in(tab)),
             Some(_) => {
@@ -690,7 +703,18 @@ impl WindowState {
                 return;
             }
             None => match self.shell.browser.tab_any(tab).filter(|t| t.nav == nav) {
-                Some(t) => (t.place(t.cursor).asked_by, led),
+                Some(t) => {
+                    let by = t.place(t.cursor).asked_by;
+                    // The user may have chosen this place once, but it was a page that came back to it.
+                    let by = by.or_else(|| {
+                        back.then(|| oxide_net::Url::parse(t.url()).map_or(String::new(), |u| oxide_net::cookies::site_of(&u)))
+                    });
+                    if by.is_some() && self.clicks.is_forbidden(tab) {
+                        file.refuse();
+                        return;
+                    }
+                    (by, led)
+                }
                 None => return,
             },
         };
@@ -735,9 +759,13 @@ impl WindowState {
     fn update_action(&mut self, a: crate::updates::UpdateAction, event_loop: &ActiveEventLoop) {
         let Some(updates) = self.shell.update.updates.clone() else { return };
         let bar = &mut self.shell.update;
-        (bar.asked, bar.problem) = (false, None);
+        bar.asked = false;
+        // What closes a message says nothing about the new version.
+        let told = bar.problem.take().is_some();
         if a == crate::updates::UpdateAction::Later {
-            bar.later = Some(updates.state());
+            if !told {
+                bar.later = Some(updates.state());
+            }
             return;
         }
         if self.loader.downloads().active() > 0 {
@@ -935,7 +963,8 @@ impl WindowState {
             return false;
         }
         // Escape is for leaving things: it lets a page open nothing.
-        if down && !matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+        // Nor does a key that is held say it again and again.
+        if down && !event.repeat && !matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
             self.page_input_at = Some((tab, Instant::now()));
         }
         let key = oxide_core::script::KeyInput {

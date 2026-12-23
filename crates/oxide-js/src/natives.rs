@@ -32,6 +32,13 @@ pub enum HistoryChange {
     Go(i32),
 }
 
+impl HistoryChange {
+    /// Whether it loads another document.
+    pub fn is_go(&self) -> bool {
+        matches!(self, Self::Go(_))
+    }
+}
+
 /// Something the runtime needs its host to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostRequest {

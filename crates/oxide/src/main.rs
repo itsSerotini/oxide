@@ -148,7 +148,7 @@ fn load_with_scripts(
     let mut loader = Loader::with_profile(oxide_net::HttpsMode::HttpsOnly, std::sync::Arc::new(|| {}), opts.profile.as_deref())?;
     loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
     if let Some(dir) = &opts.filters {
-        let filters = loader.start_filters(dir.clone());
+        let filters = loader.start_filters(dir.clone(), |_| {});
         let until = Instant::now() + Duration::from_secs(30);
         while Instant::now() < until && (filters.status().updating) {
             std::thread::sleep(Duration::from_millis(5));

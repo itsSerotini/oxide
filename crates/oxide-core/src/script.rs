@@ -953,7 +953,7 @@ impl Broker {
                 if let Some(url) = Url::parse(&url).ok().filter(|u| matches!(u.scheme(), "https" | "http")).map(String::from)
                     && url.len() <= MAX_URL
                 {
-                    self.events.send(LoadEvent::OpenTab { tab: self.tab, nav: self.nav, url });
+                    self.events.send(LoadEvent::OpenTab { tab: self.tab, nav: self.nav, url, no_downloads: self.page.no_downloads });
                     (self.wake)();
                 }
             }

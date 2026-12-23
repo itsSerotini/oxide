@@ -32,13 +32,13 @@ pub struct Hiding {
 struct Seen {
     classes: HashSet<Atom>,
     ids: HashSet<Atom>,
-    selectors: Vec<String>,
+    rules: usize,
     sheet: Arc<Stylesheet>,
 }
 
 impl std::fmt::Debug for Hiding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Hiding({} selectors)", self.seen.lock().selectors.len())
+        write!(f, "Hiding({} selectors)", self.seen.lock().rules)
     }
 }
 
@@ -48,10 +48,13 @@ impl Hiding {
         let filters = filters?.clone();
         let mut hide = filters.hide(document, top).await?;
         let selectors = std::mem::take(&mut hide.selectors);
-        let mut seen = Seen { selectors, ..Default::default() };
-        // Sets have no order; the page should always look the same.
-        seen.selectors.sort_unstable();
-        seen.sheet = Arc::new(sheet_of(&seen.selectors));
+        let read = move || {
+            let mut selectors = selectors;
+            // Sets have no order; the page should always look the same.
+            selectors.sort_unstable();
+            Seen { rules: selectors.len(), sheet: Arc::new(sheet_of(&selectors)), ..Default::default() }
+        };
+        let seen = tokio::task::spawn_blocking(read).await.ok()?;
         Some(Arc::new(Self { filters, hide, seen: Mutex::new(seen) }))
     }
 
@@ -64,23 +67,21 @@ impl Hiding {
     /// those which occur are looked up.
     pub fn sheet(&self, doc: &Document) -> Arc<Stylesheet> {
         let mut seen = self.seen.lock();
-        if self.hide.only_named || seen.selectors.len() >= MAX_RULES {
+        if self.hide.only_named || seen.rules >= MAX_RULES {
             return seen.sheet.clone();
         }
         let (mut classes, mut ids) = (Vec::new(), Vec::new());
         for n in doc.descendants(Document::ROOT) {
             let Some(e) = doc.element(n) else { continue };
-            if seen.classes.len() + seen.ids.len() >= MAX_NAMES {
-                break;
-            }
             for c in &e.classes {
-                if c.len() <= MAX_NAME && !seen.classes.contains(c) {
+                if c.len() <= MAX_NAME && seen.classes.len() < MAX_NAMES && !seen.classes.contains(c) {
                     seen.classes.insert(c.clone());
                     classes.push(c.clone());
                 }
             }
             if let Some(i) = &e.id
                 && i.len() <= MAX_NAME
+                && seen.ids.len() < MAX_NAMES
                 && !seen.ids.contains(i)
             {
                 seen.ids.insert(i.clone());
@@ -92,7 +93,7 @@ impl Hiding {
             if !more.is_empty() {
                 let mut rules = (*seen.sheet.rules).clone();
                 rules.extend(sheet_of(&more).rules.iter().cloned());
-                seen.selectors.extend(more);
+                seen.rules += more.len();
                 seen.sheet = Arc::new(Stylesheet { rules: Arc::new(rules), over_all: true, ..Default::default() });
             }
         }
@@ -162,8 +163,9 @@ mod tests {
         assert_eq!(h.sheet(&second).rules.len(), 2);
         assert_eq!(h.current().rules.len(), 2);
         // Names without end are not all kept.
-        let many: String = (0..MAX_NAMES + 10).map(|i| format!("<p class=c{i}>")).collect();
+        let many: String = (0..MAX_NAMES + 10).map(|i| format!("c{i} ")).collect();
+        let many = format!("<p class='{many}'>");
         h.sheet(&oxide_html::parse(&many));
-        assert!(h.seen.lock().classes.len() <= MAX_NAMES + 1);
+        assert_eq!(h.seen.lock().classes.len(), MAX_NAMES);
     }
 }

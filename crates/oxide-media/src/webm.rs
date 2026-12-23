@@ -514,7 +514,9 @@ impl Parser {
     fn know_cluster(&mut self, time: Micros, at: u64) {
         let i = self.clusters.partition_point(|c| c.0 < time);
         let fits = self.clusters.get(i).is_none_or(|c| c.0 > time && c.1 > at) && (i == 0 || self.clusters[i - 1].1 < at);
-        if fits && self.clusters.len() < MAX_CUES {
+        // Those that come in between move all after them, which a file could have done forever.
+        let most = if i == self.clusters.len() { MAX_CUES } else { MAX_CUES / 10 };
+        if fits && self.clusters.len() < most {
             self.clusters.insert(i, (time, at));
         }
     }

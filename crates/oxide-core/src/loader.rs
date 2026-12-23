@@ -59,6 +59,8 @@ pub enum LoadEvent {
         tab: TabId,
         nav: u64,
         url: String,
+        /// It comes from a frame that may not save files.
+        no_downloads: bool,
     },
     /// The page wants to save what is at an address of its own origin (checked by the
     /// broker) under a name of its choice.
@@ -308,9 +310,10 @@ impl Loader {
     }
 
     /// Filters what pages request from now on, with the lists in `dir`, which are kept up
-    /// to date there.
-    pub fn start_filters(&mut self, dir: std::path::PathBuf) -> oxide_net::filter::Filters {
+    /// to date there. `set` turns it off where the user did, before anything is asked for.
+    pub fn start_filters(&mut self, dir: std::path::PathBuf, set: impl FnOnce(&oxide_net::filter::Filters)) -> oxide_net::filter::Filters {
         let filters = oxide_net::filter::Filters::new(dir);
+        set(&filters);
         filters.start(self.rt.handle(), self.net.clone(), self.wake.clone());
         self.net = self.net.with_filters(filters.clone());
         filters

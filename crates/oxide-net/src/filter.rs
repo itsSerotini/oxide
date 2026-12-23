@@ -47,6 +47,8 @@ const MIN_RULES: usize = 1000;
 const START_WAIT: Duration = Duration::from_secs(2);
 /// How long getting a list may take.
 const GET_WAIT: Duration = Duration::from_secs(180);
+/// How much of a request's address is matched.
+const MAX_ADDRESS: usize = 8 << 10;
 /// How often a list is asked for, whatever it says, and how often if it says nothing.
 const OFTEN: Duration = Duration::from_secs(12 * 3600);
 const SELDOM: Duration = Duration::from_secs(14 * 86400);
@@ -236,9 +238,11 @@ impl Filters {
             return false;
         }
         let Some(engine) = self.engine().await else { return false };
+        // Rules look at the start of an address; a page may make it megabytes long.
+        let address = &url.as_str()[..url.as_str().len().min(MAX_ADDRESS)];
         // Lists and addresses are both from strangers: a fault in matching blocks nothing.
         let matched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            AdRequest::new(url.as_str(), document.as_str(), kind, method).is_ok_and(|r| engine.check_network_request(&r).should_block())
+            AdRequest::new(address, document.as_str(), kind, method).is_ok_and(|r| engine.check_network_request(&r).should_block())
         }));
         matched.unwrap_or_else(|_| {
             tracing::warn!(%url, "the ad blocker failed");
@@ -252,11 +256,13 @@ impl Filters {
             return None;
         }
         let engine = self.engine().await?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let r = engine.url_cosmetic_resources(document.as_str());
+        let document = document.to_string();
+        // Off the threads that serve the network. A panic there only fails the task.
+        let find = move || {
+            let r = engine.url_cosmetic_resources(&document);
             Hide { selectors: r.hide_selectors.into_iter().collect(), exceptions: r.exceptions, only_named: r.generichide }
-        }))
-        .ok()
+        };
+        tokio::task::spawn_blocking(find).await.ok()
     }
 
     /// What more to hide in it, now that it has elements of these classes and ids.

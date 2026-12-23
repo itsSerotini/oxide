@@ -419,6 +419,7 @@ pub async fn load_page_with(
             Some(f) => (Some(f.around.top.clone()), Some(f.asked_by.clone())),
             None => (None, asked_by),
         };
+        req.document = frame.as_ref().map(|f| f.around.document.clone());
         if let Some(p) = post {
             req = req.with_body(oxide_net::Method::POST, Some(p.body.into()), Some(&p.content_type));
         }

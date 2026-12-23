@@ -89,7 +89,9 @@ impl Place {
     /// All in one folder, and under another name in the list of apps: to try it out beside
     /// an Oxide that is installed.
     pub fn within(root: &Path) -> Result<Self> {
-        let root = std::path::absolute(root)?;
+        // By its parts, or a `\` at its end would hide the quote after it.
+        let root: PathBuf = std::path::absolute(root)?.components().collect();
+        ensure!(root.parent().is_some(), "--root needs a folder, not a drive");
         Ok(Self {
             dir: root.join("Oxide"),
             menu: root.join("Menu"),
@@ -102,10 +104,14 @@ impl Place {
     /// Of the Oxide in this folder.
     pub fn of(dir: &Path) -> Result<Self> {
         let usual = Self::usual()?;
-        if usual.dir.as_os_str().eq_ignore_ascii_case(dir.as_os_str()) {
+        // One folder has many names: short ones, other cases, links.
+        let real = |p: &Path| fs::canonicalize(p).ok();
+        if real(&usual.dir).is_some_and(|u| Some(u) == real(dir)) {
             return Ok(usual);
         }
-        Self::within(dir.parent().context("Oxide is in no folder")?)
+        let trial = Self::within(dir.parent().context("Oxide is in no folder")?)?;
+        ensure!(real(&trial.dir) == real(dir), "Oxide was moved from where it was installed");
+        Ok(trial)
     }
 
     pub fn root(&self) -> Option<&Path> {
@@ -176,7 +182,15 @@ fn gone(r: std::io::Result<()>) -> std::io::Result<()> {
     }
 }
 
-/// Installs what `package` carries, over an older version if there is one.
+/// Whether `name` is something this program puts in Oxide's folder.
+fn is_ours(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else { return false };
+    let name = name.strip_suffix(".new").or_else(|| name.strip_suffix(".old")).unwrap_or(name);
+    name == UPDATES || FILES.contains(&name)
+}
+
+/// Installs what `package` carries, over an older version if there is one, or over what
+/// is left of an attempt that was cut short.
 pub fn install<F: Read + Seek>(place: &Place, package: &mut Package<F>) -> Result<()> {
     for f in &package.files {
         ensure!(FILES.contains(&f.name.as_str()), "the package has a file of another program ({})", f.name);
@@ -184,21 +198,31 @@ pub fn install<F: Read + Seek>(place: &Place, package: &mut Package<F>) -> Resul
     for need in [BROWSER, SETUP] {
         ensure!(package.files.iter().any(|f| f.name == need), "the package has no {need}");
     }
-    let new = !place.dir.join(SETUP).exists();
-    if new && fs::read_dir(&place.dir).is_ok_and(|mut d| d.next().is_some()) {
+    let new = !place.browser().exists();
+    if !place.dir.join(SETUP).exists() && fs::read_dir(&place.dir).is_ok_and(|mut d| d.any(|f| f.is_ok_and(|f| !is_ours(&f.file_name())))) {
         bail!("{} has other files in it", place.dir.display());
     }
     free(place)?;
     fs::create_dir_all(&place.dir).with_context(|| format!("{} can't be created", place.dir.display()))?;
-    let result = put(place, package).and_then(|()| register(place, package));
-    if let Err(e) = result {
-        if new {
-            let _ = remove_files(place);
-            let _ = unregister(place);
-        }
-        return Err(e);
+    let paths: Vec<PathBuf> = package.files.iter().map(|f| place.dir.join(&f.name)).collect();
+    let clean = |ending: &str| paths.iter().for_each(|p| drop(fs::remove_file(with(p, ending))));
+    let mut put = || {
+        write(package, &paths).context("Oxide's files can't be written")?;
+        // It may have been started since.
+        free(place)?;
+        swap(&paths)?;
+        register(place, package).inspect_err(|_| swap_back(&paths))
+    };
+    let result = put();
+    clean(".new");
+    clean(".old");
+    if result.is_err() && new {
+        let _ = remove_files(place);
+        let _ = fs::remove_file(place.dir.join(SETUP));
+        let _ = fs::remove_dir(&place.dir);
+        let _ = unregister(place);
     }
-    Ok(())
+    result
 }
 
 fn with(p: &Path, ending: &str) -> PathBuf {
@@ -207,63 +231,49 @@ fn with(p: &Path, ending: &str) -> PathBuf {
     s.into()
 }
 
-/// The files: first all beside the old ones, then in their place.
-fn put<F: Read + Seek>(place: &Place, package: &mut Package<F>) -> Result<()> {
+/// Writes all new files, checked, beside the old ones.
+fn write<F: Read + Seek>(package: &mut Package<F>, paths: &[PathBuf]) -> Result<()> {
     let names: Vec<String> = package.files.iter().map(|f| f.name.clone()).collect();
-    let paths: Vec<PathBuf> = names.iter().map(|n| place.dir.join(n)).collect();
-    let clean = |ending: &str| paths.iter().for_each(|p| drop(fs::remove_file(with(p, ending))));
-    let mut write = || -> Result<()> {
-        for (name, p) in names.iter().zip(&paths) {
-            let mut f = fs::File::create(with(p, ".new"))?;
-            package.unpack(name, &mut f)?;
-            f.sync_all()?;
-        }
-        Ok(())
-    };
-    if let Err(e) = write() {
-        clean(".new");
-        return Err(e.context("Oxide's files can't be written"));
+    for (name, p) in names.iter().zip(paths) {
+        let mut f = fs::File::create(with(p, ".new"))?;
+        package.unpack(name, &mut f)?;
+        f.sync_all()?;
     }
-    // It may have been started since.
-    let changed = free(place).and_then(|()| swap(&paths));
-    clean(".new");
-    if changed.is_ok() {
-        clean(".old");
-    }
-    changed
+    Ok(())
 }
 
-/// Puts each `x.new` in the place of `x`, all or none.
+/// Puts each `x.new` in the place of `x`, all or none. What was there stays as `x.old`.
+///
+/// There is an `x` at any moment: the old file gets a second name, and the new one takes
+/// its place in one step. That step fails for a program that is running.
 fn swap(paths: &[PathBuf]) -> Result<()> {
-    let mut done: Vec<(&PathBuf, bool)> = Vec::new();
     for p in paths {
-        let one = || -> std::io::Result<bool> {
-            gone(fs::remove_file(with(p, ".old")))?;
-            let had = p.exists();
-            if had {
-                fs::rename(p, with(p, ".old"))?;
+        gone(fs::remove_file(with(p, ".old"))).with_context(|| format!("{} can't be replaced", p.display()))?;
+    }
+    for p in paths {
+        let old = with(p, ".old");
+        let one = || -> std::io::Result<()> {
+            if p.exists() && fs::hard_link(p, &old).is_err() {
+                fs::copy(p, &old)?;
             }
-            fs::rename(with(p, ".new"), p).inspect_err(|_| {
-                if had {
-                    let _ = fs::rename(with(p, ".old"), p);
-                }
-            })?;
-            Ok(had)
+            fs::rename(with(p, ".new"), p)
         };
-        match one() {
-            Ok(had) => done.push((p, had)),
-            Err(e) => {
-                for (p, had) in done.into_iter().rev() {
-                    let _ = fs::remove_file(p);
-                    if had {
-                        let _ = fs::rename(with(p, ".old"), p);
-                    }
-                }
-                return Err(e).with_context(|| format!("{} can't be replaced", p.display()));
-            }
+        if let Err(e) = one() {
+            swap_back(paths);
+            return Err(e).with_context(|| format!("{} can't be replaced", p.display()));
         }
     }
     Ok(())
+}
+
+/// Undoes [`swap`].
+fn swap_back(paths: &[PathBuf]) {
+    for p in paths {
+        let old = with(p, ".old");
+        if old.exists() {
+            let _ = fs::rename(old, p);
+        }
+    }
 }
 
 /// The Start menu, and Windows' list of apps.
@@ -324,15 +334,28 @@ fn unregister(place: &Place) -> Result<()> {
     Ok(())
 }
 
+/// Whether a folder is really there, and not a link to another one: what that has in it
+/// isn't Oxide's.
+fn own_folder(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+/// The plain files in a folder of Oxide's own.
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    if !own_folder(dir) {
+        return Vec::new();
+    }
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    files.filter(|f| f.file_type().is_ok_and(|t| t.is_file())).map(|f| f.path()).collect()
+}
+
+fn name_of(p: &Path) -> &str {
+    p.file_name().and_then(|n| n.to_str()).unwrap_or_default()
+}
+
 /// Every file of Oxide's but the setup program, which may be the one that runs.
 fn remove_files(place: &Place) -> Result<()> {
-    let updates = place.dir.join(UPDATES);
-    for f in fs::read_dir(&updates).into_iter().flatten().flatten() {
-        if f.file_name().to_str().is_some_and(is_update) {
-            gone(fs::remove_file(f.path()))?;
-        }
-    }
-    let _ = fs::remove_dir(&updates);
+    // The browser first: if it was started just now, nothing else is gone.
     for name in FILES {
         let p = place.dir.join(name);
         for ending in ["", ".new", ".old"] {
@@ -343,38 +366,49 @@ fn remove_files(place: &Place) -> Result<()> {
             gone(fs::remove_file(&p)).with_context(|| format!("{} can't be removed", p.display()))?;
         }
     }
+    let updates = place.dir.join(UPDATES);
+    for f in files_in(&updates).iter().filter(|f| is_update(name_of(f))) {
+        gone(fs::remove_file(f))?;
+    }
+    if own_folder(&updates) {
+        let _ = fs::remove_dir(&updates);
+    }
     Ok(())
 }
 
-/// Removes Oxide. True if nothing is left of it; the user's own files may be in its folder.
-/// The program that runs this goes a moment after it ends.
+/// Removes Oxide, all but the setup program if it is running: see [`vanish`]. True if
+/// nothing else is left in its folder.
 pub fn remove(place: &Place) -> Result<bool> {
     free(place)?;
     remove_files(place)?;
     unregister(place)?;
     let setup = place.dir.join(SETUP);
-    if setup.exists() && fs::remove_file(&setup).is_err() {
-        // It is running. It can be moved, though, so that its folder can go now.
-        let away = std::env::temp_dir().join(format!("oxide-removed-{}.exe", std::process::id()));
-        let moved = fs::rename(&setup, &away).is_ok();
-        remove_later(if moved { &away } else { &setup }, &place.dir)?;
-        if !moved {
-            return Ok(true);
-        }
-    }
+    let _ = fs::remove_file(&setup);
     let _ = fs::remove_dir(&place.dir);
-    Ok(!place.dir.exists())
+    Ok(fs::read_dir(&place.dir).map_or(true, |mut d| d.all(|f| f.is_ok_and(|f| f.path() == setup))))
 }
 
-/// Has a file deleted as soon as it can be, and then `dir` if it is empty.
-fn remove_later(file: &Path, dir: &Path) -> Result<()> {
+/// Has the setup program, which can't remove itself while it runs, removed a moment after
+/// it ends. The last thing it does.
+pub fn vanish(place: &Place) -> Result<()> {
+    let setup = place.dir.join(SETUP);
+    if !setup.exists() {
+        return Ok(());
+    }
+    // It can be moved, though, so that its folder can go now.
+    let away = std::env::temp_dir().join(format!("oxide-removed-{}.exe", std::process::id()));
+    let moved = fs::rename(&setup, &away).is_ok();
+    if moved {
+        let _ = fs::remove_dir(&place.dir);
+    }
     let system = PathBuf::from(std::env::var_os("SystemRoot").context("no SystemRoot")?).join("System32");
-    // The paths go in the environment: there, nothing in them means anything to `cmd`.
-    let script = r#"/d /v:off /c for /l %i in (1,1,30) do @if exist "%OXIDE_GONE%" (del /f /q "%OXIDE_GONE%" & "%OXIDE_PING%" -n 2 127.0.0.1 >nul) else (rmdir "%OXIDE_DIR%" & exit)"#;
+    // The paths go in the environment, and are put in (`!`) after `cmd` has read the line:
+    // nothing in them means anything to it.
+    let script = r#"/d /v:on /c (for /l %i in (1,1,60) do @if exist "!OXIDE_GONE!" (del /f /q "!OXIDE_GONE!" & if exist "!OXIDE_GONE!" "!OXIDE_PING!" -n 2 127.0.0.1)) & rmdir "!OXIDE_DIR!""#;
     Command::new(system.join("cmd.exe"))
         .raw_arg(script)
-        .env("OXIDE_GONE", file)
-        .env("OXIDE_DIR", dir)
+        .env("OXIDE_GONE", if moved { &away } else { &setup })
+        .env("OXIDE_DIR", &place.dir)
         .env("OXIDE_PING", system.join("ping.exe"))
         .current_dir(&system)
         .creation_flags(CREATE_NO_WINDOW)
@@ -386,26 +420,44 @@ fn remove_later(file: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// One setup program at a time changes a place. The file goes when the program ends.
+pub fn alone(place: &Place) -> Result<fs::File> {
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let lock = std::env::temp_dir().join(if place.root.is_some() { "oxide-setup-trial.lock" } else { "oxide-setup.lock" });
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    o.open(lock).context("Oxide's setup program is already running")
+}
+
 /// What the browser keeps in its profile.
-const DATABASES: [&str; 4] = ["browser.db", "Local Storage.db", "cookies.db", r"Cache\http.db"];
+const DATABASES: [&str; 3] = ["browser.db", "Local Storage.db", "cookies.db"];
+
+/// The lists of its ad blocker, and what they are written as.
+const LISTS: [&str; 2] = ["easylist.", "easyprivacy."];
 
 /// Deletes the user's profile: history, bookmarks, cookies and all. True if nothing is
 /// left; files that aren't Oxide's stay.
 pub fn remove_profile(place: &Place) -> Result<bool> {
     let p = &place.profile;
-    let del = |f: PathBuf| gone(fs::remove_file(&f)).with_context(|| format!("{} can't be deleted", f.display()));
+    let del = |f: &Path| gone(fs::remove_file(f)).with_context(|| format!("{} can't be deleted", f.display()));
+    let (cache, filters) = (p.join("Cache"), p.join("Filters"));
     for db in DATABASES {
         for ending in ["-wal", "-shm", "-journal", ""] {
-            del(with(&p.join(db), ending))?;
+            del(&with(&p.join(db), ending))?;
+            if own_folder(&cache) {
+                del(&with(&cache.join("http.db"), ending))?;
+            }
         }
     }
-    for f in fs::read_dir(p.join("Filters")).into_iter().flatten().flatten() {
-        if Path::new(&f.file_name()).extension().is_some_and(|e| e == "txt" || e == "new") {
-            del(f.path())?;
+    for f in files_in(&filters) {
+        if LISTS.iter().any(|l| name_of(&f).starts_with(l)) && (name_of(&f).ends_with(".txt") || name_of(&f).ends_with(".new")) {
+            del(&f)?;
         }
     }
-    for dir in [p.join("Filters"), p.join("Cache"), p.clone()] {
-        let _ = fs::remove_dir(dir);
+    for dir in [&filters, &cache, p] {
+        if own_folder(dir) {
+            let _ = fs::remove_dir(dir);
+        }
     }
     if place.root.is_none()
         && let Some(up) = p.parent()
@@ -462,6 +514,8 @@ mod tests {
         fs::write(with(&p[0], ".new"), "new").unwrap();
         swap(&p).unwrap();
         assert_eq!(p.each_ref().map(|f| fs::read_to_string(f).unwrap()), ["new", "new"]);
+        swap_back(&p);
+        assert_eq!(p.each_ref().map(|f| fs::read_to_string(f).unwrap()), ["old", "old"]);
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -475,9 +529,11 @@ mod tests {
             fs::write(place.profile.join(f), "x").unwrap();
         }
         fs::write(place.profile.join("mine.txt"), "x").unwrap();
+        fs::write(place.profile.join("Filters").join("notes.txt"), "x").unwrap();
         assert!(!remove_profile(&place).unwrap());
         let left: Vec<_> = fs::read_dir(&place.profile).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(left, ["mine.txt"]);
+        assert_eq!(left, ["Filters", "mine.txt"]);
+        fs::remove_file(place.profile.join("Filters").join("notes.txt")).unwrap();
         fs::remove_file(place.profile.join("mine.txt")).unwrap();
         assert!(remove_profile(&place).unwrap());
         fs::remove_dir_all(d).unwrap();
@@ -492,6 +548,43 @@ mod tests {
         let mut p = test_package();
         assert!(install(&place, &mut p).unwrap_err().to_string().contains("other files"));
         assert_eq!(fs::read_dir(&place.dir).unwrap().count(), 1);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A power cut can leave any of these.
+    #[test]
+    fn an_attempt_that_was_cut_short_is_no_obstacle() {
+        for left in [&["oxide.exe.new"][..], &["oxide.exe", "setup.exe.new", "setup.exe.old"], &["oxide.exe.old"], &[]] {
+            let d = dir("short");
+            fs::create_dir_all(d.join(UPDATES)).unwrap();
+            for f in left {
+                fs::write(d.join(f), "part").unwrap();
+            }
+            assert!(fs::read_dir(&d).unwrap().all(|f| is_ours(&f.unwrap().file_name())));
+            let paths = [d.join(BROWSER), d.join(SETUP)];
+            write(&mut test_package(), &paths).unwrap();
+            swap(&paths).unwrap();
+            assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "browser");
+            assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "setup");
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// A link in the profile leads to files of the user's.
+    #[test]
+    fn links_are_not_followed() {
+        let d = dir("links");
+        let place = Place::within(&d).unwrap();
+        let mine = d.join("mine");
+        fs::create_dir_all(&mine).unwrap();
+        fs::create_dir_all(&place.profile).unwrap();
+        fs::write(mine.join("easylist.txt"), "x").unwrap();
+        let link = place.profile.join("Filters");
+        let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&mine).output().unwrap();
+        assert!(made.status.success());
+        assert!(!remove_profile(&place).unwrap());
+        assert!(mine.join("easylist.txt").exists());
+        fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(d).unwrap();
     }
 

@@ -30,6 +30,10 @@ const OFTEN: Duration = Duration::from_secs(12 * 3600);
 const RETRY: Duration = Duration::from_secs(3600);
 /// How long getting the note may take, and the start of the package.
 const WAIT: Duration = Duration::from_secs(60);
+/// How long all of the package may take.
+const WAIT_ALL: Duration = Duration::from_secs(3600);
+/// A package that came only in part is from a window that was closed, after this long.
+const LEFT: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum State {
@@ -116,7 +120,11 @@ impl Updates {
                     *me.0.state.lock() = s;
                     changed();
                 };
-                set(State::Looking);
+                // One that is ready stays so, whatever comes of this.
+                let ready = me.0.ready.lock().as_ref().map(|r| r.1.version);
+                if ready.is_none() {
+                    set(State::Looking);
+                }
                 wait = match me.once(&net, &set).await {
                     Ok(Some(v)) => {
                         set(State::Ready(v));
@@ -128,7 +136,7 @@ impl Updates {
                     }
                     Err(why) => {
                         tracing::warn!(why, "no news of a new version");
-                        set(State::Failed(why));
+                        set(ready.map_or(State::Failed(why), State::Ready));
                         RETRY
                     }
                 };
@@ -150,12 +158,19 @@ impl Updates {
             return Err(format!("the server answered with {}", r.status.as_u16()));
         }
         let release = Release::read(&r.body, &c.key).map_err(|e| e.to_string())?;
+        // An old note, served again, doesn't take back a newer version.
+        if let Some(ready) = self.0.ready.lock().as_ref().map(|r| r.1.version).filter(|v| *v > release.version) {
+            return Ok(Some(ready));
+        }
         let dir = c.dir.join(UPDATES);
         let to = dir.join(format!("oxide-{}.exe", release.version));
         let newer = release.version > this_version();
         // Those of versions that are installed by now, or that were never used.
         for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if (!newer || f.path() != to) && f.file_name().to_str().is_some_and(is_update) {
+            // Other windows may be getting it just now.
+            let age = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+            let coming = f.path().extension().is_some_and(|e| e == "part") && age < LEFT;
+            if !coming && (!newer || f.path() != to) && f.file_name().to_str().is_some_and(is_update) {
                 let _ = std::fs::remove_file(f.path());
             }
         }
@@ -171,7 +186,9 @@ impl Updates {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             // Another window may be at it as well.
             let part = dir.join(format!("oxide-{}.{}.part", release.version, std::process::id()));
-            let got = get(&net.with_timeout(WAIT), ask(url, Destination::Download), &release, &part).await;
+            let patient = net.with_timeout(WAIT);
+            let got = tokio::time::timeout(WAIT_ALL, get(&patient, ask(url, Destination::Download), &release, &part)).await;
+            let got = got.unwrap_or_else(|_| Err("the server is too slow".into()));
             let got = got.and_then(|()| std::fs::rename(&part, &to).map_err(|e| e.to_string()));
             if let Err(e) = got {
                 let _ = std::fs::remove_file(&part);
@@ -334,7 +351,11 @@ mod tests {
             assert!(cfg!(not(windows)) || std::fs::write(&path, b"A package").is_err(), "nobody can change it now");
             drop(held);
         }
-        // Once it is installed, or withdrawn, it goes.
+        // An old note doesn't take it back.
+        let old = sign(&Release { version: Version(98, 0, 0), ..good.clone() });
+        assert_eq!(look(old).await, Ok(Some(good.version)));
+        // Once it is installed, it goes.
+        *up.0.ready.lock() = None;
         assert_eq!(look(sign(&Release { version: this_version(), ..good })).await, Ok(None));
         assert_eq!(files(), 0);
         let _ = std::fs::remove_dir_all(&dir);

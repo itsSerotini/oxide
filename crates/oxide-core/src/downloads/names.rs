@@ -135,6 +135,19 @@ pub fn safe(proposed: &str, mime: &str) -> String {
     }
     // Windows drops dots and spaces at the end by itself, which would change the type; at
     // the start they hide a file elsewhere.
+    let mut name = tame(&name, mime);
+    // Cutting a name can bring to its end what was harmless in its middle.
+    loop {
+        let short = shorten(&name, MAX_NAME);
+        name = tame(&short, mime);
+        if name == short {
+            return name;
+        }
+    }
+}
+
+/// `name` without an end, or a whole, that means something to Windows.
+fn tame(name: &str, mime: &str) -> String {
     let mut name = name.trim_matches(['.', ' ']).to_string();
     if name.is_empty() {
         name = "download".into();
@@ -161,7 +174,7 @@ pub fn safe(proposed: &str, mime: &str) -> String {
     if is_device(&name) || name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("autorun.inf") {
         name.insert(0, '_');
     }
-    shorten(&name, MAX_NAME)
+    name
 }
 
 /// Cuts a name's middle part so that it has at most `max` UTF-16 units and keeps its type.
@@ -424,6 +437,28 @@ pub fn is_program(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is cut off a long name must not uncover another type.
+    #[test]
+    fn cutting_uncovers_nothing() {
+        let tail = "b".repeat(17);
+        for (stem, end) in
+            [("a".repeat(146), ".lnk"), ("a".repeat(146), ".url"), ("a".repeat(111), ".{ED7BA470-8E54-465E-825C-99712043E01C}")]
+        {
+            for cut in 0..60 {
+                let name = safe(&format!("{}{end}.{tail}", &stem[cut..]), "");
+                let e = extension(&name).unwrap_or_default();
+                assert!(!matches!(e.as_str(), "lnk" | "url") && !e.starts_with('{'), "{name}");
+                assert!(name.encode_utf16().count() <= MAX_NAME);
+            }
+        }
+        for special in ["desktop.ini", "autorun.inf", "con"] {
+            for dots in 120..150 {
+                let name = safe(&format!("{special}{}{tail}", ".".repeat(dots)), "").to_lowercase();
+                assert!(name != special && !is_device(&name), "{name}");
+            }
+        }
+    }
 
     #[test]
     fn headers_name_files() {

@@ -76,6 +76,10 @@ impl DownloadsPanel {
 pub struct Clicks {
     /// The click that started each tab's load.
     led: HashMap<TabId, Instant>,
+    /// Tabs that a page takes back or forth in their history.
+    back: HashSet<TabId>,
+    /// Tabs that frames opened which may not save files.
+    never: HashSet<TabId>,
     used: Option<Instant>,
 }
 
@@ -91,9 +95,26 @@ impl Clicks {
         };
     }
 
-    /// The load of a tab ended: whether it may have been for a file.
-    pub fn arrived(&mut self, tab: TabId) -> Option<Instant> {
-        self.led.remove(&tab)
+    /// A page goes back or forth in its tab's history: that isn't the user, though the
+    /// place it comes to may once have been their choice.
+    pub fn took_back(&mut self, tab: TabId, click: Option<Instant>) {
+        self.led(tab, click);
+        self.back.insert(tab);
+    }
+
+    /// A tab that a frame opened which may not save files: nor may the tab.
+    pub fn forbid(&mut self, tab: TabId) {
+        self.never.insert(tab);
+    }
+
+    pub fn is_forbidden(&self, tab: TabId) -> bool {
+        self.never.contains(&tab)
+    }
+
+    /// The load of a tab ended: the click it may have been for, and whether a page took it
+    /// there through its history.
+    pub fn arrived(&mut self, tab: TabId) -> (Option<Instant>, bool) {
+        (self.led.remove(&tab), self.back.remove(&tab))
     }
 
     /// Whether `click` allows a file. It does so once.
@@ -368,13 +389,16 @@ mod tests {
         assert!(!c.allows(None));
         c.led(TabId(1), Some(now));
         c.led(TabId(2), None);
-        let (one, two) = (c.arrived(TabId(1)), c.arrived(TabId(2)));
+        let (one, two) = (c.arrived(TabId(1)).0, c.arrived(TabId(2)).0);
         assert!(c.allows(one) && !c.allows(two));
         assert!(!c.allows(Some(now)), "the same click");
         assert!(c.allows(Some(now + Duration::from_millis(1))));
         if let Some(old) = now.checked_sub(Duration::from_secs(9)) {
             c.led(TabId(1), Some(old));
-            assert_eq!(c.arrived(TabId(1)), None);
+            assert_eq!(c.arrived(TabId(1)), (None, false));
+            c.took_back(TabId(1), None);
+            assert_eq!(c.arrived(TabId(1)), (None, true));
+            assert_eq!(c.arrived(TabId(1)), (None, false));
         }
     }
 }

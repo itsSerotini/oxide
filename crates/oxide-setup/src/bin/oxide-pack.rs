@@ -39,6 +39,8 @@ fn main() -> Result<()> {
 fn build(oxide: &str, setup: &str, out: &str) -> Result<()> {
     let read = |p: &str| std::fs::read(p).with_context(|| p.to_string());
     let stub = read(setup)?;
+    // Without it, Windows would ask for an administrator.
+    ensure!(stub.windows(9).any(|w| w == b"asInvoker"), "{setup} was built without its manifest");
     let files = [
         ("oxide.exe", read(oxide)?),
         ("setup.exe", stub.clone()),
