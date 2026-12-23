@@ -122,6 +122,56 @@ fn pages_run_in_sandboxed_renderer_processes() {
     assert!(reason.contains("exited"), "{reason}");
 }
 
+/// Runs a page and its frames until its title is `title`.
+fn run_until_title(loader: &mut Loader, tab: TabId, html: &str, title: &str) -> (oxide_core::frames::FrameTree, Arc<Page>) {
+    loader.start(tab, 1, data_url(html), MediaContext::default());
+    let mut page = wait(loader, |e| match e {
+        LoadEvent::Done { result: Ok(p), .. } => Some(p.clone()),
+        _ => None,
+    });
+    let mut frames = oxide_core::frames::FrameTree::default();
+    frames.sync(tab, 1, &page, loader);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while page.title.as_deref() != Some(title) {
+        assert!(Instant::now() < deadline, "timed out at {:?}", page.title);
+        for ev in loader.drain() {
+            let now = page.clone();
+            let page_of = move |t: TabId| (t == tab).then(|| (1, now.clone()));
+            if let Some(LoadEvent::Updated { tab: t, page: p, .. }) = frames.dispatch(ev, loader, &page_of)
+                && t == tab
+            {
+                page = p;
+                frames.sync(tab, 1, &page, loader);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (frames, page)
+}
+
+/// Frames of the page's origin run in its process, blocking requests included; a frame
+/// with an origin of its own gets another process, and can't look into the page.
+#[test]
+fn only_frames_of_the_same_origin_share_the_process() {
+    let mut loader = process_loader();
+    let tab = TabId(1);
+    let html = "<title>t</title><script>
+          window.token = 1; const got = [];
+          addEventListener('message', (e) => { got.push(e.data); document.title = got.sort().join(' '); });
+        </script>
+        <iframe id=a srcdoc=\"<script type=module>
+          import { v } from 'data:text/javascript,export const v = 7';
+          parent.postMessage('a' + parent.token + v + document.cookie, '*')</script>\"></iframe>
+        <iframe id=b sandbox=allow-scripts srcdoc=\"<script>
+          let r; try { r = String(parent.token); } catch (e) { r = e.name; }
+          parent.postMessage('b' + r, '*')</script>\"></iframe>";
+    let (frames, page) = run_until_title(&mut loader, tab, html, "a17 bundefined");
+    let frame = |id: &str| frames.frame_at(tab, 1, by_id(&page.document, id)).unwrap().id;
+    assert!(loader.is_attached(frame("a")) && loader.renderer_pid(frame("a")).is_none());
+    let other = loader.renderer_pid(frame("b")).expect("a process of its own");
+    assert_ne!(Some(other), loader.renderer_pid(tab));
+}
+
 #[test]
 #[cfg(windows)]
 fn renderers_die_with_the_browser_and_on_navigation() {

@@ -12,7 +12,7 @@ mod v8;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub(crate) use self::v8::{Call, Cx, Engine, Module, Stopper};
+pub(crate) use self::v8::{Call, Cx, Engine, Module, Setup, Stopper};
 
 /// A native function, called from script.
 pub(crate) type Native = fn(&mut Call) -> Result<Value>;

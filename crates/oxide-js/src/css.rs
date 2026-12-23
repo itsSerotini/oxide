@@ -88,7 +88,9 @@ impl State {
             self.styles.base = Some((generation, href));
         }
         let href = self.styles.base.as_ref().and_then(|(_, h)| h.as_deref());
-        href.and_then(|h| self.url.join(h).ok()).unwrap_or_else(|| self.url.clone())
+        // `about:` pages have their creator's.
+        let own = if self.url.scheme() == "about" { &self.loaded_from } else { &self.url };
+        href.and_then(|h| own.join(h).ok()).unwrap_or_else(|| own.clone())
     }
 
     /// Loads what a connected `<link>` names, if that changed.

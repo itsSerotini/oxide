@@ -21,6 +21,7 @@ mod modules;
 mod natives;
 mod text;
 mod worker;
+mod write;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -31,7 +32,7 @@ use std::time::{Duration, Instant};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
-use engine::{Engine, Options, Value};
+use engine::{Engine, Options, Setup, Value};
 
 pub use css::SheetSource;
 pub use input::{KeyInput, Modifiers};
@@ -73,7 +74,6 @@ pub struct FetchResponse {
 
 pub struct Runtime {
     engine: Engine,
-    modules: Rc<modules::Modules>,
     /// Inside the script checkpoint (inserted scripts don't start re-entrantly).
     in_checkpoint: Cell<bool>,
     progress: Arc<Progress>,
@@ -137,26 +137,24 @@ impl Runtime {
     /// Creates the runtime for `doc` at `url`. Only one runtime may live per thread.
     pub fn new(doc: Document, url: Url, viewport: (f32, f32)) -> Self {
         natives::install(doc, url, viewport);
-        let modules = Rc::new(modules::Modules::default());
-        let mut engine = Engine::new(Options { loader: Some(modules.clone()), ..Options::default() });
-        natives::register(&mut engine);
+        let mut engine = Engine::new(Options { loader: Some(Rc::new(modules::Current)), ..Options::default() });
         // Structured clone and MessagePorts are shared with workers (worker.rs).
-        for (src, name) in
-            [(worker::SHARED, "shared.js"), (worker::MESSAGING, "messaging.js"), (CSSOM, "cssom.js"), (PRELUDE, "prelude.js")]
-        {
-            if let Err(e) = engine.compile(src, name).and_then(|s| engine.run(&s)) {
-                // A bug in Oxide, not in the page.
-                panic!("{name} failed: {e}");
-            }
+        let scripts = &[(worker::SHARED, "shared.js"), (worker::MESSAGING, "messaging.js"), (CSSOM, "cssom.js"), (PRELUDE, "prelude.js")];
+        if let Err(e) = engine.set_up(Setup { object: "__oxide", natives: natives::natives(), scripts }) {
+            // A bug in Oxide, not in the page.
+            panic!("the web APIs failed: {e}");
         }
         let _ = engine.run_jobs();
-        Self { engine, modules, in_checkpoint: Cell::new(false), progress: Arc::default() }
+        Self { engine, in_checkpoint: Cell::new(false), progress: Arc::default() }
     }
 
     /// Enables `new Worker()`: workers run on their own threads and reach the network
     /// and the page through `host`.
     pub fn set_worker_host(&mut self, host: std::sync::Arc<dyn WorkerHost>) {
-        natives::with(|st| st.workers = Some(worker::Hub::new(host)));
+        natives::with(|st| {
+            st.script_host = Some(host.clone());
+            st.workers = Some(worker::Hub::new(host));
+        });
     }
 
     /// Something from one of this page's workers (see [`WorkerHost::to_page`]).
@@ -200,8 +198,17 @@ impl Runtime {
         natives::with(|st| st.console.push((LogLevel::Error, msg.to_string())));
     }
 
+    /// Runs `f` with `realm` selected.
+    fn within<R>(&mut self, realm: u32, f: impl FnOnce(&mut Self) -> R) -> R {
+        let was = self.engine.select(realm);
+        let out = f(self);
+        self.engine.select(if self.engine.has_realm(was) { was } else { 0 });
+        out
+    }
+
     /// Microtask checkpoint: promise jobs, then MutationObserver delivery (which can
     /// queue more of both; bounded so a self-triggering observer can't hang the page).
+    /// Same-origin frames share the page's jobs, so it covers their documents too.
     pub(crate) fn run_jobs(&mut self) {
         self.deliver_jobs();
         self.start_inserted_scripts();
@@ -212,12 +219,17 @@ impl Runtime {
             if let Err(e) = self.engine.run_jobs() {
                 self.report(&format!("Uncaught (in promise) {e}"));
             }
-            if natives::with(|st| st.mutations.is_empty()) {
+            let changed = natives::realms_where(|st| !st.mutations.is_empty());
+            if changed.is_empty() {
                 self.notify_rejections();
                 return;
             }
-            if let Err(e) = self.engine.call("__oxide_deliverMutations", &[]) {
-                self.report(&format!("Uncaught {e}"));
+            for realm in changed {
+                self.within(realm, |rt| {
+                    if let Err(e) = rt.engine.call("__oxide_deliverMutations", &[]) {
+                        rt.report(&format!("Uncaught {e}"));
+                    }
+                });
             }
         }
     }
@@ -316,7 +328,7 @@ impl Runtime {
 
     /// When [`Runtime::run_timers`] next has something to do.
     pub fn next_deadline(&self) -> Option<Instant> {
-        let timer = natives::with(|st| st.next_deadline());
+        let timer = natives::next_deadline();
         [timer, self.engine.next_task()].into_iter().flatten().min()
     }
 
@@ -337,11 +349,21 @@ impl Runtime {
         if self.engine.run_tasks(now) {
             self.run_jobs();
         }
-        let due = natives::with(|st| st.take_due(now));
-        for id in &due {
-            self.call_global("__oxide_fireTimer", &[Value::from(*id)]);
+        let mut fired = 0;
+        for realm in natives::realms_where(|st| st.next_deadline().is_some_and(|d| d <= now)) {
+            self.within(realm, |rt| {
+                let due = natives::with(|st| st.take_due(now));
+                for id in &due {
+                    // A timer may have closed the frame.
+                    if natives::with(|st| st.closed) {
+                        break;
+                    }
+                    rt.call_global("__oxide_fireTimer", &[Value::from(*id)]);
+                    fired += 1;
+                }
+            });
         }
-        due.len()
+        fired
     }
 
     pub fn complete_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
@@ -389,15 +411,15 @@ impl Runtime {
             natives::with(|st| st.mark_script_started(n));
         }
         match url {
-            Some(u) => self.modules.add_external(node, u, Some(source), true, &mut self.engine),
-            None => self.modules.add_inline(node, source.as_deref().unwrap_or_default(), true, &mut self.engine),
+            Some(u) => self.modules().add_external(node, u, Some(source), true, &mut self.engine),
+            None => self.modules().add_inline(node, source.as_deref().unwrap_or_default(), true, &mut self.engine),
         }
         self.drive_modules();
     }
 
     /// The host's answer to a [`HostRequest::LoadModule`].
     pub fn module_loaded(&mut self, url: &str, source: Result<String, String>) {
-        self.modules.arrived(url, source, &mut self.engine);
+        self.modules().arrived(url, source, &mut self.engine);
         self.drive_modules();
     }
 
@@ -510,17 +532,21 @@ impl Runtime {
 
     /// Whether parser-inserted module scripts are still waiting for their imports.
     pub fn modules_pending(&self) -> bool {
-        self.modules.ordered_pending()
+        self.modules().ordered_pending()
     }
 
     /// Fetches modules for `import()` synchronously (provided by the host).
     pub fn set_module_fetcher(&mut self, f: std::sync::Arc<dyn ModuleFetcher>) {
-        self.modules.set_fetcher(f);
+        self.modules().set_fetcher(f);
+    }
+
+    fn modules(&self) -> Rc<modules::Modules> {
+        natives::with(|st| st.modules.clone())
     }
 
     /// Loads waiting module graphs, then evaluates the roots that are ready.
     fn drive_modules(&mut self) {
-        for done in self.modules.drive(&mut self.engine) {
+        for done in self.modules().drive(&mut self.engine) {
             let ok = match done.result {
                 Ok(module) => match self.engine.evaluate_module(&module) {
                     Ok(p) => {
@@ -552,6 +578,13 @@ impl Runtime {
         if self.in_checkpoint.replace(true) {
             return;
         }
+        for realm in natives::realms_where(|st| !st.ce_reactions.is_empty() || !st.inserted_scripts.is_empty()) {
+            self.within(realm, Self::start_inserted_here);
+        }
+        self.in_checkpoint.set(false);
+    }
+
+    fn start_inserted_here(&mut self) {
         // Custom element reactions the page's DOM calls left (normally run at once).
         if natives::with(|st| !st.ce_reactions.is_empty()) {
             self.call_global("__oxide_ceFlush", &[]);
@@ -576,11 +609,11 @@ impl Runtime {
                         self.run_script(Some(node), &source, "inline");
                     }
                     natives::InsertedScript::Module { node, url: Some(url), .. } => {
-                        self.modules.add_external(Some(node), &url, None, false, &mut self.engine);
+                        self.modules().add_external(Some(node), &url, None, false, &mut self.engine);
                         modules = true;
                     }
                     natives::InsertedScript::Module { node, url: None, source } => {
-                        self.modules.add_inline(Some(node), &source, false, &mut self.engine);
+                        self.modules().add_inline(Some(node), &source, false, &mut self.engine);
                         modules = true;
                     }
                 }
@@ -589,7 +622,6 @@ impl Runtime {
         if modules {
             self.drive_modules();
         }
-        self.in_checkpoint.set(false);
     }
 
     pub fn take_requests(&mut self) -> Vec<HostRequest> {
@@ -695,6 +727,110 @@ impl Runtime {
     }
 }
 
+/// A document for a frame of the page's own origin.
+pub struct FrameDocument {
+    pub document: Document,
+    pub url: Url,
+    /// The URL that names its origin, if that isn't an opaque one.
+    pub principal: Option<Url>,
+    /// What its relative URLs resolve against (`about:` pages have their creator's).
+    pub base: Url,
+    /// Whether its sandbox lets scripts run.
+    pub scripts: bool,
+    pub viewport: (f32, f32),
+}
+
+/// Same-origin frames. Their documents live in the page's runtime as *realms*, so scripts
+/// can reach from one into another; everything else about them is as separate as the
+/// documents of two tabs. [`Runtime::select`] says which one the other methods work on.
+impl Runtime {
+    /// The other methods work on `realm` from now on (0: the page's own document, whose
+    /// realm always exists). Does nothing if it's closed.
+    pub fn select(&mut self, realm: u32) {
+        self.engine.select(realm);
+    }
+
+    /// Whether the document is still shown.
+    pub fn is_open(&self, realm: u32) -> bool {
+        self.engine.has_realm(realm)
+    }
+
+    /// Who the selected document is: the URL that names its origin (`None`: an opaque
+    /// one), its base URL, and whether its sandbox lets scripts run.
+    pub fn set_identity(&mut self, principal: Option<Url>, base: Url, scripts: bool) {
+        natives::with(|st| {
+            st.principal = principal;
+            st.loaded_from = base;
+            st.no_scripts = !scripts;
+        });
+    }
+
+    /// Shows a document in the `<iframe>` element `node` of `parent`'s. The initial
+    /// `about:blank` a script already uses there stays, if that is what is to be shown.
+    /// Answers its realm, and whether it was there before.
+    pub fn open_frame(&mut self, parent: u32, node: NodeId, doc: FrameDocument) -> Option<(u32, bool)> {
+        if !self.is_open(parent) || self.within(parent, |rt| rt.with_document(|d| node.index() >= d.len())) {
+            return None;
+        }
+        let key = (parent, node.0);
+        if let Some(old) = self.engine.frame_realm(key) {
+            let unused = self.within(old, |_| natives::with(|st| st.initial.take().is_some()));
+            if unused && doc.url.as_str() == "about:blank" {
+                self.within(old, |_| natives::with(|st| st.touch()));
+                return Some((old, true));
+            }
+            self.close_frame(old, false);
+        }
+        let realm = self.within(parent, |_| natives::install_frame(doc.document, doc.url, doc.viewport, None));
+        self.engine.show_frame(realm, key);
+        self.within(realm, |rt| rt.set_identity(doc.principal, doc.base, doc.scripts));
+        Some((realm, false))
+    }
+
+    /// Ends a frame's document. Its window stays for the next one, unless the frame is `gone`.
+    pub fn close_frame(&mut self, realm: u32, gone: bool) {
+        if realm != 0 {
+            self.engine.select(0);
+            self.engine.close_realm(realm, gone);
+        }
+    }
+
+    /// The `<iframe>` element `node` of the selected document shows a document of another
+    /// origin, which runs elsewhere.
+    pub fn frame_is_remote(&mut self, node: NodeId) {
+        let parent = self.realm();
+        if let Some(old) = self.engine.frame_realm((parent, node.0)) {
+            self.close_frame(old, false);
+            self.engine.select(parent);
+        }
+        self.engine.frame_is_remote((parent, node.0), "__oxide_remoteWindow");
+        self.call_global("__oxide_frameIsRemote", &[Value::from(node.0)]);
+    }
+
+    /// The selected document's realm.
+    pub fn realm(&self) -> u32 {
+        self.engine.realm()
+    }
+
+    /// Whether `node` is in the selected document (not removed from it).
+    pub fn is_connected(&self, node: NodeId) -> bool {
+        self.with_document(|d| node.index() < d.len() && d.is_connected(node))
+    }
+
+    /// Closes documents scripts made in `<iframe>`s they have removed since, before the
+    /// browser heard of them.
+    pub fn sweep_frames(&mut self) {
+        for realm in natives::realms_where(|st| st.initial.is_some()) {
+            let Some((parent, node)) = self.within(realm, |_| natives::with(|st| st.initial)) else { continue };
+            if !self.is_open(parent) || !self.within(parent, |rt| rt.is_connected(node)) {
+                let was = self.realm();
+                self.close_frame(realm, true);
+                self.engine.select(was);
+            }
+        }
+    }
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         natives::uninstall();
@@ -703,6 +839,8 @@ impl Drop for Runtime {
 
 #[cfg(test)]
 mod compat_tests;
+#[cfg(test)]
+mod frame_tests;
 #[cfg(test)]
 mod geometry_tests;
 #[cfg(test)]

@@ -10,8 +10,14 @@
   const listeners = new WeakMap();  // target -> Map(type -> [{fn, capture, once}])
   const handlerProps = new WeakMap(); // target -> Map(type -> fn) for `el.onclick = …`
   const compiled = new Map();       // inline handler source -> Function
-  let readyState = 'loading';
+  let readyState = O.isInitial() ? 'complete' : 'loading';
   let currentScript = null;
+  // What the realms of same-origin windows ask of each other. Every node leads to its
+  // realm's: `foreign(n)` is that of a node from another window.
+  const realm = { id: O.realm(), window: global };
+  const foreign = (n) => (n !== null && n !== undefined && typeof n.__oxideId === 'number' && n.__oxideRealm !== realm ? n.__oxideRealm : null);
+  Object.defineProperty(global, '__oxide_realm', { value: realm });
+  const windowRealm = (w) => (w && w.__oxide_realm) || realm;
 
   // A node's document: the page, or a separate one for subtrees rooted in a template's
   // contents (the inert "template contents owner document") or in a `createHTMLDocument`
@@ -30,13 +36,15 @@
     if (id === null || id === undefined || id < 0) return null;
     let w = cache.get(id);
     if (w) return w;
-    const t = O.nodeType(id);
-    const proto = t === 1 ? (fragments.has(id) ? DocumentFragment.prototype : O.shadowHost(id) !== null ? ShadowRoot.prototype : elementProto(id))
-      : t === 3 ? Text.prototype : t === 8 ? Comment.prototype : t === 9 ? Document.prototype : t === 10 ? DocumentType.prototype : Node.prototype;
-    w = Object.create(proto);
-    Object.defineProperty(w, '__oxideId', { value: id });
-    cache.set(id, w);
+    w = Object.create(protoOf(id));
+    setId(w, id);
     return w;
+  }
+  const setId = (w, id) => { Object.defineProperty(w, '__oxideId', { value: id, configurable: true }); cache.set(id, w); };
+  function protoOf(id) {
+    const t = O.nodeType(id);
+    return t === 1 ? (fragments.has(id) ? DocumentFragment.prototype : O.shadowHost(id) !== null ? ShadowRoot.prototype : elementProto(id))
+      : t === 3 ? Text.prototype : t === 8 ? Comment.prototype : t === 9 ? Document.prototype : t === 10 ? DocumentType.prototype : Node.prototype;
   }
   // Node lists are arrays underneath (static: later changes to the tree don't show).
   class NodeList extends Array {
@@ -286,7 +294,7 @@
     if (target === global && typeof global['on' + type] === 'function') return global['on' + type];
     if (typeof target.__oxideId === 'number' && O.nodeType(target.__oxideId) === 1) {
       const src = O.getAttr(target.__oxideId, 'on' + type);
-      if (src !== null) {
+      if (src !== null && !O.noScripts()) {
         let f = compiled.get(src);
         if (!f) {
           try { f = new Function('event', src); } catch (e) { reportError(e); return null; }
@@ -354,14 +362,66 @@
   // ---------------------------------------------------------------- nodes
   function insert(parent, child, ref) {
     if (child === null || child === undefined || typeof child.__oxideId !== 'number') throw new TypeError('parameter 1 is not of type \'Node\'.');
-    if (fragments.has(child.__oxideId)) {
-      for (const c of child.childNodes) insert(parent, c, ref);
+    const from = foreign(child);
+    if (from ? from.isFragment(child) : fragments.has(child.__oxideId)) {
+      for (const c of [...child.childNodes]) insert(parent, c, ref);
       return child;
     }
+    if (from) adopt(child, from);
     if (!O.insertBefore(idOf(parent), idOf(child), ref ? idOf(ref) : -1))
       throw new DOMException('The operation would yield an incorrect node tree.', 'HierarchyRequestError');
     return child;
   }
+  // Nodes from another same-origin window: the subtree moves into this document, where the
+  // same objects go on standing for it. (Browsers leave their prototypes alone; here the
+  // methods belong to a document, so they change too.)
+  function adopt(node, from) {
+    if (node.nodeType === 9) throw new DOMException('The operation would yield an incorrect node tree.', 'HierarchyRequestError');
+    const id = from.give(node, realm);
+    if (id !== null) updateImagesIn(id);
+    return node;
+  }
+  realm.isFragment = (n) => fragments.has(n.__oxideId);
+  realm.give = (node, to) => {
+    const root = node.__oxideId;
+    if (O.parent(root) !== null) O.remove(root);
+    // Template contents travel as the template's children, as the parser leaves them.
+    for (const t of [root, ...O.elementsNamed('template', root)]) {
+      const f = templateContents.get(t);
+      if (f === undefined) continue;
+      for (let c = O.firstChild(f); c !== null; c = O.firstChild(f)) O.insertBefore(t, c, -1);
+      templateContents.delete(t);
+    }
+    const pairs = to.take(realm.id, root);
+    if (!pairs) return null;
+    for (let i = 0; i < pairs.length; i += 2) {
+      const [old, id] = [pairs[i], pairs[i + 1]], w = cache.get(old);
+      if (svgCreated.has(old)) to.markSvg(id);
+      if (!w) continue;
+      cache.delete(old);
+      to.receive(w, id, listeners.get(w), handlerProps.get(w));
+    }
+    return pairs[1];
+  };
+  realm.take = (from, id) => O.takeNode(from, id);
+  realm.markSvg = (id) => { svgCreated.add(id); };
+  realm.receive = (w, id, on, props) => {
+    Object.setPrototypeOf(w, protoOf(id));
+    setId(w, id);
+    if (on) listeners.set(w, on);
+    if (props) handlerProps.set(w, props);
+  };
+  // A copy of a node of another window, for this document.
+  function copyForeign(node, deep, from) {
+    if (from.isFragment(node)) {
+      const f = document.createDocumentFragment();
+      if (deep) for (const c of node.childNodes) f.appendChild(copyForeign(c, true, from));
+      return f;
+    }
+    // Of a copy made there, so template contents and SVG come along.
+    return adopt(node.cloneNode(deep), from);
+  }
+
   // `append(…)` and friends take nodes, and anything else as text.
   const toNode = (n) => (n !== null && n !== undefined && typeof n.__oxideId === 'number' ? n : document.createTextNode(String(n)));
 
@@ -384,18 +444,18 @@
     appendChild(c) { return insert(this, c, null); }
     insertBefore(c, r) { return insert(this, c, r || null); }
     removeChild(c) {
-      if (O.parent(idOf(c)) !== this.__oxideId) throw new DOMException('Not a child', 'NotFoundError');
+      if (O.parent(idOf(c)) !== this.__oxideId || foreign(c)) throw new DOMException('Not a child', 'NotFoundError');
       O.remove(c.__oxideId); return c;
     }
     replaceChild(n, o) {
-      if (O.parent(idOf(o)) !== this.__oxideId) throw new DOMException('The node to be replaced is not a child of this node.', 'NotFoundError');
+      if (O.parent(idOf(o)) !== this.__oxideId || foreign(o)) throw new DOMException('The node to be replaced is not a child of this node.', 'NotFoundError');
       if (n === o) return o;
       insert(this, n, o);
       O.remove(o.__oxideId);
       return o;
     }
     contains(n) {
-      if (!n) return false;
+      if (!n || foreign(n)) return false;
       for (let id = n.__oxideId; id !== null && id !== undefined; id = O.parent(id)) if (id === this.__oxideId) return true;
       return false;
     }
@@ -424,7 +484,8 @@
     lookupPrefix() { return null; }
     isDefaultNamespace(ns) { return !ns; }
     compareDocumentPosition(other) {
-      const a = this.__oxideId, b = idOf(other);
+      const a = this.__oxideId, b = idOf(other), from = foreign(other);
+      if (from) return 1 | 32 | (realm.id < from.id ? 4 : 2);
       if (a === b) return 0;
       const chain = (n) => { const c = []; for (; n !== null; n = O.parent(n)) c.push(n); return c.reverse(); };
       const A = chain(a), B = chain(b);
@@ -438,6 +499,7 @@
       return 2;
     }
   }
+  Object.defineProperty(Node.prototype, '__oxideRealm', { value: realm });
   for (const [k, v] of [['ELEMENT_NODE', 1], ['ATTRIBUTE_NODE', 2], ['TEXT_NODE', 3], ['CDATA_SECTION_NODE', 4], ['ENTITY_REFERENCE_NODE', 5],
     ['ENTITY_NODE', 6], ['PROCESSING_INSTRUCTION_NODE', 7], ['COMMENT_NODE', 8], ['DOCUMENT_NODE', 9], ['DOCUMENT_TYPE_NODE', 10],
     ['DOCUMENT_FRAGMENT_NODE', 11], ['NOTATION_NODE', 12], ['DOCUMENT_POSITION_DISCONNECTED', 1], ['DOCUMENT_POSITION_PRECEDING', 2],
@@ -2267,6 +2329,52 @@
   }
 
   let documentFonts = null;
+  // `document.open`, `write` and `close` (write.rs). While the page is parsed, a script
+  // writes after itself; later, writing replaces the document.
+  let opened = false;
+  const parsing = () => readyState === 'loading' && !opened;
+  function openDocument() {
+    O.openDocument();
+    opened = true;
+    readyState = 'loading';
+  }
+  function closeDocument() {
+    O.closeDocument();
+    opened = false;
+    readyState = 'interactive';
+    setTimeout(() => {
+      if (opened) return;
+      global.__oxide_lifecycle('interactive');
+      global.__oxide_lifecycle('complete');
+      const frame = global.frameElement;
+      if (frame) frame.__oxideRealm.fire(frame, 'load');
+    }, 0);
+  }
+  function writeText(html) {
+    if (O.noScripts()) return;
+    let writer = -1;
+    if (!opened) {
+      if (parsing()) {
+        if (!currentScript || !currentScript.isConnected) return;
+        writer = currentScript.__oxideId;
+      } else if (currentScript && currentScript.hasAttribute('src')) {
+        // A script that loaded on its own can't know where the parser is.
+        reportWarn("Failed to execute 'write' on 'Document': It isn't possible to write into a document from an asynchronously-loaded external script unless it is explicitly opened.");
+        return;
+      } else openDocument();
+    }
+    const scripts = O.writeHtml(html, writer);
+    for (const id of scripts) {
+      const was = currentScript, el = wrap(id);
+      currentScript = el;
+      let ok = true;
+      try { ok = O.runWritten(id); } catch (e) { reportError(e); }
+      currentScript = was;
+      if (el.hasAttribute('src')) dispatch(el, trusted(new Event(ok ? 'load' : 'error')));
+    }
+    updateImagesIn(0);
+  }
+
   class Document extends Node {
     get all() { return allFor(this); }
     get documentElement() { return wrap(O.docEl()); }
@@ -2287,7 +2395,7 @@
     get referrer() { return ''; }
     get URL() { return location.href; }
     get documentURI() { return location.href; }
-    get domain() { return location.hostname; }
+    get domain() { const o = O.origin(); return o === 'null' ? '' : new URL(o).hostname; }
     get textContent() { return null; }
     set textContent(_) {}
     get doctype() { return this.childNodes.find((n) => n.nodeType === 10) || null; }
@@ -2337,9 +2445,11 @@
     getElementsByClassName(c) { return Element.prototype.getElementsByClassName.call(this, c); }
     getElementsByName(n) { return this.querySelectorAll(`[name="${CSS.escape(n)}"]`); }
     hasFocus() { return true; }
-    write(...s) { reportWarn('document.write is not supported: ' + s.join('').slice(0, 80)); }
-    writeln(...s) { this.write(...s); }
-    open() { return this; } close() {}
+    write(...s) { if (this === document) writeText(s.join('')); }
+    writeln(...s) { this.write(...s, '\n'); }
+    // A document that is still being parsed goes on.
+    open() { if (this === document && !(parsing() || opened)) openDocument(); return this; }
+    close() { if (this === document && opened) closeDocument(); }
     execCommand() { return false; }
     elementFromPoint(x, y) { return elementsAt(this, x, y)[0] || null; }
     elementsFromPoint(x, y) { return elementsAt(this, x, y); }
@@ -2401,12 +2511,16 @@
   };
   Document.prototype.importNode = function (node, deep) {
     if (node === document || (node && node.nodeType === 9)) throw new DOMException('The node provided is a document.', 'NotSupportedError');
+    const from = foreign(node);
+    if (from) return copyForeign(node, !!deep, from);
     const copy = copyNode(node, deep);
     if (ceRegistry.size && this === document) ceUpgradeTree(copy);
     return copy;
   };
   Document.prototype.adoptNode = function (node) {
     if (node && node.nodeType === 9) throw new DOMException('The node provided is a document.', 'NotSupportedError');
+    const from = foreign(node);
+    if (from && !from.isFragment(node)) return adopt(node, from);
     if (node.parentNode) node.parentNode.removeChild(node);
     return node;
   };
@@ -2738,7 +2852,7 @@
   const { URL, URLSearchParams, TextDecoder, SubtleCrypto } = global.__oxide_shared;
   global.SubtleCrypto = SubtleCrypto;
   delete global.__oxide_shared;
-  URL.createObjectURL = (b) => { const u = 'blob:' + location.origin + '/' + (++blobUrls); blobStore.set(u, b); return u; };
+  URL.createObjectURL = (b) => { const u = 'blob:' + O.origin() + '/' + (++blobUrls); blobStore.set(u, b); return u; };
   URL.revokeObjectURL = (u) => { blobStore.delete(String(u)); };
 
   // ---------------------------------------------------------------- fetch & XHR
@@ -3473,6 +3587,21 @@
     };
   }
 
+  // Nodes of other windows are watched by an observer of theirs, which tells this one's
+  // callback.
+  function observeForeign(observer, kind, target, ...options) {
+    const from = foreign(target);
+    if (!from) return false;
+    if (!observer._others) Object.defineProperty(observer, '_others', { value: new Map() });
+    let other = observer._others.get(from);
+    if (!other) {
+      other = new from.observers[kind]((entries) => observer._cb.call(observer, entries, observer), observer);
+      observer._others.set(from, other);
+    }
+    other.observe(target, ...options);
+    return true;
+  }
+  const others = (observer) => (observer._others ? [...observer._others.values()] : []);
   // ---------------------------------------------------------------- MutationObserver
   const mutationObservers = new Set();
   class MutationRecord {}
@@ -3485,6 +3614,7 @@
     }
     observe(target, opts = {}) {
       if (!target || typeof target.__oxideId !== 'number') throw new TypeError('MutationObserver.observe: target is not a Node');
+      if (observeForeign(this, 'MutationObserver', target, opts)) return;
       const o = { ...opts };
       if (o.attributeOldValue || o.attributeFilter) o.attributes = o.attributes ?? true;
       if (o.characterDataOldValue) o.characterData = o.characterData ?? true;
@@ -3494,6 +3624,7 @@
       O.setObserving(true);
     }
     disconnect() {
+      for (const o of others(this)) o.disconnect();
       this._targets.clear();
       this._queue = [];
       mutationObservers.delete(this);
@@ -3900,9 +4031,14 @@
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     portSend: (port, json, ports) => O.portSend(port, json, ports),
     newPortId: () => O.newPortId(),
+    ports: windowRealm(O.parentWindow()).ports,
   });
   delete global.__oxide_messaging;
   const { MessagePort, MessageChannel } = messaging;
+  realm.ports = messaging.portTable;
+  realm.serialize = messaging.serialize;
+  realm.origin = () => O.origin();
+  realm.fire = (target, type) => dispatch(target, trusted(new Event(type)));
   // Same-window and frame messages: cloned, and on failure sent as they are (frames
   // only carry JSON anyway).
   function cloneMessage(v) { try { return messaging.structuredClone(v); } catch (_) { return v; } }
@@ -3924,8 +4060,8 @@
         const blob = blobStore.get(href);
         if (!blob) throw new DOMException(`Failed to construct 'Worker': the script at '${href}' cannot be accessed.`, 'SecurityError');
         source = new TextDecoder().decode(blob._bytes);
-      } else if (new URL(href).origin !== location.origin) {
-        throw new DOMException(`Failed to construct 'Worker': Script at '${href}' cannot be accessed from origin '${location.origin}'.`, 'SecurityError');
+      } else if (!O.sameOrigin(href)) {
+        throw new DOMException(`Failed to construct 'Worker': Script at '${href}' cannot be accessed from origin '${O.origin()}'.`, 'SecurityError');
       }
       Object.defineProperty(this, '_id', { value: nextWorker++ });
       Object.defineProperty(this, '_handlers', { value: {} });
@@ -4086,9 +4222,9 @@
       if (this.thresholds.some((t) => !(t >= 0 && t <= 1))) throw new RangeError('Threshold values must be numbers between 0 and 1');
       intersectionObservers.add(this);
     }
-    observe(el) { if (!this._targets.has(el)) { this._targets.set(el, undefined); setTimeout(() => this._check(), 0); } }
-    unobserve(el) { this._targets.delete(el); }
-    disconnect() { this._targets.clear(); intersectionObservers.delete(this); }
+    observe(el) { if (!observeForeign(this, 'IntersectionObserver', el) && !this._targets.has(el)) { this._targets.set(el, undefined); setTimeout(() => this._check(), 0); } }
+    unobserve(el) { this._targets.delete(el); for (const o of others(this)) o.unobserve(el); }
+    disconnect() { this._targets.clear(); intersectionObservers.delete(this); for (const o of others(this)) o.disconnect(); }
     takeRecords() { return []; }
     _check() {
       const s = O.scrollState(); const laidOut = s[2] > 0 || s[3] > 0;
@@ -4147,13 +4283,14 @@
       this._cb = cb; this._targets = new Map();
     }
     observe(el) {
+      if (observeForeign(this, 'ResizeObserver', el)) return;
       if (!(el instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
       this._targets.set(el, null);
       resizeObservers.add(this);
       queueResizeCheck();
     }
-    unobserve(el) { this._targets.delete(el); }
-    disconnect() { this._targets.clear(); resizeObservers.delete(this); }
+    unobserve(el) { this._targets.delete(el); for (const o of others(this)) o.unobserve(el); }
+    disconnect() { this._targets.clear(); resizeObservers.delete(this); for (const o of others(this)) o.disconnect(); }
     _check() {
       const entries = [];
       for (const [el, last] of this._targets) {
@@ -4196,7 +4333,7 @@
       super();
       const bad = (m) => new DOMException(`Failed to construct 'WebSocket': ${m}`, 'SyntaxError');
       let u;
-      try { u = new URL(String(url), location.href); } catch (_) { throw bad(`The URL '${url}' is invalid.`); }
+      try { u = new URL(String(url), O.baseUrl()); } catch (_) { throw bad(`The URL '${url}' is invalid.`); }
       if (u.protocol === 'http:') u.protocol = 'ws:';
       else if (u.protocol === 'https:') u.protocol = 'wss:';
       if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw bad(`The URL's scheme must be either 'http', 'https', 'ws', or 'wss'.`);
@@ -4403,7 +4540,7 @@
   // ---------------------------------------------------------------- window
   const document = wrap(0);
   Object.assign(global, {
-    window: global, self: global, frames: global, opener: null, frameElement: null,
+    window: global, self: global, frames: global, opener: null,
     document, NodeList, HTMLCollection, HTMLFormControlsCollection, HTMLOptionsCollection, RadioNodeList, DOMTokenList, DOMStringMap, ValidityState,
     CSSStyleDeclaration, DOMRectReadOnly, DOMRect,
     Node, Element, CharacterData, Text, Comment, Document, DocumentFragment, EventTarget, Event, CustomEvent,
@@ -4430,7 +4567,7 @@
     },
     // Whole CSS pixels, like the platform (`long`): servers reject fractional sizes.
     screen: { get width() { return viewportPx(0); }, get height() { return viewportPx(1); }, get availWidth() { return viewportPx(0); }, get availHeight() { return viewportPx(1); }, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, orientation: { type: "landscape-primary", angle: 0, addEventListener() {}, removeEventListener() {} } },
-    devicePixelRatio: 1, isSecureContext: true, origin: '',
+    devicePixelRatio: 1, isSecureContext: true,
     performance,
     crypto: {
       // Every byte of the array from the OS CSPRNG (Math.random is neither secure nor
@@ -4456,13 +4593,26 @@
     scroll(x, y) { document.documentElement.scrollTo(x, y); },
     scrollBy(x, y) { document.documentElement.scrollBy(x, y); },
     focus() {}, blur() {}, print() {}, stop() {},
-    // Same-window messaging (no frames yet): delivered to this window as a task.
-    postMessage(data, targetOrigin) {
-      const origin = location.origin;
-      const t = typeof targetOrigin === 'object' && targetOrigin ? targetOrigin.targetOrigin : targetOrigin;
-      if (t && t !== '*' && t !== '/' && t !== origin) return;
-      const msg = cloneMessage(data);
-      setTimeout(() => dispatch(global, new MessageEvent('message', { data: msg, origin, source: global })), 0);
+    // From this window or a same-origin one: delivered as a task. (Other windows are
+    // `RemoteWindow`s to each other.)
+    postMessage(data, options, transfer) {
+      const source = O.callerWindow(), from = windowRealm(source);
+      const given = typeof options === 'object' && options ? options : { targetOrigin: options, transfer };
+      const own = O.origin(), sender = from.origin();
+      let target = given.targetOrigin === undefined ? '/' : String(given.targetOrigin);
+      if (target === '/') target = sender;
+      else if (target !== '*') {
+        try { target = new URL(target).origin; } catch (_) {
+          throw new DOMException(`Failed to execute 'postMessage' on 'Window': Invalid target origin '${target}' in a call to 'postMessage'.`, 'SyntaxError');
+        }
+      }
+      const moved = given.transfer && given.transfer.length ? Array.from(given.transfer) : null;
+      const sent = from.serialize(data, moved);
+      if (target !== '*' && target !== own) return;
+      setTimeout(() => {
+        const got = messaging.deserialize(sent.json, sent.ports);
+        dispatch(global, trusted(new MessageEvent('message', { data: got.value, ports: got.ports, origin: sender, source })));
+      }, 0);
     },
     alert(m) { O.log('warn', 'alert: ' + m); }, confirm() { return false; }, prompt() { return null; },
     matchMedia(q) {
@@ -4472,6 +4622,8 @@
       return m;
     },
     getComputedStyle(el, pseudo) {
+      const from = foreign(el);
+      if (from) return from.window.getComputedStyle(el, pseudo);
       const id = idOf(el);
       const which = /^::?(before|after)$/i.exec(pseudo || '');
       if (pseudo && String(pseudo).startsWith(':') && !which) return computedStyle(id, 'none');
@@ -4536,9 +4688,11 @@
   Object.assign(global, cssom.globals);
 
   // ---------------------------------------------------------------- frames
-  // Other windows (a parent, child iframes) run in other renderers: all that reaches
-  // them is postMessage, which the browser routes and origin-checks. The receiver
+  // Same-origin windows (a parent, the documents in iframes) are here, and scripts get
+  // their real global objects. Documents of other origins run in other processes: all that
+  // reaches them is postMessage, which the browser routes and origin-checks. The receiver
   // learns the sender's real origin from the browser.
+  const denied = () => { throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError'); };
   class RemoteWindow {
     constructor(kind, el) { this._kind = kind; this._el = el || null; }
     postMessage(data, targetOrigin) {
@@ -4546,46 +4700,92 @@
       const json = JSON.stringify(cloneMessage(data) ?? null);
       O.postMessage(this._kind, this._el ? this._el.__oxideId : null, json === undefined ? 'null' : json, t == null ? '/' : String(t));
     }
-    get closed() { return false; }
+    get closed() { return !!this._el && !this._el.isConnected; }
     get window() { return this; }
     get self() { return this; }
-    get location() { throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError'); }
-    get document() { throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError'); }
+    get frames() { return this; }
+    get length() { return 0; }
+    get parent() { return this._el ? global : this; }
+    get top() { return this._el ? global.top : topWindow; }
+    get location() { return denied(); }
+    get document() { return denied(); }
     focus() {}
     blur() {}
+  }
+  // Properties a page may assign over.
+  function replaceable(name, get) {
+    const set = (value) => { Object.defineProperty(global, name, { value, writable: true, enumerable: true, configurable: true }); };
+    Object.defineProperty(global, name, { get, set, enumerable: true, configurable: true });
   }
   let framed = false;
   const parentWindow = new RemoteWindow('parent');
   const topWindow = new RemoteWindow('top');
   global.__oxide_setFramed = (f) => { framed = !!f; };
-  Object.defineProperty(global, 'parent', { get: () => (framed ? parentWindow : global), configurable: true });
-  Object.defineProperty(global, 'top', { get: () => (framed ? topWindow : global), configurable: true });
-  const childWindows = new WeakMap();
-  function contentWindowOf(el) {
-    let w = childWindows.get(el);
-    if (!w) { w = new RemoteWindow('child', el); childWindows.set(el, w); }
+  replaceable('parent', () => O.parentWindow() || (framed ? parentWindow : global));
+  Object.defineProperty(global, 'top', { get() { const p = O.parentWindow(); return p ? p.top : framed ? topWindow : global; }, configurable: true });
+  const iframes = () => O.elementsNamed('iframe', 0);
+  realm.elementOf = (w) => wrap(iframes().find((id) => O.frameWindow(id) === w) ?? -1);
+  Object.defineProperty(global, 'frameElement', { get() { const p = O.parentWindow(); return p ? windowRealm(p).elementOf(global) : null; }, configurable: true });
+  Object.defineProperty(global, 'closed', { get: () => O.isClosed(), configurable: true });
+  replaceable('length', () => iframes().length);
+  // `frames[0]`: the global object has no indexed getter to ask, so there are this many.
+  for (let i = 0; i < 16; i++) {
+    const set = (value) => { Object.defineProperty(global, i, { value, writable: true, enumerable: true, configurable: true }); };
+    Object.defineProperty(global, i, { get() { const id = iframes()[i]; return id === undefined ? undefined : contentWindowOf(wrap(id)); }, set, configurable: true });
+  }
+  const remoteWindows = new WeakMap(), remoteFrames = new Set();
+  function remoteWindowOf(el) {
+    let w = remoteWindows.get(el);
+    if (!w) { w = new RemoteWindow('child', el); remoteWindows.set(el, w); }
     return w;
+  }
+  // Whether an iframe starts out with a document this one may use: the initial
+  // `about:blank`, until what it asks for arrives.
+  function startsHere(el) {
+    const sandbox = el.getAttribute('sandbox');
+    if (sandbox !== null && !/(^|\s)allow-same-origin(\s|$)/i.test(sandbox)) return false;
+    if (el.hasAttribute('srcdoc')) return true;
+    const src = (el.getAttribute('src') || '').trim();
+    return !src || /^(about|javascript):/i.test(src) || O.sameOrigin(O.resolve(src));
+  }
+  function contentWindowOf(el) {
+    const id = el.__oxideId;
+    const w = O.frameWindow(id);
+    if (w) return w;
+    return (!remoteFrames.has(id) && startsHere(el) && O.openFrame(id)) || remoteWindowOf(el);
   }
   Object.defineProperty(H.HTMLIFrameElement.prototype, 'contentWindow', {
     get() { return this.isConnected ? contentWindowOf(this) : null; },
     configurable: true,
   });
   Object.defineProperty(H.HTMLIFrameElement.prototype, 'contentDocument', {
-    get() { return null; },
+    get() { try { return this.isConnected ? contentWindowOf(this).document : null; } catch (_) { return null; } },
     configurable: true,
   });
+  H.HTMLIFrameElement.prototype.getSVGDocument = function () { return this.contentDocument; };
+  global.__oxide_frameIsRemote = (id) => { remoteFrames.add(id); };
+  // A window scripts hold shows another origin's document now: it has what a
+  // `RemoteWindow` has.
+  global.__oxide_remoteWindow = (win, id) => {
+    const remote = remoteWindowOf(wrap(id));
+    for (const [name, d] of Object.entries(Object.getOwnPropertyDescriptors(RemoteWindow.prototype))) {
+      if (name === 'constructor') continue;
+      const get = () => { const v = remote[name]; return v === remote ? win : v; };
+      Object.defineProperty(win, name, d.get ? { get } : { value: d.value.bind(remote) });
+    }
+  };
   global.__oxide_message = (data, origin, source) => {
     let v = null;
     try { v = JSON.parse(data); } catch (_) {}
-    const src = source === null || source === undefined ? (framed ? parentWindow : global) : contentWindowOf(wrap(source));
-    dispatch(global, new MessageEvent('message', { data: v, origin, source: src }));
+    const src = source === null || source === undefined ? (framed ? global.parent : global) : contentWindowOf(wrap(source));
+    dispatch(global, trusted(new MessageEvent('message', { data: v, origin, source: src })));
   };
   for (const [name, i] of [['scrollX', 0], ['scrollY', 1], ['pageXOffset', 0], ['pageYOffset', 1]]) {
     Object.defineProperty(global, name, { get: () => O.scrollState()[i], configurable: true });
   }
   Object.defineProperty(global, 'outerWidth', { get: () => viewportPx(0), configurable: true });
   Object.defineProperty(global, 'outerHeight', { get: () => viewportPx(1), configurable: true });
-  Object.defineProperty(global, 'origin', { get: () => location.origin, configurable: true });
+  replaceable('origin', () => O.origin());
   // The global object is a Window (an EventTarget), as polyfills that patch
   // `Window.prototype` expect.
   class Window extends EventTarget {}
@@ -4597,6 +4797,7 @@
     const f = EventTarget.prototype[k];
     global[k] = function (...a) { return f.apply(global, a); };
   }
+  realm.observers = { MutationObserver, IntersectionObserver, ResizeObserver };
   Object.assign(global, { HTMLElement, customElements, CustomElementRegistry, ShadowRoot });
   Object.assign(global, H, S, { CharacterData, CDATASection, ProcessingInstruction, DocumentType, Range, StaticRange, AbstractRange, Selection, Attr, NamedNodeMap, HTMLAllCollection });
   global.getSelection = () => selection;

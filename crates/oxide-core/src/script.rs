@@ -10,17 +10,22 @@
 //! - reports a renderer that exits unexpectedly as [`LoadEvent::Crashed`];
 //! - pings the renderer and reports or stops one that hangs ([`crate::watchdog`]).
 //!
+//! A frame of its parent's origin has a broker of its own too, but shares the parent's
+//! renderer ([`Documents`]).
+//!
 //! Dropping the [`ScriptHandle`] closes the renderer.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use oxide_css::sheets::{SheetPart, same_sheets};
 use oxide_css::{StyleContext, Stylesheet, compute_styles, restyle_for_state};
+use oxide_html::NodeId;
 use oxide_js::{FetchResponse, LogLevel};
 pub use oxide_js::{KeyInput, Modifiers};
 use oxide_net::{Destination, NetClient, Request};
@@ -31,6 +36,7 @@ use crate::devtools::{ConsoleSource, SharedLog};
 use crate::ipc::{FetchRequest, FromPage, PageInit, ToPage, read_frame, write_frame};
 pub use crate::ipc::{HostMsg, PointerAsk};
 use crate::loader::{LoadEvent, Waker};
+use crate::origin::Principal;
 use crate::page::{Page, fetch_script_text};
 use crate::renderer::{Link, run_page};
 use crate::sandbox::Job;
@@ -56,30 +62,65 @@ impl RendererMode {
     }
 }
 
-/// Sends input and replies to the renderer.
+/// Sends input and replies to one document of a renderer.
 #[derive(Clone)]
-enum PageSender {
-    Thread(Sender<HostMsg>),
+struct PageSender {
+    /// The document's number in its renderer.
+    doc: u64,
+    to: Sink,
+}
+
+#[derive(Clone)]
+enum Sink {
+    Thread(Sender<(u64, ToPage)>),
     Process(Arc<Mutex<std::process::ChildStdin>>),
 }
 
 impl PageSender {
     fn send(&self, msg: ToPage) -> bool {
-        match self {
-            PageSender::Thread(tx) => match msg {
-                ToPage::Host(m) => tx.send(m).is_ok(),
-                // Thread renderers read cookies and sync modules directly and never get an Init over the wire.
-                ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::Sheet(..) | ToPage::Init(_) => true,
+        match &self.to {
+            Sink::Thread(tx) => match msg {
+                // Thread renderers read cookies and sync modules directly.
+                ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::Sheet(..) => true,
+                msg => tx.send((self.doc, msg)).is_ok(),
             },
-            PageSender::Process(stdin) => {
+            Sink::Process(stdin) => {
                 let mut w = stdin.lock().unwrap_or_else(|e| e.into_inner());
-                write_frame(&mut *w, &msg).is_ok()
+                write_frame(&mut *w, &(self.doc, msg)).is_ok()
             }
         }
     }
 }
 
-/// Owned by the loader; dropping it closes the page's renderer.
+/// The documents of one renderer, by number: a page, and its same-origin frames.
+#[derive(Default)]
+struct Documents {
+    routes: Mutex<HashMap<u64, Route>>,
+    last: AtomicU64,
+}
+
+struct Route {
+    broker: Sender<BrokerMsg>,
+    /// A renderer thread's link for the document.
+    link: Option<Arc<ThreadLink>>,
+}
+
+impl Documents {
+    fn routes(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Route>> {
+        self.routes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hands a renderer's message to the broker of the document it is about. A renderer
+    /// can only speak for documents it was given.
+    fn deliver(&self, doc: u64, msg: FromPage) {
+        if let Some(r) = self.routes().get(&doc) {
+            let _ = r.broker.send(BrokerMsg::Page(msg));
+        }
+    }
+}
+
+/// Owned by the loader; dropping it closes the page's renderer (or, for a frame that
+/// shares its parent's, its document).
 pub struct ScriptHandle {
     to_page: PageSender,
     /// The broker's inbox, for the user's answer to an unresponsive page.
@@ -88,6 +129,8 @@ pub struct ScriptHandle {
     nav: u64,
     child: Option<std::process::Child>,
     closing: Arc<AtomicBool>,
+    documents: Arc<Documents>,
+    principal: Principal,
 }
 
 impl ScriptHandle {
@@ -116,6 +159,16 @@ impl ScriptHandle {
         self.nav
     }
 
+    /// The document's origin.
+    pub fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
+    /// Whether the document runs in its parent's renderer.
+    pub fn is_attached(&self) -> bool {
+        self.to_page.doc != 0
+    }
+
     /// The renderer's process id (multi-process mode).
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(|c| c.id())
@@ -126,6 +179,10 @@ impl Drop for ScriptHandle {
     fn drop(&mut self) {
         // An exit we caused isn't a crash.
         self.closing.store(true, Ordering::SeqCst);
+        self.documents.routes().remove(&self.to_page.doc);
+        if self.is_attached() {
+            self.to_page.send(ToPage::Close);
+        }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             // Reap it off-thread so closing a tab never waits on the process.
@@ -156,9 +213,10 @@ enum BrokerMsg {
 /// A renderer thread's link: cookies straight from the jar, messages over a channel.
 struct ThreadLink {
     tx: Mutex<Sender<BrokerMsg>>,
+    documents: std::sync::Weak<Documents>,
     net: NetClient,
     rt: tokio::runtime::Handle,
-    page: Url,
+    page: Principal,
     top: Url,
     sheets: Arc<oxide_css::sheets::SheetStore>,
 }
@@ -169,11 +227,11 @@ impl Link for ThreadLink {
     }
 
     fn get_cookie(&self, url: &Url) -> String {
-        if url.origin() == self.page.origin() { self.net.document_cookie_in(url, &self.top) } else { String::new() }
+        if self.page.has(url) { self.net.document_cookie_in(url, &self.top) } else { String::new() }
     }
 
     fn load_module(&self, url: &Url) -> Result<String, String> {
-        self.rt.block_on(fetch_module(&self.net, url, &self.page, &self.top))
+        self.rt.block_on(fetch_module(&self.net, url, self.page.url(), &self.top))
     }
 
     fn load_script(&self, url: &Url) -> Result<String, String> {
@@ -183,9 +241,15 @@ impl Link for ThreadLink {
     fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<SheetPart>>> {
         self.sheets.parts(url)
     }
+
+    fn for_document(&self, doc: u64) -> Option<Arc<dyn Link>> {
+        let link = self.documents.upgrade()?.routes().get(&doc)?.link.clone()?;
+        Some(link)
+    }
 }
 
-/// Starts the renderer for `page` and its broker. `None` if neither can be started.
+/// Starts the renderer for `page` and its broker, or with `attach` has the renderer of the
+/// parent run it too, for that `<iframe>` element of its document. `None` if that fails.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     page: Arc<Page>,
@@ -200,11 +264,19 @@ pub fn spawn(
     watchdog: WatchdogConfig,
     log: Option<SharedLog>,
     storage: Arc<crate::storage::LocalStorage>,
+    attach: Option<(&ScriptHandle, NodeId)>,
 ) -> Option<ScriptHandle> {
+    // The boundary between origins: checked here too, whatever the caller says.
+    if attach.is_some_and(|(h, _)| !h.principal.same(&page.principal)) {
+        return None;
+    }
     // The page's `localStorage`, by the origin the browser knows it has.
-    let storage_key = crate::storage::StorageKey::for_page(&page.url, &page.top);
+    let storage_key = crate::storage::StorageKey::for_page(page.principal.url(), &page.top);
     let init = PageInit {
         url: page.url.clone(),
+        principal: page.principal.named_by().cloned(),
+        base: page.loaded_from.clone(),
+        no_scripts: page.no_scripts,
         framed: crate::frames::is_frame(tab),
         local_storage: storage_key.as_ref().map(|k| storage.items(k)),
         document: page.document.clone(),
@@ -213,30 +285,46 @@ pub fn spawn(
     };
     let (broker_tx, broker_rx) = channel::<BrokerMsg>();
     let closing = Arc::new(AtomicBool::new(false));
-    let (to_page, child) = match mode {
-        RendererMode::Thread => {
+    let documents = attach.map_or_else(Arc::default, |(h, _)| h.documents.clone());
+    let doc = if attach.is_some() { documents.last.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+    let link = matches!(mode, RendererMode::Thread).then(|| {
+        Arc::new(ThreadLink {
+            tx: Mutex::new(broker_tx.clone()),
+            documents: Arc::downgrade(&documents),
+            net: net.clone(),
+            rt: rt.clone(),
+            page: page.principal.clone(),
+            top: page.top.clone(),
+            sheets: page.sheet_store.clone(),
+        })
+    });
+    documents.routes().insert(doc, Route { broker: broker_tx.clone(), link: link.clone() });
+    let (to_page, child) = match (attach, mode) {
+        (Some((parent, node)), _) => {
+            let to_page = PageSender { doc, to: parent.to_page.to.clone() };
+            if !to_page.send(ToPage::Open { parent: parent.to_page.doc, node, init }) {
+                documents.routes().remove(&doc);
+                return None;
+            }
+            (to_page, None)
+        }
+        (None, RendererMode::Thread) => {
             let (host_tx, host_rx) = channel();
-            let link = Arc::new(ThreadLink {
-                tx: Mutex::new(broker_tx.clone()),
-                net: net.clone(),
-                rt: rt.clone(),
-                page: page.url.clone(),
-                top: page.top.clone(),
-                sheets: page.sheet_store.clone(),
-            });
+            let link = link?;
             std::thread::Builder::new()
                 .name(format!("oxide-js-{}", tab.0))
                 // Deeply recursive scripts need room; the engine also enforces a recursion limit.
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || run_page(init, host_rx, link))
                 .ok()?;
-            (PageSender::Thread(host_tx), None)
+            (PageSender { doc, to: Sink::Thread(host_tx) }, None)
         }
-        RendererMode::Process { exe } => {
-            let (sender, child) = launch(exe, &init, tab, broker_tx.clone(), closing.clone(), job)?;
+        (None, RendererMode::Process { exe }) => {
+            let (sender, child) = launch(exe, &init, tab, broker_tx.clone(), &documents, closing.clone(), job)?;
             (sender, Some(child))
         }
     };
+    let principal = page.principal.clone();
     let page_for_images = page.clone();
     let broker = Broker {
         me: broker_tx.clone(),
@@ -266,7 +354,8 @@ pub fn spawn(
         images_awaited: Default::default(),
         media_fetches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         motion: crate::motion::Scheduler::default(),
-        ready: matches!(mode, RendererMode::Thread),
+        // The page's own broker watches the renderer; a frame's has nothing to.
+        ready: matches!(mode, RendererMode::Thread) && attach.is_none(),
     };
     if let Some(key) = storage_key {
         let tx = broker.to_page.clone();
@@ -279,7 +368,7 @@ pub fn spawn(
         );
     }
     std::thread::Builder::new().name(format!("oxide-broker-{}", tab.0)).spawn(move || broker.run(broker_rx)).ok()?;
-    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing })
+    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing, documents, principal })
 }
 
 /// Starts `exe --renderer`, sends it the page and pumps its messages to the broker.
@@ -288,6 +377,7 @@ fn launch(
     init: &PageInit,
     tab: TabId,
     broker: Sender<BrokerMsg>,
+    documents: &Arc<Documents>,
     closing: Arc<AtomicBool>,
     job: Option<&Job>,
 ) -> Option<(PageSender, std::process::Child)> {
@@ -314,21 +404,18 @@ fn launch(
     }
     let mut stdin = child.stdin.take()?;
     let mut stdout = child.stdout.take()?;
-    if write_frame(&mut stdin, &ToPage::Init(init.clone())).is_err() {
+    if write_frame(&mut stdin, &(0u64, ToPage::Init(init.clone()))).is_err() {
         let _ = child.kill();
         return None;
     }
     let _ = stdin.flush();
+    let documents = documents.clone();
     std::thread::Builder::new()
         .name(format!("oxide-renderer-out-{}", tab.0))
         .spawn(move || {
             let reason = loop {
-                match read_frame::<FromPage>(&mut stdout) {
-                    Ok(Some(m)) => {
-                        if broker.send(BrokerMsg::Page(m)).is_err() {
-                            return;
-                        }
-                    }
+                match read_frame::<(u64, FromPage)>(&mut stdout) {
+                    Ok(Some((doc, m))) => documents.deliver(doc, m),
                     Ok(None) => break "the renderer process exited".to_string(),
                     Err(e) => break format!("the renderer sent a bad message ({e})"),
                 }
@@ -338,7 +425,7 @@ fn launch(
             }
         })
         .ok()?;
-    Some((PageSender::Process(Arc::new(Mutex::new(stdin))), child))
+    Some((PageSender { doc: 0, to: Sink::Process(Arc::new(Mutex::new(stdin))) }, child))
 }
 
 struct Broker {
@@ -728,7 +815,7 @@ impl Broker {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.sockets.insert(id, tx);
         let (net, to_page, top) = (self.net.clone(), self.to_page.clone(), self.page.top.clone());
-        let origin = self.page.url.origin().ascii_serialization();
+        let origin = self.page.principal.to_string();
         let (log, wake) = (self.log.clone(), self.wake.clone());
         self.rt.spawn(async move {
             let conn = match net.websocket(&url, &protocols, &origin, &top).await {
@@ -753,10 +840,6 @@ impl Broker {
             })
             .await;
         });
-    }
-
-    fn same_origin(&self, url: &Url) -> bool {
-        url.origin() == self.page.url.origin()
     }
 
     /// Fetches byte range `[start, end)` of `url` for a progressive media element.
@@ -813,7 +896,8 @@ impl Broker {
                 (self.wake)();
             }
             FromPage::Fetch { id, request } => {
-                let (net, tx, page, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone(), self.page.top.clone());
+                let (net, tx, page, top) =
+                    (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.top.clone());
                 let (log, wake) = (self.log.clone(), self.wake.clone());
                 self.rt.spawn(async move {
                     let r = js_fetch(&net, request, &page, &top).await;
@@ -840,7 +924,8 @@ impl Broker {
             // Modules are fetched in CORS mode, so a renderer can't read a cross-origin
             // resource through them that the server didn't share.
             FromPage::LoadModule { url } => {
-                let (net, tx, page, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone(), self.page.top.clone());
+                let (net, tx, page, top) =
+                    (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.top.clone());
                 self.rt.spawn(async move {
                     let r = match Url::parse(&url) {
                         Ok(u) => fetch_module(&net, &u, &page, &top).await,
@@ -864,7 +949,8 @@ impl Broker {
                 });
             }
             FromPage::LoadModuleSync(url) => {
-                let (net, tx, page, top) = (self.net.clone(), self.to_page.clone(), self.page.url.clone(), self.page.top.clone());
+                let (net, tx, page, top) =
+                    (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.top.clone());
                 self.rt.spawn(async move {
                     let r = fetch_module(&net, &url, &page, &top).await;
                     tx.send(ToPage::Module(url, r));
@@ -872,11 +958,11 @@ impl Broker {
             }
             // A renderer only ever gets its own page's cookies.
             FromPage::GetCookie(url) => {
-                let c = if self.same_origin(&url) { self.net.document_cookie_in(&url, &self.page.top) } else { String::new() };
+                let c = if self.page.principal.has(&url) { self.net.document_cookie_in(&url, &self.page.top) } else { String::new() };
                 self.to_page.send(ToPage::Cookie(c));
             }
             FromPage::SetCookie(url, value) => {
-                if self.same_origin(&url) {
+                if self.page.principal.has(&url) {
                     self.net.set_document_cookie_in(&url, &self.page.top, &value);
                 }
             }
@@ -1080,7 +1166,7 @@ impl Broker {
         let t = Instant::now();
         let p = self.page.clone();
         // `history.pushState` may change the URL, never the origin.
-        let url = if self.same_origin(&url) { url } else { p.url.clone() };
+        let url = if url.origin() == p.url.origin() { url } else { p.url.clone() };
         let ctx = StyleContext { media: p.media, state };
         // Scripts add stylesheets: the document says which it has now.
         let mut sheets = p.sheets.clone();
@@ -1108,6 +1194,8 @@ impl Broker {
         let visible = restyled != Some(0) || form != *p.form || url != p.url;
         let snapshot = Arc::new(Page {
             url,
+            principal: p.principal.clone(),
+            no_scripts: p.no_scripts,
             top: p.top.clone(),
             base: p.base.clone(),
             status: p.status,
@@ -1471,5 +1559,63 @@ mod tests {
         assert_eq!(parse_content_range("bytes */12345"), Some((None, Some(12345))));
         assert_eq!(parse_content_range("items 0-10/20"), None);
         assert_eq!(parse_content_range("bytes nope/10"), None);
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+
+    /// A renderer names the document each message is about: only its own count.
+    #[test]
+    fn renderers_speak_only_for_their_documents() {
+        let documents = Documents::default();
+        let (broker, inbox) = channel();
+        documents.routes().insert(0, Route { broker, link: None });
+        for doc in [1, 7, u64::MAX] {
+            documents.deliver(doc, FromPage::Pong(doc));
+        }
+        assert!(inbox.try_recv().is_err());
+        documents.deliver(0, FromPage::Pong(5));
+        assert!(matches!(inbox.try_recv(), Ok(BrokerMsg::Page(FromPage::Pong(5)))));
+    }
+
+    /// Whatever the loader asks, a document of another origin isn't put in a renderer.
+    #[test]
+    fn a_renderer_takes_no_other_origin() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let net = {
+            let _g = rt.enter();
+            NetClient::new(oxide_net::HttpsMode::HttpsOnly)
+        };
+        let load = |url: &str| {
+            Arc::new(
+                rt.block_on(crate::page::load_page_with(&net, Url::parse(url).unwrap(), None, None, Default::default(), Arc::new(|_| {})))
+                    .unwrap(),
+            )
+        };
+        let (tx, _rx) = channel();
+        let run = |page: Arc<Page>, attach: Option<(&ScriptHandle, NodeId)>| {
+            spawn(
+                page,
+                TabId(1),
+                1,
+                tx.clone(),
+                Arc::new(|| {}),
+                net.clone(),
+                rt.handle().clone(),
+                &RendererMode::Thread,
+                None,
+                Default::default(),
+                None,
+                crate::storage::LocalStorage::open(None),
+                attach,
+            )
+        };
+        let page = load("data:text/html,<iframe></iframe>");
+        let node = page.document.find_element("iframe").unwrap();
+        let host = run(page.clone(), None).unwrap();
+        assert!(run(load("data:text/html,other"), Some((&host, node))).is_none());
+        assert!(run(page, Some((&host, node))).is_some_and(|h| h.is_attached()));
     }
 }

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use v8::{Global, Local, PinScope};
 
 use super::super::Result;
-use super::{Cx, Engine, caught, error_text, origin, shared, string};
+use super::{Cx, Engine, InRealm, caught, error_text, origin, shared, string};
 
 struct Data {
     url: String,
@@ -142,6 +142,7 @@ pub(super) fn on_dynamic_import<'s, 'i>(
     spec: Local<'s, v8::String>,
     _: Local<'s, v8::FixedArray>,
 ) -> Option<Local<'s, v8::Promise>> {
+    let _realm = InRealm::of(scope.get_current_context());
     let (from, spec) = (referrer.to_rust_string_lossy(scope), spec.to_rust_string_lossy(scope));
     let loaded = match &shared(scope).loader {
         Some(l) => l.import(&mut Cx { scope }, &from, &spec),

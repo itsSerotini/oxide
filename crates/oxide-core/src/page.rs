@@ -10,6 +10,7 @@ use oxide_css::sheets::{self, SheetPart, SheetStore};
 use oxide_css::{StyleContext, Styles, Stylesheet, compute_styles, parse_stylesheet};
 
 use crate::image::ImageStore;
+use crate::origin::{Principal, Sandbox};
 use oxide_html::{Document, NodeId};
 use oxide_net::{Destination, NetClient, NetError, Request};
 use url::Url;
@@ -41,6 +42,10 @@ pub struct PageStats {
 #[derive(Clone)]
 pub struct Page {
     pub url: Url,
+    /// The document's origin, which its URL needn't tell (see [`crate::origin`]).
+    pub principal: Principal,
+    /// Its sandbox keeps its scripts from running.
+    pub no_scripts: bool,
     /// The top-level page's URL: requests and cookies are partitioned by its site.
     /// The page's own URL, except in frames.
     pub top: Url,
@@ -71,6 +76,18 @@ pub struct Page {
     pub media: MediaContext,
     /// Parser-inserted classic scripts in document order, already fetched.
     pub scripts: Arc<Vec<PageScript>>,
+}
+
+/// What a document in an `<iframe>` gets from around it.
+#[derive(Debug, Clone)]
+pub struct FrameLoad {
+    /// The top-level page's URL.
+    pub top: Url,
+    /// Whose `about:` documents are: the origin and base URL of the page that asked.
+    pub creator: (Principal, Url),
+    pub sandbox: Sandbox,
+    /// The HTML of an `about:srcdoc` document.
+    pub html: Option<String>,
 }
 
 /// A `<script>` element ready to run.
@@ -309,7 +326,7 @@ pub async fn load_page_with(
     net: &NetClient,
     url: Url,
     post: Option<crate::PostBody>,
-    top: Option<Url>,
+    frame: Option<FrameLoad>,
     media: MediaContext,
     progress: Arc<dyn Fn(f32) + Send + Sync>,
 ) -> Result<Page, PageError> {
@@ -318,7 +335,10 @@ pub async fn load_page_with(
 
     // 1. Document (0–60% of the bar).
     let p = progress.clone();
-    let resp = if url.scheme() == "data" {
+    let top = frame.as_ref().map(|f| f.top.clone());
+    let resp = if let Some(f) = frame.as_ref().filter(|_| url.scheme() == "about") {
+        oxide_net::Response::synthetic(url, "text/html;charset=utf-8", f.html.clone().unwrap_or_default().into_bytes())
+    } else if url.scheme() == "data" {
         // `data:` documents (handy for tests and demos).
         let (bytes, mime) = crate::image::data_url(url.as_str()).ok_or_else(|| NetError::InvalidUrl(url.to_string()))?;
         let mime = if mime.is_empty() { "text/plain".to_string() } else { mime };
@@ -353,6 +373,15 @@ pub async fn load_page_with(
         return Err(PageError::UnsupportedContent(content_type.split(';').next().unwrap_or("").trim().to_string()));
     }
     let final_url = resp.url.clone();
+    // `about:` documents are their creator's: its origin, and its base URL.
+    let creator = frame.as_ref().filter(|_| final_url.scheme() == "about").map(|f| &f.creator);
+    let loaded_from = creator.map_or_else(|| final_url.clone(), |c| c.1.clone());
+    let sandbox = frame.as_ref().map(|f| f.sandbox).unwrap_or_default();
+    let principal = match creator {
+        _ if sandbox.opaque => Principal::opaque(),
+        Some(c) => c.0.clone(),
+        None => Principal::of(&final_url),
+    };
     let top = top.unwrap_or_else(|| final_url.clone());
     let status = resp.status.as_u16();
     let http_version = http_version_of(&resp);
@@ -383,10 +412,10 @@ pub async fn load_page_with(
     // 3. Stylesheets, fetched concurrently, kept in document order.
     progress(0.7);
     let t = Instant::now();
-    let base = sheets::base_url(&document, &final_url);
+    let base = sheets::base_url(&document, &loaded_from);
     let store = Arc::new(SheetStore::default());
     let mut set = tokio::task::JoinSet::new();
-    for u in store.assemble(&document, &final_url, &media).missing.into_iter().take(MAX_STYLESHEETS) {
+    for u in store.assemble(&document, &loaded_from, &media).missing.into_iter().take(MAX_STYLESHEETS) {
         let fut = fetch_sheet(net.clone(), u.clone(), top.clone(), media, Vec::new(), 0);
         let store = store.clone();
         set.spawn(async move {
@@ -407,7 +436,7 @@ pub async fn load_page_with(
         progress(0.7 + 0.2 * done as f32 / total_links as f32);
     }
     let (document, sheets) = {
-        let (store, url) = (store.clone(), final_url.clone());
+        let (store, url) = (store.clone(), loaded_from.clone());
         tokio::task::spawn_blocking(move || {
             let sheets = store.assemble(&document, &url, &media).sheets;
             (document, sheets)
@@ -420,7 +449,8 @@ pub async fn load_page_with(
     stats.style_rules = sheets.iter().map(Stylesheet::style_rule_count).sum();
 
     // Scripts are fetched now and run later on the tab's script thread.
-    let scripts = Arc::new(fetch_scripts(net, &document, &base, &final_url, &top).await);
+    let scripts = if sandbox.no_scripts { Vec::new() } else { fetch_scripts(net, &document, &base, principal.url(), &top).await };
+    let scripts = Arc::new(scripts);
 
     // 4. Cascade (rayon inside, so keep it off the async workers).
     progress(0.92);
@@ -456,7 +486,9 @@ pub async fn load_page_with(
     );
 
     Ok(Page {
-        url: final_url.clone(),
+        url: final_url,
+        principal,
+        no_scripts: sandbox.no_scripts,
         top,
         base,
         images: Arc::new(ImageStore::default()),
@@ -465,7 +497,7 @@ pub async fn load_page_with(
         sheets,
         media,
         sheet_store: store,
-        loaded_from: final_url,
+        loaded_from,
         scripts,
         status,
         http_version,

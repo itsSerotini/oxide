@@ -13,6 +13,7 @@ pub mod ipc;
 pub mod loader;
 pub mod media;
 pub(crate) mod motion;
+pub mod origin;
 pub mod page;
 pub mod profile;
 pub mod renderer;

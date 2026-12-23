@@ -560,7 +560,8 @@ pub fn paint(
     if let Some(node) = hovered_link {
         ui.cursor = CursorKind::Pointer;
         let href = page.document.element(node).and_then(|e| e.attr("href")).unwrap_or("");
-        if let Ok(url) = page.url.join(href.trim()) {
+        let base = if page.url.scheme() == "about" { &page.base } else { &page.url };
+        if let Ok(url) = base.join(href.trim()) {
             status_pill(ui, frame, url.as_str());
             link_url = Some(url.to_string());
         }

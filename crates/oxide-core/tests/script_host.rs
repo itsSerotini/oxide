@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use oxide_core::TabId;
 use oxide_core::loader::{LoadEvent, Loader};
+use oxide_core::origin::Principal;
 use oxide_core::page::Page;
 use oxide_core::script::HostMsg;
 use oxide_css::media::MediaContext;
@@ -419,7 +420,156 @@ fn iframes_load_in_their_own_context_and_talk_through_post_message() {
     let f = by_id(&done.document, "f");
     let frame = frames.frame_at(tab, 1, f).expect("the iframe has a frame");
     assert!(oxide_core::frames::is_frame(frame.id));
-    assert!(frame.page().is_some_and(|p| p.url.scheme() == "data"));
+    assert!(frame.page().is_some_and(|p| p.url.as_str() == "about:srcdoc"));
+    assert!(loader.is_attached(frame.id), "an inline document is its page's");
+}
+
+/// Serves `pages` (path, HTML) over plain HTTP and returns the server's origin.
+fn serve(pages: Vec<(&'static str, String)>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut buf = [0; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match c.read(&mut buf) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            let (status, body) = pages.iter().find(|(p, _)| *p == path).map_or(("404 Not Found", ""), |(_, b)| ("200 OK", b));
+            let _ = write!(
+                c,
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    origin
+}
+
+/// Loads `url` as a tab and runs it and its frames until its title is `title`.
+fn run_until_title(url: &str, title: &str) -> (Loader, oxide_core::frames::FrameTree, Arc<Page>) {
+    let mut loader = Loader::new(HttpsMode::Permissive, Arc::new(|| {})).unwrap();
+    let tab = TabId(1);
+    loader.start(tab, 1, Url::parse(url).unwrap(), MediaContext::default());
+    let page = wait(&mut loader, |e| match e {
+        LoadEvent::Done { result, .. } => Some(result.clone().expect("the page loads")),
+        _ => None,
+    });
+    let mut frames = oxide_core::frames::FrameTree::default();
+    let mut last = String::new();
+    let done = run_frames(&mut loader, &mut frames, tab, page, |p, _| {
+        let now = p.title.clone().unwrap_or_default();
+        if now != last {
+            eprintln!("title: {now}");
+            last = now;
+        }
+        last == title
+    });
+    (loader, frames, done)
+}
+
+#[test]
+fn same_origin_frames_share_a_renderer_and_reach_each_other() {
+    let origin = serve(vec![
+        (
+            "/",
+            "<title>t</title><script>
+               addEventListener('message', (e) => {
+                 const w = f.contentWindow, d = f.contentDocument;
+                 document.title = [e.data, e.source === w, e.origin === location.origin, d.title, w.answer(), w.kept === window.kept,
+                   d.cookie === document.cookie, w.localStorage.getItem('k'), w === window.early].join();
+               });
+             </script><iframe src=/child></iframe>
+             <script>
+               window.f = document.querySelector('iframe'); window.kept = {}; window.early = f.contentWindow;
+               localStorage.setItem('k', 'v'); document.cookie = 'a=1';
+             </script>"
+                .into(),
+        ),
+        (
+            "/child",
+            "<title>child</title><script>
+               window.answer = () => 42; window.kept = parent.kept;
+               onload = () => parent.postMessage(parent.document.title + (frameElement === parent.f) + (top === parent), '*');
+             </script>"
+                .into(),
+        ),
+    ]);
+    let (loader, frames, _) = run_until_title(&origin, "ttruetrue,true,true,child,42,true,true,v,true");
+    assert!(frames.all().all(|f| loader.is_attached(f.id)));
+}
+
+#[test]
+fn other_origins_and_sandboxed_frames_stay_closed() {
+    // Tries everything a frame could use of its parent, and tells it what worked.
+    let probe = "<title>secret</title><script>
+        const out = [];
+        const no = (n, g) => { try { const v = g(); if (v != null) out.push('GOT ' + n); } catch (e) { if (e.name !== 'SecurityError') out.push(n + ' ' + e); } };
+        no('document', () => parent.document); no('location', () => parent.location.href); no('global', () => parent.token);
+        no('top', () => top.document); no('frame', () => frameElement); no('realm', () => parent.__oxide_realm);
+        no('constructor', () => parent.constructor.constructor('return this')().token);
+        parent.postMessage('frame:' + (out.join(';') || 'nothing') + ':' + origin.replace(/:[0-9]+$/, ''), '*');
+      </script>";
+    let other = serve(vec![("/", probe.into())]);
+    let origin = serve(vec![
+        ("/child", probe.into()),
+        (
+            "/",
+            format!(
+                "<title>t</title><script>
+                   window.token = 'x'; const got = [];
+                   addEventListener('message', (e) => {{
+                     const w = e.source, out = []; let f = null;
+                     for (const g of document.querySelectorAll('iframe')) if (g.contentWindow === w) f = g;
+                     const no = (n, g) => {{ try {{ const v = g(); if (v != null) out.push('GOT ' + n); }} catch (e) {{ if (e.name !== 'SecurityError') out.push(n + ' ' + e); }} }};
+                     no('document', () => w.document); no('contentDocument', () => f.contentDocument); no('location', () => w.location.href);
+                     no('out', () => w.out); no('eval', () => w.eval); no('realm', () => w.__oxide_realm);
+                     got.push(f.id + '-' + (out.join(';') || 'nothing') + '-' + e.data);
+                     document.title = got.sort().join(' ');
+                   }});
+                 </script>
+                 <iframe id=a src='{other}/'></iframe><iframe id=b sandbox=allow-scripts src=/child></iframe>
+                 <iframe id=c sandbox=allow-scripts srcdoc=\"{inline}\"></iframe><iframe id=d sandbox=allow-same-origin src=/child></iframe>",
+                inline = probe.replace('"', "&quot;"),
+            )
+            .replace("\\\"", "\""),
+        ),
+    ]);
+    let want = "a-nothing-frame:nothing:http://127.0.0.1 b-nothing-frame:nothing:null c-nothing-frame:nothing:null";
+    let (loader, frames, page) = run_until_title(&origin, want);
+    let attached = |id: &str| loader.is_attached(frames.frame_at(TabId(1), 1, by_id(&page.document, id)).unwrap().id);
+    assert_eq!(["a", "b", "c", "d"].map(attached), [false, false, false, true]);
+}
+
+#[test]
+fn a_frame_may_change_origin_and_come_back() {
+    let other =
+        serve(vec![("/", "<script>onmessage = (e) => { location.href = e.data; }; parent.postMessage('away', '*')</script>".into())]);
+    let origin = serve(vec![
+        ("/child", "<title>home</title><script>onload = () => parent.postMessage('home', '*')</script>".into()),
+        (
+            "/",
+            format!(
+                "<title>t</title><script>
+                   const got = [];
+                   addEventListener('message', (e) => {{
+                     let title; try {{ title = f.contentWindow.document.title; }} catch (x) {{ title = x.name; }}
+                     got.push(e.data + '=' + title + (e.source === f.contentWindow));
+                     if (got.length === 1) f.src = '{other}/';
+                     if (got.length === 2) f.contentWindow.postMessage(location.origin + '/child', '*');
+                     document.title = got.join(' ');
+                   }});
+                 </script><iframe src=/child></iframe><script>window.f = document.querySelector('iframe');</script>"
+            ),
+        ),
+    ]);
+    run_until_title(&origin, "home=hometrue away=SecurityErrortrue home=hometrue");
 }
 
 #[test]
@@ -454,7 +604,12 @@ fn local_storage_is_shared_by_an_origins_pages_and_announced() {
     storage.apply(&key, oxide_core::storage::StorageOp::Set("k".into(), "v1".into()), 0, "setup");
     let (tx, rx) = std::sync::mpsc::channel();
     let start = |tab: u64, url: &str| {
-        let p = Arc::new(Page { url: Url::parse(url).unwrap(), top: Url::parse(url).unwrap(), ..(*page).clone() });
+        let p = Arc::new(Page {
+            url: Url::parse(url).unwrap(),
+            principal: Principal::of(&Url::parse(url).unwrap()),
+            top: Url::parse(url).unwrap(),
+            ..(*page).clone()
+        });
         spawn(
             p,
             TabId(tab),
@@ -468,6 +623,7 @@ fn local_storage_is_shared_by_an_origins_pages_and_announced() {
             Default::default(),
             None,
             storage.clone(),
+            None,
         )
         .unwrap()
     };
@@ -530,7 +686,7 @@ fn websockets_run_through_the_broker() {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let url = Url::parse(&format!("http://{addr}/page")).unwrap();
-    let p = Arc::new(Page { url: url.clone(), top: url, ..(*page).clone() });
+    let p = Arc::new(Page { url: url.clone(), principal: Principal::of(&url), top: url, ..(*page).clone() });
     let storage = oxide_core::storage::LocalStorage::open(None);
     let _h = spawn(
         p,
@@ -545,6 +701,7 @@ fn websockets_run_through_the_broker() {
         Default::default(),
         None,
         storage,
+        None,
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

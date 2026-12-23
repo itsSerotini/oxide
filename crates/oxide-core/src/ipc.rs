@@ -5,6 +5,10 @@
 //! travel over in-memory channels; in multi-process mode they're length-prefixed
 //! `postcard` frames over the renderer's stdin/stdout.
 //!
+//! A renderer runs the documents of one origin: a page, and its same-origin frames. Every
+//! message goes with the number of the document it's to or from (`(u64, ToPage)`,
+//! `(u64, FromPage)`); the browser only hands out numbers of a renderer's own documents.
+//!
 //! The browser treats every frame from a renderer as hostile: decoding never panics,
 //! a frame is only allocated as its bytes arrive, and trailing bytes are an error.
 
@@ -120,8 +124,12 @@ pub enum HostMsg {
         origin: String,
         source: Option<NodeId>,
     },
-    /// The frame an `<iframe>` element shows finished loading (`load` at the element).
-    FrameLoaded(NodeId),
+    /// The frame an `<iframe>` element shows has its document. `remote`: another origin's,
+    /// which runs elsewhere (the renderer knows about its own).
+    FrameLoaded {
+        node: NodeId,
+        remote: bool,
+    },
     /// Run code typed into the DevTools console; the renderer answers with
     /// [`FromPage::EvalResult`].
     Eval(String),
@@ -156,6 +164,11 @@ pub enum HostMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageInit {
     pub url: Url,
+    /// The URL that names the document's origin, if that isn't opaque, and the one its
+    /// relative URLs resolve against (see [`crate::origin`]).
+    pub principal: Option<Url>,
+    pub base: Url,
+    pub no_scripts: bool,
     /// The page is shown in an `<iframe>` (`window.parent` is another window).
     pub framed: bool,
     /// The origin's `localStorage` items (`None`: an opaque origin, which gets none).
@@ -168,7 +181,16 @@ pub struct PageInit {
 /// Browser → renderer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ToPage {
+    /// The document this is addressed to. The first one, 0, is what the renderer is for.
     Init(PageInit),
+    /// A frame of an `<iframe>` element in document `parent`, of the same origin.
+    Open {
+        parent: u64,
+        node: NodeId,
+        init: PageInit,
+    },
+    /// The document is over.
+    Close,
     Host(HostMsg),
     /// The answer to [`FromPage::GetCookie`].
     Cookie(String),

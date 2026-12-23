@@ -1,4 +1,5 @@
-//! The renderer: runs one page's DOM and JavaScript. It has no network access and no
+//! The renderer: runs a page's DOM and JavaScript, and those of the frames in it that have
+//! its origin ([`Doc`]). It has no network access and no
 //! styling or painting; everything it needs from the browser goes through a [`Link`].
 //!
 //! It runs either as a thread in the browser process (single-process mode and tests) or
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
+use oxide_html::NodeId;
 use oxide_js::{HostRequest, Runtime};
 use oxide_media::engine::{Engine, Event as MediaEvent};
 use url::Url;
@@ -33,6 +35,8 @@ pub trait Link: Send + Sync {
     /// The files of a stylesheet the browser has loaded for the page (blocks until the
     /// browser answers).
     fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<oxide_css::sheets::SheetPart>>>;
+    /// The link of another document in this renderer.
+    fn for_document(&self, doc: u64) -> Option<Arc<dyn Link>>;
 }
 
 struct ModuleBridge(Arc<dyn Link>);
@@ -66,7 +70,7 @@ impl oxide_js::CookieStore for CookieBridge {
 /// Workers fetch their scripts through the link and reach the page through its inbox.
 struct WorkerBridge {
     link: Arc<dyn Link>,
-    inbox: std::sync::Mutex<Sender<Inbox>>,
+    inbox: Mailbox,
 }
 
 impl oxide_js::WorkerHost for WorkerBridge {
@@ -75,7 +79,7 @@ impl oxide_js::WorkerHost for WorkerBridge {
     }
 
     fn to_page(&self, event: oxide_js::WorkerEvent) {
-        let _ = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::Worker(event));
+        self.inbox.send(Inbox::Worker(event));
     }
 
     fn log(&self, level: oxide_js::LogLevel, msg: String) {
@@ -86,6 +90,14 @@ impl oxide_js::WorkerHost for WorkerBridge {
 /// What the page loop waits for: the browser's messages, and the media engine's events.
 enum Inbox {
     Host(HostMsg),
+    /// Show a document in an `<iframe>` element of document `parent`.
+    Open {
+        parent: u64,
+        node: NodeId,
+        init: Box<PageInit>,
+    },
+    /// The document is over.
+    Close,
     Media(MediaEvent),
     /// From one of the page's workers.
     Worker(oxide_js::WorkerEvent),
@@ -95,16 +107,32 @@ enum Inbox {
     Closed,
 }
 
+/// The page loop's inbox, for messages about one document.
+struct Mailbox {
+    doc: u64,
+    tx: std::sync::Mutex<Sender<(u64, Inbox)>>,
+}
+
+impl Mailbox {
+    fn new(doc: u64, tx: &Sender<(u64, Inbox)>) -> Self {
+        Self { doc, tx: std::sync::Mutex::new(tx.clone()) }
+    }
+
+    fn send(&self, m: Inbox) {
+        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).send((self.doc, m));
+    }
+}
+
 /// The media engine's output: events to the page loop, pictures, audio and sink commands
 /// to the browser.
 struct MediaOut {
-    inbox: std::sync::Mutex<Sender<Inbox>>,
+    inbox: Mailbox,
     link: Arc<dyn Link>,
 }
 
 impl oxide_media::engine::Output for MediaOut {
     fn event(&self, e: MediaEvent) {
-        let _ = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::Media(e));
+        self.inbox.send(Inbox::Media(e));
     }
     fn sink(&self, player: u32, cmd: oxide_media::engine::SinkCmd) {
         self.link.send(FromPage::MediaSink { player, cmd });
@@ -120,25 +148,31 @@ impl oxide_media::engine::Output for MediaOut {
     }
 }
 
-/// Runs the page until `rx` closes (the browser dropped it or navigated away).
 /// The page's inbox thread: forwards the browser's messages to the page loop, except
 /// hang pings, which it answers itself once the page shows it's alive: it finished a
 /// task since the ping arrived, is waiting for work, or is parsing and compiling a script
 /// (seconds for a big bundle, but it always ends). A script stuck in a loop does none of
 /// these, so its ping goes unanswered and the browser's watchdog takes over.
-fn answer_and_forward(rx: Receiver<HostMsg>, tx: Sender<Inbox>, progress: &oxide_js::Progress, link: &dyn Link) {
+fn answer_and_forward(rx: Receiver<(u64, ToPage)>, tx: Sender<(u64, Inbox)>, progress: &oxide_js::Progress, link: &dyn Link) {
     let mut ping: Option<(u64, u64)> = None; // (seq, tasks when it arrived)
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(HostMsg::Ping(seq)) => ping = Some((seq, progress.tasks())),
-            Ok(m) => {
-                if tx.send(Inbox::Host(m)).is_err() {
+            Ok((_, ToPage::Host(HostMsg::Ping(seq)))) => ping = Some((seq, progress.tasks())),
+            Ok((doc, m)) => {
+                let m = match m {
+                    ToPage::Host(m) => Inbox::Host(m),
+                    ToPage::Open { parent, node, init } => Inbox::Open { parent, node, init: Box::new(init) },
+                    ToPage::Close => Inbox::Close,
+                    // Answers to blocking requests go to who asked (`pump_stdin`).
+                    ToPage::Init(_) | ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::Sheet(..) => continue,
+                };
+                if tx.send((doc, m)).is_err() {
                     return;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                let _ = tx.send(Inbox::Closed);
+                let _ = tx.send((0, Inbox::Closed));
                 return;
             }
         }
@@ -151,7 +185,34 @@ fn answer_and_forward(rx: Receiver<HostMsg>, tx: Sender<Inbox>, progress: &oxide
     }
 }
 
-pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
+/// One document: the page's own, or that of a same-origin frame.
+struct Doc {
+    /// Its number, which its messages carry.
+    no: u64,
+    /// Its realm in the runtime.
+    realm: u32,
+    /// The document around it, and the `<iframe>` element there.
+    place: Option<(u64, NodeId)>,
+    link: Arc<dyn Link>,
+    /// Decodes for its media elements, once it has any.
+    media: Option<Engine>,
+    /// `load` has fired.
+    loaded: bool,
+    scripts: usize,
+    start: Instant,
+}
+
+/// Everything the page's thread runs.
+struct Renderer {
+    rt: Runtime,
+    docs: Vec<Doc>,
+    caps: oxide_media::Caps,
+    inbox: Sender<(u64, Inbox)>,
+}
+
+/// Runs the page, and the frames the browser puts in it, until `rx` closes (the browser
+/// dropped it or navigated away).
+pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>) {
     crate::sampler::start_if_requested();
     let start = Instant::now();
     // The inbox thread answers hang pings from the start: building the runtime (the
@@ -159,7 +220,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     // loaded machine.
     let progress = Arc::new(oxide_js::Progress::default());
     progress.set_compiling(true);
-    let (inbox_tx, inbox) = channel::<Inbox>();
+    let (inbox_tx, inbox) = channel::<(u64, Inbox)>();
     {
         let tx = inbox_tx.clone();
         let (progress, link) = (progress.clone(), link.clone());
@@ -167,65 +228,23 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     }
     let mut rt = Runtime::new((*init.document).clone(), init.url.clone(), init.viewport);
     rt.set_progress(progress.clone());
-    rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));
-    rt.set_module_fetcher(Arc::new(ModuleBridge(link.clone())));
-    rt.set_sheet_source(Arc::new(SheetBridge(link.clone())));
-    if init.framed {
-        rt.set_framed(true);
-    }
-    rt.set_local_storage(init.local_storage.clone().unwrap_or_default(), init.local_storage.is_some());
-
-    rt.set_worker_host(Arc::new(WorkerBridge { link: link.clone(), inbox: std::sync::Mutex::new(inbox_tx.clone()) }));
+    rt.set_identity(init.principal.clone(), init.base.clone(), !init.no_scripts);
     {
-        let tx = std::sync::Mutex::new(inbox_tx.clone());
-        rt.wake_with(Arc::new(move || {
-            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::Engine);
-        }));
+        let engine = Mailbox::new(0, &inbox_tx);
+        rt.wake_with(Arc::new(move || engine.send(Inbox::Engine)));
     }
-    let caps = oxide_media::decode::probe();
-    rt.set_media_caps(caps.clone());
-    let mut media = Engine::new(caps, Arc::new(MediaOut { inbox: std::sync::Mutex::new(inbox_tx), link: link.clone() }));
-    progress.set_compiling(false);
-
-    // Classic scripts in document order, then module scripts (deferred, also in
-    // document order once their imports have loaded).
-    for s in init.scripts.iter().filter(|s| !s.module) {
-        rt.mark_script(s.node);
-        match &s.source {
-            Ok(src) => rt.run_script(Some(s.node), src, &s.name),
-            Err(e) => link.send(FromPage::Log(oxide_js::LogLevel::Warn, format!("script {} failed to load: {e}", s.name))),
-        }
-        service(&mut rt, &*link, &mut media);
-    }
-    for s in init.scripts.iter().filter(|s| s.module) {
-        rt.run_module(Some(s.node), s.external.then_some(s.name.as_str()), s.source.clone());
-        service(&mut rt, &*link, &mut media);
-    }
-    // `DOMContentLoaded` waits for module scripts, whose imports arrive in the loop.
-    let mut loaded = false;
-    let finish_loading = |rt: &mut Runtime, media: &mut Engine, loaded: &mut bool| {
-        if *loaded || rt.modules_pending() {
-            return;
-        }
-        *loaded = true;
-        rt.lifecycle("interactive");
-        rt.lifecycle("complete");
-        service(rt, &*link, media);
-        publish(rt, &*link);
-        link.send(FromPage::ScriptsRan { count: init.scripts.len(), ms: start.elapsed().as_millis() as u64 });
-    };
-    finish_loading(&mut rt, &mut media, &mut loaded);
-    service(&mut rt, &*link, &mut media);
-    publish(&mut rt, &*link);
+    let mut r = Renderer { rt, docs: Vec::new(), caps: oxide_media::decode::probe(), inbox: inbox_tx };
+    let page = Doc { no: 0, realm: 0, place: None, link: link.clone(), media: None, loaded: false, scripts: init.scripts.len(), start };
+    r.start(page, &init, || progress.set_compiling(false));
 
     loop {
         // No script can run any more: end this page (the browser reports why).
-        if rt.out_of_memory() {
+        if r.rt.out_of_memory() {
             link.send(FromPage::OutOfMemory);
             return;
         }
         progress.set_idle(true);
-        let msg = match rt.next_deadline() {
+        let msg = match r.rt.next_deadline() {
             Some(d) => match inbox.recv_timeout(d.saturating_duration_since(Instant::now())) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -238,29 +257,223 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
         };
         progress.set_idle(false);
         // Handle everything already queued before publishing once.
-        let mut batch: Vec<Inbox> = msg.into_iter().collect();
+        let mut batch: Vec<(u64, Inbox)> = msg.into_iter().collect();
         batch.extend(inbox.try_iter());
-        for m in batch {
-            match m {
-                Inbox::Closed => return,
-                Inbox::Engine => {} // `run_timers` below runs it
-                Inbox::Media(e) => rt.media_event(&e),
-                Inbox::Worker(e) => rt.worker_event(e),
-                Inbox::Host(HostMsg::Eval(src)) => {
-                    let r = rt.eval_console(&src);
-                    // Output the code produced (console.log in it) comes before its value.
-                    service(&mut rt, &*link, &mut media);
-                    link.send(FromPage::EvalResult(r));
+        for (doc, m) in batch {
+            if matches!(m, Inbox::Closed) {
+                return;
+            }
+            r.receive(doc, m);
+        }
+        r.rt.run_timers(Instant::now());
+        r.rt.sweep_frames();
+        r.settle();
+    }
+}
+
+impl Renderer {
+    fn find(&self, no: u64) -> Option<usize> {
+        self.docs.iter().position(|d| d.no == no)
+    }
+
+    /// Runs a new document's scripts. `ready` is called when its runtime is set up.
+    fn start(&mut self, doc: Doc, init: &PageInit, ready: impl FnOnce()) {
+        let (rt, link) = (&mut self.rt, doc.link.clone());
+        rt.select(doc.realm);
+        rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));
+        rt.set_module_fetcher(Arc::new(ModuleBridge(link.clone())));
+        rt.set_sheet_source(Arc::new(SheetBridge(link.clone())));
+        if init.framed {
+            rt.set_framed(true);
+        }
+        rt.set_local_storage(init.local_storage.clone().unwrap_or_default(), init.local_storage.is_some());
+        rt.set_worker_host(Arc::new(WorkerBridge { link: link.clone(), inbox: Mailbox::new(doc.no, &self.inbox) }));
+        rt.set_media_caps(self.caps.clone());
+        ready();
+
+        let (no, loaded) = (doc.no, doc.loaded);
+        self.docs.push(doc);
+        // Classic scripts in document order, then module scripts (deferred, also in
+        // document order once their imports have loaded).
+        let scripts = if init.no_scripts || loaded { &[][..] } else { &init.scripts[..] };
+        for s in scripts.iter().filter(|s| !s.module) {
+            self.rt.mark_script(s.node);
+            match &s.source {
+                Ok(src) => self.rt.run_script(Some(s.node), src, &s.name),
+                Err(e) => link.send(FromPage::Log(oxide_js::LogLevel::Warn, format!("script {} failed to load: {e}", s.name))),
+            }
+            self.service(no);
+        }
+        for s in scripts.iter().filter(|s| s.module) {
+            self.rt.run_module(Some(s.node), s.external.then_some(s.name.as_str()), s.source.clone());
+            self.service(no);
+        }
+        self.settle();
+    }
+
+    /// Reports what every document did since the last time.
+    fn settle(&mut self) {
+        // Frames' scripts reach each other: any of them may have work for the browser.
+        let all: Vec<u64> = self.docs.iter().map(|d| d.no).collect();
+        for no in all {
+            self.service(no);
+            self.finish_loading(no);
+            self.publish(no);
+        }
+        self.rt.select(0);
+    }
+
+    /// Selects document `no` in the runtime.
+    fn select(&mut self, no: u64) -> Option<usize> {
+        let i = self.find(no)?;
+        self.rt.select(self.docs[i].realm);
+        Some(i)
+    }
+
+    /// `DOMContentLoaded` waits for module scripts, whose imports arrive in the loop.
+    fn finish_loading(&mut self, no: u64) {
+        let Some(i) = self.select(no) else { return };
+        if self.docs[i].loaded || self.rt.modules_pending() {
+            return;
+        }
+        self.docs[i].loaded = true;
+        self.rt.lifecycle("interactive");
+        self.rt.lifecycle("complete");
+        self.service(no);
+        self.publish(no);
+        let d = &self.docs[i];
+        d.link.send(FromPage::ScriptsRan { count: d.scripts, ms: d.start.elapsed().as_millis() as u64 });
+        self.frame_loaded(i);
+    }
+
+    /// `load` at the `<iframe>` element that shows document `i`.
+    fn frame_loaded(&mut self, i: usize) {
+        if let Some((parent, node)) = self.docs[i].place
+            && self.select(parent).is_some()
+            && self.rt.is_connected(node)
+        {
+            self.rt.fire(node, "load");
+        }
+    }
+
+    fn receive(&mut self, no: u64, msg: Inbox) {
+        if let Inbox::Open { parent, node, init } = msg {
+            return self.open(no, parent, node, &init);
+        }
+        // Messages for a document that has closed meanwhile have nobody to go to.
+        let Some(i) = self.select(no) else { return };
+        match msg {
+            Inbox::Closed | Inbox::Open { .. } => {}
+            Inbox::Engine => {} // `run_timers` runs it
+            Inbox::Close => {
+                let gone = match self.docs[i].place {
+                    Some((parent, node)) => self.select(parent).is_none() || !self.rt.is_connected(node),
+                    None => return,
+                };
+                let d = self.docs.remove(i);
+                self.rt.close_frame(d.realm, gone);
+                // The frames inside went with it.
+                let rt = &self.rt;
+                self.docs.retain(|d| rt.is_open(d.realm));
+            }
+            Inbox::Media(e) => self.rt.media_event(&e),
+            Inbox::Worker(e) => self.rt.worker_event(e),
+            Inbox::Host(HostMsg::Eval(src)) => {
+                let r = self.rt.eval_console(&src);
+                // Output the code produced (console.log in it) comes before its value.
+                self.service(no);
+                self.docs[i].link.send(FromPage::EvalResult(r));
+            }
+            Inbox::Host(HostMsg::MediaClock { player, epoch, time, playing }) => {
+                if let Some(m) = &mut self.docs[i].media {
+                    m.clock(player, epoch, time, playing);
                 }
-                Inbox::Host(HostMsg::MediaClock { player, epoch, time, playing }) => media.clock(player, epoch, time, playing),
-                Inbox::Host(HostMsg::MediaData { player, id, result }) => media.media_data(player, id, result),
-                Inbox::Host(m) => handle(&mut rt, m, &*link),
+            }
+            Inbox::Host(HostMsg::MediaData { player, id, result }) => {
+                if let Some(m) = &mut self.docs[i].media {
+                    m.media_data(player, id, result);
+                }
+            }
+            Inbox::Host(HostMsg::FrameLoaded { node, remote }) => {
+                if !self.rt.is_connected(node) {
+                    return;
+                }
+                if remote {
+                    self.rt.frame_is_remote(node);
+                } else if self.docs.iter().any(|d| d.place == Some((no, node))) {
+                    // Its own scripts come first: see `finish_loading`.
+                    return;
+                }
+                self.rt.fire(node, "load");
+            }
+            Inbox::Host(m) => {
+                let link = self.docs[i].link.clone();
+                handle(&mut self.rt, m, &*link);
             }
         }
-        rt.run_timers(Instant::now());
-        service(&mut rt, &*link, &mut media);
-        finish_loading(&mut rt, &mut media, &mut loaded);
-        publish(&mut rt, &*link);
+    }
+
+    /// Shows a document in the `<iframe>` element `node` of document `parent`.
+    fn open(&mut self, no: u64, parent: u64, node: NodeId, init: &PageInit) {
+        let start = Instant::now();
+        let Some(p) = self.find(parent) else { return };
+        let Some(link) = self.docs[p].link.for_document(no) else { return };
+        let doc = oxide_js::FrameDocument {
+            document: (*init.document).clone(),
+            url: init.url.clone(),
+            principal: init.principal.clone(),
+            base: init.base.clone(),
+            scripts: !init.no_scripts,
+            viewport: init.viewport,
+        };
+        // A document scripts already filled is loaded, as far as they are concerned.
+        let Some((realm, loaded)) = self.rt.open_frame(self.docs[p].realm, node, doc) else { return };
+        let rt = &self.rt;
+        self.docs.retain(|d| rt.is_open(d.realm));
+        let doc = Doc { no, realm, place: Some((parent, node)), link, media: None, loaded, scripts: init.scripts.len(), start };
+        self.start(doc, init, || ());
+        if loaded && let Some(i) = self.find(no) {
+            self.frame_loaded(i);
+        }
+    }
+
+    /// Forwards console output and the document's requests to the browser.
+    fn service(&mut self, no: u64) {
+        let Some(i) = self.select(no) else { return };
+        let link = self.docs[i].link.clone();
+        for (level, msg) in self.rt.take_console() {
+            link.send(FromPage::Log(level, msg.chars().take(500).collect()));
+        }
+        for req in self.rt.take_requests() {
+            match req {
+                HostRequest::Media(cmd) => {
+                    // The browser only opens sinks for elements its copy of the DOM has.
+                    if matches!(cmd, oxide_media::engine::Command::AttachSource { .. } | oxide_media::engine::Command::AttachUrl { .. }) {
+                        self.publish(no);
+                    }
+                    let (caps, inbox) = (&self.caps, &self.inbox);
+                    let out = || Arc::new(MediaOut { inbox: Mailbox::new(no, inbox), link: link.clone() });
+                    self.docs[i].media.get_or_insert_with(|| Engine::new(caps.clone(), out())).command(cmd);
+                }
+                req => request(&*link, req),
+            }
+        }
+    }
+
+    /// Sends the DOM (if it changed) and the interaction state to the browser.
+    fn publish(&mut self, no: u64) {
+        let Some(i) = self.select(no) else { return };
+        let (rt, link) = (&mut self.rt, &self.docs[i].link);
+        let dom = rt.take_dirty();
+        let interaction = rt.take_interaction_dirty();
+        if dom || interaction {
+            let document = dom.then(|| Arc::new(rt.with_document(|d| d.clone())));
+            link.send(FromPage::Update { document, url: rt.url(), state: rt.element_state(), form: rt.form_state() });
+        }
+        // After the DOM: the browser only accepts frames for canvases its copy has.
+        for (node, width, height, pixels) in rt.take_canvas_frames() {
+            link.send(FromPage::Canvas { node, width, height, pixels });
+        }
     }
 }
 
@@ -313,12 +526,6 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
         HostMsg::SheetLoaded { url, ok } => rt.sheet_loaded(&url, ok),
         HostMsg::ImageLoaded { url, size } => rt.image_loaded(&url, size),
         HostMsg::Message { data, origin, source } => rt.deliver_message(&data, &origin, source.filter(known)),
-        HostMsg::FrameLoaded(node) => {
-            if known(&node) {
-                rt.fire(node, "load");
-            }
-        }
-        // Answered in `run_page`, which owns the link.
         HostMsg::Layout { revision, geometry, width, height } => rt.set_geometry(revision, geometry, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
         HostMsg::ElementScroll(node, x, y) => {
@@ -334,72 +541,52 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
         }
         HostMsg::FullscreenExited => rt.fullscreen_exited(),
         HostMsg::Motion { node, event, name, elapsed } => rt.motion_event(node, &event, &name, elapsed),
-        HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } | HostMsg::MediaData { .. } => {}
+        // `Renderer::receive` has these.
+        HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } | HostMsg::MediaData { .. } | HostMsg::FrameLoaded { .. } => {}
     }
 }
 
-/// Forwards console output and the runtime's requests to the browser.
-fn service(rt: &mut Runtime, link: &dyn Link, media: &mut Engine) {
-    for (level, msg) in rt.take_console() {
-        link.send(FromPage::Log(level, msg.chars().take(500).collect()));
-    }
-    for req in rt.take_requests() {
-        if let HostRequest::Media(cmd) = req {
-            // The browser only opens sinks for elements its copy of the DOM has.
-            if matches!(cmd, oxide_media::engine::Command::AttachSource { .. } | oxide_media::engine::Command::AttachUrl { .. }) {
-                publish(rt, link);
-            }
-            media.command(cmd);
-            continue;
+/// Forwards a request of the runtime's to the browser.
+fn request(link: &dyn Link, req: HostRequest) {
+    link.send(match req {
+        HostRequest::Navigate(url) => FromPage::Navigate { url, post: None },
+        HostRequest::Submit { url, content_type, body } => FromPage::Navigate { url, post: Some(crate::PostBody { content_type, body }) },
+        HostRequest::Fetch { id, url, method, body, headers, mode, credentials } => {
+            FromPage::Fetch { id, request: FetchRequest { url, method, body, headers, mode, credentials } }
         }
-        link.send(match req {
-            HostRequest::Navigate(url) => FromPage::Navigate { url, post: None },
-            HostRequest::Submit { url, content_type, body } => {
-                FromPage::Navigate { url, post: Some(crate::PostBody { content_type, body }) }
-            }
-            HostRequest::Fetch { id, url, method, body, headers, mode, credentials } => {
-                FromPage::Fetch { id, request: FetchRequest { url, method, body, headers, mode, credentials } }
-            }
-            HostRequest::LoadScript { node, url } => FromPage::LoadScript { node, url },
-            HostRequest::LoadModule { url } => FromPage::LoadModule { url },
-            HostRequest::LoadSheet { url } => FromPage::LoadSheet(url),
-            HostRequest::LoadImage { url } => FromPage::LoadImage(url),
-            HostRequest::Copy(text) => FromPage::Copy(text),
-            HostRequest::OpenSelect(node) => FromPage::OpenSelect(node),
-            HostRequest::Storage { key, value } => FromPage::Storage { key, value },
-            HostRequest::WsOpen { id, url, protocols } => FromPage::WsOpen { id, url, protocols },
-            HostRequest::WsSend { id, data } => FromPage::WsSend { id, data },
-            HostRequest::WsClose { id, code, reason } => FromPage::WsClose { id, code, reason },
-            HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
-            HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
-            HostRequest::ScrollElement { node, x, y, revision } => FromPage::Pointer(PointerAsk::ScrollElement { node, x, y, revision }),
-            HostRequest::WheelListeners(nodes) => FromPage::Pointer(PointerAsk::WheelListeners(nodes)),
-            HostRequest::PressTaken => FromPage::Pointer(PointerAsk::PressTaken),
-            HostRequest::Media(_) => continue,
-            HostRequest::Fullscreen(node) => FromPage::Fullscreen(node),
-        });
-    }
-}
-
-/// Sends the DOM (if it changed) and the interaction state to the browser.
-fn publish(rt: &mut Runtime, link: &dyn Link) {
-    let dom = rt.take_dirty();
-    let interaction = rt.take_interaction_dirty();
-    if dom || interaction {
-        let document = dom.then(|| Arc::new(rt.with_document(|d| d.clone())));
-        link.send(FromPage::Update { document, url: rt.url(), state: rt.element_state(), form: rt.form_state() });
-    }
-    // After the DOM: the browser only accepts frames for canvases its copy has.
-    for (node, width, height, pixels) in rt.take_canvas_frames() {
-        link.send(FromPage::Canvas { node, width, height, pixels });
-    }
+        HostRequest::LoadScript { node, url } => FromPage::LoadScript { node, url },
+        HostRequest::LoadModule { url } => FromPage::LoadModule { url },
+        HostRequest::LoadSheet { url } => FromPage::LoadSheet(url),
+        HostRequest::LoadImage { url } => FromPage::LoadImage(url),
+        HostRequest::Copy(text) => FromPage::Copy(text),
+        HostRequest::OpenSelect(node) => FromPage::OpenSelect(node),
+        HostRequest::Storage { key, value } => FromPage::Storage { key, value },
+        HostRequest::WsOpen { id, url, protocols } => FromPage::WsOpen { id, url, protocols },
+        HostRequest::WsSend { id, data } => FromPage::WsSend { id, data },
+        HostRequest::WsClose { id, code, reason } => FromPage::WsClose { id, code, reason },
+        HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
+        HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
+        HostRequest::ScrollElement { node, x, y, revision } => FromPage::Pointer(PointerAsk::ScrollElement { node, x, y, revision }),
+        HostRequest::WheelListeners(nodes) => FromPage::Pointer(PointerAsk::WheelListeners(nodes)),
+        HostRequest::PressTaken => FromPage::Pointer(PointerAsk::PressTaken),
+        // `Renderer::service` has these.
+        HostRequest::Media(_) => return,
+        HostRequest::Fullscreen(node) => FromPage::Fullscreen(node),
+    });
 }
 
 // ---------------------------------------------------------------------------------------
 // The renderer process
 
-/// A [`Link`] over the process's stdout; cookie answers arrive via the stdin reader.
+/// One document's [`Link`] over the process's stdout.
 struct StdioLink {
+    doc: u64,
+    io: Arc<Stdio>,
+}
+
+/// The process's stdout, and the answers threads wait for, which the stdin reader brings.
+/// Only one document's script runs at a time, so those need no document.
+struct Stdio {
     out: std::sync::Mutex<std::io::Stdout>,
     cookies: std::sync::Mutex<Receiver<String>>,
     modules: std::sync::Mutex<Receiver<(Url, Result<String, String>)>>,
@@ -416,8 +603,8 @@ type ScriptWaiters = std::sync::Mutex<std::collections::HashMap<u64, Sender<Resu
 
 impl Link for StdioLink {
     fn send(&self, msg: FromPage) {
-        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
-        if write_frame(&mut *out, &msg).is_err() {
+        let mut out = self.io.out.lock().unwrap_or_else(|e| e.into_inner());
+        if write_frame(&mut *out, &(self.doc, msg)).is_err() {
             // The browser is gone: nothing left to render for.
             std::process::exit(0);
         }
@@ -425,13 +612,13 @@ impl Link for StdioLink {
 
     fn get_cookie(&self, url: &Url) -> String {
         self.send(FromPage::GetCookie(url.clone()));
-        let rx = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = self.io.cookies.lock().unwrap_or_else(|e| e.into_inner());
         rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
     }
 
     fn load_module(&self, url: &Url) -> Result<String, String> {
         self.send(FromPage::LoadModuleSync(url.clone()));
-        let rx = self.modules.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = self.io.modules.lock().unwrap_or_else(|e| e.into_inner());
         // Skip late answers to earlier requests that timed out.
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -444,17 +631,17 @@ impl Link for StdioLink {
     }
 
     fn load_script(&self, url: &Url) -> Result<String, String> {
-        let id = self.next_script.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = self.io.next_script.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = channel();
-        self.scripts.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        self.io.scripts.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
         self.send(FromPage::LoadScriptSync { id, url: url.clone() });
         let r = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| Err("timed out".into()));
-        self.scripts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.io.scripts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         r
     }
 
     fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<oxide_css::sheets::SheetPart>>> {
-        let rx = self.sheets.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = self.io.sheets.lock().unwrap_or_else(|e| e.into_inner());
         self.send(FromPage::GetSheetSync(url.to_string()));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -466,6 +653,10 @@ impl Link for StdioLink {
             }
         }
     }
+
+    fn for_document(&self, doc: u64) -> Option<Arc<dyn Link>> {
+        Some(Arc::new(StdioLink { doc, io: self.io.clone() }))
+    }
 }
 
 /// Entry point of `oxide --renderer`: sandbox, read the page, run it.
@@ -473,15 +664,15 @@ pub fn main() -> i32 {
     // Confine the process before it sees any page content.
     let report = crate::sandbox::lower_current_process();
     let mut stdin = std::io::stdin().lock();
-    let init = match read_frame::<ToPage>(&mut stdin) {
-        Ok(Some(ToPage::Init(init))) => init,
+    let init = match read_frame::<(u64, ToPage)>(&mut stdin) {
+        Ok(Some((_, ToPage::Init(init)))) => init,
         _ => return 2,
     };
-    let (host_tx, host_rx) = channel::<HostMsg>();
+    let (host_tx, host_rx) = channel::<(u64, ToPage)>();
     let (cookie_tx, cookie_rx) = channel::<String>();
     let (module_tx, module_rx) = channel::<(Url, Result<String, String>)>();
     let (sheet_tx, sheet_rx) = channel::<SheetAnswer>();
-    let link = Arc::new(StdioLink {
+    let io = Arc::new(Stdio {
         out: std::sync::Mutex::new(std::io::stdout()),
         cookies: std::sync::Mutex::new(cookie_rx),
         modules: std::sync::Mutex::new(module_rx),
@@ -489,13 +680,14 @@ pub fn main() -> i32 {
         scripts: Arc::default(),
         next_script: std::sync::atomic::AtomicU64::new(1),
     });
+    let link = Arc::new(StdioLink { doc: 0, io: io.clone() });
     link.send(FromPage::Ready(report));
     drop(stdin);
     // stdin → page loop. When the browser closes the pipe, the loop ends.
     std::thread::Builder::new()
         .name("oxide-renderer-in".into())
         .spawn({
-            let scripts = link.scripts.clone();
+            let scripts = io.scripts.clone();
             move || pump_stdin(host_tx, cookie_tx, module_tx, sheet_tx, &scripts)
         })
         .expect("spawning the input thread");
@@ -510,16 +702,15 @@ pub fn main() -> i32 {
 }
 
 fn pump_stdin(
-    host: Sender<HostMsg>,
+    page: Sender<(u64, ToPage)>,
     cookies: Sender<String>,
     modules: Sender<(Url, Result<String, String>)>,
     sheets: Sender<SheetAnswer>,
     scripts: &ScriptWaiters,
 ) {
     let mut stdin = std::io::stdin().lock();
-    while let Ok(Some(msg)) = read_frame::<ToPage>(&mut stdin) {
+    while let Ok(Some((doc, msg))) = read_frame::<(u64, ToPage)>(&mut stdin) {
         let ok = match msg {
-            ToPage::Host(m) => host.send(m).is_ok(),
             ToPage::Cookie(c) => cookies.send(c).is_ok(),
             ToPage::Module(u, m) => modules.send((u, m)).is_ok(),
             ToPage::Sheet(u, parts) => sheets.send((u, parts)).is_ok(),
@@ -530,7 +721,7 @@ fn pump_stdin(
                 }
                 true
             }
-            ToPage::Init(_) => true,
+            msg => page.send((doc, msg)).is_ok(),
         };
         if !ok {
             break;

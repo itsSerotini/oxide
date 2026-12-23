@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use oxide_css::media::MediaContext;
+use oxide_html::NodeId;
 use oxide_net::{HttpsMode, NetClient};
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
@@ -14,7 +15,7 @@ use url::Url;
 
 use crate::TabId;
 use crate::devtools::{ConsoleSource, SharedLog, TabLog};
-use crate::page::{Page, PageError};
+use crate::page::{FrameLoad, Page, PageError};
 use crate::script::{HostMsg, ScriptHandle};
 use crate::watchdog::WatchdogConfig;
 
@@ -123,6 +124,9 @@ pub struct Loader {
     tasks: HashMap<TabId, AbortHandle>,
     /// One renderer (thread or process) per loaded tab.
     hosts: HashMap<TabId, ScriptHandle>,
+    /// Each frame's current load: its navigation, and the element that shows it (with the
+    /// tab or frame whose document that is in).
+    places: HashMap<TabId, (u64, (TabId, NodeId))>,
     renderer: crate::script::RendererMode,
     /// Sandbox job holding every renderer process (created on first use).
     job: Option<crate::sandbox::Job>,
@@ -160,6 +164,7 @@ impl Loader {
             wake,
             tasks: HashMap::new(),
             hosts: HashMap::new(),
+            places: HashMap::new(),
             renderer: crate::script::RendererMode::Thread,
             job: None,
             watchdog: WatchdogConfig::default(),
@@ -241,13 +246,33 @@ impl Loader {
         self.start_inner(tab, nav, url, post, None, media);
     }
 
-    /// Loads a frame: `id` is the frame's own id (see [`crate::frames`]), and its
-    /// requests and cookies are partitioned by `top`, the top-level page's URL.
-    pub fn start_frame(&mut self, id: TabId, nav: u64, url: Url, top: Url, media: MediaContext) {
-        self.start_inner(id, nav, url, None, Some(top), media);
+    /// Loads a frame: `id` is the frame's own id (see [`crate::frames`]), `place` the
+    /// parent and its `<iframe>` element. Requests and cookies are partitioned by the
+    /// top-level page's URL.
+    pub fn start_frame(&mut self, id: TabId, nav: u64, url: Url, load: FrameLoad, place: (TabId, NodeId), media: MediaContext) {
+        // The document it shows goes on until the next one arrives.
+        let host = self.hosts.remove(&id);
+        self.start_inner(id, nav, url, None, Some(load), media);
+        self.places.insert(id, (nav, place));
+        if let Some(h) = host {
+            self.hosts.insert(id, h);
+        }
     }
 
-    fn start_inner(&mut self, tab: TabId, nav: u64, url: Url, post: Option<crate::PostBody>, top: Option<Url>, media: MediaContext) {
+    /// Whether a frame's document runs in its parent's renderer.
+    pub fn is_attached(&self, id: TabId) -> bool {
+        self.hosts.get(&id).is_some_and(|h| h.is_attached())
+    }
+
+    fn start_inner(
+        &mut self,
+        tab: TabId,
+        nav: u64,
+        url: Url,
+        post: Option<crate::PostBody>,
+        frame: Option<FrameLoad>,
+        media: MediaContext,
+    ) {
         self.cancel(tab);
         // DevTools starts a fresh log with every navigation; the load task records its
         // requests (document, styles, images) into it.
@@ -269,7 +294,7 @@ impl Loader {
         });
         tracing::debug!(%url, ?tab, nav, "load start");
         let handle = self.rt.spawn(async move {
-            let result = crate::page::load_page_with(&net, url, post, top, media, progress).await.map(Arc::new);
+            let result = crate::page::load_page_with(&net, url, post, frame, media, progress).await.map(Arc::new);
             let page = result.as_ref().ok().cloned();
             let _ = tx.send(LoadEvent::Done { tab, nav, result });
             wake();
@@ -302,6 +327,7 @@ impl Loader {
         }
         // Dropping the handle ends the tab's script thread.
         self.hosts.remove(&tab);
+        self.places.remove(&tab);
         self.logs.remove(&tab);
     }
 
@@ -337,7 +363,14 @@ impl Loader {
             }
             if let LoadEvent::Done { tab, nav, result } = e {
                 self.hosts.remove(tab);
-                if let Ok(page) = result {
+                let place = self.places.get(tab).filter(|(n, _)| n == nav).map(|(_, p)| *p);
+                if let Ok(page) = result
+                    && (place.is_some() || !crate::frames::is_frame(*tab))
+                {
+                    // Documents of one origin share a renderer, so that their scripts can
+                    // use each other's objects. Any other gets one of its own.
+                    let attach = place.and_then(|(parent, node)| Some((self.hosts.get(&parent)?, node)));
+                    let attach = attach.filter(|(h, _)| h.principal().same(&page.principal));
                     let log = self.logs.get(tab).cloned();
                     let net = log.as_ref().map_or_else(|| self.net.clone(), |l| self.net.with_observer(crate::devtools::observer(l)));
                     let host = crate::script::spawn(
@@ -353,6 +386,7 @@ impl Loader {
                         self.watchdog,
                         log,
                         self.storage.clone(),
+                        attach,
                     );
                     if let Some(h) = host {
                         self.hosts.insert(*tab, h);

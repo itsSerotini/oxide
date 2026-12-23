@@ -7,6 +7,7 @@ mod display;
 mod limits;
 mod modules;
 mod platform;
+mod realms;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,6 +22,8 @@ use v8::{Global, Local, PinScope};
 use super::{Error, Loader, MAX_ITEMS, Native, Options, Result, Value};
 use limits::{HEAP_LIMIT, Limits, Stopped};
 pub(crate) use modules::Module;
+pub(crate) use realms::Setup;
+use realms::{InRealm, PAGE};
 
 /// V8 keeps the exception a native lets through itself.
 pub(crate) type Pending = ();
@@ -34,7 +37,8 @@ const STACK_MAX: usize = 8 << 20;
 
 pub(crate) struct Engine {
     isolate: ManuallyDrop<v8::OwnedIsolate>,
-    context: ManuallyDrop<Global<v8::Context>>,
+    /// The realm methods work on.
+    current: u32,
     shared: Rc<Shared>,
     tasks: Arc<platform::Queue>,
 }
@@ -47,6 +51,10 @@ struct Shared {
     rejected: RefCell<Vec<Global<v8::Promise>>>,
     /// Compiled modules by identity hash, to find the one a callback means.
     modules: RefCell<HashMap<i32, Vec<Module>>>,
+    /// The global objects in use: the page's, and its same-origin frames'.
+    realms: RefCell<HashMap<u32, Global<v8::Context>>>,
+    frames: RefCell<HashMap<realms::Key, realms::Frame>>,
+    prepared: RefCell<Rc<realms::Prepared>>,
 }
 
 fn shared(scope: &PinScope) -> Rc<Shared> {
@@ -101,29 +109,36 @@ impl Engine {
         isolate.set_promise_reject_callback(on_reject);
         isolate.set_host_import_module_dynamically_callback(modules::on_dynamic_import);
         isolate.set_host_initialize_import_meta_object_callback(modules::on_import_meta);
-        let shared = Rc::new(Shared { limits, loader: o.loader, rejected: RefCell::default(), modules: RefCell::default() });
+        let shared = Rc::new(Shared {
+            limits,
+            loader: o.loader,
+            rejected: RefCell::default(),
+            modules: RefCell::default(),
+            realms: RefCell::default(),
+            frames: RefCell::default(),
+            prepared: RefCell::default(),
+        });
         isolate.set_slot(shared.clone());
         let context = {
             v8::scope!(let scope, &mut isolate);
             let context = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, context);
-            // Browsers offer shared memory only to pages isolated from other origins,
-            // which Oxide doesn't support.
-            let name = string(scope, "SharedArrayBuffer");
-            context.global(scope).delete(scope, name.into());
+            realms::hide_shared_memory(scope);
             Global::new(scope, context)
         };
+        shared.realms.borrow_mut().insert(PAGE, context);
         // SAFETY: `Isolate::new` entered it. From here on it's entered per use.
         unsafe { isolate.exit() };
-        Self { isolate: ManuallyDrop::new(isolate), context: ManuallyDrop::new(context), shared, tasks }
+        Self { isolate: ManuallyDrop::new(isolate), current: PAGE, shared, tasks }
     }
 
-    /// Runs `f` in a handle scope with this engine's context entered.
+    /// Runs `f` in a handle scope with the selected realm's context entered.
     fn enter<R>(&mut self, f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>) -> R) -> R {
         // SAFETY: `self` outlives this call.
         let _entered = unsafe { Entered::new(&self.isolate) };
         v8::scope!(let scope, &mut **self.isolate);
-        let context = Local::new(scope, &*self.context);
+        let context = self.shared.realms.borrow().get(&self.current).cloned().expect("the selected realm exists");
+        let context = Local::new(scope, context);
         let scope = &mut v8::ContextScope::new(scope, context);
         f(scope)
     }
@@ -183,20 +198,10 @@ impl Engine {
         true
     }
 
+    /// Makes a global object of natives called `object`.
     pub fn register(&mut self, object: &str, natives: &[(&str, Native, usize)]) {
         self.enter(|scope| {
-            let obj = v8::Object::new(scope);
-            for &(name, f, len) in natives {
-                let data = v8::External::new(scope, f as *mut c_void);
-                let f = v8::Function::builder(native).data(data.into()).length(len as i32);
-                let f = f.constructor_behavior(v8::ConstructorBehavior::Throw).build(scope).expect("a new function");
-                let name = string(scope, name);
-                f.set_name(name);
-                obj.set(scope, name.into(), f.into());
-            }
-            let all = v8::Function::new(scope, all_collection).expect("a new function");
-            let name = string(scope, "allCollection");
-            obj.set(scope, name.into(), all.into());
+            let obj = register(scope, natives);
             let global = scope.get_current_context().global(scope);
             let name = string(scope, object);
             global.set(scope, name.into(), obj.into());
@@ -294,6 +299,9 @@ impl Engine {
             let r = self.attempt(|scope| {
                 let p = Local::new(scope, &p);
                 let args = [p.into(), p.result(scope)];
+                // The window it belongs to hears of it.
+                let context = p.get_creation_context(scope).unwrap_or_else(|| scope.get_current_context());
+                let scope = &mut v8::ContextScope::new(scope, context);
                 let this = v8::undefined(scope).into();
                 match global_function(scope, handler) {
                     Some(f) => f.call(scope, this, &args).map(|_| ()),
@@ -312,12 +320,14 @@ impl Drop for Engine {
         self.tasks.close();
         self.shared.rejected.borrow_mut().clear();
         self.shared.modules.borrow_mut().clear();
+        self.shared.frames.borrow_mut().clear();
+        self.shared.realms.borrow_mut().clear();
+        self.shared.prepared.take();
         let address = isolate_address(&self.isolate);
         // SAFETY: the fields aren't used again. An `OwnedIsolate` has to be the current
         // one when it's dropped, which also exits it. `limits`, which its callback uses,
         // is dropped after this.
         unsafe {
-            ManuallyDrop::drop(&mut self.context);
             self.isolate.enter();
             ManuallyDrop::drop(&mut self.isolate);
         }
@@ -390,6 +400,22 @@ fn string<'s>(scope: &PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
     v8::String::new(scope, s).unwrap_or_else(|| v8::String::empty(scope))
 }
 
+fn register<'s>(scope: &mut PinScope<'s, '_>, natives: &[(&str, Native, usize)]) -> Local<'s, v8::Object> {
+    let obj = v8::Object::new(scope);
+    for &(name, f, len) in natives {
+        let data = v8::External::new(scope, f as *mut c_void);
+        let f = v8::Function::builder(native).data(data.into()).length(len as i32);
+        let f = f.constructor_behavior(v8::ConstructorBehavior::Throw).build(scope).expect("a new function");
+        let name = string(scope, name);
+        f.set_name(name);
+        obj.set(scope, name.into(), f.into());
+    }
+    let all = v8::Function::new(scope, all_collection).expect("a new function");
+    let name = string(scope, "allCollection");
+    obj.set(scope, name.into(), all.into());
+    obj
+}
+
 fn global_function<'s>(scope: &mut PinScope<'s, '_>, name: &str) -> Option<Local<'s, v8::Function>> {
     let name = string(scope, name);
     let f = scope.get_current_context().global(scope).get(scope, name.into())?;
@@ -442,6 +468,7 @@ fn from_js<'s>(scope: &mut PinScope<'s, '_>, v: Local<'s, v8::Value>) -> Value {
 /// Every native function: `data` holds the Rust one.
 fn native<'s>(scope: &mut PinScope<'s, '_>, args: v8::FunctionCallbackArguments<'s>, mut rv: v8::ReturnValue) {
     let f = Local::<v8::External>::try_from(args.data()).expect("set by register").value();
+    let _realm = InRealm::of(scope.get_current_context());
     // SAFETY: `register` stored a `Native` there.
     let f = unsafe { std::mem::transmute::<*mut c_void, Native>(f) };
     let thrown = match f(&mut Call { scope, args: &args }) {

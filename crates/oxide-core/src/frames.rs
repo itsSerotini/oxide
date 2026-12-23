@@ -1,8 +1,7 @@
 //! Iframes: nested browsing contexts.
 //!
 //! Each `<iframe>` gets its own [`Frame`]: a document loaded and run like a tab's, with
-//! its own renderer (so a cross-origin frame runs in its own sandboxed process) and its
-//! own id from a range tabs never use ([`is_frame`]). The loader, the layout cache and
+//! its own broker and its own id from a range tabs never use ([`is_frame`]). The loader, the layout cache and
 //! the UI's scroll state are keyed by that id, so a frame reuses the tab machinery;
 //! only [`FrameTree`] knows where each frame sits.
 //!
@@ -10,6 +9,9 @@
 //!   navigation, and the `<iframe>` element. [`FrameTree::sync`] runs whenever a parent
 //!   page arrives or changes: new iframes start loading, iframes whose `src` changed
 //!   navigate, and frames whose element is gone are closed with their descendants.
+//! - **Processes:** a frame of its parent's origin runs in the parent's renderer, where
+//!   their scripts reach each other. Every other frame has its own (sandboxed) process.
+//!   The loader decides, from the document that arrived ([`crate::loader::Loader::drain`]).
 //! - **Partitioning:** a frame's requests and cookies are partitioned by the tab's
 //!   site (`Page::top`), never by the frame's own.
 //! - **Navigation:** a frame that navigates (a link, `location`) loads in place.
@@ -27,6 +29,7 @@ use url::Url;
 
 use crate::TabId;
 use crate::loader::{LoadEvent, Loader};
+use crate::origin::Sandbox;
 use crate::page::{Page, PageError};
 use crate::script::HostMsg;
 
@@ -62,8 +65,9 @@ pub struct Frame {
     pub node: NodeId,
     /// The tab at the top of the tree.
     pub root: TabId,
-    /// What the element asks for (`src` resolved, or a `srcdoc` document).
-    src: Url,
+    /// What the element asks for.
+    src: Source,
+    sandbox: Sandbox,
     pub nav: u64,
     pub load: FrameLoad,
     depth: u8,
@@ -88,23 +92,26 @@ pub struct FrameTree {
     next_nav: u64,
 }
 
-/// What an `<iframe>` element asks to show, or `None` for nothing (`javascript:`, …).
-pub fn iframe_source(doc: &Document, node: NodeId, base: &Url) -> Option<Url> {
+/// What an `<iframe>` element asks to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// `src` resolved; `about:srcdoc` or `about:blank` without one.
+    pub url: Url,
+    /// The `srcdoc` attribute.
+    pub html: Option<String>,
+}
+
+/// What an `<iframe>` element asks to show. A `src` nothing can be loaded from
+/// (`javascript:`, …) leaves the blank document it starts with.
+pub fn iframe_source(doc: &Document, node: NodeId, base: &Url) -> Option<Source> {
+    let about = |page: &str| Url::parse(page).expect("a valid URL");
     let e = doc.element(node)?;
     if let Some(html) = e.attr("srcdoc") {
-        // A srcdoc document is inline HTML. It's loaded as a `data:` URL, so it gets an
-        // opaque origin rather than its parent's (a known simplification).
-        let enc: String =
-            html.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-        return Url::parse(&format!("data:text/html;charset=utf-8,{enc}")).ok();
+        return Some(Source { url: about("about:srcdoc"), html: Some(html.to_string()) });
     }
-    let src = e.attr("src").map(str::trim).unwrap_or("");
-    let url = if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
-        Url::parse("data:text/html,").ok()?
-    } else {
-        base.join(src).ok()?
-    };
-    matches!(url.scheme(), "http" | "https" | "data").then_some(url)
+    let src = e.attr("src").map(str::trim).filter(|s| !s.is_empty());
+    let url = src.and_then(|s| base.join(s).ok()).filter(|u| matches!(u.scheme(), "http" | "https" | "data"));
+    Some(Source { url: url.unwrap_or_else(|| about("about:blank")), html: None })
 }
 
 impl FrameTree {
@@ -134,7 +141,7 @@ impl FrameTree {
     /// navigates ones whose source changed and closes ones that are gone.
     pub fn sync(&mut self, parent: TabId, parent_nav: u64, page: &Page, loader: &mut Loader) {
         let depth = self.depth_of(parent) + 1;
-        let mut wanted: Vec<(NodeId, Url)> = Vec::new();
+        let mut wanted: Vec<(NodeId, Source)> = Vec::new();
         if depth <= MAX_DEPTH {
             let doc = &page.document;
             for n in doc.descendants(Document::ROOT) {
@@ -142,9 +149,9 @@ impl FrameTree {
                     break;
                 }
                 if doc.element(n).is_some_and(|e| &*e.name == "iframe")
-                    && let Some(url) = iframe_source(doc, n, &page.base)
+                    && let Some(source) = iframe_source(doc, n, &page.base)
                 {
-                    wanted.push((n, url));
+                    wanted.push((n, source));
                 }
             }
         }
@@ -160,6 +167,13 @@ impl FrameTree {
         }
         let media = MediaContext { width: 300.0, height: 150.0, ..page.media };
         let root = self.root_of(parent);
+        let outer = self.frames.get(&parent).map(|f| f.sandbox).unwrap_or_default();
+        let load = |node: NodeId, source: &Source| crate::page::FrameLoad {
+            top: page.top.clone(),
+            creator: (page.principal.clone(), page.base.clone()),
+            sandbox: Sandbox::parse(page.document.element(node).and_then(|e| e.attr("sandbox"))).within(outer),
+            html: source.html.clone(),
+        };
         for (node, src) in wanted {
             match self.by_element.get(&(parent, parent_nav, node)).copied() {
                 Some(id) => {
@@ -169,7 +183,9 @@ impl FrameTree {
                         self.next_nav += 1;
                         f.nav = self.next_nav;
                         f.load = FrameLoad::Loading;
-                        loader.start_frame(id, f.nav, src, page.top.clone(), media);
+                        let load = load(node, &src);
+                        f.sandbox = load.sandbox;
+                        loader.start_frame(id, f.nav, src.url, load, (parent, node), media);
                     }
                 }
                 None => {
@@ -177,9 +193,12 @@ impl FrameTree {
                     self.next_nav += 1;
                     let id = TabId(FRAME_ID_BASE + self.next_id);
                     let nav = self.next_nav;
-                    tracing::debug!(frame = id.0, %src, "frame load");
-                    loader.start_frame(id, nav, src.clone(), page.top.clone(), media);
-                    self.frames.insert(id, Frame { id, parent, parent_nav, node, root, src, nav, load: FrameLoad::Loading, depth });
+                    tracing::debug!(frame = id.0, src = %src.url, "frame load");
+                    let load = load(node, &src);
+                    let sandbox = load.sandbox;
+                    loader.start_frame(id, nav, src.url.clone(), load, (parent, node), media);
+                    self.frames
+                        .insert(id, Frame { id, parent, parent_nav, node, root, src, sandbox, nav, load: FrameLoad::Loading, depth });
                     self.by_element.insert((parent, parent_nav, node), id);
                 }
             }
@@ -208,16 +227,23 @@ impl FrameTree {
 
     /// Loads `url` in a frame (a link or script in it navigated).
     pub fn navigate(&mut self, id: TabId, url: Url, loader: &mut Loader) {
-        let top = self.frames.get(&id).and_then(|f| f.page().map(|p| p.top.clone()));
         let Some(f) = self.frames.get_mut(&id) else { return };
-        if !matches!(url.scheme(), "http" | "https" | "data") {
+        // Only a document navigates its frame, so there is one.
+        let Some(page) = f.page().cloned() else { return };
+        let html = f.src.html.clone().filter(|_| url.as_str() == "about:srcdoc");
+        if !matches!(url.scheme(), "http" | "https" | "data") && url.as_str() != "about:blank" && html.is_none() {
             return;
         }
         self.next_nav += 1;
         f.nav = self.next_nav;
         f.load = FrameLoad::Loading;
-        let top = top.unwrap_or_else(|| url.clone());
-        loader.start_frame(id, f.nav, url, top, MediaContext { width: 300.0, height: 150.0, ..Default::default() });
+        let load = crate::page::FrameLoad {
+            top: page.top.clone(),
+            creator: (page.principal.clone(), page.base.clone()),
+            sandbox: f.sandbox,
+            html,
+        };
+        loader.start_frame(id, f.nav, url, load, (f.parent, f.node), MediaContext { width: 300.0, height: 150.0, ..Default::default() });
     }
 
     /// Applies a loader event if it's about a frame. Events for tabs (and frame scroll
@@ -254,7 +280,7 @@ impl FrameTree {
                 match result {
                     Ok(page) => {
                         f.load = FrameLoad::Loaded(page.clone());
-                        loader.send(parent, HostMsg::FrameLoaded(node));
+                        loader.send(parent, HostMsg::FrameLoaded { node, remote: !loader.is_attached(tab) });
                         self.sync(tab, nav, &page, loader);
                     }
                     Err(e) => f.load = FrameLoad::Failed(e),
@@ -360,11 +386,11 @@ impl FrameTree {
             MessageTarget::Child(node) => (self.by_element.get(&(sender, nav, node)).copied()?, None),
         };
         let (_, dest_page) = page(dest)?;
-        let origin = sender_page.url.origin().ascii_serialization();
+        let origin = sender_page.principal.to_string();
         let allowed = match target_origin {
             "*" => true,
-            "/" => sender_page.url.origin() == dest_page.url.origin(),
-            o => Url::parse(o).is_ok_and(|u| u.origin() == dest_page.url.origin()),
+            "/" => sender_page.principal.same(&dest_page.principal),
+            o => Url::parse(o).is_ok_and(|u| dest_page.principal.has(&u)),
         };
         allowed.then_some((dest, HostMsg::Message { data, origin, source }))
     }
@@ -382,12 +408,12 @@ mod tests {
         let base = Url::parse("https://example.test/dir/page.html").unwrap();
         let src = |id: &str| {
             let n = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap();
-            iframe_source(&doc, n, &base).map(|u| u.to_string())
+            iframe_source(&doc, n, &base).map(|s| (s.url.to_string(), s.html)).unwrap()
         };
-        assert_eq!(src("a").as_deref(), Some("https://example.test/dir/b.html"));
-        assert_eq!(src("b").as_deref(), Some("data:text/html,"), "no src: about:blank");
-        assert_eq!(src("c").as_deref(), Some("data:text/html;charset=utf-8,%3Cp%3Ex"));
-        assert_eq!(src("d"), None, "javascript: URLs load nothing");
+        assert_eq!(src("a"), ("https://example.test/dir/b.html".into(), None));
+        assert_eq!(src("b"), ("about:blank".into(), None));
+        assert_eq!(src("c"), ("about:srcdoc".into(), Some("<p>x".into())));
+        assert_eq!(src("d"), ("about:blank".into(), None), "javascript: URLs load nothing");
         assert!(is_frame(TabId(FRAME_ID_BASE + 1)) && !is_frame(TabId(7)));
     }
 }

@@ -1212,6 +1212,35 @@ A `1fr` track was never smaller than its content. Items that scroll or have a `m
 
 ---
 
+## 6k. Phase 14: using websites
+
+### Same-origin frames: the design
+
+**The rule.** Scripts reach a frame's document exactly when both documents have the same origin. Any other pair can only exchange `postMessage`. Origins are kept apart by *processes*, not by checks in JavaScript: a document only ever enters a renderer whose documents all have its origin, so there is nothing of another origin there to reach.
+
+**Whose a document is** (`oxide-core/src/origin.rs`). The browser gives every page a `Principal` from what it loaded, never from what a renderer says:
+- `http(s)` documents: the origin of the final URL. `data:` documents: a new opaque origin.
+- `about:blank` and `about:srcdoc`: the origin (and base URL) of the document that asked for them.
+- Under `<iframe sandbox>` without `allow-same-origin`: a new opaque origin, whatever the URL. Without `allow-scripts`: no scripts, inline handlers or `document.write`. Nested frames inherit both.
+
+Cookies, storage partitions, CORS, `postMessage` origins and process sharing all use `page.principal`. **Never use `page.url.origin()` for a security decision:** a sandboxed page's URL looks like its site's.
+
+**Where a document runs.** The loader decides when the document has arrived (`Loader::drain`): with its parent's principal it is *attached* to the parent's renderer (`ToPage::Open`), otherwise it gets a process of its own. `script::spawn` refuses to attach a different principal, whatever the caller asks. A frame that navigates keeps its document until the next one arrives, then may move either way.
+
+**Messages.** Every message to or from a renderer carries a document number. `Documents` (`script.rs`) maps numbers to brokers per renderer process, so a compromised renderer can only speak for documents of its own origin; other numbers are dropped. Each document has its own broker (cookies, fetches, storage, restyling); only the page's own broker runs the hang watchdog.
+
+**Inside the renderer** (`oxide-js`, `engine/v8/realms.rs`). One isolate, one V8 context (*realm*) per document, each with its own `natives::State`. A native call switches to the state of the realm it was made from, so `parent.document.title = 'x'` changes the parent's document. The contexts share a security token; that is safe because of the rule above.
+- `contentWindow` keeps its identity over navigations: the next document's context reuses the global proxy.
+- An iframe has its `about:blank` document as soon as a script asks. If the browser then opens `about:blank` or nothing else there, that document is adopted with what scripts put in it.
+- Moving a node to another document (`appendChild`, `adoptNode`) moves the subtree between the arenas; its wrappers, listeners and expandos follow.
+- When a frame shows another origin, its old window object turns into a remote one: `document` and `location` throw `SecurityError`, `postMessage` goes through the browser.
+
+`document.open/write/writeln/close` work (`oxide-js/src/write.rs`), as frames are often filled that way.
+
+**Tests.** `oxide-js/src/frame_tests.rs` (inside one renderer), `oxide-core/tests/script_host.rs` (`same_origin_frames_…`, `other_origins_and_sandboxed_frames_stay_closed`, `a_frame_may_change_origin_and_come_back`), `oxide/tests/renderer_process.rs` (`only_frames_of_the_same_origin_share_the_process`), and the unit tests of `origin.rs` and `script.rs`.
+
+**Limits.** In A → B → A, the inner A can't reach the outer one (it runs apart). No `document.domain`, named windows (`frames.name`, `target=name`) or `window.open`. Setting a remote window's `location` isn't possible. At most 64 frame documents in a renderer. Properties set on the initial blank window are lost when a same-origin document replaces it. A moved node takes the prototypes of its new document, where Chrome keeps the old.
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)

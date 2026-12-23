@@ -86,6 +86,11 @@ impl Modules {
         self.inner.borrow_mut().fetcher = Some(f);
     }
 
+    /// Fetches the way another document's modules do.
+    pub fn share_fetcher(&self, other: &Modules) {
+        self.inner.borrow_mut().fetcher = other.inner.borrow().fetcher.clone();
+    }
+
     /// Parser-inserted roots that haven't run yet (`DOMContentLoaded` waits for them).
     pub fn ordered_pending(&self) -> bool {
         self.inner.borrow().roots.iter().any(|r| r.ordered)
@@ -120,7 +125,7 @@ impl Modules {
 
     /// Adds an inline root. Its `import.meta.url` and base URL are the document's.
     pub fn add_inline(&self, node: Option<NodeId>, source: &str, ordered: bool, engine: &mut Engine) {
-        let base = natives::with(|st| st.url.to_string());
+        let base = natives::with(|st| st.base().to_string());
         let (module, state) = match engine.compile_module(source, &base) {
             Ok(m) => (Some(m), RootState::Loading),
             Err(e) => (None, RootState::Failed(format!("{e} (inline module)"))),
@@ -274,9 +279,18 @@ impl Modules {
     }
 }
 
+/// The engine's loader: the modules of the document that asks.
+pub(crate) struct Current;
+
+impl Loader for Current {
+    fn import(&self, cx: &mut Cx, from: &str, spec: &str) -> Result<Module, String> {
+        natives::with(|st| st.modules.clone()).import(cx, from, spec)
+    }
+}
+
 impl Loader for Modules {
     fn import(&self, cx: &mut Cx, from: &str, spec: &str) -> Result<Module, String> {
-        let base = Url::parse(from).unwrap_or_else(|_| natives::with(|st| st.url.clone()));
+        let base = Url::parse(from).unwrap_or_else(|_| natives::with(|st| st.base()));
         let url = self.resolve(spec, &base, cx)?;
         if !matches!(url.scheme(), "http" | "https" | "data") {
             return Err(format!("Unsupported module URL scheme: {url}"));
@@ -315,6 +329,7 @@ impl Loader for Modules {
 /// targets resolved against the document URL. Malformed maps are skipped.
 fn read_import_map(cx: &mut Cx) -> Vec<(String, String)> {
     let (texts, base) = natives::with(|st| {
+        let base = st.base();
         let doc = &st.doc;
         let texts: Vec<String> = doc
             .descendants(Document::ROOT)
@@ -324,7 +339,7 @@ fn read_import_map(cx: &mut Cx) -> Vec<(String, String)> {
             })
             .map(|n| doc.text_content(n))
             .collect();
-        (texts, st.url.clone())
+        (texts, base)
     });
     let mut out = Vec::new();
     for text in texts {

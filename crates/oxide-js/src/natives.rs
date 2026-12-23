@@ -4,8 +4,9 @@
 //! the Rust/JS boundary small. The DOM itself lives in a thread-local [`State`]: one
 //! runtime per thread, matching one script thread per tab.
 
-use std::cell::RefCell;
-use std::collections::BinaryHeap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BinaryHeap};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use oxide_css::ElementState;
@@ -15,7 +16,7 @@ use oxide_css::selector::{Selector, parse_list};
 use oxide_html::{Document, FormState, NodeData, NodeId};
 use url::Url;
 
-use crate::engine::{Call, Engine, Error, Native, Result, Value};
+use crate::engine::{Call, Error, Native, Result, Value};
 
 /// Something the runtime needs its host to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -230,21 +231,164 @@ pub(crate) struct State {
     /// Routes messages to and from this page's dedicated workers (none until the host
     /// provides a [`crate::worker::WorkerHost`]: tests without one get no `Worker`s).
     pub workers: Option<std::sync::Arc<crate::worker::Hub>>,
+    /// Loads the scripts of workers, and those `document.write` writes.
+    pub script_host: Option<std::sync::Arc<dyn crate::worker::WorkerHost>>,
+    /// The document's modules.
+    pub modules: Rc<crate::modules::Modules>,
+    /// The URL that names the document's origin (`None`: an opaque one). `about:` pages
+    /// have their creator's.
+    pub principal: Option<Url>,
+    /// Sandboxed without `allow-scripts`: no script of the document runs.
+    pub no_scripts: bool,
+    /// The initial document of a frame the browser hasn't heard of yet: the element it's
+    /// for, and that element's realm.
+    pub initial: Option<(u32, NodeId)>,
+    /// The frame is gone, or shows something else: nothing here runs any more.
+    pub closed: bool,
+    /// What `document.write` has written since the parser last finished.
+    pub stream: Option<crate::write::Stream>,
 }
 
+// The documents of the thread's page: its own, and those of same-origin frames in it
+// (their realms, see `engine/v8/realms.rs`). The current one is apart, where every native
+// finds it without a lookup.
 thread_local! {
-    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static STATE: RefCell<Option<Box<State>>> = const { RefCell::new(None) };
+    static OTHERS: RefCell<BTreeMap<u32, Box<State>>> = const { RefCell::new(BTreeMap::new()) };
+    static CURRENT: Cell<u32> = const { Cell::new(0) };
+    /// The last realm's number.
+    static LAST: Cell<u32> = const { Cell::new(0) };
+    /// Realms nothing refers to any more: their documents can go.
+    static GONE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether the page has, or had, documents besides its own.
+pub(crate) fn many_realms() -> bool {
+    LAST.get() != 0
+}
+
+/// Makes `realm`'s document the current one. Answers which was.
+pub(crate) fn switch(realm: u32) -> u32 {
+    let was = CURRENT.get();
+    if realm != was
+        && let Some(next) = OTHERS.with_borrow_mut(|o| o.remove(&realm))
+    {
+        CURRENT.set(realm);
+        if let Some(s) = STATE.replace(Some(next)) {
+            OTHERS.with_borrow_mut(|o| o.insert(was, s));
+        }
+    }
+    was
+}
+
+/// The engine collected `realm`.
+pub(crate) fn realm_gone(realm: u32) {
+    // Threads that end drop their engine after this.
+    let _ = GONE.try_with(|g| g.borrow_mut().push(realm));
+}
+
+/// The realms whose document `f` picks, in the order they were made.
+pub(crate) fn realms_where(f: impl Fn(&State) -> bool) -> Vec<u32> {
+    let mut out: Vec<u32> = OTHERS.with_borrow(|o| o.iter().filter(|(_, s)| !s.closed && f(s)).map(|(id, _)| *id).collect());
+    if with(|s| !s.closed && f(s)) {
+        out.push(CURRENT.get());
+        out.sort_unstable();
+    }
+    out
+}
+
+/// When the first timer of any document is due.
+pub(crate) fn next_deadline() -> Option<Instant> {
+    let others = OTHERS.with_borrow(|o| o.values().filter_map(|s| s.next_deadline()).min());
+    with(|s| s.next_deadline()).into_iter().chain(others).min()
+}
+
+/// Installs a frame's document as a new realm, with what a same-origin frame shares with
+/// the page around it.
+pub(crate) fn install_frame(doc: Document, url: Url, viewport: (f32, f32), initial: Option<(u32, NodeId)>) -> u32 {
+    let gone = GONE.with_borrow_mut(std::mem::take);
+    OTHERS.with_borrow_mut(|o| gone.iter().for_each(|r| drop(o.remove(r))));
+    let mut s = State::new(doc, url, viewport);
+    s.initial = initial;
+    with(|p| {
+        s.cookies = p.cookies.clone();
+        s.media_caps = p.media_caps.clone();
+        s.script_host = p.script_host.clone();
+        s.local_storage = p.local_storage.clone();
+        s.loaded_from = p.base();
+        s.principal = p.principal.clone();
+        s.modules.share_fetcher(&p.modules);
+    });
+    let realm = LAST.get() + 1;
+    LAST.set(realm);
+    OTHERS.with_borrow_mut(|o| o.insert(realm, Box::new(s)));
+    realm
+}
+
+/// The initial `about:blank` document of `realm`'s `<iframe>` element `node`.
+pub(crate) fn install_blank(realm: u32, node: u32) -> Option<u32> {
+    /// The browser allows fewer; scripts can make elements it hasn't seen.
+    const MAX: usize = 64;
+    let node = NodeId(node);
+    let was = switch(realm);
+    let ok = with(|st| !st.closed && valid(&st.doc, node) && st.doc.is_connected(node));
+    let ok = ok && OTHERS.with_borrow(|o| o.values().filter(|s| !s.closed).count()) < MAX;
+    // As `oxide_core::origin::Sandbox` reads it. Without `allow-same-origin` the document
+    // has an origin of its own, which scripts here can't use.
+    let sandbox = if ok { with(|st| st.doc.element(node).and_then(|e| e.attr("sandbox")).map(str::to_ascii_lowercase)) } else { None };
+    let allows = |k: &str| sandbox.as_deref().is_none_or(|v| v.split_ascii_whitespace().any(|t| t == k));
+    let ok = ok && allows("allow-same-origin");
+    let new = ok.then(|| {
+        let url = Url::parse("about:blank").expect("a valid URL");
+        let new = install_frame(oxide_html::parse(""), url, (300.0, 150.0), Some((realm, node)));
+        if !allows("allow-scripts") {
+            let was = switch(new);
+            with(|st| st.no_scripts = true);
+            switch(was);
+        }
+        new
+    });
+    switch(was);
+    new
+}
+
+/// Ends what a realm's document has going.
+pub(crate) fn close(realm: u32) {
+    let was = switch(realm);
+    if CURRENT.get() == realm {
+        with(|s| {
+            if let Some(hub) = s.workers.take() {
+                hub.shutdown();
+            }
+            s.closed = true;
+            s.timers.clear();
+            s.requests.clear();
+            s.inserted_scripts.clear();
+            s.mutations.clear();
+            s.observing = false;
+            s.console.clear();
+        });
+    }
+    switch(was);
 }
 
 pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
-    STATE.with_borrow_mut(|s| {
-        *s = Some(State {
+    LAST.set(0);
+    CURRENT.set(0);
+    GONE.take();
+    STATE.replace(Some(Box::new(State::new(doc, url, viewport))));
+}
+
+impl State {
+    fn new(doc: Document, url: Url, viewport: (f32, f32)) -> Self {
+        State {
             doc,
             viewport,
             dirty: false,
             generation: 0,
             sheet_generation: 0,
             loaded_from: url.clone(),
+            principal: url.origin().is_tuple().then(|| url.clone()),
             url,
             styles: Default::default(),
             requests: Vec::new(),
@@ -276,18 +420,20 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             scroll_epoch: 0,
             media_caps: oxide_media::Caps::default(),
             workers: None,
-        })
-    });
+            script_host: None,
+            modules: Rc::default(),
+            no_scripts: false,
+            initial: None,
+            closed: false,
+            stream: None,
+        }
+    }
 }
 
 pub(crate) fn uninstall() {
     // Workers die with their page.
-    STATE.with_borrow(|s| {
-        if let Some(hub) = s.as_ref().and_then(|s| s.workers.as_ref()) {
-            hub.shutdown();
-        }
-    });
-    STATE.with_borrow_mut(|s| *s = None);
+    let all = OTHERS.take().into_values().chain(STATE.take());
+    all.filter_map(|s| s.workers.clone()).for_each(|hub| hub.shutdown());
 }
 
 pub(crate) fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -295,6 +441,16 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 impl State {
+    /// Whether the document has the origin of `url`.
+    pub fn same_origin(&self, url: &Url) -> bool {
+        self.principal.as_ref().is_some_and(|p| p.origin() == url.origin())
+    }
+
+    /// The URL whose cookies the document sees: its own, or for `about:` pages its creator's.
+    fn cookie_url<'a>(&'a self, principal: &'a Url) -> &'a Url {
+        if self.url.scheme() == "about" { principal } else { &self.url }
+    }
+
     pub fn next_deadline(&self) -> Option<Instant> {
         self.timers.peek().map(|t| t.due)
     }
@@ -706,7 +862,7 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool) {
             .collect();
         st.started_scripts.extend(parsed);
     }
-    if !st.doc.is_connected(root) {
+    if !st.doc.is_connected(root) || st.no_scripts || st.closed {
         return;
     }
     let candidates: Vec<NodeId> = std::iter::once(root).chain(st.doc.descendants(root)).collect();
@@ -741,6 +897,48 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool) {
             }
             (false, None) => {}
         }
+    }
+}
+
+impl State {
+    /// `root` came from [`crate::write`]: what any insertion brings about, except running
+    /// its classic scripts, which is up to the writer.
+    pub fn added_by_parser(&mut self, root: NodeId) {
+        track_connection(self, root, false);
+        if let Some(p) = self.doc.node(root).parent {
+            self.sheet_node_changed(p);
+            self.mark_grown(p);
+            let (prev, next) = (self.doc.node(root).prev_sibling, self.doc.node(root).next_sibling);
+            record_children(self, p, vec![root], Vec::new(), prev, next);
+        }
+    }
+
+    /// What `runWritten` is to run: a classic script's text, or its URL. Modules run in
+    /// their own time.
+    pub fn start_written(&mut self, n: NodeId) -> Option<(String, Option<Url>)> {
+        let e = self.doc.element(n)?;
+        let ty = e.attr("type").map(|t| t.trim().to_ascii_lowercase());
+        if ty.as_deref() == Some("module") {
+            queue_scripts(self, n, false);
+            return None;
+        }
+        if self.no_scripts || !crate::is_classic_script(ty.as_deref()) || e.attr("nomodule").is_some() {
+            return None;
+        }
+        let src = e.attr("src").map(|s| s.trim().to_string());
+        let url = match src {
+            Some(s) => Some(self.base().join(&s).ok()?),
+            None => None,
+        };
+        self.started_scripts.insert(n).then(|| (self.doc.text_content(n), url))
+    }
+
+    /// Takes everything out of the document.
+    pub fn empty_document(&mut self) {
+        replace_children(self, Document::ROOT, |st| st.doc.clear_children(Document::ROOT));
+        self.set_focus(None, false);
+        self.sheet_generation += 1;
+        self.touch();
     }
 }
 
@@ -985,8 +1183,8 @@ fn set_url(c: &mut Call) -> Result<Value> {
     let u = c.str(0)?;
     with(|st| {
         if let Ok(abs) = st.url.join(&u) {
-            // Same-origin only, as in browsers.
-            if abs.origin() == st.url.origin() {
+            // Same-origin only, as in browsers; `about:` pages keep their URL.
+            if abs.origin() == st.url.origin() && st.url.origin().is_tuple() {
                 st.url = abs;
             }
         }
@@ -1161,6 +1359,9 @@ fn set_timer(c: &mut Call) -> Result<Value> {
         // Intervals below 4 ms are clamped, as browsers do, so loops can't spin.
         let d = Duration::from_secs_f64(ms / 1000.0);
         let interval = repeat.then(|| d.max(Duration::from_millis(4)));
+        if st.closed {
+            return id;
+        }
         st.timers.push(Timer { due: Instant::now() + d, id, interval });
         id
     });
@@ -1192,8 +1393,8 @@ fn worker_start(c: &mut Call) -> Result<Value> {
     let navigator = c.str(4)?;
     let (Some(hub), Ok(url)) = (hub(), Url::parse(&href)) else { return Ok(Value::from(false)) };
     // Workers run the page's own scripts: same origin, or a blob the page made.
-    let page_origin = with(|st| st.url.origin());
-    let allowed = url.origin() == page_origin || (url.scheme() == "blob" && source.is_some());
+    let same_origin = with(|st| st.same_origin(&url));
+    let allowed = same_origin || (url.scheme() == "blob" && source.is_some());
     if !allowed {
         return Ok(Value::from(false));
     }
@@ -1283,7 +1484,7 @@ fn fetch(c: &mut Call) -> Result<Value> {
     let id = with(|st| {
         let id = st.next_fetch;
         st.next_fetch += 1;
-        let url = st.url.join(&url).map(|u| u.to_string()).unwrap_or(url);
+        let url = st.base().join(&url).map(|u| u.to_string()).unwrap_or(url);
         st.requests.push(HostRequest::Fetch {
             id,
             url,
@@ -1314,15 +1515,15 @@ fn submit(c: &mut Call) -> Result<Value> {
 
 /// `document.cookie` (getter): asks the host, which owns the cookie jar.
 fn get_cookie(_: &mut Call) -> Result<Value> {
-    Ok(s(&with(|st| st.cookies.as_ref().map(|c| c.get(&st.url)).unwrap_or_default())))
+    Ok(s(&with(|st| st.cookies.as_ref().zip(st.principal.as_ref()).map(|(c, u)| c.get(st.cookie_url(u))).unwrap_or_default())))
 }
 
 /// `document.cookie = "name=value; …"`.
 fn set_cookie(c: &mut Call) -> Result<Value> {
     let v = c.str(0)?;
     with(|st| {
-        if let Some(c) = &st.cookies {
-            c.set(&st.url, &v);
+        if let (Some(c), Some(u)) = (&st.cookies, &st.principal) {
+            c.set(st.cookie_url(u), &v);
         }
     });
     Ok(Value::Undefined)
@@ -1480,7 +1681,61 @@ fn cv_png(c: &mut Call) -> Result<Value> {
 }
 
 /// Registers every primitive on a global `__oxide` object.
-pub(crate) fn register(engine: &mut Engine) {
+/// `origin()`: the document's origin as text (`null`: an opaque one).
+fn origin(_: &mut Call) -> Result<Value> {
+    Ok(s(&with(|st| st.principal.as_ref().map_or("null".into(), |p| p.origin().ascii_serialization()))))
+}
+
+/// `sameOrigin(url)`: whether the document has the origin of `url`.
+fn same_origin(c: &mut Call) -> Result<Value> {
+    let u = c.str(0)?;
+    Ok(Value::from(with(|st| Url::parse(&u).is_ok_and(|u| st.same_origin(&u)))))
+}
+
+/// `noScripts()`: whether the document's sandbox runs none.
+fn no_scripts(_: &mut Call) -> Result<Value> {
+    Ok(Value::from(with(|st| st.no_scripts || st.closed)))
+}
+
+/// `isClosed()`: whether this is the document of a frame that is gone.
+fn is_closed(_: &mut Call) -> Result<Value> {
+    Ok(Value::from(with(|st| st.closed)))
+}
+
+/// `isInitial()`: whether this is the `about:blank` a frame starts with.
+fn is_initial(_: &mut Call) -> Result<Value> {
+    Ok(Value::from(with(|st| st.initial.is_some())))
+}
+
+/// `takeNode(realm, node)`: copies a detached subtree of another realm's document into
+/// this one. Answers each node's old and new number, in tree order.
+fn take_node(c: &mut Call) -> Result<Value> {
+    let (Some(realm), Some(node)) = (c.num(0), id_arg(c, 1)) else { return Ok(Value::Null) };
+    let pairs = OTHERS.with_borrow(|o| {
+        let from = &o.get(&(realm as u32))?.doc;
+        if !valid(from, node) {
+            return None;
+        }
+        with(|st| {
+            let new = st.doc.import(from, node);
+            let old = std::iter::once(node).chain(from.descendants(node));
+            let new: Vec<NodeId> = std::iter::once(new).chain(st.doc.descendants(new)).collect();
+            // Scripts that ran don't run again.
+            let was = &o.get(&(realm as u32))?.started_scripts;
+            let pairs: Vec<(NodeId, NodeId)> = old.zip(new).collect();
+            st.started_scripts.extend(pairs.iter().filter(|(a, _)| was.contains(a)).map(|(_, b)| *b));
+            Some(pairs)
+        })
+    });
+    Ok(pairs.map_or(Value::Null, |p| Value::list(p.into_iter().flat_map(|(a, b)| [a.0, b.0]))))
+}
+
+/// `realm()`: this document's number among the page's.
+fn realm(_: &mut Call) -> Result<Value> {
+    Ok(Value::from(CURRENT.get()))
+}
+
+pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
     let table: &[(&str, Native, usize)] = &[
         ("nodeType", node_type, 1),
         ("nodeName", node_name, 1),
@@ -1586,9 +1841,15 @@ pub(crate) fn register(engine: &mut Engine) {
         ("isTextField", is_text_field, 1),
         ("isFocusable", is_focusable, 1),
         ("hovered", hovered, 0),
+        ("origin", origin, 0),
+        ("sameOrigin", same_origin, 1),
+        ("noScripts", no_scripts, 0),
+        ("isClosed", is_closed, 0),
+        ("isInitial", is_initial, 0),
+        ("takeNode", take_node, 2),
+        ("realm", realm, 0),
     ];
-    let table = [table, crate::geometry::NATIVES, crate::css::NATIVES, crate::text::NATIVES].concat();
-    engine.register("__oxide", &table);
+    [table, crate::geometry::NATIVES, crate::css::NATIVES, crate::text::NATIVES, crate::write::NATIVES].concat()
 }
 
 /// `OXIDE_TRACE_DOM=1`: logs destructive DOM operations (debugging aid).
