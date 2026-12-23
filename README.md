@@ -172,11 +172,11 @@ On Windows, a running `oxide.exe` locks the binary and makes builds of the `oxid
 
 ### Updating V8
 
-V8 gets security fixes about once a month, and a browser should follow them. To update:
+V8 gets security fixes about once a month, and a browser should follow them. On the third of each month (or when started by hand: *Actions → V8 update → Run workflow*) a GitHub workflow looks for a newer release, does steps 1 to 3 below, and leaves the result on a branch `v8-update/<version>` with a summary in its commit message, whether the checks passed or not. It merges nothing: steps 4 to 6 and the merge are for a person. A red run means that a check failed. To update by hand:
 
 1. In the root `Cargo.toml`, set `v8 = "=<version>"` to the newest [`v8` release](https://crates.io/crates/v8).
-2. On that version's [GitHub release](https://github.com/denoland/rusty_v8/releases), copy the published SHA-256 of `rusty_v8_release_x86_64-pc-windows-msvc.lib.gz` into `.cargo/config.toml`, and that of `librusty_v8_release_x86_64-unknown-linux-gnu.a.gz` into `.github/workflows/ci.yml`.
-3. Run `cargo test --workspace`, clippy and `cargo +1.91 check --workspace --all-targets`. The crate declares no minimum Rust version, so an update can raise it.
+2. On that version's [GitHub release](https://github.com/denoland/rusty_v8/releases), copy the published SHA-256 of `rusty_v8_release_x86_64-pc-windows-msvc.lib.gz` into `.cargo/config.toml`, and that of `librusty_v8_release_x86_64-unknown-linux-gnu.a.gz` into `.github/v8-linux.sha256` (or `python .github/scripts/v8_update.py find`, then `apply`).
+3. Run `cargo update -p v8`, `cargo test --workspace`, clippy, the web platform tests and `cargo +1.91 check --workspace --all-targets`. The crate declares no minimum Rust version, so an update can raise it.
 4. Try without `--no-turboshaft-loop-unrolling` in `crates/oxide-js/src/engine/v8/platform.rs`: if `the_time_limit_stops_every_kind_of_loop` passes, V8 fixed that bug and the flag can go.
 5. Check that [`licenses/V8.txt`](licenses/V8.txt) still covers what the library contains, and update the version in it.
 6. Load a few real sites, and play a video.

@@ -1,0 +1,196 @@
+# V8 gets security fixes about once a month. This looks for a newer release of the `v8`
+# crate, tries it, and leaves the change on a branch of its own, `v8-update/<version>`, for
+# a person to look at and merge. It never touches `main` and opens no pull request.
+#
+# The new release's code only ever runs in jobs that can read the repository and nothing
+# else. The one job that can write runs none of it.
+#
+# GitHub runs the schedule from the default branch only, and stops it in a public
+# repository after 60 days without a commit.
+name: V8 update
+
+on:
+  schedule:
+    - cron: "23 5 3 * *"
+  workflow_dispatch:
+
+concurrency:
+  group: v8-update
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  find:
+    name: Look for a newer release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      current: ${{ steps.find.outputs.current }}
+      version: ${{ steps.find.outputs.version }}
+      windows: ${{ steps.find.outputs.windows }}
+      linux: ${{ steps.find.outputs.linux }}
+      go: ${{ steps.branch.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Find
+        id: find
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/v8_update.py find > found
+          cat found
+          cat found >> "$GITHUB_OUTPUT"
+      - name: Is it waiting for review already?
+        id: branch
+        env:
+          CURRENT: ${{ steps.find.outputs.current }}
+          VERSION: ${{ steps.find.outputs.version }}
+        run: |
+          waiting=$(git ls-remote origin "refs/heads/v8-update/$VERSION")
+          if [ -z "$VERSION" ]; then
+            echo "V8 $CURRENT is the newest release." >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$waiting" ]; then
+            echo "V8 $VERSION already waits on the branch \`v8-update/$VERSION\`. Delete the branch to have it tried again." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "go=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The checks of ci.yml. Each runs whatever became of the others, so that the summary
+  # tells all there is to know.
+  try:
+    name: Try it
+    needs: find
+    if: needs.find.outputs.go == 'yes'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.build.outcome }}
+      clippy: ${{ steps.clippy.outcome }}
+      tests: ${{ steps.tests.outcome }}
+      wpt: ${{ steps.wpt.outcome }}
+      msrv: ${{ steps.msrv.outcome }}
+    env:
+      VERSION: ${{ needs.find.outputs.version }}
+      WINDOWS: ${{ needs.find.outputs.windows }}
+      LINUX: ${{ needs.find.outputs.linux }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Change the version
+        run: |
+          python .github/scripts/v8_update.py apply "$VERSION" "$WINDOWS" "$LINUX"
+          cargo update -p v8
+      - uses: ./.github/actions/v8-library
+      - name: Build
+        id: build
+        continue-on-error: true
+        run: cargo build --workspace --all-targets --locked
+      - name: Clippy
+        id: clippy
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        id: tests
+        continue-on-error: true
+        run: cargo test --workspace --locked
+      - name: Web platform tests
+        id: wpt
+        continue-on-error: true
+        timeout-minutes: 20
+        run: cargo run --locked -p oxide-wpt -- --jobs 4
+      - name: Declared Rust version
+        id: msrv
+        continue-on-error: true
+        run: |
+          rust=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r')
+          rustup toolchain install "$rust" --profile minimal
+          cargo "+$rust" check --workspace --all-targets --locked
+
+  branch:
+    name: Leave it for review
+    needs: [find, try]
+    # Also when a check failed, or the job itself did.
+    if: ${{ !cancelled() && needs.find.outputs.go == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      CURRENT: ${{ needs.find.outputs.current }}
+      VERSION: ${{ needs.find.outputs.version }}
+      WINDOWS: ${{ needs.find.outputs.windows }}
+      LINUX: ${{ needs.find.outputs.linux }}
+      BUILD: ${{ needs.try.outputs.build }}
+      CLIPPY: ${{ needs.try.outputs.clippy }}
+      TESTS: ${{ needs.try.outputs.tests }}
+      WPT: ${{ needs.try.outputs.wpt }}
+      MSRV: ${{ needs.try.outputs.msrv }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      # The same change again, instead of files from the job that ran the new release.
+      # `cargo update` reads the registry and runs nothing.
+      - name: Change the version
+        run: |
+          python3 .github/scripts/v8_update.py apply "$VERSION" "$WINDOWS" "$LINUX"
+          cargo update -p v8
+      - name: Commit, push and sum up
+        run: |
+          branch="v8-update/$VERSION"
+          result=passed
+          for outcome in "$BUILD" "$CLIPPY" "$TESTS" "$WPT" "$MSRV"; do
+            [ "$outcome" = success ] || result=failed
+          done
+          {
+            echo "V8 crate $VERSION (checks $result)"
+            echo
+            echo "From $CURRENT. Made by the \"V8 update\" workflow, for review:"
+            echo "$RUN"
+            echo
+            echo "- Build: ${BUILD:-not run}"
+            echo "- Clippy: ${CLIPPY:-not run}"
+            echo "- Tests: ${TESTS:-not run}"
+            echo "- Web platform tests: ${WPT:-not run}"
+            echo "- Declared Rust version: ${MSRV:-not run}"
+            echo
+            echo "Still to do by hand before merging (README, \"Updating V8\", steps 4 to 6):"
+            echo "the loop-unrolling flag, licenses/V8.txt, and a few real sites and a video."
+          } > "$RUNNER_TEMP/message"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add Cargo.toml Cargo.lock .cargo/config.toml .github/v8-linux.sha256
+          git commit -F "$RUNNER_TEMP/message"
+          git push origin "HEAD:refs/heads/$branch"
+          {
+            echo "### Branch \`$branch\`"
+            echo
+            cat "$RUNNER_TEMP/message"
+            echo
+            echo '```'
+            git show --stat --format= HEAD
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A failed check turns the run red, which is what GitHub sends mail about.
+          [ "$result" = passed ]

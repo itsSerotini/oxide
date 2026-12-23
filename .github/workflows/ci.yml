@@ -73,11 +73,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     continue-on-error: true
-    env:
-      # .cargo/config.toml holds the Windows library's hash.
-      RUSTY_V8_ARCHIVE_SHA256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
     steps:
       - uses: actions/checkout@v4
+      # .cargo/config.toml holds the Windows library's hash.
+      - name: V8 library's hash
+        run: echo "RUSTY_V8_ARCHIVE_SHA256=$(tr -d '[:space:]' < .github/v8-linux.sha256)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/v8-library
       - uses: Swatinem/rust-cache@v2
