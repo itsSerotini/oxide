@@ -218,10 +218,19 @@ pub struct FetchRequest {
 /// How the renderer process is confined (reported once at startup).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxReport {
+    /// It has no network and no access to the user's files.
+    pub app_container: bool,
     pub low_integrity: bool,
     pub privileges_dropped: bool,
     /// A probe write to the user's temp folder was refused.
     pub writes_blocked: bool,
+}
+
+impl SandboxReport {
+    /// Whether the process may be given a page: everything the system offers holds.
+    pub fn complete(&self) -> bool {
+        !cfg!(windows) || (self.app_container && self.low_integrity && self.privileges_dropped && self.writes_blocked)
+    }
 }
 
 /// What a page tells the window that shows it, about scrolling and the pointer. All of

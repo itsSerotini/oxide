@@ -122,6 +122,24 @@ fn pages_run_in_sandboxed_renderer_processes() {
     assert!(reason.contains("exited"), "{reason}");
 }
 
+/// Started without its confinement, a renderer takes no page.
+#[test]
+#[cfg(windows)]
+fn an_unconfined_renderer_runs_nothing() {
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(env!("CARGO_BIN_EXE_oxide"))
+        .arg("--renderer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _open = c.stdin.take();
+    let mut said = Vec::new();
+    std::io::Read::read_to_end(&mut c.stdout.take().unwrap(), &mut said).unwrap();
+    assert_eq!((c.wait().unwrap().code(), said.len()), (Some(3), 0));
+}
+
 /// Runs a page and its frames until its title is `title`.
 fn run_until_title(loader: &mut Loader, tab: TabId, html: &str, title: &str) -> (oxide_core::frames::FrameTree, Arc<Page>) {
     loader.start(tab, 1, data_url(html), MediaContext::default());

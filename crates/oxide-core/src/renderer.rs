@@ -728,6 +728,10 @@ pub fn main() -> i32 {
     }));
     // Confine the process before it sees any page content.
     let report = crate::sandbox::lower_current_process();
+    if !report.complete() {
+        tracing::error!(?report, "not confined: no page runs here");
+        return 3;
+    }
     let mut stdin = std::io::stdin().lock();
     let init = match read_frame::<(u64, ToPage)>(&mut stdin) {
         Ok(Some((_, ToPage::Init(init)))) => init,

@@ -125,7 +125,7 @@ pub struct ScriptHandle {
     broker: Sender<BrokerMsg>,
     /// The navigation whose page this renderer runs.
     nav: u64,
-    child: Option<std::process::Child>,
+    child: Option<crate::sandbox::Child>,
     closing: Arc<AtomicBool>,
     documents: Arc<Documents>,
     principal: Principal,
@@ -182,10 +182,10 @@ impl Drop for ScriptHandle {
             self.to_page.send(ToPage::Close);
         }
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
+            c.kill();
             // Reap it off-thread so closing a tab never waits on the process.
             std::thread::spawn(move || {
-                let _ = c.wait();
+                c.wait();
             });
         }
     }
@@ -247,10 +247,9 @@ impl Link for ThreadLink {
     }
 }
 
-/// Starts the renderer for `page` and its broker, or with `attach` has the renderer of the
+/// Starts the renderer for `page` and its broker, which sends to `events`, or with `attach` has the renderer of the
 /// parent run it too, for that `<iframe>` element of its document. `None` if that fails.
 #[allow(clippy::too_many_arguments)]
-/// Starts a page's renderer and its broker, which sends to `events`.
 pub fn spawn(
     page: Arc<Page>,
     tab: TabId,
@@ -387,39 +386,25 @@ pub fn spawn(
 
 /// Starts `exe --renderer`, sends it the page and pumps its messages to the broker.
 fn launch(
-    exe: &PathBuf,
+    exe: &std::path::Path,
     init: &PageInit,
     tab: TabId,
     broker: Sender<BrokerMsg>,
     documents: &Arc<Documents>,
     closing: Arc<AtomicBool>,
     job: Option<&Job>,
-) -> Option<(PageSender, std::process::Child)> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(exe);
-    cmd.arg("--renderer").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = match cmd.spawn() {
+) -> Option<(PageSender, crate::sandbox::Child)> {
+    let mut child = match crate::sandbox::start(exe, &["--renderer"], job) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(exe = %exe.display(), error = %e, "couldn't start a renderer process");
             return None;
         }
     };
-    if let Some(job) = job
-        && !job.assign(&child)
-    {
-        tracing::warn!(pid = child.id(), "renderer not placed in the sandbox job");
-    }
     let mut stdin = child.stdin.take()?;
     let mut stdout = child.stdout.take()?;
     if write_frame(&mut stdin, &(0u64, ToPage::Init(init.clone()))).is_err() {
-        let _ = child.kill();
+        child.kill();
         return None;
     }
     let documents = documents.clone();
@@ -930,6 +915,7 @@ impl Broker {
                 self.ready = true;
                 tracing::info!(
                     tab = self.tab.0,
+                    app_container = r.app_container,
                     low_integrity = r.low_integrity,
                     privileges_dropped = r.privileges_dropped,
                     writes_blocked = r.writes_blocked,
