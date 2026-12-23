@@ -279,6 +279,17 @@ pub struct Transform {
 
 impl Transform {
     pub const IDENTITY: Transform = Transform { sx: 1.0, sy: 1.0, tx: LP::ZERO, ty: LP::ZERO };
+
+    /// This transform of what `inner` transformed first: `inner`'s translation is scaled.
+    pub fn then_inside(self, inner: Transform) -> Transform {
+        let along = |outer: LP, by: LP, scale: f32| LP { px: outer.px + by.px * scale, percent: outer.percent + by.percent * scale };
+        Transform {
+            sx: self.sx * inner.sx,
+            sy: self.sy * inner.sy,
+            tx: along(self.tx, inner.tx, self.sx),
+            ty: along(self.ty, inner.ty, self.sy),
+        }
+    }
 }
 
 fn args_of(args: &[CV]) -> Vec<&CV> {
@@ -334,15 +345,35 @@ pub fn transform(v: &[CV], ctx: &LengthContext) -> Option<Option<Transform>> {
             _ => return None,
         };
         any = true;
-        // t ∘ f: f's translation is scaled by t's scale.
-        t = Transform {
-            sx: t.sx * sx,
-            sy: t.sy * sy,
-            tx: LP { px: t.tx.px + tx.px * t.sx, percent: t.tx.percent + tx.percent * t.sx },
-            ty: LP { px: t.ty.px + ty.px * t.sy, percent: t.ty.percent + ty.percent * t.sy },
-        };
+        t = t.then_inside(Transform { sx, sy, tx, ty });
     }
     any.then_some(Some(t))
+}
+
+/// The `translate` property: `none`, or up to three lengths (the third isn't rendered).
+pub fn translate(v: &[CV], ctx: &LengthContext) -> Option<Option<(LP, LP)>> {
+    if values::keyword(v).as_deref() == Some("none") {
+        return Some(None);
+    }
+    let parts = significant(v).map(|c| values::lp_from(c, ctx)).collect::<Option<Vec<LP>>>()?;
+    match parts.as_slice() {
+        [x] => Some(Some((*x, LP::ZERO))),
+        [x, y] | [x, y, _] => Some(Some((*x, *y))),
+        _ => None,
+    }
+}
+
+/// The `scale` property: `none`, or up to three numbers (the third isn't rendered).
+pub fn scale(v: &[CV]) -> Option<Option<(f32, f32)>> {
+    if values::keyword(v).as_deref() == Some("none") {
+        return Some(None);
+    }
+    let parts = significant(v).map(number_of).collect::<Option<Vec<f32>>>()?;
+    match parts.as_slice() {
+        [x] => Some(Some((*x, *x))),
+        [x, y] | [x, y, _] => Some(Some((*x, *y))),
+        _ => None,
+    }
 }
 
 /// `transform-origin`: up to two positions (default `50% 50%`).
@@ -428,6 +459,10 @@ mod tests {
         assert_eq!((s.sx, s.tx.px), (2.0, 20.0), "the translation is scaled");
         assert_eq!(t("rotate(45deg)"), Some(Transform::IDENTITY), "rotation isn't rendered");
         assert_eq!(t("matrix(1.5, 0, 0, 1.5, 4, 8)"), Some(Transform { sx: 1.5, sy: 1.5, tx: LP::px(4.0), ty: LP::px(8.0) }));
+        assert_eq!(translate(&parse_values("-50%"), &ctx()), Some(Some((LP { px: 0.0, percent: -50.0 }, LP::ZERO))));
+        assert_eq!(translate(&parse_values("1px 2px 3px"), &ctx()), Some(Some((LP::px(1.0), LP::px(2.0)))));
+        assert_eq!(translate(&parse_values("red"), &ctx()), None);
+        assert_eq!((scale(&parse_values("50%")), scale(&parse_values("none"))), (Some(Some((0.5, 0.5))), Some(None)));
         assert_eq!(transform_origin(&parse_values("left top"), &ctx()), Some((LP::ZERO, LP::ZERO)));
         assert_eq!(transform_origin(&parse_values("bottom"), &ctx()).unwrap().1.percent, 100.0);
     }

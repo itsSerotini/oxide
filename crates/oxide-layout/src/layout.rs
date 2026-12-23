@@ -483,7 +483,7 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
         .filter(|sh| !sh.inset)
         .map(|sh| crate::display::ShadowPaint { x: sh.x, y: sh.y, blur: sh.blur, spread: sh.spread, color: s.resolve_color(sh.color) })
         .collect();
-    f.transform = s.transform.filter(|t| *t != oxide_css::paint::Transform::IDENTITY).map(|t| (t, s.transform_origin));
+    f.transform = s.whole_transform().filter(|t| *t != oxide_css::paint::Transform::IDENTITY).map(|t| (t, s.transform_origin));
     if let Some(ImageSource::Gradient(g)) = &s.background_image {
         f.gradient = Some(Arc::new(crate::display::GradientPaint {
             shape: g.shape.clone(),
@@ -3139,6 +3139,20 @@ mod tests {
         assert_eq!(place(5), (40.0, h / 2.0, 20.0));
         assert_eq!((r[&6].x, r[&6].w), (20.0, 60.0));
         assert_eq!((r[&7].x, r[&7].w), (80.0, 20.0));
+    }
+
+    #[test]
+    fn translate_and_scale_properties_go_around_transform() {
+        // Tailwind centres dialogs with `translate`.
+        let d = lay(
+            "<div style='background:#010000;width:40px;height:10px;position:absolute;left:50%;translate:-50% 5px;transform:translateX(3px)'></div>\
+             <div style='background:#020000;width:40px;height:10px;position:absolute;left:0;top:0;scale:0.5'></div>",
+            RESET,
+            100.0,
+        );
+        let r = by_red(&d);
+        assert_eq!((r[&1].x, r[&1].y), (33.0, 5.0));
+        assert_eq!((r[&2].x, r[&2].y, r[&2].w), (10.0, 2.5, 20.0));
     }
 
     #[test]

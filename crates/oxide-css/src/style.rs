@@ -314,6 +314,9 @@ pub struct ComputedStyle {
     pub box_shadow: Arc<[crate::paint::Shadow]>,
     /// `transform`, reduced to scale and translation; and its origin.
     pub transform: Option<crate::paint::Transform>,
+    /// The `translate` and `scale` properties, applied around `transform`.
+    pub translate: Option<(LP, LP)>,
+    pub scale: Option<(f32, f32)>,
     /// `transition-*` and `animation-*` (not inherited). Shared: most elements have none.
     pub motion: Arc<crate::motion::Motion>,
     pub transform_origin: (LP, LP),
@@ -391,6 +394,14 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// `translate`, then `scale`, then `transform`, as one.
+    pub fn whole_transform(&self) -> Option<crate::paint::Transform> {
+        use crate::paint::Transform;
+        let translate = self.translate.map(|(tx, ty)| Transform { tx, ty, ..Transform::IDENTITY });
+        let scale = self.scale.map(|(sx, sy)| Transform { sx, sy, ..Transform::IDENTITY });
+        [translate, scale, self.transform].into_iter().flatten().reduce(Transform::then_inside)
+    }
+
     /// Initial values (CSS "initial" for every property).
     pub fn initial() -> Self {
         ComputedStyle {
@@ -437,6 +448,8 @@ impl ComputedStyle {
             mask_repeat: (true, true),
             box_shadow: Arc::from([]),
             transform: None,
+            translate: None,
+            scale: None,
             transform_origin: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }),
             font_family: Arc::new(vec!["serif".into()]),
             font_size: 16.0,
@@ -568,7 +581,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "background-size" => background_size, "background-position" => background_position,
         "background-repeat" => background_repeat, "mask-image" => mask_image, "mask-size" => mask_size,
         "mask-position" => mask_position, "mask-repeat" => mask_repeat,
-        "box-shadow" => box_shadow, "transform" => transform, "transform-origin" => transform_origin,
+        "box-shadow" => box_shadow, "transform" => transform, "translate" => translate, "scale" => scale, "transform-origin" => transform_origin,
         "transition" => motion, "transition-property" => motion, "transition-duration" => motion, "transition-delay" => motion,
         "animation" => motion, "animation-name" => motion, "animation-duration" => motion, "animation-delay" => motion,
         "animation-iteration-count" => motion,
@@ -1207,6 +1220,8 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "mask-image" => set!(s.mask_image, crate::paint::image_source(v, ctx)),
         "box-shadow" => set!(s.box_shadow, crate::paint::box_shadow(v, ctx)),
         "transform" => set!(s.transform, crate::paint::transform(v, ctx)),
+        "translate" => set!(s.translate, crate::paint::translate(v, ctx)),
+        "scale" => set!(s.scale, crate::paint::scale(v)),
         "transform-origin" => set!(s.transform_origin, crate::paint::transform_origin(v, ctx)),
         "mask-size" => set!(s.mask_size, bg_size(v, ctx)),
         "mask-position" => set!(s.mask_position, bg_position(v, ctx)),

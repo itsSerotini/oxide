@@ -252,6 +252,8 @@ pub struct Transition {
 const WATCHED: &[&str] = &[
     "opacity",
     "transform",
+    "translate",
+    "scale",
     "color",
     "background-color",
     "width",
@@ -293,6 +295,8 @@ fn changed(name: &str, a: &ComputedStyle, b: &ComputedStyle) -> bool {
     match name {
         "opacity" => a.opacity != b.opacity,
         "transform" => a.transform != b.transform,
+        "translate" => a.translate != b.translate,
+        "scale" => a.scale != b.scale,
         "color" => a.color != b.color,
         "background-color" => a.background_color != b.background_color,
         "width" => a.width != b.width,

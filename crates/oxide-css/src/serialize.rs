@@ -117,6 +117,8 @@ pub const PROPERTIES: &[&str] = &[
     "top",
     "transform",
     "transform-origin",
+    "translate",
+    "scale",
     "transition-delay",
     "transition-duration",
     "transition-property",
@@ -353,6 +355,16 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
                 format!("matrix({}, 0, 0, {}, {}, {})", num(t.sx), num(t.sy), num(t.tx.resolve(w)), num(t.ty.resolve(h)))
             }
         },
+        "translate" => match s.translate {
+            None => "none".into(),
+            Some((x, y)) if y == LP::ZERO => lp(x),
+            Some((x, y)) => format!("{} {}", lp(x), lp(y)),
+        },
+        "scale" => match s.scale {
+            None => "none".into(),
+            Some((x, y)) if x == y => num(x),
+            Some((x, y)) => format!("{} {}", num(x), num(y)),
+        },
         "transform-origin" => {
             let (w, h) = (layout.size.map(|s| s.0), layout.size.map(|s| s.1));
             format!("{} {}", used(s.transform_origin.0, w), used(s.transform_origin.1, h))
@@ -479,7 +491,7 @@ mod tests {
     #[test]
     fn values_read_as_browsers_write_them() {
         let s = style(
-            "color: #0008; margin: 1px 2px; width: 50%; padding: 10%; font-family: 'A B', serif; transform: translate(10%, 5px); overflow: hidden auto; line-height: 1.5; border: 2px solid red; --a: b c",
+            "color: #0008; margin: 1px 2px; width: 50%; padding: 10%; font-family: 'A B', serif; transform: translate(10%, 5px); translate: -50% 1px; scale: 2; overflow: hidden auto; line-height: 1.5; border: 2px solid red; --a: b c",
         );
         let layout = Used { size: Some((104.0, 60.0)), container: Some((200.0, 100.0)) };
         for (name, want) in [
@@ -489,6 +501,8 @@ mod tests {
             ("padding-left", "20px"),
             ("font-family", "\"A B\", serif"),
             ("transform", "matrix(1, 0, 0, 1, 10.4, 5)"),
+            ("translate", "-50% 1px"),
+            ("scale", "2"),
             ("overflow", "hidden auto"),
             ("line-height", "24px"),
             ("border", "2px solid rgb(255, 0, 0)"),
