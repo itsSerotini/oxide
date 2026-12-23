@@ -1493,7 +1493,7 @@ dom/events/EventTarget-add-remove-listener.any.html OK 1 -
 dom/events/EventTarget-addEventListener.any.html OK 1 -
 dom/events/EventTarget-constructible.any.html OK 3 2
 dom/events/EventTarget-dispatchEvent-returnvalue.html OK 2 -
-dom/events/EventTarget-dispatchEvent.html ERROR 25 2-22,25
+dom/events/EventTarget-dispatchEvent.html OK 25 2-22,25
 dom/events/EventTarget-removeEventListener.any.html OK 1 -
 dom/events/EventTarget-this-of-listener.html OK 6 1-6
 dom/events/EventTarget-window-constructor.html OK 1 -
