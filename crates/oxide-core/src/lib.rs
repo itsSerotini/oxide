@@ -436,7 +436,7 @@ impl Browser {
                 t.load = LoadState::Loaded(page);
                 true
             }
-            LoadEvent::Navigate { tab, nav, url, post, replace } => {
+            LoadEvent::Navigate { tab, nav, url, post, replace, .. } => {
                 let Some(t) = self.tab_mut_any(tab).filter(|t| t.nav == nav) else { return false };
                 if replace {
                     let c = t.cursor;
@@ -835,7 +835,7 @@ mod load_tests {
         let mut b = Browser::with_demo_session();
         let id = b.open_tab("https://example.org/");
         let nav = loaded(&mut b, id);
-        let to = |url: &str, replace| LoadEvent::Navigate { tab: id, nav, url: url.into(), post: None, replace };
+        let to = |url: &str, replace| LoadEvent::Navigate { tab: id, nav, url: url.into(), post: None, replace, sandbox: None };
         assert!(b.apply_load_event(to("https://example.org/b", true)));
         assert_eq!(b.tab(id).unwrap().history, ["https://example.org/b"]);
         assert_eq!(b.take_load_requests()[0].url.path(), "/b");

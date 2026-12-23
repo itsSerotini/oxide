@@ -891,8 +891,8 @@ impl Broker {
                 );
             }
             FromPage::Update { .. } => unreachable!("updates are batched in run()"),
-            FromPage::Navigate { url, post, replace } => {
-                let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post, replace });
+            FromPage::Navigate { url, post, replace, sandbox } => {
+                let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post, replace, sandbox });
                 (self.wake)();
             }
             FromPage::OpenTab(url) => {

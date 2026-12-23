@@ -67,7 +67,10 @@ pub struct Frame {
     pub root: TabId,
     /// What the element asks for.
     src: Source,
+    /// What its document was loaded with.
     sandbox: Sandbox,
+    /// What the element asks for now, which counts from the next navigation on.
+    next_sandbox: Sandbox,
     pub nav: u64,
     pub load: FrameLoad,
     depth: u8,
@@ -174,16 +177,18 @@ impl FrameTree {
         };
         let root = self.root_of(parent);
         let outer = self.frames.get(&parent).map(|f| f.sandbox).unwrap_or_default();
+        let sandbox_of = |node: NodeId| Sandbox::parse(page.document.element(node).and_then(|e| e.attr("sandbox"))).within(outer);
         let load = |node: NodeId, source: &Source| crate::page::FrameLoad {
             top: page.top.clone(),
             creator: (page.principal.clone(), page.base.clone()),
-            sandbox: Sandbox::parse(page.document.element(node).and_then(|e| e.attr("sandbox"))).within(outer),
+            sandbox: sandbox_of(node),
             html: source.html.clone(),
         };
         for (node, src) in wanted {
             match self.by_element.get(&(parent, parent_nav, node)).copied() {
                 Some(id) => {
                     let f = self.frames.get_mut(&id).expect("indexed frames exist");
+                    f.next_sandbox = sandbox_of(node);
                     if f.src != src {
                         f.src = src.clone();
                         self.next_nav += 1;
@@ -203,8 +208,9 @@ impl FrameTree {
                     let load = load(node, &src);
                     let sandbox = load.sandbox;
                     loader.start_frame(id, nav, src.url.clone(), load, (parent, node), media(node));
+                    let load = FrameLoad::Loading;
                     self.frames
-                        .insert(id, Frame { id, parent, parent_nav, node, root, src, sandbox, nav, load: FrameLoad::Loading, depth });
+                        .insert(id, Frame { id, parent, parent_nav, node, root, src, sandbox, next_sandbox: sandbox, nav, load, depth });
                     self.by_element.insert((parent, parent_nav, node), id);
                 }
             }
@@ -233,16 +239,25 @@ impl FrameTree {
 
     /// Loads `url` in a frame (a link or script in it navigated).
     pub fn navigate(&mut self, id: TabId, url: Url, loader: &mut Loader) {
+        self.navigate_within(id, url, Sandbox::default(), loader);
+    }
+
+    /// `sandbox`: what the renderer says the element has, which may be newer than the page
+    /// known here. It can only take more away.
+    fn navigate_within(&mut self, id: TabId, url: Url, sandbox: Sandbox, loader: &mut Loader) {
         let Some(f) = self.frames.get_mut(&id) else { return };
         // Only a document navigates its frame, so there is one.
         let Some(page) = f.page().cloned() else { return };
-        let html = f.src.html.clone().filter(|_| url.as_str() == "about:srcdoc");
+        // A `srcdoc` document may reload itself. Any other page, which can be of another
+        // origin, must not get its content.
+        let html = f.src.html.clone().filter(|_| url.as_str() == "about:srcdoc" && page.url.as_str() == "about:srcdoc");
         if !matches!(url.scheme(), "http" | "https" | "data") && url.as_str() != "about:blank" && html.is_none() {
             return;
         }
         self.next_nav += 1;
         f.nav = self.next_nav;
         f.load = FrameLoad::Loading;
+        f.sandbox = sandbox.within(f.next_sandbox);
         let load = crate::page::FrameLoad {
             top: page.top.clone(),
             creator: (page.principal.clone(), page.base.clone()),
@@ -301,11 +316,12 @@ impl FrameTree {
                 self.sync(tab, nav, &page, loader);
                 None
             }
-            LoadEvent::Navigate { url, .. } => {
+            LoadEvent::Navigate { url, sandbox, .. } => {
                 // POST navigations in frames load as GET (frames keep no history).
                 let base = self.frames.get(&tab).and_then(|f| f.page().map(|p| p.url.clone()));
                 if let Some(u) = base.and_then(|b| b.join(&url).ok()).or_else(|| Url::parse(&url).ok()) {
-                    self.navigate(tab, u, loader);
+                    let sandbox = sandbox.map_or_else(Sandbox::default, |s| Sandbox::parse(Some(&s)));
+                    self.navigate_within(tab, u, sandbox, loader);
                 }
                 None
             }

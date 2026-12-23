@@ -50,6 +50,8 @@ pub enum LoadEvent {
         post: Option<crate::PostBody>,
         /// In place of the current history entry (`location.replace()`).
         replace: bool,
+        /// The `sandbox` attribute its frame's element has by now, if known.
+        sandbox: Option<String>,
     },
     /// The page wants a new tab (the UI opens one only right after the user did something).
     OpenTab {

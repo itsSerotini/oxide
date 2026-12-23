@@ -489,6 +489,7 @@ Closed: 12-2, 13-3, and the runner.
 | 15-1 | The renderer's sandbox cuts off the network and reading the user's files (11-4) | A test process inside the sandbox can't open a socket or a file of the user's; video, audio and fonts still work |
 | 15-2 | V8 updates (11-3) | A scheduled job prepares the monthly update for review |
 | 15-3 | Messages from page processes are treated as hostile | Every message is checked against what that page may ask for, and the decoding is fuzzed |
+| 15-4 | A page can't take the whole browser down with deep nesting. Found while reviewing Phase 14, and older than it: 1,000 nested `<div>`s, or thousands of nested `calc()`, `var()`, `:is()` or `:has()` (1,000 for `:has(:is(`), overflow the stack of `oxide --dump`'s browser process (CSS parsing and selectors on the `oxide-broker` thread, and the main thread after the page's scripts). Not tried in the window | Nesting is limited where HTML and CSS are parsed, as other browsers do, and hostile pages of each kind lose at most their own tab |
 
 ### Phase 16 — Everyday features
 

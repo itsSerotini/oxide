@@ -257,6 +257,9 @@ pub enum FromPage {
         post: Option<PostBody>,
         /// In place of the current history entry.
         replace: bool,
+        /// The `sandbox` attribute of the frame's element, when the renderer has that too:
+        /// the page may have set it just before navigating the frame.
+        sandbox: Option<String>,
     },
     History(oxide_js::HistoryChange),
     /// `window.open()`, a `target=_blank` link.

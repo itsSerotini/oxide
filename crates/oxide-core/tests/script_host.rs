@@ -547,6 +547,63 @@ fn other_origins_and_sandboxed_frames_stay_closed() {
     assert_eq!(["a", "b", "c", "d"].map(attached), [false, false, false, true]);
 }
 
+/// A `sandbox` attribute set on a frame counts from its next navigation on, also when the
+/// browser hasn't seen the attribute yet.
+#[test]
+fn a_frame_sandboxed_later_is_closed_when_it_navigates() {
+    // A page that takes the browser long to style, so that the navigation overtakes it.
+    let filler = "<p><b>x</b></p>".repeat(3000);
+    let origin = serve(vec![
+        ("/one", "one".into()),
+        (
+            "/two",
+            "<script>let r; try { r = parent.token || 'nothing'; } catch (e) { r = e.name; } parent.postMessage(r + ' ' + origin, '*');</script>"
+                .into(),
+        ),
+        (
+            "/",
+            format!(
+                "<title>t</title><iframe src=/one></iframe><script>
+                   window.token = 'x';
+                   const f = document.querySelector('iframe');
+                   addEventListener('message', (e) => {{ document.title = e.data; }});
+                   f.onload = () => {{ f.onload = null; f.setAttribute('sandbox', 'allow-scripts'); f.contentWindow.location = '/two'; }};
+                 </script>{filler}"
+            ),
+        ),
+    ]);
+    let (loader, frames, _) = run_until_title(&origin, "nothing null");
+    assert!(frames.all().all(|f| !loader.is_attached(f.id)));
+}
+
+/// The content of a `srcdoc` belongs to the page that wrote it: another one the frame went
+/// to doesn't get it by going back.
+#[test]
+fn another_origin_cant_load_a_frames_srcdoc() {
+    let probe = "parent.postMessage(origin.replace(/:[0-9]+$/, '') + ' has ' + document.body.textContent.slice(0, 6), '*');";
+    let other = serve(vec![(
+        "/",
+        "<script>parent.postMessage('away', '*'); location = 'about:srcdoc'; setTimeout(() => parent.postMessage('still away', '*'), 500);</script>"
+            .into(),
+    )]);
+    let origin = serve(vec![(
+        "/",
+        format!(
+            "<title>t</title><script>
+               const got = [];
+               addEventListener('message', (e) => {{
+                 got.push(e.data);
+                 // It may reload itself, once.
+                 if (got.length === 1) f.contentWindow.location.reload();
+                 if (got.length === 2) f.contentWindow.location = '{other}/';
+                 document.title = got.join();
+               }});
+             </script><iframe srcdoc=\"secret<script>{probe}</script>\"></iframe><script>window.f = document.querySelector('iframe');</script>"
+        ),
+    )]);
+    run_until_title(&origin, "http://127.0.0.1 has secret,http://127.0.0.1 has secret,away,still away");
+}
+
 #[test]
 fn a_frame_may_change_origin_and_come_back() {
     let other =

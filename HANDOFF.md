@@ -1223,6 +1223,8 @@ A `1fr` track was never smaller than its content. Items that scroll or have a `m
 - `http(s)` documents: the origin of the final URL. `data:` documents: a new opaque origin.
 - `about:blank` and `about:srcdoc`: the origin (and base URL) of the document that asked for them.
 - Under `<iframe sandbox>` without `allow-same-origin`: a new opaque origin, whatever the URL. Without `allow-scripts`: no scripts, inline handlers or `document.write`. Nested frames inherit both.
+- The attribute counts from the frame's next navigation on. A renderer that runs the parent too sends the attribute's current value with the navigation, since the browser's copy of the parent may be older; it can only take more away.
+- Only a `srcdoc` document may load `about:srcdoc` again (a reload). A page the frame went to later doesn't get that content.
 
 Cookies, storage partitions, CORS, `postMessage` origins and process sharing all use `page.principal`. **Never use `page.url.origin()` for a security decision:** a sandboxed page's URL looks like its site's.
 

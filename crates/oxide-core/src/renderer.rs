@@ -493,9 +493,23 @@ impl Renderer {
                     let out = || Arc::new(MediaOut { inbox: Mailbox::new(no, inbox), link: link.clone() });
                     self.docs[i].media.get_or_insert_with(|| Engine::new(caps.clone(), out())).command(cmd);
                 }
-                req => request(&*link, req),
+                HostRequest::Navigate(_) | HostRequest::Replace(_) | HostRequest::Submit { .. } => {
+                    let sandbox = self.sandbox_around(i);
+                    request(&*link, req, sandbox);
+                }
+                req => request(&*link, req, None),
             }
         }
+    }
+
+    /// The `sandbox` attribute of the `<iframe>` that shows document `i`, as it is now.
+    fn sandbox_around(&mut self, i: usize) -> Option<String> {
+        let (parent, node) = self.docs[i].place?;
+        let realm = self.docs[self.find(parent)?].realm;
+        self.rt.select(realm);
+        let sandbox = self.rt.with_document(|d| d.element(node).and_then(|e| e.attr("sandbox")).map(str::to_string));
+        self.rt.select(self.docs[i].realm);
+        sandbox
     }
 
     /// Sends the DOM (if it changed) and the interaction state to the browser.
@@ -585,13 +599,13 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
     }
 }
 
-/// Forwards a request of the runtime's to the browser.
-fn request(link: &dyn Link, req: HostRequest) {
+/// Forwards a request of the runtime's to the browser. `sandbox`: see [`FromPage::Navigate`].
+fn request(link: &dyn Link, req: HostRequest, sandbox: Option<String>) {
     link.send(match req {
-        HostRequest::Navigate(url) => FromPage::Navigate { url, post: None, replace: false },
-        HostRequest::Replace(url) => FromPage::Navigate { url, post: None, replace: true },
+        HostRequest::Navigate(url) => FromPage::Navigate { url, post: None, replace: false, sandbox },
+        HostRequest::Replace(url) => FromPage::Navigate { url, post: None, replace: true, sandbox },
         HostRequest::Submit { url, content_type, body } => {
-            FromPage::Navigate { url, post: Some(crate::PostBody { content_type, body }), replace: false }
+            FromPage::Navigate { url, post: Some(crate::PostBody { content_type, body }), replace: false, sandbox }
         }
         HostRequest::History(change) => FromPage::History(change),
         HostRequest::OpenTab(url) => FromPage::OpenTab(url),
