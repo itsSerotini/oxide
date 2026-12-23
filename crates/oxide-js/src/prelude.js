@@ -1307,7 +1307,10 @@
     'transitionrun', 'transitioncancel', 'select', 'selectionchange', 'paste', 'copy', 'cut', 'drag', 'dragstart', 'dragend', 'dragover',
     'dragenter', 'dragleave', 'drop', 'reset', 'invalid', 'toggle', 'beforeinput', 'focusin', 'focusout', 'abort', 'cancel', 'close',
     'loadstart', 'progress', 'loadend', 'popstate', 'hashchange', 'pageshow', 'pagehide', 'beforeunload', 'unload', 'message',
-    'messageerror', 'online', 'offline', 'storage', 'unhandledrejection', 'rejectionhandled', 'visibilitychange'];
+    'messageerror', 'online', 'offline', 'storage', 'unhandledrejection', 'rejectionhandled', 'visibilitychange',
+    'canplay', 'canplaythrough', 'durationchange', 'emptied', 'ended', 'loadeddata', 'loadedmetadata', 'pause', 'play', 'playing',
+    'ratechange', 'seeked', 'seeking', 'stalled', 'suspend', 'timeupdate', 'volumechange', 'waiting', 'selectstart', 'slotchange',
+    'formdata', 'securitypolicyviolation'];
   // No touch screen: like desktop browsers, no ontouch* handlers (pages test for them).
   for (const t of handlerTypes) {
     Object.defineProperty(EventTarget.prototype, 'on' + t, {

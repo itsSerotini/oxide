@@ -505,6 +505,16 @@ fn tick(r: &mut Runtime) {
 }
 
 #[test]
+fn media_events_reach_handler_properties() {
+    let mut r = rt("<video id=v></video>");
+    run(
+        &mut r,
+        "window.seen = []; const v = document.getElementById('v'); window.v = v; window.was = v.onended; for (const t of ['ended', 'timeupdate', 'loadedmetadata', 'play', 'pause']) { v['on' + t] = (e) => seen.push(e.type); v.dispatchEvent(new Event(t)); }",
+    );
+    expect(&mut r, &[("was", "null"), ("seen.join()", "ended,timeupdate,loadedmetadata,play,pause"), ("'ontouchstart' in v", "false")]);
+}
+
+#[test]
 fn media_capabilities_answer_for_what_decodes() {
     // YouTube's player gives up ("Your browser can't play this video") without
     // MediaSource and codecs; it then picks formats by `isTypeSupported`.
