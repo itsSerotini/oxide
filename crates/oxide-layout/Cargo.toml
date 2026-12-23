@@ -9,6 +9,7 @@ description = "Box tree and layout (block, inline, floats, flex, tables, positio
 [dependencies]
 oxide-html.workspace = true
 oxide-css.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

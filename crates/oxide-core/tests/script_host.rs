@@ -259,7 +259,10 @@ fn pages_see_layout_geometry_and_can_scroll_the_window() {
     let (mut loader, tab, page) =
         load("<div id=box>box</div><script>addEventListener('scroll', () => document.title = 'scrolled ' + scrollY)</script>");
     let b = by_id(&page.document, "box");
-    loader.send(tab, HostMsg::Layout { revision: u64::MAX, boxes: vec![(b, [8.0, 900.0, 120.0, 40.0])], width: 1024.0, height: 2000.0 });
+    let rect = oxide_layout::Rect::new(8.0, 900.0, 120.0, 40.0);
+    let hit = oxide_layout::geometry::Region { rect, node: b, space: None, kind: oxide_layout::geometry::RegionKind::Box };
+    let geometry = Arc::new(oxide_layout::Geometry { hits: vec![hit], ..Default::default() });
+    loader.send(tab, HostMsg::Layout { revision: u64::MAX, geometry, width: 1024.0, height: 2000.0 });
     loader.send(tab, HostMsg::Scroll(0.0, 100.0));
     wait(&mut loader, |e| match e {
         LoadEvent::Updated { page, .. } if page.title.as_deref() == Some("scrolled 100") => Some(()),
@@ -279,6 +282,53 @@ fn pages_see_layout_geometry_and_can_scroll_the_window() {
         LoadEvent::Updated { page, .. } if page.title.as_deref() == Some("800,120") => Some(()),
         _ => None,
     });
+}
+
+#[test]
+fn elements_scroll_and_the_wheel_waits_for_the_page() {
+    use oxide_core::script::PointerAsk;
+    let (mut loader, tab, page) = load(
+        "<div id=box></div><script>
+           const box = document.getElementById('box');
+           box.addEventListener('scroll', () => document.title = 'at ' + box.scrollTop);
+           box.addEventListener('wheel', (e) => { if (e.deltaY > 0) e.preventDefault(); });
+         </script>",
+    );
+    let b = by_id(&page.document, "box");
+    let ask = |loader: &mut Loader, want: &dyn Fn(&PointerAsk) -> bool| {
+        wait(loader, |e| match e {
+            LoadEvent::Pointer { ask, nav: 1, .. } if want(ask) => Some(ask.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(ask(&mut loader, &|a| matches!(a, PointerAsk::WheelListeners(_))), PointerAsk::WheelListeners(vec![b]));
+    let rect = oxide_layout::Rect::new(0.0, 0.0, 100.0, 50.0);
+    let space = oxide_layout::geometry::Space {
+        node: Some(b),
+        kind: oxide_layout::geometry::SpaceKind::Scroll { user: (true, true) },
+        clip: rect,
+        max: (0.0, 200.0),
+        scale: (1.0, 1.0),
+        parent: None,
+    };
+    let hit = oxide_layout::geometry::Region { rect, node: b, space: None, kind: oxide_layout::geometry::RegionKind::Box };
+    let geometry = Arc::new(oxide_layout::Geometry { hits: vec![hit], spaces: vec![space], ..Default::default() });
+    loader.send(tab, HostMsg::Layout { revision: u64::MAX, geometry, width: 1024.0, height: 700.0 });
+    // The user scrolls, then a script does. Elements the page doesn't have are ignored.
+    loader.send(tab, HostMsg::ElementScroll(oxide_html::NodeId(999_999), 0.0, 5.0));
+    loader.send(tab, HostMsg::ElementScroll(b, 0.0, 30.0));
+    wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. } if page.title.as_deref() == Some("at 30") => Some(()),
+        _ => None,
+    });
+    loader.eval(tab, "box.scrollTop = 120");
+    let asked = ask(&mut loader, &|a| matches!(a, PointerAsk::ScrollElement { .. }));
+    assert!(matches!(asked, PointerAsk::ScrollElement { node, y: 120.0, .. } if node == b), "{asked:?}");
+    for (id, dy) in [(1, 48.0), (2, -48.0)] {
+        loader.send(tab, HostMsg::Wheel { node: Some(b), delta: (0.0, dy), mods: Default::default(), id: Some(id) });
+        let answer = ask(&mut loader, &|a| matches!(a, PointerAsk::WheelDone { .. }));
+        assert_eq!(answer, PointerAsk::WheelDone { id, scroll: dy < 0.0 });
+    }
 }
 
 #[test]

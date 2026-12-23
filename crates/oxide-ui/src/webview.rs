@@ -13,8 +13,8 @@ use oxide_css::style::{BgSize, Cursor};
 use oxide_gfx::ImageDraw;
 use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_html::NodeId;
-use oxide_layout::display::{BgImage, Scroller};
-use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, TextMeasurer};
+use oxide_layout::display::BgImage;
+use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, Scrolled, TextMeasurer};
 
 use crate::shell::{Action, PageEvent};
 use crate::ui::{Align, CursorKind, Ui, id};
@@ -272,7 +272,10 @@ pub struct TextSelection {
     focus: TextPos,
     /// Where the primary button went down, and the text field it went down in.
     press: Option<(oxide_gfx::Point, Option<NodeId>)>,
-    /// The pointer moved since the press: a drag, not a click.
+    /// The element it went down on, and whether that is in a link.
+    pressed: Option<NodeId>,
+    pressed_link: bool,
+    /// The pointer moved since the press.
     dragged: bool,
 }
 
@@ -322,7 +325,7 @@ fn char_at(ui: &mut Ui, style: &TextStyle, text: &str, dx: f32) -> usize {
     best.0
 }
 
-/// Paints the display list into `frame`, scrolled by `scroll`. Returns the content height.
+/// Paints the display list into `frame`, scrolled as `s` says. Returns the content height.
 /// `<iframe>` boxes are not painted here but listed in `embeds`. `selection` is the
 /// page's pointer text selection (painted here, and updated by presses and drags).
 #[allow(clippy::too_many_arguments)]
@@ -332,8 +335,7 @@ pub fn paint(
     page: &Page,
     list: &DisplayList,
     frame: Rect,
-    scroll: f32,
-    element_scroll: &dyn Fn(&Scroller) -> f32,
+    s: &Scrolled<'_>,
     actions: &mut Vec<Action>,
     embeds: &mut Vec<Embed>,
     selection: &mut TextSelection,
@@ -356,17 +358,19 @@ pub fn paint(
     let sel_range = selection.range(list);
     let highlight = Color::rgba(0xD9 as f32 / 255.0, 0x6B as f32 / 255.0, 0x43 as f32 / 255.0, 0.33);
 
+    let scroll = s.page.1;
     let (top, bottom) = (scroll, scroll + frame.h);
-    // Extra offset of the scroll containers currently painted into.
-    let sdy = std::cell::Cell::new(0.0f32);
-    let to_screen = |x: f32, y: f32| (frame.x + x, frame.y + y - scroll - sdy.get());
-    let mut clips: Vec<Rect> = Vec::new();
-    // Per clip: the scroller it opened (with its offset and screen clip), if any.
-    let mut scrolls: Vec<Option<(usize, f32, Rect)>> = Vec::new();
+    // Where scrolling has put what is in each space, and how far what is being painted
+    // moved for the one it is in.
+    let placed = list.geometry.place(s);
+    let moved = std::cell::Cell::new((0.0f32, 0.0f32));
+    let to_screen = |x: f32, y: f32| (frame.x + x + moved.get().0, frame.y + y + moved.get().1 - scroll);
+    // Open spaces: the clip and the move around each, and which one to draw scrollbars for.
+    let mut open: Vec<(Rect, (f32, f32), Option<usize>)> = Vec::new();
     let mut roles: HashMap<usize, FontRole> = HashMap::new();
     for (index, item) in list.items.iter().enumerate() {
         if let Some((y0, y1)) = item.y_range()
-            && (y1 - sdy.get() < top || y0 - sdy.get() > bottom)
+            && (y1 + moved.get().1 < top || y0 + moved.get().1 > bottom)
         {
             continue;
         }
@@ -508,41 +512,41 @@ pub fn paint(
                     mask: None,
                 });
             }
-            PaintItem::PushClip(rect) => {
-                let (x, y) = to_screen(rect.x, rect.y);
-                clips.push(ui.push_clip(Rect::new(x, y, rect.w, rect.h)));
-                scrolls.push(None);
-            }
-            PaintItem::PushScroll(rect, i) => {
-                let (x, y) = to_screen(rect.x, rect.y);
-                let screen = Rect::new(x, y, rect.w, rect.h);
-                clips.push(ui.push_clip(screen));
-                let s = &list.scrollers[*i];
-                let off = element_scroll(s).clamp(0.0, s.max_offset());
-                sdy.set(sdy.get() + off);
-                scrolls.push(Some((*i, off, screen)));
-            }
-            PaintItem::PopClip => {
-                if let Some(Some((i, off, screen))) = scrolls.pop() {
-                    sdy.set(sdy.get() - off);
-                    scrollbar(ui, &list.scrollers[i], off, screen);
+            PaintItem::PushSpace { space, own } => {
+                let (sp, p) = (&list.geometry.spaces[*space], placed[*space]);
+                let around = ui.clip();
+                if sp.clips() {
+                    ui.push_clip(Rect::new(frame.x + p.seen.x, frame.y + p.seen.y - scroll, p.seen.w, p.seen.h));
                 }
-                if let Some(prev) = clips.pop() {
-                    ui.restore_clip(prev);
+                let bars = *own && (sp.user_scrolls().0 || sp.user_scrolls().1);
+                open.push((around, moved.get(), bars.then_some(*space)));
+                moved.set(p.shift);
+            }
+            PaintItem::PopSpace => {
+                let Some((around, before, bars)) = open.pop() else { continue };
+                moved.set(before);
+                if let Some(i) = bars {
+                    let sp = &list.geometry.spaces[i];
+                    let (x, y) = to_screen(sp.clip.x, sp.clip.y);
+                    scrollbars(ui, sp, sp.offset(s), Rect::new(x, y, sp.clip.w, sp.clip.h));
                 }
+                ui.restore_clip(around);
             }
         }
     }
-    while let Some(prev) = clips.pop() {
-        ui.restore_clip(prev);
+    if let Some((around, ..)) = open.first() {
+        ui.restore_clip(*around);
     }
 
+    // While a press lasts, the page gets the pointer wherever it goes.
+    let held = !pressing && selection.press.is_some();
+    let over = |m: &oxide_gfx::Point| frame.contains(*m) && resp.hovered;
     // Links: pointer cursor, status pill with the target, click to follow.
     let hovered_link = ui
         .input
         .mouse
         .filter(|m| frame.contains(*m) && resp.hovered)
-        .and_then(|m| list.link_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, element_scroll));
+        .and_then(|m| list.link_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, s));
     let mut link_url = None;
     if let Some(node) = hovered_link {
         ui.cursor = CursorKind::Pointer;
@@ -556,18 +560,31 @@ pub fn paint(
     let pointer = ui
         .input
         .mouse
-        .filter(|m| frame.contains(*m) && resp.hovered)
-        .map(|m| list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, element_scroll));
-    if let Some(m) = ui.input.mouse.filter(|m| frame.contains(*m) && resp.hovered) {
+        .filter(|m| over(m) || held)
+        .map(|m| if frame.contains(m) { list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, s) } else { None });
+    if let Some(m) = ui.input.mouse.filter(|m| over(m) || held) {
         actions.push(Action::PageInput { tab, event: PageEvent::Pointer(m.x - frame.x, m.y - frame.y) });
     }
     if let Some(node) = pointer {
         actions.push(Action::PageInput { tab, event: PageEvent::Hover(node) });
         if resp.press_started {
-            actions.push(Action::PageInput { tab, event: PageEvent::Down(node) });
+            actions.push(Action::PageInput { tab, event: PageEvent::Down(node, 0) });
+            selection.pressed = node;
+            selection.pressed_link = hovered_link.is_some();
         }
-        if ui.input.released {
-            actions.push(Action::PageInput { tab, event: PageEvent::Up(node) });
+        if ui.input.released && (held || pressing) {
+            actions.push(Action::PageInput { tab, event: PageEvent::Up(node, 0) });
+        }
+        for &(button, down) in &ui.input.other_buttons {
+            let event = if down { PageEvent::Down(node, button) } else { PageEvent::Up(node, button) };
+            actions.push(Action::PageInput { tab, event });
+            // The middle button opens links in a new tab.
+            if button == 1
+                && !down
+                && let Some(url) = &link_url
+            {
+                actions.push(Action::Navigate { tab, url: url.clone(), new_tab: true });
+            }
         }
         match node.and_then(|n| page.styles.get(n)).map(|s| s.cursor) {
             Some(Cursor::Pointer) => ui.cursor = CursorKind::Pointer,
@@ -587,7 +604,7 @@ pub fn paint(
         selection.clear();
         match field {
             Some(n) => {
-                if let Some(c) = list.caret_at(n, px, py, element_scroll) {
+                if let Some(c) = list.caret_at(n, px, py, s) {
                     actions.push(Action::PageInput { tab, event: PageEvent::Caret(n, c, ui.input.shift) });
                 }
             }
@@ -609,7 +626,7 @@ pub fn paint(
         if selection.dragged {
             match field {
                 Some(n) => {
-                    if let Some(c) = list.caret_at(n, m.x - frame.x, m.y - frame.y + scroll, element_scroll) {
+                    if let Some(c) = list.caret_at(n, m.x - frame.x, m.y - frame.y + scroll, s) {
                         actions.push(Action::PageInput { tab, event: PageEvent::Caret(n, c, true) });
                     }
                 }
@@ -630,46 +647,49 @@ pub fn paint(
             selection.clear();
         }
     }
-    // Clicks go to the element under the pointer; scripts get the first say. A drag
-    // (selecting text) isn't a click.
+    // A click goes to the innermost element that both the press and the release were in;
+    // scripts get the first say. Dragging a link isn't following it.
     if resp.clicked
-        && !dragged
+        && !(dragged && selection.pressed_link)
         && let Some(m) = ui.input.mouse
     {
-        let target = list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, element_scroll);
+        let target = list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, s);
+        let doc = &page.document;
+        let known = |n: &NodeId| n.index() < doc.len();
+        let up = |n: NodeId| std::iter::successors(Some(n).filter(known), |&n| doc.node(n).parent.or_else(|| doc.shadow_host(n)));
+        let target = match (target, selection.pressed) {
+            (Some(a), Some(b)) => up(a).find(|x| up(b).any(|y| y == *x)).filter(|n| doc.element(*n).is_some()),
+            _ => None,
+        };
         actions.push(Action::PageClick { tab, node: target, link: link_url, new_tab: ui.input.modifier_new_tab });
     }
     list.height
 }
 
-/// A thin scrollbar thumb along a scroll container's right edge (`screen`: its clip).
-fn scrollbar(ui: &mut Ui, s: &Scroller, offset: f32, screen: Rect) {
-    let max = s.max_offset();
-    if max <= 0.5 || screen.h <= 0.0 {
+/// Thin scrollbar thumbs along a scroll container's edges (`screen`: its padding box).
+fn scrollbars(ui: &mut Ui, s: &oxide_layout::geometry::Space, at: (f32, f32), screen: Rect) {
+    if screen.w <= 0.0 || screen.h <= 0.0 {
         return;
     }
     let tk = ui.theme.tokens;
-    let content = screen.h + max;
     let track = screen.inset(2.0);
-    let h = (screen.h / content * track.h).max(tk.space.s6).min(track.h);
-    let y = track.y + offset / max * (track.h - h);
-    ui.fill(Rect::new(track.right() - 4.0, y, 4.0, h), Color::rgba(0.0, 0.0, 0.0, 0.35), tk.radius.full);
-}
-
-/// How far the wheel should scroll scroll containers under page point (x, y): the
-/// innermost one that can still move in that direction takes it. Returns the element
-/// and its new offset.
-pub fn wheel_target(list: &DisplayList, x: f32, y: f32, delta: f32, offset: &dyn Fn(&Scroller) -> f32) -> Option<(NodeId, f32)> {
-    for i in list.scrollers_at(x, y, offset) {
-        let s = &list.scrollers[i];
-        let Some(node) = s.node else { continue };
-        let cur = offset(s).clamp(0.0, s.max_offset());
-        let next = (cur + delta).clamp(0.0, s.max_offset());
-        if (next - cur).abs() > 0.01 {
-            return Some((node, next));
-        }
+    // A thumb's start and length for a view of `view` px that can scroll `max` further.
+    let thumb = |view: f32, max: f32, at: f32, track: f32| {
+        let len = (view / (view + max) * track).max(tk.space.s6).min(track);
+        (at / max * (track - len), len)
+    };
+    let color = Color::rgba(0.0, 0.0, 0.0, 0.35);
+    let user = s.user_scrolls();
+    // Its own px can be larger or smaller on the page.
+    let max = (s.max.0 * s.scale.0, s.max.1 * s.scale.1);
+    if user.1 && max.1 > 0.5 {
+        let (y, h) = thumb(screen.h, max.1, at.1 * s.scale.1, track.h);
+        ui.fill(Rect::new(track.right() - 4.0, track.y + y, 4.0, h), color, tk.radius.full);
     }
-    None
+    if user.0 && max.0 > 0.5 {
+        let (x, w) = thumb(screen.w, max.0, at.0 * s.scale.0, track.w);
+        ui.fill(Rect::new(track.x + x, track.bottom() - 4.0, w, 4.0), color, tk.radius.full);
+    }
 }
 
 /// The hovered link's URL, bottom-left of the viewport (as browsers do).
@@ -811,29 +831,6 @@ mod worker_tests {
 }
 
 #[cfg(test)]
-mod scroll_tests {
-    use super::*;
-    use oxide_layout::display::Scroller;
-
-    #[test]
-    fn the_wheel_goes_to_the_innermost_scroller_that_can_move() {
-        let r = |y: f32, h: f32| oxide_layout::Rect::new(0.0, y, 100.0, h);
-        let list = DisplayList {
-            scrollers: vec![
-                Scroller { node: Some(NodeId(1)), clip: r(0.0, 300.0), content_bottom: 600.0, parent: None },
-                Scroller { node: Some(NodeId(2)), clip: r(50.0, 100.0), content_bottom: 250.0, parent: Some(0) },
-            ],
-            ..Default::default()
-        };
-        let at = |inner: f32| move |s: &Scroller| if s.node == Some(NodeId(2)) { inner } else { 0.0 };
-        assert_eq!(wheel_target(&list, 10.0, 60.0, 40.0, &at(0.0)), Some((NodeId(2), 40.0)), "inner first");
-        assert_eq!(wheel_target(&list, 10.0, 60.0, 40.0, &at(100.0)), Some((NodeId(1), 40.0)), "inner at its end: the outer one");
-        assert_eq!(wheel_target(&list, 10.0, 200.0, -40.0, &at(0.0)), None, "the outer is already at the top");
-        assert_eq!(wheel_target(&list, 10.0, 400.0, 40.0, &at(0.0)), None, "outside every scroller");
-    }
-}
-
-#[cfg(test)]
 mod selection_tests {
     use super::*;
 
@@ -850,7 +847,7 @@ mod selection_tests {
             baseline: 12.0,
         };
         let list = DisplayList {
-            items: vec![run(0.0, 0.0, "Hello "), run(40.0, 0.0, "brave"), PaintItem::PopClip, run(0.0, 30.0, "new world")],
+            items: vec![run(0.0, 0.0, "Hello "), run(40.0, 0.0, "brave"), PaintItem::PopSpace, run(0.0, 30.0, "new world")],
             ..Default::default()
         };
         let mut sel =

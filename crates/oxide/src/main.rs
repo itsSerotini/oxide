@@ -334,7 +334,7 @@ fn dump(input: &str, opts: &DumpOptions) -> anyhow::Result<()> {
             let parsed = oxide_css::selector::parse_list(&oxide_css::parser::parse_values(sel)).unwrap_or_default();
             let target =
                 doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some() && parsed.iter().any(|s| s.matches(doc, n)));
-            if let Some((r, _)) = target.and_then(|t| list.hits.iter().find(|(_, n)| *n == t)) {
+            if let Some(r) = target.and_then(|t| list.geometry.box_of(t, &oxide_layout::Scrolled::NOT)) {
                 let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
                 let hit = list.hit_at(x, y);
                 let describe = |n: oxide_html::NodeId| {
@@ -378,7 +378,7 @@ fn tell_geometry(
     let (list, _) = oxide_layout::layout_document(&page.document, &page.styles, media.width, media.height, &mut m, &|_| None);
     let msg = oxide_core::script::HostMsg::Layout {
         revision: list.revision,
-        boxes: list.element_boxes(),
+        geometry: list.geometry.clone(),
         width: list.width,
         height: list.height,
     };

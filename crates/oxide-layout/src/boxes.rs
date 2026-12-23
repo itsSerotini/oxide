@@ -67,9 +67,27 @@ pub struct LayoutBox {
     pub children: Vec<LayoutBox>,
     /// The nearest `a[href]` ancestor, for hit-testing.
     pub link: Option<NodeId>,
+    /// Its place in tree order, for painting ([`LayoutBox::number`]).
+    pub order: u32,
 }
 
 impl LayoutBox {
+    /// Numbers this subtree's boxes in tree order, from `next`.
+    pub fn number(&mut self, next: &mut u32) {
+        self.order = *next;
+        *next += 1;
+        if let BoxKind::Inline(items) = &mut self.kind {
+            for i in items {
+                if let InlineItem::Atomic { lbox, .. } = i {
+                    lbox.number(next);
+                }
+            }
+        }
+        for c in &mut self.children {
+            c.number(next);
+        }
+    }
+
     pub fn is_out_of_flow(&self) -> bool {
         matches!(self.style.position, Position::Absolute | Position::Fixed)
     }
@@ -142,7 +160,7 @@ impl<'a> Builder<'a> {
         }
         let link = if is_link(self.doc, n) { Some(n) } else { link };
         if let Some(r) = self.replaced(n, &style) {
-            return Some(LayoutBox { node: Some(n), style, kind: BoxKind::Replaced(r), children: Vec::new(), link });
+            return Some(LayoutBox { node: Some(n), style, kind: BoxKind::Replaced(r), children: Vec::new(), link, order: 0 });
         }
         let kind_hint = match style.display {
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => Some(BoxKind::Flex),
@@ -156,11 +174,11 @@ impl<'a> Builder<'a> {
             Some(BoxKind::Flex) => {
                 // Every in-flow child of a flex container is a flex item (anonymous for text).
                 let kids = self.block_level_children(children, &style, true);
-                LayoutBox { node: Some(n), style, kind: BoxKind::Flex, children: kids, link }
+                LayoutBox { node: Some(n), style, kind: BoxKind::Flex, children: kids, link, order: 0 }
             }
             Some(kind @ (BoxKind::Table | BoxKind::TableRow)) => {
                 let kids = self.block_level_children(children, &style, false);
-                LayoutBox { node: Some(n), style, kind, children: kids, link }
+                LayoutBox { node: Some(n), style, kind, children: kids, link, order: 0 }
             }
             Some(BoxKind::TableCell) | None => {
                 let mut b = self.container(n, style, children, link);
@@ -174,6 +192,7 @@ impl<'a> Builder<'a> {
                                 kind: BoxKind::Inline(items),
                                 children: Vec::new(),
                                 link,
+                                order: 0,
                             };
                             b.children.insert(0, anon);
                             BoxKind::TableCell
@@ -311,7 +330,7 @@ impl<'a> Builder<'a> {
             }
             d => {
                 let kind = if text.is_empty() { BoxKind::Block } else { BoxKind::Inline(vec![text_item(text)]) };
-                let b = LayoutBox { node: None, style: ps.clone(), kind, children: Vec::new(), link };
+                let b = LayoutBox { node: None, style: ps.clone(), kind, children: Vec::new(), link, order: 0 };
                 if d.is_inline_level() && ps.float == Float::None {
                     out.push(Child::Inline(InlineItem::Atomic { lbox: Box::new(b), link }));
                 } else {
@@ -393,10 +412,10 @@ impl<'a> Builder<'a> {
                 })
                 .collect();
             let kind = if has_content(&items) { BoxKind::Inline(items) } else { BoxKind::Block };
-            return LayoutBox { node: Some(n), style, kind, children: Vec::new(), link };
+            return LayoutBox { node: Some(n), style, kind, children: Vec::new(), link, order: 0 };
         }
         let kids = self.block_level_children(children, &style, false);
-        LayoutBox { node: Some(n), style, kind: BoxKind::Block, children: kids, link }
+        LayoutBox { node: Some(n), style, kind: BoxKind::Block, children: kids, link, order: 0 }
     }
 
     /// Wraps runs of inline children in anonymous blocks.
@@ -421,6 +440,7 @@ impl<'a> Builder<'a> {
                         kind: BoxKind::Inline(items),
                         children: Vec::new(),
                         link: None,
+                        order: 0,
                     });
                 }
             }

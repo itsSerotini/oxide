@@ -480,20 +480,8 @@ fn elements(ui: &mut Ui, shell: &mut Shell, tab: TabId, page: &Page, r: Rect) {
 
 /// The union of an element's hit rectangles: its border box (page coordinates).
 pub fn node_box(list: &DisplayList, node: NodeId) -> Option<Rect> {
-    let mut out: Option<Rect> = None;
-    for (r, n) in &list.hits {
-        if *n == node {
-            let r = Rect::new(r.x, r.y, r.w, r.h);
-            out = Some(match out {
-                None => r,
-                Some(o) => {
-                    let (x0, y0) = (o.x.min(r.x), o.y.min(r.y));
-                    Rect::new(x0, y0, o.right().max(r.right()) - x0, o.bottom().max(r.bottom()) - y0)
-                }
-            });
-        }
-    }
-    out
+    let r = list.geometry.box_of(node, &oxide_layout::Scrolled::NOT)?;
+    Some(Rect::new(r.x, r.y, r.w, r.h))
 }
 
 fn rgba(c: Rgba) -> String {
@@ -797,7 +785,7 @@ pub fn page_overlay(
     page: &Page,
     list: &DisplayList,
     frame: Rect,
-    scroll: f32,
+    scrolled: &oxide_layout::Scrolled<'_>,
     actions: &mut Vec<Action>,
     first_action: usize,
 ) {
@@ -812,9 +800,7 @@ pub fn page_overlay(
         actions.truncate(first_action);
         ui.cursor = CursorKind::Default;
         if let Some(m) = ui.input.mouse.filter(|m| frame.contains(*m)) {
-            let offsets = &shell.element_scroll;
-            let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(tab, n)).copied()).unwrap_or(0.0);
-            let node = list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, &off);
+            let node = list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scrolled.page.1, scrolled);
             dt.hovered = node;
             if ui.input.pressed
                 && let Some(n) = node
@@ -825,8 +811,8 @@ pub fn page_overlay(
         }
     }
     let Some(node) = dt.hovered.or(dt.selected) else { return };
-    let Some(b) = node_box(list, node) else { return };
-    let r = Rect::new(frame.x + b.x, frame.y + b.y - scroll, b.w, b.h);
+    let Some(b) = list.geometry.box_of(node, scrolled) else { return };
+    let r = Rect::new(frame.x + b.x, frame.y + b.y - scrolled.page.1, b.w, b.h);
     ui.set_layer(crate::chrome::LAYER_OVERLAY);
     let prev = ui.push_clip(frame);
     ui.quad(Quad::rect(r, p.accent.fade(0.14)).border(tk.size.hairline, p.accent.fade(0.8)));

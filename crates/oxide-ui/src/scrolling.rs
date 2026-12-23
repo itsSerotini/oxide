@@ -1,0 +1,313 @@
+//! Scrolling of elements inside pages, and the wheel.
+//!
+//! The browser owns every scroll position: the wheel moves them here, scripts ask for
+//! changes ([`PointerAsk::ScrollElement`]), and the page is told what became of them.
+//! A page whose `wheel` listeners may cancel scrolling (maps, zoomable pictures) is asked
+//! before the wheel scrolls over them, but not waited for long.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use oxide_core::TabId;
+use oxide_core::script::PointerAsk;
+use oxide_gfx::{Point, Rect};
+use oxide_html::NodeId;
+use oxide_layout::{Geometry, Scrolled};
+
+use crate::shell::Shell;
+
+/// How long the wheel waits for a page's listeners before it scrolls anyway.
+const PATIENCE: Duration = Duration::from_millis(200);
+/// Scrolled elements remembered per page (what a page asks for is untrusted).
+const MAX_ELEMENTS: usize = 10_000;
+
+/// One page's scrolled elements.
+#[derive(Debug, Default)]
+struct Positions {
+    nav: u64,
+    at: HashMap<NodeId, (f32, f32)>,
+    /// Positions scripts asked for, with the document revision they are meant for: they
+    /// keep until the layout of that one says how far it can scroll.
+    asked: HashMap<NodeId, u64>,
+    /// Nodes whose `wheel` listeners may cancel scrolling.
+    listeners: HashSet<NodeId>,
+}
+
+/// A wheel turn the page has been asked about.
+#[derive(Debug)]
+struct Waiting {
+    id: u32,
+    /// The tab (or frame) it was over, and where.
+    page: TabId,
+    mouse: Point,
+    delta: (f32, f32),
+    since: Instant,
+}
+
+/// The wheel over a page, for the page's own listeners.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WheelEvent {
+    pub page: TabId,
+    pub node: Option<NodeId>,
+    pub delta: (f32, f32),
+    /// The browser waits for the answer with this id.
+    pub id: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+pub struct Scrolling {
+    pages: HashMap<TabId, Positions>,
+    waiting: Vec<Waiting>,
+    next_id: u32,
+    /// Elements the browser scrolled, for the page to hear.
+    changed: Vec<(TabId, NodeId, (f32, f32))>,
+    wheels: Vec<WheelEvent>,
+}
+
+impl Scrolling {
+    /// The scrolled elements of a page.
+    pub fn positions(&self, page: TabId, nav: u64) -> HashMap<NodeId, (f32, f32)> {
+        self.pages.get(&page).filter(|p| p.nav == nav).map(|p| p.at.clone()).unwrap_or_default()
+    }
+
+    fn page(&mut self, page: TabId, nav: u64) -> &mut Positions {
+        let p = self.pages.entry(page).or_default();
+        if p.nav != nav {
+            *p = Positions { nav, ..Default::default() };
+        }
+        p
+    }
+
+    /// What the page `nav` shown in `page` says. Returns whether anything may look different.
+    pub fn ask(&mut self, page: TabId, nav: u64, ask: PointerAsk) -> bool {
+        match ask {
+            PointerAsk::ScrollElement { node, x, y, revision } => {
+                let p = self.page(page, nav);
+                if p.at.len() >= MAX_ELEMENTS && !p.at.contains_key(&node) {
+                    return false;
+                }
+                p.at.insert(node, (x, y));
+                p.asked.insert(node, revision);
+                true
+            }
+            PointerAsk::WheelListeners(nodes) => {
+                self.page(page, nav).listeners = nodes.into_iter().collect();
+                false
+            }
+            PointerAsk::WheelDone { id, scroll } => {
+                let Some(w) = self.waiting.iter_mut().find(|w| w.id == id && w.page == page) else { return false };
+                if scroll {
+                    // Due now.
+                    w.since = w.since.checked_sub(PATIENCE).unwrap_or(w.since);
+                } else {
+                    self.waiting.retain(|w| w.id != id);
+                }
+                scroll
+            }
+            PointerAsk::PressTaken => false,
+        }
+    }
+
+    /// Keeps a page's positions to what its layout of `revision` can scroll to.
+    pub fn limit(&mut self, page: TabId, nav: u64, revision: u64, geometry: &Geometry) {
+        let p = self.page(page, nav);
+        if p.at.is_empty() {
+            return;
+        }
+        let max: HashMap<NodeId, (f32, f32)> = geometry.spaces.iter().filter_map(|s| Some((s.scroller()?, s.max))).collect();
+        let mut changed = Vec::new();
+        let asked = &mut p.asked;
+        p.at.retain(|node, at| {
+            if asked.get(node).is_some_and(|&r| r > revision) {
+                return true;
+            }
+            let was_asked = asked.remove(node).is_some();
+            let Some(max) = max.get(node) else { return false };
+            let new = (at.0.min(max.0), at.1.min(max.1));
+            if new != *at || was_asked {
+                *at = new;
+                changed.push((page, *node, new));
+            }
+            true
+        });
+        self.changed.append(&mut changed);
+    }
+
+    /// Forgets pages that are gone.
+    pub fn retain(&mut self, live: impl Fn(TabId) -> bool) {
+        self.pages.retain(|t, _| live(*t));
+        self.waiting.retain(|w| live(w.page));
+    }
+
+    pub fn take_changed(&mut self) -> Vec<(TabId, NodeId, (f32, f32))> {
+        std::mem::take(&mut self.changed)
+    }
+
+    pub fn take_wheels(&mut self) -> Vec<WheelEvent> {
+        std::mem::take(&mut self.wheels)
+    }
+
+    /// Whether a wheel turn waits for a page.
+    pub fn waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+}
+
+/// Elements and the positions they come to.
+type Targets = Vec<(NodeId, (f32, f32))>;
+
+/// How far `scroller`s under page point (x, y) should scroll: on each axis the innermost
+/// one that can still move that way takes it. Returns what they come to and what is left.
+pub fn wheel_targets(g: &Geometry, x: f32, y: f32, delta: (f32, f32), s: &Scrolled<'_>) -> (Targets, (f32, f32)) {
+    let (mut out, mut left): (Targets, _) = (Vec::new(), delta);
+    for sp in g.scrollers_at(x, y, s) {
+        let Some(node) = sp.scroller() else { continue };
+        let (user, at) = (sp.user_scrolls(), sp.offset(s));
+        let axis = |on: bool, at: f32, max: f32, d: &mut f32| {
+            let to = (at + *d).clamp(0.0, max);
+            if !on || *d == 0.0 || (to - at).abs() <= 0.01 {
+                return at;
+            }
+            *d = 0.0;
+            to
+        };
+        let to = (axis(user.0, at.0, sp.max.0, &mut left.0), axis(user.1, at.1, sp.max.1, &mut left.1));
+        if to != at {
+            out.push((node, to));
+        }
+        if left == (0.0, 0.0) {
+            break;
+        }
+    }
+    (out, left)
+}
+
+/// The pages under the pointer, innermost first: frames as drawn last frame, then the tab.
+fn pages_at(shell: &Shell, tab: TabId, m: Point) -> Vec<(TabId, Rect)> {
+    let frames = shell.frame_rects.get(&tab).into_iter().flatten().rev().filter(|(_, r)| r.contains(m)).copied();
+    let own = shell.views.get(&tab).map(|(r, _)| (tab, *r));
+    frames.chain(own).collect()
+}
+
+/// The wheel turned over `tab` at `m`. Pages hear about it, and what is under the pointer
+/// scrolls: now, or once a page that may want the wheel for itself has said it doesn't.
+pub fn wheel(shell: &mut Shell, tab: TabId, m: Point, delta: (f32, f32)) {
+    let pages = pages_at(shell, tab, m);
+    // Only the innermost page's own elements can have it.
+    let Some(&(page, _)) = pages.first() else { return };
+    let mut id = None;
+    if let (Some((nav, doc)), Some(layout), Some(&(view, scroll))) = (shell.page_of(page), shell.layouts.get(&page), shell.views.get(&page))
+    {
+        let at = shell.scrolling.positions(page, nav);
+        let of = |n: NodeId| at.get(&n).copied().unwrap_or_default();
+        let s = Scrolled { page: (0.0, scroll), viewport: (view.w, view.h), of: &of };
+        let node = layout.list.geometry.hit_at_scrolled(m.x - view.x, m.y - view.y + scroll, &s);
+        let listeners = &shell.scrolling.page(page, nav).listeners;
+        let document = &doc.document;
+        let up = |n: &NodeId| (n.index() < document.len()).then(|| document.node(*n).parent.or_else(|| document.shadow_host(*n))).flatten();
+        let listened = listeners.contains(&oxide_html::Document::ROOT) || std::iter::successors(node, up).any(|n| listeners.contains(&n));
+        if listened {
+            shell.scrolling.next_id = shell.scrolling.next_id.wrapping_add(1);
+            id = Some(shell.scrolling.next_id);
+        }
+        shell.scrolling.wheels.push(WheelEvent { page, node, delta, id });
+    }
+    match id {
+        Some(id) => shell.scrolling.waiting.push(Waiting { id, page, mouse: m, delta, since: Instant::now() }),
+        None => scroll_at(shell, tab, m, delta),
+    }
+}
+
+/// Scrolls for the wheel turns that needn't wait any longer.
+pub fn settle(shell: &mut Shell, tab: TabId) {
+    if shell.scrolling.waiting.is_empty() {
+        return;
+    }
+    let (due, waiting) = std::mem::take(&mut shell.scrolling.waiting).into_iter().partition(|w: &Waiting| w.since.elapsed() >= PATIENCE);
+    shell.scrolling.waiting = waiting;
+    for w in due {
+        scroll_at(shell, tab, w.mouse, w.delta);
+    }
+}
+
+/// Scrolls what is under the pointer, from the inside out.
+fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
+    for (page, _) in pages_at(shell, tab, m) {
+        let Some(&(view, scroll)) = shell.views.get(&page) else { continue };
+        let Some((nav, _)) = shell.page_of(page) else { continue };
+        let Some(list) = shell.layouts.get(&page).map(|l| l.list.clone()) else { continue };
+        let at = shell.scrolling.positions(page, nav);
+        let of = |n: NodeId| at.get(&n).copied().unwrap_or_default();
+        let s = Scrolled { page: (0.0, scroll), viewport: (view.w, view.h), of: &of };
+        let (targets, left) = wheel_targets(&list.geometry, m.x - view.x, m.y - view.y + scroll, delta, &s);
+        for (node, to) in targets {
+            let p = shell.scrolling.page(page, nav);
+            p.at.insert(node, to);
+            p.asked.remove(&node);
+            shell.scrolling.changed.push((page, node, to));
+        }
+        delta = left;
+        if !list.geometry.locked {
+            let max = (shell.page_height.get(&page).copied().unwrap_or(0.0) - view.h).max(0.0);
+            let cur = shell.page_scroll.get(&page).copied().unwrap_or(0.0).clamp(0.0, max);
+            let next = (cur + delta.1).clamp(0.0, max);
+            if (next - cur).abs() > 0.01 {
+                shell.page_scroll.insert(page, next);
+                delta.1 = 0.0;
+            }
+        }
+        if delta == (0.0, 0.0) {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxide_layout::Rect as R;
+    use oxide_layout::geometry::{Region, RegionKind, Space, SpaceKind};
+
+    fn space(node: u32, y: f32, h: f32, max: (f32, f32), parent: Option<usize>, user: bool) -> Space {
+        let kind = SpaceKind::Scroll { user: (user, user) };
+        Space { node: Some(NodeId(node)), kind, clip: R::new(0.0, y, 100.0, h), max, scale: (1.0, 1.0), parent }
+    }
+
+    fn two(user: bool) -> Geometry {
+        let hit = |node, y, h, space| Region { rect: R::new(0.0, y, 100.0, h), node: NodeId(node), space, kind: RegionKind::Box };
+        Geometry {
+            spaces: vec![space(1, 0.0, 300.0, (0.0, 300.0), None, true), space(2, 50.0, 100.0, (40.0, 100.0), Some(0), user)],
+            hits: vec![hit(1, 0.0, 300.0, None), hit(2, 50.0, 100.0, Some(0)), hit(3, 50.0, 200.0, Some(1))],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_wheel_goes_to_the_innermost_scroller_that_can_move() {
+        let (g, zero) = (two(true), (0.0, 0.0));
+        let inner = |y: f32| move |n: NodeId| if n == NodeId(2) { (0.0, y) } else { (0.0, 0.0) };
+        let at = |of: &dyn Fn(NodeId) -> (f32, f32), y, d| wheel_targets(&g, 10.0, y, d, &Scrolled { of, ..Scrolled::NOT });
+        assert_eq!(at(&inner(0.0), 60.0, (0.0, 40.0)), (vec![(NodeId(2), (0.0, 40.0))], zero), "inner first");
+        assert_eq!(at(&inner(100.0), 60.0, (0.0, 40.0)), (vec![(NodeId(1), (0.0, 40.0))], zero), "inner at its end: the outer one");
+        assert_eq!(at(&inner(0.0), 200.0, (0.0, -40.0)), (vec![], (0.0, -40.0)), "the outer is already at the top");
+        assert_eq!(at(&inner(0.0), 400.0, (0.0, 40.0)), (vec![], (0.0, 40.0)), "outside every scroller");
+        // Each axis goes to who can move along it.
+        assert_eq!(at(&inner(100.0), 60.0, (10.0, 5.0)), (vec![(NodeId(2), (10.0, 100.0)), (NodeId(1), (0.0, 5.0))], zero));
+        // `overflow: hidden` is for scripts only.
+        assert_eq!(wheel_targets(&two(false), 10.0, 60.0, (0.0, 40.0), &Scrolled::NOT).0, vec![(NodeId(1), (0.0, 40.0))]);
+    }
+
+    #[test]
+    fn positions_scripts_ask_for_wait_for_their_layout() {
+        let mut s = Scrolling::default();
+        let (tab, node) = (TabId(1), NodeId(1));
+        s.ask(tab, 7, PointerAsk::ScrollElement { node, x: 0.0, y: 1e8, revision: 5 });
+        s.limit(tab, 7, 4, &two(true));
+        assert_eq!(s.positions(tab, 7)[&node], (0.0, 1e8), "that layout is of an older document");
+        assert!(s.take_changed().is_empty());
+        s.limit(tab, 7, 5, &two(true));
+        assert_eq!(s.positions(tab, 7)[&node], (0.0, 300.0));
+        assert_eq!(s.take_changed(), [(tab, node, (0.0, 300.0))]);
+        assert!(s.positions(tab, 8).is_empty(), "another page's elements are others");
+    }
+}

@@ -96,6 +96,17 @@ pub enum HostRequest {
         x: f32,
         y: f32,
     },
+    /// A script scrolled an element (`scrollTop = …`), in the document of `revision`.
+    ScrollElement {
+        node: NodeId,
+        x: f32,
+        y: f32,
+        revision: u64,
+    },
+    /// The elements (or the document) whose `wheel` listeners can cancel scrolling.
+    WheelListeners(Vec<NodeId>),
+    /// `mousedown` was cancelled, or a drag started: the press selects no text.
+    PressTaken,
     /// A media element, MediaSource or SourceBuffer call for the renderer's media engine.
     Media(oxide_media::engine::Command),
     /// The page wants this element shown fullscreen (`None`: it left fullscreen). The
@@ -206,12 +217,14 @@ pub(crate) struct State {
     /// Some `MutationObserver` is observing: record DOM changes.
     pub observing: bool,
     pub mutations: Vec<MutationRecord>,
-    /// Border boxes from the browser's last layout, in page coordinates.
+    /// The browser's last layout, and those scripts force in between.
+    pub laid: crate::geometry::Laid,
     pub measuring: crate::measure::Measuring,
-    pub geometry: std::collections::HashMap<NodeId, [f32; 4]>,
-    /// The laid-out page's size and the current scroll position.
-    pub page_size: (f32, f32),
+    /// The page's scroll position, and the elements' that aren't at their start.
     pub scroll: (f32, f32),
+    pub element_scroll: std::collections::HashMap<NodeId, crate::geometry::ElementScroll>,
+    /// Counts changes of the positions and of the viewport.
+    pub scroll_epoch: u64,
     /// What `canPlayType` / `isTypeSupported` can answer yes to (none in tests).
     pub media_caps: oxide_media::Caps,
     /// Routes messages to and from this page's dedicated workers (none until the host
@@ -257,9 +270,10 @@ pub(crate) fn install(doc: Document, url: Url, viewport: (f32, f32)) {
             observing: false,
             mutations: Vec::new(),
             measuring: Default::default(),
-            geometry: Default::default(),
-            page_size: (0.0, 0.0),
+            laid: Default::default(),
             scroll: (0.0, 0.0),
+            element_scroll: Default::default(),
+            scroll_epoch: 0,
             media_caps: oxide_media::Caps::default(),
             workers: None,
         })
@@ -583,6 +597,7 @@ fn set_text(c: &mut Call) -> Result<Value> {
         }
         st.sheet_node_changed(id);
         st.touch();
+        st.mark_grown(id);
     });
     Ok(Value::Undefined)
 }
@@ -602,6 +617,7 @@ fn set_inner_html(c: &mut Call) -> Result<Value> {
         replace_children(st, id, |st| st.doc.set_inner_html(id, &html));
         st.sheet_node_changed(id);
         st.touch();
+        st.mark_grown(id);
         queue_scripts(st, id, true);
     });
     Ok(Value::Undefined)
@@ -651,7 +667,9 @@ fn insert_before(c: &mut Call) -> Result<Value> {
             st.sheet_node_changed(parent);
             st.sheet_node_changed(child);
             st.touch();
+            st.mark_grown(parent);
             if let Some(op) = old_parent {
+                st.mark_grown(op);
                 record_children(st, op, Vec::new(), vec![child], old_siblings.0, old_siblings.1);
             }
             let (prev, next) = (st.doc.node(child).prev_sibling, st.doc.node(child).next_sibling);
@@ -733,6 +751,7 @@ fn remove(c: &mut Call) -> Result<Value> {
         let (parent, prev, next) = (st.doc.node(id).parent, st.doc.node(id).prev_sibling, st.doc.node(id).next_sibling);
         if let Some(p) = parent {
             st.sheet_node_changed(p);
+            st.mark_grown(p);
         }
         st.doc.detach(id);
         track_connection(st, id, was_connected);
@@ -978,46 +997,6 @@ fn set_url(c: &mut Call) -> Result<Value> {
 fn viewport(_: &mut Call) -> Result<Value> {
     let (w, h) = with(|st| st.viewport);
     Ok(Value::list([Value::from(w), Value::from(h)]))
-}
-
-/// `rect(id)`: the element's border box `[x, y, w, h]` in page coordinates from the last
-/// layout, or `null` if it has no box.
-fn rect(c: &mut Call) -> Result<Value> {
-    let id = NodeId(c.number(0)?.unwrap_or(0.0) as u32);
-    let found = with(|st| {
-        st.bring_up_to_date(id);
-        st.box_now(id)
-    });
-    Ok(box_value(found))
-}
-
-/// `finishedRect(id)`: the same from the browser's last layout, for observers.
-fn finished_rect(c: &mut Call) -> Result<Value> {
-    let id = NodeId(c.number(0)?.unwrap_or(0.0) as u32);
-    Ok(box_value(with(|st| st.geometry.get(&id).copied())))
-}
-
-fn box_value(b: Option<[f32; 4]>) -> Value {
-    b.map_or(Value::Null, |b| Value::list(b.iter().map(|v| Value::from(*v as f64))))
-}
-
-/// `[scrollX, scrollY, pageWidth, pageHeight]`.
-fn scroll_state(_: &mut Call) -> Result<Value> {
-    let ((x, y), (w, h)) = with(|st| (st.scroll, st.page_size_now()));
-    Ok(Value::list([x, y, w, h].map(Value::from)))
-}
-
-/// `scrollTo(x, y)`: asks the browser to scroll the page.
-fn scroll_to(c: &mut Call) -> Result<Value> {
-    let x = c.number(0)?.unwrap_or(0.0) as f32;
-    let y = c.number(1)?.unwrap_or(0.0) as f32;
-    let (x, y) = (if x.is_finite() { x.max(0.0) } else { 0.0 }, if y.is_finite() { y.max(0.0) } else { 0.0 });
-    with(|st| {
-        st.requests.retain(|r| !matches!(r, HostRequest::Scroll { .. }));
-        st.requests.push(HostRequest::Scroll { x, y });
-        st.scroll = (x, y);
-    });
-    Ok(Value::Undefined)
 }
 
 /// Local storage per origin: `lsGet(key)`, `lsKeys()`, `lsSet(key, value)` (false when over
@@ -1552,10 +1531,6 @@ pub(crate) fn register(engine: &mut Engine) {
         ("navigate", navigate, 1),
         ("setUrl", set_url, 1),
         ("viewport", viewport, 0),
-        ("rect", rect, 1),
-        ("finishedRect", finished_rect, 1),
-        ("scrollState", scroll_state, 0),
-        ("scrollTo", scroll_to, 2),
         ("postMessage", post_message, 4),
         ("decodeUtf8", decode_utf8, 1),
         ("lsGet", ls_get, 1),
@@ -1612,7 +1587,7 @@ pub(crate) fn register(engine: &mut Engine) {
         ("isFocusable", is_focusable, 1),
         ("hovered", hovered, 0),
     ];
-    let table = [table, crate::css::NATIVES, crate::text::NATIVES].concat();
+    let table = [table, crate::geometry::NATIVES, crate::css::NATIVES, crate::text::NATIVES].concat();
     engine.register("__oxide", &table);
 }
 
@@ -1667,6 +1642,7 @@ impl State {
         self.typed.remove(&n);
         self.form.values.insert(n, v);
         self.interaction_dirty = true;
+        self.mark_grown(n);
     }
 }
 

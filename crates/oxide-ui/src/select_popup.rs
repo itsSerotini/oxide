@@ -119,20 +119,7 @@ impl SelectPopup {
 /// The select's box on screen, from the page's last layout and where it was drawn.
 fn anchor(shell: &Shell, tab: TabId, node: NodeId) -> Option<Rect> {
     let (frame, scroll) = *shell.views.get(&tab)?;
-    let list = &shell.layouts.get(&tab)?.list;
-    let mut r: Option<oxide_layout::Rect> = None;
-    for (h, n) in &list.hits {
-        if *n == node {
-            r = Some(match r {
-                None => *h,
-                Some(u) => {
-                    let (x0, y0) = (u.x.min(h.x), u.y.min(h.y));
-                    oxide_layout::Rect::new(x0, y0, (u.x + u.w).max(h.x + h.w) - x0, (u.y + u.h).max(h.y + h.h) - y0)
-                }
-            });
-        }
-    }
-    let r = r?;
+    let r = shell.with_scrolled(tab, |list, s| list.geometry.box_of(node, s))??;
     Some(Rect::new(frame.x + r.x, frame.y + r.y - scroll, r.w, r.h))
 }
 

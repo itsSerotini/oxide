@@ -20,35 +20,24 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     // Smooth, clamped page scrolling.
     let content_h = shell.page_height.get(&tab.id).copied().unwrap_or(frame.h);
     let max_scroll = (content_h - frame.h).max(0.0);
-    let mut wheel = if ui.input.mouse.is_some_and(|m| frame.contains(m)) && !shell.palette.open && shell.select.is_none() {
-        ui.input.scroll
-    } else {
-        0.0
-    };
-    // Frames under the pointer take the wheel first (as drawn last frame), then scroll
-    // containers (as laid out last frame).
-    if wheel != 0.0
-        && let Some(m) = ui.input.mouse
-        && scroll_frame(shell, tab.id, m, wheel)
+    if (ui.input.scroll, ui.input.scroll_x) != (0.0, 0.0)
+        && !shell.palette.open
+        && shell.select.is_none()
+        && let Some(m) = ui.input.mouse.filter(|m| frame.contains(*m))
     {
-        wheel = 0.0;
-    }
-    if wheel != 0.0
-        && let (Some(m), Some(c)) = (ui.input.mouse, shell.layouts.get(&tab.id))
-    {
-        let page_y = shell.page_scroll.get(&tab.id).copied().unwrap_or(0.0);
-        let offsets = &shell.element_scroll;
-        let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(tab.id, n)).copied()).unwrap_or(0.0);
-        if let Some((node, next)) = crate::webview::wheel_target(&c.list, m.x - frame.x, m.y - frame.y + page_y, wheel, &off) {
-            shell.element_scroll.insert((tab.id, node), next);
-            wheel = 0.0;
+        if shell.views.contains_key(&tab.id) {
+            crate::scrolling::wheel(shell, tab.id, m, (ui.input.scroll_x, ui.input.scroll));
+        } else {
+            *shell.page_scroll.entry(tab.id).or_insert(0.0) += ui.input.scroll;
         }
     }
+    crate::scrolling::settle(shell, tab.id);
+    ui.wants_redraw |= shell.scrolling.waiting();
     let target = shell.page_scroll.entry(tab.id).or_insert(0.0);
-    *target += wheel;
     *target = target.clamp(0.0, max_scroll);
     let target = *target;
-    let scroll = ui.animate(id(("page.scroll", tab.id)), target, tk.motion.scroll).round();
+    let took = if shell.scroll_jumps.remove(&tab.id) { 0.0 } else { tk.motion.scroll };
+    let scroll = ui.animate(id(("page.scroll", tab.id)), target, took).round();
 
     let progress = tab.load_progress();
     let height = if tab.hibernated {
@@ -567,16 +556,18 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
             actions.push(Action::PageScroll { tab: tab.id, nav: tab.nav, x: 0.0, y: scroll });
             // Everything the page emits from here on is withdrawn while the picker is on.
             let first_action = actions.len();
-            let offsets = &shell.element_scroll;
-            let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(tab.id, n)).copied()).unwrap_or(0.0);
+            shell.scrolling.limit(tab.id, tab.nav, list.revision, &list.geometry);
+            let at = shell.scrolling.positions(tab.id, tab.nav);
+            let of = |n| at.get(&n).copied().unwrap_or_default();
+            let scrolled = oxide_layout::Scrolled { page: (0.0, scroll), viewport: (frame.w, frame.h), of: &of };
             let mut embeds = Vec::new();
             shell.views.insert(tab.id, (frame, scroll));
             let selection = shell.selections.entry(tab.id).or_default();
-            let height = crate::webview::paint(ui, tab.id, page, &list, frame, scroll, &off, actions, &mut embeds, selection);
+            let height = crate::webview::paint(ui, tab.id, page, &list, frame, &scrolled, actions, &mut embeds, selection);
             let mut rects = Vec::new();
             frames(ui, shell, tab.id, tab.nav, embeds, actions, &mut rects);
             shell.frame_rects.insert(tab.id, rects);
-            crate::devtools::page_overlay(ui, shell, tab.id, page, &list, frame, scroll, actions, first_action);
+            crate::devtools::page_overlay(ui, shell, tab.id, page, &list, frame, &scrolled, actions, first_action);
             height
         }
         LoadState::Failed(err) => error_page(ui, tab, err, frame, actions),
@@ -620,12 +611,14 @@ fn frames(
                         let scroll = shell.page_scroll.get(&id).copied().unwrap_or(0.0).clamp(0.0, max).round();
                         actions.push(Action::PageGeometry { tab: id, nav, list: crate::shell::LayoutRef(list.clone()) });
                         actions.push(Action::PageScroll { tab: id, nav, x: 0.0, y: scroll });
-                        let offsets = &shell.element_scroll;
-                        let off = |s: &oxide_layout::display::Scroller| s.node.and_then(|n| offsets.get(&(id, n)).copied()).unwrap_or(0.0);
+                        shell.scrolling.limit(id, nav, list.revision, &list.geometry);
+                        let at = shell.scrolling.positions(id, nav);
+                        let of = |n| at.get(&n).copied().unwrap_or_default();
+                        let scrolled = oxide_layout::Scrolled { page: (0.0, scroll), viewport: (e.rect.w, e.rect.h), of: &of };
                         let mut inner = Vec::new();
                         shell.views.insert(id, (e.rect, scroll));
                         let selection = shell.selections.entry(id).or_default();
-                        let h = crate::webview::paint(ui, id, &page, &list, e.rect, scroll, &off, actions, &mut inner, selection);
+                        let h = crate::webview::paint(ui, id, &page, &list, e.rect, &scrolled, actions, &mut inner, selection);
                         shell.page_height.insert(id, h);
                         frames(ui, shell, id, nav, inner, actions, rects);
                     }
@@ -651,25 +644,6 @@ fn frames(
         }
         ui.restore_clip(prev);
     }
-}
-
-/// The wheel over a frame scrolls the innermost one that can still move that way.
-/// Returns whether one took it.
-fn scroll_frame(shell: &mut Shell, root: oxide_core::TabId, m: Point, wheel: f32) -> bool {
-    let Some(rects) = shell.frame_rects.get(&root) else { return false };
-    for &(id, r) in rects.iter().rev() {
-        if !r.contains(m) {
-            continue;
-        }
-        let max = (shell.page_height.get(&id).copied().unwrap_or(0.0) - r.h).max(0.0);
-        let cur = shell.page_scroll.get(&id).copied().unwrap_or(0.0).clamp(0.0, max);
-        let next = (cur + wheel).clamp(0.0, max);
-        if (next - cur).abs() > 0.01 {
-            shell.page_scroll.insert(id, next);
-            return true;
-        }
-    }
-    false
 }
 
 fn error_page(ui: &mut Ui, tab: &Tab, err: &PageError, frame: Rect, actions: &mut Vec<Action>) -> f32 {

@@ -26,9 +26,9 @@ pub enum PageEvent {
     Hover(Option<oxide_html::NodeId>),
     /// Where the pointer is over the page (viewport CSS px), every frame it is there.
     Pointer(f32, f32),
-    /// Primary button pressed / released over the page.
-    Down(Option<oxide_html::NodeId>),
-    Up(Option<oxide_html::NodeId>),
+    /// A button (0: primary, 1: middle, 2: secondary) pressed / released over the page.
+    Down(Option<oxide_html::NodeId>, u16),
+    Up(Option<oxide_html::NodeId>, u16),
     /// A press or drag in a text field: the caret goes here (`true`: extending the
     /// selection).
     Caret(oxide_html::NodeId, usize, bool),
@@ -143,8 +143,10 @@ pub struct Shell {
     pub palette: Palette,
     pub page_scroll: HashMap<TabId, f32>,
     pub page_height: HashMap<TabId, f32>,
-    /// Scroll offsets of scroll containers inside pages, per tab and element.
-    pub element_scroll: HashMap<(TabId, oxide_html::NodeId), f32>,
+    /// Pages that scripts scrolled: they are there at once, without the wheel's animation.
+    pub scroll_jumps: std::collections::HashSet<TabId>,
+    /// Scroll positions of elements inside pages, and the wheel.
+    pub scrolling: crate::scrolling::Scrolling,
     /// Page layouts, cached per tab and viewport width.
     pub layouts: HashMap<TabId, crate::webview::CachedLayout>,
     /// Lays pages out off the UI thread (`None` in tests: layout runs inline).
@@ -187,7 +189,8 @@ impl Shell {
             palette: Palette::default(),
             page_scroll: HashMap::new(),
             page_height: HashMap::new(),
-            element_scroll: HashMap::new(),
+            scroll_jumps: Default::default(),
+            scrolling: Default::default(),
             layouts: HashMap::new(),
             layout_worker: None,
             frames: Default::default(),
@@ -223,6 +226,15 @@ impl Shell {
             oxide_core::LoadState::Loaded(p) => Some((self.browser.tab(id)?.nav, p.clone())),
             _ => None,
         }
+    }
+
+    /// Calls `f` with the layout and the scroll positions `id` was last drawn with.
+    pub fn with_scrolled<R>(&self, id: TabId, f: impl FnOnce(&oxide_layout::DisplayList, &oxide_layout::Scrolled<'_>) -> R) -> Option<R> {
+        let (view, scroll) = *self.views.get(&id)?;
+        let at = self.scrolling.positions(id, self.page_of(id)?.0);
+        let of = |n| at.get(&n).copied().unwrap_or_default();
+        let s = oxide_layout::Scrolled { page: (0.0, scroll), viewport: (view.w, view.h), of: &of };
+        Some(f(&self.layouts.get(&id)?.list, &s))
     }
 
     pub fn apply(&mut self, action: Action, now: Instant) -> Option<WindowAction> {

@@ -2541,6 +2541,7 @@ dependencies = [
  "oxide-css",
  "oxide-html",
  "oxide-js",
+ "oxide-layout",
  "oxide-media",
  "oxide-net",
  "parking_lot",
@@ -2617,6 +2618,7 @@ version = "0.1.0"
 dependencies = [
  "oxide-css",
  "oxide-html",
+ "serde",
 ]
 
 [[package]]

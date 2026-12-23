@@ -14,6 +14,7 @@
 mod canvas;
 mod css;
 mod engine;
+mod geometry;
 mod input;
 mod measure;
 mod modules;
@@ -628,33 +629,66 @@ impl Runtime {
         natives::with(|st| {
             let changed = st.viewport != (w, h) && st.viewport.0 > 0.0;
             st.viewport = (w, h);
+            st.moved();
             st.user_acted(changed);
         });
         self.call_global("__oxide_resize", &[]);
     }
 
-    /// The browser laid the page out: each element's border box (page coordinates) and
-    /// the page size. Geometry APIs answer from this until the next layout, or until a
-    /// script measures what it has just restyled.
+    /// Where the browser's layout put things, for tests: elements' border boxes on the
+    /// unscrolled page, later ones on top, and the page size.
     pub fn set_layout(&mut self, boxes: impl IntoIterator<Item = (NodeId, [f32; 4])>, page: (f32, f32)) {
         let now = natives::with(|st| st.doc.revision);
         self.set_layout_of(now, boxes, page);
     }
 
-    /// [`Runtime::set_layout`] for the document's `revision`. Scripts that have measured a
-    /// newer document since keep seeing that one; observers see this layout.
+    /// [`Runtime::set_layout`] for the document's `revision`.
     pub fn set_layout_of(&mut self, revision: u64, boxes: impl IntoIterator<Item = (NodeId, [f32; 4])>, page: (f32, f32)) {
+        use oxide_layout::geometry::{Region, RegionKind};
+        let region = |(node, [x, y, w, h]): (NodeId, [f32; 4])| Region {
+            rect: oxide_layout::Rect::new(x, y, w, h),
+            node,
+            space: None,
+            kind: RegionKind::Box,
+        };
+        let hits = boxes.into_iter().map(region).collect();
+        self.set_geometry(revision, std::sync::Arc::new(oxide_layout::Geometry { hits, ..Default::default() }), page);
+    }
+
+    /// The browser laid the document's `revision` out. Geometry APIs answer from this until
+    /// the next layout, or until a script measures what it has just changed: those keep
+    /// seeing the newer document, while observers see this layout.
+    pub fn set_geometry(&mut self, revision: u64, geometry: std::sync::Arc<oxide_layout::Geometry>, page: (f32, f32)) {
         natives::with(|st| {
-            st.geometry = boxes.into_iter().collect();
-            st.page_size = page;
+            let nodes = st.nodes_in(revision);
+            st.laid = geometry::Laid::new(geometry, page, nodes);
             st.layout_came(revision);
+            st.limit_scrolls(revision);
         });
         self.call_global("__oxide_geometry", &[]);
     }
 
+    /// The user scrolled an element (or the browser kept a script's position to its
+    /// limits): fires `scroll` at it.
+    pub fn set_element_scroll(&mut self, node: NodeId, x: f32, y: f32) {
+        let changed = natives::with(|st| {
+            let revision = st.revision_now();
+            let old = st.scroll_of(node);
+            st.element_scroll.insert(node, geometry::ElementScroll { at: (x, y), revision });
+            st.moved();
+            old != st.scroll_of(node)
+        });
+        if changed {
+            self.call_global("__oxide_elementScrolled", &[Value::from(node.0)]);
+        }
+    }
+
     /// The page was scrolled (by the user or after a `scrollTo`): fires `scroll`.
     pub fn set_scroll(&mut self, x: f32, y: f32) {
-        let changed = natives::with(|st| std::mem::replace(&mut st.scroll, (x, y)) != (x, y));
+        let changed = natives::with(|st| {
+            st.moved();
+            std::mem::replace(&mut st.scroll, (x, y)) != (x, y)
+        });
         if changed {
             self.call_global("__oxide_scrolled", &[]);
         }
@@ -669,6 +703,8 @@ impl Drop for Runtime {
 
 #[cfg(test)]
 mod compat_tests;
+#[cfg(test)]
+mod geometry_tests;
 #[cfg(test)]
 mod limits_tests;
 #[cfg(test)]

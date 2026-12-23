@@ -98,9 +98,10 @@
       this.isTrusted = false;
       this._stop = false;
       this._stopNow = false;
+      this._passive = false;
       this._path = [];
     }
-    preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+    preventDefault() { if (this.cancelable && !this._passive) this.defaultPrevented = true; }
     stopPropagation() { this._stop = true; }
     stopImmediatePropagation() { this._stop = true; this._stopNow = true; }
     get returnValue() { return !this.defaultPrevented; }
@@ -146,6 +147,8 @@
     getPredictedEvents() { return []; }
   }
   class WheelEvent extends MouseEvent {
+    get wheelDeltaX() { return -2.5 * this.deltaX; } get wheelDeltaY() { return -2.5 * this.deltaY; }
+    get wheelDelta() { return this.wheelDeltaY || this.wheelDeltaX; }
     constructor(t, i = {}) { super(t, i); this.deltaX = i.deltaX || 0; this.deltaY = i.deltaY || 0; this.deltaZ = i.deltaZ || 0; this.deltaMode = i.deltaMode || 0; }
   }
   Object.assign(WheelEvent, { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
@@ -215,6 +218,24 @@
     return m;
   }
 
+  // Which nodes have `wheel` listeners that could cancel scrolling: the browser waits for
+  // the page only over those. The document stands for listeners on the window too.
+  const wheelTypes = new Set(['wheel', 'mousewheel']);
+  const isWholePage = (t) => t === global || t === document || t === document.documentElement || t === document.body;
+  const wheelNodes = new Set();
+  let wheelNodesQueued = false;
+  function wheelListenersChanged(target) {
+    const id = target === global ? 0 : target.__oxideId;
+    if (typeof id !== 'number') return;
+    const m = listenerMap(target, false), props = handlerProps.get(target);
+    const active = [...wheelTypes].some((t) => (m && (m.get(t) || []).some((l) => !l.passive)) || (props && typeof props.get(t) === 'function'));
+    if (active === wheelNodes.has(id)) return;
+    if (active) wheelNodes.add(id); else wheelNodes.delete(id);
+    if (wheelNodesQueued) return;
+    wheelNodesQueued = true;
+    setTimeout(() => { wheelNodesQueued = false; O.wheelListeners([...wheelNodes]); }, 0);
+  }
+
   class EventTarget {
     addEventListener(type, fn, opts) {
       if (!fn) return;
@@ -226,16 +247,20 @@
       const m = listenerMap(this, true);
       const list = m.get(type) || [];
       if (!list.some((l) => l.fn === fn && l.capture === capture)) {
-        list.push({ fn, capture, once });
+        // Browsers don't wait for listeners on the whole page before scrolling.
+        const passive = !!(opts && opts.passive !== undefined ? opts.passive : wheelTypes.has(type) && isWholePage(this));
+        list.push({ fn, capture, once, passive });
         if (signal) signal.addEventListener('abort', () => this.removeEventListener(type, fn, capture), { once: true });
       }
       m.set(type, list);
+      if (wheelTypes.has(type)) wheelListenersChanged(this);
     }
     removeEventListener(type, fn, opts) {
       const capture = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
       const m = listenerMap(this, false);
       if (!m || !m.has(type)) return;
       m.set(type, m.get(type).filter((l) => !(l.fn === fn && l.capture === capture)));
+      if (wheelTypes.has(type)) wheelListenersChanged(this);
     }
     dispatchEvent(ev) { return dispatch(this, ev); }
   }
@@ -282,10 +307,12 @@
       if (phase === 1 && !l.capture) continue;
       if (phase === 3 && l.capture) continue;
       if (l.once) target.removeEventListener(ev.type, l.fn, l.capture);
+      ev._passive = l.passive;
       try {
         if (typeof l.fn === 'function') l.fn.call(target, ev);
         else if (l.fn && typeof l.fn.handleEvent === 'function') l.fn.handleEvent(ev);
       } catch (e) { reportError(e); }
+      ev._passive = false;
       if (ev._stopNow) return;
     }
     if (phase !== 1) {
@@ -630,7 +657,71 @@
   class DOMRect extends DOMRectReadOnly {}
   const mkRect = (x, y, w, h) => new DOMRect(x, y, w, h);
   const rect = () => new DOMRect();
-  const isRootEl = (el) => el === document.documentElement || el === document.body;
+  // Sizes and scrolling of elements. The root element stands for the viewport and the page.
+  const clientSize = (el, axis) => {
+    if (el === document.documentElement) return axis ? innerHeight : innerWidth;
+    const m = O.metrics(el.__oxideId), r = m && O.rect(el.__oxideId);
+    return r ? Math.max(0, Math.round(r[2 + axis] - (axis ? m[0] + m[2] : m[1] + m[3]))) : 0;
+  };
+  const scrollSize = (el, axis) => {
+    if (el === document.documentElement) return Math.max(axis ? innerHeight : innerWidth, Math.round(O.scrollState(true)[2 + axis]));
+    const m = O.metrics(el.__oxideId, true);
+    return m ? Math.max(Math.round(m[4 + axis]), clientSize(el, axis)) : 0;
+  };
+  const offsetIn = (el, axis) => {
+    const r = O.pageRect(el.__oxideId), parent = r && el.offsetParent;
+    if (!parent) return r ? Math.round(r[axis]) : 0;
+    if (parent === document.body) return Math.round(r[axis]);
+    const p = O.pageRect(parent.__oxideId), m = O.metrics(parent.__oxideId);
+    return Math.round(r[axis] - (p ? p[axis] : 0) - (m ? m[axis ? 0 : 3] : 0));
+  };
+  const scrollPosition = (el) => (el === document.documentElement ? O.scrollState() : O.elScroll(el.__oxideId));
+  const scrollElement = (el, x, y) => {
+    const page = el === document.documentElement;
+    if (page ? O.scrollTo(Number(x) || 0, Number(y) || 0) : O.setElScroll(el.__oxideId, Number(x) || 0, Number(y) || 0)) queueScroll(page ? document : el);
+  };
+  const scrollArguments = (x, y, rest) => (x !== null && typeof x === 'object' ? [x.left ?? rest[0], x.top ?? rest[1]] : [x ?? rest[0], y ?? rest[1]]);
+  // An element's padding box, in the viewport.
+  const paddingBox = (el) => {
+    const r = O.rect(el.__oxideId) || [0, 0, 0, 0], m = O.metrics(el.__oxideId) || [0, 0, 0, 0];
+    return mkRect(r[0] + m[3], r[1] + m[0], r[2] - m[1] - m[3], r[3] - m[0] - m[2]);
+  };
+  // How far to scroll a view of [v0, v1] to have [a0, a1] in it as `scrollIntoView` was told.
+  const alignBy = (how, a0, a1, v0, v1) => {
+    if (how === 'center') return (a0 + a1 - v0 - v1) / 2;
+    if (how === 'end') return a1 - v1;
+    if (how === 'nearest') {
+      if (a0 >= v0 === a1 <= v1) return 0; // all of it shows, or it fills the view
+      return a0 < v0 === a1 - a0 <= v1 - v0 ? a0 - v0 : a1 - v1;
+    }
+    return a0 - v0;
+  };
+  // `scroll` events come at most once a frame, `scrollend` when it has been still.
+  const scrolledTargets = new Set(), scrollEnds = new Map();
+  const queueScroll = (t) => {
+    if (!scrolledTargets.size) setTimeout(() => { const all = [...scrolledTargets]; scrolledTargets.clear(); all.forEach(fireScroll); recheckIntersections(); }, 16);
+    scrolledTargets.add(t);
+  };
+  const fireScroll = (t) => {
+    clearTimeout(scrollEnds.get(t));
+    scrollEnds.set(t, setTimeout(() => { scrollEnds.delete(t); dispatch(t, trusted(new Event('scrollend', { bubbles: t === document }))); }, 150));
+    dispatch(t, trusted(new Event('scroll', { bubbles: t === document })));
+  };
+  // What is at a point of the viewport, topmost first, as seen from `scope` (a document or
+  // shadow root): elements in other shadow trees show as their hosts.
+  const elementsAt = (scope, x, y) => {
+    x = Number(x); y = Number(y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError('The provided double value is non-finite.');
+    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight || (scope.nodeType === 9 && scope !== document)) return [];
+    const out = new Set();
+    for (const id of O.hitTest(x, y)) {
+      let n = wrap(id), root = n.getRootNode();
+      while (root !== scope && isShadowRoot(root)) { n = root.host; root = n.getRootNode(); }
+      out.add(n);
+    }
+    if (scope === document && O.scrollState()[2] > 0) out.add(document.documentElement);
+    return [...out];
+  };
 
   function nextElement(id, dir) {
     for (let s = dir > 0 ? O.next(id) : O.prev(id); s !== null; s = dir > 0 ? O.next(s) : O.prev(s))
@@ -934,44 +1025,48 @@
       if (around && !around.hasAttribute('for') && !own.includes(around)) own.push(around);
       return own;
     }
-    // Geometry comes from the browser's last layout (page coordinates) and scroll.
+    // Geometry comes from the browser's last layout, or one forced to answer (`geometry.rs`).
     scrollIntoView(arg) {
-      const r = O.rect(this.__oxideId);
-      if (!r) return;
-      const s = O.scrollState();
-      const block = arg === false ? 'end' : (arg && typeof arg === 'object' && arg.block) || 'start';
-      let y = r[1];
-      if (block === 'center') y = r[1] - (innerHeight - r[3]) / 2;
-      else if (block === 'end') y = r[1] + r[3] - innerHeight;
-      else if (block === 'nearest') y = r[1] < s[1] ? r[1] : r[1] + r[3] > s[1] + innerHeight ? r[1] + r[3] - innerHeight : s[1];
-      O.scrollTo(s[0], Math.max(0, Math.min(y, Math.max(0, s[3] - innerHeight))));
+      const o = arg === false ? { block: 'end' } : arg && typeof arg === 'object' ? arg : {};
+      for (const id of O.scrollers(this.__oxideId)) {
+        const view = id < 0 ? mkRect(0, 0, innerWidth, innerHeight) : paddingBox(wrap(id));
+        const r = this.getBoundingClientRect();
+        const dx = alignBy(o.inline || 'nearest', r.left, r.right, view.left, view.right);
+        const dy = alignBy(o.block || 'start', r.top, r.bottom, view.top, view.bottom);
+        const [x, y] = scrollPosition(id < 0 ? document.documentElement : wrap(id));
+        if (dx || dy || id < 0) scrollElement(id < 0 ? document.documentElement : wrap(id), x + dx, y + dy);
+      }
     }
-    scrollTo(x, y) { if (isRootEl(this)) global.scrollTo(x, y); }
+    scrollTo(x, y) { const at = scrollPosition(this); scrollElement(this, ...scrollArguments(x, y, at)); }
     scroll(x, y) { this.scrollTo(x, y); }
-    scrollBy(x, y) { if (isRootEl(this)) global.scrollBy(x, y); }
-    getBoundingClientRect() {
-      const r = O.rect(this.__oxideId);
-      if (!r) return rect();
-      const s = O.scrollState();
-      return mkRect(r[0] - s[0], r[1] - s[1], r[2], r[3]);
-    }
-    getClientRects() { return O.rect(this.__oxideId) ? [this.getBoundingClientRect()] : []; }
+    scrollBy(x, y) { const at = scrollPosition(this), by = scrollArguments(x, y, [0, 0]); scrollElement(this, at[0] + by[0], at[1] + by[1]); }
+    getBoundingClientRect() { const r = O.rect(this.__oxideId); return r ? mkRect(...r) : rect(); }
+    getClientRects() { const r = O.rect(this.__oxideId); return r ? [mkRect(...r)] : []; }
     get offsetWidth() { const r = O.rect(this.__oxideId); return r ? Math.round(r[2]) : 0; }
     get offsetHeight() { const r = O.rect(this.__oxideId); return r ? Math.round(r[3]) : 0; }
-    // No computed styles in the page: positioned ancestors aren't known, so the
-    // offset parent is the body (exact for the common unpositioned case).
-    get offsetParent() { return !O.rect(this.__oxideId) || isRootEl(this) ? null : document.body; }
-    get offsetTop() { const r = O.rect(this.__oxideId); return r && this.offsetParent ? Math.round(r[1]) : 0; }
-    get offsetLeft() { const r = O.rect(this.__oxideId); return r && this.offsetParent ? Math.round(r[0]) : 0; }
-    get clientWidth() { if (this === document.documentElement) return innerWidth; const r = O.rect(this.__oxideId); return r ? Math.round(r[2]) : 0; }
-    get clientHeight() { if (this === document.documentElement) return innerHeight; const r = O.rect(this.__oxideId); return r ? Math.round(r[3]) : 0; }
-    get clientTop() { return 0; } get clientLeft() { return 0; }
-    get scrollWidth() { if (isRootEl(this)) return Math.max(innerWidth, Math.round(O.scrollState()[2])); return this.clientWidth; }
-    get scrollHeight() { if (isRootEl(this)) return Math.max(innerHeight, Math.round(O.scrollState()[3])); return this.clientHeight; }
-    get scrollTop() { return isRootEl(this) ? O.scrollState()[1] : 0; }
-    set scrollTop(v) { if (isRootEl(this)) global.scrollTo(O.scrollState()[0], v); }
-    get scrollLeft() { return isRootEl(this) ? O.scrollState()[0] : 0; }
-    set scrollLeft(v) { if (isRootEl(this)) global.scrollTo(v, O.scrollState()[1]); }
+    get offsetParent() {
+      const m = O.metrics(this.__oxideId);
+      if (this === document.documentElement || this === document.body || (m ? m[7] : !O.rect(this.__oxideId))) return null;
+      for (let e = this.parentElement; e; e = e.parentElement) {
+        if (e === document.body) return e;
+        const p = O.metrics(e.__oxideId);
+        if (p && p[6]) return e;
+        if (!(m && m[6]) && ['TD', 'TH', 'TABLE'].includes(e.tagName)) return e;
+      }
+      return null;
+    }
+    get offsetTop() { return offsetIn(this, 1); }
+    get offsetLeft() { return offsetIn(this, 0); }
+    get clientWidth() { return clientSize(this, 0); }
+    get clientHeight() { return clientSize(this, 1); }
+    get clientTop() { const m = O.metrics(this.__oxideId); return m ? Math.round(m[0]) : 0; }
+    get clientLeft() { const m = O.metrics(this.__oxideId); return m ? Math.round(m[3]) : 0; }
+    get scrollWidth() { return scrollSize(this, 0); }
+    get scrollHeight() { return scrollSize(this, 1); }
+    get scrollTop() { return scrollPosition(this)[1]; }
+    set scrollTop(v) { scrollElement(this, scrollPosition(this)[0], v); }
+    get scrollLeft() { return scrollPosition(this)[0]; }
+    set scrollLeft(v) { scrollElement(this, v, scrollPosition(this)[1]); }
     attachShadow() { return this; }
     // <canvas>: a 2D context drawing into a native bitmap (no WebGL).
     getContext(kind) {
@@ -1062,9 +1157,9 @@
   }
   // `el.onclick = fn` style handlers.
   const handlerTypes = ['click', 'dblclick', 'mousedown', 'mouseup', 'mouseover', 'mouseout', 'mousemove', 'mouseenter', 'mouseleave',
-    'keydown', 'keyup', 'keypress', 'input', 'change', 'submit', 'focus', 'blur', 'load', 'error', 'scroll', 'resize',
+    'keydown', 'keyup', 'keypress', 'input', 'change', 'submit', 'focus', 'blur', 'load', 'error', 'scroll', 'scrollend', 'resize',
     'readystatechange', 'pointerdown', 'pointerup', 'pointermove', 'pointerover', 'pointerout', 'pointerenter', 'pointerleave',
-    'pointercancel', 'contextmenu', 'wheel', 'animationstart', 'animationend', 'animationiteration', 'transitionend', 'transitionstart',
+    'pointercancel', 'gotpointercapture', 'lostpointercapture', 'contextmenu', 'auxclick', 'wheel', 'animationstart', 'animationend', 'animationiteration', 'transitionend', 'transitionstart',
     'transitionrun', 'transitioncancel', 'select', 'selectionchange', 'paste', 'copy', 'cut', 'drag', 'dragstart', 'dragend', 'dragover',
     'dragenter', 'dragleave', 'drop', 'reset', 'invalid', 'toggle', 'beforeinput', 'focusin', 'focusout', 'abort', 'cancel', 'close',
     'loadstart', 'progress', 'loadend', 'popstate', 'hashchange', 'pageshow', 'pagehide', 'beforeunload', 'unload', 'message',
@@ -1073,7 +1168,12 @@
   for (const t of handlerTypes) {
     Object.defineProperty(EventTarget.prototype, 'on' + t, {
       get() { const m = handlerProps.get(this); return (m && m.get(t)) || null; },
-      set(fn) { let m = handlerProps.get(this); if (!m) { m = new Map(); handlerProps.set(this, m); } m.set(t, typeof fn === 'function' ? fn : null); },
+      set(fn) {
+        let m = handlerProps.get(this);
+        if (!m) { m = new Map(); handlerProps.set(this, m); }
+        m.set(t, typeof fn === 'function' ? fn : null);
+        if (wheelTypes.has(t)) wheelListenersChanged(this);
+      },
       configurable: true,
     });
   }
@@ -2241,7 +2341,8 @@
     writeln(...s) { this.write(...s); }
     open() { return this; } close() {}
     execCommand() { return false; }
-    elementFromPoint() { return null; }
+    elementFromPoint(x, y) { return elementsAt(this, x, y)[0] || null; }
+    elementsFromPoint(x, y) { return elementsAt(this, x, y); }
   }
 
   for (const [C, names] of [[DocumentFragment, ['children', 'childElementCount', 'firstElementChild', 'lastElementChild', 'append', 'prepend',
@@ -3585,6 +3686,8 @@
     get delegatesFocus() { return false; }
     get slotAssignment() { return 'named'; }
     get activeElement() { return null; }
+    elementFromPoint(x, y) { return elementsAt(this, x, y)[0] || null; }
+    elementsFromPoint(x, y) { return elementsAt(this, x, y); }
     getElementById(id) { return this.querySelector('[id="' + String(id).replace(/["\\]/g, '\\$&') + '"]'); }
   }
   Element.prototype.attachShadow = function (init) {
@@ -3989,24 +4092,26 @@
     takeRecords() { return []; }
     _check() {
       const s = O.scrollState(); const laidOut = s[2] > 0 || s[3] > 0;
-      const vw = innerWidth, vh = innerHeight;
-      const px = (m, size) => (m.pct ? (m.v * size) / 100 : m.v);
-      const [mt, mr, mb, ml] = this._margin.map((m, i) => px(m, i % 2 ? vw : vh));
-      const root = mkRect(-ml, -mt, vw + ml + mr, vh + mt + mb);
+      const inRoot = this.root && this.root.nodeType === 1 ? this.root : null;
+      const base = inRoot ? paddingBox(inRoot) : mkRect(0, 0, innerWidth, innerHeight);
+      const [mt, mr, mb, ml] = this._margin.map((m, i) => (m.pct ? (m.v * (i % 2 ? base.width : base.height)) / 100 : m.v));
+      const root = mkRect(base.left - ml, base.top - mt, base.width + ml + mr, base.height + mt + mb);
       const entries = [];
       for (const [el, was] of this._targets) {
-        const r = laidOut ? O.finishedRect(el.__oxideId) : null;
+        const r = laidOut && !(inRoot && !inRoot.contains(el)) ? O.finishedRect(el.__oxideId, inRoot ? inRoot.__oxideId : -1) : null;
         let hit = !laidOut, ratio = hit ? 1 : 0, br = rect(), ir = rect();
         if (r) {
-          const x = r[0] - s[0], y = r[1] - s[1];
-          br = mkRect(x, y, r[2], r[3]);
-          const x0 = Math.max(x, root.left), y0 = Math.max(y, root.top), x1 = Math.min(x + r[2], root.right), y1 = Math.min(y + r[3], root.bottom);
+          br = mkRect(r[0], r[1], r[2], r[3]);
+          // The rest is the part its scroll containers show.
+          const x0 = Math.max(r[4], root.left), y0 = Math.max(r[5], root.top), x1 = Math.min(r[6], root.right), y1 = Math.min(r[7], root.bottom);
           hit = x1 >= x0 && y1 >= y0;
-          if (hit) { ir = mkRect(x0, y0, x1 - x0, y1 - y0); const area = r[2] * r[3]; ratio = area > 0 ? ((x1 - x0) * (y1 - y0)) / area : 1; }
+          if (hit) { ir = mkRect(x0, y0, x1 - x0, y1 - y0); const area = r[2] * r[3]; ratio = area > 0 ? Math.min(1, ((x1 - x0) * (y1 - y0)) / area) : 1; }
         }
-        if (was !== hit) {
-          this._targets.set(el, hit);
-          entries.push(new IntersectionObserverEntry({ target: el, isIntersecting: hit, intersectionRatio: ratio, boundingClientRect: br, intersectionRect: ir, rootBounds: root, time: O.now() }));
+        // How many thresholds it has reached; none is not intersecting, as in Chrome.
+        const reached = hit ? this.thresholds.filter((t) => t <= ratio).length : 0;
+        if (was !== reached) {
+          this._targets.set(el, reached);
+          entries.push(new IntersectionObserverEntry({ target: el, isIntersecting: reached > 0, intersectionRatio: ratio, boundingClientRect: br, intersectionRect: ir, rootBounds: root, time: O.now() }));
         }
       }
       if (entries.length) this._cb.call(this, entries, this);
@@ -4347,16 +4452,9 @@
       subtle: new SubtleCrypto(),
     },
     structuredClone(...args) { return messaging.structuredClone(...args); },
-    scrollTo(x, y) {
-      if (x && typeof x === 'object') { const s = O.scrollState(); y = x.top ?? s[1]; x = x.left ?? s[0]; }
-      O.scrollTo(Number(x) || 0, Number(y) || 0);
-    },
-    scroll(x, y) { this.scrollTo(x, y); },
-    scrollBy(x, y) {
-      const s = O.scrollState();
-      if (x && typeof x === 'object') { y = x.top ?? 0; x = x.left ?? 0; }
-      O.scrollTo(s[0] + (Number(x) || 0), s[1] + (Number(y) || 0));
-    },
+    scrollTo(x, y) { document.documentElement.scrollTo(x, y); },
+    scroll(x, y) { document.documentElement.scrollTo(x, y); },
+    scrollBy(x, y) { document.documentElement.scrollBy(x, y); },
     focus() {}, blur() {}, print() {}, stop() {},
     // Same-window messaging (no frames yet): delivered to this window as a task.
     postMessage(data, targetOrigin) {
@@ -4668,21 +4766,147 @@
     }
   }
   // Where the pointer is (viewport CSS px), from the browser, and how it last moved.
-  const pointerAt = { x: 0, y: 0, dx: 0, dy: 0, buttons: 0 };
+  const pointerAt = { x: 0, y: 0, dx: 0, dy: 0, buttons: 0, clicks: 0, pressed: null };
+  const heldKeys = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
   function mouseInit(el, init) {
     let ox = 0, oy = 0;
     if (el && el.getBoundingClientRect) { const r = el.getBoundingClientRect(); ox = pointerAt.x - r.left; oy = pointerAt.y - r.top; }
     const sx = global.scrollX || 0, sy = global.scrollY || 0;
     return Object.assign({ clientX: pointerAt.x, clientY: pointerAt.y, pageX: pointerAt.x + sx, pageY: pointerAt.y + sy, screenX: pointerAt.x, screenY: pointerAt.y,
-      offsetX: ox, offsetY: oy, movementX: pointerAt.dx, movementY: pointerAt.dy, buttons: pointerAt.buttons }, init);
+      offsetX: ox, offsetY: oy, movementX: pointerAt.dx, movementY: pointerAt.dy, buttons: pointerAt.buttons, composed: true, ...heldKeys }, init);
   }
+  // `setPointerCapture`: the element that gets the pointer's events until it is released.
+  let captured = null, toCapture = null;
+  function captureTarget(el) {
+    if (captured !== toCapture) {
+      const from = captured;
+      captured = toCapture;
+      if (from && from.isConnected) dispatch(from, trusted(new PointerEvent('lostpointercapture', mouseInit(from, { bubbles: true, view: global }))));
+      if (captured) dispatch(captured, trusted(new PointerEvent('gotpointercapture', mouseInit(captured, { bubbles: true, view: global }))));
+    }
+    if (captured && !captured.isConnected) captured = toCapture = null;
+    return captured || el;
+  }
+  Object.assign(Element.prototype, {
+    setPointerCapture(id) {
+      if (Number(id) !== 1) throw new DOMException('No active pointer with the given id is found.', 'NotFoundError');
+      if (!this.isConnected) throw new DOMException('The element is not in the document.', 'InvalidStateError');
+      if (pointerAt.buttons) toCapture = this;
+    },
+    releasePointerCapture(id) {
+      if (Number(id) !== 1) throw new DOMException('No active pointer with the given id is found.', 'NotFoundError');
+      if (toCapture === this) toCapture = null;
+    },
+    hasPointerCapture(id) { return Number(id) === 1 && toCapture === this; },
+  });
+
+  // Drag and drop within the page. A drag starts when the pointer moves with the button
+  // down on something draggable; its events then take the place of the pointer's.
+  class DataTransferItem {
+    constructor(type, value) { this.kind = typeof value === 'string' ? 'string' : 'file'; this.type = type; Object.defineProperty(this, '_value', { value }); }
+    getAsString(cb) { if (this.kind === 'string' && cb) setTimeout(() => cb(this._value), 0); }
+    getAsFile() { return this.kind === 'file' ? this._value : null; }
+    webkitGetAsEntry() { return null; }
+  }
+  class DataTransferItemList extends Array {
+    static get [Symbol.species]() { return Array; }
+    add(value, type) {
+      const item = typeof value === 'object' && value ? new DataTransferItem(value.type || '', value) : new DataTransferItem(String(type).toLowerCase(), String(value));
+      if (item.kind === 'string' && this.some((i) => i.kind === 'string' && i.type === item.type)) throw new DOMException('An item of this type is already there.', 'NotSupportedError');
+      this.push(item);
+      return item;
+    }
+    remove(i) { this.splice(i, 1); }
+    clear() { this.length = 0; }
+  }
+  class FileList extends Array { static get [Symbol.species]() { return Array; } item(i) { return this[i >>> 0] ?? null; } }
+  const dataFormat = (f) => { f = String(f).toLowerCase(); return f === 'text' ? 'text/plain' : f === 'url' ? 'text/uri-list' : f; };
+  class DataTransfer {
+    constructor() {
+      this.dropEffect = 'none'; this.effectAllowed = 'none';
+      Object.defineProperties(this, { items: { value: new DataTransferItemList(), enumerable: true }, _mode: { value: 'readwrite', writable: true } });
+    }
+    get types() { return Object.freeze([...new Set(this.items.map((i) => (i.kind === 'file' ? 'Files' : i.type)))]); }
+    get files() { return listOf(FileList, this._mode === 'protected' ? [] : this.items.filter((i) => i.kind === 'file').map((i) => i._value)); }
+    getData(f) {
+      const item = this._mode === 'protected' ? null : this.items.find((i) => i.kind === 'string' && i.type === dataFormat(f));
+      return item ? item._value : '';
+    }
+    setData(f, v) {
+      if (this._mode !== 'readwrite') return;
+      this.clearData(f);
+      this.items.add(String(v), dataFormat(f));
+    }
+    clearData(f) {
+      if (this._mode !== 'readwrite') return;
+      for (let i = this.items.length - 1; i >= 0; i--) if (this.items[i].kind === 'string' && (f === undefined || this.items[i].type === dataFormat(f))) this.items.remove(i);
+    }
+    setDragImage() {}
+  }
+  Object.assign(global, { DataTransfer, DataTransferItem, DataTransferItemList, FileList });
+  let drag = null; // { source, x, y, data?, over?, drops? }
+  const draggableAt = (el) => {
+    for (let e = el; e; e = e.parentElement) {
+      const d = e.getAttribute('draggable');
+      if (d === 'true' || (d !== 'false' && ((e.tagName === 'A' && e.hasAttribute('href')) || e.tagName === 'IMG'))) return e;
+    }
+    return null;
+  };
+  const dragEvent = (type, el, cancelable = true) => {
+    drag.data._mode = type === 'dragstart' ? 'readwrite' : type === 'drop' ? 'readonly' : 'protected';
+    const ev = trusted(new DragEvent(type, mouseInit(el, { bubbles: true, cancelable, view: global, dataTransfer: drag.data })));
+    dispatch(el, ev);
+    return ev.defaultPrevented;
+  };
+  // Returns whether the move belongs to a drag.
+  function dragMove(el) {
+    if (!drag) return false;
+    if (!drag.data) {
+      if (Math.abs(pointerAt.x - drag.x) < 4 && Math.abs(pointerAt.y - drag.y) < 4) return false;
+      drag.data = new DataTransfer();
+      drag.data.effectAllowed = 'uninitialized';
+      if (drag.source.tagName === 'A') drag.data.setData('text/uri-list', drag.source.href);
+      else if (drag.source.tagName === 'IMG') drag.data.setData('text/uri-list', drag.source.src);
+      if (!drag.source.isConnected || dragEvent('dragstart', drag.source)) { drag = null; return false; }
+      O.pressTaken();
+      toCapture = null;
+      dispatch(captureTarget(el), trusted(new PointerEvent('pointercancel', mouseInit(el, { bubbles: true, view: global }))));
+    }
+    const allowed = drag.data.effectAllowed;
+    const effect = { none: 'none', link: 'link', linkMove: 'link', move: 'move' }[allowed] || 'copy';
+    if (drag.source.isConnected) dragEvent('drag', drag.source);
+    if (drag.over !== el) {
+      const from = drag.over;
+      drag.over = el;
+      drag.data.dropEffect = effect;
+      dragEvent('dragenter', el);
+      if (from && from.isConnected) dragEvent('dragleave', from, false);
+    }
+    drag.data.dropEffect = effect;
+    const taken = dragEvent('dragover', el), chosen = drag.data.dropEffect;
+    drag.drops = taken && chosen !== 'none' && (allowed === 'uninitialized' || allowed === 'all' || allowed.toLowerCase().includes(chosen));
+    return true;
+  }
+  function dragEnd(el) {
+    const { drops, over, data } = drag;
+    const effect = drops ? data.dropEffect : 'none';
+    if (drops) dragEvent('drop', over && over.isConnected ? over : el);
+    else if (over && over.isConnected) dragEvent('dragleave', over, false);
+    data.dropEffect = effect;
+    if (drag.source.isConnected) dragEvent('dragend', drag.source, false);
+    drag = null;
+    pointerAt.clicks = -1; // no click follows
+  }
+
   global.__oxide_mousemove = (id, x, y) => {
     pointerAt.dx = x - pointerAt.x; pointerAt.dy = y - pointerAt.y;
     pointerAt.x = x; pointerAt.y = y;
-    const el = id === null ? null : wrap(id);
-    if (!el) return;
-    dispatch(el, trusted(new PointerEvent('pointermove', mouseInit(el, { bubbles: true, cancelable: true, view: global, pointerType: 'mouse', isPrimary: true }))));
-    dispatch(el, trusted(new MouseEvent('mousemove', mouseInit(el, { bubbles: true, cancelable: true, view: global }))));
+    // A press keeps the pointer's events coming when it leaves the page.
+    const under = id === null ? (pointerAt.buttons ? document.documentElement : null) : wrap(id);
+    if (!under || dragMove(under)) return;
+    const el = captureTarget(under);
+    dispatch(el, trusted(new PointerEvent('pointermove', mouseInit(el, { bubbles: true, cancelable: true, view: global, button: -1, pressure: pointerAt.buttons ? 0.5 : 0 }))));
+    if (el.isConnected) dispatch(el, trusted(new MouseEvent('mousemove', mouseInit(el, { bubbles: true, cancelable: true, view: global }))));
   };
   global.__oxide_dispatchClick = (id) => {
     const el = wrap(id);
@@ -4699,38 +4923,77 @@
   function trusted(ev) { ev.isTrusted = true; return ev; }
   global.__oxide_click = (id) => {
     const el = wrap(id);
-    if (el) dispatchActivation(el, trusted(new MouseEvent('click', mouseInit(el, { bubbles: true, cancelable: true, view: global, button: 0, detail: 1, buttons: 0 }))));
+    if (!el || pointerAt.clicks < 0) return;
+    const init = mouseInit(el, { bubbles: true, cancelable: true, view: global, button: 0, detail: pointerAt.clicks || 1, buttons: 0 });
+    dispatchActivation(el, trusted(new PointerEvent('click', init)));
+    if (init.detail === 2 && el.isConnected) dispatch(el, trusted(new MouseEvent('dblclick', init)));
+    pointerAt.clicks = 0;
+  };
+  // → whether the browser may scroll.
+  global.__oxide_wheel = (id, deltaX, deltaY, cancelable, shiftKey, ctrlKey, altKey, metaKey) => {
+    const el = id === null ? document.documentElement : wrap(id);
+    const init = mouseInit(el, { bubbles: true, cancelable, view: global, deltaX, deltaY, shiftKey, ctrlKey, altKey, metaKey });
+    const wheel = dispatch(el, trusted(new WheelEvent('wheel', init)));
+    return dispatch(el, trusted(new WheelEvent('mousewheel', init))) && wheel;
   };
   // `down` / `up` → whether the default action may proceed.
   global.__oxide_pointer = (kind, id, button) => {
-    const el = wrap(id);
-    if (!el) return true;
-    pointerAt.buttons = kind === 'down' ? 1 : 0;
-    const init = mouseInit(el, { bubbles: true, cancelable: true, view: global, button, pointerType: 'mouse', isPrimary: true });
-    const a = dispatch(el, trusted(new PointerEvent('pointer' + kind, init)));
-    const b = dispatch(el, trusted(new MouseEvent('mouse' + kind, init)));
+    const under = id === null ? document.documentElement : wrap(id);
+    const bit = [1, 4, 2][button] || 0, down = kind === 'down';
+    if (down) {
+      // Presses in quick succession at one place count up (`detail`; the second is a double click).
+      const last = pointerAt.pressed, now = O.now();
+      const again = last && last.button === button && now - last.at < 500 && Math.abs(last.x - pointerAt.x) < 4 && Math.abs(last.y - pointerAt.y) < 4;
+      pointerAt.pressed = { button, at: now, x: pointerAt.x, y: pointerAt.y, count: again ? last.count + 1 : 1 };
+      pointerAt.buttons |= bit;
+      drag = null;
+    } else {
+      pointerAt.buttons &= ~bit;
+      if (drag && drag.data && button === 0) { dragEnd(under); return true; }
+      drag = null;
+    }
+    const detail = pointerAt.pressed ? pointerAt.pressed.count : 0;
+    if (button === 0) pointerAt.clicks = detail;
+    const el = captureTarget(under);
+    const init = mouseInit(el, { bubbles: true, cancelable: true, view: global, button, detail, pressure: pointerAt.buttons ? 0.5 : 0 });
+    const a = dispatch(el, trusted(new PointerEvent('pointer' + kind, { ...init, detail: 0 })));
+    if (down) pointerAt.noMouse = !a;
+    // A cancelled `pointerdown` takes the press's mouse events with it.
+    const b = pointerAt.noMouse || !el.isConnected || dispatch(el, trusted(new MouseEvent('mouse' + kind, init)));
+    if (down && button === 0) {
+      if (!b) O.pressTaken();
+      else { const source = draggableAt(under); if (source) drag = { source, x: pointerAt.x, y: pointerAt.y }; }
+    }
+    if (!down) {
+      toCapture = null;
+      captureTarget(el);
+      if (button !== 0 && el.isConnected) dispatch(el, trusted(new PointerEvent('auxclick', init)));
+      if (button === 2 && el.isConnected) dispatch(el, trusted(new PointerEvent('contextmenu', init)));
+    }
     return a && b;
   };
   global.__oxide_hover = (oldId, newId) => {
     const from = oldId === null ? null : wrap(oldId);
     const to = newId === null ? null : wrap(newId);
-    const chain = (n) => { const out = []; for (let e = n; e && e.nodeType === 1; e = e.parentElement) out.push(e); return out; };
+    const chain = (n) => { const out = []; for (let e = n; e; ) { out.push(e); const root = e.parentElement ? null : e.getRootNode(); e = e.parentElement || (root && isShadowRoot(root) ? root.host : null); } return out; };
     const a = chain(from), b = chain(to);
-    if (from) {
-      dispatch(from, trusted(new MouseEvent('mouseout', mouseInit(from, { bubbles: true, view: global, relatedTarget: to }))));
-      dispatch(from, trusted(new PointerEvent('pointerout', { bubbles: true, view: global, relatedTarget: to })));
-      for (const e of a) if (!b.includes(e)) dispatch(e, trusted(new MouseEvent('mouseleave', { view: global, relatedTarget: to })));
-    }
-    if (to) {
-      dispatch(to, trusted(new MouseEvent('mouseover', mouseInit(to, { bubbles: true, view: global, relatedTarget: from }))));
-      dispatch(to, trusted(new PointerEvent('pointerover', { bubbles: true, view: global, relatedTarget: from })));
-      for (const e of b.slice().reverse()) if (!a.includes(e)) dispatch(e, trusted(new MouseEvent('mouseenter', { view: global, relatedTarget: from })));
+    for (const [C, kind] of [[PointerEvent, 'pointer'], [MouseEvent, 'mouse']]) {
+      const fire = (el, type, bubbles, relatedTarget) => dispatch(el, trusted(new C(kind + type, mouseInit(el, { bubbles, cancelable: bubbles, composed: bubbles, view: global, relatedTarget }))));
+      if (from) {
+        fire(from, 'out', true, to);
+        for (const e of a) if (!b.includes(e)) fire(e, 'leave', false, to);
+      }
+      if (to) {
+        fire(to, 'over', true, from);
+        for (const e of b.slice().reverse()) if (!a.includes(e)) fire(e, 'enter', false, from);
+      }
     }
   };
   global.__oxide_focus = (id, visible) => doFocus(id === null ? null : wrap(id), visible);
   // → whether the default action may proceed.
   global.__oxide_key = (type, id, key, code, shiftKey, ctrlKey, altKey, metaKey, repeat) => {
     const el = id === null ? document : wrap(id);
+    Object.assign(heldKeys, { ctrlKey, shiftKey, altKey, metaKey });
     const ev = trusted(new KeyboardEvent(type, { bubbles: true, cancelable: true, view: global, key, code, shiftKey, ctrlKey, altKey, metaKey, repeat }));
     // Legacy fields some pages still read.
     const kc = key.length === 1 ? key.toUpperCase().charCodeAt(0) : ({ Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, ' ': 32 })[key] || 0;
@@ -4855,7 +5118,8 @@
   // So do media elements, once the page's scripts have run.
   setTimeout(() => global.__oxide_mediaParsed(), 0);
   global.__oxide_geometry = () => { fireResize(); recheckIntersections(); recheckResizes(); };
-  global.__oxide_scrolled = () => { dispatch(document, new Event('scroll')); dispatch(global, new Event('scroll')); recheckIntersections(); };
+  global.__oxide_scrolled = () => { fireScroll(document); recheckIntersections(); };
+  global.__oxide_elementScrolled = (id) => { fireScroll(wrap(id)); recheckIntersections(); };
   global.__oxide_fetchDone = (id, ok, status, statusText, url, body, headers) => {
     const p = pending.get(id);
     if (!p) return;

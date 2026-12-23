@@ -68,6 +68,12 @@ pub enum LoadEvent {
         x: f32,
         y: f32,
     },
+    /// What the page wants of the window that shows it (checked by the broker).
+    Pointer {
+        tab: TabId,
+        nav: u64,
+        ask: crate::script::PointerAsk,
+    },
     /// The renderer was stopped because it hung: by the watchdog, or `by_user` choosing
     /// *Stop*. The tab shows the stopped page.
     Hung {

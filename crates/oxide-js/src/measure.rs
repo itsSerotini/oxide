@@ -9,16 +9,22 @@
 //! box after the viewport changed, is laid out here before it is measured, by the same cascade and layout. Only text is measured
 //! more simply: the page's fonts are in the browser. Its layout replaces this one soon.
 //!
-//! Not covered: boxes that didn't exist in the last layout, those moved by a change
-//! beside them, and those sized by a custom property set on themselves. They keep the
-//! last layout's answer, as does everything once the page has spent its share of time.
+//! An element made since the last layout is laid out when it is measured too, and so is
+//! one whose content changed when its scroll size is (`list.scrollTop = list.scrollHeight`
+//! after adding a line). They get less of the time: pages that build themselves measure
+//! many new elements, most of which nobody will see at that size.
+//!
+//! Not covered: boxes moved by a change beside them, and those sized by a custom property
+//! set on themselves. They keep the last layout's answer, as does everything once the page
+//! has spent its share of time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use oxide_html::NodeId;
+use oxide_html::{Document, NodeId};
 use oxide_layout::{FontSpec, TextMeasurer};
 
+use crate::geometry::Laid;
 use crate::natives::State;
 
 /// Time a page may spend on forced layouts at once, and the share of its life after that.
@@ -30,16 +36,22 @@ const AFTER_INPUT: Duration = Duration::from_millis(250);
 /// The same after the window's size changed, when pages lay everything out again.
 const AFTER_RESIZE: Duration = Duration::from_millis(800);
 
+/// Changed nodes remembered between layouts. Past that, any may have changed.
+const MAX_GROWN: usize = 1000;
+
 struct Forced {
     revision: u64,
-    boxes: HashMap<NodeId, [f32; 4]>,
-    page_size: (f32, f32),
+    laid: Laid,
 }
 
 pub(crate) struct Measuring {
     /// Elements restyled by a script, with the document revision that first has it, and
     /// whether that can only show in the boxes inside (custom properties).
     restyled: HashMap<NodeId, (u64, bool)>,
+    /// Nodes whose children or text a script changed, with the revision that has it.
+    grown: HashMap<NodeId, u64>,
+    /// How many nodes each published revision has that no layout came for yet.
+    published: VecDeque<(u64, usize)>,
     /// The viewport changed.
     resized: bool,
     /// The last forced layout, while the browser's is of an older document.
@@ -52,13 +64,34 @@ pub(crate) struct Measuring {
 
 impl Default for Measuring {
     fn default() -> Self {
-        Self { restyled: HashMap::new(), resized: false, forced: None, spent: Duration::ZERO, since: Instant::now() }
+        Self {
+            restyled: HashMap::new(),
+            grown: HashMap::new(),
+            published: VecDeque::new(),
+            resized: false,
+            forced: None,
+            spent: Duration::ZERO,
+            since: Instant::now(),
+        }
     }
 }
 
 impl Measuring {
     fn allowed(&self) -> Duration {
         BURST + self.since.elapsed().mul_f64(SHARE)
+    }
+
+    /// The layout a script forced, while it is the newest.
+    pub fn forced(&self) -> Option<&Laid> {
+        self.forced.as_ref().map(|f| &f.laid)
+    }
+
+    pub fn anything_restyled(&self) -> bool {
+        !self.restyled.is_empty()
+    }
+
+    pub fn is_restyled(&self, id: NodeId) -> bool {
+        self.restyled.contains_key(&id)
     }
 }
 
@@ -82,9 +115,29 @@ impl State {
         *e = (at, e.1 && inside);
     }
 
+    /// The children or the text of `id` changed.
+    pub fn mark_grown(&mut self, id: NodeId) {
+        let at = self.doc.revision + 1;
+        if self.measuring.grown.len() < MAX_GROWN {
+            self.measuring.grown.insert(id, at);
+        } else {
+            self.measuring.grown.insert(Document::ROOT, at);
+        }
+    }
+
     /// The document as it is now goes to the browser.
     pub fn next_revision(&mut self) {
         self.doc.revision += 1;
+        self.measuring.published.push_back((self.doc.revision, self.doc.len()));
+    }
+
+    /// How many nodes the document of `revision` had, forgetting older ones.
+    pub fn nodes_in(&mut self, revision: u64) -> usize {
+        let p = &mut self.measuring.published;
+        while p.front().is_some_and(|&(r, _)| r < revision) {
+            p.pop_front();
+        }
+        p.front().filter(|&&(r, _)| r == revision).map_or(self.doc.len(), |&(_, n)| n)
     }
 
     /// The user did something (or resized the window: `resized`).
@@ -96,50 +149,62 @@ impl State {
 
     /// The browser's layout of `revision` is in.
     pub fn layout_came(&mut self, revision: u64) {
-        let width = self.page_size.0;
+        let width = self.laid.page.0;
         let m = &mut self.measuring;
         // One for the size before a resize may still have been on its way.
         let fits = (width - self.viewport.0).abs() <= 0.5;
         m.resized &= !fits;
         m.restyled.retain(|_, (r, _)| *r > revision);
+        m.grown.retain(|_, r| *r > revision);
         m.forced.take_if(|f| f.revision <= revision && fits);
     }
 
-    /// `id`'s box in the newest layout of either side.
-    pub fn box_now(&self, id: NodeId) -> Option<[f32; 4]> {
-        self.measuring.forced.as_ref().map_or(&self.geometry, |f| &f.boxes).get(&id).copied()
-    }
-
-    pub fn page_size_now(&self) -> (f32, f32) {
-        self.measuring.forced.as_ref().map_or(self.page_size, |f| f.page_size)
-    }
-
-    /// Lays the page out if `id`'s box is known to be out of date.
-    pub fn bring_up_to_date(&mut self, id: NodeId) {
+    /// Lays the page out if `id`'s box is known to be out of date, or (`content`) what it
+    /// scrolls to.
+    pub fn bring_up_to_date(&mut self, id: NodeId, content: bool) {
         let m = &self.measuring;
-        if m.restyled.is_empty() && !m.resized || self.box_now(id).is_none() || self.viewport.0 < 1.0 {
+        if self.laid.page == (0.0, 0.0) || self.viewport.0 < 1.0 {
             return;
         }
-        let mut at = Some(id);
-        while let Some(n) = at {
-            if m.restyled.get(&n).is_some_and(|(_, inside)| !inside || n != id) {
-                break;
+        let up = |n: NodeId| std::iter::successors(Some(n), |&n| self.doc.node(n).parent.or_else(|| self.doc.shadow_host(n)));
+        if id != Document::ROOT && self.box_now(id).is_none() {
+            // Hidden elements have none either, but they were there for the last layout.
+            if id.index() >= self.laid_now().nodes && self.doc.is_connected(id) {
+                self.force_layout(0.5);
             }
-            at = self.doc.node(n).parent.or_else(|| self.doc.shadow_host(n));
+            return;
         }
-        if at.is_none() && !m.resized || m.spent >= m.allowed() {
+        let restyled = |n: NodeId| m.restyled.get(&n).is_some_and(|(_, inside)| !inside || n != id);
+        if m.resized || (!m.restyled.is_empty() && up(id).any(restyled)) {
+            self.force_layout(1.0);
+        } else if content && m.grown.keys().chain(m.restyled.keys()).any(|&n| n == Document::ROOT || up(n).any(|a| a == id)) {
+            self.force_layout(0.5);
+        }
+    }
+
+    /// Lays the page out if a script has changed anything about it.
+    pub fn bring_all_up_to_date(&mut self) {
+        let m = &self.measuring;
+        if self.laid.page != (0.0, 0.0) && self.viewport.0 >= 1.0 && (m.resized || !m.restyled.is_empty() || !m.grown.is_empty()) {
+            self.force_layout(0.5);
+        }
+    }
+
+    /// Lays the page out, unless more than `share` of the time for that is spent.
+    fn force_layout(&mut self, share: f64) {
+        if self.measuring.spent >= self.measuring.allowed().mul_f64(share) {
             return;
         }
         let t = Instant::now();
         let styles = self.all_styles();
         // Pictures keep the size they had: only the browser knows them.
-        let sizes = |n: NodeId| self.box_now(n).map(|b| (b[2], b[3])).filter(|s| s.0 > 0.0 && s.1 > 0.0);
+        let sizes = |n: NodeId| self.box_now(n).map(|b| (b.w, b.h)).filter(|s| s.0 > 0.0 && s.1 > 0.0);
         let (w, h) = self.viewport;
         let (list, _) = oxide_layout::layout_document_with(&self.doc, &styles, &self.form, w, h, &mut Approximate, &sizes);
-        let boxes = list.element_boxes().into_iter().collect();
-        let revision = self.doc.revision + u64::from(self.dirty);
-        self.measuring.forced = Some(Forced { revision, boxes, page_size: (list.width, list.height) });
+        let laid = Laid::new(list.geometry, (list.width, list.height), self.doc.len());
+        self.measuring.forced = Some(Forced { revision: self.revision_now(), laid });
         self.measuring.restyled.clear();
+        self.measuring.grown.clear();
         self.measuring.resized = false;
         self.measuring.spent += t.elapsed();
         tracing::debug!(ms = t.elapsed().as_secs_f32() * 1000.0, "layout forced by a script");

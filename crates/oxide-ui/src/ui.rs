@@ -36,6 +36,10 @@ pub struct Input {
     pub double_click: bool,
     /// Wheel delta; positive scrolls content up (towards the end).
     pub scroll: f32,
+    /// The same sideways (Shift and the wheel, tilting wheels, touchpads).
+    pub scroll_x: f32,
+    /// The other buttons that went down or up over the window (1: middle, 2: right).
+    pub other_buttons: Vec<(u16, bool)>,
     /// Enter/Space on the keyboard-focused control.
     pub activate: bool,
     /// Ctrl/Cmd held: links open in a new tab.
@@ -52,6 +56,8 @@ impl Input {
         self.released = false;
         self.double_click = false;
         self.scroll = 0.0;
+        self.scroll_x = 0.0;
+        self.other_buttons.clear();
         self.activate = false;
     }
 }

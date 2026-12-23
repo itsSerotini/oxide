@@ -141,10 +141,7 @@ impl Runtime {
                 st.interaction_dirty = true;
             });
         }
-        let proceed = match node {
-            Some(n) => self.call_value("__oxide_pointer", &[Value::from("down"), id(Some(n)), Value::from(button)]).truthy(),
-            None => true,
-        };
+        let proceed = self.call_value("__oxide_pointer", &[Value::from("down"), id(node), Value::from(button)]).truthy();
         if proceed && button == 0 {
             let target =
                 with(|st| node.and_then(|n| std::iter::once(n).chain(st.doc.ancestors(n)).find(|&a| form::is_focusable(&st.doc, a))));
@@ -162,9 +159,16 @@ impl Runtime {
                 st.interaction_dirty = true;
             });
         }
-        if let Some(n) = node {
-            self.call_value("__oxide_pointer", &[Value::from("up"), id(Some(n)), Value::from(button)]);
-        }
+        self.call_value("__oxide_pointer", &[Value::from("up"), id(node), Value::from(button)]);
+    }
+
+    /// The wheel turned over `node`: `wheel` events, which can only be cancelled if the
+    /// browser waits for the answer (`cancelable`). Whether it may scroll.
+    pub fn wheel(&mut self, node: Option<NodeId>, (dx, dy): (f32, f32), m: Modifiers, cancelable: bool) -> bool {
+        let mods = [m.shift, m.ctrl, m.alt, m.meta].map(Value::from);
+        let mut args = vec![id(node), Value::from(dx), Value::from(dy), Value::from(cancelable)];
+        args.extend(mods);
+        self.call_value("__oxide_wheel", &args).truthy()
     }
 
     /// A click (press and release on the same element): `click` plus its default action.
@@ -306,13 +310,14 @@ impl Runtime {
                 "End" => f32::INFINITY,
                 _ => return,
             };
-            let max = (st.page_size.1 - st.viewport.1).max(0.0);
+            let max = (st.laid.page.1 - st.viewport.1).max(0.0);
             let (x, y) = st.scroll;
             let to = (y + dy).clamp(0.0, max);
             if (to - y).abs() < 0.5 {
                 return;
             }
             st.scroll = (x, to);
+            st.moved();
             st.requests.retain(|r| !matches!(r, crate::HostRequest::Scroll { .. }));
             st.requests.push(crate::HostRequest::Scroll { x, y: to });
         });
@@ -534,6 +539,7 @@ impl Runtime {
             }
             st.typed.insert(f);
             st.form.values.insert(f, value);
+            st.mark_grown(f);
             st.form.caret = new_caret;
             st.form.anchor = None;
             st.interaction_dirty = true;

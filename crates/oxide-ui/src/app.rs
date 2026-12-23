@@ -279,7 +279,19 @@ impl ApplicationHandler<Wake> for App {
                 };
                 if current {
                     w.shell.page_scroll.insert(tab, y);
+                    w.shell.scroll_jumps.insert(tab);
                     changed = true;
+                }
+                continue;
+            }
+            if let LoadEvent::Pointer { tab, nav, ask } = ev {
+                if w.shell.page_of(tab).is_some_and(|(n, _)| n == nav) {
+                    if ask == oxide_core::script::PointerAsk::PressTaken {
+                        w.shell.selections.entry(tab).or_default().clear();
+                        changed = true;
+                    } else {
+                        changed |= w.shell.scrolling.ask(tab, nav, ask);
+                    }
                 }
                 continue;
             }
@@ -364,10 +376,13 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::MouseInput { state, button, .. } => w.on_mouse(state, button, event_loop),
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / w.gfx.scale(),
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * 48.0, -y * 48.0),
+                    MouseScrollDelta::PixelDelta(p) => (-(p.x as f32) / w.gfx.scale(), -(p.y as f32) / w.gfx.scale()),
                 };
+                // Shift turns the wheel sideways.
+                let (dx, dy) = if w.modifiers.shift_key() && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
+                w.input.scroll_x += dx;
                 w.input.scroll += dy;
                 w.window.request_redraw();
             }
@@ -460,6 +475,7 @@ impl WindowState {
         for a in actions {
             self.apply(a, event_loop);
         }
+        self.route_scrolling();
         self.dispatch_loads();
         self.persist(false);
         self.update_cursor();
@@ -492,6 +508,7 @@ impl WindowState {
         self.shell.frames.retain_tabs(|t| live.contains(&t), &mut self.loader);
         let frames = &self.shell.frames;
         self.loader.retain(|t| live.contains(&t) || frames.get(t).is_some());
+        self.shell.scrolling.retain(|t| live.contains(&t) || frames.get(t).is_some());
 
         let requests = self.shell.browser.take_load_requests();
         if requests.is_empty() {
@@ -557,35 +574,29 @@ impl WindowState {
         }
     }
 
+    /// Tells pages about the wheel, and about their elements that scrolled.
+    fn route_scrolling(&mut self) {
+        use oxide_core::script::{HostMsg, Modifiers};
+        let m = self.modifiers;
+        let mods = Modifiers { shift: m.shift_key(), ctrl: m.control_key(), alt: m.alt_key(), meta: m.super_key() };
+        for w in self.shell.scrolling.take_wheels() {
+            self.loader.send(w.page, HostMsg::Wheel { node: w.node, delta: w.delta, mods, id: w.id });
+        }
+        for (tab, node, (x, y)) in self.shell.scrolling.take_changed() {
+            self.loader.send(tab, HostMsg::ElementScroll(node, x, y));
+        }
+    }
+
     /// Sends pointer state to page threads: hover changes (and leaving the page), presses
     /// and releases. A press in a page gives it keyboard focus; a press elsewhere takes it.
     fn route_page_input(&mut self, events: Vec<Action>, pressed: bool) {
         use oxide_core::script::HostMsg;
-        let mut hovered = None;
         let mut pressed_page = None;
-        for a in events {
-            let Action::PageInput { tab, event } = a else { continue };
-            match event {
-                PageEvent::Hover(n) => hovered = Some((tab, n)),
-                PageEvent::Pointer(x, y) => {
-                    if self.page_pointer != Some((tab, x, y)) {
-                        self.page_pointer = Some((tab, x, y));
-                        self.loader.send(tab, HostMsg::PointerPos(x, y));
-                    }
-                }
-                PageEvent::Down(n) => {
-                    pressed_page = Some(tab);
-                    self.page_input_at = Some(Instant::now());
-                    self.loader.send(tab, HostMsg::PointerDown(n, 0));
-                }
-                PageEvent::Up(n) => {
-                    self.loader.send(tab, HostMsg::PointerUp(n, 0));
-                }
-                PageEvent::Caret(node, caret, extend) => {
-                    self.loader.send(tab, HostMsg::Caret { node, caret, extend });
-                }
-            }
-        }
+        // What the pointer is over comes first: the other events are about that.
+        let hovered = events.iter().rev().find_map(|a| match a {
+            Action::PageInput { tab, event: PageEvent::Hover(n) } => Some((*tab, *n)),
+            _ => None,
+        });
         if hovered != self.page_hover {
             if let Some((old, _)) = self.page_hover
                 && hovered.is_none_or(|(t, _)| t != old)
@@ -596,6 +607,31 @@ impl WindowState {
                 self.loader.send(tab, HostMsg::PointerMove(n));
             }
             self.page_hover = hovered;
+        }
+        for a in events {
+            let Action::PageInput { tab, event } = a else { continue };
+            match event {
+                PageEvent::Hover(_) => {}
+                PageEvent::Pointer(x, y) => {
+                    if self.page_pointer != Some((tab, x, y)) {
+                        self.page_pointer = Some((tab, x, y));
+                        self.loader.send(tab, HostMsg::PointerPos(x, y));
+                    }
+                }
+                PageEvent::Down(n, button) => {
+                    if button == 0 {
+                        pressed_page = Some(tab);
+                    }
+                    self.page_input_at = Some(Instant::now());
+                    self.loader.send(tab, HostMsg::PointerDown(n, button));
+                }
+                PageEvent::Up(n, button) => {
+                    self.loader.send(tab, HostMsg::PointerUp(n, button));
+                }
+                PageEvent::Caret(node, caret, extend) => {
+                    self.loader.send(tab, HostMsg::Caret { node, caret, extend });
+                }
+            }
         }
         if pressed {
             self.page_focus = pressed_page;
@@ -667,7 +703,7 @@ impl WindowState {
                 if self.geometry_sent.insert(tab, key) != Some(key) {
                     let msg = oxide_core::script::HostMsg::Layout {
                         revision: list.revision,
-                        boxes: list.element_boxes(),
+                        geometry: list.geometry.clone(),
                         width: list.width,
                         height: list.height,
                     };
@@ -798,7 +834,8 @@ impl WindowState {
             let field = self.shell.layouts.get(&tab)?.list.field(f).cloned()?;
             let caret = page.form.caret + page.form.preedit.as_ref().map_or(0, |p| p.chars().count());
             let r = field.caret_rect(caret).unwrap_or(field.rect);
-            Some((tab, oxide_gfx::Rect::new(frame.x + r.x, frame.y + r.y - scroll, 1.0, r.h)))
+            let (dx, dy) = self.shell.with_scrolled(tab, |list, s| list.geometry.shift(field.space, s))?;
+            Some((tab, oxide_gfx::Rect::new(frame.x + r.x + dx, frame.y + r.y + dy - scroll, 1.0, r.h)))
         });
         if target.map(|t| t.0) != self.ime.map(|t| t.0) {
             self.window.set_ime_allowed(target.is_some());
@@ -888,6 +925,11 @@ impl WindowState {
             MouseButton::Left => {}
             MouseButton::Back if pressed => return self.apply(Action::Run(Command::Back), event_loop),
             MouseButton::Forward if pressed => return self.apply(Action::Run(Command::Forward), event_loop),
+            MouseButton::Middle | MouseButton::Right => {
+                self.input.other_buttons.push((if button == MouseButton::Right { 2 } else { 1 }, pressed));
+                self.window.request_redraw();
+                return;
+            }
             _ => return,
         }
         if pressed {

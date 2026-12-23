@@ -2,6 +2,7 @@
 //! list in page coordinates: painting order (CSS 2.1 Appendix E, simplified), overflow
 //! clips, opacity, and link hit-regions.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use oxide_css::style::BgSize;
@@ -9,6 +10,7 @@ use oxide_css::values::{LengthPercentage as LP, Rgba};
 use oxide_html::NodeId;
 
 use crate::Rect;
+use crate::geometry::{Geometry, Metrics, Region, RegionKind, Scrolled, Space, SpaceKind, topmost};
 use crate::text::FontSpec;
 
 /// Corner radii in px: top-left, top-right, bottom-right, bottom-left.
@@ -102,9 +104,8 @@ impl Xf {
                 *rect = self.rect(*rect)
             }
             PaintItem::Gradient { rect, .. } => *rect = self.rect(*rect),
-            PaintItem::PushClip(r) => *r = self.rect(*r),
-            PaintItem::PushScroll(r, _) => *r = self.rect(*r),
-            PaintItem::PopClip => {}
+            // The space itself is transformed (`Flattener::transform_since`).
+            PaintItem::PushSpace { .. } | PaintItem::PopSpace => {}
         }
     }
 }
@@ -185,15 +186,15 @@ pub struct FieldLine {
 }
 
 /// A text field's character geometry, so a click can place the caret and the UI can
-/// find the caret (for IME). Page coordinates, unscrolled by scroll containers.
+/// find the caret (for IME). Page coordinates, before any scrolling.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextField {
     pub node: NodeId,
     /// The field's content box (its visible text area).
     pub rect: Rect,
     pub lines: Vec<FieldLine>,
-    /// The scroll container it's inside, if any.
-    pub scroller: Option<usize>,
+    /// The [`Space`] it's inside, if any.
+    pub space: Option<usize>,
 }
 
 impl TextField {
@@ -202,6 +203,16 @@ impl TextField {
         for l in &mut self.lines {
             l.x += dx;
             l.y += dy;
+        }
+    }
+
+    fn transform(&mut self, xf: &Xf) {
+        self.rect = xf.rect(self.rect);
+        for l in &mut self.lines {
+            (l.x, l.y, l.height) = (l.x * xf.sx + xf.tx, l.y * xf.sy + xf.ty, l.height * xf.sy);
+            for x in &mut l.xs {
+                *x *= xf.sx;
+            }
         }
     }
 
@@ -241,10 +252,28 @@ pub struct Fragment {
     pub transform: Option<(oxide_css::paint::Transform, (LP, LP))>,
     /// Clip descendants to the padding box (`overflow` other than visible).
     pub clip: Option<Rect>,
-    /// The clip scrolls its content (`overflow-y: auto | scroll`).
-    pub scrollable: bool,
+    /// The clip can scroll its content (`overflow` other than `clip`): whether the user
+    /// may, horizontally and vertically (`auto | scroll`, not `hidden`).
+    pub scrolls: Option<(bool, bool)>,
+    /// Border and padding widths: top, right, bottom, left.
+    pub border_widths: [f32; 4],
+    pub padding: [f32; 4],
+    /// The size of what the padding box could scroll to ([`measure`]).
+    pub(crate) content: (f32, f32),
+    /// The box's place in tree order: which of two with the same `z-index` is on top.
+    pub order: u32,
+    /// `position: fixed`: stays in place when the page scrolls.
+    pub fixed: bool,
+    /// `position: sticky`: how far from each edge of what scrolls it stays (top, right,
+    /// bottom, left).
+    pub sticky: Option<[Option<f32>; 4]>,
     pub positioned: bool,
+    /// `position: absolute | fixed`: out of its parent's flow.
+    pub absolute: bool,
     pub z: i32,
+    /// Its positioned descendants stack within it (a stacking context: a `z-index`, or
+    /// fixed or sticky). Opacity and transforms make one too, whatever this says.
+    pub stacks: bool,
     pub opacity: f32,
     pub visible: bool,
     /// `pointer-events: none`: painted, but the pointer goes through it.
@@ -343,10 +372,13 @@ pub enum PaintItem {
         blur: f32,
         color: Rgba,
     },
-    PushClip(Rect),
-    /// A clip that also scrolls its contents by scroller `.1`'s offset (ended by `PopClip`).
-    PushScroll(Rect, usize),
-    PopClip,
+    /// What follows is inside `spaces[space]` (cut off and moved by it) until the matching
+    /// `PopSpace`. `own`: it opens here; otherwise a positioned box goes back into it.
+    PushSpace {
+        space: usize,
+        own: bool,
+    },
+    PopSpace,
 }
 
 impl PaintItem {
@@ -371,20 +403,9 @@ pub struct DisplayList {
     /// The [`Document::revision`](oxide_html::Document) laid out.
     pub revision: u64,
     pub items: Vec<PaintItem>,
-    pub links: Vec<(Rect, NodeId)>,
-    /// Element regions in paint order, for hit testing (later entries are on top).
-    pub hits: Vec<(Rect, NodeId)>,
-    /// Element boxes that can't be hit (`visibility: hidden`, or empty) but still have
-    /// geometry: pages measure them and observe them entering the viewport.
-    pub boxes: Vec<(Rect, NodeId)>,
-    /// What inline elements reach around: the boxes and text of the elements in them.
-    pub inlines: Vec<(Rect, NodeId)>,
-    /// The scroll container each link and hit region is inside (parallel to `links` and
-    /// `hits`), if any.
-    pub link_scrollers: Vec<Option<usize>>,
-    pub hit_scrollers: Vec<Option<usize>>,
-    /// Scroll containers (`overflow: auto | scroll`), outer ones first.
-    pub scrollers: Vec<Scroller>,
+    pub links: Vec<Region>,
+    /// Where elements are, for hit testing and for scripts.
+    pub geometry: Arc<Geometry>,
     pub width: f32,
     pub height: f32,
     /// The canvas background (propagated from the root or body element).
@@ -393,93 +414,22 @@ pub struct DisplayList {
     pub fields: Vec<TextField>,
 }
 
-/// A scroll container: its clip (padding box, page coordinates, unscrolled), how far its
-/// content reaches, and the scroller it sits in.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Scroller {
-    pub node: Option<NodeId>,
-    pub clip: Rect,
-    pub content_bottom: f32,
-    pub parent: Option<usize>,
-}
-
-impl Scroller {
-    /// How far it can scroll.
-    pub fn max_offset(&self) -> f32 {
-        (self.content_bottom - self.clip.bottom()).max(0.0)
-    }
-}
-
 impl DisplayList {
-    /// Each element's border box in page coordinates: the union of its hit regions (an
-    /// inline split over lines has several), or for elements that can't be hit
-    /// (`visibility: hidden`, empty) their boxes. What scripts see as an element's geometry.
-    pub fn element_boxes(&self) -> Vec<(NodeId, [f32; 4])> {
-        let mut boxes: std::collections::HashMap<NodeId, [f32; 4]> = std::collections::HashMap::new();
-        let hit: std::collections::HashSet<NodeId> = self.hits.iter().map(|(_, n)| *n).collect();
-        let unhit = self.boxes.iter().filter(|(_, n)| !hit.contains(n));
-        for (r, n) in self.hits.iter().chain(unhit).chain(&self.inlines) {
-            boxes
-                .entry(*n)
-                .and_modify(|b| {
-                    let (x0, y0) = (b[0].min(r.x), b[1].min(r.y));
-                    let (x1, y1) = ((b[0] + b[2]).max(r.x + r.w), (b[1] + b[3]).max(r.y + r.h));
-                    *b = [x0, y0, x1 - x0, y1 - y0];
-                })
-                .or_insert([r.x, r.y, r.w, r.h]);
-        }
-        boxes.into_iter().collect()
+    /// The link under page point (x, y), topmost first.
+    pub fn link_at_scrolled(&self, x: f32, y: f32, s: &Scrolled<'_>) -> Option<NodeId> {
+        topmost(&self.links, &self.geometry.place(s), x, y).next()
     }
 
-    /// The total offset applied to content inside scroller `i` (its own and its ancestors').
-    pub fn scroll_offset(&self, i: Option<usize>, offset: &dyn Fn(&Scroller) -> f32) -> f32 {
-        let mut total = 0.0;
-        let mut cur = i;
-        while let Some(k) = cur {
-            let s = &self.scrollers[k];
-            total += offset(s).clamp(0.0, s.max_offset());
-            cur = s.parent;
-        }
-        total
+    /// See [`Geometry::hit_at_scrolled`].
+    pub fn hit_at_scrolled(&self, x: f32, y: f32, s: &Scrolled<'_>) -> Option<NodeId> {
+        self.geometry.hit_at_scrolled(x, y, s)
     }
 
-    /// Whether a page point is visible through scroller `i`'s clip (and its ancestors').
-    fn inside(&self, i: Option<usize>, x: f32, y: f32, offset: &dyn Fn(&Scroller) -> f32) -> bool {
-        let mut cur = i;
-        while let Some(k) = cur {
-            let s = &self.scrollers[k];
-            let c = s.clip.translate(0.0, -self.scroll_offset(s.parent, offset));
-            if !c.contains(x, y) {
-                return false;
-            }
-            cur = s.parent;
-        }
-        true
-    }
-
-    /// [`DisplayList::hit_at`] with scroll containers scrolled by `offset`.
-    pub fn hit_at_scrolled(&self, x: f32, y: f32, offset: &dyn Fn(&Scroller) -> f32) -> Option<NodeId> {
-        self.hits.iter().enumerate().rev().find_map(|(k, (r, n))| {
-            let sc = self.hit_scrollers.get(k).copied().flatten();
-            let dy = self.scroll_offset(sc, offset);
-            (r.translate(0.0, -dy).contains(x, y) && self.inside(sc, x, y, offset)).then_some(*n)
-        })
-    }
-
-    /// [`DisplayList::link_at`] with scroll containers scrolled by `offset`.
-    pub fn link_at_scrolled(&self, x: f32, y: f32, offset: &dyn Fn(&Scroller) -> f32) -> Option<NodeId> {
-        self.links.iter().enumerate().rev().find_map(|(k, (r, n))| {
-            let sc = self.link_scrollers.get(k).copied().flatten();
-            let dy = self.scroll_offset(sc, offset);
-            (r.translate(0.0, -dy).contains(x, y) && self.inside(sc, x, y, offset)).then_some(*n)
-        })
-    }
-
-    /// The caret a click at page point (x, y) puts in text field `node`, with scroll
-    /// containers scrolled by `offset`.
-    pub fn caret_at(&self, node: NodeId, x: f32, y: f32, offset: &dyn Fn(&Scroller) -> f32) -> Option<usize> {
+    /// The caret a click at page point (x, y) puts in text field `node`.
+    pub fn caret_at(&self, node: NodeId, x: f32, y: f32, s: &Scrolled<'_>) -> Option<usize> {
         let f = self.fields.iter().rev().find(|f| f.node == node)?;
-        Some(f.caret_at(x, y + self.scroll_offset(f.scroller, offset)))
+        let (dx, dy) = self.geometry.shift(f.space, s);
+        Some(f.caret_at(x - dx, y - dy))
     }
 
     /// A text field's geometry.
@@ -487,26 +437,19 @@ impl DisplayList {
         self.fields.iter().rev().find(|f| f.node == node)
     }
 
-    /// The innermost scroll container under a page point, then its ancestors.
-    pub fn scrollers_at(&self, x: f32, y: f32, offset: &dyn Fn(&Scroller) -> f32) -> Vec<usize> {
-        let inner = (0..self.scrollers.len()).rev().find(|&i| self.inside(Some(i), x, y, offset));
-        let mut out = Vec::new();
-        let mut cur = inner;
-        while let Some(k) = cur {
-            out.push(k);
-            cur = self.scrollers[k].parent;
-        }
-        out
-    }
-
-    /// The link under a page-coordinate point, topmost first.
+    /// The link under a point of the unscrolled page.
     pub fn link_at(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.links.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, n)| *n)
+        self.link_at_scrolled(x, y, &Scrolled::NOT)
     }
 
-    /// The topmost element under a page-coordinate point (text resolves to its parent).
+    /// The topmost element under a point of the unscrolled page.
     pub fn hit_at(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, n)| *n)
+        self.hit_at_scrolled(x, y, &Scrolled::NOT)
+    }
+
+    /// See [`Geometry::element_boxes`].
+    pub fn element_boxes(&self) -> Vec<(NodeId, [f32; 4])> {
+        self.geometry.element_boxes().into_iter().map(|(n, b)| (n, [b.rect.x, b.rect.y, b.rect.w, b.rect.h])).collect()
     }
 }
 
@@ -521,71 +464,78 @@ fn fade(c: Rgba, opacity: f32) -> Rgba {
     Rgba { a: (c.a as f32 * opacity).round() as u8, ..c }
 }
 
-/// A positioned fragment painted after its stacking context: its parent origin, opacity,
-/// and the transforms of the ancestors it escapes (outermost first).
-/// Positions in the output lists: items, hits, links, boxes.
-type Mark = (usize, usize, usize, usize);
+/// Positions in the output lists.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    items: usize,
+    hits: usize,
+    links: usize,
+    boxes: usize,
+    spaces: usize,
+    fields: usize,
+}
 
-/// A positioned box painted later with its stacking context: its origin, opacity, the
-/// transforms of the ancestors it escapes, and their clips (an `overflow` clip applies
-/// to the positioned boxes it contains, which hang off their containing block).
-type Deferred<'f> = (&'f Fragment, (f32, f32), f32, Vec<Xf>, Vec<Rect>);
+/// Where a fragment is painted: its parent's border box (page coordinates), the opacity
+/// it inherits, and the space around it.
+#[derive(Clone, Copy)]
+struct Place {
+    parent: Rect,
+    /// How far sticky boxes may move: the parent's box, or all it scrolls to.
+    reach: Rect,
+    opacity: f32,
+    space: Option<usize>,
+}
+
+/// A positioned box painted later with its stacking context: where, and the transforms
+/// of the ancestors it escapes (outermost first). It hangs off its containing block, so
+/// the spaces around that one hold it too.
+type Deferred<'f> = (&'f Fragment, Place, Vec<Xf>);
 
 struct Flattener {
     out: DisplayList,
-    /// The scroll containers being painted into, innermost last.
-    scroll_stack: Vec<usize>,
+    geo: Geometry,
 }
 
 impl Flattener {
-    /// Paints `f` at `origin` (its parent's border-box origin in page coordinates).
-    /// Positioned descendants are collected into `deferred` with their origins.
-    fn hit(&mut self, r: Rect, n: NodeId) {
-        self.out.hits.push((r, n));
-        self.out.hit_scrollers.push(self.scroll_stack.last().copied());
-    }
-
-    fn link(&mut self, r: Rect, n: NodeId) {
-        self.out.links.push((r, n));
-        self.out.link_scrollers.push(self.scroll_stack.last().copied());
+    fn region(rect: Rect, node: NodeId, space: Option<usize>, kind: RegionKind) -> Region {
+        Region { rect, node, space: space.map(|s| s as u32), kind }
     }
 
     fn mark(&self) -> Mark {
-        (self.out.items.len(), self.out.hits.len(), self.out.links.len(), self.out.boxes.len())
+        Mark {
+            items: self.out.items.len(),
+            hits: self.geo.hits.len(),
+            links: self.out.links.len(),
+            boxes: self.geo.boxes.len(),
+            spaces: self.geo.spaces.len(),
+            fields: self.out.fields.len(),
+        }
     }
 
     /// Applies `xf` to everything painted since `from`.
     fn transform_since(&mut self, from: Mark, xf: &Xf) {
-        for it in &mut self.out.items[from.0..] {
+        for it in &mut self.out.items[from.items..] {
             xf.item(it);
         }
-        for (r, _) in &mut self.out.hits[from.1..] {
-            *r = xf.rect(*r);
+        let regions = self.geo.hits[from.hits..].iter_mut().chain(&mut self.out.links[from.links..]);
+        for r in regions.chain(&mut self.geo.boxes[from.boxes..]) {
+            r.rect = xf.rect(r.rect);
         }
-        for (r, _) in &mut self.out.links[from.2..] {
-            *r = xf.rect(*r);
+        for s in &mut self.geo.spaces[from.spaces..] {
+            s.transform(xf);
         }
-        for (r, _) in &mut self.out.boxes[from.3..] {
-            *r = xf.rect(*r);
+        for f in &mut self.out.fields[from.fields..] {
+            f.transform(xf);
         }
     }
 
+    /// Paints `f` in its place. Positioned descendants are collected into `deferred`.
     /// With `content`, records where this box's own content starts (after its background,
     /// borders and clip): negative z-index descendants are moved there.
-    #[allow(clippy::too_many_arguments)] // the paint state of one recursion step
-    fn paint<'f>(
-        &mut self,
-        f: &'f Fragment,
-        origin: (f32, f32),
-        opacity: f32,
-        chain: &[Xf],
-        clips: &[Rect],
-        deferred: &mut Vec<Deferred<'f>>,
-        content: Option<&mut Mark>,
-    ) {
-        let x = origin.0 + f.rect.x + f.rel.0;
-        let y = origin.1 + f.rect.y + f.rel.1;
-        let opacity = opacity * f.opacity;
+    fn paint<'f>(&mut self, f: &'f Fragment, at: Place, chain: &[Xf], deferred: &mut Vec<Deferred<'f>>, content: Option<&mut Mark>) {
+        let x = at.parent.x + f.rect.x + f.rel.0;
+        let y = at.parent.y + f.rect.y + f.rel.1;
+        let opacity = at.opacity * f.opacity;
         // Transparent boxes paint nothing, but pages measure them and the pointer hits them.
         let painted = f.visible && opacity > 0.0;
         let r = Rect::new(x, y, f.rect.w, f.rect.h);
@@ -596,6 +546,14 @@ impl Flattener {
             Xf { sx: t.sx, sy: t.sy, tx: px * (1.0 - t.sx) + t.tx.resolve(r.w), ty: py * (1.0 - t.sy) + t.ty.resolve(r.h) }
         });
         let child_chain: Vec<Xf> = chain.iter().copied().chain(xf).collect();
+        // Fixed and sticky boxes move on their own when things scroll.
+        let mut space = at.space;
+        let moves =
+            if f.fixed { Some(SpaceKind::Fixed) } else { f.sticky.map(|inset| SpaceKind::Sticky { rect: r, within: at.reach, inset }) };
+        let moving = moves.is_some();
+        if let Some(kind) = moves {
+            space = Some(self.open(Space { node: f.node, kind, clip: r, max: (0.0, 0.0), scale: (1.0, 1.0), parent: at.space }));
+        }
         if painted {
             // The first shadow is on top.
             for s in f.shadows.iter().rev() {
@@ -626,65 +584,55 @@ impl Flattener {
             && r.w > 0.0
             && r.h > 0.0
         {
-            self.link(r, link);
+            self.out.links.push(Self::region(r, link, space, RegionKind::Box));
         }
         if let Some(n) = f.node {
             if f.visible && !f.no_hit && r.w > 0.0 && r.h > 0.0 {
-                self.hit(r, n);
+                self.geo.hits.push(Self::region(r, n, space, RegionKind::Box));
             } else {
-                self.out.boxes.push((r, n));
+                self.geo.boxes.push(Self::region(r, n, space, RegionKind::Box));
+            }
+            if f.border_widths != [0.0; 4] || f.positioned || f.content.0 > r.w || f.content.1 > r.h || f.contains_absolute || f.fixed {
+                self.geo.metrics.push((
+                    n,
+                    Metrics {
+                        border: f.border_widths,
+                        content: f.content,
+                        positioned: f.positioned || f.contains_absolute,
+                        fixed: f.fixed,
+                    },
+                ));
             }
         }
-        let clipped = f.clip.map(|c| c.translate(x, y));
-        // `overflow: auto | scroll` clips become scroll containers.
-        let scroller = match clipped {
-            Some(c) if f.scrollable => {
-                let idx = self.out.scrollers.len();
-                self.out.scrollers.push(Scroller {
-                    node: f.node,
-                    clip: c,
-                    content_bottom: c.bottom(),
-                    parent: self.scroll_stack.last().copied(),
-                });
-                self.out.items.push(PaintItem::PushScroll(c, idx));
-                self.scroll_stack.push(idx);
-                Some((idx, self.out.items.len(), self.out.hits.len()))
-            }
-            Some(c) => {
-                self.out.items.push(PaintItem::PushClip(c));
-                None
-            }
-            None => None,
-        };
+        if let Some(c) = f.clip {
+            let kind = f.scrolls.map_or(SpaceKind::Clip, |user| SpaceKind::Scroll { user });
+            let max = ((f.content.0 - c.w).max(0.0), (f.content.1 - c.h).max(0.0));
+            space = Some(self.open(Space { node: f.node, kind, clip: c.translate(x, y), max, scale: (1.0, 1.0), parent: space }));
+        }
         if let Some(c) = content {
             *c = self.mark();
         }
-        let child_clips: Vec<Rect> = match clipped {
-            Some(c) if !f.scrollable => clips.iter().copied().chain([c]).collect(),
-            _ => clips.to_vec(),
-        };
         if f.visible {
             for it in &f.items {
-                self.item(it, x, y, opacity);
+                self.item(it, x, y, opacity, space);
             }
         }
+        let mut reach = r;
+        if f.scrolls.is_some() {
+            reach = r.union(&Rect::new(r.x, r.y, f.content.0, f.content.1).translate(f.border_widths[3], f.border_widths[0]));
+        }
+        let inside = Place { parent: r, reach, opacity, space };
         for c in &f.children {
             if c.positioned {
-                deferred.push((c, (x, y), opacity, child_chain.clone(), child_clips.clone()));
+                // A fixed box is only in the viewport.
+                let space = if c.fixed { None } else { space };
+                deferred.push((c, Place { space, ..inside }, child_chain.clone()));
             } else {
-                self.paint(c, (x, y), opacity, &child_chain, &child_clips, deferred, None);
+                self.paint(c, inside, &child_chain, deferred, None);
             }
         }
-        if let Some((idx, from, hits_from)) = scroller {
-            // How far the content reaches: the bottom of everything painted or hittable inside.
-            let painted = self.out.items[from..].iter().filter_map(PaintItem::y_range).map(|(_, b)| b);
-            let bottom = painted.chain(self.out.hits[hits_from..].iter().map(|(r, _)| r.bottom())).fold(0.0f32, f32::max);
-            let s = &mut self.out.scrollers[idx];
-            s.content_bottom = s.content_bottom.max(bottom);
-            self.scroll_stack.pop();
-        }
-        if clipped.is_some() {
-            self.out.items.push(PaintItem::PopClip);
+        if f.clip.is_some() {
+            self.out.items.push(PaintItem::PopSpace);
         }
         if painted && let Some((o, offset)) = &f.outline {
             let d = offset + o.widths[0];
@@ -700,12 +648,23 @@ impl Flattener {
             let rect = Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d);
             self.out.items.push(PaintItem::Border { rect, paint });
         }
+        if moving {
+            self.out.items.push(PaintItem::PopSpace);
+        }
         if let Some(xf) = xf {
             self.transform_since(start, &xf);
         }
     }
 
-    fn item(&mut self, it: &Item, x: f32, y: f32, opacity: f32) {
+    /// Starts a space: what is painted until `PopSpace` is in it.
+    fn open(&mut self, s: Space) -> usize {
+        let space = self.geo.spaces.len();
+        self.geo.spaces.push(s);
+        self.out.items.push(PaintItem::PushSpace { space, own: true });
+        space
+    }
+
+    fn item(&mut self, it: &Item, x: f32, y: f32, opacity: f32, space: Option<usize>) {
         let from = self.out.items.len();
         match it {
             Item::Text { x: tx, y: ty, width, text, font, color, baseline, decoration, decoration_color, link } => {
@@ -737,10 +696,10 @@ impl Flattener {
                 }
                 let r = Rect::new(ax, ay, *width, font.line_height);
                 if let Some(l) = link.link {
-                    self.link(r, l);
+                    self.out.links.push(Self::region(r, l, space, RegionKind::Text));
                 }
                 if let Some(n) = link.node {
-                    self.hit(r, n);
+                    self.geo.hits.push(Self::region(r, n, space, RegionKind::Text));
                 }
             }
             Item::Rect { rect, color, radius } => {
@@ -752,7 +711,7 @@ impl Flattener {
             Item::Field(f) => {
                 let mut f = (**f).clone();
                 f.translate(x, y);
-                f.scroller = self.scroll_stack.last().copied();
+                f.space = space;
                 self.out.fields.push(f);
             }
         }
@@ -764,40 +723,62 @@ impl Flattener {
     /// Paints the positioned descendants of a box (each one stacks its own): those with a
     /// negative z-index under the box's content (`content`, from [`Flattener::paint`]),
     /// the rest above it; each group by z-index, then in tree order.
-    fn paint_positioned(&mut self, list: Vec<Deferred<'_>>, content: Mark) {
-        let (mut below, mut above): (Vec<_>, Vec<_>) = list.into_iter().partition(|(f, ..)| f.z < 0);
-        below.sort_by_key(|(f, ..)| f.z);
-        above.sort_by_key(|(f, ..)| f.z);
-        if !below.is_empty() {
-            let start = self.mark();
-            for d in below {
-                self.paint_stacked(d);
-            }
-            self.move_since(start, content);
+    ///
+    /// A positioned box that is no stacking context is painted as if it were one, but the
+    /// positioned boxes in it stack beside it.
+    fn paint_positioned<'f>(&mut self, list: Vec<Deferred<'f>>, content: Mark) {
+        // In painting order; the count tells boxes without a place of their own apart.
+        let mut queue = BTreeMap::new();
+        let mut count = 0usize;
+        let mut add = |queue: &mut BTreeMap<_, _>, d: Deferred<'f>| {
+            count += 1;
+            queue.insert((d.0.z, d.0.order, count), d);
+        };
+        for d in list {
+            add(&mut queue, d);
         }
-        for d in above {
-            self.paint_stacked(d);
+        // Where the next box below the content goes: above the ones already there.
+        let mut under = content;
+        while let Some(((z, ..), d)) = queue.pop_first() {
+            let start = self.mark();
+            for n in self.paint_stacked(d) {
+                add(&mut queue, n);
+            }
+            if z < 0 {
+                let end = self.mark();
+                self.move_since(start, under);
+                under.items += end.items - start.items;
+                under.hits += end.hits - start.hits;
+                under.links += end.links - start.links;
+                under.boxes += end.boxes - start.boxes;
+            }
         }
     }
 
-    fn paint_stacked(&mut self, (f, origin, opacity, chain, clips): Deferred<'_>) {
+    /// Paints a positioned box. Returns the positioned boxes in it that stack beside it.
+    fn paint_stacked<'f>(&mut self, (f, at, chain): Deferred<'f>) -> Vec<Deferred<'f>> {
         let mut nested = Vec::new();
         let start = self.mark();
-        for c in &clips {
-            self.out.items.push(PaintItem::PushClip(*c));
+        let around: Vec<usize> = self.geo.around(at.space).collect();
+        for &space in around.iter().rev() {
+            self.out.items.push(PaintItem::PushSpace { space, own: false });
         }
         let mut content = self.mark();
-        self.paint(f, origin, opacity, &chain, &clips, &mut nested, Some(&mut content));
+        self.paint(f, at, &chain, &mut nested, Some(&mut content));
+        for _ in &around {
+            self.out.items.push(PaintItem::PopSpace);
+        }
         // Transforms of the ancestors it escaped, innermost first.
         for xf in chain.iter().rev() {
             self.transform_since(start, xf);
         }
+        if !(f.stacks || f.opacity < 1.0 || f.transform.is_some()) {
+            return nested;
+        }
         if !nested.is_empty() {
             self.paint_positioned(nested, content);
         }
-        for _ in &clips {
-            self.out.items.push(PaintItem::PopClip);
-        }
+        Vec::new()
     }
 
     /// Moves everything painted since `from` back to `to` (an earlier mark), keeping
@@ -809,42 +790,64 @@ impl Flattener {
                 v[to..].rotate_right(n);
             }
         }
-        rotate(&mut self.out.items, from.0, to.0);
-        rotate(&mut self.out.hits, from.1, to.1);
-        rotate(&mut self.out.hit_scrollers, from.1, to.1);
-        rotate(&mut self.out.links, from.2, to.2);
-        rotate(&mut self.out.link_scrollers, from.2, to.2);
-        rotate(&mut self.out.boxes, from.3, to.3);
+        rotate(&mut self.out.items, from.items, to.items);
+        rotate(&mut self.geo.hits, from.hits, to.hits);
+        rotate(&mut self.out.links, from.links, to.links);
+        rotate(&mut self.geo.boxes, from.boxes, to.boxes);
     }
 }
 
-pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba>) -> DisplayList {
-    let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() }, scroll_stack: Vec::new() };
-    let mut deferred = Vec::new();
-    let mut content = (0, 0, 0, 0);
-    fl.paint(root, (0.0, 0.0), 1.0, &[], &[], &mut deferred, Some(&mut content));
-    fl.paint_positioned(deferred, content);
-    // The scrollable height covers overflowing content (e.g. `html { height: 100% }`).
-    // Content inside clips (and scroll containers) only counts up to the clip.
-    let mut depth = 0usize;
-    let mut bottom = 0.0f32;
-    for it in &fl.out.items {
+/// Works out what every box could scroll to (`Fragment::content`). Returns the area `f`
+/// adds to its parent's, relative to `f`'s border box.
+fn measure(f: &mut Fragment) -> Rect {
+    let own = Rect::new(0.0, 0.0, f.rect.w, f.rect.h);
+    let [bt, br, bb, bl] = f.border_widths;
+    let mut reach = (f.rect.w - br, f.rect.h - bb);
+    let mut add = |r: Rect| reach = (reach.0.max(r.right()), reach.1.max(r.bottom()));
+    for it in &f.items {
         match it {
-            PaintItem::PushClip(r) | PaintItem::PushScroll(r, _) => {
-                if depth == 0 {
-                    bottom = bottom.max(r.bottom());
-                }
-                depth += 1;
-            }
-            PaintItem::PopClip => depth = depth.saturating_sub(1),
-            _ if depth == 0 => {
-                if let Some((_, b)) = it.y_range() {
-                    bottom = bottom.max(b);
-                }
-            }
-            _ => {}
+            Item::Text { x, y, width, font, .. } => add(Rect::new(*x, *y, *width, font.line_height)),
+            Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Placeholder { rect } | Item::Image { rect, .. } => add(*rect),
+            // A text field scrolls by itself.
+            Item::Field(_) => {}
         }
     }
-    fl.out.height = fl.out.height.max(bottom);
+    let scrolls = f.scrolls.is_some();
+    let [_, pr, pb, _] = f.padding;
+    // A text control has said how far its text reaches.
+    add(Rect::new(0.0, 0.0, f.content.0 + pr, f.content.1 + pb));
+    for c in &mut f.children {
+        let mut r = measure(c);
+        if c.fixed {
+            continue;
+        }
+        if let Some((t, (ox, oy))) = c.transform {
+            let (px, py) = (ox.resolve(c.rect.w), oy.resolve(c.rect.h));
+            let xf =
+                Xf { sx: t.sx, sy: t.sy, tx: px * (1.0 - t.sx) + t.tx.resolve(c.rect.w), ty: py * (1.0 - t.sy) + t.ty.resolve(c.rect.h) };
+            r = xf.rect(r);
+        }
+        let mut r = r.translate(c.rect.x + c.rel.0, c.rect.y + c.rel.1);
+        // A scroll container's padding comes after its content.
+        if scrolls && !c.absolute {
+            r.w += pr;
+            r.h += pb;
+        }
+        add(r);
+    }
+    f.content = (reach.0 - bl, reach.1 - bt);
+    if f.clip.is_some() { own } else { Rect::new(0.0, 0.0, own.w.max(reach.0), own.h.max(reach.1)) }
+}
+
+pub fn flatten(root: &mut Fragment, width: f32, height: f32, background: Option<Rgba>) -> DisplayList {
+    // The page scrolls to whatever overflows (e.g. `html { height: 100% }`).
+    let height = height.max(measure(root).bottom() + root.rect.y);
+    let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() }, geo: Geometry::default() };
+    let mut deferred = Vec::new();
+    let mut content = Mark::default();
+    let all = Place { parent: Rect::default(), reach: Rect::default(), opacity: 1.0, space: None };
+    fl.paint(root, all, &[], &mut deferred, Some(&mut content));
+    fl.paint_positioned(deferred, content);
+    fl.out.geometry = Arc::new(fl.geo);
     fl.out
 }

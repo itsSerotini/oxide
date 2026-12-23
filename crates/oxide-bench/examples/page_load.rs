@@ -164,7 +164,7 @@ mod imp {
                 let (list, _) = oxide_layout::layout_document(&p.document, &p.styles, media.width, media.height, &mut m, &|_| None);
                 loader.send(
                     tab,
-                    HostMsg::Layout { revision: list.revision, boxes: list.element_boxes(), width: list.width, height: list.height },
+                    HostMsg::Layout { revision: list.revision, geometry: list.geometry.clone(), width: list.width, height: list.height },
                 );
             }
             if Instant::now() >= next_sample {

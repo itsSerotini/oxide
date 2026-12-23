@@ -92,17 +92,26 @@ pub enum HostMsg {
     /// Liveness probe from the broker's watchdog. The page loop answers with
     /// [`FromPage::Pong`] between tasks, so a script stuck in a loop never answers.
     Ping(u64),
-    /// The browser laid the page out: each element's border box `[x, y, w, h]` in page
-    /// coordinates, and the page size. Geometry APIs answer from it. `revision` is the
-    /// document's that was laid out.
+    /// The browser laid the page out: where its elements are, and the page size. Geometry
+    /// APIs answer from it. `revision` is the document's that was laid out.
     Layout {
         revision: u64,
-        boxes: Vec<(NodeId, [f32; 4])>,
+        geometry: Arc<oxide_layout::Geometry>,
         width: f32,
         height: f32,
     },
     /// The page is scrolled to this position (CSS px).
     Scroll(f32, f32),
+    /// An element is scrolled to this position (CSS px).
+    ElementScroll(NodeId, f32, f32),
+    /// The wheel turned over an element. With an `id` the browser waits for the page to
+    /// say whether it may scroll ([`FromPage::WheelDone`]).
+    Wheel {
+        node: Option<NodeId>,
+        delta: (f32, f32),
+        mods: oxide_js::Modifiers,
+        id: Option<u32>,
+    },
     /// A `postMessage` from another window. `origin` is the sender's, as the browser
     /// knows it; `source` is `None` for the parent (or an ancestor) and the `<iframe>`
     /// element for a child frame.
@@ -191,6 +200,21 @@ pub struct SandboxReport {
     pub writes_blocked: bool,
 }
 
+/// What a page tells the window that shows it, about scrolling and the pointer. All of
+/// it is untrusted, and only ever affects that page's own view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PointerAsk {
+    /// A script scrolled an element, in the document of `revision`.
+    ScrollElement { node: NodeId, x: f32, y: f32, revision: u64 },
+    /// The elements whose `wheel` listeners may cancel scrolling: the wheel waits for the
+    /// page over them, and nowhere else.
+    WheelListeners(Vec<NodeId>),
+    /// The answer to a [`HostMsg::Wheel`] with this id: whether the browser scrolls.
+    WheelDone { id: u32, scroll: bool },
+    /// The page handles the press itself: it selects no text.
+    PressTaken,
+}
+
 /// Renderer → browser.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FromPage {
@@ -254,6 +278,8 @@ pub enum FromPage {
         x: f32,
         y: f32,
     },
+    /// Something about scrolling and the pointer that the browser's window handles.
+    Pointer(PointerAsk),
     /// The value of a [`HostMsg::Eval`] (`Err`: what it threw).
     EvalResult(Result<String, String>),
     /// The user copied or cut text in the page: put it on the clipboard.

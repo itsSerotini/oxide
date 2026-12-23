@@ -5,6 +5,7 @@
 //! - [`layout`]: block flow with margin collapsing and floats, inline formatting with
 //!   greedy line breaking and baseline alignment, flexbox, automatic table layout,
 //!   relative/absolute/fixed positioning and intrinsic (min/max-content) sizing.
+//! - [`geometry`]: where elements are, how scrolling moves them, and hit testing.
 //! - [`display`]: fragment flattening into paint items with clips, stacking order and
 //!   link hit-regions.
 //!
@@ -13,15 +14,17 @@
 
 pub mod boxes;
 pub mod display;
+pub mod geometry;
 pub mod layout;
 mod text;
 
 pub use display::{DisplayList, PaintItem};
+pub use geometry::{Geometry, Scrolled};
 pub use layout::{LayoutStats, layout_document, layout_document_with};
 pub use text::{FixedMeasurer, FontSpec, TextMeasurer};
 
 /// An axis-aligned rectangle in CSS px.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -48,6 +51,11 @@ impl Rect {
 
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
+    pub fn union(&self, o: &Rect) -> Rect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Rect::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
     }
 
     pub fn intersects(&self, o: &Rect) -> bool {

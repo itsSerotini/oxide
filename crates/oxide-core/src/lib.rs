@@ -404,6 +404,7 @@ impl Browser {
             // Scrolling belongs to the window (`app.rs` handles it).
             // Handled by the UI (it owns scrolling and the frame tree).
             LoadEvent::ScrollTo { .. }
+            | LoadEvent::Pointer { .. }
             | LoadEvent::PostMessage { .. }
             | LoadEvent::Copy { .. }
             | LoadEvent::OpenSelect { .. }

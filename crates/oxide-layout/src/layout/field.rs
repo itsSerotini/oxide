@@ -132,6 +132,7 @@ impl Ctx<'_, '_> {
                 shift_x = (cx - w + 1.0).max(0.0);
             }
         }
+        let lines_n = lines.len();
         // Single-line text is centred vertically; textareas start at the top.
         let top = if multiline { origin.1 - shift_y } else { origin.1 + (h - lh) / 2.0 };
         let left = origin.0 - shift_x;
@@ -215,9 +216,12 @@ impl Ctx<'_, '_> {
                 node,
                 rect: Rect::new(origin.0, origin.1, w, h),
                 lines: field_lines,
-                scroller: None,
+                space: None,
             })));
         }
+        // What the text would take without scrolling (a textarea's `scrollHeight`).
+        let widest = xs.iter().filter_map(|x| x.last()).fold(0.0f32, |a, b| a.max(*b));
+        frag.content = (origin.0 + widest, origin.1 + if multiline { lines_n as f32 * lh } else { h });
         frag.baseline = Some(if multiline { origin.1 + base } else { origin.1 + (h - s.line_height_px()) / 2.0 + base });
         overflow
     }

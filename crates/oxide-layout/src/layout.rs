@@ -20,6 +20,7 @@ use oxide_html::{Document, FormState, NodeId};
 use crate::Rect;
 use crate::boxes::{self, BoxKind, InlineItem, LayoutBox, Replaced};
 use crate::display::{self, Background, BgImage, BorderPaint, DisplayList, Fragment, Hit, Item, StaticPosition};
+use crate::geometry::{Region, RegionKind};
 use crate::text::{FontSpec, TextMeasurer};
 
 mod field;
@@ -59,9 +60,10 @@ pub fn layout_document_with(
 ) -> (DisplayList, LayoutStats) {
     let mut stats = LayoutStats::default();
     let t = Instant::now();
-    let Some(root) = boxes::build(doc, styles, form, sizes) else {
+    let Some(mut root) = boxes::build(doc, styles, form, sizes) else {
         return (DisplayList { revision: doc.revision, width: viewport_w, height: viewport_h, ..Default::default() }, stats);
     };
+    root.number(&mut 0);
     stats.boxes = root.count();
     stats.box_time = t.elapsed();
 
@@ -78,7 +80,15 @@ pub fn layout_document_with(
         redoing: 0,
         redone: 0,
         redo_limit: 4 * stats.boxes + 64,
+        viewport_overflow: None,
     };
+    // The root's `overflow`, or else the body's, is the viewport's (CSS Overflow §3.3).
+    let is_body = |c: &&LayoutBox| c.node.and_then(|n| doc.element(n)).is_some_and(|e| &*e.name == "body");
+    let body = root.children.iter().find(is_body);
+    let says = |b: &LayoutBox| b.style.overflow_x != Overflow::Visible || b.style.overflow_y != Overflow::Visible;
+    let from = std::iter::once(&root).chain(body).find(|b| says(b));
+    ctx.viewport_overflow = from.and_then(|b| b.node);
+    let locked = from.is_some_and(|b| matches!(b.style.overflow_y, Overflow::Hidden | Overflow::Clip));
     ctx.abs.push(AbsFrame::default());
     let mut bfc = Bfc::default();
     let m_root = margins(&root.style, viewport_w);
@@ -98,14 +108,16 @@ pub fn layout_document_with(
     let content_h = (frag.rect.bottom() + m_root.b).max(bfc.bottom()).max(viewport_h);
 
     // Canvas background: the root's, else the body's (CSS Backgrounds §2.11.2).
-    let body = root.children.iter().find(|c| c.node.and_then(|n| doc.element(n)).is_some_and(|e| &*e.name == "body"));
     let canvas = Some(root.style.background()).filter(|c| c.a > 0).or_else(|| body.map(|b| b.style.background()).filter(|c| c.a > 0));
     if canvas.is_some() && frag.background.as_ref().map(|b| b.color) == canvas {
         frag.background = None;
     }
-    let mut list = display::flatten(&frag, viewport_w, content_h, canvas);
+    let mut list = display::flatten(&mut frag, viewport_w, content_h, canvas);
     list.revision = doc.revision;
-    list.inlines = inline_extents(doc, styles, &list);
+    let inlines = inline_extents(doc, styles, &list);
+    let geometry = Arc::make_mut(&mut list.geometry);
+    geometry.inlines = inlines;
+    geometry.locked = locked;
     stats.layout_time = t.elapsed();
     stats.paint_items = list.items.len();
     (list, stats)
@@ -252,16 +264,16 @@ fn distribute(justify: Alignment, free: f32, n: usize) -> (f32, f32) {
 
 /// The extents that inline elements get from the elements inside them (their own text
 /// has regions already): `<span><a>text</a></span>` is as large as the link.
-fn inline_extents(doc: &Document, styles: &Styles, list: &DisplayList) -> Vec<(Rect, NodeId)> {
+fn inline_extents(doc: &Document, styles: &Styles, list: &DisplayList) -> Vec<Region> {
     let mut out = Vec::new();
-    for (r, n) in list.hits.iter().chain(&list.boxes) {
-        let mut at = *n;
+    for r in list.geometry.hits.iter().chain(&list.geometry.boxes) {
+        let mut at = r.node;
         while !styles.get(at).is_some_and(|s| matches!(s.position, Position::Absolute | Position::Fixed))
             && let Some(p) = doc.parent_element(at)
             && styles.get(p).is_some_and(|s| s.display == Display::Inline)
-            && r.w > 0.0
+            && r.rect.w > 0.0
         {
-            out.push((*r, p));
+            out.push(Region { node: p, kind: RegionKind::Inline, ..*r });
             at = p;
         }
     }
@@ -667,6 +679,8 @@ struct Ctx<'t, 'm> {
     redoing: u32,
     redone: usize,
     redo_limit: usize,
+    /// The element whose `overflow` the viewport took: its own box doesn't clip.
+    viewport_overflow: Option<NodeId>,
 }
 
 /// A text run being accumulated on a line: (text, x, width, style, link, decoration).
@@ -704,6 +718,7 @@ impl<'t> Ctx<'t, '_> {
         let mut frag = Fragment::new();
         let mut clip_content = false;
         frag.node = b.node;
+        frag.order = b.order;
         frag.link = b.link;
 
         // Width.
@@ -880,9 +895,17 @@ impl<'t> Ctx<'t, '_> {
         frag.rect.h = h + bd.v() + pd.v();
         box_paint(&mut frag, s, bb_w);
 
-        if clip_content || s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible {
+        frag.border_widths = [bd.t, bd.r, bd.b, bd.l];
+        frag.padding = [pd.t, pd.r, pd.b, pd.l];
+        let (ox, oy) = (s.overflow_x, s.overflow_y);
+        let overflow = (ox, oy) != (Overflow::Visible, Overflow::Visible) && (b.node.is_none() || b.node != self.viewport_overflow);
+        if clip_content || overflow {
             frag.clip = Some(Rect::new(bd.l, bd.t, bb_w - bd.h(), frag.rect.h - bd.v()));
-            frag.scrollable = matches!(s.overflow_y, Overflow::Auto | Overflow::Scroll);
+            if overflow && (scrolls(ox) || scrolls(oy)) {
+                // Beside an axis that scrolls, `visible` is `auto` (CSS Overflow §3.1).
+                let user = |o| matches!(o, Overflow::Visible | Overflow::Auto | Overflow::Scroll);
+                frag.scrolls = Some((user(ox), user(oy)));
+            }
         }
         if s.display == Display::ListItem {
             self.marker(b, &mut frag, off);
@@ -893,7 +916,13 @@ impl<'t> Ctx<'t, '_> {
             self.absolutes(frame.pending, cb, &mut frag);
             frag.positioned = true;
             frag.z = s.z_index.unwrap_or(0);
-            if matches!(s.position, Position::Relative | Position::Sticky) {
+            frag.stacks = s.z_index.is_some() || s.position == Position::Sticky;
+            if s.position == Position::Sticky {
+                let px = |l: LPA| definite(l, None);
+                let inset = [px(s.inset.top), px(s.inset.right), px(s.inset.bottom), px(s.inset.left)];
+                frag.sticky = inset.iter().any(Option::is_some).then_some(inset);
+            }
+            if s.position == Position::Relative {
                 let dx = match (s.inset.left.lp(), s.inset.right.lp()) {
                     (Some(l), _) => l.resolve(cb_w),
                     (None, Some(r)) => -r.resolve(cb_w),
@@ -905,10 +934,6 @@ impl<'t> Ctx<'t, '_> {
                     _ => 0.0,
                 };
                 frag.rel = (dx, dy);
-                // Relatively positioned boxes without z-index stay in normal paint order.
-                if s.z_index.is_none() {
-                    frag.positioned = false;
-                }
             }
         }
         frag
@@ -1171,7 +1196,10 @@ impl<'t> Ctx<'t, '_> {
             _ => rect.y + (rect.h - mg.t - mg.b - f.rect.h) * align.1 + mg.t,
         };
         f.positioned = true;
+        f.absolute = true;
+        f.fixed = s.position == Position::Fixed;
         f.z = s.z_index.unwrap_or(0);
+        f.stacks = s.z_index.is_some() || f.fixed;
         f
     }
 
@@ -2510,7 +2538,7 @@ mod tests {
         let a =
             doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some("a"))).unwrap();
         // Scaled 2x about the top-left, then moved by (10, 20): the box covers 10..210 x 20..120.
-        let hit = d.hits.iter().find(|(_, n)| *n == a).map(|(r, _)| *r).unwrap();
+        let hit = d.geometry.hits.iter().find(|r| r.node == a).unwrap().rect;
         assert_eq!((hit.x, hit.y, hit.w, hit.h), (10.0, 20.0, 200.0, 100.0));
         assert_eq!(d.hit_at(150.0, 100.0), Some(a), "hit testing follows the transform");
         let shadow = d.items.iter().find_map(|i| match i {
@@ -2594,9 +2622,9 @@ mod tests {
 
     fn boxes_by_id(doc: &oxide_html::Document, d: &DisplayList) -> HashMap<String, Rect> {
         let mut out = HashMap::new();
-        for (r, n) in &d.hits {
-            if let Some(id) = doc.element(*n).and_then(|e| e.id.as_deref()) {
-                out.entry(id.to_string()).or_insert(*r);
+        for r in &d.geometry.hits {
+            if let Some(id) = doc.element(r.node).and_then(|e| e.id.as_deref()) {
+                out.entry(id.to_string()).or_insert(r.rect);
             }
         }
         out
@@ -2770,14 +2798,12 @@ mod tests {
         let id = |s: &str| {
             doc.descendants(oxide_html::Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(s))).unwrap()
         };
-        assert_eq!(d.scrollers.len(), 1);
-        let sc = &d.scrollers[0];
-        assert_eq!((sc.node, sc.clip.h, sc.content_bottom, sc.max_offset()), (Some(id("s")), 100.0, 3080.0, 2980.0));
+        let [sc] = &d.geometry.spaces[..] else { panic!("one scroll container") };
+        assert_eq!((sc.scroller(), sc.clip.h, sc.max), (Some(id("s")), 100.0, (0.0, 2980.0)));
         assert_eq!(d.height, 600.0, "hidden content doesn't stretch the page past the viewport");
-        let none = |_: &crate::display::Scroller| 0.0;
-        assert_eq!(d.hit_at_scrolled(10.0, 50.0, &none), Some(id("a")));
+        assert_eq!(d.hit_at(10.0, 50.0), Some(id("a")));
         // Scrolled by 100px, the point at y=50 shows b (which starts at 80).
-        let scrolled = |_: &crate::display::Scroller| 100.0;
+        let scrolled = crate::Scrolled { of: &|_| (0.0, 100.0), ..crate::Scrolled::NOT };
         assert_eq!(d.hit_at_scrolled(10.0, 50.0, &scrolled), Some(id("b")));
         // Below the scroller, its content can't be hit.
         assert_ne!(d.hit_at_scrolled(10.0, 150.0, &scrolled), Some(id("b")));
@@ -3122,7 +3148,7 @@ mod tests {
         let t = texts(&d);
         let abs = t.iter().find(|x| x.0 == "abs").unwrap();
         assert_eq!((abs.1, abs.2), (285.0, 10.0));
-        assert!(d.items.iter().any(|i| matches!(i, PaintItem::PushClip(r) if r.w == 1.0)));
+        assert!(d.geometry.spaces.iter().any(|s| s.clips() && s.clip.w == 1.0));
     }
 
     #[test]
@@ -3140,8 +3166,8 @@ mod tests {
         let mut seen = None;
         for i in &d.items {
             match i {
-                PaintItem::PushClip(r) => clip.push(*r),
-                PaintItem::PopClip => {
+                PaintItem::PushSpace { space, .. } => clip.push(d.geometry.spaces[*space].clip),
+                PaintItem::PopSpace => {
                     clip.pop();
                 }
                 PaintItem::Image { rect, .. } => seen = Some((*rect, clip.clone())),
@@ -3226,7 +3252,7 @@ mod tests {
         let t: Vec<String> = texts(&d).into_iter().map(|t| t.0).collect();
         assert!(t.contains(&"1.".to_string()) && t.contains(&"2.".to_string()), "{t:?}");
         assert_eq!(d.links.len(), 1);
-        let (r, _) = d.links[0];
+        let r = d.links[0].rect;
         assert!(d.link_at(r.x + 1.0, r.y + 1.0).is_some());
     }
 
@@ -3273,9 +3299,9 @@ mod tests {
         let shown: Vec<String> = texts(&d).into_iter().map(|t| t.0).collect();
         assert_eq!(shown, ["three", "four"], "lines scrolled out of view aren't painted");
         // Clicks map to character boundaries.
-        assert_eq!(d.caret_at(t, field.rect.x + 11.0, field.rect.y + 15.0, &|_| 0.0), Some(16));
+        assert_eq!(d.caret_at(t, field.rect.x + 11.0, field.rect.y + 15.0, &crate::Scrolled::NOT), Some(16));
         assert_eq!(
-            d.caret_at(t, field.rect.x + 100.0, field.rect.y - 50.0, &|_| 0.0),
+            d.caret_at(t, field.rect.x + 100.0, field.rect.y - 50.0, &crate::Scrolled::NOT),
             Some(8),
             "above the field: the first line; past its text: the line end"
         );

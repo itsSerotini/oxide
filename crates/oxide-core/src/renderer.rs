@@ -18,7 +18,7 @@ use oxide_js::{HostRequest, Runtime};
 use oxide_media::engine::{Engine, Event as MediaEvent};
 use url::Url;
 
-use crate::ipc::{FetchRequest, FromPage, HostMsg, PageInit, ToPage, read_frame, write_frame};
+use crate::ipc::{FetchRequest, FromPage, HostMsg, PageInit, PointerAsk, ToPage, read_frame, write_frame};
 
 /// The renderer's connection to the browser.
 pub trait Link: Send + Sync {
@@ -254,7 +254,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
                 }
                 Inbox::Host(HostMsg::MediaClock { player, epoch, time, playing }) => media.clock(player, epoch, time, playing),
                 Inbox::Host(HostMsg::MediaData { player, id, result }) => media.media_data(player, id, result),
-                Inbox::Host(m) => handle(&mut rt, m),
+                Inbox::Host(m) => handle(&mut rt, m, &*link),
             }
         }
         rt.run_timers(Instant::now());
@@ -264,7 +264,7 @@ pub fn run_page(init: PageInit, rx: Receiver<HostMsg>, link: Arc<dyn Link>) {
     }
 }
 
-fn handle(rt: &mut Runtime, msg: HostMsg) {
+fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
     // Node ids come from the browser's layout, which can lag behind the DOM for a
     // moment: ignore ids this document doesn't have.
     let n = rt.with_document(|d| d.len());
@@ -278,10 +278,6 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
             if !known(&id) =>
         {
             return;
-        }
-        HostMsg::Layout { revision, mut boxes, width, height } => {
-            boxes.retain(|(id, _)| known(id));
-            HostMsg::Layout { revision, boxes, width, height }
         }
         m => m,
     };
@@ -323,8 +319,19 @@ fn handle(rt: &mut Runtime, msg: HostMsg) {
             }
         }
         // Answered in `run_page`, which owns the link.
-        HostMsg::Layout { revision, boxes, width, height } => rt.set_layout_of(revision, boxes, (width, height)),
+        HostMsg::Layout { revision, geometry, width, height } => rt.set_geometry(revision, geometry, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
+        HostMsg::ElementScroll(node, x, y) => {
+            if known(&node) {
+                rt.set_element_scroll(node, x, y);
+            }
+        }
+        HostMsg::Wheel { node, delta, mods, id } => {
+            let scroll = rt.wheel(node.filter(known), delta, mods, id.is_some());
+            if let Some(id) = id {
+                link.send(FromPage::Pointer(PointerAsk::WheelDone { id, scroll }));
+            }
+        }
         HostMsg::FullscreenExited => rt.fullscreen_exited(),
         HostMsg::Motion { node, event, name, elapsed } => rt.motion_event(node, &event, &name, elapsed),
         HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } | HostMsg::MediaData { .. } => {}
@@ -365,6 +372,9 @@ fn service(rt: &mut Runtime, link: &dyn Link, media: &mut Engine) {
             HostRequest::WsClose { id, code, reason } => FromPage::WsClose { id, code, reason },
             HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
             HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
+            HostRequest::ScrollElement { node, x, y, revision } => FromPage::Pointer(PointerAsk::ScrollElement { node, x, y, revision }),
+            HostRequest::WheelListeners(nodes) => FromPage::Pointer(PointerAsk::WheelListeners(nodes)),
+            HostRequest::PressTaken => FromPage::Pointer(PointerAsk::PressTaken),
             HostRequest::Media(_) => continue,
             HostRequest::Fullscreen(node) => FromPage::Fullscreen(node),
         });

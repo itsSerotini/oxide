@@ -183,14 +183,14 @@ impl State {
         r.styles(&self.doc, self.estate)
     }
 
-    fn computed(&mut self, id: NodeId, pseudo: &str, name: &str) -> Option<String> {
+    pub fn computed(&mut self, id: NodeId, pseudo: &str, name: &str) -> Option<String> {
         self.resolver();
         let now = (self.generation, self.estate);
         if self.styles.done_for != Some(now) {
             self.styles.done = Resolved::default();
             self.styles.done_for = Some(now);
         }
-        let size = |n: Option<NodeId>| n.and_then(|n| self.box_now(n)).map(|b| (b[2], b[3]));
+        let size = |n: Option<NodeId>| n.and_then(|n| self.box_now(n)).map(|b| (b.w, b.h));
         let (own, outer) = (size(Some(id)), size(self.doc.parent_element(id)));
         let Styles { resolver, done, .. } = &mut self.styles;
         let r = &resolver.as_ref()?.2;

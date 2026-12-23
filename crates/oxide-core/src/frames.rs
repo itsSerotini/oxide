@@ -233,6 +233,7 @@ impl FrameTree {
             | LoadEvent::Crashed { tab, nav, .. }
             | LoadEvent::Unresponsive { tab, nav, .. }
             | LoadEvent::ScrollTo { tab, nav, .. }
+            | LoadEvent::Pointer { tab, nav, .. }
             | LoadEvent::Hung { tab, nav, .. }
             | LoadEvent::PostMessage { tab, nav, .. }
             | LoadEvent::Copy { tab, nav, .. }
@@ -289,6 +290,7 @@ impl FrameTree {
             // The UI scrolls frames like tabs; messages are routed with the tab's.
             // Fullscreen requests from frames are refused by the UI (no frame fullscreen yet).
             e @ (LoadEvent::ScrollTo { .. }
+            | LoadEvent::Pointer { .. }
             | LoadEvent::PostMessage { .. }
             | LoadEvent::Copy { .. }
             | LoadEvent::OpenSelect { .. }

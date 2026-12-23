@@ -28,8 +28,8 @@ use url::Url;
 
 use crate::TabId;
 use crate::devtools::{ConsoleSource, SharedLog};
-pub use crate::ipc::HostMsg;
 use crate::ipc::{FetchRequest, FromPage, PageInit, ToPage, read_frame, write_frame};
+pub use crate::ipc::{HostMsg, PointerAsk};
 use crate::loader::{LoadEvent, Waker};
 use crate::page::{Page, fetch_script_text};
 use crate::renderer::{Link, run_page};
@@ -394,6 +394,8 @@ struct Broker {
 const MAX_PAGE_IMAGES: usize = 2000;
 /// Stylesheets one page may have the browser fetch (beyond those it loaded with).
 const MAX_PAGE_SHEETS: usize = 1000;
+/// Elements of one page the wheel waits for (their `wheel` listeners can cancel it).
+const MAX_WHEEL_LISTENERS: usize = 1000;
 /// Largest single byte range the broker will fetch for a progressive media element.
 const MAX_MEDIA_FETCH: u64 = 4 << 20;
 /// Maximum concurrent progressive media range fetches per page.
@@ -899,6 +901,24 @@ impl Broker {
                     let _ = self.events.send(LoadEvent::ScrollTo { tab: self.tab, nav: self.nav, x, y });
                     (self.wake)();
                 }
+            }
+            FromPage::Pointer(ask) => {
+                // Untrusted: only this page's elements, and real positions.
+                let doc = &self.page.document;
+                let ask = match ask {
+                    PointerAsk::ScrollElement { x, y, .. } if !x.is_finite() || !y.is_finite() => return,
+                    PointerAsk::ScrollElement { node, x, y, revision } => {
+                        PointerAsk::ScrollElement { node, x: x.max(0.0), y: y.max(0.0), revision }
+                    }
+                    PointerAsk::WheelListeners(mut nodes) => {
+                        nodes.retain(|n| n.index() < doc.len());
+                        nodes.truncate(MAX_WHEEL_LISTENERS);
+                        PointerAsk::WheelListeners(nodes)
+                    }
+                    ask => ask,
+                };
+                let _ = self.events.send(LoadEvent::Pointer { tab: self.tab, nav: self.nav, ask });
+                (self.wake)();
             }
             FromPage::Pong(_) | FromPage::OutOfMemory => unreachable!("handled in run_batch()"),
             FromPage::WsOpen { id, url, protocols } => self.ws_open(id, url, protocols),
