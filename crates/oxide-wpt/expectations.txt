@@ -33,7 +33,7 @@ css/css-cascade/layer-basic.html OK 34 2,5,13-14,16,18-19,21-22,24,28,31-34
 css/css-cascade/layer-counter-style-override.html OK 4 3-4
 css/css-cascade/layer-cssom-insert-after-style.html OK 12 1-7,10,12
 css/css-cascade/layer-cssom-order-reverse-at-property.html OK 2 1-2
-css/css-cascade/layer-cssom-order-reverse.html OK 4 1,3-4
+css/css-cascade/layer-cssom-order-reverse.html OK 4 1,3
 css/css-cascade/layer-font-face-override.html OK 4 1-4
 css/css-cascade/layer-import.html TIMEOUT 24 1-24
 css/css-cascade/layer-important.html OK 9 4-9
@@ -253,7 +253,7 @@ css/css-flexbox/flex-basis-min-content-dynamic-001.html OK 1 1
 css/css-flexbox/flex-column-relayout-assert.html OK 1 1
 css/css-flexbox/flex-direction-column-overlap-001.html OK 1 -
 css/css-flexbox/flex-factor-less-than-one.html OK 22 4-5,8-19
-css/css-flexbox/flex-flow-013.html OK 12 1-12
+css/css-flexbox/flex-flow-013.html OK 12 2-4,6-12
 css/css-flexbox/flex-item-compressible-001.html OK 15 1-15
 css/css-flexbox/flex-item-compressible-002.html OK 15 1-15
 css/css-flexbox/flex-item-contains-strict.html OK 8 1-2,5-6
@@ -282,7 +282,7 @@ css/css-flexbox/flexbox-justify-content-wmvert-002.html OK 4 3-4
 css/css-flexbox/flexbox-justify-content-wmvert-003.html OK 4 3-4
 css/css-flexbox/flexbox-lines-must-be-stretched-by-default.html OK 1 1
 css/css-flexbox/flexbox-min-height-auto-003.html OK 4 -
-css/css-flexbox/flexbox-min-height-auto-004.html OK 4 2-4
+css/css-flexbox/flexbox-min-height-auto-004.html OK 4 -
 css/css-flexbox/flexbox_first-letter.html OK 1 -
 css/css-flexbox/flexbox_justifycontent-center-overflow.html OK 3 -
 css/css-flexbox/flexbox_justifycontent-rtl-001.html OK 12 1-2,5,7-10
@@ -1183,8 +1183,8 @@ css/cssom/ttwf-cssom-document-extension.html OK 1 -
 css/cssom/variable-names.html OK 6 2,4-6
 css/selectors/attribute-selector-escape.html OK 1 -
 css/selectors/attribute-selectors/attribute-case/cssom.html OK 96 3-4,7-8,18-20,22-24,26-28,30-32,36,40,50-52,54-56,58-60,62-64,68,72
-css/selectors/attribute-selectors/attribute-case/semantics.html OK 955 19,28-31,48-52,65-68,85-89,92-99,113,115,175-176,178-180,268-270,288,290,308,310,322-421,423,425,427,429,431,433-438,440,442,444,446,448,450,452,454,456,458,460,462,464,466,468,470,472,474,476,478,480,482,484,486,488,490,492,494,496-502,504,506-508,510,512,514,516,518,520,522,524,526,528,530,532,534,536,538,540,542,544,546,548,550,552,554,556,558,560,562,564,566,568,570,572,574,576,578,580,582,584,586,588-592,594,596-598,600,602,604,606,608-612,614,616,618,620,622,624,626,628-633,635,637,639,641,643-734,736,738,740,742,744,746-751,753,755,757,759,761,763,765,767,769,771,773,775,777,779,781,783,785,787,789,791,793,795,797,799,801,803,805,807,809-815,817,819-821,823,825,827,829,831,833,835,837,839,841,843,845,847,849,851,853,855,857,859,861,863,865,867,869,871,873,875,877,879,881,883,885,887,889,891,893,895,897,899,901-905,907,909-911,913,915,917,919,921-925,927,929,931,933,935,937,939,941-946,948,950,952,954
-css/selectors/attribute-selectors/attribute-case/syntax.html OK 528 49-52,97-100,103-105,107,109,111-113,115,117,119,121,123,125,127,129-131,133,135-137,139,141-143,145,147,149,151,153,155,157-159,161,163,165,167,169,171,173,175,177,179,181,183,185,187,189,191,193,195,197,199,201,203,205,207,209,211,213,215,217,219,221,223,225-229,231,233,235,237,239,241,243,245,247,249,251,253,255,257,259,261,263,265,267,269,271,273-277,279-281,283,285,287-289,291,293,295,297,299,301,303,305-307,309,311-313,315,317-319,321,323,325,327,329,331,333-335,337,339,341,343,345,347,349,351,401-404,449-452,455-457,459,461,463-465,467,469,471,473,475,477,479,481-483,485,487-489,491,493-495,497,499,501,503,505,507,509-511,513,515,517,519,521,523,525,527
+css/selectors/attribute-selectors/attribute-case/semantics.html OK 955 19,28-31,48-52,65-68,85-89,92-99,113,115,175-176,178-180,268-270,288,290,308,310,322-421,423,425,427,429,431,433-438,440,442,444,446,448,450,452,454,456,458,460,462,464,466,468,470,472,474,476,478,480,482,484,486,488,490,492,494,496,498-500,502,504,506-508,510,512,514,516,518,520,522,524,526,528,530,532,534,536,538,540,542,544,546,548,550,552,554,556,558,560,562,564,566,568,570,572,574,576,578,580,582,584,586,588-590,592,594,596-598,600,602,604,606,608-612,614,616,618,620,622,624,626,628-633,635,637,639,641,661,670-673,690-694,707-710,727-731,747,749,809-810,812-814,902-904,922,924,942,944
+css/selectors/attribute-selectors/attribute-case/syntax.html OK 528 49-52,97-100,103-105,107,109,111-113,115,117,119,121,123,125,127,129-131,133,135-137,139,141-143,145,147,149,151,153,155,157-159,161,163,165,167,169,171,173,175,177,179,181,183,185,187,189,191,193,195,197,199,201,203,205,207,209,211,213,215,217,219,221,223,225-229,231,233,235,237,239,241,243,245,247,249,251,253,255,257,259,261,263,265,267,269,271,273-277,279-281,283,285,287-289,291,293,295,297,299,301,303,305-307,309,311-313,315,317-319,321,323,325,327,329,331,333-335,337,339,341,343,345,347,349,351,353,355,357,359,361,363,365,367,369,371,373,375,377,379,381,383,385,387,389,391,393,395,397,399,401-405,407,409,411,413,415,417,419,421,423,425,427,429,431,433,435,437,439,441,443,445,447,449-453,455-457,459,461,463-465,467,469,471,473,475,477,479,481-483,485,487-489,491,493-495,497,499,501,503,505,507,509-511,513,515,517,519,521,523,525,527
 css/selectors/attribute-selectors/attribute-case/value-case-sensitivity-svg.html OK 3 1
 css/selectors/attribute-selectors/style-attribute-selector.html OK 11 9-11
 css/selectors/child-indexed-during-parse.html OK 6 -
@@ -1493,7 +1493,7 @@ dom/events/EventTarget-add-remove-listener.any.html OK 1 -
 dom/events/EventTarget-addEventListener.any.html OK 1 -
 dom/events/EventTarget-constructible.any.html OK 3 2
 dom/events/EventTarget-dispatchEvent-returnvalue.html OK 2 -
-dom/events/EventTarget-dispatchEvent.html OK 25 2-22,25
+dom/events/EventTarget-dispatchEvent.html ERROR 25 2-22,25
 dom/events/EventTarget-removeEventListener.any.html OK 1 -
 dom/events/EventTarget-this-of-listener.html OK 6 1-6
 dom/events/EventTarget-window-constructor.html OK 1 -

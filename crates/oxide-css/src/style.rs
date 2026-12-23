@@ -2360,11 +2360,10 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
     if is_root || s.float != Float::None || matches!(s.position, Position::Absolute | Position::Fixed) || parent_is_container {
         s.display = s.display.blockify();
     }
-    // A box that scrolls one way does both ways (CSS Overflow §3.1).
+    // Beside an axis that scrolls, `visible` is `auto` (CSS Overflow §3.1); `clip` stays.
     let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
     let with = |o: Overflow, other: Overflow| match o {
         Overflow::Visible if scrolls(other) => Overflow::Auto,
-        Overflow::Clip if scrolls(other) => Overflow::Hidden,
         o => o,
     };
     (s.overflow_x, s.overflow_y) = (with(s.overflow_x, s.overflow_y), with(s.overflow_y, s.overflow_x));
@@ -2859,7 +2858,7 @@ mod tests {
     }
 
     #[test]
-    fn a_box_that_scrolls_one_way_scrolls_both() {
+    fn visible_overflow_beside_a_scrolling_axis_is_auto() {
         let of = |css: &str| {
             let doc = oxide_html::parse(&format!("<div style='{css}'></div>"));
             let styles = compute_styles(&doc, &[], &StyleContext::default());
@@ -2867,7 +2866,7 @@ mod tests {
             (s.overflow_x, s.overflow_y)
         };
         assert_eq!(of("overflow-y:hidden"), (Overflow::Auto, Overflow::Hidden));
-        assert_eq!(of("overflow-x:auto;overflow-y:clip"), (Overflow::Auto, Overflow::Hidden));
+        assert_eq!(of("overflow-x:auto;overflow-y:clip"), (Overflow::Auto, Overflow::Clip));
         assert_eq!(of("overflow-x:clip"), (Overflow::Clip, Overflow::Visible));
     }
 
