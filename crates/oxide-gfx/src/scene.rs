@@ -25,7 +25,9 @@ pub struct Quad {
 impl Quad {
     /// What it covers, unless it is invisible.
     pub fn covers(&self) -> Option<Rect> {
-        let visible = self.color[3] > 0.0 || self.color2[3] > 0.0 || (self.border_color[3] > 0.0 && self.params[1] > 0.0);
+        // A shadow keeps what it leaves out in the other colours.
+        let others = self.color2[3] > 0.0 || (self.border_color[3] > 0.0 && self.params[1] > 0.0);
+        let visible = self.color[3] > 0.0 || (self.params[2] != KIND_SHADOW && others);
         let [x, y, w, h] = self.rect;
         let [cx, cy, cw, ch] = self.clip;
         visible.then(|| Rect::new(x, y, w, h).intersect(&Rect::new(cx, cy, cw, ch)))
@@ -57,6 +59,14 @@ impl Quad {
         q.line = [radius; 4];
         q.params[3] = blur;
         q
+    }
+
+    /// Leaves a rounded rect out of a shadow, with corners as in [`Self::radii`].
+    pub fn except(mut self, inner: Rect, radii: [f32; 4]) -> Self {
+        self.border_color = [inner.x, inner.y, inner.w, inner.h];
+        self.color2 = radii;
+        self.params[1] = 1.0;
+        self
     }
 
     /// A round-capped stroke from `a` to `b`.

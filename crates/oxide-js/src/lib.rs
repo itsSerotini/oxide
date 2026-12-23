@@ -37,7 +37,7 @@ use engine::{Engine, Options, Setup, Value};
 pub use css::SheetSource;
 pub use input::{KeyInput, Modifiers};
 pub use modules::ModuleFetcher;
-pub use natives::{CookieStore, HostRequest, LogLevel, MessageTarget, WsData};
+pub use natives::{CookieStore, HistoryChange, HostRequest, LogLevel, MessageTarget, WsData, may_become};
 pub use worker::{WorkerEvent, WorkerHost};
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -304,6 +304,11 @@ impl Runtime {
     /// Marks a parser-inserted script as handled, so re-insertion doesn't rerun it.
     pub fn mark_script(&mut self, node: NodeId) {
         natives::with(|st| st.mark_script_started(node));
+    }
+
+    /// The user went to another history entry of this document's (Back, Forward).
+    pub fn traverse_history(&mut self, entry: u32) {
+        self.call_global("__oxide_traverse", &[Value::from(entry as f64)]);
     }
 
     /// `"interactive"` fires `DOMContentLoaded`; `"complete"` fires `load`.

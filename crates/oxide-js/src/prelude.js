@@ -46,25 +46,39 @@
     return t === 1 ? (fragments.has(id) ? DocumentFragment.prototype : O.shadowHost(id) !== null ? ShadowRoot.prototype : elementProto(id))
       : t === 3 ? Text.prototype : t === 8 ? Comment.prototype : t === 9 ? Document.prototype : t === 10 ? DocumentType.prototype : Node.prototype;
   }
-  // Node lists are arrays underneath. What `querySelectorAll` answers stays as it is;
-  // `live` ones follow the document.
-  class NodeList extends Array {
-    static get [Symbol.species]() { return Array; }
+  // Node lists are objects with indexes and a length, and not arrays: pages copy a list
+  // unless it is one (`x instanceof Array ? x : [...x]`). What `querySelectorAll` answers
+  // stays as it is; `live` ones follow the document. The array methods below `values` are
+  // for this file's own use.
+  class NodeList {
     item(i) { return this[i >>> 0] ?? null; }
-    get [Symbol.isConcatSpreadable]() { return false; }
     get [Symbol.toStringTag]() { return 'NodeList'; }
   }
-  class HTMLCollection extends Array {
-    static get [Symbol.species]() { return Array; }
+  class HTMLCollection {
     item(i) { return this[i >>> 0] ?? null; }
     namedItem(name) {
       const k = String(name);
       return (k && this.find((e) => e.getAttribute('id') === k || e.getAttribute('name') === k)) || null;
     }
-    get [Symbol.isConcatSpreadable]() { return false; }
     get [Symbol.toStringTag]() { return 'HTMLCollection'; }
   }
-  const listOf = (List, items) => Object.setPrototypeOf(items, List.prototype);
+  class FileList {
+    item(i) { return this[i >>> 0] ?? null; }
+    get [Symbol.toStringTag]() { return 'FileList'; }
+  }
+  for (const List of [NodeList, HTMLCollection, FileList])
+    for (const k of [Symbol.iterator, 'forEach', 'entries', 'keys', 'values', 'at', 'every', 'filter', 'find', 'findIndex', 'includes', 'indexOf', 'join', 'map', 'reduce', 'slice', 'some'])
+      Object.defineProperty(List.prototype, k, { value: Array.prototype[k], writable: true, configurable: true });
+  function listOf(List, items) {
+    const list = Object.create(List.prototype);
+    fill(list, items);
+    return list;
+  }
+  function fill(list, items) {
+    for (let i = items.length; i < list.length; i++) delete list[i];
+    for (let i = 0; i < items.length; i++) list[i] = items[i];
+    Object.defineProperty(list, 'length', { value: items.length, writable: true, configurable: true });
+  }
   const wrapAll = (ids) => listOf(NodeList, (ids || []).map(wrap));
   const liveLists = new WeakMap(); // whose -> { key: list }
   const idsOf = (nodes) => nodes.map((n) => n.__oxideId);
@@ -85,8 +99,7 @@
       const now = ids();
       if (now.length === was.length && now.every((id, i) => id === was[i])) return;
       was = now;
-      items.length = 0;
-      for (let i = 0; i < now.length; i++) items[i] = wrap(now[i]);
+      fill(items, now.map(wrap));
     };
     const list = new Proxy(items, {
       get(t, k) {
@@ -1120,7 +1133,7 @@
     set href(v) { this.setAttribute('href', String(v)); }
     get src() { const h = this.getAttribute('src'); return h === null ? '' : O.resolve(h); }
     set src(v) { this.setAttribute('src', String(v)); }
-    get action() { return O.resolve(this.getAttribute('action') || ''); }
+    get action() { return O.resolve(this.getAttribute('action') || location.href); } set action(v) { this.setAttribute('action', v); }
     get form() { return this.closest('form'); }
     get elements() {
       return namedCollection(HTMLFormControlsCollection, this.querySelectorAll('button, fieldset, input, object, output, select, textarea').filter((e) => inputType(e) !== 'image'));
@@ -1151,10 +1164,10 @@
     get defaultChecked() { return this.hasAttribute('checked'); }
     set defaultChecked(v) { this.toggleAttribute('checked', !!v); }
     get labels() {
-      const own = this.id ? document.querySelectorAll('label[for="' + CSS.escape(this.id) + '"]') : wrapAll([]);
+      const own = this.id ? Array.from(document.querySelectorAll('label[for="' + CSS.escape(this.id) + '"]')) : [];
       const around = this.closest('label');
       if (around && !around.hasAttribute('for') && !own.includes(around)) own.push(around);
-      return own;
+      return listOf(NodeList, own);
     }
     // Geometry comes from the browser's last layout, or one forced to answer (`geometry.rs`).
     scrollIntoView(arg) {
@@ -1585,7 +1598,7 @@
   reflect(H.HTMLTableCellElement.prototype, 'long', ['colSpan', 'rowSpan']);
   reflect(H.HTMLOListElement.prototype, 'bool', ['reversed']);
   reflect(H.HTMLOListElement.prototype, 'long', ['start']);
-  reflect(H.HTMLDetailsElement.prototype, 'bool', ['open']);
+  for (const p of P(['HTMLDetailsElement', 'HTMLDialogElement'])) reflect(p, 'bool', ['open']);
   reflect(H.HTMLDialogElement.prototype, 'bool', ['open']);
   reflect(H.HTMLTimeElement.prototype, 'str', ['dateTime']);
   reflect(H.HTMLMediaElement.prototype, 'bool', ['autoplay', 'loop', 'controls']);
@@ -2460,6 +2473,7 @@
     set cookie(v) { O.setCookie(String(v)); }
     get location() { return location; }
     set location(v) { location.href = v; }
+    set location(v) { location.href = v; }
     get defaultView() { return global; }
     get hidden() { return false; }
     get visibilityState() { return 'visible'; }
@@ -2847,6 +2861,46 @@
     }
   }
 
+  // DOM Parsing and Serialization, 'XML serialization'. Attributes have no namespaces here,
+  // so `xlink:` ones get theirs declared by name.
+  const HTML_NS = 'http://www.w3.org/1999/xhtml', XLINK_NS = 'http://www.w3.org/1999/xlink';
+  const XML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '\t': '&#9;', '\n': '&#10;', '\r': '&#13;' };
+  const escapeXml = (s, attribute) => String(s).replace(attribute ? /[&<>"\t\n\r]/g : /[&<>]/g, (c) => XML_ESCAPES[c]);
+  const XML_VOID = /^(area|base|basefont|bgsound|br|col|embed|frame|hr|img|input|keygen|link|meta|param|source|track|wbr)$/;
+  function toXml(node, ns, xlink) {
+    const all = (n) => Array.from(n.childNodes, (c) => toXml(c, ns, xlink)).join('');
+    switch (node.nodeType) {
+      case 1: break;
+      case 3: return escapeXml(node.data);
+      case 8: return `<!--${node.data}-->`;
+      case 9: case 11: return all(node);
+      case 10: {
+        const { name, publicId, systemId } = node;
+        return `<!DOCTYPE ${name}${publicId ? ` PUBLIC "${publicId}"` : systemId ? ' SYSTEM' : ''}${systemId ? ` "${systemId}"` : ''}>`;
+      }
+      default: throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': this node can't be written as XML.");
+    }
+    const name = node.namespaceURI === HTML_NS ? node.localName : node.tagName;
+    let out = '<' + name;
+    if (node.namespaceURI !== ns) { ns = node.namespaceURI; out += ` xmlns="${escapeXml(ns ?? '', true)}"`; }
+    for (const a of node.attributes) {
+      if (a.name === 'xmlns') continue;
+      if (a.name === 'xmlns:xlink') { if (xlink) continue; xlink = true; }
+      if (a.name.startsWith('xlink:') && !xlink) { out += ` xmlns:xlink="${XLINK_NS}"`; xlink = true; }
+      out += ` ${a.name}="${escapeXml(a.value, true)}"`;
+    }
+    const inside = all(name === 'template' && ns === HTML_NS ? node.content : node);
+    if (inside) return `${out}>${inside}</${name}>`;
+    if (ns !== HTML_NS) return out + '/>';
+    return XML_VOID.test(name) ? out + ' />' : `${out}></${name}>`;
+  }
+  class XMLSerializer {
+    serializeToString(root) {
+      if (!(root instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.");
+      return toXml(root, null, false);
+    }
+  }
+
   // ---------------------------------------------------------------- console
   function fmt(v) {
     if (typeof v === 'string') return v;
@@ -2909,20 +2963,142 @@
 
   // ---------------------------------------------------------------- location & history
   const parts = () => O.urlParts(O.href(), '');
-  global.location = {
-    get href() { return O.href(); }, set href(v) { O.navigate(String(v)); },
-    get protocol() { return parts()[1]; }, get host() { return parts()[2]; }, get hostname() { return parts()[3]; },
-    get port() { return parts()[4]; }, get pathname() { return parts()[5]; }, get search() { return parts()[6]; },
-    get hash() { return parts()[7]; }, set hash(v) { O.setUrl('#' + String(v).replace(/^#/, '')); },
-    get origin() { return parts()[8]; },
-    assign(u) { O.navigate(String(u)); }, replace(u) { O.navigate(String(u)); }, reload() { O.navigate(O.href()); },
-    toString() { return O.href(); },
+  const bare = (u) => u.split('#', 1)[0];
+  // Goes to an address. One that differs from the page's in its fragment only (or not at
+  // all, if it has one) is a place in the page. `replace`: in place of the history entry.
+  function goTo(url, replace) {
+    const to = O.resolve(String(url));
+    if (to.includes('#') && bare(to) === bare(O.href())) goToFragment(to, replace);
+    else O.navigate(to, !!replace);
+  }
+  // Scripts that navigate before the page has loaded leave no entry for it.
+  const scriptGoes = (url, replace) => goTo(url, replace || readyState !== 'complete');
+  function withPart(name, v) { const u = new URL(O.href()); u[name] = String(v); scriptGoes(u.href); }
+  class Location {
+    get href() { return O.href(); } set href(v) { scriptGoes(v); }
+    get protocol() { return parts()[1]; } set protocol(v) { withPart('protocol', v); }
+    get host() { return parts()[2]; } set host(v) { withPart('host', v); }
+    get hostname() { return parts()[3]; } set hostname(v) { withPart('hostname', v); }
+    get port() { return parts()[4]; } set port(v) { withPart('port', v); }
+    get pathname() { return parts()[5]; } set pathname(v) { withPart('pathname', v); }
+    get search() { return parts()[6]; } set search(v) { withPart('search', v); }
+    get hash() { return parts()[7]; }
+    set hash(v) {
+      const u = new URL(O.href()); u.hash = String(v);
+      if ((u.hash || '#') !== (parts()[7] || '#')) goToFragment(u.hash ? u.href : bare(u.href) + '#');
+    }
+    get origin() { return parts()[8]; }
+    get ancestorOrigins() { return { length: 0, item: () => null, contains: () => false }; }
+    assign(u) { scriptGoes(u); }
+    replace(u) { goTo(u, true); }
+    reload() { O.navigate(O.href(), true); }
+    toString() { return O.href(); }
+    get [Symbol.toStringTag]() { return 'Location'; }
+  }
+  const location = Object.create(Location.prototype);
+  // `location = url` navigates.
+  Object.defineProperty(global, 'location', { get: () => location, set(v) { scriptGoes(v); }, enumerable: true, configurable: true });
+
+  // The document's own entries of the tab's session history, and the one it is at. The
+  // browser has the tab's whole list and knows these by their ids (`HistoryChange`).
+  const entries = [{ id: 0, url: null, state: null, scroll: null }];
+  let entryAt = 0, lastEntry = 0, scrollRestoration = 'auto';
+  const pageAt = () => [global.scrollX || 0, global.scrollY || 0];
+  function record(replace, url, state) {
+    const old = entries[entryAt];
+    old.url = O.href();
+    if (url !== null && !O.setUrl(url)) throw new DOMException(`A history entry with the address '${url}' cannot be created in this document.`, 'SecurityError');
+    if (replace) entries[entryAt] = { id: old.id, url: O.href(), state, scroll: old.scroll };
+    else {
+      old.scroll = pageAt();
+      entries.length = entryAt + 1;
+      entries.push({ id: ++lastEntry, url: O.href(), state, scroll: null });
+      entryAt++;
+    }
+    O.history(replace ? 'replace' : 'push', entries[entryAt].id);
+  }
+  const hashChanged = (oldURL) => {
+    const newURL = O.href();
+    if (oldURL !== newURL && bare(oldURL) === bare(newURL)) setTimeout(() => dispatch(global, trusted(new HashChangeEvent('hashchange', { oldURL, newURL }))), 0);
   };
-  global.history = {
-    length: 1, state: null, scrollRestoration: 'auto',
-    pushState(s, _t, u) { this.state = s; if (u !== undefined && u !== null) O.setUrl(String(u)); },
-    replaceState(s, _t, u) { this.state = s; if (u !== undefined && u !== null) O.setUrl(String(u)); },
-    back() {}, forward() {}, go() {},
+  function goToFragment(url, replace) {
+    const old = O.href();
+    record(replace || url === old, url, null);
+    scrollToFragment(true);
+    dispatch(global, trusted(new PopStateEvent('popstate', { state: null })));
+    hashChanged(old);
+  }
+  // To entry `i` of the document's own.
+  function traverse(i) {
+    const old = O.href();
+    entries[entryAt].url = old;
+    entries[entryAt].scroll = pageAt();
+    entryAt = i;
+    const e = entries[i];
+    O.setUrl(e.url);
+    dispatch(global, trusted(new PopStateEvent('popstate', { state: e.state })));
+    hashChanged(old);
+    // Once the page has put back what was there.
+    if (scrollRestoration === 'auto' && e.scroll) setTimeout(() => { if (entries[entryAt] === e) global.scrollTo(...e.scroll); }, 50);
+  }
+  global.__oxide_traverse = (id) => { const i = entries.findIndex((e) => e.id === id); if (i >= 0 && i !== entryAt) traverse(i); };
+  function goBy(by) {
+    by = Math.trunc(Number(by)) || 0;
+    if (!by) { O.navigate(O.href(), true); return; }
+    setTimeout(() => {
+      const i = entryAt + by;
+      if (!entries[i]) { O.history('go', by); return; }
+      traverse(i);
+      O.history('at', entries[i].id);
+    }, 0);
+  }
+  // What belongs to a `history` object, whichever window's functions are used on it
+  // (YouTube calls those of an iframe's).
+  const own = (h) => { if (!h || !h.__oxideHistory) throw new TypeError('Illegal invocation'); return h.__oxideHistory; };
+  class History {
+    get length() { return own(this).length(); }
+    get state() { return own(this).state(); }
+    get scrollRestoration() { return own(this).restoration(); }
+    set scrollRestoration(v) { own(this).restoration(v); }
+    pushState(state, _unused, url) { own(this).record(false, url, state); }
+    replaceState(state, _unused, url) { own(this).record(true, url, state); }
+    go(by) { own(this).go(by); }
+    back() { own(this).go(-1); }
+    forward() { own(this).go(1); }
+    get [Symbol.toStringTag]() { return 'History'; }
+  }
+  const history = Object.create(History.prototype);
+  Object.defineProperty(history, '__oxideHistory', { value: Object.freeze({
+    length: () => entries.length,
+    state: () => entries[entryAt].state,
+    restoration: (v) => { if (v === 'auto' || v === 'manual') scrollRestoration = v; return scrollRestoration; },
+    record: (replace, url, state) => record(replace, url === undefined || url === null ? null : String(url), global.structuredClone(state)),
+    go: goBy,
+  }) });
+  Object.assign(global, { Location, History, history });
+
+  // The part of the page its address names, at the top of the view. `clicked`: the address
+  // changed; otherwise the page is loading (images arriving above push the part down), and
+  // moves only while it is where that put it.
+  let fragmentAt = 0;
+  function scrollToFragment(clicked) {
+    const raw = parts()[7].slice(1);
+    if (!clicked && (!raw || Math.abs(global.scrollY - fragmentAt) > 1)) return;
+    let name = raw;
+    try { name = decodeURIComponent(raw); } catch (_) {}
+    const el = raw && (document.getElementById(raw) || document.getElementById(name) || document.getElementsByName(name).find((e) => e.tagName === 'A'));
+    if (el) {
+      for (let d = el; (d = d.parentElement && d.parentElement.closest('details:not([open])'));) d.setAttribute('open', '');
+      el.scrollIntoView();
+    } else if (clicked && (!raw || name.toLowerCase() === 'top')) global.scrollTo(0, 0);
+    fragmentAt = global.scrollY;
+  }
+  // A new tab. Its window isn't within the page's reach, as if opened with `noopener`.
+  global.open = (url = '', target = '') => {
+    const name = String(target).toLowerCase();
+    if (['_self', '_top', '_parent'].includes(name) && url !== '') { (name === '_self' ? global : global.top).location.href = O.resolve(String(url)); return global; }
+    if (url !== '') O.openTab(String(url));
+    return null;
   };
 
   // ---------------------------------------------------------------- URL
@@ -3236,12 +3412,43 @@
       const readable = new ReadableStream({ start(c) { rc = c; } });
       const controller = { enqueue: (c) => rc.enqueue(c), error: (e) => rc.error(e), terminate: () => rc.close(), get desiredSize() { return rc.desiredSize; } };
       if (t.start) t.start(controller);
+      // Whatever goes wrong here goes wrong for the reader too.
+      const failing = (work) => async (...args) => { try { return await work(...args); } catch (e) { rc.error(e); throw e; } };
       const writable = new WritableStream({
-        write: (chunk) => (t.transform ? t.transform(chunk, controller) : controller.enqueue(chunk)),
-        close: () => Promise.resolve(t.flush ? t.flush(controller) : undefined).then(() => rc.close()),
+        write: failing((chunk) => (t.transform ? t.transform(chunk, controller) : controller.enqueue(chunk))),
+        close: failing(async () => { if (t.flush) await t.flush(controller); rc.close(); }),
+        abort: (reason) => rc.error(reason),
       });
       Object.defineProperties(this, { readable: { value: readable }, writable: { value: writable } });
     }
+  }
+  // Text to and from UTF-8 (and for reading, other encodings) as it streams by.
+  class TextDecoderStream {
+    constructor(label, opts) {
+      const d = new TextDecoder(label, opts);
+      const pass = (c, text) => { if (text) c.enqueue(text); };
+      const s = new TransformStream({ transform: (b, c) => pass(c, d.decode(b, { stream: true })), flush: (c) => pass(c, d.decode()) });
+      Object.defineProperties(this, { _decoder: { value: d }, readable: { value: s.readable }, writable: { value: s.writable } });
+    }
+    get encoding() { return this._decoder.encoding; }
+    get fatal() { return this._decoder.fatal; }
+    get ignoreBOM() { return this._decoder.ignoreBOM; }
+  }
+  class TextEncoderStream {
+    constructor() {
+      const e = new TextEncoder();
+      let high = ''; // half of a character cut in two between chunks
+      const s = new TransformStream({
+        transform(text, c) {
+          const all = high + String(text);
+          high = /[\ud800-\udbff]$/.test(all) ? all.slice(-1) : '';
+          if (all.length > high.length) c.enqueue(e.encode(high ? all.slice(0, -1) : all));
+        },
+        flush(c) { if (high) c.enqueue(e.encode(high)); },
+      });
+      Object.defineProperties(this, { readable: { value: s.readable }, writable: { value: s.writable } });
+    }
+    get encoding() { return 'utf-8'; }
   }
   // ---------------------------------------------------------------- fetch
   const pending = new Map();
@@ -3885,12 +4092,14 @@
   // A shadow root is a stand-in element with no parent, linked to its host by the
   // native document; selectors and tree walks from the document never reach into it.
   const shadowModes = new Map(); // shadow root id -> 'open' | 'closed'
+  // One from the page's HTML says its mode itself.
+  const shadowMode = (id) => shadowModes.get(id) || O.getAttr(id, 'shadowrootmode') || 'open';
   const isShadowRoot = (t) => typeof t.__oxideId === 'number' && O.parent(t.__oxideId) === null && O.shadowHost(t.__oxideId) !== null;
   class ShadowRoot extends DocumentFragment {
     get innerHTML() { return O.innerHTML(this.__oxideId); }
     set innerHTML(v) { O.setInnerHTML(this.__oxideId, String(v)); }
     get host() { return wrap(O.shadowHost(this.__oxideId)); }
-    get mode() { return shadowModes.get(this.__oxideId) || 'open'; }
+    get mode() { return shadowMode(this.__oxideId); }
     get delegatesFocus() { return false; }
     get slotAssignment() { return 'named'; }
     get activeElement() { return null; }
@@ -3905,7 +4114,7 @@
     return wrap(id);
   };
   Object.defineProperty(Element.prototype, 'shadowRoot', {
-    get() { const r = O.shadowRoot(this.__oxideId); return r === null || shadowModes.get(r) === 'closed' ? null : wrap(r); },
+    get() { const r = O.shadowRoot(this.__oxideId); return r === null || shadowMode(r) === 'closed' ? null : wrap(r); },
     configurable: true,
   });
   Object.defineProperty(Node.prototype, 'assignedSlot', { get() { return wrap(O.assignedSlot(this.__oxideId)); }, configurable: true });
@@ -3915,9 +4124,9 @@
     configurable: true,
   });
   H.HTMLSlotElement.prototype.assignedNodes = function (opts) {
-        const own = wrapAll(O.assignedNodes(this.__oxideId));
+    const own = [...wrapAll(O.assignedNodes(this.__oxideId))];
     if (!(opts && opts.flatten)) return own;
-    const list = own.length ? own : this.childNodes;
+    const list = own.length ? own : [...this.childNodes];
     return list.flatMap((n) => (n.nodeType === 1 && n.localName === 'slot' ? n.assignedNodes(opts) : [n]));
   };
   H.HTMLSlotElement.prototype.assignedElements = function (opts) { return this.assignedNodes(opts).filter((n) => n.nodeType === 1); };
@@ -4484,6 +4693,7 @@
   }
   class PerformanceMark extends PerformanceEntry {}
   class PerformanceMeasure extends PerformanceEntry {}
+  class PerformanceNavigationTiming extends PerformanceEntry {}
   // `performance.timing` (legacy, absolute epoch milliseconds). Fields the renderer
   // can't know are the navigation start; the document lifecycle fills in the rest.
   const timing = {};
@@ -4496,7 +4706,7 @@
   const perfMark = (k) => { timing[k] = timeOrigin + Math.round(O.now()); };
   const navigationEntry = () => {
     const rel = (k) => (timing[k] ? timing[k] - timeOrigin : 0);
-    const e = new PerformanceEntry(location.href, 'navigation', 0, rel('loadEventEnd'));
+    const e = new PerformanceNavigationTiming(location.href, 'navigation', 0, rel('loadEventEnd'));
     Object.assign(e, {
       type: 'navigate', redirectCount: 0, initiatorType: 'navigation', nextHopProtocol: '', transferSize: 0, encodedBodySize: 0,
       decodedBodySize: 0, workerStart: 0, fetchStart: 0, requestStart: 0, responseStart: 0, responseEnd: 0,
@@ -4506,10 +4716,18 @@
     });
     return e;
   };
+  class PerformanceNavigation {
+    get type() { return 0; }
+    get redirectCount() { return 0; }
+    toJSON() { return { type: 0, redirectCount: 0 }; }
+  }
+  for (const [k, value] of Object.entries({ TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255 }))
+    for (const o of [PerformanceNavigation, PerformanceNavigation.prototype]) Object.defineProperty(o, k, { value, enumerable: true });
+  const performanceNavigation = new PerformanceNavigation();
   class Performance extends EventTarget {
     get timeOrigin() { return timeOrigin; }
     get timing() { return timing; }
-    get navigation() { return { type: 0, redirectCount: 0, TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, toJSON() { return { type: 0, redirectCount: 0 }; } }; }
+    get navigation() { return performanceNavigation; }
     now() { return O.now(); }
     mark(name, opts) {
       const t = opts && opts.startTime !== undefined ? Number(opts.startTime) : O.now();
@@ -4626,12 +4844,12 @@
     WheelEvent, DragEvent, CompositionEvent, TouchEvent, AnimationEvent, TransitionEvent, ClipboardEvent, PopStateEvent, HashChangeEvent,
     PageTransitionEvent, BeforeUnloadEvent, PromiseRejectionEvent, SubmitEvent, FormDataEvent, ToggleEvent, MediaQueryListEvent,
     SecurityPolicyViolationEvent,
-    URL, URLSearchParams, Headers, Request, Response, XMLHttpRequest, Storage, DOMParser,
+    URL, URLSearchParams, Headers, Request, Response, XMLHttpRequest, Storage, DOMParser, XMLSerializer,
     TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
     MessageChannel, MessagePort, MessageEvent, BroadcastChannel, Worker, WebSocket, CloseEvent, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
     ImageData, Path2D, TextMetrics, Image, Audio, Option, MutationRecord, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, MediaError,
-    ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, TransformStream,
-    MutationObserver, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, PerformanceObserver, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, IntersectionObserver, IntersectionObserverEntry,
+    ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, TransformStream, TextDecoderStream, TextEncoderStream,
+    MutationObserver, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, PerformanceObserver, Performance, PerformanceNavigation, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, IntersectionObserver, IntersectionObserverEntry,
     localStorage: localStorageArea, sessionStorage: sessionStorageArea, StorageEvent,
     navigator: {
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
@@ -4967,7 +5185,11 @@
   function doSubmit(form, submitter) {
     const attr = (n) => (submitter && submitter.getAttribute('form' + n)) || form.getAttribute(n);
     const method = (attr('method') || 'get').toLowerCase();
-    if (method === 'dialog') return;
+    if (method === 'dialog') {
+      const d = form.closest('dialog[open]');
+      if (d) closeDialog(d, submitter ? submitter.getAttribute('value') ?? undefined : undefined);
+      return;
+    }
     if (method === 'post') {
       const enctype = (attr('enctype') || '').toLowerCase();
       const entries = formEntries(form, submitter);
@@ -4988,7 +5210,9 @@
     const params = new URLSearchParams();
     for (const [k, v] of formEntries(form, submitter)) params.append(k, v);
     const base = O.resolve(attr('action') || location.href).split('#')[0].split('?')[0];
-    O.navigate(base + '?' + params.toString());
+    const url = base + '?' + params.toString();
+    const named = attr('target') || document.querySelector('base[target]')?.getAttribute('target') || '';
+    if (named.toLowerCase() === '_blank') O.openTab(url); else O.navigate(url);
   }
 
   function resetForm(form) {
@@ -5028,6 +5252,11 @@
       dispatch(el, new InputEvent('input', { bubbles: true }));
       dispatch(el, new Event('change', { bubbles: true }));
     }
+    // A click beside a dialog that is closed by one (its backdrop is hit as itself).
+    if (el.tagName === 'DIALOG' && ev.isTrusted && el.closedBy === 'any') {
+      const r = el.getBoundingClientRect();
+      if (ev.clientX < r.left || ev.clientX >= r.right || ev.clientY < r.top || ev.clientY >= r.bottom) askToClose(el);
+    }
     // Default action of the nearest element with activation behavior.
     for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
       const ty = inputType(e);
@@ -5054,10 +5283,10 @@
         const href = e.getAttribute('href').trim();
         if (/^javascript:/i.test(href)) {
           try { (0, eval)(decodeURIComponent(href.slice(11))); } catch (err) { reportError(err); }
-        } else if (!href.startsWith('#')) {
-          O.navigate(href);
+        } else if ((e.getAttribute('target') || (document.querySelector('base[target]') || e).getAttribute('target') || '').toLowerCase() === '_blank') {
+          O.openTab(href);
         } else {
-          O.setUrl(href);
+          goTo(href);
         }
         return;
       }
@@ -5117,7 +5346,6 @@
     remove(i) { this.splice(i, 1); }
     clear() { this.length = 0; }
   }
-  class FileList extends Array { static get [Symbol.species]() { return Array; } item(i) { return this[i >>> 0] ?? null; } }
   const dataFormat = (f) => { f = String(f).toLowerCase(); return f === 'text' ? 'text/plain' : f === 'url' ? 'text/uri-list' : f; };
   class DataTransfer {
     constructor() {
@@ -5297,7 +5525,11 @@
     const kc = key.length === 1 ? key.toUpperCase().charCodeAt(0) : ({ Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, ' ': 32 })[key] || 0;
     ev.keyCode = ev.which = kc;
     ev.charCode = type === 'keypress' && key.length === 1 ? key.charCodeAt(0) : 0;
-    return dispatch(el, ev);
+    const proceed = dispatch(el, ev);
+    const dialog = proceed && type === 'keydown' && key === 'Escape' && inFront();
+    if (!dialog) return proceed;
+    if (dialog.closedBy !== 'none') askToClose(dialog);
+    return false;
   };
   // IME composition events at the focused field.
   global.__oxide_composition = (kind, id, data) => {
@@ -5395,6 +5627,8 @@
       perfMark('domComplete'); perfMark('loadEventStart');
       dispatch(global, new Event('load')); dispatch(global, new Event('pageshow'));
       perfMark('loadEventEnd');
+      scrollToFragment(false);
+      setTimeout(() => { followFragment = false; }, 3000);
     }
   };
   global.__oxide_unhandledRejection = (promise, reason) => {
@@ -5415,7 +5649,11 @@
   updateImagesIn(0);
   // So do media elements, once the page's scripts have run.
   setTimeout(() => global.__oxide_mediaParsed(), 0);
-  global.__oxide_geometry = () => { fireResize(); recheckIntersections(); recheckResizes(); };
+  let followFragment = true;
+  global.__oxide_geometry = () => {
+    if (followFragment && readyState !== 'loading') scrollToFragment(false);
+    fireResize(); recheckIntersections(); recheckResizes();
+  };
   global.__oxide_scrolled = () => { fireScroll(document); recheckIntersections(); };
   global.__oxide_elementScrolled = (id) => { fireScroll(wrap(id)); recheckIntersections(); };
   global.__oxide_fetchDone = (id, ok, status, statusText, url, body, headers) => {
@@ -5427,6 +5665,65 @@
     for (let i = 0; i + 1 < headers.length; i += 2) h.push([headers[i], headers[i + 1]]);
     p.resolve(new Response(body, { status, statusText, url, headers: h }));
   };
+  // ---------------------------------------------------------------- dialogs
+  // The open modal dialogs, the last one in front. The style system puts them over the
+  // rest of the page, with their backdrops, so nothing behind can be clicked.
+  let modals = [];
+  const returnValues = new WeakMap();
+  const focusedBefore = new WeakMap();
+  const setModals = (list) => { modals = list; O.setModals(modals.map((d) => d.__oxideId)); };
+  const inFront = () => modals.findLast((d) => d.isConnected && d.hasAttribute('open'));
+  const toggled = (d, type, oldState, newState, cancelable) => dispatch(d, trusted(new ToggleEvent(type, { oldState, newState, cancelable })));
+  function openDialog(d, modal) {
+    if (d.hasAttribute('open')) {
+      if (modals.includes(d) === modal) return;
+      throw new DOMException('The dialog is already open.', 'InvalidStateError');
+    }
+    if (modal && !d.isConnected) throw new DOMException('The dialog is not in a document.', 'InvalidStateError');
+    if (!toggled(d, 'beforetoggle', 'closed', 'open', true) || d.hasAttribute('open') || (modal && !d.isConnected)) return;
+    d.setAttribute('open', '');
+    if (modal) setModals([...modals.filter((m) => m !== d && m.isConnected), d]);
+    focusedBefore.set(d, document.activeElement);
+    // The first thing in it that can have the focus gets it, or the one asking for it.
+    const can = (e) => O.isFocusable(e.__oxideId) && e.getAttribute('tabindex') !== '-1';
+    const target = d.hasAttribute('autofocus') ? d : d.querySelector('[autofocus]') || [...d.querySelectorAll('*')].find(can) || d;
+    if (target === d || can(target)) doFocus(target, false);
+    setTimeout(() => toggled(d, 'toggle', 'closed', 'open', false), 0);
+  }
+  function closeDialog(d, value) {
+    if (!d.hasAttribute('open')) return;
+    toggled(d, 'beforetoggle', 'open', 'closed', false);
+    if (!d.hasAttribute('open')) return;
+    const wasModal = modals.includes(d);
+    d.removeAttribute('open');
+    if (wasModal) setModals(modals.filter((m) => m !== d));
+    if (value !== undefined) returnValues.set(d, String(value));
+    const back = focusedBefore.get(d);
+    focusedBefore.delete(d);
+    if (wasModal || d.contains(document.activeElement)) doFocus(back && back.isConnected && back !== document.body ? back : null, false);
+    setTimeout(() => {
+      toggled(d, 'toggle', 'open', 'closed', false);
+      dispatch(d, trusted(new Event('close')));
+    }, 0);
+  }
+  // The user, or a script on their behalf, wants it closed: the page can refuse.
+  function askToClose(d, value) {
+    if (d.hasAttribute('open') && dispatch(d, trusted(new Event('cancel', { cancelable: true })))) closeDialog(d, value);
+  }
+  Object.assign(H.HTMLDialogElement.prototype, {
+    show() { openDialog(this, false); },
+    showModal() { openDialog(this, true); },
+    close(value) { closeDialog(this, value); },
+    requestClose(value) { askToClose(this, value); },
+  });
+  Object.defineProperties(H.HTMLDialogElement.prototype, {
+    returnValue: accessor(function () { return returnValues.get(this) ?? ''; }, function (v) { returnValues.set(this, String(v)); }),
+    closedBy: accessor(function () {
+      const v = (this.getAttribute('closedby') || '').toLowerCase();
+      return ['any', 'closerequest', 'none'].includes(v) ? v : modals.includes(this) ? 'closerequest' : 'none';
+    }, function (v) { this.setAttribute('closedby', v); }),
+  });
+
   // ---------------------------------------------------------------- fullscreen
   // One fullscreen element per page (no nesting). The browser shows it over the whole
   // window, only right after a user gesture; a refusal or the user leaving (Esc, F11)

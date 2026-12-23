@@ -83,6 +83,19 @@ impl Window {
     }
 }
 
+#[test]
+fn a_page_come_back_to_is_where_it_was() {
+    let mut w = Window::new("<div style='height:3000px'></div>");
+    w.shell.come_back_to(w.tab, 500.0);
+    w.frame();
+    assert_eq!(w.page_at(), 500.0);
+    // Not longer than the user wants.
+    w.shell.come_back_to(w.tab, 9000.0);
+    w.wheel(20.0, 50.0, -48.0);
+    w.frame();
+    assert!(w.shell.coming_back.is_empty());
+}
+
 const LIST: &str = "<div id=l style='height:100px;overflow:auto'><div style='height:300px'></div></div><div style='height:3000px'></div>";
 
 #[test]

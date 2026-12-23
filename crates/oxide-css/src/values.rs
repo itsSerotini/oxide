@@ -64,12 +64,21 @@ impl std::fmt::Display for LengthPercentage {
     }
 }
 
-/// `auto | <length-percentage>`.
+/// `min-content`, `max-content` and `fit-content`: a size found from what is in the box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentSize {
+    Min,
+    Max,
+    Fit,
+}
+
+/// `auto | <length-percentage>`, and for `width` and `height` the content sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum LengthPercentageAuto {
     #[default]
     Auto,
     Lp(LengthPercentage),
+    Content(ContentSize),
 }
 
 impl LengthPercentageAuto {
@@ -81,7 +90,7 @@ impl LengthPercentageAuto {
 
     pub fn lp(self) -> Option<LengthPercentage> {
         match self {
-            Self::Auto => None,
+            Self::Auto | Self::Content(_) => None,
             Self::Lp(l) => Some(l),
         }
     }
@@ -90,6 +99,9 @@ impl LengthPercentageAuto {
 impl std::fmt::Display for LengthPercentageAuto {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Content(ContentSize::Min) => f.write_str("min-content"),
+            Self::Content(ContentSize::Max) => f.write_str("max-content"),
+            Self::Content(ContentSize::Fit) => f.write_str("fit-content"),
             Self::Auto => f.write_str("auto"),
             Self::Lp(l) => l.fmt(f),
         }
@@ -287,6 +299,12 @@ fn calc(v: &[CV], ctx: Option<&LengthContext>) -> Option<Calc> {
         i += 1;
     }
     Some(sum.add(product?, sign))
+}
+
+/// What `calc()` and the like come to, in px or as a number (no percentages).
+pub fn math(name: &str, args: &[CV], ctx: &LengthContext) -> Option<f32> {
+    let c = math_fn(name, args, Some(ctx)).filter(|c| c.percent == 0.0)?;
+    Some(if c.is_number() { c.number } else { c.px })
 }
 
 /// `<length-percentage>`, including unitless 0 and math functions.

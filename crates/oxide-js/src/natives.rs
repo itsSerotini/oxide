@@ -18,11 +18,31 @@ use url::Url;
 
 use crate::engine::{Call, Error, Native, Result, Value};
 
+/// What a page does to the tab's session history. A document numbers its own entries,
+/// from 0 for the one it was loaded into.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HistoryChange {
+    /// `pushState`, or a link to a fragment of the page: a new entry after the current one.
+    Push { url: String, entry: u32 },
+    /// `replaceState`: this entry's address is now another.
+    Replace { url: String, entry: u32 },
+    /// The page went to another entry of its own.
+    At(u32),
+    /// `history.go()` to an entry that isn't this document's.
+    Go(i32),
+}
+
 /// Something the runtime needs its host to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostRequest {
     /// Navigate the tab (a link click, `location.href = …`).
     Navigate(String),
+    /// The same, in place of the current history entry (`location.replace()`, a reload).
+    Replace(String),
+    /// Open a new tab at this address (a `target=_blank` link, `window.open()`).
+    OpenTab(String),
+    /// The page moved in, or changed, the tab's session history.
+    History(HistoryChange),
     /// Navigate with a POST body (a `method=post` form submission).
     Submit {
         url: String,
@@ -863,7 +883,7 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool) {
         // also covers `DOMParser` documents, which are parsed detached).
         let parsed: Vec<NodeId> = st
             .doc
-            .descendants(root)
+            .descendants_and_contents(root)
             .filter(|&n| st.doc.element(n).is_some_and(|e| &*e.name == "script" && e.attr("src").is_none()))
             .collect();
         st.started_scripts.extend(parsed);
@@ -1015,8 +1035,18 @@ fn shadow_including(doc: &Document, root: NodeId) -> Vec<NodeId> {
 fn attach_shadow(c: &mut Call) -> Result<Value> {
     let id = on_node(c, None, |st, host| {
         st.doc.element(host)?;
-        if st.doc.shadow_root(host).is_some() || st.doc.shadow_host(host).is_some() {
+        if st.doc.shadow_host(host).is_some() {
             return None;
+        }
+        if let Some(r) = st.doc.shadow_root(host) {
+            // One the page's HTML declared can be taken over, once, emptied.
+            st.doc.element(r)?.attr(oxide_html::DECLARED_SHADOW)?;
+            st.touch();
+            st.doc.remove_attr(r, oxide_html::DECLARED_SHADOW);
+            while let Some(c) = st.doc.node(r).first_child {
+                st.doc.detach(c);
+            }
+            return Some(r);
         }
         st.touch();
         Some(st.doc.attach_shadow(host))
@@ -1249,24 +1279,64 @@ fn resolve(c: &mut Call) -> Result<Value> {
 
 fn navigate(c: &mut Call) -> Result<Value> {
     let u = c.str(0)?;
+    let replace = c.truthy(1);
     with(|st| {
         if let Ok(abs) = st.base().join(&u) {
-            st.requests.push(HostRequest::Navigate(abs.to_string()));
+            let abs = abs.to_string();
+            st.requests.push(if replace { HostRequest::Replace(abs) } else { HostRequest::Navigate(abs) });
         }
     });
     Ok(Value::Undefined)
 }
 
-/// `history.pushState`: changes the document URL without navigating.
-fn set_url(c: &mut Call) -> Result<Value> {
+fn open_tab(c: &mut Call) -> Result<Value> {
     let u = c.str(0)?;
     with(|st| {
-        if let Ok(abs) = st.url.join(&u) {
-            // Same-origin only, as in browsers; `about:` pages keep their URL.
-            if abs.origin() == st.url.origin() && st.url.origin().is_tuple() {
-                st.url = abs;
-            }
+        if let Ok(abs) = st.base().join(&u) {
+            st.requests.push(HostRequest::OpenTab(abs.to_string()));
         }
+    });
+    Ok(Value::Undefined)
+}
+
+/// Changes the document's URL without navigating. Answers whether it may be that one:
+/// same-origin only, and pages without an origin (`data:`) can only change the fragment.
+fn set_url(c: &mut Call) -> Result<Value> {
+    let u = c.str(0)?;
+    Ok(Value::Bool(with(|st| {
+        let Ok(abs) = st.base().join(&u) else { return false };
+        let ok = may_become(&st.url, &abs);
+        if ok && abs != st.url {
+            st.url = abs;
+            st.interaction_dirty = true;
+        }
+        ok
+    })))
+}
+
+/// Whether a document at `now` may give itself the address `new` (`history.pushState`).
+pub fn may_become(now: &Url, new: &Url) -> bool {
+    let bare = |u: &Url| {
+        let mut u = u.clone();
+        u.set_fragment(None);
+        u
+    };
+    (now.origin().is_tuple() && now.origin() == new.origin() && now.username() == new.username() && now.password() == new.password())
+        || bare(now) == bare(new)
+}
+
+/// `history(kind, entry, url)`: tells the browser what [`HistoryChange`] happened.
+fn history(c: &mut Call) -> Result<Value> {
+    let kind = c.str(0)?;
+    let n = c.num(1).unwrap_or(0.0);
+    with(|st| {
+        let (url, entry) = (st.url.to_string(), n as u32);
+        st.requests.push(HostRequest::History(match kind.as_str() {
+            "push" => HistoryChange::Push { url, entry },
+            "replace" => HistoryChange::Replace { url, entry },
+            "at" => HistoryChange::At(entry),
+            _ => HistoryChange::Go(n as i32),
+        }));
     });
     Ok(Value::Undefined)
 }
@@ -1797,8 +1867,8 @@ fn take_node(c: &mut Call) -> Result<Value> {
         }
         with(|st| {
             let new = st.doc.import(from, node);
-            let old = std::iter::once(node).chain(from.descendants(node));
-            let new: Vec<NodeId> = std::iter::once(new).chain(st.doc.descendants(new)).collect();
+            let old = std::iter::once(node).chain(from.descendants_and_contents(node));
+            let new: Vec<NodeId> = std::iter::once(new).chain(st.doc.descendants_and_contents(new)).collect();
             // Scripts that ran don't run again.
             let was = &o.get(&(realm as u32))?.started_scripts;
             let pairs: Vec<(NodeId, NodeId)> = old.zip(new).collect();
@@ -1852,6 +1922,7 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("mediaTypeSupported", media_type_supported, 1),
         ("mediaCmd", media_cmd, 5),
         ("setFullscreen", set_fullscreen, 2),
+        ("setModals", set_modals, 1),
         ("qsa", qsa, 3),
         ("matches", matches, 2),
         ("byId", by_id, 1),
@@ -1871,6 +1942,8 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("resolve", resolve, 1),
         ("navigate", navigate, 1),
         ("setUrl", set_url, 1),
+        ("history", history, 2),
+        ("openTab", open_tab, 1),
         ("viewport", viewport, 0),
         ("postMessage", post_message, 4),
         ("decodeUtf8", decode_utf8, 1),
@@ -2126,6 +2199,24 @@ fn media_cmd(c: &mut Call) -> Result<Value> {
         _ => return Ok(Value::Undefined),
     };
     with(|st| st.requests.push(HostRequest::Media(cmd)));
+    Ok(Value::Undefined)
+}
+
+/// `setModals(ids)`: the open modal dialogs, the last one in front.
+fn set_modals(c: &mut Call) -> Result<Value> {
+    let ids = c.nums(0)?;
+    let mut modals = [None; oxide_css::selector::MAX_MODALS];
+    // Beyond that many, those furthest back are no longer modal.
+    let shown = &ids[ids.len().saturating_sub(modals.len())..];
+    for (slot, id) in modals.iter_mut().zip(shown) {
+        *slot = Some(NodeId(*id as u32));
+    }
+    with(|st| {
+        if st.estate.modals != modals {
+            st.estate.modals = modals;
+            st.interaction_dirty = true;
+        }
+    });
     Ok(Value::Undefined)
 }
 

@@ -25,6 +25,8 @@ pub enum RegionKind {
     Text,
     /// Something inside an inline element, which reaches around it.
     Inline,
+    /// A modal dialog's `::backdrop`: hit like the dialog, but not its box.
+    Backdrop,
 }
 
 /// Part of an element, in page coordinates.
@@ -275,7 +277,7 @@ impl Geometry {
     /// text and of what is in it. What scripts see as an element's geometry.
     pub fn element_boxes(&self) -> HashMap<NodeId, ElementBox> {
         let mut boxes: HashMap<NodeId, ElementBox> = HashMap::with_capacity(self.hits.len());
-        for r in self.boxes.iter().chain(&self.hits).chain(&self.inlines) {
+        for r in self.boxes.iter().chain(&self.hits).chain(&self.inlines).filter(|r| r.kind != RegionKind::Backdrop) {
             let new = ElementBox { rect: r.rect, space: r.space, own: r.kind == RegionKind::Box };
             let b = boxes.entry(r.node).or_insert(new);
             if new.own && !b.own {
@@ -460,6 +462,17 @@ mod tests {
         assert_eq!(p.metrics("v").content, (100.0, 80.0), "boxes that don't scroll have a scroll size too");
         let hidden = p.list.geometry.spaces.iter().find(|s| s.scroller() == Some(p.id("h"))).unwrap();
         assert_eq!((hidden.max.1, hidden.user_scrolls()), (30.0, (false, false)), "only scripts scroll it");
+    }
+
+    #[test]
+    fn scrollbars_are_as_opaque_as_their_box() {
+        // Wikipedia's closed menus are transparent boxes with something to scroll.
+        let html = "<div style='opacity:0.5'><div style='height:20px;overflow:auto'><p>a<p>b</div></div><div style='opacity:0;height:20px;overflow:auto'><p>c<p>d</div>";
+        let doc = oxide_html::parse(html);
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let list = layout_document(&doc, &styles, 400.0, 300.0, &mut FixedMeasurer, &|_| None).0;
+        let bars = |i: &PaintItem| if let PaintItem::PushSpace { own, .. } = i { *own } else { None };
+        assert_eq!(list.items.iter().filter_map(bars).collect::<Vec<_>>(), [0.5, 0.0]);
     }
 
     #[test]

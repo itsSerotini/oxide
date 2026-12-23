@@ -352,6 +352,19 @@ impl<'a> Builder<'a> {
             NodeData::Element(e) => {
                 let Some(style) = self.style(c) else { return };
                 let elink = if is_link(self.doc, c) { Some(c) } else { link };
+                if style.display != Display::None
+                    && let Some(b) = self.styles.backdrop(c)
+                {
+                    let style = b.clone();
+                    out.push(Child::Block(LayoutBox {
+                        node: None,
+                        style,
+                        kind: BoxKind::Block,
+                        children: Vec::new(),
+                        link: None,
+                        order: 0,
+                    }));
+                }
                 match style.display {
                     Display::None => {}
                     Display::Contents => {

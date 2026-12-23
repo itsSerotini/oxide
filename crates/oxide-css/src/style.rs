@@ -20,7 +20,9 @@ use smallvec::SmallVec;
 use crate::parser::{Block, ComponentValue as CV, Declaration, Rule, Stylesheet, parse_style_attribute, parse_stylesheet};
 use crate::selector::{ElementState, PseudoElement, Selector};
 use crate::tokenizer::Token;
-use crate::values::{self, ColorValue, LengthContext, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, keyword, significant};
+use crate::values::{
+    self, ColorValue, ContentSize, LengthContext, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, keyword, significant,
+};
 
 // ---------------------------------------------------------------------------------------
 // Computed values
@@ -348,7 +350,13 @@ pub struct ComputedStyle {
     /// Horizontal `border-spacing` between table cells, in px.
     pub border_spacing: f32,
     /// `border-collapse: collapse`.
+    /// Where a modal dialog (or its backdrop) is in the top layer; 0 for everything else.
+    pub top_layer: u8,
+    /// For a `::backdrop`: whose it is.
+    pub backdrop_of: Option<NodeId>,
     pub border_collapse: bool,
+    /// `table-layout: fixed`: the first row alone decides the columns.
+    pub table_layout_fixed: bool,
 
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
@@ -453,7 +461,10 @@ impl ComputedStyle {
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
             border_spacing: 0.0,
+            top_layer: 0,
+            backdrop_of: None,
             border_collapse: false,
+            table_layout_fixed: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Nowrap,
             flex_grow: 0.0,
@@ -566,7 +577,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
         "white-space" => white_space, "overflow-wrap" => overflow_wrap, "word-wrap" => overflow_wrap, "word-break" => word_break_all, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
         "vertical-align" => vertical_align, "list-style-type" => list_style_type, "list-style-position" => list_style_position,
-        "border-spacing" => border_spacing, "border-collapse" => border_collapse, "outline-width" => outline_width, "outline-style" => outline_style,
+        "border-spacing" => border_spacing, "border-collapse" => border_collapse, "table-layout" => table_layout_fixed, "outline-width" => outline_width, "outline-style" => outline_style,
         "outline-color" => outline_color, "outline-offset" => outline_offset, "cursor" => cursor,
         "flex-direction" => flex_direction, "flex-wrap" => flex_wrap, "flex-grow" => flex_grow, "flex-shrink" => flex_shrink,
         "flex-basis" => flex_basis, "order" => order, "text-overflow" => text_ellipsis, "-webkit-line-clamp" => line_clamp, "-webkit-box-orient" => legacy_box_vertical, "justify-content" => justify_content, "align-items" => align_items,
@@ -1158,8 +1169,8 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "box-sizing" => set!(s.box_sizing, kw_enum(v, BoxSizing::parse)),
         "width" | "inline-size" => set!(s.width, sizing(v, ctx)),
         "height" | "block-size" => set!(s.height, sizing(v, ctx)),
-        "min-width" | "min-inline-size" => set!(s.min_width, sizing(v, ctx)),
-        "min-height" | "min-block-size" => set!(s.min_height, sizing(v, ctx)),
+        "min-width" | "min-inline-size" => set!(s.min_width, min_sizing(v, ctx)),
+        "min-height" | "min-block-size" => set!(s.min_height, min_sizing(v, ctx)),
         "max-width" | "max-inline-size" => {
             set!(s.max_width, if keyword(v).as_deref() == Some("none") { Some(None) } else { lp(v).map(Some) })
         }
@@ -1304,6 +1315,14 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                 _ => None,
             }
         ),
+        "table-layout" => set!(
+            s.table_layout_fixed,
+            match keyword(v).as_deref() {
+                Some("fixed") => Some(true),
+                Some("auto") => Some(false),
+                _ => None,
+            }
+        ),
         "border-spacing" => set!(s.border_spacing, significant(v).next().and_then(|c| values::length_px(c, ctx)).filter(|w| *w >= 0.0)),
         "flex-direction" => set!(s.flex_direction, kw_enum(v, FlexDirection::parse)),
         "flex-wrap" => set!(s.flex_wrap, kw_enum(v, FlexWrap::parse)),
@@ -1442,10 +1461,17 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
 
 fn sizing(v: &[CV], ctx: &LengthContext) -> Option<LPA> {
     match keyword(v).as_deref() {
-        // Intrinsic sizes behave like auto until layout supports them.
-        Some("auto" | "min-content" | "max-content" | "fit-content" | "-webkit-fill-available" | "stretch") => Some(LPA::Auto),
+        Some("auto" | "-webkit-fill-available" | "stretch") => Some(LPA::Auto),
+        Some("min-content" | "-webkit-min-content") => Some(LPA::Content(ContentSize::Min)),
+        Some("max-content" | "-webkit-max-content") => Some(LPA::Content(ContentSize::Max)),
+        Some("fit-content" | "-webkit-fit-content" | "-moz-fit-content") => Some(LPA::Content(ContentSize::Fit)),
         _ => values::length_percentage(v, ctx).filter(|l| l.px >= 0.0 || l.percent != 0.0).map(LPA::Lp),
     }
+}
+
+/// `min-width` and `min-height`: the content sizes behave like `auto` there.
+fn min_sizing(v: &[CV], ctx: &LengthContext) -> Option<LPA> {
+    sizing(v, ctx).map(|l| if matches!(l, LPA::Content(_)) { LPA::Auto } else { l })
 }
 
 fn alignment(v: &[CV]) -> Option<Alignment> {
@@ -1457,32 +1483,57 @@ fn alignment(v: &[CV]) -> Option<Alignment> {
 // ---------------------------------------------------------------------------------------
 // var()
 
-fn substitute(v: &[CV], custom: &CustomProperties, depth: usize) -> Option<Vec<CV>> {
-    if depth > 16 {
-        return None; // cycle or absurd nesting
-    }
+/// Why `var()` gave no value.
+enum NoValue {
+    /// A property that isn't set, without a fallback.
+    Missing,
+    /// It leads back to `path[_]`: those properties, from there on, have no value.
+    Cycle(usize),
+}
+
+fn substitute(v: &[CV], custom: &CustomProperties) -> Option<Vec<CV>> {
+    substitute_in(v, custom, &mut Vec::new()).ok()
+}
+
+/// `path`: the custom properties whose values are being substituted.
+fn substitute_in<'c>(v: &'c [CV], custom: &'c CustomProperties, path: &mut Vec<&'c str>) -> Result<Vec<CV>, NoValue> {
     let mut out = Vec::with_capacity(v.len());
     for c in v {
         match c {
             CV::Function { name, args } if name == "var" => {
                 let mut parts = args.splitn(2, |a| matches!(a, CV::Token(Token::Comma)));
-                let var_name = significant(parts.next()?).next()?.ident()?;
+                let first = parts.next().and_then(|p| significant(p).next());
+                let var_name = first.and_then(|c| c.ident()).ok_or(NoValue::Missing)?;
                 let fallback = parts.next();
-                match custom.get(var_name) {
-                    Some(val) => out.extend(substitute(val, custom, depth + 1)?),
-                    None => out.extend(substitute(fallback?, custom, depth + 1)?),
+                if let Some(i) = path.iter().position(|p| *p == var_name) {
+                    return Err(NoValue::Cycle(i));
+                }
+                let value = match custom.get(var_name) {
+                    // Absurd nesting has no value.
+                    Some(val) if path.len() < 16 => {
+                        path.push(var_name);
+                        let r = substitute_in(val, custom, path);
+                        path.pop();
+                        r
+                    }
+                    _ => Err(NoValue::Missing),
+                };
+                match value {
+                    Ok(v) => out.extend(v),
+                    Err(NoValue::Cycle(i)) if i < path.len() => return Err(NoValue::Cycle(i)),
+                    Err(_) => out.extend(substitute_in(fallback.ok_or(NoValue::Missing)?, custom, path)?),
                 }
             }
             CV::Function { name, args } => {
-                out.push(CV::Function { name: name.clone(), args: substitute(args, custom, depth)? });
+                out.push(CV::Function { name: name.clone(), args: substitute_in(args, custom, path)? });
             }
             CV::Block { open, contents } => {
-                out.push(CV::Block { open: *open, contents: substitute(contents, custom, depth)? });
+                out.push(CV::Block { open: *open, contents: substitute_in(contents, custom, path)? });
             }
             t => out.push(t.clone()),
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 fn has_var(v: &[CV]) -> bool {
@@ -1677,6 +1728,10 @@ summary { display: list-item; list-style-type: disclosure-closed; }
 details[open] > summary { list-style-type: disclosure-open; }
 :focus-visible { outline: auto 2px #D96B43; outline-offset: 1px; }
 input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offset: 0; }
+dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 1em; background-color: white; color: black; }
+dialog:not([open]) { display: none; }
+dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); }
+::backdrop { display: block; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.1); }
 :fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; z-index: 2147483647 !important; object-fit: contain; transform: none !important; }
 video:fullscreen { background: black; }
 a:any-link, summary, label[for] { cursor: pointer; }
@@ -1710,6 +1765,7 @@ pub struct Styles {
     styles: Vec<Option<Arc<ComputedStyle>>>,
     before: HashMap<NodeId, Arc<ComputedStyle>>,
     after: HashMap<NodeId, Arc<ComputedStyle>>,
+    backdrop: HashMap<NodeId, Arc<ComputedStyle>>,
     /// The element state these styles were computed with.
     pub state: ElementState,
     pub rules_indexed: usize,
@@ -1734,6 +1790,11 @@ impl Styles {
 
     pub fn after(&self, id: NodeId) -> Option<&Arc<ComputedStyle>> {
         self.after.get(&id)
+    }
+
+    /// The style of an open modal dialog's `::backdrop`.
+    pub fn backdrop(&self, id: NodeId) -> Option<&Arc<ComputedStyle>> {
+        self.backdrop.get(&id)
     }
 
     pub fn element_count(&self) -> usize {
@@ -1997,7 +2058,40 @@ pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleConte
             count += 1;
         }
     }
+    style_top_layer(doc, author, ctx, &sheets, styles);
     count
+}
+
+/// Puts the modal dialogs in front, in order, and styles their backdrops.
+fn style_top_layer(
+    doc: &Document,
+    author: &[&Stylesheet],
+    ctx: &StyleContext,
+    shadow: &[(NodeId, Vec<Arc<Stylesheet>>)],
+    styles: &mut Styles,
+) {
+    styles.backdrop.clear();
+    let root_font_size = doc.document_element().and_then(|r| styles.get(r)).map_or(16.0, |s| s.font_size);
+    for (i, id) in ctx.state.modals.iter().enumerate().filter_map(|(i, m)| Some((i, (*m)?))) {
+        let Some(Some(style)) = styles.styles.get_mut(id.index()) else { continue };
+        let s = Arc::make_mut(style);
+        s.top_layer = i as u8 + 1;
+        s.position = Position::Fixed;
+        s.float = Float::None;
+        s.display = s.display.blockify();
+        let tree = doc.tree_root(id);
+        let own: Option<Vec<&Stylesheet>> = shadow.iter().find(|(r, _)| *r == tree).map(|(_, l)| l.iter().map(|s| &**s).collect());
+        let index = build_index(doc, own.as_deref().unwrap_or(author), ctx, Some(PseudoElement::Backdrop), false);
+        let mut rules = SmallVec::new();
+        index.candidates(doc, &ctx.state, id, &mut rules);
+        let m = Matched { rules: rules.to_vec(), inline: Vec::new(), hints: Vec::new() };
+        let mut b = cascade_one(&m, style, false, root_font_size, ctx);
+        if b.display != Display::None {
+            b.top_layer = i as u8 + 1;
+            b.backdrop_of = Some(id);
+            styles.backdrop.insert(id, Arc::new(b));
+        }
+    }
 }
 
 pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext) -> Styles {
@@ -2006,6 +2100,7 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
     let scopes = Scopes::new(doc, author, ctx, &sheets);
     let index_time = t0.elapsed();
     let mut styles = cascade(doc, &scopes, ctx);
+    style_top_layer(doc, author, ctx, &sheets, &mut styles);
     styles.match_time += index_time;
     styles
 }
@@ -2070,6 +2165,7 @@ fn cascade(doc: &Document, scopes: &Scopes<'_>, ctx: &StyleContext) -> Styles {
         styles,
         before,
         after,
+        backdrop: HashMap::new(),
         state: ctx.state,
         rules_indexed: scopes.doc[0].count,
         selectors_matched,
@@ -2130,11 +2226,11 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
             .iter()
             .filter_map(|(k, v)| {
                 let v = v.as_ref().filter(|v| has_var(v))?;
-                Some((k.clone(), Arc::new(substitute(v, &map, 0).unwrap_or_default())))
+                Some((k.clone(), substitute_in(v, &map, &mut vec![k]).ok().map(Arc::new)))
             })
             .collect();
         for (k, v) in resolved {
-            map.own.insert(k, Some(v));
+            map.own.insert(k, v);
         }
         s.custom = Arc::new(map);
     }
@@ -2158,7 +2254,7 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
                 continue;
             }
             let value: std::borrow::Cow<[CV]> = if has_var(&d.value) {
-                match substitute(&d.value, &s.custom, 0) {
+                match substitute(&d.value, &s.custom) {
                     Some(v) => std::borrow::Cow::Owned(v),
                     None => std::borrow::Cow::Owned(vec![CV::Token(Token::Ident("unset".into()))]),
                 }
@@ -2581,6 +2677,19 @@ mod tests {
         assert_eq!(b.color, Rgba::rgb(0xd96b43));
         assert_eq!(b.margin.top, LPA::Lp(LP::px(8.0)));
         assert_eq!(b.padding.left, LP::px(7.0));
+    }
+
+    #[test]
+    fn custom_properties_that_lead_to_themselves_have_no_value() {
+        // Wikipedia's icons set `--font-size-medium: var(--font-size-medium, 1rem)`.
+        let (d, s) = styles(
+            "<div id=a>x</div>",
+            "#a { --s: var(--s, 9px); --x: var(--y, 9px); --y: var(--x, 9px); --out: var(--x, 3px); --none: var(--missing);
+                  width: calc(var(--s, 1rem) + 4px); height: var(--y, 5px); margin-left: var(--out); margin-top: var(--none, 6px) }",
+        );
+        let a = by_id(&d, &s, "a");
+        assert_eq!((a.width, a.height), (LPA::Lp(LP::px(20.0)), LPA::Lp(LP::px(5.0))));
+        assert_eq!((a.margin.left, a.margin.top), (LPA::Lp(LP::px(3.0)), LPA::Lp(LP::px(6.0))));
     }
 
     /// Elements that set custom properties share the inherited ones instead of copying them.

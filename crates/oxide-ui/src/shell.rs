@@ -142,6 +142,8 @@ pub struct Shell {
     pub zen: bool,
     pub palette: Palette,
     pub page_scroll: HashMap<TabId, f32>,
+    /// How far down a page was when the user left it: it goes there once it is that long.
+    pub coming_back: HashMap<TabId, (f32, Instant)>,
     pub page_height: HashMap<TabId, f32>,
     /// Pages that scripts scrolled: they are there at once, without the wheel's animation.
     pub scroll_jumps: std::collections::HashSet<TabId>,
@@ -190,6 +192,7 @@ impl Shell {
             zen: false,
             palette: Palette::default(),
             page_scroll: HashMap::new(),
+            coming_back: HashMap::new(),
             page_height: HashMap::new(),
             scroll_jumps: Default::default(),
             scrolling: Default::default(),
@@ -306,6 +309,17 @@ impl Shell {
         }
         self.palette.invalidate();
         None
+    }
+
+    /// A tab starts to load a page the user was at `y` of before (0 for a new one).
+    pub fn come_back_to(&mut self, tab: TabId, y: f32) {
+        self.page_scroll.remove(&tab);
+        self.scroll_jumps.insert(tab);
+        if y > 0.0 {
+            self.coming_back.insert(tab, (y, Instant::now()));
+        } else {
+            self.coming_back.remove(&tab);
+        }
     }
 
     pub fn run(&mut self, cmd: Command, now: Instant) -> Option<WindowAction> {

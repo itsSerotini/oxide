@@ -32,6 +32,7 @@ fn performance_timing_and_entries() {
     run(&mut r, "window.t0 = performance.timing.navigationStart; window.rs = performance.timing.responseStart;");
     assert_eq!(r.eval("t0 > 1.6e12 && rs >= t0 && performance.timeOrigin === t0").unwrap(), "true");
     assert_eq!(r.eval("performance.timing.domInteractive").unwrap(), "0");
+    assert_eq!(r.eval("performance.navigation instanceof PerformanceNavigation && PerformanceNavigation.TYPE_BACK_FORWARD").unwrap(), "2");
     r.lifecycle("interactive");
     r.lifecycle("complete");
     assert_eq!(
@@ -775,6 +776,68 @@ fn pointer_pos_fires_mousemove_and_sets_click_coordinates() {
 }
 
 #[test]
+fn shadow_trees_from_html_and_template_contents() {
+    // MDN's components come with their shadow trees, styles included, in the page's HTML.
+    let mut r = rt("<body><style>i { color: red }</style><x-a id=a><template shadowrootmode=open><style>b { color: blue }</style><b>in</b><slot></slot></template>light</x-a>
+         <div id=c><template shadowrootmode=closed>x</template></div><template id=t><style>i { color: green }</style><i id=no>q</i></template><i id=i>r</i></body>");
+    assert_eq!(
+        r.eval(
+            "[a.shadowRoot.mode, a.shadowRoot.querySelector('b').textContent, a.textContent, document.styleSheets.length, getComputedStyle(i).color,
+              document.getElementById('no'), document.querySelectorAll('i').length, t.content.querySelectorAll('i').length, c.shadowRoot, c.childNodes.length].join('|')"
+        )
+        .unwrap(),
+        "open|in|light|1|rgb(255, 0, 0)||1|1||0"
+    );
+    run(
+        &mut r,
+        "const before = a.shadowRoot; const root = a.attachShadow({ mode: 'open' }); window.same = root === before && root.childNodes.length === 0;
+         root.innerHTML = '<slot name=none>x<b>y</b></slot><slot></slot>';
+         window.flat = [...root.children].map((s) => s.assignedNodes({ flatten: true }).flatMap((n) => [n.textContent]) + Array.isArray(s.assignedNodes()));
+         try { a.attachShadow({ mode: 'open' }); } catch (e) { window.again = e.name; }",
+    );
+    assert_eq!(r.eval("same + again + flat").unwrap(), "trueNotSupportedErrorx,ytrue,lighttrue");
+}
+
+#[test]
+fn text_streams_keep_characters_whole() {
+    // Reddit reads the next page of a list through a TextDecoderStream.
+    let mut r = rt("<body></body>");
+    run(
+        &mut r,
+        "const all = async (s) => { const out = []; for await (const c of s) out.push(c); return out; };
+         (async () => {
+           const bytes = new TextEncoder().encode('a\\u00e9\\u{1f600}');
+           const text = ReadableStream.from([bytes.slice(0, 2), bytes.slice(2, 5), bytes.slice(5)]).pipeThrough(new TextDecoderStream());
+           const back = await all(ReadableStream.from(['\\ud83d', '\\ude00x']).pipeThrough(new TextEncoderStream()));
+           const bad = await all(ReadableStream.from([new Uint8Array([255])]).pipeThrough(new TextDecoderStream('utf-8', { fatal: true }))).catch((e) => e.name);
+           window.out = [(await all(text)).join('|'), back.map((b) => [...b].join()).join('|'), bad].join(' ');
+         })();",
+    );
+    r.run_timers(std::time::Instant::now());
+    assert_eq!(r.eval("out").unwrap(), "a|\u{e9}|\u{1f600} 240,159,152,128,120 TypeError");
+}
+
+#[test]
+fn xml_serializer_and_navigation_timing() {
+    let mut r = rt(
+        "<body><div id=d title='a\"&amp;b'>x &lt; y<br><!--c--><p></p><template><i>t</i></template><svg width=1><path d=M0></path><use xlink:href='#p'></use></svg></div></body>",
+    );
+    assert_eq!(
+        r.eval("new XMLSerializer().serializeToString(d)").unwrap(),
+        "<div xmlns=\"http://www.w3.org/1999/xhtml\" id=\"d\" title=\"a&quot;&amp;b\">x &lt; y<br /><!--c--><p></p><template><i>t</i></template>\
+         <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\"><path d=\"M0\"/><use xmlns:xlink=\"http://www.w3.org/1999/xlink\" xlink:href=\"#p\"/></svg></div>"
+    );
+    assert_eq!(
+        r.eval("const f = document.createDocumentFragment(); f.append('a&b', document.createElement('hr')); new XMLSerializer().serializeToString(f)")
+            .unwrap(),
+        "a&amp;b<hr xmlns=\"http://www.w3.org/1999/xhtml\" />"
+    );
+    // Reddit and others look for this class by name.
+    assert_eq!(r.eval("performance.getEntriesByType('navigation')[0] instanceof PerformanceNavigationTiming").unwrap(), "true");
+    assert_eq!(r.eval("try { new XMLSerializer().serializeToString({}) } catch (e) { e.name }").unwrap(), "TypeError");
+}
+
+#[test]
 fn fullscreen_api_and_its_events() {
     // YouTube's fullscreen button calls requestFullscreen on its player and restyles from
     // `fullscreenchange` and `document.fullscreenElement`.
@@ -1011,6 +1074,12 @@ fn collections_have_their_interfaces() {
             ("document.createElement('link').relList.supports('modulepreload')", "true"),
             ("p.getBoundingClientRect() instanceof DOMRect", "true"),
             ("document.getElementsByClassName('nothing').item(0)", "null"),
+            // They aren't arrays: YouTube's icons copy one unless it is.
+            (
+                "[document.querySelectorAll('p'), document.body.children, document.getElementsByTagName('*')].map((l) => [Array.isArray(l), l instanceof Array, [].concat(l).length, [...l].length > 0]).join()",
+                "false,false,1,true,false,false,1,true,false,false,1,true",
+            ),
+            ("Object.keys(document.querySelectorAll('p, input')).join() + Array.from(document.body.children).length", "0,12"),
         ],
     );
 }

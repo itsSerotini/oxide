@@ -150,6 +150,8 @@ pub enum HostMsg {
     /// The page's fullscreen element is no longer shown fullscreen (the user left, or the
     /// browser refused the request).
     FullscreenExited,
+    /// The user went to another history entry of this document's.
+    Traverse(u32),
     /// A transition or animation event is due at `node` (`event` is its type, `name` the
     /// property or animation name, `elapsed` its `elapsedTime` in seconds).
     Motion {
@@ -253,7 +255,12 @@ pub enum FromPage {
     Navigate {
         url: String,
         post: Option<PostBody>,
+        /// In place of the current history entry.
+        replace: bool,
     },
+    History(oxide_js::HistoryChange),
+    /// `window.open()`, a `target=_blank` link.
+    OpenTab(String),
     Fetch {
         id: u32,
         request: FetchRequest,

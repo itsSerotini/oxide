@@ -9,6 +9,7 @@
 use smallvec::SmallVec;
 
 use crate::dom::{Atom, Attr, Document, ElementData, NodeData, NodeId};
+use crate::shadow::{DECLARED_SHADOW, can_host_shadow};
 use crate::tokenizer::{Token, Tokenizer};
 
 type Attrs = SmallVec<[Attr; 4]>;
@@ -885,7 +886,7 @@ impl TreeBuilder {
                     return None;
                 }
                 "template" => {
-                    self.insert(name, attrs);
+                    self.insert_template(name, attrs);
                     self.formatting.push(Formatting::Marker);
                     self.frameset_ok = false;
                     self.mode = Mode::InTemplate;
@@ -925,6 +926,23 @@ impl TreeBuilder {
     fn leave_head_noscript(&mut self) {
         if self.current_is(&["noscript"]) {
             self.stack.pop();
+        }
+    }
+
+    /// Inserts a `<template>`, or with `shadowrootmode` the shadow root it stands for.
+    fn insert_template(&mut self, name: Atom, attrs: Attrs) {
+        let mode = attrs.iter().find(|a| &*a.name == DECLARED_SHADOW).map(|a| a.value.to_ascii_lowercase());
+        let mode = mode.filter(|m| self.context.is_none() && matches!(m.as_str(), "open" | "closed"));
+        let host = self.stack.last().filter(|e| e.ns == Ns::Html && can_host_shadow(&e.name)).map(|e| e.id);
+        match (mode, host.filter(|&h| self.doc.shadow_root(h).is_none())) {
+            (Some(mode), Some(host)) => {
+                let id = self.doc.attach_shadow(host);
+                self.doc.set_attr(id, DECLARED_SHADOW, &mode);
+                self.stack.push(Open { id, name, ns: Ns::Html });
+            }
+            _ => {
+                self.insert(name, attrs);
+            }
         }
     }
 

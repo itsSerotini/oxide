@@ -235,6 +235,15 @@ impl ApplicationHandler<Wake> for App {
                 changed |= is_frame_event;
                 continue;
             };
+            // New tabs only as the user acts: no page opens them by itself.
+            if let LoadEvent::OpenTab { tab, nav, url } = &ev {
+                let gesture = w.page_input_at.take_if(|at| at.elapsed() < Duration::from_secs(5)).is_some();
+                if gesture && w.shell.page_of(*tab).is_some_and(|(n, _)| n == *nav) {
+                    w.shell.browser.open_tab(url);
+                    changed = true;
+                }
+                continue;
+            }
             if let LoadEvent::OpenSelect { tab, nav, node } = ev {
                 if w.shell.page_of(tab).is_some_and(|(n, _)| n == nav) {
                     w.shell.apply(Action::OpenSelect { tab, node }, Instant::now());
@@ -279,6 +288,7 @@ impl ApplicationHandler<Wake> for App {
                 };
                 if current {
                     w.shell.page_scroll.insert(tab, y);
+                    w.shell.coming_back.remove(&tab);
                     w.shell.scroll_jumps.insert(tab);
                     changed = true;
                 }
@@ -510,6 +520,9 @@ impl WindowState {
         self.loader.retain(|t| live.contains(&t) || frames.get(t).is_some());
         self.shell.scrolling.retain(|t| live.contains(&t) || frames.get(t).is_some());
 
+        for (tab, entry) in self.shell.browser.take_traversals() {
+            self.loader.send(tab, oxide_core::script::HostMsg::Traverse(entry));
+        }
         let requests = self.shell.browser.take_load_requests();
         if requests.is_empty() {
             return;
@@ -521,6 +534,7 @@ impl WindowState {
         });
         let media = oxide_css::media::MediaContext { width, height, ..Default::default() };
         for r in requests {
+            self.shell.come_back_to(r.tab, r.scroll);
             self.loader.start_with(r.tab, r.nav, r.url, r.post, media);
         }
     }

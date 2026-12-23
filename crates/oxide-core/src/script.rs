@@ -891,8 +891,26 @@ impl Broker {
                 );
             }
             FromPage::Update { .. } => unreachable!("updates are batched in run()"),
-            FromPage::Navigate { url, post } => {
-                let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post });
+            FromPage::Navigate { url, post, replace } => {
+                let _ = self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post, replace });
+                (self.wake)();
+            }
+            FromPage::OpenTab(url) => {
+                // What a link may lead to, and nothing of the browser's own.
+                if Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "https" | "http")) {
+                    let _ = self.events.send(LoadEvent::OpenTab { tab: self.tab, nav: self.nav, url });
+                    (self.wake)();
+                }
+            }
+            FromPage::History(change) => {
+                use oxide_js::HistoryChange::{Push, Replace};
+                // A page may change its URL, never to another origin's.
+                if let Push { url, .. } | Replace { url, .. } = &change
+                    && !Url::parse(url).is_ok_and(|u| oxide_js::may_become(&self.page.url, &u))
+                {
+                    return;
+                }
+                let _ = self.events.send(LoadEvent::History { tab: self.tab, nav: self.nav, change });
                 (self.wake)();
             }
             FromPage::Fetch { id, request } => {
@@ -1166,7 +1184,7 @@ impl Broker {
         let t = Instant::now();
         let p = self.page.clone();
         // `history.pushState` may change the URL, never the origin.
-        let url = if url.origin() == p.url.origin() { url } else { p.url.clone() };
+        let url = if oxide_js::may_become(&p.url, &url) { url } else { p.url.clone() };
         let ctx = StyleContext { media: p.media, state };
         // Scripts add stylesheets: the document says which it has now.
         let mut sheets = p.sheets.clone();

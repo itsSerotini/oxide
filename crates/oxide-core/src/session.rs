@@ -94,6 +94,7 @@ impl Browser {
             next_id: 1,
             next_nav: 1,
             pending: Vec::new(),
+            traversals: Vec::new(),
             changes: Vec::new(),
             unresponsive: Default::default(),
         };

@@ -82,7 +82,8 @@ impl Xf {
                 paint.widths = paint.widths.map(|w| w * s);
                 paint.radius = paint.radius.map(|r| r * s);
             }
-            PaintItem::Shadow { rect, radius, blur, .. } => {
+            PaintItem::Shadow { rect, radius, blur, around, .. } => {
+                *around = (self.rect(around.0), around.1.map(|r| r * s));
                 *rect = self.rect(*rect);
                 *radius = radius.map(|r| r * s);
                 *blur *= s;
@@ -278,6 +279,8 @@ pub struct Fragment {
     pub visible: bool,
     /// `pointer-events: none`: painted, but the pointer goes through it.
     pub no_hit: bool,
+    /// Whose `::backdrop` this is.
+    pub backdrop_of: Option<NodeId>,
     pub node: Option<NodeId>,
     pub link: Option<NodeId>,
     /// First line's baseline from the border-box top.
@@ -371,12 +374,15 @@ pub enum PaintItem {
         radius: Radii,
         blur: f32,
         color: Rgba,
+        /// The box it belongs to: nothing is drawn inside (it may be transparent).
+        around: (Rect, Radii),
     },
     /// What follows is inside `spaces[space]` (cut off and moved by it) until the matching
-    /// `PopSpace`. `own`: it opens here; otherwise a positioned box goes back into it.
+    /// `PopSpace`. `own`: it opens here, and shows its
+    /// scrollbars this opaque; otherwise a positioned box goes back into it.
     PushSpace {
         space: usize,
-        own: bool,
+        own: Option<f32>,
     },
     PopSpace,
 }
@@ -552,7 +558,7 @@ impl Flattener {
             if f.fixed { Some(SpaceKind::Fixed) } else { f.sticky.map(|inset| SpaceKind::Sticky { rect: r, within: at.reach, inset }) };
         let moving = moves.is_some();
         if let Some(kind) = moves {
-            space = Some(self.open(Space { node: f.node, kind, clip: r, max: (0.0, 0.0), scale: (1.0, 1.0), parent: at.space }));
+            space = Some(self.open(Space { node: f.node, kind, clip: r, max: (0.0, 0.0), scale: (1.0, 1.0), parent: at.space }, 0.0));
         }
         if painted {
             // The first shadow is on top.
@@ -560,7 +566,7 @@ impl Flattener {
                 let rect = Rect::new(r.x + s.x - s.spread, r.y + s.y - s.spread, r.w + 2.0 * s.spread, r.h + 2.0 * s.spread);
                 let base = f.background.as_ref().map_or_else(|| f.border.as_ref().map_or([0.0; 4], |b| b.radius), |b| b.radius);
                 let radius = base.map(|v| if v > 0.0 { (v + s.spread).max(0.0) } else { 0.0 });
-                self.out.items.push(PaintItem::Shadow { rect, radius, blur: s.blur, color: fade(s.color, opacity) });
+                self.out.items.push(PaintItem::Shadow { rect, radius, blur: s.blur, color: fade(s.color, opacity), around: (r, base) });
             }
             if let Some(bg) = &f.background {
                 self.out.items.push(PaintItem::Rect { rect: r, color: fade(bg.color, opacity), radius: bg.radius });
@@ -586,6 +592,12 @@ impl Flattener {
         {
             self.out.links.push(Self::region(r, link, space, RegionKind::Box));
         }
+        if let Some(n) = f.backdrop_of
+            && f.visible
+            && !f.no_hit
+        {
+            self.geo.hits.push(Self::region(r, n, space, RegionKind::Backdrop));
+        }
         if let Some(n) = f.node {
             if f.visible && !f.no_hit && r.w > 0.0 && r.h > 0.0 {
                 self.geo.hits.push(Self::region(r, n, space, RegionKind::Box));
@@ -607,7 +619,10 @@ impl Flattener {
         if let Some(c) = f.clip {
             let kind = f.scrolls.map_or(SpaceKind::Clip, |user| SpaceKind::Scroll { user });
             let max = ((f.content.0 - c.w).max(0.0), (f.content.1 - c.h).max(0.0));
-            space = Some(self.open(Space { node: f.node, kind, clip: c.translate(x, y), max, scale: (1.0, 1.0), parent: space }));
+            space = Some(self.open(
+                Space { node: f.node, kind, clip: c.translate(x, y), max, scale: (1.0, 1.0), parent: space },
+                if f.visible { opacity } else { 0.0 },
+            ));
         }
         if let Some(c) = content {
             *c = self.mark();
@@ -657,10 +672,10 @@ impl Flattener {
     }
 
     /// Starts a space: what is painted until `PopSpace` is in it.
-    fn open(&mut self, s: Space) -> usize {
+    fn open(&mut self, s: Space, bars: f32) -> usize {
         let space = self.geo.spaces.len();
         self.geo.spaces.push(s);
-        self.out.items.push(PaintItem::PushSpace { space, own: true });
+        self.out.items.push(PaintItem::PushSpace { space, own: Some(bars) });
         space
     }
 
@@ -761,7 +776,7 @@ impl Flattener {
         let start = self.mark();
         let around: Vec<usize> = self.geo.around(at.space).collect();
         for &space in around.iter().rev() {
-            self.out.items.push(PaintItem::PushSpace { space, own: false });
+            self.out.items.push(PaintItem::PushSpace { space, own: None });
         }
         let mut content = self.mark();
         self.paint(f, at, &chain, &mut nested, Some(&mut content));

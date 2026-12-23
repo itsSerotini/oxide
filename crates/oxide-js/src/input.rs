@@ -187,8 +187,11 @@ impl Runtime {
     pub fn focus_next(&mut self, reverse: bool) {
         let next = with(|st| {
             let doc = &st.doc;
+            // Tab stays in the modal dialog in front.
+            let shown = |&d: &NodeId| doc.is_connected(d) && doc.element(d).is_some_and(|e| e.attr("open").is_some());
+            let top = st.estate.modals.iter().rev().flatten().copied().find(shown).unwrap_or(Document::ROOT);
             let all: Vec<NodeId> = doc
-                .descendants(Document::ROOT)
+                .descendants(top)
                 .filter(|&n| {
                     form::is_focusable(doc, n)
                         && !doc

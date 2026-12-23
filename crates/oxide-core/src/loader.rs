@@ -48,6 +48,20 @@ pub enum LoadEvent {
         nav: u64,
         url: String,
         post: Option<crate::PostBody>,
+        /// In place of the current history entry (`location.replace()`).
+        replace: bool,
+    },
+    /// The page wants a new tab (the UI opens one only right after the user did something).
+    OpenTab {
+        tab: TabId,
+        nav: u64,
+        url: String,
+    },
+    /// A page added, changed or moved to a history entry (addresses checked by the broker).
+    History {
+        tab: TabId,
+        nav: u64,
+        change: oxide_js::HistoryChange,
     },
     /// The page's renderer process died: the tab shows a crash page.
     Crashed {

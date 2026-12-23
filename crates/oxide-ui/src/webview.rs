@@ -377,8 +377,10 @@ pub fn paint(
     let placed = list.geometry.place(s);
     let moved = std::cell::Cell::new((0.0f32, 0.0f32));
     let to_screen = |x: f32, y: f32| (frame.x + x + moved.get().0, frame.y + y + moved.get().1 - scroll);
-    // Open spaces: the clip and the move around each, and which one to draw scrollbars for.
-    let mut open: Vec<(Rect, (f32, f32), Option<usize>)> = Vec::new();
+    // Open spaces: the clip and the move around each, and which one to draw scrollbars
+    // for, how opaque.
+    type Bars = Option<(usize, f32)>;
+    let mut open: Vec<(Rect, (f32, f32), Bars)> = Vec::new();
     let mut roles: HashMap<usize, FontRole> = HashMap::new();
     for (index, item) in list.items.iter().enumerate() {
         if let Some((y0, y1)) = item.y_range()
@@ -505,9 +507,13 @@ pub fn paint(
                     paint_background(ui, &img, r, image);
                 }
             }
-            PaintItem::Shadow { rect, radius, blur, color: c } => {
+            PaintItem::Shadow { rect, radius, blur, color: c, around: (inner, corners) } => {
+                let (ix, iy) = to_screen(inner.x, inner.y);
+                let inner = Rect::new(ix, iy, inner.w, inner.h);
                 let (x, y) = to_screen(rect.x, rect.y);
-                ui.quad(Quad::shadow(Rect::new(x, y, rect.w, rect.h), 0.0, blur.max(0.5), color(*c)).radii(*radius));
+                ui.quad(
+                    Quad::shadow(Rect::new(x, y, rect.w, rect.h), 0.0, blur.max(0.5), color(*c)).radii(*radius).except(inner, *corners),
+                );
             }
             PaintItem::Gradient { rect, paint } => {
                 let (x, y) = to_screen(rect.x, rect.y);
@@ -532,17 +538,17 @@ pub fn paint(
                 if sp.clips() {
                     ui.push_clip(Rect::new(frame.x + p.seen.x, frame.y + p.seen.y - scroll, p.seen.w, p.seen.h));
                 }
-                let bars = *own && (sp.user_scrolls().0 || sp.user_scrolls().1);
-                open.push((around, moved.get(), bars.then_some(*space)));
+                let bars = own.filter(|o| *o > 0.0 && (sp.user_scrolls().0 || sp.user_scrolls().1));
+                open.push((around, moved.get(), bars.map(|o| (*space, o))));
                 moved.set(p.shift);
             }
             PaintItem::PopSpace => {
                 let Some((around, before, bars)) = open.pop() else { continue };
                 moved.set(before);
-                if let Some(i) = bars {
+                if let Some((i, opacity)) = bars {
                     let sp = &list.geometry.spaces[i];
                     let (x, y) = to_screen(sp.clip.x, sp.clip.y);
-                    scrollbars(ui, sp, sp.offset(s), Rect::new(x, y, sp.clip.w, sp.clip.h));
+                    scrollbars(ui, sp, sp.offset(s), Rect::new(x, y, sp.clip.w, sp.clip.h), opacity);
                 }
                 ui.restore_clip(around);
             }
@@ -682,7 +688,7 @@ pub fn paint(
 }
 
 /// Thin scrollbar thumbs along a scroll container's edges (`screen`: its padding box).
-fn scrollbars(ui: &mut Ui, s: &oxide_layout::geometry::Space, at: (f32, f32), screen: Rect) {
+fn scrollbars(ui: &mut Ui, s: &oxide_layout::geometry::Space, at: (f32, f32), screen: Rect, opacity: f32) {
     if screen.w <= 0.0 || screen.h <= 0.0 {
         return;
     }
@@ -693,7 +699,7 @@ fn scrollbars(ui: &mut Ui, s: &oxide_layout::geometry::Space, at: (f32, f32), sc
         let len = (view / (view + max) * track).max(tk.space.s6).min(track);
         (at / max * (track - len), len)
     };
-    let color = Color::rgba(0.0, 0.0, 0.0, 0.35);
+    let color = Color::rgba(0.0, 0.0, 0.0, 0.35 * opacity);
     let user = s.user_scrolls();
     // Its own px can be larger or smaller on the page.
     let max = (s.max.0 * s.scale.0, s.max.1 * s.scale.1);

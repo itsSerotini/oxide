@@ -2,6 +2,7 @@
 
 use crate::parser::ComponentValue as CV;
 use crate::tokenizer::Token;
+use crate::values::{LengthContext, math};
 
 /// What media queries are evaluated against.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -137,6 +138,11 @@ fn value(c: &CV) -> Option<f32> {
             "dpcm" => n * 2.54 / 96.0,
             _ => return None,
         }),
+        CV::Function { name, args } => {
+            // `em` is the initial font size here, whatever the page sets.
+            let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_width: 0.0, viewport_height: 0.0 };
+            math(name, args, &ctx)
+        }
         _ => None,
     }
 }
@@ -293,6 +299,10 @@ mod tests {
         assert!(!m("(max-width: 600px)", &ctx));
         assert!(m("screen and (min-width: 40em) and (max-width: 1200px)", &ctx));
         assert!(m("not print", &ctx));
+        // Wikipedia: one pixel less than where the wide layout starts.
+        assert!(m("screen and (max-width: calc(1001px - 1px))", &ctx));
+        assert!(!m("(max-width: calc(1000px - 1px))", &ctx));
+        assert!(m("(calc(2 * 20em) <= width) and (min-aspect-ratio: calc(2 / 2))", &ctx));
         assert!(m("(prefers-color-scheme: dark)", &ctx));
         assert!(m("(width >= 900px)", &ctx));
         assert!(m("(600px < width <= 1000px)", &ctx));

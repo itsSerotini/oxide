@@ -69,7 +69,21 @@ pub struct LoadRequest {
     pub url: url::Url,
     /// Set for a POST form submission; `None` is a GET.
     pub post: Option<PostBody>,
+    /// How far down the page was when the user last saw this history entry.
+    pub scroll: f32,
 }
+
+/// Whose a history entry is, for as long as its document is around.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Place {
+    /// The navigation that loaded the document, and the document's number for the entry.
+    pub nav: u64,
+    pub entry: u32,
+    pub scroll: f32,
+}
+
+/// Entries a tab keeps; the oldest go first.
+const MAX_HISTORY: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TabId(pub u64);
@@ -83,6 +97,8 @@ pub struct Tab {
     pub title: String,
     pub history: Vec<String>,
     pub cursor: usize,
+    /// One for each entry of `history` (missing ones are as the default).
+    pub places: Vec<Place>,
     pub group: Option<GroupId>,
     pub audible: bool,
     pub muted: bool,
@@ -96,6 +112,29 @@ pub struct Tab {
 impl Tab {
     pub fn url(&self) -> &str {
         &self.history[self.cursor]
+    }
+
+    pub fn place(&self, i: usize) -> Place {
+        self.places.get(i).copied().unwrap_or_default()
+    }
+
+    fn place_mut(&mut self) -> &mut Place {
+        self.places.resize(self.history.len(), Place::default());
+        &mut self.places[self.cursor]
+    }
+
+    /// Adds an entry after the current one, in place of those that were there.
+    fn push_entry(&mut self, url: &str, place: Place) {
+        self.places.resize(self.history.len(), Place::default());
+        self.history.truncate(self.cursor + 1);
+        self.places.truncate(self.cursor + 1);
+        self.history.push(url.to_string());
+        self.places.push(place);
+        if self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+            self.places.remove(0);
+        }
+        self.cursor = self.history.len() - 1;
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -166,6 +205,7 @@ pub struct Browser {
     next_id: u64,
     next_nav: u64,
     pending: Vec<LoadRequest>,
+    traversals: Vec<(TabId, u32)>,
     /// History and bookmark changes for the profile store.
     changes: Vec<session::ProfileChange>,
     /// Tabs whose renderer stopped answering, with the navigation it was running.
@@ -219,6 +259,7 @@ impl Browser {
             next_id: 1,
             next_nav: 1,
             pending: Vec::new(),
+            traversals: Vec::new(),
             changes: Vec::new(),
             unresponsive: HashMap::new(),
         };
@@ -290,6 +331,7 @@ impl Browser {
             title: title_for_url(url),
             history: vec![url.to_string()],
             cursor: 0,
+            places: Vec::new(),
             group: None,
             audible: false,
             muted: false,
@@ -322,8 +364,11 @@ impl Browser {
             Ok(url) => {
                 t.load = LoadState::Loading { nav, started: Instant::now(), progress: 0.02 };
                 t.nav = nav;
+                let place = t.place_mut();
+                (place.nav, place.entry) = (nav, 0);
+                let scroll = place.scroll;
                 self.next_nav += 1;
-                self.pending.push(LoadRequest { tab: id, nav, url, post: post.clone() });
+                self.pending.push(LoadRequest { tab: id, nav, url, post: post.clone(), scroll });
             }
             Err(e) => {
                 t.load = LoadState::Failed(PageError::Net(oxide_net::NetError::InvalidUrl(e.to_string())));
@@ -354,6 +399,19 @@ impl Browser {
         std::mem::take(&mut self.pending)
     }
 
+    /// History entries the user went to that the tab's page has itself, by the page's
+    /// numbers: for the UI to tell the page.
+    pub fn take_traversals(&mut self) -> Vec<(TabId, u32)> {
+        std::mem::take(&mut self.traversals)
+    }
+
+    /// Notes how far down its page a tab is, for when the user comes back to the entry.
+    pub fn note_scroll(&mut self, id: TabId, y: f32) {
+        if let Some(t) = self.tab_mut(id).filter(|t| t.place(t.cursor).scroll != y) {
+            t.place_mut().scroll = y;
+        }
+    }
+
     /// Applies a loader event. Stale events (from a superseded navigation) are ignored.
     /// Returns whether anything changed.
     pub fn apply_load_event(&mut self, ev: LoadEvent) -> bool {
@@ -371,19 +429,45 @@ impl Browser {
                 if t.nav != nav || !matches!(t.load, LoadState::Loaded(_)) {
                     return false;
                 }
-                // `document.title = …` and `history.pushState` show up here.
+                // `document.title = …` shows up here; addresses come as `LoadEvent::History`.
                 if let Some(title) = &page.title {
                     t.title = title.clone();
                 }
-                t.history[t.cursor] = page.url.to_string();
                 t.load = LoadState::Loaded(page);
                 true
             }
-            LoadEvent::Navigate { tab, nav, url, post } => {
-                if self.tab_mut_any(tab).is_none_or(|t| t.nav != nav) {
-                    return false;
+            LoadEvent::Navigate { tab, nav, url, post, replace } => {
+                let Some(t) = self.tab_mut_any(tab).filter(|t| t.nav == nav) else { return false };
+                if replace {
+                    let c = t.cursor;
+                    t.history[c] = url;
+                    t.title = title_for_url(t.url());
+                    self.request_load_with(tab, post);
+                } else {
+                    self.navigate_with(tab, &url, post);
                 }
-                self.navigate_with(tab, &url, post);
+                true
+            }
+            LoadEvent::History { tab, nav, change } => {
+                use oxide_js::HistoryChange as C;
+                let Some(t) = self.tab_mut_any(tab).filter(|t| t.nav == nav) else { return false };
+                let find = |t: &Tab, entry| (0..t.history.len()).find(|&i| (t.place(i).nav, t.place(i).entry) == (nav, entry));
+                match change {
+                    C::Push { url, entry } => {
+                        t.push_entry(&url, Place { nav, entry, scroll: 0.0 });
+                        let visit = HistoryEntry { url, title: t.title.clone() };
+                        self.visited(visit);
+                    }
+                    C::Replace { url, entry } => match find(t, entry) {
+                        Some(i) => t.history[i] = url,
+                        None => return false,
+                    },
+                    C::At(entry) => match find(t, entry) {
+                        Some(i) => t.cursor = i,
+                        None => return false,
+                    },
+                    C::Go(by) => self.go(tab, by),
+                }
                 true
             }
             LoadEvent::Crashed { tab, nav, reason } => {
@@ -409,6 +493,7 @@ impl Browser {
             | LoadEvent::PostMessage { .. }
             | LoadEvent::Copy { .. }
             | LoadEvent::OpenSelect { .. }
+            | LoadEvent::OpenTab { .. }
             | LoadEvent::Fullscreen { .. } => false,
             LoadEvent::Hung { tab, nav, by_user } => {
                 let Some(t) = self.tab_mut_any(tab) else { return false };
@@ -441,13 +526,17 @@ impl Browser {
                     Err(e) => t.load = LoadState::Failed(e),
                 }
                 if let Some(h) = history_entry {
-                    self.history.retain(|x| x.url != h.url);
-                    self.history.insert(0, h.clone());
-                    self.changes.push(session::ProfileChange::Visit(h));
+                    self.visited(h);
                 }
                 true
             }
         }
+    }
+
+    fn visited(&mut self, h: HistoryEntry) {
+        self.history.retain(|x| x.url != h.url);
+        self.history.insert(0, h.clone());
+        self.changes.push(session::ProfileChange::Visit(h));
     }
 
     /// Whether any visible tab is loading (drives the progress animation).
@@ -537,28 +626,33 @@ impl Browser {
     /// only: going back to it reloads it with GET.
     pub fn navigate_with(&mut self, id: TabId, url: &str, post: Option<PostBody>) {
         if let Some(t) = self.tab_mut(id) {
-            t.history.truncate(t.cursor + 1);
-            t.history.push(url.to_string());
-            t.cursor += 1;
+            t.push_entry(url, Place::default());
             t.title = title_for_url(url);
         }
         self.request_load_with(id, post);
     }
 
     pub fn go_back(&mut self, id: TabId) {
-        if let Some(t) = self.tab_mut(id).filter(|t| t.can_go_back()) {
-            t.cursor -= 1;
+        self.go(id, -1);
+    }
+
+    /// Goes `by` entries forward (back if negative), if there are that many. An entry of the
+    /// document that is showing isn't loaded: the page goes there itself.
+    fn go(&mut self, id: TabId, by: i32) {
+        let Some(t) = self.tab_mut(id) else { return };
+        let Some(to) = t.cursor.checked_add_signed(by as isize).filter(|&i| i < t.history.len()) else { return };
+        let place = t.place(to);
+        t.cursor = to;
+        if place.nav == t.nav && t.nav != 0 && matches!(t.load, LoadState::Loaded(_)) {
+            self.traversals.push((id, place.entry));
+        } else {
             t.title = title_for_url(t.url());
             self.request_load(id);
         }
     }
 
     pub fn go_forward(&mut self, id: TabId) {
-        if let Some(t) = self.tab_mut(id).filter(|t| t.can_go_forward()) {
-            t.cursor += 1;
-            t.title = title_for_url(t.url());
-            self.request_load(id);
-        }
+        self.go(id, 1);
     }
 
     pub fn reload(&mut self, id: TabId) {
@@ -691,6 +785,64 @@ mod load_tests {
         let err = PageError::Net(oxide_net::NetError::Timeout);
         assert!(b.apply_load_event(LoadEvent::Done { tab: id, nav: second, result: Err(err.clone()) }));
         assert!(matches!(b.tab(id).unwrap().load, LoadState::Failed(ref e) if *e == err));
+    }
+
+    fn loaded(b: &mut Browser, id: TabId) -> u64 {
+        let nav = b.take_load_requests().pop().expect("a load").nav;
+        let url = url::Url::parse("data:text/html,<title>t</title>").unwrap();
+        let mut page = page::load_blocking(url, Default::default()).unwrap();
+        page.url = url::Url::parse(b.tab(id).unwrap().url()).unwrap();
+        assert!(b.apply_load_event(LoadEvent::Done { tab: id, nav, result: Ok(Arc::new(page)) }));
+        nav
+    }
+
+    #[test]
+    fn a_pages_own_history_entries_are_steps_that_load_nothing() {
+        use oxide_js::HistoryChange::{At, Go, Push, Replace};
+        let mut b = Browser::with_demo_session();
+        let id = b.open_tab("https://example.org/");
+        loaded(&mut b, id);
+        b.note_scroll(id, 700.0);
+        b.navigate(id, "https://example.org/app");
+        let nav = loaded(&mut b, id);
+        let page = |b: &mut Browser, change| b.apply_load_event(LoadEvent::History { tab: id, nav, change });
+        let at = |b: &Browser| b.tab(id).map(|t| (t.url()[19..].to_string(), t.cursor, t.history.len())).unwrap();
+        assert!(page(&mut b, Push { url: "https://example.org/app/1".into(), entry: 1 }));
+        assert!(page(&mut b, Push { url: "https://example.org/app/2".into(), entry: 2 }));
+        assert!(page(&mut b, Replace { url: "https://example.org/app/two".into(), entry: 2 }));
+        assert_eq!(at(&b), ("/app/two".into(), 3, 4));
+
+        b.go_back(id);
+        assert_eq!(at(&b), ("/app/1".into(), 2, 4));
+        assert_eq!(b.take_traversals(), [(id, 1)], "the page goes there itself");
+        assert!(b.take_load_requests().is_empty());
+        // The page went by itself; then on from there.
+        assert!(page(&mut b, At(0)));
+        assert!(page(&mut b, Push { url: "https://example.org/app/3".into(), entry: 3 }));
+        assert_eq!(at(&b), ("/app/3".into(), 2, 3));
+
+        // Past its own entries: the page before is loaded, where the user had scrolled it to.
+        assert!(page(&mut b, Go(-2)));
+        assert_eq!(at(&b), ("/".into(), 0, 3));
+        assert!(b.take_traversals().is_empty());
+        let r = b.take_load_requests();
+        assert_eq!((r.len(), r[0].url.path(), r[0].scroll), (1, "/", 700.0));
+        assert!(!page(&mut b, Go(1)), "from the page that was left");
+    }
+
+    #[test]
+    fn replacing_navigations_leave_no_step_behind() {
+        let mut b = Browser::with_demo_session();
+        let id = b.open_tab("https://example.org/");
+        let nav = loaded(&mut b, id);
+        let to = |url: &str, replace| LoadEvent::Navigate { tab: id, nav, url: url.into(), post: None, replace };
+        assert!(b.apply_load_event(to("https://example.org/b", true)));
+        assert_eq!(b.tab(id).unwrap().history, ["https://example.org/b"]);
+        assert_eq!(b.take_load_requests()[0].url.path(), "/b");
+        for i in 0..150 {
+            b.navigate(id, &format!("https://example.org/{i}"));
+        }
+        assert_eq!((b.tab(id).unwrap().history.len(), b.tab(id).unwrap().url()), (100, "https://example.org/149"));
     }
 
     #[test]

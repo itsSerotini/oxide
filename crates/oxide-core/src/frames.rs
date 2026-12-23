@@ -262,6 +262,8 @@ impl FrameTree {
             | LoadEvent::ImagesUpdated { tab, nav }
             | LoadEvent::Updated { tab, nav, .. }
             | LoadEvent::Navigate { tab, nav, .. }
+            | LoadEvent::History { tab, nav, .. }
+            | LoadEvent::OpenTab { tab, nav, .. }
             | LoadEvent::Crashed { tab, nav, .. }
             | LoadEvent::Unresponsive { tab, nav, .. }
             | LoadEvent::ScrollTo { tab, nav, .. }
@@ -326,7 +328,10 @@ impl FrameTree {
             | LoadEvent::PostMessage { .. }
             | LoadEvent::Copy { .. }
             | LoadEvent::OpenSelect { .. }
+            | LoadEvent::OpenTab { .. }
             | LoadEvent::Fullscreen { .. }) => Some(e),
+            // Frames keep their own entries: they are no steps of the tab's history.
+            LoadEvent::History { .. } => None,
             LoadEvent::Progress { .. } | LoadEvent::ImagesUpdated { .. } | LoadEvent::Unresponsive { .. } => None,
         }
     }

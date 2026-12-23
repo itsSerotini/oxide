@@ -13,7 +13,7 @@ use oxide_css::style::{
     Alignment, BorderStyle, BoxSizing, Clear, Display, FlexDirection, FlexWrap, Float, ListStylePosition, ListStyleType, Overflow,
     Position, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
 };
-use oxide_css::values::{LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba};
+use oxide_css::values::{ContentSize, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba};
 use oxide_css::{ComputedStyle, Styles};
 use oxide_html::{Document, FormState, NodeId};
 
@@ -473,6 +473,7 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
     }
     f.visible = s.visibility == Visibility::Visible;
     f.no_hit = s.pointer_events == oxide_css::style::PointerEvents::None;
+    f.backdrop_of = s.backdrop_of;
     f.opacity = s.opacity;
     use oxide_css::paint::ImageSource;
     // Outer shadows (inset ones aren't painted).
@@ -737,6 +738,7 @@ impl<'t> Ctx<'t, '_> {
             None => match (s.width.lp(), replaced_size) {
                 (Some(w), _) => border_box_width(s, w, cb_w),
                 (None, Some((rw, _))) => rw + bd.h() + pd.h(),
+                (None, None) if matches!(s.width, LPA::Content(_)) => self.shrink_to_fit(b, (cb_w - mg.l - mg.r).max(0.0), cb_w),
                 (None, None) => (cb_w - mg.l - mg.r).max(0.0),
             },
         };
@@ -1118,7 +1120,12 @@ impl<'t> Ctx<'t, '_> {
             return clamp_width(&b.style, border_box_width(&b.style, w, cb_w), cb_w);
         }
         let (min, max) = self.intrinsic(b);
-        clamp_width(&b.style, max.min(avail).max(min), cb_w)
+        let w = match b.style.width {
+            LPA::Content(ContentSize::Min) => min,
+            LPA::Content(ContentSize::Max) => max,
+            _ => max.min(avail).max(min),
+        };
+        clamp_width(&b.style, w, cb_w)
     }
 
     /// Leaves an absolutely positioned child of `frag`'s box to its containing block,
@@ -1163,7 +1170,7 @@ impl<'t> Ctx<'t, '_> {
         let bo = definite(s.inset.bottom, Some(cb.h));
         let w = match (s.width.lp(), l, r) {
             (Some(w), _, _) => clamp_width(s, border_box_width(s, w, cb.w), cb.w),
-            (None, Some(l), Some(r)) => (cb.w - l - r - mg.l - mg.r).max(0.0),
+            (None, Some(l), Some(r)) if s.width.is_auto() => clamp_width(s, (cb.w - l - r - mg.l - mg.r).max(0.0), cb.w),
             _ => {
                 let avail = (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - mg.l - mg.r).max(0.0);
                 self.shrink_to_fit(b, avail, cb.w)
@@ -1185,12 +1192,20 @@ impl<'t> Ctx<'t, '_> {
         }
         // Without offsets on an axis, the box goes where it would have been.
         let (rect, align) = at.map_or((Rect::default(), (0.0, 0.0)), |a| (a.rect, a.align));
+        // `auto` margins share the room between two offsets (CSS 2.2 §10.3.7, §10.6.4).
+        let auto = |a: bool, b: bool, free: f32| match (a, b) {
+            (true, true) => free.max(0.0) / 2.0,
+            (true, false) => free,
+            _ => 0.0,
+        };
         f.rect.x = match (l, r) {
+            (Some(l), Some(r)) => cb.x + l + mg.l + auto(mg.auto_l, mg.auto_r, cb.w - l - r - mg.l - mg.r - f.rect.w),
             (Some(l), _) => cb.x + l + mg.l,
             (None, Some(r)) => cb.x + cb.w - r - mg.r - f.rect.w,
             _ => rect.x + (rect.w - mg.l - mg.r - f.rect.w) * align.0 + mg.l,
         };
         f.rect.y = match (t, bo) {
+            (Some(t), Some(b)) => cb.y + t + mg.t + auto(mg.auto_t, mg.auto_b, cb.h - t - b - mg.t - mg.b - f.rect.h),
             (Some(t), _) => cb.y + t + mg.t,
             (None, Some(bo)) => cb.y + cb.h - bo - mg.b - f.rect.h,
             _ => rect.y + (rect.h - mg.t - mg.b - f.rect.h) * align.1 + mg.t,
@@ -1198,7 +1213,11 @@ impl<'t> Ctx<'t, '_> {
         f.positioned = true;
         f.absolute = true;
         f.fixed = s.position == Position::Fixed;
-        f.z = s.z_index.unwrap_or(0);
+        f.z = s.z_index.unwrap_or(0).min(i32::MAX - i32::from(u8::MAX));
+        if s.top_layer > 0 {
+            // In front of any `z-index`; a backdrop comes right before its dialog.
+            f.z = i32::MAX - i32::from(u8::MAX - s.top_layer);
+        }
         f.stacks = s.z_index.is_some() || f.fixed;
         f
     }
@@ -2195,7 +2214,52 @@ impl<'t> Ctx<'t, '_> {
         (mins, maxs)
     }
 
-    /// Automatic table layout. Returns (content width, content height).
+    /// The widths of `table-layout: fixed` columns in `target` px: from the `<col>`s, then
+    /// the cells of the first row; the others share what is left (CSS 2.2 §17.5.2.1).
+    fn fixed_columns(&self, b: &'t LayoutBox, slots: &[Slot<'t>], ncols: usize, target: f32) -> Vec<f32> {
+        fn cols<'a>(b: &'a LayoutBox, out: &mut Vec<&'a LayoutBox>) {
+            for c in &b.children {
+                match c.style.display {
+                    Display::TableColumn => out.push(c),
+                    Display::TableColumnGroup => cols(c, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut widths: Vec<Option<f32>> = vec![None; ncols];
+        let mut columns = Vec::new();
+        cols(b, &mut columns);
+        let mut at = 0;
+        for c in columns {
+            let span = c.node.and_then(|n| self.doc.element(n)).and_then(|e| e.attr("span"));
+            let span = span.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 1000);
+            let end = (at + span).min(ncols);
+            widths[at..end].fill(c.style.width.lp().map(|w| w.resolve(target)));
+            at = end;
+        }
+        for sl in slots.iter().filter(|sl| sl.row == 0) {
+            let s = &*sl.cell.style;
+            let end = (sl.col + sl.colspan).min(ncols);
+            if let Some(w) = s.width.lp().filter(|_| widths[sl.col..end].iter().all(|w| w.is_none())) {
+                // A percentage is a share of the table, padding included.
+                let w = if w.percent != 0.0 { w.resolve(target) } else { border_box_width(s, w, target) };
+                widths[sl.col..end].fill(Some(w / (end - sl.col) as f32));
+            }
+        }
+        let used: f32 = widths.iter().flatten().sum();
+        let free = (target - used).max(0.0);
+        let autos = widths.iter().filter(|w| w.is_none()).count();
+        widths
+            .into_iter()
+            .map(|w| match w {
+                Some(w) if autos == 0 && used > 0.0 => w + free * w / used,
+                Some(w) => w,
+                None => free / autos as f32,
+            })
+            .collect()
+    }
+
+    /// Table layout. Returns (content width, content height).
     fn table(&mut self, b: &'t LayoutBox, cb_w: f32, avail_w: f32, width_fixed: bool, off: (f32, f32), frag: &mut Fragment) -> (f32, f32) {
         let s = &*b.style;
         let (rows, captions) = Self::table_rows(b);
@@ -2212,6 +2276,8 @@ impl<'t> Ctx<'t, '_> {
         let target = (avail - spacing_total).max(0.0);
         let cols: Vec<f32> = if ncols == 0 {
             Vec::new()
+        } else if s.table_layout_fixed && s.width.lp().is_some() {
+            self.fixed_columns(b, &slots, ncols, target)
         } else if sum_max <= target {
             if width_fixed && sum_max > 0.0 {
                 maxs.iter().map(|m| m + (target - sum_max) * m / sum_max).collect()
@@ -2329,7 +2395,14 @@ impl<'t> Ctx<'t, '_> {
         let fixed = s.width.lp().filter(|w| w.percent == 0.0).map(|w| border_box_width(s, w, 0.0));
         let result = match fixed {
             Some(w) => (w, w),
-            None => self.content_intrinsic(b),
+            None => {
+                let (min, max) = self.content_intrinsic(b);
+                match s.width {
+                    LPA::Content(ContentSize::Min) => (min, min),
+                    LPA::Content(ContentSize::Max) => (max, max),
+                    _ => (min, max),
+                }
+            }
         };
         let result = (clamp_intrinsic_width(s, result.0), clamp_intrinsic_width(s, result.1));
         self.intrinsic.insert(key, result);
@@ -2380,20 +2453,7 @@ impl<'t> Ctx<'t, '_> {
                     }
                     (mn, mx)
                 }
-                BoxKind::Flex if grid::is_grid(b) => {
-                    // Approximation: as many columns as the template has (one if none),
-                    // each as wide as the widest item.
-                    let k = grid::explicit_columns(s).max(1);
-                    let (mut mn, mut mx) = (0.0f32, 0.0f32);
-                    for c in b.children.iter().filter(|c| !c.is_out_of_flow()) {
-                        let (cmn, cmx) = self.intrinsic(c);
-                        let m = margins(&c.style, 0.0);
-                        mn = mn.max(cmn + m.l + m.r);
-                        mx = mx.max(cmx + m.l + m.r);
-                    }
-                    let gaps = s.column_gap.px * (k - 1) as f32;
-                    (mn * k as f32 + gaps, mx * k as f32 + gaps)
-                }
+                BoxKind::Flex if grid::is_grid(b) => self.grid_intrinsic(b),
                 BoxKind::Flex => {
                     let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
                     let gap = s.column_gap.px;
@@ -3021,6 +3081,90 @@ mod tests {
         assert_eq!(pos("bbbbbb").0, 20.0);
         assert_eq!(pos("d").0, 20.0);
         assert_eq!(pos("cccc").1, 20.0);
+    }
+
+    #[test]
+    fn fixed_tables_take_their_columns_from_the_first_row() {
+        // GitHub's list of files: long commit messages must not widen it.
+        let css = "table{table-layout:fixed;width:100%;border-spacing:0}td{padding:0;height:10px}";
+        let d = lay(
+            "<!doctype html><table><tr><td style='width:40%;background:#010000'><td style='background:#020000'>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+             <td style='width:50px;background:#030000'><tr><td colspan=3>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</table>",
+            &format!("{RESET}{css}"),
+            200.0,
+        );
+        let r = by_red(&d);
+        assert_eq!([r[&1].w, r[&2].w, r[&3].w], [80.0, 70.0, 50.0]);
+        let d = lay(
+            "<!doctype html><table><colgroup><col span=2 style='width:30px'><col></colgroup><tr><td style='background:#010000'>\
+             <td style='background:#020000'><td style='background:#030000'></table>",
+            &format!("{RESET}{css}"),
+            200.0,
+        );
+        let r = by_red(&d);
+        assert_eq!([r[&1].w, r[&2].w, r[&3].w], [30.0, 30.0, 140.0]);
+    }
+
+    #[test]
+    fn a_grids_natural_width_is_that_of_its_columns() {
+        // GitHub's buttons: icon, label and arrow, each as wide as it is.
+        let d = lay(
+            "<!doctype html><div class=f><div class=g style='grid-template-columns:min-content minmax(0,auto) min-content;background:#010000'>\
+             <i style='width:10px'></i><b>aaaaaaaa</b><i style='width:10px'></i></div></div>\
+             <div class=f><div class=g style='grid-template-columns:1fr 1fr;background:#020000'><b>aaaa</b><b>aa</b></div></div>\
+             <div class=f><div class=g style='grid-template-columns:repeat(4,1fr);gap:0 5px;background:#030000'><b style='grid-column:span 4'>aaaaaaaa</b></div></div>",
+            &format!("{RESET}.f{{display:flex}}.g{{display:grid;height:10px}}i,b{{display:block;font-weight:400}}"),
+            400.0,
+        );
+        let r = by_red(&d);
+        assert_eq!([r[&1].w, r[&2].w, r[&3].w], [60.0, 40.0, 40.0]);
+    }
+
+    #[test]
+    fn content_sizes_and_auto_margins_between_offsets() {
+        let css = "div{height:10px}.a{position:absolute;inset:0;margin:auto}";
+        let d = lay(
+            "<div style='background:#010000;width:fit-content'>aaaa</div><div style='background:#020000;width:max-content'>aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa</div>\
+             <div style='background:#030000;width:min-content'>aaaaaaaaaa aa</div>\
+             <div class=a style='background:#040000;width:40px;height:20px'></div><div class=a style='background:#050000;width:fit-content;height:fit-content'>aaaa</div>\
+             <div class=a style='background:#060000;max-width:60px;height:10px;margin:0 auto'></div><div class=a style='background:#070000;width:20px;margin:0 0 0 auto'></div>",
+            &format!("{RESET}{css}"),
+            100.0,
+        );
+        let r = by_red(&d);
+        assert_eq!([r[&1].w, r[&2].w, r[&3].w], [20.0, 160.0, 50.0]);
+        let h = 600.0; // the viewport's height in these tests
+        let place = |i: u8| (r[&i].x, r[&i].y + r[&i].h / 2.0, r[&i].w);
+        assert_eq!(place(4), (30.0, h / 2.0, 40.0));
+        assert_eq!(place(5), (40.0, h / 2.0, 20.0));
+        assert_eq!((r[&6].x, r[&6].w), (20.0, 60.0));
+        assert_eq!((r[&7].x, r[&7].w), (80.0, 20.0));
+    }
+
+    #[test]
+    fn modal_dialogs_are_in_front_with_a_backdrop() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div style='transform:translateX(9px);overflow:hidden;width:50px;height:50px;opacity:0.5;z-index:1;position:relative'>\
+             <dialog id=d open style='width:40px;height:20px;padding:0;border:0;background:#010000'></dialog></div>\
+             <div id=top style='position:fixed;inset:0;z-index:2147483647;background:#020000'></div><dialog>closed</dialog>",
+        );
+        let id = |s: &str| doc.descendants(Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some(s)).unwrap();
+        let mut ctx = oxide_css::StyleContext::default();
+        ctx.state.modals[0] = Some(id("d"));
+        let sheet = oxide_css::parse_stylesheet("dialog::backdrop { background: #030000 }");
+        let styles = compute_styles(&doc, &[&sheet], &ctx);
+        let list = layout_document(&doc, &styles, 200.0, 100.0, &mut FixedMeasurer, &|_| None).0;
+        let reds: Vec<(u8, Rect)> = list
+            .items
+            .iter()
+            .filter_map(|i| if let PaintItem::Rect { rect, color, .. } = i { Some((color.r, *rect)) } else { None })
+            .collect();
+        assert_eq!(
+            reds,
+            [(2, Rect::new(0.0, 0.0, 200.0, 100.0)), (3, Rect::new(0.0, 0.0, 200.0, 100.0)), (1, Rect::new(80.0, 40.0, 40.0, 20.0))]
+        );
+        assert_eq!(list.geometry.element_boxes()[&id("d")].rect, Rect::new(80.0, 40.0, 40.0, 20.0), "without its backdrop");
+        assert_eq!(list.hit_at(5.0, 5.0), Some(id("d")), "what is behind can't be hit");
     }
 
     /// Rects by background red value.

@@ -77,6 +77,8 @@ pub enum Pseudo {
     Host(Option<Vec<Selector>>),
     /// `:fullscreen`: the page's fullscreen element (element state).
     Fullscreen,
+    /// `:modal`: a dialog opened with `showModal()`, or the fullscreen element.
+    Modal,
     /// `:has(…)`: relative selectors, whose leftmost compound is [`Pseudo::Anchor`].
     Has(Vec<Selector>),
     /// The element that a `:has()` is on.
@@ -427,9 +429,10 @@ fn parse_pseudo_class(name: &str) -> Option<Pseudo> {
         "placeholder-shown" => Pseudo::PlaceholderShown,
         "open" => Pseudo::Open,
         "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
+        "modal" => Pseudo::Modal,
         // Valid but not tracked: never match.
-        "visited" | "target" | "target-within" | "checked-within" | "invalid" | "valid" | "default" | "indeterminate" | "modal"
-        | "popover-open" | "autofill" | "user-invalid" | "user-valid" | "in-range" | "out-of-range" | "playing" | "paused" => Pseudo::Never,
+        "visited" | "target" | "target-within" | "checked-within" | "invalid" | "valid" | "default" | "indeterminate" | "popover-open"
+        | "autofill" | "user-invalid" | "user-valid" | "in-range" | "out-of-range" | "playing" | "paused" => Pseudo::Never,
         _ => return None,
     })
 }
@@ -531,6 +534,9 @@ fn match_parent(doc: &Document, el: NodeId) -> Option<NodeId> {
     doc.node(p).is_element().then_some(p)
 }
 
+/// How many modal dialogs can be open in front of each other.
+pub const MAX_MODALS: usize = 6;
+
 /// Dynamic element state behind `:hover`, `:active`, `:focus`, `:focus-within` and
 /// `:focus-visible`. Kept outside the DOM so hovering never mutates the document.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -544,6 +550,8 @@ pub struct ElementState {
     pub focus_visible: bool,
     /// The element shown fullscreen (`requestFullscreen`), matching `:fullscreen`.
     pub fullscreen: Option<NodeId>,
+    /// The modal dialogs, the last one in front: they are shown over everything else.
+    pub modals: [Option<NodeId>; MAX_MODALS],
     /// While matching: what `:scope` is, and the element whose `:has()` is looked at.
     #[serde(skip)]
     pub scope: Option<NodeId>,
@@ -552,8 +560,16 @@ pub struct ElementState {
 }
 
 impl ElementState {
-    pub const NONE: ElementState =
-        ElementState { hover: None, active: None, focus: None, focus_visible: false, fullscreen: None, scope: None, anchor: None };
+    pub const NONE: ElementState = ElementState {
+        hover: None,
+        active: None,
+        focus: None,
+        focus_visible: false,
+        fullscreen: None,
+        modals: [None; MAX_MODALS],
+        scope: None,
+        anchor: None,
+    };
 
     /// The elements whose state differs between `self` and `other`: the parts of the
     /// hover/active/focus ancestor chains below their common ancestors.
@@ -577,6 +593,9 @@ impl ElementState {
         }
         if self.fullscreen != other.fullscreen {
             out.extend(self.fullscreen.into_iter().chain(other.fullscreen));
+        }
+        if self.modals != other.modals {
+            out.extend(self.modals.iter().chain(&other.modals).flatten());
         }
         out.retain(|&n| doc.element(n).is_some());
         out.sort();
@@ -760,7 +779,13 @@ fn compound_matches(c: &Compound, doc: &Document, state: &ElementState, el: Node
 
 fn pseudo_is_dynamic(p: &Pseudo) -> bool {
     match p {
-        Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin | Pseudo::Fullscreen => true,
+        Pseudo::Hover
+        | Pseudo::Active
+        | Pseudo::Focus
+        | Pseudo::FocusVisible
+        | Pseudo::FocusWithin
+        | Pseudo::Fullscreen
+        | Pseudo::Modal => true,
         Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) => l.iter().any(Selector::is_state_dependent),
         _ => false,
     }
@@ -806,6 +831,7 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
         Pseudo::FocusVisible => state.focus == Some(el) && (state.focus_visible || is_text_field(e)),
         Pseudo::FocusWithin => state.focus.is_some_and(|f| doc.is_host_including_ancestor(el, f)),
         Pseudo::Fullscreen => state.fullscreen == Some(el),
+        Pseudo::Modal => state.modals.contains(&Some(el)) || state.fullscreen == Some(el),
         Pseudo::Host(arg) => doc.shadow_root(el).is_some() && arg.as_ref().is_none_or(|l| l.iter().any(|s| s.matches_in(doc, state, el))),
         Pseudo::Required => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_some(),
         Pseudo::Optional => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_none(),

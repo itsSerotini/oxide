@@ -83,6 +83,14 @@ fn nodes_move_between_documents() {
 }
 
 #[test]
+fn history_functions_work_on_the_window_they_are_used_on() {
+    // YouTube changes its address with the `pushState` of a frame's window.
+    let mut rt = page("<body><iframe id=f></iframe>");
+    eval(&mut rt, "f.contentWindow.history.pushState.call(history, { n: 1 }, '', '/found')");
+    assert_eq!(eval(&mut rt, "[location.pathname, history.state.n, f.contentWindow.location.href].join()"), "/found,1,about:blank");
+}
+
+#[test]
 fn the_window_stays_when_the_frame_navigates() {
     let mut rt = page("<body><iframe id=f src=/next.html></iframe>");
     let f = node(&rt, "f");

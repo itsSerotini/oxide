@@ -308,8 +308,15 @@ impl Document {
     }
 
     /// Pre-order traversal of `id`'s subtree, excluding `id` itself.
+    /// What is below `id`, in tree order. The contents of a `<template>` in there aren't
+    /// part of the document, though they are kept as its children.
     pub fn descendants(&self, id: NodeId) -> Descendants<'_> {
-        Descendants { doc: self, root: id, next: self.node(id).first_child }
+        Descendants { doc: self, root: id, next: self.node(id).first_child, contents: false }
+    }
+
+    /// [`Self::descendants`], template contents included.
+    pub fn descendants_and_contents(&self, id: NodeId) -> Descendants<'_> {
+        Descendants { contents: true, ..self.descendants(id) }
     }
 
     pub fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
@@ -411,6 +418,7 @@ pub struct Descendants<'a> {
     doc: &'a Document,
     root: NodeId,
     next: Option<NodeId>,
+    contents: bool,
 }
 
 impl Iterator for Descendants<'_> {
@@ -418,7 +426,8 @@ impl Iterator for Descendants<'_> {
     fn next(&mut self) -> Option<NodeId> {
         let n = self.next?;
         let node = self.doc.node(n);
-        self.next = if let Some(c) = node.first_child {
+        let inside = |_: &NodeId| self.contents || !matches!(&node.data, NodeData::Element(e) if &*e.name == "template");
+        self.next = if let Some(c) = node.first_child.filter(inside) {
             Some(c)
         } else {
             let mut cur = n;

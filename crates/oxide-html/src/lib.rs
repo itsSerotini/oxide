@@ -17,6 +17,7 @@ pub mod tree_builder;
 
 pub use dom::{Atom, Attr, Document, ElementData, Node, NodeData, NodeId};
 pub use form::FormState;
+pub use shadow::DECLARED_SHADOW;
 
 /// Parses a complete HTML document.
 pub fn parse(input: &str) -> Document {

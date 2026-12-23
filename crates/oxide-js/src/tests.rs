@@ -193,7 +193,81 @@ fn lifecycle_events_and_location() {
     r.eval("history.pushState({}, '', '/other?q=1')").unwrap();
     assert_eq!(r.url().as_str(), "https://example.test/other?q=1");
     r.eval("location.href = 'https://elsewhere.test/'").unwrap();
-    assert_eq!(r.take_requests(), vec![HostRequest::Navigate("https://elsewhere.test/".into())]);
+    assert_eq!(r.take_requests().last(), Some(&HostRequest::Navigate("https://elsewhere.test/".into())));
+}
+
+#[test]
+fn history_entries_of_the_page() {
+    use crate::HistoryChange::{At, Go, Push, Replace};
+    let url = |u: &str| format!("https://example.test/dir/{u}");
+    let changes = |r: &mut Runtime| {
+        let of = |q| if let HostRequest::History(c) = q { Some(c) } else { None };
+        r.take_requests().into_iter().filter_map(of).collect::<Vec<_>>()
+    };
+    let mut r = rt("<body><a id=l href='#b'>b</a><p id=b>b</p></body>");
+    r.lifecycle("complete");
+    r.run_script(
+        None,
+        "window.seen = [];
+         addEventListener('popstate', (e) => seen.push('pop ' + JSON.stringify(e.state) + location.hash));
+         addEventListener('hashchange', (e) => seen.push('hash ' + e.oldURL.split('#')[1] + ' ' + e.newURL.split('#')[1]));
+         history.pushState({ a: 1 }, '', 'one'); history.replaceState({ a: 2 }, '', 'two');",
+        "t",
+    );
+    assert_eq!(changes(&mut r), [Push { url: url("one"), entry: 1 }, Replace { url: url("two"), entry: 1 }]);
+    assert_eq!(r.eval("[history.length, history.state.a, location.pathname, seen.length].join()").unwrap(), "2,2,/dir/two,0");
+    // A link to a place in the page is an entry too, and says so.
+    let link = find(&r, "l");
+    r.click(link);
+    settle(&mut r);
+    assert_eq!(changes(&mut r), [Push { url: url("two#b"), entry: 2 }]);
+    assert_eq!(r.eval("seen.splice(0).join()").unwrap(), "pop null#b,hash undefined b");
+    // Back by script to its own entries, then past them.
+    r.eval("history.back()").unwrap();
+    settle(&mut r);
+    assert_eq!(changes(&mut r), [At(1)]);
+    assert_eq!(r.eval("seen.splice(0).join()").unwrap(), "pop {\"a\":2},hash b undefined");
+    r.eval("history.go(-2)").unwrap();
+    settle(&mut r);
+    assert_eq!(changes(&mut r), [Go(-2)]);
+    // Back by the user; a new entry then takes the place of those after.
+    r.traverse_history(0);
+    assert_eq!(r.eval("seen.splice(0).join() + location.pathname").unwrap(), "pop null/dir/page.html");
+    r.eval("location.hash = 'c'").unwrap();
+    assert_eq!(changes(&mut r), [Push { url: url("page.html#c"), entry: 3 }]);
+    assert_eq!(
+        r.eval("history.length + (() => { try { history.pushState(null, '', 'https://other.test/') } catch (e) { return e.name } })()")
+            .unwrap(),
+        "2SecurityError"
+    );
+}
+
+#[test]
+fn addresses_that_navigate() {
+    let mut r = rt("<body><a id=n href=/new target=_blank>n</a></body>");
+    r.eval("location.href = '/early'").unwrap();
+    r.lifecycle("complete");
+    r.eval("location = '/a'; document.location = '/b'; location.search = '?q'; location.replace('/c'); open('/d'); document.getElementById('n').click()").unwrap();
+    let at = |p: &str| format!("https://example.test{p}");
+    assert_eq!(
+        r.take_requests(),
+        [
+            HostRequest::Replace(at("/early")),
+            HostRequest::Navigate(at("/a")),
+            HostRequest::Navigate(at("/b")),
+            HostRequest::Navigate(at("/dir/page.html?q")),
+            HostRequest::Replace(at("/c")),
+            HostRequest::OpenTab(at("/d")),
+            HostRequest::OpenTab(at("/new")),
+        ]
+    );
+}
+
+/// Runs the timers that are due within a second.
+fn settle(r: &mut Runtime) {
+    for _ in 0..4 {
+        r.run_timers(Instant::now() + Duration::from_secs(1));
+    }
 }
 
 fn key(k: &str) -> crate::KeyInput {
@@ -267,6 +341,45 @@ fn checkboxes_radios_and_labels() {
 }
 
 #[test]
+fn dialogs_open_close_and_keep_the_focus() {
+    let mut r = rt(
+        "<body><button id=b>open</button><dialog id=d><form method=dialog><input id=i><button id=ok value=yes>OK</button></form></dialog><dialog id=e>x</dialog></body>",
+    );
+    r.run_script(
+        None,
+        "window.log = []; const $ = (i) => document.getElementById(i);
+         for (const id of ['d', 'e']) for (const t of ['beforetoggle', 'toggle', 'cancel', 'close'])
+           $(id).addEventListener(t, (e) => log.push(id + ':' + t + (e.newState ? '>' + e.newState : '')));
+         $('b').focus(); $('d').showModal(); log.push(document.activeElement.id + $('d').open + $('d').matches(':modal') + $('e').matches(':modal'));
+         try { $('d').show(); } catch (e) { log.push(e.name); }",
+        "t",
+    );
+    let (d, i, ok) = (find(&r, "d"), find(&r, "i"), find(&r, "ok"));
+    assert_eq!(r.element_state().modals[0], Some(d));
+    r.key_down(&key("Tab"));
+    assert_eq!(r.form_state().focus, Some(ok));
+    r.key_down(&key("Tab"));
+    assert_eq!(r.form_state().focus, Some(i), "Tab stays in the dialog");
+    r.dispatch_click(ok);
+    settle(&mut r);
+    assert_eq!(r.element_state().modals[0], None);
+    assert_eq!(
+        r.eval("log.splice(0).join() + ' ' + document.activeElement.id + $('d').returnValue + $('d').open").unwrap(),
+        "d:beforetoggle>open,itruetruefalse,InvalidStateError,d:beforetoggle>closed,d:toggle>open,d:toggle>closed,d:close byesfalse"
+    );
+    // Escape asks the one in front; the page can refuse.
+    r.run_script(
+        None,
+        "$('d').showModal(); $('e').showModal(); $('e').addEventListener('cancel', (e) => e.preventDefault(), { once: true });",
+        "t",
+    );
+    r.key_down(&key("Escape"));
+    assert_eq!(r.eval("[$('d').open, $('e').open].join()").unwrap(), "true,true");
+    r.key_down(&key("Escape"));
+    assert_eq!(r.eval("[$('d').open, $('e').open].join()").unwrap(), "true,false");
+}
+
+#[test]
 fn forms_submit_with_get_and_post() {
     let mut r = rt("<body><form id=f action=/search><input name=q id=q><input type=checkbox name=x value=1 checked>
          <select name=s><option value=a>A<option value=b selected>B</select><button id=go name=btn value=go>Go</button></form>
@@ -277,6 +390,23 @@ fn forms_submit_with_get_and_post() {
     type_text(&mut r, "rust lang");
     r.key_down(&key("Enter"));
     assert_eq!(r.take_requests(), vec![HostRequest::Navigate("https://example.test/search?q=rust+lang&x=1&s=b&btn=go".into())]);
+    // Vue sets `action` as a property (Wikipedia's search box).
+    r.run_script(
+        None,
+        "const f = document.getElementById('f'); f.action = '/w/index.php'; f.submit(); f.target = '_blank'; f.submit()",
+        "t",
+    );
+    assert_eq!(
+        r.take_requests(),
+        [
+            HostRequest::Navigate("https://example.test/w/index.php?q=rust+lang&x=1&s=b".into()),
+            HostRequest::OpenTab("https://example.test/w/index.php?q=rust+lang&x=1&s=b".into())
+        ]
+    );
+    assert_eq!(
+        r.eval("[document.getElementById('f').action, document.createElement('form').action === location.href].join()").unwrap(),
+        "https://example.test/w/index.php,true"
+    );
     // POST forms submit a urlencoded body.
     let u = find(&r, "u");
     r.dispatch_click(u);

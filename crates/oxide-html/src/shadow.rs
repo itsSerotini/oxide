@@ -14,6 +14,34 @@ use crate::dom::{Document, NodeData, NodeId};
 /// The stand-in element name of shadow roots.
 pub const SHADOW_ROOT_NAME: &str = "oxide-shadow-root";
 
+/// On a shadow root from the page's HTML (`<template shadowrootmode>`): its mode.
+pub const DECLARED_SHADOW: &str = "shadowrootmode";
+
+/// Whether an element can have a shadow root: a custom one, or one of a few others.
+pub fn can_host_shadow(name: &str) -> bool {
+    const HOSTS: &[&str] = &[
+        "article",
+        "aside",
+        "blockquote",
+        "body",
+        "div",
+        "footer",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "main",
+        "nav",
+        "p",
+        "section",
+        "span",
+    ];
+    name.contains('-') || HOSTS.contains(&name)
+}
+
 impl Document {
     /// Gives `host` a shadow root (or returns the one it has).
     pub fn attach_shadow(&mut self, host: NodeId) -> NodeId {

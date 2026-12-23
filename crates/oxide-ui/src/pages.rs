@@ -33,9 +33,24 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     }
     crate::scrolling::settle(shell, tab.id);
     ui.wants_redraw |= shell.scrolling.waiting();
+    if (ui.input.scroll, ui.input.scroll_x) != (0.0, 0.0) {
+        shell.coming_back.remove(&tab.id);
+    }
+    if tab.load_progress().is_none()
+        && let Some(&(y, since)) = shell.coming_back.get(&tab.id)
+    {
+        shell.page_scroll.insert(tab.id, y);
+        shell.scroll_jumps.insert(tab.id);
+        if max_scroll >= y || since.elapsed() > std::time::Duration::from_secs(20) {
+            shell.coming_back.remove(&tab.id);
+        }
+    }
     let target = shell.page_scroll.entry(tab.id).or_insert(0.0);
     *target = target.clamp(0.0, max_scroll);
     let target = *target;
+    if tab.load_progress().is_none() && !shell.coming_back.contains_key(&tab.id) {
+        shell.browser.note_scroll(tab.id, target);
+    }
     let took = if shell.scroll_jumps.remove(&tab.id) { 0.0 } else { tk.motion.scroll };
     let scroll = ui.animate(id(("page.scroll", tab.id)), target, took).round();
 

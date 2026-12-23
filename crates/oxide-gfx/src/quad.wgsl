@@ -47,6 +47,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     var pad = 1.0;
     if (kind > 1.5 && kind < 2.5) {
         pad = inst.params.w * s + 1.0;
+        bw = inst.params.y;
     }
     let corner = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
     let p = r.xy - vec2<f32>(pad) + corner * (r.zw + vec2<f32>(2.0 * pad));
@@ -58,6 +59,13 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     out.color = inst.color;
     out.color2 = inst.color2;
     out.border_color = inst.border_color;
+    if (kind > 1.5 && kind < 2.5) {
+        // What the shadow leaves out, on the same pixels as the box itself.
+        let h = inst.border_color * s;
+        let at = round(h.xy);
+        out.border_color = vec4<f32>(at, round(h.xy + h.zw) - at);
+        out.color2 = inst.color2 * s;
+    }
     out.clip = inst.clip * s;
     out.params = vec4<f32>(inst.params.x * s, bw, kind, inst.params.w * s);
     out.line = inst.line * s;
@@ -115,7 +123,12 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     } else if (kind < 2.5) {
         let blur = max(in.params.w, 1.0);
         let d = sd_rrect(in.p, c, half, radius);
-        let a = in.color.a * (1.0 - smoothstep(-blur, blur, d));
+        var a = in.color.a * (1.0 - smoothstep(-blur, blur, d));
+        if (in.params.y > 0.0) {
+            let h = in.border_color.zw * 0.5;
+            let hc = in.border_color.xy + h;
+            a *= clamp(0.5 + sd_rrect(in.p, hc, h, corner_radius(in.p, hc, in.color2, h)), 0.0, 1.0);
+        }
         return vec4<f32>(in.color.rgb * a, a);
     } else {
         let a = in.line.xy;

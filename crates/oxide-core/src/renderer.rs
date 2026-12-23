@@ -578,6 +578,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
             }
         }
         HostMsg::FullscreenExited => rt.fullscreen_exited(),
+        HostMsg::Traverse(entry) => rt.traverse_history(entry),
         HostMsg::Motion { node, event, name, elapsed } => rt.motion_event(node, &event, &name, elapsed),
         // `Renderer::receive` has these.
         HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } | HostMsg::MediaData { .. } | HostMsg::FrameLoaded { .. } => {}
@@ -587,8 +588,13 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
 /// Forwards a request of the runtime's to the browser.
 fn request(link: &dyn Link, req: HostRequest) {
     link.send(match req {
-        HostRequest::Navigate(url) => FromPage::Navigate { url, post: None },
-        HostRequest::Submit { url, content_type, body } => FromPage::Navigate { url, post: Some(crate::PostBody { content_type, body }) },
+        HostRequest::Navigate(url) => FromPage::Navigate { url, post: None, replace: false },
+        HostRequest::Replace(url) => FromPage::Navigate { url, post: None, replace: true },
+        HostRequest::Submit { url, content_type, body } => {
+            FromPage::Navigate { url, post: Some(crate::PostBody { content_type, body }), replace: false }
+        }
+        HostRequest::History(change) => FromPage::History(change),
+        HostRequest::OpenTab(url) => FromPage::OpenTab(url),
         HostRequest::Fetch { id, url, method, body, headers, mode, credentials } => {
             FromPage::Fetch { id, request: FetchRequest { url, method, body, headers, mode, credentials } }
         }
