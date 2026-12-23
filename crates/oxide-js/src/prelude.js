@@ -5261,6 +5261,7 @@
     // Default action of the nearest element with activation behavior.
     for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
       const ty = inputType(e);
+      if (ty === 'checkbox' || ty === 'radio') return; // done, and not for a link around it
       if (e.tagName === 'BUTTON' || ['submit', 'reset', 'image'].includes(ty)) {
         if (e.hasAttribute('disabled')) return;
         const bt = e.tagName === 'BUTTON' ? (e.getAttribute('type') || 'submit').toLowerCase() : ty;

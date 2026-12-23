@@ -1202,3 +1202,12 @@ fn date_and_time_fields_take_typing() {
     r.eval("t.value = 'soon'").unwrap();
     assert_eq!(r.eval("t.value + t.validity.badInput").unwrap(), "false");
 }
+
+#[test]
+fn a_checkbox_in_a_link_doesnt_follow_it() {
+    let mut r = rt("<body><a href='#there'><input id=c type=checkbox><b id=b>x</b></a></body>");
+    r.eval("c.click()").unwrap();
+    assert_eq!(r.eval("c.checked + location.hash").unwrap(), "true");
+    r.eval("b.click()").unwrap();
+    assert_eq!(r.eval("location.hash").unwrap(), "#there");
+}
