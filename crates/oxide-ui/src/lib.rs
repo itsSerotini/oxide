@@ -26,6 +26,7 @@ pub mod shell;
 pub mod shield;
 pub mod tokens;
 pub mod ui;
+pub mod updates;
 pub mod webview;
 pub mod widgets;
 

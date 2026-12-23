@@ -1,0 +1,197 @@
+//! A setup program is this crate's program with Oxide's files behind it, where Windows
+//! doesn't look. A signature (Authenticode) may follow them: they are found from the front.
+
+use std::io::{Read, Seek, SeekFrom, Write};
+
+use anyhow::{Context, Result, ensure};
+use aws_lc_rs::digest;
+use serde::{Deserialize, Serialize};
+
+use crate::release::Version;
+
+const MAGIC: &[u8; 8] = b"OXIDEPK1";
+const MAX_INDEX: u32 = 64 << 10;
+/// The most one file may be.
+const MAX_FILE: u64 = 1 << 30;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Index {
+    version: String,
+    files: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub size: u64,
+    packed: u64,
+    sha256: [u8; 32],
+}
+
+/// The end of a program's own bytes: that of its last section.
+fn end_of_program(f: &mut (impl Read + Seek)) -> Result<u64> {
+    let mut at = |pos: u64, n: usize| -> Result<Vec<u8>> {
+        let mut b = vec![0; n];
+        f.seek(SeekFrom::Start(pos))?;
+        f.read_exact(&mut b)?;
+        Ok(b)
+    };
+    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let dos = at(0, 64)?;
+    ensure!(&dos[..2] == b"MZ", "not a program");
+    let pe = u64::from(u32_at(&dos, 60));
+    let head = at(pe, 24)?;
+    ensure!(&head[..4] == b"PE\0\0", "not a program");
+    let sections = usize::from(u16::from_le_bytes([head[6], head[7]]));
+    let optional = u64::from(u16::from_le_bytes([head[20], head[21]]));
+    let table = at(pe + 24 + optional, sections * 40)?;
+    let ends = table.as_chunks::<40>().0.iter().map(|s| u64::from(u32_at(s, 16)) + u64::from(u32_at(s, 20)));
+    ends.max().context("a program without sections")
+}
+
+/// Whether `name` is a plain file name, which can't lead out of a folder.
+fn plain(name: &str) -> bool {
+    !name.is_empty() && name.len() < 64 && !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// Writes `program` with `files` behind it.
+pub fn write(program: &[u8], version: Version, files: &[(&str, Vec<u8>)], out: &mut impl Write) -> Result<()> {
+    let end = end_of_program(&mut std::io::Cursor::new(program))? as usize;
+    ensure!(end == program.len(), "the setup program already has something behind it");
+    let mut index = Index { version: version.to_string(), files: Vec::new() };
+    let mut data = Vec::new();
+    for (name, bytes) in files {
+        ensure!(plain(name), "{name} is no file name");
+        let from = data.len();
+        let mut z = flate2::write::DeflateEncoder::new(&mut data, flate2::Compression::best());
+        z.write_all(bytes)?;
+        z.finish()?;
+        let sha256 = digest::digest(&digest::SHA256, bytes).as_ref().try_into()?;
+        index.files.push(Entry { name: name.to_string(), size: bytes.len() as u64, packed: (data.len() - from) as u64, sha256 });
+    }
+    let index = postcard::to_stdvec(&index)?;
+    out.write_all(program)?;
+    out.write_all(MAGIC)?;
+    out.write_all(&u32::try_from(index.len())?.to_le_bytes())?;
+    out.write_all(&index)?;
+    out.write_all(&data)?;
+    Ok(())
+}
+
+pub struct Package<F> {
+    file: F,
+    /// Where the first file's bytes are.
+    data: u64,
+    pub version: Version,
+    pub files: Vec<Entry>,
+}
+
+impl<F: Read + Seek> Package<F> {
+    /// What `file`, a program, carries. `None` if nothing.
+    pub fn open(mut file: F) -> Result<Option<Self>> {
+        let end = end_of_program(&mut file)?;
+        file.seek(SeekFrom::Start(end))?;
+        let mut head = [0; 12];
+        if file.read_exact(&mut head).is_err() || &head[..8] != MAGIC {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+        ensure!(len <= MAX_INDEX, "the package is damaged");
+        let mut index = vec![0; len as usize];
+        file.read_exact(&mut index).context("the package is damaged")?;
+        let index: Index = postcard::from_bytes(&index).context("the package is damaged")?;
+        ensure!(index.files.iter().all(|f| plain(&f.name) && f.size <= MAX_FILE), "the package is damaged");
+        Ok(Some(Self { file, data: end + 12 + u64::from(len), version: index.version.parse()?, files: index.files }))
+    }
+
+    /// Writes one of its files to `out`, and checks that it arrived whole.
+    pub fn unpack(&mut self, name: &str, out: &mut impl Write) -> Result<()> {
+        let mut at = self.data;
+        for e in &self.files {
+            if e.name != name {
+                at = at.checked_add(e.packed).context("the package is damaged")?;
+                continue;
+            }
+            self.file.seek(SeekFrom::Start(at))?;
+            let mut from = flate2::read::DeflateDecoder::new((&mut self.file).take(e.packed)).take(e.size + 1);
+            let (mut hash, mut got, mut buf) = (digest::Context::new(&digest::SHA256), 0, vec![0; 256 << 10]);
+            loop {
+                let n = from.read(&mut buf).context("the package is damaged")?;
+                if n == 0 {
+                    break;
+                }
+                got += n as u64;
+                hash.update(&buf[..n]);
+                out.write_all(&buf[..n])?;
+            }
+            ensure!(got == e.size && hash.finish().as_ref() == e.sha256, "the package is damaged ({name})");
+            return Ok(());
+        }
+        anyhow::bail!("the package has no {name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    /// The least that is a program here: headers, and one section of 16 bytes.
+    fn program() -> Vec<u8> {
+        let mut p = vec![0u8; 64];
+        p[..2].copy_from_slice(b"MZ");
+        p[60] = 64;
+        p.extend_from_slice(b"PE\0\0\x64\x86\x01\0");
+        p.resize(64 + 24, 0);
+        let mut s = [0u8; 40];
+        s[16] = 16;
+        s[20] = 128;
+        p.extend_from_slice(&s);
+        p.resize(144, 1);
+        p
+    }
+
+    fn packed() -> Vec<u8> {
+        let mut out = Vec::new();
+        write(&program(), Version(1, 2, 3), &[("a.txt", b"hello".to_vec()), ("b.exe", vec![9; 100_000])], &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn what_goes_in_comes_out() {
+        let mut bytes = packed();
+        // As a signature would.
+        bytes.extend_from_slice(&[3; 500]);
+        let mut p = Package::open(Cursor::new(bytes)).unwrap().unwrap();
+        assert_eq!(p.version, Version(1, 2, 3));
+        let mut b = Vec::new();
+        p.unpack("b.exe", &mut b).unwrap();
+        assert_eq!(b, vec![9; 100_000]);
+        assert!(p.unpack("c", &mut Vec::new()).is_err());
+        assert!(Package::open(Cursor::new(program())).unwrap().is_none());
+        assert!(write(&packed(), Version(1, 2, 3), &[], &mut Vec::new()).is_err(), "packed twice");
+    }
+
+    #[test]
+    fn damage_is_noticed_and_nothing_leads_elsewhere() {
+        let good = packed();
+        for i in program().len()..good.len() {
+            let mut bad = good.clone();
+            bad[i] ^= 0x41;
+            let Ok(Some(mut p)) = Package::open(Cursor::new(bad)) else { continue };
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            if p.unpack("a.txt", &mut a).is_ok() && p.unpack("b.exe", &mut b).is_ok() {
+                assert_eq!((a.as_slice(), b.len()), (&b"hello"[..], 100_000));
+            }
+        }
+        for name in ["../x", "a/b", "a\\b", "", "..", "c:x", "a b", "x\0"] {
+            assert!(!plain(name), "{name:?}");
+        }
+        for cut in 0..good.len() {
+            if let Ok(Some(mut p)) = Package::open(Cursor::new(good[..cut].to_vec())) {
+                assert!(p.unpack("b.exe", &mut Vec::new()).is_err());
+            }
+        }
+    }
+}

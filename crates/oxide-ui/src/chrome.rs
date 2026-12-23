@@ -55,6 +55,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     ui.set_layer(LAYER_OVERLAY);
     crate::downloads::draw(ui, shell, w, h, actions);
     crate::shield::draw(ui, shell, w, actions);
+    crate::updates::draw(ui, shell, w, h, actions);
     crate::select_popup::draw(ui, shell, w, h, actions);
     crate::page_menu::draw(ui, shell, w, h, actions);
     palette(ui, shell, w, h, actions);

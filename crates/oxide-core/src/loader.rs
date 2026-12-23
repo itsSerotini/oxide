@@ -300,6 +300,13 @@ impl Loader {
         self.storage.clear_all();
     }
 
+    /// Looks for new versions of Oxide from now on, if this one does that.
+    pub fn start_updates(&self) -> crate::updates::Updates {
+        let updates = crate::updates::Updates::new();
+        updates.start(self.rt.handle(), self.net.clone(), self.wake.clone());
+        updates
+    }
+
     /// Filters what pages request from now on, with the lists in `dir`, which are kept up
     /// to date there.
     pub fn start_filters(&mut self, dir: std::path::PathBuf) -> oxide_net::filter::Filters {

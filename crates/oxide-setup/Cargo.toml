@@ -1,0 +1,34 @@
+[package]
+name = "oxide-setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Installs, updates and removes Oxide on Windows, for one user."
+
+build = "build.rs"
+
+[[bin]]
+name = "oxide-setup"
+path = "src/main.rs"
+
+[[bin]]
+name = "oxide-pack"
+path = "src/bin/oxide-pack.rs"
+
+[dependencies]
+anyhow.workspace = true
+aws-lc-rs.workspace = true
+flate2.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[lints]
+workspace = true

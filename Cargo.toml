@@ -13,6 +13,7 @@ members = [
     "crates/oxide-media",
     "crates/oxide-bench",
     "crates/oxide-wpt",
+    "crates/oxide-setup",
 ]
 default-members = ["crates/oxide"]
 
@@ -39,6 +40,7 @@ dbg_macro = "warn"
 # --- internal crates ---
 oxide-core = { path = "crates/oxide-core" }
 oxide-media = { path = "crates/oxide-media" }
+oxide-setup = { path = "crates/oxide-setup" }
 oxide-net = { path = "crates/oxide-net" }
 oxide-html = { path = "crates/oxide-html" }
 oxide-css = { path = "crates/oxide-css" }
@@ -60,6 +62,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 # Global allocator (Phase 10): the Windows heap took ~25-30% of YouTube's page thread.
 mimalloc = { version = "0.1.52", default-features = false }
 anyhow = "1.0"
+serde_json = "1"
 thiserror = "2.0"
 
 # --- memory & data structures (hot paths) ---

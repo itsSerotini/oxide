@@ -2595,6 +2595,7 @@ dependencies = [
 name = "oxide-core"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "flate2",
  "futures-util",
@@ -2605,6 +2606,7 @@ dependencies = [
  "oxide-layout",
  "oxide-media",
  "oxide-net",
+ "oxide-setup",
  "parking_lot",
  "percent-encoding",
  "postcard",
@@ -2718,6 +2720,20 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots",
+]
+
+[[package]]
+name = "oxide-setup"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "flate2",
+ "postcard",
+ "serde",
+ "serde_json",
+ "windows",
+ "winresource",
 ]
 
 [[package]]

@@ -90,6 +90,8 @@ struct WindowState {
     page_menu_at: Option<(TabId, Instant, Point)>,
     /// Which of the user's clicks led to a file already.
     clicks: crate::downloads::Clicks,
+    /// What was last known of a new version.
+    version: Option<oxide_core::updates::State>,
     /// The change of the downloads list that was saved last.
     downloads_saved: u64,
     /// The tab whose element is shown fullscreen (the window is in zen mode for it).
@@ -183,6 +185,7 @@ impl App {
             filters.set_off_sites(p.setting("blocker.off-sites").unwrap_or_default().lines().map(str::to_string));
             shell.shield.filters = Some(filters);
         }
+        shell.update.updates = Some(loader.start_updates());
         loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
         // Page layout runs on its own thread; it wakes the event loop when one is ready.
         let layout_proxy = std::sync::Mutex::new(self.proxy.clone());
@@ -209,6 +212,7 @@ impl App {
             page_focus: None,
             copy_request: None,
             page_input_at: None,
+            version: None,
             page_menu_at: None,
             clicks: Default::default(),
             downloads_saved: 0,
@@ -249,6 +253,10 @@ impl ApplicationHandler<Wake> for App {
         }
         // News of its lists comes this way.
         changed |= w.shell.shield.open;
+        // So does that of a new version.
+        let version = w.shell.update.updates.as_ref().map(oxide_core::updates::Updates::state);
+        changed |= version != w.version;
+        w.version = version;
         for ev in w.loader.drain() {
             use oxide_core::loader::LoadEvent;
             use oxide_core::page::PageError;
@@ -724,6 +732,28 @@ impl WindowState {
         self.window.request_redraw();
     }
 
+    fn update_action(&mut self, a: crate::updates::UpdateAction, event_loop: &ActiveEventLoop) {
+        let Some(updates) = self.shell.update.updates.clone() else { return };
+        let bar = &mut self.shell.update;
+        (bar.asked, bar.problem) = (false, None);
+        if a == crate::updates::UpdateAction::Later {
+            bar.later = Some(updates.state());
+            return;
+        }
+        if self.loader.downloads().active() > 0 {
+            bar.problem = Some("Files are still downloading.".into());
+            self.shell.downloads.open = true;
+            return;
+        }
+        match updates.install() {
+            Ok(()) => self.close(event_loop, true),
+            Err(e) => {
+                tracing::warn!(error = %e, "the new version can't be started");
+                bar.problem = Some(e);
+            }
+        }
+    }
+
     fn shield_action(&mut self, a: crate::shield::ShieldAction, event_loop: &ActiveEventLoop) {
         use crate::shield::ShieldAction as S;
         let Some(filters) = self.shell.shield.filters.clone() else { return };
@@ -979,6 +1009,7 @@ impl WindowState {
             }
             Action::Download(a) => return self.download_action(a, event_loop),
             Action::Shield(a) => return self.shield_action(a, event_loop),
+            Action::Update(a) => return self.update_action(a, event_loop),
             Action::PageMenu { tab, act } => return self.menu_action(tab, act),
             Action::ClearData(choice) => {
                 self.clear_browsing_data(choice);

@@ -1,0 +1,342 @@
+//! New versions of Oxide itself: looking for one, getting it, and starting it.
+//!
+//! - **What runs is what Oxide's makers signed.** A note, signed with a key whose public
+//!   half is in this program, names the new version's package by its hash
+//!   ([`oxide_setup::release`]). The package is checked against it as it arrives, and
+//!   again right before it is started, while nobody can change it.
+//! - **Only newer versions**: an old note served again changes nothing.
+//! - **The user decides when.** It is got in the background and waits until they say so.
+//!
+//! The key and the note's address are given when Oxide is built (`OXIDE_UPDATE_KEY`,
+//! `OXIDE_UPDATE_URL`). Without them, or if it wasn't installed, it never asks anyone.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use aws_lc_rs::digest;
+use oxide_net::{Destination, NetClient, Request};
+use oxide_setup::release::{MAX_NOTE, Release, Version, this_version, unhex};
+use oxide_setup::{SETUP, UPDATES, is_update};
+use parking_lot::Mutex;
+use url::Url;
+
+/// Of this Oxide.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// After the start, between two looks, and after one that failed.
+const FIRST: Duration = Duration::from_secs(30);
+const OFTEN: Duration = Duration::from_secs(12 * 3600);
+const RETRY: Duration = Duration::from_secs(3600);
+/// How long getting the note may take, and the start of the package.
+const WAIT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum State {
+    /// It doesn't look for new versions, and why.
+    Off(&'static str),
+    #[default]
+    Idle,
+    Looking,
+    /// There is none newer.
+    Current,
+    Getting(Version),
+    /// It is there, and can be started.
+    Ready(Version),
+    Failed(String),
+}
+
+#[derive(Clone)]
+pub struct Updates(Arc<Shared>);
+
+struct Shared {
+    config: Option<Config>,
+    state: Mutex<State>,
+    ready: Mutex<Option<(PathBuf, Release)>>,
+    now: tokio::sync::Notify,
+}
+
+/// Where new versions are announced, by whom, and where Oxide is.
+pub struct Config {
+    pub key: Vec<u8>,
+    pub url: Url,
+    /// Oxide's folder.
+    pub dir: PathBuf,
+}
+
+impl Config {
+    fn built_in() -> Result<Self, &'static str> {
+        let (Some(key), Some(url)) = (option_env!("OXIDE_UPDATE_KEY"), option_env!("OXIDE_UPDATE_URL")) else {
+            return Err("This build of Oxide doesn't look for new versions.");
+        };
+        let key = unhex(key).filter(|k| k.len() == 32).ok_or("This build of Oxide has no valid key for new versions.")?;
+        let url =
+            Url::parse(url).ok().filter(|u| u.scheme() == "https").ok_or("This build of Oxide has no valid address for new versions.")?;
+        let dir = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf()));
+        let dir = dir.filter(|d| d.join(SETUP).exists()).ok_or("Only an installed Oxide looks for new versions.")?;
+        Ok(Self { key, url, dir })
+    }
+}
+
+impl Updates {
+    pub fn new() -> Self {
+        match Config::built_in() {
+            Ok(c) => Self::with(Some(c), State::Idle),
+            Err(why) => Self::with(None, State::Off(why)),
+        }
+    }
+
+    fn with(config: Option<Config>, state: State) -> Self {
+        Self(Arc::new(Shared { config, state: Mutex::new(state), ready: Mutex::default(), now: tokio::sync::Notify::new() }))
+    }
+
+    pub fn state(&self) -> State {
+        self.0.state.lock().clone()
+    }
+
+    /// Looks now.
+    pub fn look(&self) {
+        self.0.now.notify_one();
+    }
+
+    /// Looks for new versions from now on. `changed` is called when [`Updates::state`] is new.
+    pub fn start(&self, rt: &tokio::runtime::Handle, net: NetClient, changed: Arc<dyn Fn() + Send + Sync>) {
+        if self.0.config.is_none() {
+            return;
+        }
+        let me = self.clone();
+        rt.spawn(async move {
+            let mut wait = FIRST;
+            loop {
+                tokio::select! {
+                    () = me.0.now.notified() => {}
+                    () = tokio::time::sleep(wait) => {}
+                }
+                let set = |s: State| {
+                    *me.0.state.lock() = s;
+                    changed();
+                };
+                set(State::Looking);
+                wait = match me.once(&net, &set).await {
+                    Ok(Some(v)) => {
+                        set(State::Ready(v));
+                        OFTEN
+                    }
+                    Ok(None) => {
+                        set(State::Current);
+                        OFTEN
+                    }
+                    Err(why) => {
+                        tracing::warn!(why, "no news of a new version");
+                        set(State::Failed(why));
+                        RETRY
+                    }
+                };
+            }
+        });
+    }
+
+    /// Gets the newest version, if it is newer than this one.
+    async fn once(&self, net: &NetClient, set: &(dyn Fn(State) + Send + Sync)) -> Result<Option<Version>, String> {
+        let Some(c) = &self.0.config else { return Ok(None) };
+        let ask = |url: Url, destination| Request {
+            credentials: false,
+            headers: vec![("cache-control".into(), "no-cache".into())],
+            destination,
+            ..Request::document(url)
+        };
+        let r = net.with_timeout(WAIT).fetch(ask(c.url.clone(), Destination::Fetch), &|_, _| {}).await.map_err(|e| e.to_string())?;
+        if !r.status.is_success() || r.body.len() > MAX_NOTE {
+            return Err(format!("the server answered with {}", r.status.as_u16()));
+        }
+        let release = Release::read(&r.body, &c.key).map_err(|e| e.to_string())?;
+        let dir = c.dir.join(UPDATES);
+        let to = dir.join(format!("oxide-{}.exe", release.version));
+        let newer = release.version > this_version();
+        // Those of versions that are installed by now, or that were never used.
+        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if (!newer || f.path() != to) && f.file_name().to_str().is_some_and(is_update) {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+        if !newer {
+            *self.0.ready.lock() = None;
+            return Ok(None);
+        }
+        let (at, want) = (to.clone(), release.clone());
+        let there = tokio::task::spawn_blocking(move || open_checked(&at, &want).is_ok()).await.unwrap_or(false);
+        if !there {
+            set(State::Getting(release.version));
+            let url = Url::parse(&release.url).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            // Another window may be at it as well.
+            let part = dir.join(format!("oxide-{}.{}.part", release.version, std::process::id()));
+            let got = get(&net.with_timeout(WAIT), ask(url, Destination::Download), &release, &part).await;
+            let got = got.and_then(|()| std::fs::rename(&part, &to).map_err(|e| e.to_string()));
+            if let Err(e) = got {
+                let _ = std::fs::remove_file(&part);
+                return Err(e);
+            }
+        }
+        *self.0.ready.lock() = Some((to, release.clone()));
+        Ok(Some(release.version))
+    }
+
+    /// Starts the new version's package, which waits for this program to end.
+    #[cfg(windows)]
+    pub fn install(&self) -> Result<(), String> {
+        let (Some((package, release)), Some(c)) = (self.0.ready.lock().clone(), &self.0.config) else {
+            return Err("there is no new version".into());
+        };
+        // Held open, so that it can't be changed between the check and the start.
+        let held = open_checked(&package, &release)?;
+        let place = oxide_setup::install::Place::of(&c.dir).map_err(|e| e.to_string())?;
+        let mut run = std::process::Command::new(&package);
+        run.args(["--update", "--wait", &std::process::id().to_string()]);
+        if let Some(root) = place.root() {
+            run.arg("--root").arg(root);
+        }
+        // Not Oxide's folder: it would be in use.
+        run.current_dir(std::env::temp_dir()).spawn().map_err(|e| e.to_string())?;
+        drop(held);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn install(&self) -> Result<(), String> {
+        Err("Oxide has no setup program for this system".into())
+    }
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Saves a package, and checks that it is the one of the note.
+async fn get(net: &NetClient, req: Request, release: &Release, to: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let mut d = net.download(req).await.map_err(|e| e.to_string())?;
+    if !d.head.status.is_success() {
+        return Err(format!("the server answered with {}", d.head.status.as_u16()));
+    }
+    let mut f = std::fs::File::create(to).map_err(|e| e.to_string())?;
+    let (mut hash, mut got) = (digest::Context::new(&digest::SHA256), 0);
+    while let Some(b) = d.chunk().await.map_err(|e| e.to_string())? {
+        got += b.len() as u64;
+        if got > release.size {
+            break;
+        }
+        hash.update(&b);
+        f.write_all(&b).map_err(|e| e.to_string())?;
+    }
+    if got != release.size || hash.finish().as_ref() != release.sha256 {
+        return Err("the new version isn't what its makers signed".into());
+    }
+    f.sync_all().map_err(|e| e.to_string())
+}
+
+/// Opens a package so that nobody can change it, and checks it.
+fn open_checked(p: &Path, release: &Release) -> Result<std::fs::File, String> {
+    use std::io::Read;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        // FILE_SHARE_READ: it can be read and started, but not written, moved or deleted.
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 1);
+    }
+    let mut f = o.open(p).map_err(|e| e.to_string())?;
+    let (mut hash, mut got, mut buf) = (digest::Context::new(&digest::SHA256), 0, vec![0; 256 << 10]);
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        got += n as u64;
+        hash.update(&buf[..n]);
+    }
+    if got != release.size || hash.finish().as_ref() != release.sha256 {
+        return Err("the new version isn't what its makers signed".into());
+    }
+    Ok(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use oxide_net::HttpsMode;
+    use oxide_setup::release::hex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// Serves `note` at `/note` and `package` elsewhere.
+    async fn serve(note: Arc<Mutex<Vec<u8>>>, package: Vec<u8>) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut b = [0; 4096];
+                let n = c.read(&mut b).await.unwrap_or(0);
+                let body = if b[..n].starts_with(b"GET /note") { note.lock().clone() } else { package.clone() };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nCache-Control: max-age=9999\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(head.as_bytes()).await;
+                let _ = c.write_all(&body).await;
+            }
+        });
+        at
+    }
+
+    #[tokio::test]
+    async fn only_what_is_signed_and_newer_is_got() {
+        let key = Ed25519KeyPair::generate().unwrap();
+        let dir = std::env::temp_dir().join(format!("oxide-updates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let package = b"a package".to_vec();
+        let sha256: [u8; 32] = digest::digest(&digest::SHA256, &package).as_ref().try_into().unwrap();
+        let note = Arc::new(Mutex::new(Vec::new()));
+        let at = serve(note.clone(), package.clone()).await;
+        let good = Release { version: Version(99, 0, 0), size: 9, sha256, url: format!("{at}/p") };
+        let sign = |r: &Release| format!("{}signature {}\n", r.text(), hex(key.sign(r.text().as_bytes()).as_ref())).into_bytes();
+        let url = Url::parse(&format!("{at}/note")).unwrap();
+        let config = Config { key: key.public_key().as_ref().to_vec(), url, dir: dir.clone() };
+        let up = Updates::with(Some(config), State::Idle);
+        let net = NetClient::new(HttpsMode::Permissive);
+        let look = async |n: Vec<u8>| {
+            *note.lock() = n;
+            up.once(&net, &|_| {}).await
+        };
+        let files = || std::fs::read_dir(dir.join(UPDATES)).map_or(0, Iterator::count);
+
+        assert!(look(good.text().into_bytes()).await.is_err(), "not signed");
+        assert_eq!(look(sign(&Release { version: this_version(), ..good.clone() })).await, Ok(None));
+        assert_eq!(look(sign(&Release { version: Version(0, 0, 1), ..good.clone() })).await, Ok(None));
+        for bad in [Release { sha256: [1; 32], ..good.clone() }, Release { size: 8, ..good.clone() }, Release { size: 10, ..good.clone() }]
+        {
+            assert!(look(sign(&bad)).await.is_err());
+            assert!(up.0.ready.lock().is_none() && files() == 0, "nothing stays of it");
+        }
+        assert_eq!(look(sign(&good)).await, Ok(Some(good.version)), "and the note isn't taken from the cache");
+        let (path, _) = up.0.ready.lock().clone().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), package);
+
+        // Changed after it was got: it isn't started, and got anew.
+        std::fs::write(&path, b"A package").unwrap();
+        assert!(up.install().is_err());
+        assert_eq!(look(sign(&good)).await, Ok(Some(good.version)));
+        {
+            let held = open_checked(&path, &good).unwrap();
+            assert!(cfg!(not(windows)) || std::fs::write(&path, b"A package").is_err(), "nobody can change it now");
+            drop(held);
+        }
+        // Once it is installed, or withdrawn, it goes.
+        assert_eq!(look(sign(&Release { version: this_version(), ..good })).await, Ok(None));
+        assert_eq!(files(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
