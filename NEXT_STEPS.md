@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-23):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Next: Phase 14, then 15 to 17 (see "Phases 14–17").** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-23):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Phase 14 (using websites) is done on branch `claude/phase14-c43072`. Next: Phase 15 (stronger security), then 16 and 17 (see "Phases 14–17").** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -119,7 +119,7 @@ All done on branch `phase7` (one commit per item; HANDOFF §6d describes each an
 
 **Follow-ups found in Phase 7** (details in HANDOFF §6d):
 - canvas `drawImage` of `<img>`/`<video>` (decoded images are in the browser; send them to the renderer on demand), canvas shadows, patterns, text shaping and font fallback;
-- iframe content composited in paint order (today it paints above whatever overlaps the iframe), `target=_top`/`_blank` links in frames, srcdoc frames with their parent's origin;
+- ✅ iframe content composited in paint order, srcdoc frames with their parent's origin (Phase 14); `target=_top`/`_blank` links in frames;
 - non-blocking dynamic `import()` (today it blocks the page while the module loads);
 - `adoptedStyleSheets`, `:defined`, `slotchange`, customized built-ins, shadow trees in DevTools;
 - double/triple-click selection, `window.getSelection()`, `<select multiple>`, textarea Up/Down by visual lines;
@@ -405,6 +405,83 @@ In this order. Numbers in brackets are the gaps listed above.
 | 14-3 | Web Platform Tests runner for a chosen subset: `css/`, `html/syntax`, `dom/` | One command runs it headless; the known results are recorded, and CI fails when a test that passed stops passing |
 | 14-4 | A hands-on check of about 10 sites, without signing in: search, open menus, scroll, fill in forms | A table with what works on each before and after; the most common failures are fixed |
 
+**Done** on branch `claude/phase14-c43072` (2026-12-23). HANDOFF §6k has the design, the causes and the checks.
+
+- **14-1:** `elementFromPoint`, `elementsFromPoint`, `scrollWidth`/`scrollHeight`, `scrollTop`, `scrollIntoView` and `offsetParent` answer from the same boxes that are painted.
+- **14-2:** documents of one origin share a renderer and reach each other's `window` and `document`. Other origins, and sandboxed frames, are in another process, so there is nothing to reach.
+- **14-3:** `cargo run --release -p oxide-wpt` runs the web platform tests; CI fails when something that passed stops passing.
+- **14-4:** the table below.
+
+**14-4, by hand in the release app** (an off-screen window, driven by real mouse and key messages; nobody signed in, nothing was submitted except httpbin's test form):
+
+| Site | Before | After |
+|---|---|---|
+| YouTube, results | The page's text showed through the search suggestions | Clean; typing a search, opening a video's page and Back work |
+| Wikipedia | Half-drawn icons; the search button did nothing; `#Section` addresses stayed at the top | Icons whole; live suggestions and Enter work; sections are scrolled to |
+| GitHub, a repository | "About" lay over the files; the Products and Code menus didn't open | Laid out right; both menus open |
+| BBC News | The menu button did nothing; the news was missing at first sight | The menu opens; the news shows |
+| g1.globo, The Guardian | The page showed through menus and the cookie banner | Clean |
+| Reddit | No highlights, Join button or sort row; scrolling ended in "error loading the next page" | They show; scrolling keeps loading (3 → 27 posts) |
+| MDN | Search box over the page, black blocks | Laid out right; the search dialog opens with live results. The header's search button is still drawn wrong |
+| Next.js docs | The article was missing; the search dialog was half outside the window | Both right; Enter opens a result |
+| react.dev | The page showed through the search dialog | Clean |
+| IMDb | The page showed through popups and the search list | Clean; a search leads to its results |
+| Twitch | No category pictures; the home page couldn't be scrolled | Pictures show; it scrolls and loads more |
+| httpbin's form | Text, choices and submitting worked; the time field took no typing | All of it works |
+| Hacker News | Fine | Fine |
+
+Sites that answer Oxide with a bot check or an error: DuckDuckGo's results, Stack Overflow, Amazon, npm (at times), w3schools, GitHub's sign-up page. Not worked around.
+
+**Web platform tests.** The commit is pinned in `crates/oxide-wpt/subset.txt`, which also names the folders. They were chosen for what broke sites in Phases 12 and 13: the cascade, variables, selectors, flexbox, positioning, the CSS object model and geometry, DOM events, nodes and ranges, and the HTML parser.
+
+| Folder | Subtests that pass |
+|---|---|
+| `css/css-cascade` | 588 of 1,081 |
+| `css/css-flexbox` | 1,542 of 4,813 |
+| `css/css-position` | 598 of 1,611 |
+| `css/css-variables` | 303 of 593 |
+| `css/cssom` | 2,394 of 3,909 |
+| `css/cssom-view` | 759 of 1,810 |
+| `css/selectors` | 4,436 of 5,796 |
+| `dom` (abort, collections, events, lists, nodes, ranges, traversal) | 6,804 of 16,557 |
+| `html/syntax` | 5,831 of 6,552 |
+| **All** | **23,255 of 42,722 (54%)**, in 2,189 pages |
+
+`html/syntax` stood at 2,187 before the new parser. `dom/ranges` (149 of 5,796) weighs most among the failures.
+
+**Regressions.** YouTube's results page, 6 loads of each build in turn (medians):
+
+| | Phase 13 | Phase 14 |
+|---|---|---|
+| First result shown | 1.79 s | 1.79 s |
+| All 20 results shown | 2.54 s | 2.61 s |
+| Page thread CPU | 1.78 s | 2.03 s |
+| Renderer CPU, all threads | 2.63 s | 3.57 s |
+| Renderer's peak memory | 341 MB | 346 MB |
+
+It takes as long, but costs more CPU: scripts that measure right after a change now get a real layout (14-A). The watch page plays, pauses and resumes; the 52 s MP4 trailer plays to its end. Both ran with the sound output at zero, so sound itself wasn't listened to again. In the Phase 12 survey no site lost content.
+
+Closed: 12-2, 13-3, and the runner.
+
+**Open, in the order worth doing:**
+
+| # | Gap | Notes |
+|---|---|---|
+| 14-A | Forced layouts lay out the whole page | +14% page thread CPU and +36% renderer CPU on YouTube. Phase 17-1 makes them cheap |
+| 14-B | "Mute tab" only changes its icon | Nothing reads `Tab::muted`, so the tab still sounds. Older than this phase; small |
+| 14-C | The popover API (`popover`, `popovertarget`) and `command`/`commandfor` | More and more menus use them. `inert` is only reflected |
+| 14-D | Ranges (`dom/ranges`) and the selection built on them | Editors use them |
+| 14-E | History: a frame's navigations aren't steps of the tab's history; `history.length` counts only the document's own entries; state is lost on reload | Also `window.open` returns `null`, and `target` naming a frame is ignored |
+| 14-F | `rotate` and skewed transforms aren't drawn; `scroll-behavior: smooth` jumps; pages scroll only vertically by script | |
+| 14-G | Grid: named lines, and items that span columns don't widen them. Flex rows' `min-content` ignores items that can't shrink. `min-width: min-content` behaves as `auto` | |
+| 14-H | Right-to-left text and vertical writing: logical properties assume left to right | |
+| 14-I | Selectors `:valid`, `:invalid`, `:target`, `:indeterminate`, `:nth-child(… of S)`, namespaces; `@scope`, `@counter-style` and `counter()` in `content`; conditions and layers on `@import` | |
+| 14-J | Date and time fields have no picker and take only the ISO form | The form is shown as a hint |
+| 14-K | DOM: XML documents, processing instructions, `moveBefore`, attribute namespaces, `document.characterSet` (always UTF-8), `caches`; node lists have extra array methods | |
+| 14-L | Frames: `blob:` pages; stylesheets linked inside shadow trees aren't loaded; at most 6 open modal dialogs | |
+| 14-M | Computed values: insets aren't resolved to pixels, values aren't always written in the standard's form | Most of what fails in `css/cssom` |
+| 13-1, 13-2, 13-4, 13-5, 12-5 to 12-7 | As above | Unchanged |
+
 ### Phase 15 — Stronger security
 
 | # | Task | Done when |
@@ -447,7 +524,7 @@ Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low m
 These are in `original-prompt.md` and not built yet:
 - **Network:** HTTP/3 (`quinn`/`h3`), the content blocker (`adblock`), DNS prefetch.
 - **Browser features:** downloads, picture-in-picture, tab hover previews, IndexedDB.
-- **Testing:** a **WPT subset runner**, starting with `css/`, `html/syntax` and `dom/` tests that the headless `--dump --js` path can already run.
+- **Testing:** ✅ (Phase 14) a **WPT subset runner**, starting with `css/`, `html/syntax` and `dom/` tests that the headless `--dump --js` path can already run.
 - **Platforms:** macOS and Linux builds and packaging (`.icns`, `.desktop`), and an installer.
 
 ---

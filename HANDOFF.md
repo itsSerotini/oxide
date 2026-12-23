@@ -1,8 +1,8 @@
-# Oxide — Handoff after Phase 13
+# Oxide — Handoff after Phase 14
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
@@ -13,9 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **396 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **506 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 35 (+1 ignored) · html 30 · css 49 · layout 48 · gfx 3 · media 27 · core 38 + 20 (page thread) · ui 25 · js 108 · bench 4 · oxide (bin) 9 (renderer processes) |
+| Tests per crate | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: 23,255 of 42,722 subtests pass (§6k); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -37,7 +38,7 @@ cargo run -- news.ycombinator.com example.com     # open URLs in tabs at startup
 cargo run -- --dump <url> [--width N] [--lines N] # headless fetch → parse → style → layout; prints timings + styled DOM
 cargo run -- --dump <url> --js                    # same, through the real loader + script thread, after scripts settle
 cargo run -- --dump <url> --click <selector>      # also click an element via page JS; prints navigations and hit-test result
-cargo run -- --dump <url> --js --eval <js> --net    # evaluate in the settled page; list its requests (also --wait, --settle, --timeout, --height, --resize WxH, --profile DIR, --no-follow; §6e–§6f, §6j)
+cargo run -- --dump <url> --js --eval <js> --net    # evaluate in the settled page; list its requests (also --type TEXT, --wait, --settle, --timeout, --height, --resize WxH, --profile DIR, --no-follow; §6e–§6f, §6j)
 OXIDE_TRACE_DOM=1 …                               # log destructive DOM operations from scripts (remove/move/innerHTML/textContent)
 OXIDE_SINGLE_PROCESS=1 OXIDE_SAMPLE=prof.txt …     # sample the page thread (release build; §6g) and write its hottest functions to prof.txt
 OXIDE_CAPTURE=shot.png …                          # off-screen window; writes its next frame when shot.png.want exists (§6j)
@@ -274,7 +275,7 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 
 **Character references** (`entities.rs`): about 250 named references (sorted for binary search; **not the full 2,231**), numeric references with the Windows-1252 C1 remap, and legacy semicolon-less forms (`&amp`, `&copy`, …).
 
-**Tree builder** (`tree_builder.rs`):
+**Tree builder** (`tree_builder.rs`): *rewritten in Phase 14 after the standard's insertion modes, so the list below is history; it has the adoption agency, formatting reconstruction, foster parenting, foreign content, `template` contents and quirks detection (§6k).*
 - Implied `html`/`head`/`body`; head elements after `</head>` reopen the head.
 - Void elements.
 - Auto-close of `p` (button scope), `li` (list-item scope), `dd`/`dt`, `option`/`optgroup`, headings, nested `a` and `button`.
@@ -556,7 +557,7 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
 - **JS:** *fixed in Phase 4* (§6; V8 since Phase 11, §6h).
 - **Interactivity:** pointer, keyboard, focus, `:hover`/`:focus`/`:active` and form editing *were added in Phase 4*. Still missing: text selection, find-in-page, fragment (`#anchor`) scrolling, `target=_blank` handling, middle-click to open a tab.
 - **DOM:** *mutable since Phase 4* (`mutate.rs`). `NodeId`s stay append-only (detached nodes remain in the arena), and each published `Page` snapshot is immutable inside an `Arc`.
-- **HTML parser gaps:** adoption agency/formatting reconstruction, foster parenting, `<template>` contents, foreign-content rules, the full entity table, quirks/limited-quirks detection (only "has a doctype").
+- **HTML parser gaps** *(closed in Phase 14, §6k)*: adoption agency/formatting reconstruction, foster parenting, `<template>` contents, foreign-content rules, the full entity table, quirks/limited-quirks detection (only "has a doctype").
 - **CSS gaps:**
   - Missing features: Grid layout (falls back to flex), transforms, transitions/animations, gradients, box-shadow, text-shadow, filters, `@font-face` (no web fonts), multiple background layers.
   - Missing properties: `background-origin`/`clip`/`attachment`, `object-fit`, `aspect-ratio`, `columns`, `writing-mode`/`direction` (no RTL).
@@ -838,7 +839,7 @@ Done on branch `phase7` in NEXT_STEPS Milestone 3 order, one commit per item (th
   - The broker fetches modules in CORS mode and refuses non-JavaScript MIME types (`script.rs::fetch_module`).
   - Dynamically inserted inline scripts (classic and module) now run at the next checkpoint; inline scripts parsed by `innerHTML`/`DOMParser` never run.
 - **7.2 Iframes** (`oxide-core/src/frames.rs`).
-  - Each `<iframe>` is a **frame**: a page loaded and run like a tab's, with its own renderer (so cross-origin frames are process-isolated), under an id from a range tabs never use (`FRAME_ID_BASE`, `is_frame`). The loader, layout cache, scroll maps and input routing treat frame ids like tab ids; only `FrameTree` knows where frames sit.
+  - *Since Phase 14 (§6k), frames of the same origin share a renderer and `srcdoc` has its parent's origin.* Each `<iframe>` is a **frame**: a page loaded and run like a tab's, with its own renderer (so cross-origin frames are process-isolated), under an id from a range tabs never use (`FRAME_ID_BASE`, `is_frame`). The loader, layout cache, scroll maps and input routing treat frame ids like tab ids; only `FrameTree` knows where frames sit.
   - `FrameTree::sync(parent, parent_nav, page)` runs when a tab or frame page arrives or changes: new iframes load, changed `src` navigates, removed ones close with their descendants. Limits: depth 4, 16 frames per document. `srcdoc` loads as a `data:` URL (opaque origin).
   - Frames are partitioned by the tab's site: `Page::top` (and `Loader::start_frame`) carry the top-level URL for requests and cookies (`NetClient::document_cookie_in`); CORS still uses the frame's own origin (`js_fetch(page, top)`).
   - `postMessage`: the renderer names only a target (`MessageTarget::{Parent, Top, Child(node)}`) and a target origin. `FrameTree::route_message` checks the origin against the receiver's real page and gives the receiver the sender's real origin. `parent`/`top`/`contentWindow` are `RemoteWindow`s; `contentDocument` is `null`. The iframe element gets `load` (`HostMsg::FrameLoaded`).
@@ -865,7 +866,7 @@ Done on branch `phase7` in NEXT_STEPS Milestone 3 order, one commit per item (th
 
 **Phase 7 limits** (also in NEXT_STEPS "Follow-ups found in Phase 7"):
 - `import()` of an unloaded module blocks the page while it loads.
-- Iframe content paints above anything overlapping the iframe in its parent; `target=_top`/`_blank` links in frames load in the frame; srcdoc frames have an opaque origin.
+- `target=_top`/`_blank` links in frames load in the frame. (Iframes in paint order and srcdoc origins: fixed in Phase 14.)
 - No `adoptedStyleSheets`, `:defined`, `slotchange`, customized built-ins, or shadow trees in DevTools.
 - No double/triple-click selection or `window.getSelection()`; no `<select multiple>`; textarea Up/Down follow the text's lines, not the wrapped ones.
 - Canvas can't draw `<img>`/`<video>`; no shadows, patterns, conic gradients, `isPointInPath`, text shaping or font fallback; large animated canvases send every changed frame over IPC.
@@ -1241,6 +1242,46 @@ Cookies, storage partitions, CORS, `postMessage` origins and process sharing all
 
 **Limits.** In A → B → A, the inner A can't reach the outer one (it runs apart). No `document.domain`, named windows (`frames.name`, `target=name`) or `window.open`. Setting a remote window's `location` isn't possible. At most 64 frame documents in a renderer. Properties set on the initial blank window are lost when a same-origin document replaces it. A moved node takes the prototypes of its new document, where Chrome keeps the old.
 
+### Web platform tests (`crates/oxide-wpt`)
+
+- `cargo run --release -p oxide-wpt [-- --update | -v | --jobs N | --dir CHECKOUT | FILTER…]`. `subset.txt` pins the commit and names the folders; git fetches them into `target/wpt`. Nothing of theirs is in this repository.
+- Each page runs headless in a tab with a sandboxed renderer, as in the app. Only `testharness.js` pages run: comparing pictures would need a GPU, and pages needing simulated input are left out.
+- `expectations.txt` lists, for each page, how it ends, its number of subtests and **the ones that fail** (`-`: none). A plain run (1.5–2.5 min) skips pages that passed nothing or time out, repeats a page that got worse, and fails if it still is. `--update` runs everything twice and takes about 7 min.
+- `dom/events/EventTarget-dispatchEvent.html` sometimes times out; it is recorded as it normally ends. Look at the diff after `--update` for such pages.
+- CI runs it on Windows with `--jobs 4`, with `target/wpt` cached.
+- A gain can be a loss: six pages lost passes this phase that had been accidents.
+
+### What stopped people from using sites, and what changed
+
+- **Hit testing and painting disagreed.** Both now use one paint order. A box covers the text under it, frames are part of the stacking order, and `<dialog>` and its backdrop are above everything.
+- **The parser** follows the standard's insertion modes. `<template>` contents are inert: `descendants` skips them, `descendants_and_contents` doesn't. Declarative shadow roots work when a document is parsed.
+- **Session history.** Entries of one document (`pushState`, `#fragment`) belong to it; Back and Forward go there first (`popstate`, `hashchange`, scroll positions). At most 100. `load` waits for the first layout, so scripts measure real sizes.
+- **Node lists** are real `NodeList`s and `HTMLCollection`s, not arrays; the live ones are live. The prelude must not call array methods on them that only arrays have (use `[...list]`).
+- **Missing APIs that took a whole feature down:** `TextDecoderStream`, `XMLSerializer` and `PerformanceNavigationTiming` (Reddit's endless list), `form.action`, `assignedNodes({flatten})`.
+- **Media handler properties:** `onended`, `ontimeupdate` and the others didn't exist on elements, so handlers set that way never ran.
+- **Layout:** `min-content`, `max-content` and `fit-content`; `table-layout: fixed`; grid columns as wide as their content, and all grid shorthands; auto margins between offsets; `translate` and `scale`; logical properties (`margin-inline-start`…), which are renamed to the physical ones in `unprefix`, so text is assumed to run left to right.
+- **`overflow`:** beside an axis that scrolls, `visible` computes to `auto`. Without that, YouTube's results were sometimes 72 px too wide.
+- **Looking up an undefined global** used to search the document for an element of that name each time. `State::names_seen` rules out names no element ever had.
+
+### Forced layouts, again (`measure.rs`)
+
+Changing the rules of a stylesheet now counts as a change. Rules that scripts add are collected and handed over later (`cssom.flush`), so the prelude flushes them before every native that measures. **A new measuring native must be added to that list** (after `__oxide_cssom` in `prelude.js`). Twitch adds a tag's rules and measures it at once; it got the width of an unstyled block and then decided that no tag fits.
+
+The cost: +14% page thread CPU on YouTube, no visible delay. Forced layouts keep their time limits; once those are used up, a page gets the last layout's answer.
+
+### Checked in the release app
+
+NEXT_STEPS has the table of sites and the numbers. The window was off-screen (`OXIDE_CAPTURE`) and got its input as posted messages. For video, a throwaway build with the output volume set to 0 was used, because the app's "Mute tab" doesn't mute (14-B).
+
+Typing fast into IMDb's search box dropped letters in the app, in the old build too, but not with `--dump --type`. The likely cause is the way the test posted keys while the window was busy; that isn't proven.
+
+### Lessons
+
+- **Compare counts from the survey with the page itself.** Twitch's text fell by two thirds because its cards got their real height and the rest loads on scrolling; its category tags were really gone. The same number showed both.
+- **Bisect with kept builds.** A copy of the app per commit showed in minutes which one lost Twitch's tags.
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -1314,12 +1355,12 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 13. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
+Updated after Phase 14. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
 
 ### 8.1 Next steps
 
-Phases 8–13 are done as far as they go (§6e–§6j). What's next, by impact:
-- **What's left of real-site compatibility:** the open gaps of Phases 12 and 13 in NEXT_STEPS, first same-origin frames. A Web Platform Tests runner would find such gaps without waiting for a site to break.
+Phases 8–14 are done as far as they go (§6e–§6k). Phase 15 (stronger security) is next. What's next, by impact:
+- **What's left of real-site compatibility:** the open gaps of Phases 12 to 14 in NEXT_STEPS. `oxide-wpt -- <folder> -v` shows such gaps without waiting for a site to break.
 - **V8 updates:** about monthly, for security (README, "Updating V8").
 - **YouTube playback stops at about 48 s again** (2026-12-22, evening), on the Phase 12 and Phase 13 builds alike; earlier that day builds played past 60 s (§6h). Its server answers 403: the attestation of §6f and §6g. Don't work around it.
 - **Progressive WebM** isn't supported ("unsupported media format").
@@ -1330,7 +1371,7 @@ Phases 8–13 are done as far as they go (§6e–§6j). What's next, by impact:
 
 **Phase 7 follow-ups (limits listed in §6d):**
 - canvas `drawImage` of `<img>`/`<video>`, shadows, patterns, text shaping and font fallback
-- iframe content composited in paint order; `target=_top`/`_blank` links in frames
+- `target=_top`/`_blank` links in frames
 - non-blocking dynamic `import()`
 - `adoptedStyleSheets`, `:defined`, `slotchange`, shadow trees in DevTools
 - double/triple-click selection, `window.getSelection()`, `<select multiple>`
@@ -1340,7 +1381,7 @@ Phases 8–13 are done as far as they go (§6e–§6j). What's next, by impact:
 **Phase 6 follow-ups (limits listed in §6c):**
 - rotation and skew transforms (rotated quads and text)
 - inset shadows and opacity groups (both need offscreen layers)
-- `element.scrollTop` for scroll containers, and horizontal scrolling
+- scrolling the page horizontally
 - per-corner radii for gradients and images
 - per-page font scoping
 - named grid lines and `dense` packing

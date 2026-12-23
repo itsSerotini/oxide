@@ -53,7 +53,7 @@ What is implemented today, by subsystem.
 - `text-align: justify`, `overflow-wrap` and `word-break`; scroll containers (`overflow: auto`) that scroll with the wheel.
 - Layout runs on its own thread; media queries and viewport units follow the window size.
 - Overflow clipping, list markers, replaced elements (images, form controls) and a flat display list with hit-testing regions.
-- Iframes laid out and painted inside their box; shadow hosts render their flat tree (slots, fallback content).
+- Iframes laid out and painted inside their box, in the page's paint order; modal dialogs on top of everything; shadow hosts render their flat tree (slots, fallback content).
 - Multi-line `<textarea>` with wrapping, scrolling to the caret, selections and IME composition.
 
 **Rendering** (`oxide-gfx`)
@@ -69,7 +69,8 @@ What is implemented today, by subsystem.
 - A time limit per script task and a memory limit per page: a runaway page fails alone.
 - ES modules (`<script type=module>`, `import`, dynamic `import()`, import maps), custom elements and Shadow DOM.
 - DOM bindings for nodes, events (capture and bubble), `classList`, `dataset`, `style`, `innerHTML`, `MutationObserver`, `fetch`/`XMLHttpRequest` with byte-exact bodies, `URL`, `FormData`, `Blob`, `TextEncoder`/`TextDecoder`, `localStorage` (persisted per origin), `WebSocket`, canvas 2D and more.
-- Iframes as separate browsing contexts with their own renderer; `postMessage` between frames goes through the browser, which checks origins.
+- Iframes: frames of the page's own origin share its renderer and can be reached by scripts; other origins and sandboxed frames run in their own process, and `postMessage` to them goes through the browser, which checks origins.
+- `document.write`, `<dialog>`, the session history (`pushState`, `popstate`, Back and Forward within a page), and typing in date and time fields.
 - Pointer, focus and keyboard events routed to the page; editable text fields with click-to-place caret, selection, copy/cut/paste and IME; a `<select>` popup; keyboard scrolling; checkboxes, radios, labels and GET/POST form submission.
 
 **Process isolation and persistence**
@@ -143,6 +144,7 @@ Headless mode loads a page without a window and prints timings and the styled DO
 cargo run -- --dump <url> [--width N] [--lines N]   # fetch, parse, style and lay out
 cargo run -- --dump <url> --js                      # also run the page's scripts until they settle
 cargo run -- --dump <url> --click <selector>        # also click an element through the page's JS
+cargo run -- --dump <url> --js --type <text>        # also type into the focused element
 ```
 
 | Environment variable | Effect |
@@ -161,7 +163,10 @@ cargo run -- --dump <url> --click <selector>        # also click an element thro
 cargo test --workspace                     # unit and integration tests
 cargo test -p oxide-net -- --ignored       # tests that need the live network
 cargo clippy --workspace --all-targets
+cargo run --release -p oxide-wpt           # web platform tests, compared with the recorded results
 ```
+
+The last one runs a pinned subset of [web-platform-tests](https://github.com/web-platform-tests/wpt), which it fetches into `target/wpt` the first time. It fails when a test that passed stops passing. `-- dom/nodes -v` runs some of them and prints why they fail; `-- --update` records new results in `crates/oxide-wpt/expectations.txt`.
 
 On Windows, a running `oxide.exe` locks the binary and makes builds of the `oxide` crate fail with "Access is denied"; close the browser first, or use `cargo test --workspace --exclude oxide`.
 
@@ -221,16 +226,17 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phase 11 — V8:** replaces the Boa engine; YouTube's results show in about a quarter of the time.
 - [x] **Phase 12 — Real sites:** styles added by scripts, the CSSOM and many smaller Web APIs; plain MP4 files play to the end, and video, sound and picture files open by themselves.
 - [x] **Phase 13 — YouTube's watch page:** its title, buttons and player controls show and work; ellipses, line clamping and grids that scroll; less memory for pages with much CSS.
+- [x] **Phase 14 — Using websites:** menus, dialogs, search boxes and lists that load more work on real sites; scripts reach frames of their own origin; web platform tests in CI.
 
-Next is **Milestone 4: performance** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)): incremental restyle, faster large stylesheets, a compositor with damage tracking, and benchmarks.
+Next is **Phase 15: stronger security**, then everyday features and smoothness (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
 
 ## Known limitations
 
 A non-exhaustive list; [`HANDOFF.md`](HANDOFF.md) documents the current state in detail.
 
 - **CSS:** no transitions, animations, rotated or skewed transforms, inset shadows or multiple background layers; Grid has no named lines or `dense` packing; `lab()`/`oklch()`/`color-mix()` are not supported.
-- **Layout:** no inline SVG; scroll containers scroll vertically only; iframe content paints above anything that overlaps the iframe in its parent.
-- **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; `offsetParent` is always the body; no `document.write`, customized built-in elements or WebGL; scripts can't reach into frames, not even their own site's; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
+- **Layout:** no inline SVG; scroll containers scroll vertically only.
+- **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements, popover API or WebGL; `window.open` returns nothing; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
 - **Input:** no double-click word selection or `window.getSelection()`; no `<select multiple>` list box; textarea Up/Down follow the text's own lines, not the wrapped ones.
 - **Network:** no HTTP/3 and no content blocking; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** see [Platform status](#prerequisites) above.
