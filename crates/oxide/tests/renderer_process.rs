@@ -189,13 +189,17 @@ fn a_page_compiling_a_big_script_is_left_alone() {
     loader.set_watchdog(fast_watchdog());
     let tab = TabId(6);
     // A bundle-sized script: parsing and compiling it takes longer than the 600 ms
-    // threshold, but the parser always ends, so the page isn't hung.
-    let mut script = String::with_capacity(20 << 20);
-    for i in 0..600_000 {
-        script.push_str(&format!("function f{i}(a){{return a+{i}}}\n"));
-    }
-    script.push_str("document.getElementById('n').textContent = f9(1);");
-    loader.start(tab, 1, data_url(&format!("<p id=n>0</p><script>{script}</script>")), MediaContext::default());
+    // threshold, but the parser always ends, so the page isn't hung. Everything else
+    // the page does counts as silence, and has to stay far below the threshold on slow
+    // machines too: the code never runs, is slow to compile for its size (5 MB), and
+    // isn't in the document, which is copied to the browser.
+    let page = r#"<p id=n>0</p><script>
+        const code = "if (window.never) {" + "[a]=b;".repeat(800000) + "} document.getElementById('n').textContent = 10;";
+        const s = document.createElement("script");
+        s.src = URL.createObjectURL(new Blob([code]));
+        document.body.append(s);
+    </script>"#;
+    loader.start(tab, 1, data_url(page), MediaContext::default());
     let (mut loaded, mut ran) = (None, None);
     let until = Instant::now() + Duration::from_secs(60);
     while Instant::now() < until && ran.is_none() {
