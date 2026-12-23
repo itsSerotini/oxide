@@ -13,7 +13,7 @@
 //!   their scripts reach each other. Every other frame has its own (sandboxed) process.
 //!   The loader decides, from the document that arrived ([`crate::loader::Loader::drain`]).
 //! - **Partitioning:** a frame's requests and cookies are partitioned by the tab's
-//!   site (`Page::top`), never by the frame's own.
+//!   site (`Page::asker`), never by the frame's own.
 //! - **Navigation:** a frame that navigates (a link, `location`) loads in place.
 //! - **Messages:** `postMessage` between frames goes through the browser
 //!   ([`FrameTree::route_message`]), which checks the target origin and tells the
@@ -66,6 +66,8 @@ pub struct Frame {
     pub parent_nav: u64,
     /// The `<iframe>` element in the parent's document.
     pub node: NodeId,
+    /// Who asks for what the document around it needs.
+    pub around: oxide_net::Asker,
     /// The tab at the top of the tree.
     pub root: TabId,
     /// What the element asks for.
@@ -94,6 +96,10 @@ pub struct FrameTree {
     frames: HashMap<TabId, Frame>,
     /// (parent, parent navigation, iframe element) → frame.
     by_element: HashMap<(TabId, u64, NodeId), TabId>,
+    /// Elements that show nothing, as there would be too many frames (their page knows).
+    refused: std::collections::HashSet<(TabId, u64, NodeId)>,
+    /// Nothing is shown in any.
+    none: bool,
     next_id: u64,
     next_nav: u64,
 }
@@ -121,6 +127,11 @@ pub fn iframe_source(doc: &Document, node: NodeId, base: &Url) -> Option<Source>
 }
 
 impl FrameTree {
+    /// For pages that are read without their frames.
+    pub fn without_frames() -> Self {
+        Self { none: true, ..Self::default() }
+    }
+
     pub fn get(&self, id: TabId) -> Option<&Frame> {
         self.frames.get(&id)
     }
@@ -159,18 +170,14 @@ impl FrameTree {
     /// navigates ones whose source changed and closes ones that are gone.
     pub fn sync(&mut self, parent: TabId, parent_nav: u64, page: &Page, loader: &mut Loader) {
         let depth = self.depth_of(parent) + 1;
-        let mut wanted: Vec<(NodeId, Source)> = Vec::new();
-        if depth <= MAX_DEPTH {
-            let doc = &page.document;
-            for n in doc.descendants(Document::ROOT) {
-                if wanted.len() >= MAX_FRAMES_PER_PAGE {
-                    break;
-                }
-                if doc.element(n).is_some_and(|e| &*e.name == "iframe")
-                    && let Some(source) = iframe_source(doc, n, &page.base)
-                {
-                    wanted.push((n, source));
-                }
+        let doc = &page.document;
+        let iframes = doc.descendants(Document::ROOT).filter(|&n| doc.element(n).is_some_and(|e| &*e.name == "iframe"));
+        let mut wanted: Vec<(NodeId, Source)> =
+            iframes.take(MAX_FRAMES_PER_PAGE).filter_map(|n| Some((n, iframe_source(doc, n, &page.base)?))).collect();
+        self.refused.retain(|&(p, nav, _)| p != parent || nav == parent_nav);
+        if depth > MAX_DEPTH || self.none {
+            for (node, _) in wanted.drain(..) {
+                self.refuse(parent, parent_nav, node, loader);
             }
         }
         // Close frames of this parent that are gone, or belong to an older navigation.
@@ -194,7 +201,8 @@ impl FrameTree {
         let outer = self.frames.get(&parent).map(|f| f.sandbox).unwrap_or_default();
         let sandbox_of = |node: NodeId| Sandbox::parse(page.document.element(node).and_then(|e| e.attr("sandbox"))).within(outer);
         let load = |node: NodeId, source: &Source| crate::page::FrameLoad {
-            top: page.top.clone(),
+            around: page.asker.clone(),
+            asked_by: page.asker.site.clone(),
             creator: (page.principal.clone(), page.base.clone()),
             sandbox: sandbox_of(node),
             html: source.html.clone(),
@@ -216,7 +224,8 @@ impl FrameTree {
                 }
                 None => {
                     if self.frames.values().filter(|f| f.root == root).count() >= MAX_FRAMES_PER_TAB {
-                        break;
+                        self.refuse(parent, parent_nav, node, loader);
+                        continue;
                     }
                     self.next_id += 1;
                     self.next_nav += 1;
@@ -227,11 +236,33 @@ impl FrameTree {
                     let sandbox = load.sandbox;
                     loader.start_frame(id, nav, src.url.clone(), load, (parent, node), media(node));
                     let load = FrameLoad::Loading;
-                    self.frames
-                        .insert(id, Frame { id, parent, parent_nav, node, root, src, sandbox, next_sandbox: sandbox, nav, load, depth });
+                    self.frames.insert(
+                        id,
+                        Frame {
+                            id,
+                            parent,
+                            parent_nav,
+                            node,
+                            root,
+                            around: page.asker.clone(),
+                            src,
+                            sandbox,
+                            next_sandbox: sandbox,
+                            nav,
+                            load,
+                            depth,
+                        },
+                    );
                     self.by_element.insert((parent, parent_nav, node), id);
                 }
             }
+        }
+    }
+
+    /// Leaves an element as it is, and tells its page, whose `load` waits for its frames.
+    fn refuse(&mut self, parent: TabId, nav: u64, node: NodeId, loader: &Loader) {
+        if !self.refused.contains(&(parent, nav, node)) && loader.send(parent, HostMsg::FrameLoaded { node, remote: false }) {
+            self.refused.insert((parent, nav, node));
         }
     }
 
@@ -244,6 +275,7 @@ impl FrameTree {
         if let Some(f) = self.frames.remove(&id) {
             self.by_element.remove(&(f.parent, f.parent_nav, f.node));
             loader.cancel(id);
+            self.refused.retain(|&(p, ..)| p != id);
         }
     }
 
@@ -253,6 +285,7 @@ impl FrameTree {
         for id in dead {
             self.close(id, loader);
         }
+        self.refused.retain(|&(p, ..)| is_frame(p) || live(p));
     }
 
     /// Loads `url` in a frame (a link or script in it navigated).
@@ -277,7 +310,9 @@ impl FrameTree {
         f.load = FrameLoad::Loading;
         f.sandbox = sandbox.within(f.next_sandbox);
         let load = crate::page::FrameLoad {
-            top: page.top.clone(),
+            around: f.around.clone(),
+            // The document in it asks, not the one around it.
+            asked_by: page.asker.site.clone(),
             creator: (page.principal.clone(), page.base.clone()),
             sandbox: f.sandbox,
             html,
@@ -324,7 +359,10 @@ impl FrameTree {
                         loader.send(parent, HostMsg::FrameLoaded { node, remote: !loader.is_attached(tab) });
                         self.sync(tab, nav, &page, loader);
                     }
-                    Err(e) => f.load = FrameLoad::Failed(e),
+                    Err(e) => {
+                        f.load = FrameLoad::Failed(e);
+                        loader.send(parent, HostMsg::FrameLoaded { node, remote: true });
+                    }
                 }
                 None
             }

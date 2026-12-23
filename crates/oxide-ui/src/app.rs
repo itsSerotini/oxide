@@ -244,25 +244,32 @@ impl ApplicationHandler<Wake> for App {
                     let frames = &w.shell.frames;
                     w.page_input_at.take_if(|(t, at)| at.elapsed() < Duration::from_secs(5) && frames.within(*t, *tab)).is_some()
                 };
-                if gesture && w.shell.page_of(*tab).is_some_and(|(n, _)| n == *nav) {
-                    w.shell.browser.open_tab(url);
+                if gesture && let Some((_, page)) = w.shell.page_of(*tab).filter(|(n, _)| n == nav) {
+                    w.shell.browser.open_tab_for(url, Some(page.site()));
                     changed = true;
                 }
                 continue;
             }
             if let LoadEvent::OpenSelect { tab, nav, node } = ev {
-                if w.shell.page_of(tab).is_some_and(|(n, _)| n == nav) {
-                    w.shell.apply(Action::OpenSelect { tab, node }, Instant::now());
-                    changed = true;
-                }
+                let gesture = w.page_input_at.is_some_and(|(t, at)| t == tab && at.elapsed() < Duration::from_secs(5));
+                changed |= gesture && w.shell.open_select_for_page(tab, nav, node);
                 continue;
             }
             // An element asks for fullscreen: granted to the active tab right after the user
             // interacted with it; otherwise (and for frames) the page hears it was refused.
             if let LoadEvent::Fullscreen { tab, nav, on } = ev {
                 let current = w.shell.browser.active_tab().is_some_and(|t| t.id == tab && t.nav == nav);
-                let gesture = w.page_input_at.is_some_and(|(t, at)| at.elapsed() < Duration::from_secs(5) && w.shell.frames.within(t, tab));
-                if on && current && gesture {
+                // One each time: a page the user made leave fullscreen doesn't go back by itself.
+                let frames = &w.shell.frames;
+                let acted = |(t, at): &mut (TabId, Instant)| at.elapsed() < Duration::from_secs(5) && frames.within(*t, tab);
+                let allowed = on
+                    && current
+                    && match w.page_fullscreen == Some(tab) {
+                        // For another of its elements, unless the user has just left.
+                        true => w.shell.zen,
+                        false => w.page_input_at.take_if(acted).is_some(),
+                    };
+                if allowed {
                     w.page_fullscreen = Some(tab);
                     if !w.shell.zen {
                         w.apply(Action::Run(Command::ToggleZen), event_loop);
@@ -442,6 +449,8 @@ impl WindowState {
             && let Some(tab) = self.page_fullscreen.take()
         {
             self.loader.send(tab, oxide_core::script::HostMsg::FullscreenExited);
+            // What the user did before that was for what they left.
+            self.page_input_at = None;
         }
         let now = Instant::now();
         let busy = self.shell.browser.tick(now);
@@ -562,7 +571,7 @@ impl WindowState {
         let media = oxide_css::media::MediaContext { width, height, ..Default::default() };
         for r in requests {
             self.shell.come_back_to(r.tab, r.scroll);
-            self.loader.start_with(r.tab, r.nav, r.url, r.post, media);
+            self.loader.start_with(r.tab, r.nav, r.url, r.post, r.asked_by, media);
         }
     }
 
@@ -696,7 +705,8 @@ impl WindowState {
         if self.shell.palette.open || self.ui_state.focus.is_some() {
             return false;
         }
-        if down {
+        // Escape is for leaving things: it lets a page open nothing.
+        if down && !matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
             self.page_input_at = Some((tab, Instant::now()));
         }
         let key = oxide_core::script::KeyInput {

@@ -276,12 +276,21 @@ impl Loader {
     }
 
     pub fn start(&mut self, tab: TabId, nav: u64, url: Url, media: MediaContext) {
-        self.start_with(tab, nav, url, None, media);
+        self.start_with(tab, nav, url, None, None, media);
     }
 
-    /// Starts a load; `post` makes it a POST form submission.
-    pub fn start_with(&mut self, tab: TabId, nav: u64, url: Url, post: Option<crate::PostBody>, media: MediaContext) {
-        self.start_inner(tab, nav, url, post, None, media);
+    /// Starts a load; `post` makes it a POST form submission, and `asked_by` is the site
+    /// whose page wants it (`None`: the user).
+    pub fn start_with(
+        &mut self,
+        tab: TabId,
+        nav: u64,
+        url: Url,
+        post: Option<crate::PostBody>,
+        asked_by: Option<String>,
+        media: MediaContext,
+    ) {
+        self.start_inner(tab, nav, url, post, asked_by, None, media);
     }
 
     /// Loads a frame: `id` is the frame's own id (see [`crate::frames`]), `place` the
@@ -290,7 +299,7 @@ impl Loader {
     pub fn start_frame(&mut self, id: TabId, nav: u64, url: Url, load: FrameLoad, place: (TabId, NodeId), media: MediaContext) {
         // The document it shows goes on until the next one arrives.
         let host = self.hosts.remove(&id);
-        self.start_inner(id, nav, url, None, Some(load), media);
+        self.start_inner(id, nav, url, None, None, Some(load), media);
         self.places.insert(id, (nav, place));
         if let Some(h) = host {
             self.hosts.insert(id, h);
@@ -302,12 +311,14 @@ impl Loader {
         self.hosts.get(&id).is_some_and(|h| h.is_attached())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_inner(
         &mut self,
         tab: TabId,
         nav: u64,
         url: Url,
         post: Option<crate::PostBody>,
+        asked_by: Option<String>,
         frame: Option<FrameLoad>,
         media: MediaContext,
     ) {
@@ -333,7 +344,7 @@ impl Loader {
         tracing::debug!(%url, ?tab, nav, "load start");
         let handle = self.rt.spawn(async move {
             let unfinished = Unfinished { tab, nav, tx: tx.clone(), wake: wake.clone() };
-            let result = crate::page::load_page_with(&net, url, post, frame, media, progress).await.map(Arc::new);
+            let result = crate::page::load_page_with(&net, url, post, asked_by, frame, media, progress).await.map(Arc::new);
             let page = result.as_ref().ok().cloned();
             let _ = tx.send((LoadEvent::Done { tab, nav, result }, None));
             drop(unfinished);

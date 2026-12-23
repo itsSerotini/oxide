@@ -39,7 +39,67 @@ pub struct StoredCookie {
     pub expires: Option<Instant>,
     /// Top-level site the cookie belongs to.
     pub partition: String,
+    /// Said nothing of `SameSite`: until then, forms of other sites get it too. Sign-ins
+    /// that come back with a form need this, and other browsers allow it for as long.
+    posts_until: Option<Instant>,
 }
+
+/// The document that asks for something, as cookies see it: `SameSite` ones go only to
+/// requests that a site makes itself (RFC 6265bis §5.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asker {
+    /// The page the user is on; keys the cookie partition.
+    pub top: Url,
+    /// The site of the document and of all those around it. Empty if they aren't of one:
+    /// a frame of another site, and what is in it, make no requests as the page's own.
+    pub site: String,
+}
+
+impl Asker {
+    /// The page of a tab.
+    pub fn page(url: &Url) -> Self {
+        Self { top: url.clone(), site: site_of(url) }
+    }
+
+    /// What a request of its to `url` is.
+    pub fn ask(&self, url: &Url) -> Ask {
+        if is_site(&self.site, url) { Ask::SameSite } else { Ask::CrossSite }
+    }
+}
+
+/// How the site a request goes to is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// By itself, or by the user.
+    SameSite,
+    /// By another site that takes the tab there (`form`: with a request that can change
+    /// something there).
+    Navigation { form: bool },
+    /// By another site, for something in a page.
+    CrossSite,
+}
+
+impl Ask {
+    /// A tab's document at `url`, asked for by a page of site `by` (`None`: the user).
+    pub fn for_tab(by: Option<&str>, url: &Url, form: bool) -> Self {
+        if by.is_none_or(|site| is_site(site, url)) { Ask::SameSite } else { Ask::Navigation { form } }
+    }
+
+    fn gets(self, c: &StoredCookie, now: Instant) -> bool {
+        match (self, c.same_site) {
+            (Ask::SameSite, _) | (_, SameSite::None) => true,
+            (Ask::Navigation { form }, SameSite::Lax) => !form || c.posts_until.is_some_and(|t| t > now),
+            _ => false,
+        }
+    }
+}
+
+fn is_site(site: &str, url: &Url) -> bool {
+    !site.is_empty() && site == site_of(url)
+}
+
+/// How long a cookie without `SameSite` goes with other sites' forms.
+const POSTS_FOR: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub struct CookieJar {
@@ -126,7 +186,7 @@ fn path_matches(req: &str, cookie: &str) -> bool {
 
 impl CookieJar {
     /// Stores a `Set-Cookie` header received for `url` while browsing `top_level`.
-    pub fn set_from_header(&mut self, url: &Url, top_level: &Url, header: &str) {
+    pub fn set_from_header(&mut self, url: &Url, top_level: &Url, ask: Ask, header: &str) {
         let Ok(c) = Cookie::parse(header.to_string()) else { return };
         let long = |s: Option<&str>| s.is_some_and(|s| s.len() > 1024);
         if c.name().len() + c.value().len() > MAX_COOKIE || long(c.path()) || long(c.domain()) {
@@ -152,6 +212,11 @@ impl CookieJar {
             }
             None => (host.clone(), true),
         };
+        // Another site's page can't have one set that it wouldn't be sent.
+        let same_site = c.same_site().unwrap_or(SameSite::Lax);
+        if ask == Ask::CrossSite && same_site != SameSite::None {
+            return;
+        }
         let secure = c.secure().unwrap_or(false);
         if secure && url.scheme() != "https" {
             return;
@@ -168,7 +233,7 @@ impl CookieJar {
             }
             (None, None) => None,
         };
-        let stored = StoredCookie {
+        let mut stored = StoredCookie {
             name: c.name().to_string(),
             value: c.value().to_string(),
             domain,
@@ -176,12 +241,21 @@ impl CookieJar {
             path: c.path().map_or_else(|| default_path(url), str::to_string),
             secure,
             http_only: c.http_only().unwrap_or(false),
-            same_site: c.same_site().unwrap_or(SameSite::Lax),
+            same_site,
             expires,
             partition: site_of(top_level),
+            posts_until: c.same_site().is_none().then(|| Instant::now() + POSTS_FOR),
         };
-        self.cookies
-            .retain(|o| !(o.name == stored.name && o.domain == stored.domain && o.path == stored.path && o.partition == stored.partition));
+        let replaced = |o: &StoredCookie| {
+            o.name == stored.name && o.domain == stored.domain && o.path == stored.path && o.partition == stored.partition
+        };
+        if let Some(i) = self.cookies.iter().position(replaced) {
+            let old = self.cookies.remove(i);
+            // Sent again as it was, it is no newer.
+            if stored.posts_until.is_some() && old.same_site == stored.same_site && old.value == stored.value {
+                stored.posts_until = old.posts_until;
+            }
+        }
         let live = stored.expires.is_none_or(|e| e > Instant::now());
         self.persist(&stored, live);
         if live {
@@ -235,6 +309,7 @@ impl CookieJar {
                     },
                     expires: Some(instant_from_unix_ms(r.get(8)?)),
                     partition: r.get(9)?,
+                    posts_until: None,
                 })
             })
         {
@@ -273,48 +348,37 @@ impl CookieJar {
     }
 
     /// The `Cookie` header value for a request to `url` made while browsing `top_level`.
-    pub fn header_for(&mut self, url: &Url, top_level: &Url) -> Option<String> {
-        self.matching(url, top_level, true)
+    pub fn header_for(&mut self, url: &Url, top_level: &Url, ask: Ask) -> Option<String> {
+        self.matching(url, top_level, ask, true)
     }
 
-    /// `document.cookie` for a top-level page at `url`: like the request header, minus
+    /// `document.cookie` for the document `by` at `url`: like the request header, minus
     /// `HttpOnly` cookies.
-    pub fn script_cookies(&mut self, url: &Url) -> String {
-        self.script_cookies_in(url, url)
+    pub fn script_cookies(&mut self, url: &Url, by: &Asker) -> String {
+        self.matching(url, &by.top, by.ask(url), false).unwrap_or_default()
     }
 
-    /// `document.cookie` for a page at `url` inside the top-level page at `top`.
-    pub fn script_cookies_in(&mut self, url: &Url, top: &Url) -> String {
-        self.matching(url, top, false).unwrap_or_default()
-    }
-
-    /// `document.cookie = "…"` from a page at `url`. Scripts can't create `HttpOnly`
-    /// cookies or overwrite existing ones.
-    pub fn set_from_script(&mut self, url: &Url, value: &str) {
-        self.set_from_script_in(url, url, value)
-    }
-
-    /// `document.cookie = "…"` from a page at `url` inside the top-level page at `top`.
-    pub fn set_from_script_in(&mut self, url: &Url, top: &Url, value: &str) {
+    /// `document.cookie = "…"` from the document `by` at `url`. Scripts can't create
+    /// `HttpOnly` cookies or overwrite existing ones.
+    pub fn set_from_script(&mut self, url: &Url, by: &Asker, value: &str) {
         let Ok(c) = Cookie::parse(value.to_string()) else { return };
         if c.http_only().unwrap_or(false) {
             return;
         }
-        let partition = site_of(top);
+        let partition = site_of(&by.top);
         let clobbers_http_only = self.cookies.iter().any(|o| {
             o.http_only && o.name == c.name() && o.partition == partition && domain_matches(url.host_str().unwrap_or_default(), &o.domain)
         });
         if !clobbers_http_only {
-            self.set_from_header(url, top, value);
+            self.set_from_header(url, &by.top, by.ask(url), value);
         }
     }
 
-    fn matching(&mut self, url: &Url, top_level: &Url, include_http_only: bool) -> Option<String> {
+    fn matching(&mut self, url: &Url, top_level: &Url, ask: Ask, include_http_only: bool) -> Option<String> {
         let now = Instant::now();
         self.cookies.retain(|c| c.expires.is_none_or(|e| e > now));
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         let partition = site_of(top_level);
-        let cross_site = site_of(url) != partition;
         let mut out = String::new();
         for c in &self.cookies {
             let host_ok = if c.host_only { host == c.domain } else { domain_matches(&host, &c.domain) };
@@ -322,7 +386,7 @@ impl CookieJar {
                 && host_ok
                 && path_matches(url.path(), &c.path)
                 && (!c.secure || url.scheme() == "https")
-                && !(cross_site && c.same_site != SameSite::None)
+                && ask.gets(c, now)
                 && (include_http_only || !c.http_only);
             if ok {
                 if !out.is_empty() {
@@ -353,6 +417,49 @@ mod tests {
         Url::parse(s).unwrap()
     }
 
+    /// The header of a request to `url` by the page at `top` itself.
+    fn sent(jar: &mut CookieJar, url: &Url, top: &Url) -> Option<String> {
+        jar.header_for(url, top, Asker::page(top).ask(url))
+    }
+
+    /// A header of the response to one.
+    fn set(jar: &mut CookieJar, url: &Url, top: &Url, header: &str) {
+        jar.set_from_header(url, top, Asker::page(top).ask(url), header);
+    }
+
+    #[test]
+    fn same_site_cookies_go_by_who_asks() {
+        let mut jar = CookieJar::default();
+        let bank = u("https://bank.test/");
+        for c in ["strict=1; SameSite=Strict", "lax=1; SameSite=Lax", "plain=1", "none=1; SameSite=None; Secure"] {
+            set(&mut jar, &bank, &bank, c);
+        }
+        let all = Some("strict=1; lax=1; plain=1; none=1");
+        // The user, the page, and its frames of the same site.
+        assert_eq!(jar.header_for(&bank, &bank, Ask::for_tab(None, &bank, true)).as_deref(), all);
+        assert_eq!(jar.header_for(&bank, &bank, Ask::for_tab(Some("bank.test"), &bank, true)).as_deref(), all);
+        assert_eq!(sent(&mut jar, &u("https://bank.test/pay"), &bank).as_deref(), all);
+        // A frame of another site in that page.
+        let ad = Asker { top: bank.clone(), site: String::new() };
+        assert_eq!(jar.header_for(&bank, &bank, ad.ask(&bank)).as_deref(), Some("none=1"));
+        assert_eq!(jar.script_cookies(&bank, &ad), "none=1");
+        // Another site's link, and its form.
+        for by in ["ads.test", ""] {
+            let link = Ask::for_tab(Some(by), &bank, false);
+            assert_eq!(jar.header_for(&bank, &bank, link).as_deref(), Some("lax=1; plain=1; none=1"));
+            let form = Ask::for_tab(Some(by), &bank, true);
+            assert_eq!(jar.header_for(&bank, &bank, form).as_deref(), Some("plain=1; none=1"), "`plain` is new");
+        }
+        jar.cookies[2].posts_until = Some(Instant::now());
+        set(&mut jar, &bank, &bank, "plain=1");
+        let form = Ask::for_tab(Some("ads.test"), &bank, true);
+        assert_eq!(jar.header_for(&bank, &bank, form).as_deref(), Some("none=1"), "set again as it was: no newer");
+        // What others can't have sent, they can't have replaced.
+        jar.set_from_header(&bank, &bank, ad.ask(&bank), "strict=2; Path=/");
+        jar.set_from_script(&bank, &ad, "lax=; Max-Age=0; Path=/");
+        assert_eq!(sent(&mut jar, &bank, &bank).as_deref(), Some("strict=1; lax=1; none=1; plain=1"));
+    }
+
     #[test]
     fn sites_follow_the_public_suffix_list() {
         assert_eq!(site_of(&u("https://www.example.com/")), "example.com");
@@ -368,33 +475,33 @@ mod tests {
     fn sites_under_one_public_suffix_dont_share_cookies() {
         let mut jar = CookieJar::default();
         let (a, b) = (u("https://a.co.uk/"), u("https://b.co.uk/"));
-        jar.set_from_header(&a, &a, "id=a; Path=/");
-        jar.set_from_header(&b, &b, "id=b; Path=/");
-        assert_eq!(jar.header_for(&a, &a).as_deref(), Some("id=a"));
-        assert_eq!(jar.header_for(&b, &b).as_deref(), Some("id=b"));
+        set(&mut jar, &a, &a, "id=a; Path=/");
+        set(&mut jar, &b, &b, "id=b; Path=/");
+        assert_eq!(sent(&mut jar, &a, &a).as_deref(), Some("id=a"));
+        assert_eq!(sent(&mut jar, &b, &b).as_deref(), Some("id=b"));
         // Embedded in the other site, each gets that site's partition, which has nothing
         // for it.
-        assert_eq!(jar.header_for(&a, &b), None);
+        assert_eq!(sent(&mut jar, &a, &b), None);
     }
 
     #[test]
     fn cookies_for_a_public_suffix_are_rejected() {
         let mut jar = CookieJar::default();
         let page = u("https://www.bbc.co.uk/");
-        jar.set_from_header(&page, &page, "evil=1; Domain=co.uk; Path=/");
-        jar.set_from_header(&page, &page, "evil=2; Domain=.uk; Path=/");
-        jar.set_from_header(&page, &page, "ok=1; Domain=bbc.co.uk; Path=/");
-        assert_eq!(jar.header_for(&page, &page).as_deref(), Some("ok=1"));
+        set(&mut jar, &page, &page, "evil=1; Domain=co.uk; Path=/");
+        set(&mut jar, &page, &page, "evil=2; Domain=.uk; Path=/");
+        set(&mut jar, &page, &page, "ok=1; Domain=bbc.co.uk; Path=/");
+        assert_eq!(sent(&mut jar, &page, &page).as_deref(), Some("ok=1"));
         let other = u("https://news.bbc.co.uk/");
-        assert_eq!(jar.header_for(&other, &other).as_deref(), Some("ok=1"), "Domain=bbc.co.uk covers subdomains");
+        assert_eq!(sent(&mut jar, &other, &other).as_deref(), Some("ok=1"), "Domain=bbc.co.uk covers subdomains");
         let stranger = u("https://www.itv.co.uk/");
-        assert_eq!(jar.header_for(&stranger, &stranger), None);
+        assert_eq!(sent(&mut jar, &stranger, &stranger), None);
         // A host that is itself a public suffix may only set host-only cookies.
         let gh = u("https://github.io/");
-        jar.set_from_header(&gh, &gh, "x=1; Domain=github.io; Path=/");
-        assert_eq!(jar.header_for(&gh, &gh).as_deref(), Some("x=1"));
+        set(&mut jar, &gh, &gh, "x=1; Domain=github.io; Path=/");
+        assert_eq!(sent(&mut jar, &gh, &gh).as_deref(), Some("x=1"));
         let alice = u("https://alice.github.io/");
-        assert_eq!(jar.header_for(&alice, &gh), None, "not sent to subdomains");
+        assert_eq!(sent(&mut jar, &alice, &gh), None, "not sent to subdomains");
     }
 
     #[test]
@@ -418,9 +525,9 @@ mod tests {
         let mut jar = CookieJar::open(&db);
         assert_eq!(schema::version(jar.store.as_ref().unwrap()).unwrap() as usize, MIGRATIONS.len());
         let bbc = u("https://www.bbc.co.uk/");
-        assert_eq!(jar.header_for(&bbc, &bbc).as_deref(), Some("bbc=1"));
+        assert_eq!(sent(&mut jar, &bbc, &bbc).as_deref(), Some("bbc=1"));
         let ex = u("https://example.com/");
-        assert_eq!(jar.header_for(&ex, &ex).as_deref(), Some("plain=1"));
+        assert_eq!(sent(&mut jar, &ex, &ex).as_deref(), Some("plain=1"));
         assert_eq!(jar.len(), 2, "the public-suffix cookie was dropped");
         drop(jar);
         let _ = std::fs::remove_dir_all(&dir);
@@ -434,14 +541,14 @@ mod tests {
         let page = u("https://site.example/");
         {
             let mut jar = CookieJar::open(&db);
-            jar.set_from_header(&page, &page, "keep=1; Max-Age=3600; Path=/; HttpOnly");
-            jar.set_from_header(&page, &page, "until=2; Expires=Wed, 01 Jan 2120 00:00:00 GMT; Path=/");
-            jar.set_from_header(&page, &page, "session=3; Path=/");
-            jar.set_from_header(&page, &page, "gone=4; Max-Age=3600; Path=/");
-            jar.set_from_header(&page, &page, "gone=; Max-Age=0; Path=/");
+            set(&mut jar, &page, &page, "keep=1; Max-Age=3600; Path=/; HttpOnly");
+            set(&mut jar, &page, &page, "until=2; Expires=Wed, 01 Jan 2120 00:00:00 GMT; Path=/");
+            set(&mut jar, &page, &page, "session=3; Path=/");
+            set(&mut jar, &page, &page, "gone=4; Max-Age=3600; Path=/");
+            set(&mut jar, &page, &page, "gone=; Max-Age=0; Path=/");
         }
         let mut jar = CookieJar::open(&db);
-        assert_eq!(jar.header_for(&page, &page).unwrap(), "keep=1; until=2", "session and deleted cookies don't come back");
+        assert_eq!(sent(&mut jar, &page, &page).unwrap(), "keep=1; until=2", "session and deleted cookies don't come back");
         jar.clear();
         assert!(CookieJar::open(&db).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -466,7 +573,7 @@ mod tests {
         write_unversioned_jar(&db);
         let page = u("https://site.example/");
         let mut jar = CookieJar::open(&db);
-        assert_eq!(jar.header_for(&page, &page).as_deref(), Some("old=1"));
+        assert_eq!(sent(&mut jar, &page, &page).as_deref(), Some("old=1"));
         assert_eq!(schema::version(jar.store.as_ref().unwrap()).unwrap() as usize, MIGRATIONS.len());
         drop(jar);
         let _ = std::fs::remove_dir_all(&dir);
@@ -494,14 +601,14 @@ mod tests {
         let url = Url::parse("https://a.test/").unwrap();
         let mut jar = CookieJar::default();
         for age in ["Max-Age=9223372036854775807", "Expires=Fri, 31 Dec 9999 23:59:59 GMT"] {
-            jar.set_from_header(&url, &url, &format!("a=1; {age}"));
+            set(&mut jar, &url, &url, &format!("a=1; {age}"));
             assert!(jar.cookies[0].expires.unwrap() <= Instant::now() + MAX_AGE, "{age}");
         }
-        jar.set_from_header(&url, &url, "a=1; Max-Age=-9223372036854775808");
+        set(&mut jar, &url, &url, "a=1; Max-Age=-9223372036854775808");
         assert!(jar.cookies.is_empty());
-        jar.set_from_header(&url, &url, &format!("big={}", "x".repeat(5000)));
+        set(&mut jar, &url, &url, &format!("big={}", "x".repeat(5000)));
         for i in 0..500 {
-            jar.set_from_header(&url, &url, &format!("c{i}=1"));
+            set(&mut jar, &url, &url, &format!("c{i}=1"));
         }
         assert_eq!(jar.cookies.len(), MAX_PER_DOMAIN);
         assert_eq!(jar.cookies.last().unwrap().name, "c499");
@@ -511,36 +618,36 @@ mod tests {
     fn scripts_see_and_set_only_non_http_only_cookies() {
         let mut jar = CookieJar::default();
         let page = u("https://shop.example.com/cart");
-        jar.set_from_header(&page, &page, "session=secret; HttpOnly; Path=/");
-        jar.set_from_header(&page, &page, "theme=dark; Path=/");
-        assert_eq!(jar.script_cookies(&page), "theme=dark");
-        jar.set_from_script(&page, "consent=yes; path=/");
-        jar.set_from_script(&page, "session=stolen; path=/");
-        jar.set_from_script(&page, "evil=1; HttpOnly");
-        assert_eq!(jar.script_cookies(&page), "theme=dark; consent=yes");
-        assert_eq!(jar.header_for(&page, &page).unwrap(), "session=secret; theme=dark; consent=yes");
+        set(&mut jar, &page, &page, "session=secret; HttpOnly; Path=/");
+        set(&mut jar, &page, &page, "theme=dark; Path=/");
+        assert_eq!(jar.script_cookies(&page, &Asker::page(&page)), "theme=dark");
+        jar.set_from_script(&page, &Asker::page(&page), "consent=yes; path=/");
+        jar.set_from_script(&page, &Asker::page(&page), "session=stolen; path=/");
+        jar.set_from_script(&page, &Asker::page(&page), "evil=1; HttpOnly");
+        assert_eq!(jar.script_cookies(&page, &Asker::page(&page)), "theme=dark; consent=yes");
+        assert_eq!(sent(&mut jar, &page, &page).unwrap(), "session=secret; theme=dark; consent=yes");
         // Expiring from script deletes.
-        jar.set_from_script(&page, "theme=; max-age=0; path=/");
-        assert_eq!(jar.script_cookies(&page), "consent=yes");
+        jar.set_from_script(&page, &Asker::page(&page), "theme=; max-age=0; path=/");
+        assert_eq!(jar.script_cookies(&page, &Asker::page(&page)), "consent=yes");
     }
 
     #[test]
     fn domain_and_path_matching() {
         let mut jar = CookieJar::default();
         let page = u("https://www.example.com/a/b");
-        jar.set_from_header(&page, &page, "sid=1; Domain=example.com; Path=/");
-        jar.set_from_header(&page, &page, "local=2");
-        assert_eq!(jar.header_for(&u("https://api.example.com/x"), &page).as_deref(), Some("sid=1"));
-        assert_eq!(jar.header_for(&u("https://www.example.com/a/c"), &page).as_deref(), Some("sid=1; local=2"));
-        assert_eq!(jar.header_for(&u("https://www.example.com/z"), &page).as_deref(), Some("sid=1"));
+        set(&mut jar, &page, &page, "sid=1; Domain=example.com; Path=/");
+        set(&mut jar, &page, &page, "local=2");
+        assert_eq!(sent(&mut jar, &u("https://api.example.com/x"), &page).as_deref(), Some("sid=1"));
+        assert_eq!(sent(&mut jar, &u("https://www.example.com/a/c"), &page).as_deref(), Some("sid=1; local=2"));
+        assert_eq!(sent(&mut jar, &u("https://www.example.com/z"), &page).as_deref(), Some("sid=1"));
     }
 
     #[test]
     fn rejects_foreign_domains_and_insecure_secure_cookies() {
         let mut jar = CookieJar::default();
         let page = u("https://example.com/");
-        jar.set_from_header(&page, &page, "x=1; Domain=evil.com");
-        jar.set_from_header(&u("http://example.com/"), &page, "y=1; Secure");
+        set(&mut jar, &page, &page, "x=1; Domain=evil.com");
+        set(&mut jar, &u("http://example.com/"), &page, "y=1; Secure");
         assert!(jar.is_empty());
     }
 
@@ -548,29 +655,30 @@ mod tests {
     fn partitioned_by_top_level_site() {
         let mut jar = CookieJar::default();
         let tracker = u("https://tracker.net/pixel");
-        jar.set_from_header(&tracker, &u("https://news.com/"), "id=42; SameSite=None; Secure");
-        assert!(jar.header_for(&tracker, &u("https://news.com/")).is_some());
-        assert!(jar.header_for(&tracker, &u("https://shop.com/")).is_none());
+        set(&mut jar, &tracker, &u("https://news.com/"), "id=42; SameSite=None; Secure");
+        assert!(sent(&mut jar, &tracker, &u("https://news.com/")).is_some());
+        assert!(sent(&mut jar, &tracker, &u("https://shop.com/")).is_none());
     }
 
     #[test]
     fn max_age_zero_deletes() {
         let mut jar = CookieJar::default();
         let page = u("https://example.com/");
-        jar.set_from_header(&page, &page, "a=1");
-        jar.set_from_header(&page, &page, "a=1; Max-Age=0");
+        set(&mut jar, &page, &page, "a=1");
+        set(&mut jar, &page, &page, "a=1; Max-Age=0");
         assert!(jar.is_empty());
     }
 
     #[test]
     fn frame_script_cookies_are_partitioned_by_the_top_level_site() {
+        let inside = |top: &Url| Asker { top: top.clone(), site: String::new() };
         let mut jar = CookieJar::default();
         let widget = u("https://widget.example/frame");
         let (a, b) = (u("https://a.test/"), u("https://b.test/"));
-        jar.set_from_script_in(&widget, &a, "id=1; SameSite=None; Secure");
-        assert_eq!(jar.script_cookies_in(&widget, &a), "id=1");
+        jar.set_from_script(&widget, &inside(&a), "id=1; SameSite=None; Secure");
+        assert_eq!(jar.script_cookies(&widget, &inside(&a)), "id=1");
         // The same frame inside another site doesn't see it, nor does the widget itself.
-        assert_eq!(jar.script_cookies_in(&widget, &b), "");
-        assert_eq!(jar.script_cookies(&widget), "");
+        assert_eq!(jar.script_cookies(&widget, &inside(&b)), "");
+        assert_eq!(jar.script_cookies(&widget, &Asker::page(&widget)), "");
     }
 }

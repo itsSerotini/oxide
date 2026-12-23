@@ -203,8 +203,7 @@ pub(crate) fn may_run(r: &Response, page: &Url) -> Result<bool, String> {
         return Ok(true);
     }
     let mime = essence(r);
-    let nosniff =
-        r.headers.get("x-content-type-options").and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"));
+    let nosniff = nosniff(r);
     let never = ["image/", "audio/", "video/"].iter().any(|t| mime.starts_with(t)) || mime == "text/csv";
     if never || (nosniff && !mime.is_empty() && !crate::script::is_javascript_mime(&mime)) {
         return Err(format!("refused to run {} as a script: it is \"{mime}\"", r.url));
@@ -212,6 +211,33 @@ pub(crate) fn may_run(r: &Response, page: &Url) -> Result<bool, String> {
     let data = matches!(mime.as_str(), "application/json" | "text/json") || mime.ends_with("+json");
     let list = data && r.body.trim_ascii_start().first() == Some(&b'[');
     Ok(!list && !is_no_script(&r.body))
+}
+
+fn nosniff(r: &Response) -> bool {
+    r.headers.get("x-content-type-options").and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"))
+}
+
+/// Whether a response may be used as a stylesheet, whose text the renderer gets to read.
+/// Another origin's must say that it is one, or say nothing and look like one.
+pub(crate) fn may_style(r: &Response, page: &Url) -> bool {
+    let looks = || {
+        let b = r.body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&r.body).trim_ascii_start();
+        // `[` starts selectors too, but not with a value after it.
+        let list = b.strip_prefix(b"[").map(<[u8]>::trim_ascii_start).is_some_and(|b| {
+            let literal = [&b"true"[..], b"false", b"null"].iter().any(|l| b.starts_with(l));
+            literal
+                || b.first().is_some_and(|c| b"\"{[]0123456789".contains(c))
+                || (b.first() == Some(&b'-') && b.get(1).is_some_and(u8::is_ascii_digit))
+        });
+        let rules = b.contains(&b'{') || b.starts_with(b"@") || b.is_empty();
+        rules && !list && !is_no_script(b)
+    };
+    r.url.origin() == page.origin()
+        || match essence(r).as_str() {
+            "text/css" => true,
+            "" => !nosniff(r) && looks(),
+            _ => false,
+        }
 }
 
 /// Whether another origin's response may go to a page's media player, which reads it.
@@ -267,6 +293,38 @@ mod tests {
         assert!(may_play(&resp("video/mp4", ""), &page) && may_play(&resp("application/octet-stream", ""), &page));
         // An opaque origin has nothing of its own.
         assert!(!may_play(&resp("text/plain", ""), &Url::parse("data:,").unwrap()));
+    }
+
+    #[test]
+    fn only_style_sheets_of_other_origins_reach_a_page() {
+        let page = Url::parse("https://site.example/").unwrap();
+        let styles = |mime: &str, body: &str| may_style(&resp(mime, body), &page);
+        for (mime, body) in [
+            ("Text/CSS; charset=utf-8", "{\"a\": 1}"),
+            ("", "p { color: red }"),
+            ("", "[hidden] { x: y }"),
+            ("", "\u{feff}@import 'a'"),
+            ("", "[-x-a] { x: y }"),
+            ("", ""),
+        ] {
+            assert!(styles(mime, body), "{mime} {body}");
+        }
+        for (mime, body) in [
+            ("text/html", "p { color: red }"),
+            ("application/json", "{}"),
+            ("", "<!doctype html><style>p {}</style>"),
+            ("", "{\"name\": \"private\"}"),
+            ("", "[{\"name\": \"private\"}]"),
+            ("", "name=private"),
+            ("", "\u{feff}[{\"name\": \"private\"}]"),
+            ("", "[null, {\"name\": \"private\"}]"),
+            ("", "[-1, {\"name\": \"private\"}]"),
+        ] {
+            assert!(!styles(mime, body), "{mime} {body}");
+        }
+        let mut r = resp("", "p { color: red }");
+        r.headers.insert("x-content-type-options", "nosniff".parse().unwrap());
+        assert!(!may_style(&r, &page) && may_style(&r, &Url::parse("https://other.example/").unwrap()));
     }
 
     #[test]

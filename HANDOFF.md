@@ -15,8 +15,8 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
 | `cargo test --workspace` | **529 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 23,255 of 42,722 subtests pass (§6k); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 14; 538 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: 23,487 of the 32,684 subtests in the pages it compares pass (§6k); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -251,7 +251,7 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 - `Expires`, `Vary` and disk persistence are not implemented.
 
 **Cookies** (`cookies.rs`, `CookieJar`): every cookie is partitioned by top-level site (`site_of` = last two host labels, **no public-suffix list**).
-- Handles Domain/host-only, Path, Secure, HttpOnly, SameSite (default Lax; cross-site requests only send `SameSite=None`) and Max-Age.
+- Handles Domain/host-only, Path, Secure, HttpOnly, SameSite (default Lax; who asks decides, §6l) and Max-Age.
 - `Expires` is ignored; cookies without Max-Age are session cookies.
 - In memory only.
 
@@ -1257,7 +1257,7 @@ Cookies, storage partitions, CORS, `postMessage` origins and process sharing all
 
 - **Hit testing and painting disagreed.** Both now use one paint order. A box covers the text under it, frames are part of the stacking order, and `<dialog>` and its backdrop are above everything.
 - **The parser** follows the standard's insertion modes. `<template>` contents are inert: `descendants` skips them, `descendants_and_contents` doesn't. Declarative shadow roots work when a document is parsed.
-- **Session history.** Entries of one document (`pushState`, `#fragment`) belong to it; Back and Forward go there first (`popstate`, `hashchange`, scroll positions). At most 100. `load` waits for the first layout, so scripts measure real sizes.
+- **Session history.** Entries of one document (`pushState`, `#fragment`) belong to it; Back and Forward go there first (`popstate`, `hashchange`, scroll positions). At most 100. `load` waits for the first layout, so scripts measure real sizes, and for the frames in the page (§6l).
 - **Node lists** are real `NodeList`s and `HTMLCollection`s, not arrays; the live ones are live. The prelude must not call array methods on them that only arrays have (use `[...list]`).
 - **Missing APIs that took a whole feature down:** `TextDecoderStream`, `XMLSerializer` and `PerformanceNavigationTiming` (Reddit's endless list), `form.action`, `assignedNodes({flatten})`.
 - **Media handler properties:** `onended`, `ontimeupdate` and the others didn't exist on elements, so handlers set that way never ran.
@@ -1320,15 +1320,15 @@ A page is hostile, and may take over its own process: V8 compiles code at run ti
 | Message | What is checked |
 |---|---|
 | all | size, decoding, a document id that this process has; a bad one ends the process |
-| `Ready` | nothing depends on it |
+| `Ready` | hang detection starts with it; a process that doesn't send it within 60 s is stopped |
 | `Update` | the tree is a tree and at most 512 deep; focus, hover, fullscreen, modals and form values name nodes there are; the caret is within the text; the URL has the page's origin, or the old one stays |
 | `Navigate` | parsed; `http(s)`, `data`, `about` only; 256 KiB; the loader decides the new origin |
-| `OpenTab`, `Fullscreen` | `http(s)`; an element there is; **a click or key within 5 s in that page or a frame of it** (it was: in any tab) |
+| `OpenTab`, `Fullscreen` | `http(s)`; an element there is; **a click or key within 5 s in that page or a frame of it** (it was: in any tab), which is used up by it; Escape doesn't count |
 | `History` | the page's own origin; the parsed URL is passed on, not the text; 200 changes in 10 s |
 | `Fetch` | the origin the browser knows, CORS and preflight **at every redirect**, `null` as origin after a second one, `Authorization` dropped; forbidden headers and methods |
 | `LoadScript`, `LoadScriptSync` | another origin's body only if it can be a script: not JSON, HTML, XML, CSV or media, nor against `nosniff` |
 | `LoadModule`, `LoadModuleSync` | CORS |
-| `LoadSheet`, `GetSheetSync` | another origin's body only as `text/css` (or untyped); own origin means the document's, not the tab's; 1,000 for a page |
+| `LoadSheet`, `GetSheetSync` | another origin's body only as `text/css`, or untyped if it looks like CSS; own origin means the document's, not the tab's; 1,000 for a page, 64 MiB of text |
 | `LoadImage` | only its size is told; 2,000 for a page, 2 GiB of pixels |
 | `MediaFetch` | another origin's only if it isn't text, JSON, XML, HTML or PDF; 4 MiB, 16 at a time |
 | `GetCookie`, `SetCookie` | the page's origin, never `HttpOnly`; 4 KiB, 180 for a site, 400 days |
@@ -1337,7 +1337,7 @@ A page is hostile, and may take over its own process: V8 compiles code at run ti
 | `Canvas` | a `<canvas>` of the page; as many bytes as the size needs; 8,192 px a side |
 | `MediaSink`, `MediaVideo`, `MediaAudio` | a `<video>` or `<audio>` of the page; sizes, rates and sample counts; 64 players, 90 pictures each, 1.5 GiB; 32 sound streams in 10 s; NaN and infinite numbers |
 | `ScrollTo`, `Pointer` | finite numbers, nodes there are, 1,000 wheel listeners. The `revision` isn't checked: it only moves this page's own view |
-| `OpenSelect` | a `<select>` of the page |
+| `OpenSelect` | a `<select>` of the page; the page is on screen and had a click or key within 5 s |
 | `Copy` | only right after the user pressed copy or cut in that page; 16 MiB |
 | `PostMessage` | the browser says who sent it and compares the target's origin; 16 MiB |
 | `Log`, `EvalResult` | text for the log, 64 KiB a line; the log has a limit |
@@ -1365,9 +1365,25 @@ SVGs are drawn in the browser process, by `usvg` and `resvg`. By default `usvg` 
 
 An SVG is measured before it is drawn (`expanded`). Every reference counts: several in one attribute, those in `style`, and those of `<style>` sheets, matched with `simplecss` as `usvg` does. Patterns that each use the one before twice doubled the time to draw with each level.
 
+### Who asks: `SameSite` cookies (`oxide-net/src/cookies.rs`)
+
+Every request says which site asks. For things in a page that is `Page::asker` (`Asker`): the tab's page, which partitions the jar, and the site of the document **if everything around it is of that site too**; otherwise nobody's, and only `SameSite=None` cookies go along or get set. `document.cookie` follows the same rule. For a tab's page it is `asked_by`, the site whose page led there (`None`: the user):
+
+- another site's link gets `Lax` cookies, its form (any method but GET and the like) none of them. A cookie that says nothing of `SameSite` still goes with such forms for its first 2 minutes, because sign-ins that come back with a form need it. Other browsers do the same.
+- A history entry keeps its `asked_by`: going back, loading again and duplicating a tab ask as the first time.
+- A frame's document is asked for by whoever navigates it. What it is afterwards depends on what is around it only.
+
+**A new kind of request must pass the `Asker` on.** `None` means that the user asked; never use it because the site isn't at hand (an empty site is nobody's).
+
+`only_a_site_itself_sends_its_same_site_cookies` tries all of this against a real server.
+
+### `load` waits for frames (`renderer.rs`)
+
+From the inside out: a frame's `load`, the `<iframe>` element's, then the page's. It waits 10 s at most, and not for `loading=lazy`. Frames that fail to load count as loaded. For elements the browser shows nothing in (too deep, too many) `FrameTree::refuse` says so, or the page would wait for them; so does `FrameTree::without_frames`, for programs that read a page without its frames (`--dump`).
+
 ### V8 updates
 
-`.github/workflows/v8-update.yml` (README, "Updating V8"). The jobs that run the new release's code can only read the repository; the one that pushes runs none of it and makes the change again itself. The Linux hash moved to `.github/v8-linux.sha256`, because a workflow's token can't change workflows. **GitHub has not run it yet:** a new workflow can be started, and is scheduled, only once it is on `main`. Tried here: the script, from 158.0.0 to 158.1.0, which found both hashes the repository already had. Not tried: the YAML itself, the permissions, the push.
+`.github/workflows/v8-update.yml` (README, "Updating V8"). The jobs that run the new release's code can only read the repository; the one that pushes runs none of it and makes the change again itself. The Linux hash moved to `.github/v8-linux.sha256`, because a workflow's token can't change workflows. First run on GitHub (2026-12-23): it found nothing newer and stopped. Tried here: the script, from 158.0.0 to 158.1.0, which found both hashes the repository already had. **Not tried yet:** the jobs that build a newer release and push its branch.
 
 ### Checked
 
@@ -1462,7 +1478,7 @@ Updated after Phase 15. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with 
 
 Phases 8–15 are done as far as they go (§6e–§6l). Phase 16 (everyday features) is next. What's next, by impact:
 - **What's left of real-site compatibility:** the open gaps of Phases 12 to 14 in NEXT_STEPS. `oxide-wpt -- <folder> -v` shows such gaps without waiting for a site to break.
-- **V8 updates:** a monthly job leaves them on a branch (README, "Updating V8"). Watch its first run after the merge.
+- **V8 updates:** a monthly job leaves them on a branch (README, "Updating V8"). Watch the first one that finds a newer release.
 - **YouTube playback stops at about 48 s again** (2026-12-22, evening), on the Phase 12 and Phase 13 builds alike; earlier that day builds played past 60 s (§6h). Its server answers 403: the attestation of §6f and §6g. Don't work around it.
 - **Progressive WebM** isn't supported ("unsupported media format").
 - **Milestone 4:** incremental restyle and a Bloom filter for descendant selectors (`style/large` takes ~1 s for 12k elements × 3k rules in the benches), compositor damage tracking and retained layers.

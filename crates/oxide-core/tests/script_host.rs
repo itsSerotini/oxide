@@ -452,6 +452,145 @@ fn serve(pages: Vec<(&'static str, String)>) -> String {
     origin
 }
 
+/// A server whose pages `answer` makes from its port, the path and the `Cookie` header: the
+/// reply's own headers, and the body. Returns the port.
+fn serve_with(answer: impl Fn(u16, &str, &str) -> (String, String) + Send + Sync + 'static) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answer = Arc::new(answer);
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let answer = answer.clone();
+            std::thread::spawn(move || {
+                let (mut head, mut buf) = (Vec::new(), [0; 1024]);
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let cookie = head.lines().find_map(|l| l.strip_prefix("cookie: ")).unwrap_or_default();
+                let (headers, body) = answer(port, head.split(' ').nth(1).unwrap_or_default(), cookie);
+                let len = body.len();
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {len}\r\nConnection: close\r\n{headers}\r\n{body}"
+                );
+            });
+        }
+    });
+    port
+}
+
+/// What another site's frame asks of the site around it comes without that site's cookies,
+/// however it asks, and so do other sites' forms.
+#[test]
+fn only_a_site_itself_sends_its_same_site_cookies() {
+    type Log = Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>;
+    let log = Log::default();
+    let seen = log.clone();
+    let port = serve_with(move |port, path, cookie| {
+        seen.lock().unwrap().insert(path.into(), cookie.into());
+        // Two sites on one server: 127.0.0.1 has the cookies, localhost the advertisement.
+        let site = |s: &str| s.replace("BANK", &format!("http://127.0.0.1:{port}")).replace("ADS", &format!("http://localhost:{port}"));
+        let body = match path {
+            "/" => site("<img src=/own-img><iframe src=/own-frame></iframe><iframe src=ADS/ad></iframe><iframe src=ADS/ad-goes></iframe>"),
+            "/own-frame" => "<img src=/own-frame-img><script>fetch('/own-frame-fetch')</script>".into(),
+            "/ad" => site(
+                "<img src=BANK/ad-img><iframe src=BANK/ad-frame></iframe>
+                 <script>fetch('BANK/ad-fetch', { mode: 'no-cors', credentials: 'include' })</script>",
+            ),
+            "/ad-frame" => "<img src=/ad-frame-img><script>fetch('/ad-frame-fetch?' + document.cookie)</script>".into(),
+            // Once it is the bank's, it is a frame like any other of it.
+            "/ad-goes" => site("<script>location = 'BANK/gone-to'</script>"),
+            "/gone-to" => "<img src=/gone-to-img>".into(),
+            _ => String::new(),
+        };
+        let set = "Set-Cookie: strict=1; SameSite=Strict; Path=/\r\nSet-Cookie: lax=1; SameSite=Lax; Path=/\r\n";
+        (if path == "/" { set.into() } else { String::new() }, body)
+    });
+    let bank = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let mut loader = Loader::new(HttpsMode::Permissive, Arc::new(|| {})).unwrap();
+    loader.start(TabId(1), 1, bank.clone(), MediaContext::default());
+    let page = wait(&mut loader, |e| match e {
+        LoadEvent::Done { result, .. } => Some(result.clone().expect("the page loads")),
+        _ => None,
+    });
+    let own = ["/own-img", "/own-frame", "/own-frame-img", "/own-frame-fetch", "/gone-to-img"];
+    let others = ["/ad-img", "/ad-frame", "/ad-frame-img", "/ad-frame-fetch?", "/ad-fetch", "/gone-to"];
+    let mut frames = oxide_core::frames::FrameTree::default();
+    run_frames(&mut loader, &mut frames, TabId(1), page, |_, _| {
+        let log = log.lock().unwrap();
+        own.iter().chain(&others).all(|p| log.contains_key(*p))
+    });
+    let sent = |path: &str| log.lock().unwrap().get(path).cloned().unwrap_or_else(|| "never asked".into());
+    for p in own {
+        assert_eq!(sent(p), "strict=1; lax=1", "{p}");
+    }
+    for p in others {
+        assert_eq!(sent(p), "", "{p}");
+    }
+
+    // The same for whole pages.
+    let form = || Some(oxide_core::PostBody { content_type: "text/plain".into(), body: b"to=me".to_vec() });
+    let ads = || Some("localhost".to_string());
+    for (path, post, by, cookies) in [
+        ("/typed", None, None, "strict=1; lax=1"),
+        ("/own-form", form(), Some("127.0.0.1".to_string()), "strict=1; lax=1"),
+        ("/ad-link", None, ads(), "lax=1"),
+        ("/ad-form", form(), ads(), ""),
+    ] {
+        loader.start_with(TabId(2), 1, bank.join(path).unwrap(), post, by, MediaContext::default());
+        wait(&mut loader, |e| matches!(e, LoadEvent::Done { tab: TabId(2), .. }).then_some(()));
+        assert_eq!(sent(path), cookies, "{path}");
+    }
+}
+
+/// A page's `load` comes after that of its frames, whichever way they end up.
+#[test]
+fn load_waits_for_the_frames() {
+    let log =
+        "<script>const log = []; const saw = (m) => { log.push(m); document.title = log.join(' ') }; onload = () => saw('page');</script>";
+    let port = serve_with(move |port, path, _| {
+        if path == "/slow" || path == "/far" {
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        let body = match path {
+            "/" => format!(
+                r#"{log}<iframe onload="saw(contentDocument.title)" src=/slow></iframe>
+                 <iframe onload="saw('far')" src=http://localhost:{port}/far></iframe>
+                 <iframe onload="saw('gone')" src=http://127.0.0.1:1/></iframe><iframe></iframe>
+                 <iframe loading=lazy src=/never></iframe>"#
+            ),
+            "/slow" => "<title>slow</title>".into(),
+            _ => String::new(),
+        };
+        (String::new(), body)
+    });
+    let mut loader = Loader::new(HttpsMode::Permissive, Arc::new(|| {})).unwrap();
+    loader.start(TabId(1), 1, Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap(), MediaContext::default());
+    let page = wait(&mut loader, |e| match e {
+        LoadEvent::Done { result, .. } => Some(result.clone().expect("the page loads")),
+        _ => None,
+    });
+    let mut frames = oxide_core::frames::FrameTree::default();
+    let page = run_frames(&mut loader, &mut frames, TabId(1), page, |p, _| p.title.as_deref().is_some_and(|t| t.ends_with("page")));
+    let title = page.title.clone().unwrap();
+    let mut before: Vec<&str> = title.split(' ').collect();
+    assert_eq!(before.pop(), Some("page"));
+    before.sort();
+    assert_eq!(before, ["far", "gone", "slow"], "{title}");
+
+    // Frames that are left out hold nothing up.
+    let (mut loader, tab, page) = load(&format!("{log}<iframe src=https://site.example/></iframe>"));
+    let mut frames = oxide_core::frames::FrameTree::without_frames();
+    let started = Instant::now();
+    run_frames(&mut loader, &mut frames, tab, page, |p, _| p.title.as_deref() == Some("page"));
+    assert!(started.elapsed() < Duration::from_secs(8) && frames.all().count() == 0);
+}
+
 /// Loads `url` as a tab and runs it and its frames until its title is `title`.
 fn run_until_title(url: &str, title: &str) -> (Loader, oxide_core::frames::FrameTree, Arc<Page>) {
     let mut loader = Loader::new(HttpsMode::Permissive, Arc::new(|| {})).unwrap();
@@ -664,7 +803,7 @@ fn local_storage_is_shared_by_an_origins_pages_and_announced() {
         let p = Arc::new(Page {
             url: Url::parse(url).unwrap(),
             principal: Principal::of(&Url::parse(url).unwrap()),
-            top: Url::parse(url).unwrap(),
+            asker: oxide_net::Asker::page(&Url::parse(url).unwrap()),
             ..(*page).clone()
         });
         spawn(
@@ -743,7 +882,7 @@ fn websockets_run_through_the_broker() {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let url = Url::parse(&format!("http://{addr}/page")).unwrap();
-    let p = Arc::new(Page { url: url.clone(), principal: Principal::of(&url), top: url, ..(*page).clone() });
+    let p = Arc::new(Page { url: url.clone(), principal: Principal::of(&url), asker: oxide_net::Asker::page(&url), ..(*page).clone() });
     let storage = oxide_core::storage::LocalStorage::open(None);
     let _h = spawn(
         p,

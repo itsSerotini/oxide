@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use url::Url;
 
 use crate::cache::HttpCache;
-use crate::cookies::CookieJar;
+use crate::cookies::{Ask, Asker, CookieJar};
 use crate::{HttpsMode, NetError};
 
 const MAX_REDIRECTS: usize = 20;
@@ -53,6 +53,8 @@ pub struct Request {
     pub destination: Destination,
     /// The page the user is on; keys the cookie partition. Defaults to `url`.
     pub top_level: Option<Url>,
+    /// The site that asks, as [`Asker::site`] has it; `None` if the user does.
+    pub asked_by: Option<String>,
     pub method: Method,
     pub body: Option<Bytes>,
     /// Extra request headers (from scripts or forms). Headers the browser controls
@@ -72,6 +74,7 @@ impl Request {
             url,
             destination: Destination::Document,
             top_level: None,
+            asked_by: None,
             method: Method::GET,
             body: None,
             headers: Vec::new(),
@@ -81,11 +84,12 @@ impl Request {
         }
     }
 
-    pub fn subresource(url: Url, destination: Destination, top_level: &Url) -> Self {
+    pub fn subresource(url: Url, destination: Destination, asker: &Asker) -> Self {
         Self {
             url,
             destination,
-            top_level: Some(top_level.clone()),
+            top_level: Some(asker.top.clone()),
+            asked_by: Some(asker.site.clone()),
             method: Method::GET,
             body: None,
             headers: Vec::new(),
@@ -308,35 +312,24 @@ impl NetClient {
         self.inner.cookies.lock().clear();
     }
 
-    /// `document.cookie` for the top-level page at `url`.
-    pub fn document_cookie(&self, url: &Url) -> String {
-        self.inner.cookies.lock().script_cookies(url)
+    /// `document.cookie` for the document `by` at `url`.
+    pub fn document_cookie(&self, url: &Url, by: &Asker) -> String {
+        self.inner.cookies.lock().script_cookies(url, by)
     }
 
-    /// `document.cookie = value` on the top-level page at `url`.
-    pub fn set_document_cookie(&self, url: &Url, value: &str) {
-        self.inner.cookies.lock().set_from_script(url, value);
+    /// `document.cookie = value` on the document `by` at `url`.
+    pub fn set_document_cookie(&self, url: &Url, by: &Asker, value: &str) {
+        self.inner.cookies.lock().set_from_script(url, by, value);
     }
 
-    /// `document.cookie` for a page at `url` shown in the top-level page at `top`
-    /// (a frame: its cookies are partitioned by the top-level site).
-    pub fn document_cookie_in(&self, url: &Url, top: &Url) -> String {
-        self.inner.cookies.lock().script_cookies_in(url, top)
+    /// The `Cookie` header for a request of `by` to `url`.
+    pub(crate) fn cookie_header(&self, url: &Url, by: &Asker) -> Option<String> {
+        self.inner.cookies.lock().header_for(url, &by.top, by.ask(url))
     }
 
-    /// `document.cookie = value` on a page at `url` shown in the page at `top`.
-    pub fn set_document_cookie_in(&self, url: &Url, top: &Url, value: &str) {
-        self.inner.cookies.lock().set_from_script_in(url, top, value);
-    }
-
-    /// The `Cookie` header for a request to `url` from a page under `top`.
-    pub(crate) fn cookie_header(&self, url: &Url, top: &Url) -> Option<String> {
-        self.inner.cookies.lock().header_for(url, top)
-    }
-
-    /// Stores a `Set-Cookie` header of a response to `url` (from a page under `top`).
-    pub(crate) fn store_cookie(&self, url: &Url, top: &Url, header: &str) {
-        self.inner.cookies.lock().set_from_header(url, top, header);
+    /// Stores a `Set-Cookie` header of the response to one.
+    pub(crate) fn store_cookie(&self, url: &Url, by: &Asker, header: &str) {
+        self.inner.cookies.lock().set_from_header(url, &by.top, by.ask(url), header);
     }
 
     /// Applies the HTTPS policy to a URL before it hits the network.
@@ -392,7 +385,14 @@ impl NetClient {
         let mut body_bytes = req.body.clone();
         let mut extra = req.headers.clone();
         loop {
-            let top = req.top_level.clone().unwrap_or_else(|| url.clone());
+            let by = req.asked_by.clone();
+            let (top, ask) = match req.top_level.clone() {
+                Some(top) => {
+                    let ask = Asker { top: top.clone(), site: by.unwrap_or_default() }.ask(&url);
+                    (top, ask)
+                }
+                None => (url.clone(), Ask::for_tab(by.as_deref(), &url, !method.is_safe())),
+            };
             let key = cache_key(&url);
             // The request's headers, built before the cache lookup so `Vary` can see them.
             let mut outgoing = http::HeaderMap::new();
@@ -422,7 +422,7 @@ impl NetClient {
                 outgoing.insert(header::ACCEPT_ENCODING, http::HeaderValue::from_static("identity"));
             }
             if req.credentials
-                && let Some(c) = self.inner.cookies.lock().header_for(&url, &top)
+                && let Some(c) = self.inner.cookies.lock().header_for(&url, &top, ask)
                 && let Ok(value) = http::HeaderValue::from_str(&c)
             {
                 outgoing.insert(header::COOKIE, value);
@@ -469,7 +469,7 @@ impl NetClient {
 
             for v in parts.headers.get_all(header::SET_COOKIE).iter().filter(|_| req.credentials) {
                 if let Ok(s) = v.to_str() {
-                    self.inner.cookies.lock().set_from_header(&url, &top, s);
+                    self.inner.cookies.lock().set_from_header(&url, &top, ask, s);
                 }
             }
 

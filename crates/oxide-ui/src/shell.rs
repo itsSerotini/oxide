@@ -299,10 +299,12 @@ impl Shell {
             }
             Action::CloseSelect => self.select = None,
             Action::Navigate { tab, url, new_tab } => {
+                // A link of that page.
+                let by = Some(self.page_of(tab).map(|(_, p)| p.site()).unwrap_or_default());
                 if new_tab {
-                    self.browser.open_tab(&url);
+                    self.browser.open_tab_for(&url, by);
                 } else {
-                    self.browser.navigate(tab, &url);
+                    self.browser.navigate_with(tab, &url, None, by);
                     self.page_scroll.remove(&tab);
                 }
             }
@@ -313,6 +315,19 @@ impl Shell {
         }
         self.palette.invalidate();
         None
+    }
+
+    /// A page asks for the list of a `<select>` of its own. Only one that is on screen gets
+    /// it, as there is a single list: another tab's would close it.
+    pub fn open_select_for_page(&mut self, tab: TabId, nav: u64, node: oxide_html::NodeId) -> bool {
+        let root = self.frames.get(tab).map_or(tab, |f| f.root);
+        let ws = self.browser.workspace();
+        let shown = ws.active == Some(root) || ws.split == Some(root);
+        let current = shown && self.page_of(tab).is_some_and(|(n, _)| n == nav);
+        if current {
+            self.apply(Action::OpenSelect { tab, node }, Instant::now());
+        }
+        current
     }
 
     /// A tab starts to load a page the user was at `y` of before (0 for a new one).

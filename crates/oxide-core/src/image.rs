@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine;
 use oxide_css::style::Display;
 use oxide_html::{Document, NodeId};
-use oxide_net::{Destination, NetClient, Request};
+use oxide_net::{Asker, Destination, NetClient, Request};
 use url::Url;
 
 use crate::page::Page;
@@ -290,12 +290,12 @@ pub fn image_urls(page: &Page) -> Vec<Url> {
 
 /// Fetches and decodes one image into `images`, or records that it failed. Returns its
 /// intrinsic size (CSS px), `None` if it failed.
-pub async fn fetch_image(net: &NetClient, url: &Url, top: &Url, images: &ImageStore) -> Option<(f32, f32)> {
+pub async fn fetch_image(net: &NetClient, url: &Url, asker: &Asker, images: &ImageStore) -> Option<(f32, f32)> {
     let key = url.to_string();
     let fetched = if url.scheme() == "data" {
         data_url(url.as_str()).map(|(b, m)| (b, Some(m)))
     } else {
-        let req = Request::subresource(url.clone(), Destination::Image, top);
+        let req = Request::subresource(url.clone(), Destination::Image, asker);
         match net.fetch(req, &|_, _| {}).await {
             Ok(r) if r.status.is_success() => Some((r.body.to_vec(), r.content_type().map(str::to_string))),
             Ok(r) => {
@@ -345,7 +345,7 @@ pub async fn load_images(net: &NetClient, page: Arc<Page>, on_update: Arc<dyn Fn
         let on_update = on_update.clone();
         set.spawn(async move {
             let Ok(_permit) = permits.acquire().await else { return };
-            if fetch_image(&net, &url, &page.top, &page.images).await.is_some() {
+            if fetch_image(&net, &url, &page.asker, &page.images).await.is_some() {
                 on_update();
             }
         });

@@ -146,6 +146,7 @@ fn load_with_scripts(
     let mut nav = 1;
     loader.start(tab, nav, url, media);
     let mut page: Option<std::sync::Arc<oxide_core::page::Page>> = None;
+    let mut frames = oxide_core::frames::FrameTree::without_frames();
     let mut followed = 0;
     let mut resize = opts.resize;
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
@@ -183,9 +184,9 @@ fn load_with_scripts(
                     {
                         followed += 1;
                         nav += 1;
-                        page = None;
+                        let by = page.take().map(|p| p.site());
                         last_change = Instant::now();
-                        loader.start_with(tab, nav, target, post, media);
+                        loader.start_with(tab, nav, target, post, by, media);
                         continue 'load;
                     }
                 }
@@ -193,6 +194,7 @@ fn load_with_scripts(
             }
         }
         if let Some(p) = &page {
+            frames.sync(tab, nav, p, &mut loader);
             tell_geometry(&loader, tab, p, &media, &mut text, &mut laid_out);
         }
         if page.is_some() && last_change.elapsed() > settle {

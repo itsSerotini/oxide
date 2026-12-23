@@ -125,7 +125,7 @@ pub enum HostMsg {
         source: Option<NodeId>,
     },
     /// The frame an `<iframe>` element shows has its document. `remote`: another origin's,
-    /// which runs elsewhere (the renderer knows about its own).
+    /// which runs elsewhere (the renderer knows about its own), or none that could be had.
     FrameLoaded {
         node: NodeId,
         remote: bool,

@@ -12,11 +12,13 @@ use oxide_css::{StyleContext, Styles, Stylesheet, compute_styles, parse_styleshe
 use crate::image::ImageStore;
 use crate::origin::{Principal, Sandbox};
 use oxide_html::{Document, NodeId};
-use oxide_net::{Destination, NetClient, NetError, Request};
+use oxide_net::{Asker, Destination, NetClient, NetError, Request};
 use url::Url;
 
 /// Linked stylesheets fetched for a page as it loads.
 const MAX_STYLESHEETS: usize = 256;
+/// How many of them, and of their imports, arrive at a time.
+const SHEETS_AT_A_TIME: usize = 32;
 const MAX_IMPORT_DEPTH: usize = 4;
 /// Sheets one stylesheet may import, directly or not: each can import the same many again.
 const MAX_IMPORTS: usize = 256;
@@ -48,9 +50,9 @@ pub struct Page {
     pub principal: Principal,
     /// Its sandbox keeps its scripts from running.
     pub no_scripts: bool,
-    /// The top-level page's URL: requests and cookies are partitioned by its site.
-    /// The page's own URL, except in frames.
-    pub top: Url,
+    /// Who its requests are from. `top` is the top-level page, whose site partitions
+    /// cookies: the page itself, except in frames.
+    pub asker: Asker,
     /// Base URL for relative references (`<base href>` or the document URL).
     pub base: Url,
     pub status: u16,
@@ -83,8 +85,10 @@ pub struct Page {
 /// What a document in an `<iframe>` gets from around it.
 #[derive(Debug, Clone)]
 pub struct FrameLoad {
-    /// The top-level page's URL.
-    pub top: Url,
+    /// The document that shows it, as its own requests are.
+    pub around: Asker,
+    /// The site that asks for it (see [`Asker::site`]).
+    pub asked_by: String,
     /// Whose `about:` documents are: the origin and base URL of the page that asked.
     pub creator: (Principal, Url),
     pub sandbox: Sandbox,
@@ -132,7 +136,7 @@ fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, Stri
 }
 
 /// Fetches external scripts concurrently; results stay in document order.
-async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, page: &Url, top: &Url) -> Vec<PageScript> {
+async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, page: &Url, asker: &Asker) -> Vec<PageScript> {
     let found = collect_scripts(doc, base);
     let mut set = tokio::task::JoinSet::new();
     let mut out: Vec<Option<PageScript>> = vec![None; found.len()];
@@ -141,14 +145,14 @@ async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, page: &Url, 
             None => out[i] = Some(PageScript { node, name: "inline".into(), source: Ok(inline), module, external: false }),
             Some(u) => {
                 let net = net.clone();
-                let top = top.clone();
+                let asker = asker.clone();
                 let page = page.clone();
                 set.spawn(async move {
                     let name = u.to_string();
                     let source = if module {
-                        crate::script::fetch_module(&net, &u, &page, &top).await
+                        crate::script::fetch_module(&net, &u, &page, &asker).await
                     } else {
-                        fetch_script_text(&net, u, &page, &top).await
+                        fetch_script_text(&net, u, &page, &asker).await
                     };
                     (i, PageScript { node, name, source, module, external: true })
                 });
@@ -165,13 +169,13 @@ async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, page: &Url, 
 
 /// Fetches one script as text (used for parser and dynamically inserted scripts) for a
 /// document whose origin `page` names.
-pub async fn fetch_script_text(net: &NetClient, url: Url, page: &Url, top: &Url) -> Result<String, String> {
+pub async fn fetch_script_text(net: &NetClient, url: Url, page: &Url, asker: &Asker) -> Result<String, String> {
     if url.scheme() == "data" {
         return crate::image::data_url(url.as_str())
             .map(|(b, _)| String::from_utf8_lossy(&b).into_owned())
             .ok_or_else(|| "invalid data: URL".to_string());
     }
-    let req = Request::subresource(url, Destination::Script, top);
+    let req = Request::subresource(url, Destination::Script, asker);
     match net.fetch(req, &|_, _| {}).await {
         Ok(r) if r.status.is_success() => match crate::guard::may_run(&r, page)? {
             true => Ok(oxide_net::charset::decode(&r.body, r.content_type(), false).0),
@@ -226,12 +230,12 @@ fn http_version_of(r: &oxide_net::Response) -> &'static str {
 }
 
 /// Fetches a stylesheet or a font (`data:` URLs too).
-pub(crate) async fn fetch_style_resource(net: &NetClient, url: &Url, top: &Url) -> Result<oxide_net::Response, NetError> {
+pub(crate) async fn fetch_style_resource(net: &NetClient, url: &Url, asker: &Asker) -> Result<oxide_net::Response, NetError> {
     if url.scheme() == "data" {
         let (bytes, mime) = crate::image::data_url(url.as_str()).ok_or_else(|| NetError::InvalidUrl(url.to_string()))?;
         return Ok(oxide_net::Response::synthetic(url.clone(), &mime, bytes));
     }
-    net.fetch(Request::subresource(url.clone(), Destination::Style, top), &|_, _| {}).await
+    net.fetch(Request::subresource(url.clone(), Destination::Style, asker), &|_, _| {}).await
 }
 
 /// The page that shows a picture, video or sound opened by itself, as browsers make one.
@@ -255,40 +259,52 @@ fn file_document(content_type: &str, url: &Url) -> Option<String> {
     ))
 }
 
-/// Whether a response may be used as a stylesheet. Another origin's must say it is one:
-/// the renderer gets to read a sheet's text, and shouldn't get to read anything else.
-fn is_css(content_type: Option<&str>) -> bool {
-    let essence = content_type.unwrap_or("").split(';').next().unwrap_or("").trim();
-    essence.is_empty() || essence.eq_ignore_ascii_case("text/css")
+/// What the fetches of a page's stylesheets share.
+#[derive(Clone)]
+pub(crate) struct SheetLoad {
+    /// Whose room for text they take.
+    store: Arc<SheetStore>,
+    /// So many files arrive at a time.
+    turns: Arc<tokio::sync::Semaphore>,
+    /// How many files the sheet imported so far.
+    imported: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-#[cfg(test)]
-#[test]
-fn only_stylesheets_pass_as_css() {
-    assert!(is_css(None) && is_css(Some("Text/CSS; charset=utf-8")));
-    assert!(!is_css(Some("application/json")) && !is_css(Some("text/html")));
+impl SheetLoad {
+    /// For one stylesheet and what it imports.
+    pub fn new(store: Arc<SheetStore>, turns: Arc<tokio::sync::Semaphore>) -> Self {
+        Self { store, turns, imported: Arc::default() }
+    }
 }
 
 /// Fetches a stylesheet and, recursively, its `@import`s, in cascade order (`None`: the
 /// sheet itself failed).
-pub(crate) async fn fetch_sheet(net: NetClient, url: Url, page: Url, top: Url, ctx: MediaContext) -> Option<Vec<SheetPart>> {
-    fetch_sheet_in(net, url, page, top, ctx, Vec::new(), 0, Arc::default()).await
+pub(crate) async fn fetch_sheet(
+    net: NetClient,
+    url: Url,
+    page: Url,
+    asker: Asker,
+    ctx: MediaContext,
+    load: SheetLoad,
+) -> Option<Vec<SheetPart>> {
+    fetch_sheet_in(net, url, page, asker, ctx, Vec::new(), 0, load).await
 }
 
-/// `media`: the import conditions that led here. `imported`: how many were, so far.
+/// `media`: the import conditions that led here.
 #[allow(clippy::too_many_arguments)]
 fn fetch_sheet_in(
     net: NetClient,
     url: Url,
     page: Url,
-    top: Url,
+    asker: Asker,
     ctx: MediaContext,
     media: Vec<String>,
     depth: usize,
-    imported: Arc<std::sync::atomic::AtomicUsize>,
+    load: SheetLoad,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<SheetPart>>> + Send>> {
     Box::pin(async move {
-        let resp = match fetch_style_resource(&net, &url, &top).await {
+        let turn = load.turns.acquire().await.ok()?;
+        let resp = match fetch_style_resource(&net, &url, &asker).await {
             Ok(r) if r.status.is_success() => r,
             Ok(r) => {
                 tracing::debug!(url = %url, status = %r.status, "stylesheet HTTP error");
@@ -299,11 +315,16 @@ fn fetch_sheet_in(
                 return None;
             }
         };
-        if !is_css(resp.content_type()) && resp.url.origin() != page.origin() {
+        if !crate::guard::may_style(&resp, &page) {
             tracing::debug!(url = %url, content_type = ?resp.content_type(), "not a stylesheet");
             return None;
         }
         let text = oxide_net::charset::decode(&resp.body, resp.content_type(), false).0;
+        if !load.store.take(text.len()) {
+            tracing::debug!(url = %url, "too much CSS for one page");
+            return None;
+        }
+        drop(turn);
         let mut out = Vec::new();
         // Only sheets that mention `@import` are parsed for them here.
         if depth < MAX_IMPORT_DEPTH && text.contains("@import") {
@@ -311,14 +332,14 @@ fn fetch_sheet_in(
             let mut set = tokio::task::JoinSet::new();
             for (i, (u, m)) in sheet.imports().filter(|(_, m)| sheets::could_match(m, &ctx)).enumerate() {
                 let Ok(u) = resp.url.join(u) else { continue };
-                if imported.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MAX_IMPORTS {
+                if load.imported.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MAX_IMPORTS {
                     break;
                 }
                 let mut media = media.clone();
                 if !m.is_empty() {
                     media.push(m.to_css());
                 }
-                let fut = fetch_sheet_in(net.clone(), u, page.clone(), top.clone(), ctx, media, depth + 1, imported.clone());
+                let fut = fetch_sheet_in(net.clone(), u, page.clone(), asker.clone(), ctx, media, depth + 1, load.clone());
                 set.spawn(async move { (i, fut.await) });
             }
             let mut results = set.join_all().await;
@@ -337,15 +358,17 @@ pub async fn load_page(
     media: MediaContext,
     progress: Arc<dyn Fn(f32) + Send + Sync>,
 ) -> Result<Page, PageError> {
-    load_page_with(net, url, None, None, media, progress).await
+    load_page_with(net, url, None, None, None, media, progress).await
 }
 
 /// Like [`load_page`]; `post` sends the document request as a POST form submission,
-/// and `top` loads it as a frame of the top-level page at that URL.
+/// `asked_by` is the site whose page asks for it ([`Page::site`]; `None`: the user), and
+/// `frame` loads it in one.
 pub async fn load_page_with(
     net: &NetClient,
     url: Url,
     post: Option<crate::PostBody>,
+    asked_by: Option<String>,
     frame: Option<FrameLoad>,
     media: MediaContext,
     progress: Arc<dyn Fn(f32) + Send + Sync>,
@@ -355,7 +378,6 @@ pub async fn load_page_with(
 
     // 1. Document (0–60% of the bar).
     let p = progress.clone();
-    let top = frame.as_ref().map(|f| f.top.clone());
     let resp = if let Some(f) = frame.as_ref().filter(|_| url.scheme() == "about") {
         oxide_net::Response::synthetic(url, "text/html;charset=utf-8", f.html.clone().unwrap_or_default().into_bytes())
     } else if url.scheme() == "data" {
@@ -365,7 +387,10 @@ pub async fn load_page_with(
         oxide_net::Response::synthetic(url, &mime, bytes)
     } else {
         let mut req = Request::document(url);
-        req.top_level = top.clone();
+        (req.top_level, req.asked_by) = match &frame {
+            Some(f) => (Some(f.around.top.clone()), Some(f.asked_by.clone())),
+            None => (None, asked_by),
+        };
         if let Some(p) = post {
             req = req.with_body(oxide_net::Method::POST, Some(p.body.into()), Some(&p.content_type));
         }
@@ -402,7 +427,13 @@ pub async fn load_page_with(
         Some(c) => c.0.clone(),
         None => Principal::of(&final_url),
     };
-    let top = top.unwrap_or_else(|| final_url.clone());
+    let asker = match &frame {
+        // In a page of another site, or in a frame of one, it is nobody's.
+        Some(f) => {
+            Asker { top: f.around.top.clone(), site: if f.around.site == principal.site() { principal.site() } else { String::new() } }
+        }
+        None => Asker { top: final_url.clone(), site: principal.site() },
+    };
     let status = resp.status.as_u16();
     let http_version = http_version_of(&resp);
 
@@ -435,8 +466,16 @@ pub async fn load_page_with(
     let base = sheets::base_url(&document, &loaded_from);
     let store = Arc::new(SheetStore::default());
     let mut set = tokio::task::JoinSet::new();
+    let turns = Arc::new(tokio::sync::Semaphore::new(SHEETS_AT_A_TIME));
     for u in store.assemble(&document, &loaded_from, &media).missing.into_iter().take(MAX_STYLESHEETS) {
-        let fut = fetch_sheet(net.clone(), u.clone(), principal.url().clone(), top.clone(), media);
+        let fut = fetch_sheet(
+            net.clone(),
+            u.clone(),
+            principal.url().clone(),
+            asker.clone(),
+            media,
+            SheetLoad::new(store.clone(), turns.clone()),
+        );
         let store = store.clone();
         set.spawn(async move {
             let parts = fut.await;
@@ -469,7 +508,7 @@ pub async fn load_page_with(
     stats.style_rules = sheets.iter().map(Stylesheet::style_rule_count).sum();
 
     // Scripts are fetched now and run later on the tab's script thread.
-    let scripts = if sandbox.no_scripts { Vec::new() } else { fetch_scripts(net, &document, &base, principal.url(), &top).await };
+    let scripts = if sandbox.no_scripts { Vec::new() } else { fetch_scripts(net, &document, &base, principal.url(), &asker).await };
     let scripts = Arc::new(scripts);
 
     // 4. Cascade (rayon inside, so keep it off the async workers).
@@ -509,7 +548,7 @@ pub async fn load_page_with(
         url: final_url,
         principal,
         no_scripts: sandbox.no_scripts,
-        top,
+        asker,
         base,
         images: Arc::new(ImageStore::default()),
         fonts: Default::default(),
@@ -546,6 +585,11 @@ pub fn load_blocking(url: Url, media: MediaContext) -> Result<Page, PageError> {
 }
 
 impl Page {
+    /// The site it is of, for the tabs it opens or takes elsewhere.
+    pub fn site(&self) -> String {
+        self.principal.site()
+    }
+
     /// Headings (`h1`–`h3`) with their computed font size, for the outline view.
     pub fn outline(&self, limit: usize) -> Vec<(u8, String, NodeId)> {
         let doc = &self.document;

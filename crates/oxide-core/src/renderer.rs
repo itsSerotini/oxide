@@ -193,12 +193,17 @@ enum Load {
     /// `DOMContentLoaded` has fired. `load` waits for the first layout, as handlers measure
     /// things; but not for long, as nobody lays out what isn't shown.
     Layout(Instant),
+    /// `load` waits for the frames in it, until then.
+    Frames(Instant),
     /// `load` has fired.
     Done,
 }
 
 /// How long `load` waits for a layout.
 const LAYOUT_WAIT: Duration = Duration::from_millis(500);
+
+/// How long `load` waits for frames. One that takes longer shouldn't hold the page up.
+const FRAMES_WAIT: Duration = Duration::from_secs(10);
 
 /// One document: the page's own, or that of a same-origin frame.
 struct Doc {
@@ -212,6 +217,8 @@ struct Doc {
     /// Decodes for its media elements, once it has any.
     media: Option<Engine>,
     load: Load,
+    /// The `<iframe>`s that had their `load`.
+    frames: std::collections::HashSet<NodeId>,
     scripts: usize,
     start: Instant,
 }
@@ -248,8 +255,17 @@ pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>
         rt.wake_with(Arc::new(move || engine.send(Inbox::Engine)));
     }
     let mut r = Renderer { rt, docs: Vec::new(), caps: oxide_media::decode::probe(), inbox: inbox_tx };
-    let page =
-        Doc { no: 0, realm: 0, place: None, link: link.clone(), media: None, load: Load::Scripts, scripts: init.scripts.len(), start };
+    let page = Doc {
+        no: 0,
+        realm: 0,
+        place: None,
+        link: link.clone(),
+        media: None,
+        load: Load::Scripts,
+        frames: Default::default(),
+        scripts: init.scripts.len(),
+        start,
+    };
     r.start(page, &init, || progress.set_compiling(false));
 
     loop {
@@ -260,7 +276,7 @@ pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>
         }
         progress.set_idle(true);
         let waiting = r.docs.iter().filter_map(|d| match d.load {
-            Load::Layout(until) => Some(until),
+            Load::Layout(until) | Load::Frames(until) => Some(until),
             _ => None,
         });
         let msg = match r.rt.next_deadline().into_iter().chain(waiting).min() {
@@ -284,6 +300,8 @@ pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>
             }
             r.receive(doc, m);
         }
+        // Timers of frames that are gone don't run any more.
+        r.rt.sweep_frames();
         r.rt.run_timers(Instant::now());
         r.rt.sweep_frames();
         r.settle();
@@ -336,6 +354,9 @@ impl Renderer {
         let all: Vec<u64> = self.docs.iter().map(|d| d.no).collect();
         for &no in &all {
             self.service(no);
+        }
+        // From the inside out: a frame's `load` comes before that of the page around it.
+        for &no in all.iter().rev() {
             self.finish_loading(no);
         }
         for no in all {
@@ -357,7 +378,9 @@ impl Renderer {
         let Some(i) = self.select(no) else { return };
         match self.docs[i].load {
             Load::Scripts if !self.rt.modules_pending() => {
-                self.docs[i].load = Load::Layout(Instant::now() + LAYOUT_WAIT);
+                // Without scripts there is nothing to measure.
+                let wait = if self.docs[i].scripts > 0 || self.docs[i].place.is_none() { LAYOUT_WAIT } else { Duration::ZERO };
+                self.docs[i].load = Load::Layout(Instant::now() + wait);
                 self.rt.lifecycle("interactive");
                 self.service(no);
                 self.publish(no);
@@ -365,6 +388,10 @@ impl Renderer {
                 d.link.send(FromPage::ScriptsRan { count: d.scripts, ms: d.start.elapsed().as_millis() as u64 });
             }
             Load::Layout(until) if self.rt.laid_out() || Instant::now() >= until => {
+                self.docs[i].load = Load::Frames(Instant::now() + FRAMES_WAIT);
+                self.finish_loading(no);
+            }
+            Load::Frames(until) if !self.awaits_frames(i) || Instant::now() >= until => {
                 self.docs[i].load = Load::Done;
                 self.rt.lifecycle("complete");
                 self.service(no);
@@ -375,12 +402,25 @@ impl Renderer {
         }
     }
 
+    /// Whether document `i` (which is selected) has frames that are still loading.
+    fn awaits_frames(&self, i: usize) -> bool {
+        let shown = &self.docs[i].frames;
+        self.rt.with_document(|doc| {
+            let is = |n: NodeId, f: &dyn Fn(&oxide_html::ElementData) -> bool| doc.element(n).is_some_and(f);
+            let iframes = doc.descendants(oxide_html::Document::ROOT).filter(|&n| is(n, &|e| &*e.name == "iframe"));
+            // Those the browser shows (see `FrameTree::sync`). Lazy ones hold nothing up.
+            let shows = iframes.take(crate::frames::MAX_FRAMES_PER_PAGE);
+            shows.filter(|&n| !is(n, &|e| e.attr("loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy")))).any(|n| !shown.contains(&n))
+        })
+    }
+
     /// `load` at the `<iframe>` element that shows document `i`.
     fn frame_loaded(&mut self, i: usize) {
         if let Some((parent, node)) = self.docs[i].place
-            && self.select(parent).is_some()
+            && let Some(p) = self.select(parent)
             && self.rt.is_connected(node)
         {
+            self.docs[p].frames.insert(node);
             self.rt.fire(node, "load");
         }
     }
@@ -433,6 +473,7 @@ impl Renderer {
                     // Its own scripts come first: see `finish_loading`.
                     return;
                 }
+                self.docs[i].frames.insert(node);
                 self.rt.fire(node, "load");
             }
             Inbox::Host(m) => {
@@ -466,6 +507,7 @@ impl Renderer {
             link,
             media: None,
             load: if loaded { Load::Done } else { Load::Scripts },
+            frames: Default::default(),
             scripts: init.scripts.len(),
             start,
         };

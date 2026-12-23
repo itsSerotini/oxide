@@ -49,7 +49,12 @@ pub struct SheetStore {
     links: Mutex<HashMap<String, Option<Loaded>>>,
     /// Inline sheets of the latest document, by base URL and text.
     inline: Mutex<HashMap<InlineKey, Stylesheet>>,
+    /// Bytes of text [taken](Self::take).
+    taken: std::sync::atomic::AtomicUsize,
 }
+
+/// Text all loaded sheets of a page may have. Large sites have a few MB.
+const MAX_TEXT: usize = 64 << 20;
 
 /// A document's sheets, as far as they have loaded.
 #[derive(Debug, Default)]
@@ -128,6 +133,19 @@ fn with_conditions(sheet: &Stylesheet, extra: &[MediaList]) -> Stylesheet {
 }
 
 impl SheetStore {
+    /// Takes room for `bytes` more of loaded text, if there is as much left.
+    pub fn take(&self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut taken = self.taken.load(Relaxed);
+        while let Some(all) = taken.checked_add(bytes).filter(|t| *t <= MAX_TEXT) {
+            match self.taken.compare_exchange_weak(taken, all, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => taken = now,
+            }
+        }
+        false
+    }
+
     /// Whether `url` has loaded (`Some(true)`), failed, or isn't settled (`None`).
     pub fn outcome(&self, url: &str) -> Option<bool> {
         self.links.lock().unwrap_or_else(|e| e.into_inner()).get(url).map(Option::is_some)
@@ -215,6 +233,7 @@ mod tests {
              <style>@import 'i.css'; b{}</style><link rel='alternate stylesheet' href=alt.css><link rel=stylesheet href=s.css>",
         );
         let store = SheetStore::default();
+        assert!(store.take(MAX_TEXT - 1) && !store.take(2) && store.take(1) && !store.take(1));
         let a = store.assemble(&doc, &url, &ctx);
         assert_eq!(a.missing.iter().map(Url::as_str).collect::<Vec<_>>(), ["https://a.test/x/s.css", "https://a.test/x/i.css"]);
         assert_eq!(a.sheets.len(), 2);

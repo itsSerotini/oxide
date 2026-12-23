@@ -214,9 +214,9 @@ pub(crate) async fn load_faces(net: &NetClient, page: &Page, faces: Vec<FontFace
     let mut set = tokio::task::JoinSet::new();
     for face in faces.into_iter().take(MAX_FONTS) {
         let Ok(url) = page.base.join(&face.url) else { continue };
-        let (net, top) = (net.clone(), page.top.clone());
+        let (net, asker) = (net.clone(), page.asker.clone());
         set.spawn(async move {
-            let resp = crate::page::fetch_style_resource(&net, &url, &top).await.ok()?;
+            let resp = crate::page::fetch_style_resource(&net, &url, &asker).await.ok()?;
             if !resp.status.is_success() {
                 return None;
             }

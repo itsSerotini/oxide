@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::Url;
 
-use crate::{NetClient, NetError, USER_AGENT};
+use crate::{Asker, NetClient, NetError, USER_AGENT};
 
 /// Largest message a page may send or receive.
 pub const MAX_MESSAGE: usize = 64 << 20;
@@ -153,9 +153,9 @@ fn http_equivalent(url: &Url) -> Result<Url, NetError> {
 }
 
 impl NetClient {
-    /// Opens a WebSocket to `url` for a page of `origin` (its serialized origin) shown
-    /// under the top-level page `top`, offering `protocols`.
-    pub async fn websocket(&self, url: &Url, protocols: &[String], origin: &str, top: &Url) -> Result<Connection, NetError> {
+    /// Opens a WebSocket to `url` for a page of `origin` (its serialized origin), the
+    /// document `by`, offering `protocols`.
+    pub async fn websocket(&self, url: &Url, protocols: &[String], origin: &str, by: &Asker) -> Result<Connection, NetError> {
         let http = self.upgrade(http_equivalent(url)?)?;
         let secure = http.scheme() == "https";
         let mut ws_url = http.clone();
@@ -186,7 +186,7 @@ impl NetClient {
         if !protocols.is_empty() {
             headers.insert("sec-websocket-protocol", value(&protocols.join(", "))?);
         }
-        if let Some(c) = self.cookie_header(&http, top) {
+        if let Some(c) = self.cookie_header(&http, by) {
             headers.insert("cookie", value(&c)?);
         }
         let mut config = WebSocketConfig::default();
@@ -200,7 +200,7 @@ impl NetClient {
 
         for c in resp.headers().get_all("set-cookie") {
             if let Ok(c) = c.to_str() {
-                self.store_cookie(&http, top, c);
+                self.store_cookie(&http, by, c);
             }
         }
         let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
@@ -250,9 +250,10 @@ mod tests {
         });
         let net = NetClient::new(HttpsMode::Permissive);
         let top = Url::parse(&format!("http://{addr}/page")).unwrap();
-        net.store_cookie(&top, &top, "sid=42");
+        let page = Asker::page(&top);
+        net.store_cookie(&top, &page, "sid=42; SameSite=Strict");
         let url = Url::parse(&format!("ws://{addr}/socket")).unwrap();
-        let mut conn = net.websocket(&url, &["chat".into(), "other".into()], "http://example.test", &top).await.unwrap();
+        let mut conn = net.websocket(&url, &["chat".into(), "other".into()], "http://example.test", &page).await.unwrap();
         assert_eq!(conn.protocol, "chat");
         conn.socket.send(Message::Text("hi".into())).await.unwrap();
         assert_eq!(conn.socket.next().await.unwrap().unwrap(), Message::Text("echo hi".into()));
@@ -267,7 +268,7 @@ mod tests {
     #[tokio::test]
     async fn https_only_upgrades_ws_and_refuses_other_schemes() {
         let net = NetClient::new(HttpsMode::HttpsOnly);
-        let top = Url::parse("https://a.test/").unwrap();
+        let top = Asker::page(&Url::parse("https://a.test/").unwrap());
         let bad = net.websocket(&Url::parse("ftp://a.test/").unwrap(), &[], "https://a.test", &top).await;
         assert!(matches!(bad, Err(NetError::UnsupportedScheme(_))));
         assert_eq!(net.upgrade(http_equivalent(&Url::parse("ws://a.test:80/x").unwrap()).unwrap()).unwrap().as_str(), "https://a.test/x");

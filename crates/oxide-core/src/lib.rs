@@ -70,17 +70,22 @@ pub struct LoadRequest {
     pub url: url::Url,
     /// Set for a POST form submission; `None` is a GET.
     pub post: Option<PostBody>,
+    /// The site whose page asks for it (`None`: the user).
+    pub asked_by: Option<String>,
     /// How far down the page was when the user last saw this history entry.
     pub scroll: f32,
 }
 
 /// Whose a history entry is, for as long as its document is around.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Place {
     /// The navigation that loaded the document, and the document's number for the entry.
     pub nav: u64,
     pub entry: u32,
     pub scroll: f32,
+    /// The site whose page led here (`None`: the user did). Coming back to it or loading
+    /// it again is asking the same way.
+    pub asked_by: Option<String>,
 }
 
 /// Entries a tab keeps; the oldest go first.
@@ -118,7 +123,7 @@ impl Tab {
     }
 
     pub fn place(&self, i: usize) -> Place {
-        self.places.get(i).copied().unwrap_or_default()
+        self.places.get(i).cloned().unwrap_or_default()
     }
 
     fn place_mut(&mut self) -> &mut Place {
@@ -369,9 +374,9 @@ impl Browser {
                 t.nav = nav;
                 let place = t.place_mut();
                 (place.nav, place.entry) = (nav, 0);
-                let scroll = place.scroll;
+                let (scroll, asked_by) = (place.scroll, place.asked_by.clone());
                 self.next_nav += 1;
-                self.pending.push(LoadRequest { tab: id, nav, url, post: post.clone(), scroll });
+                self.pending.push(LoadRequest { tab: id, nav, url, post, asked_by, scroll });
             }
             Err(e) => {
                 t.load = LoadState::Failed(PageError::Net(oxide_net::NetError::InvalidUrl(e.to_string())));
@@ -441,13 +446,15 @@ impl Browser {
             }
             LoadEvent::Navigate { tab, nav, url, post, replace, .. } => {
                 let Some(t) = self.tab_mut_any(tab).filter(|t| t.nav == nav) else { return false };
+                let by = t.page().map(|p| p.site()).unwrap_or_default();
                 if replace {
+                    t.place_mut().asked_by = Some(by);
                     let c = t.cursor;
                     t.history[c] = url;
                     t.title = title_for_url(t.url());
                     self.request_load_with(tab, post);
                 } else {
-                    self.navigate_with(tab, &url, post);
+                    self.navigate_with(tab, &url, post, Some(by));
                 }
                 true
             }
@@ -457,7 +464,9 @@ impl Browser {
                 let find = |t: &Tab, entry| (0..t.history.len()).find(|&i| (t.place(i).nav, t.place(i).entry) == (nav, entry));
                 match change {
                     C::Push { url, entry } => {
-                        t.push_entry(&url, Place { nav, entry, scroll: 0.0 });
+                        // The page's own address, so of its own site.
+                        let asked_by = t.page().map(|p| p.site());
+                        t.push_entry(&url, Place { nav, entry, scroll: 0.0, asked_by });
                         let visit = HistoryEntry { url, title: t.title.clone() };
                         self.visited(visit);
                     }
@@ -611,7 +620,13 @@ impl Browser {
 
     /// Opens `url` in a new tab after the active one and focuses it.
     pub fn open_tab(&mut self, url: &str) -> TabId {
+        self.open_tab_for(url, None)
+    }
+
+    /// Like [`Browser::open_tab`], for a page of the site `asked_by`.
+    pub fn open_tab_for(&mut self, url: &str, asked_by: Option<String>) -> TabId {
         let mut tab = self.make_tab(url);
+        tab.place_mut().asked_by = asked_by;
         let id = tab.id;
         let ws = self.workspace_mut();
         let at = ws.active.and_then(|a| ws.tabs.iter().position(|t| t.id == a)).map_or(ws.tabs.len(), |i| i + 1);
@@ -644,14 +659,15 @@ impl Browser {
     }
 
     pub fn navigate(&mut self, id: TabId, url: &str) {
-        self.navigate_with(id, url, None);
+        self.navigate_with(id, url, None, None);
     }
 
     /// Navigates with an optional POST body (form submission). History keeps the URL
-    /// only: going back to it reloads it with GET.
-    pub fn navigate_with(&mut self, id: TabId, url: &str, post: Option<PostBody>) {
+    /// only: going back to it reloads it with GET. `asked_by`: the site whose page wants
+    /// it (`None`: the user).
+    pub fn navigate_with(&mut self, id: TabId, url: &str, post: Option<PostBody>, asked_by: Option<String>) {
         if let Some(t) = self.tab_mut(id) {
-            t.push_entry(url, Place::default());
+            t.push_entry(url, Place { asked_by, ..Place::default() });
             t.title = title_for_url(url);
         }
         self.request_load_with(id, post);
@@ -685,8 +701,8 @@ impl Browser {
     }
 
     pub fn duplicate(&mut self, id: TabId) {
-        if let Some(url) = self.tab(id).map(|t| t.url().to_string()) {
-            self.open_tab(&url);
+        if let Some((url, by)) = self.tab(id).map(|t| (t.url().to_string(), t.place(t.cursor).asked_by)) {
+            self.open_tab_for(&url, by);
         }
     }
 
@@ -868,6 +884,38 @@ mod load_tests {
             b.navigate(id, &format!("https://example.org/{i}"));
         }
         assert_eq!((b.tab(id).unwrap().history.len(), b.tab(id).unwrap().url()), (100, "https://example.org/149"));
+    }
+
+    /// Cookies depend on which site asks: coming back or loading again is no other way in.
+    #[test]
+    fn a_page_keeps_who_asked_for_it() {
+        let mut b = Browser::with_demo_session();
+        let asked = |b: &mut Browser| b.take_load_requests().pop().expect("a load").asked_by;
+        let id = b.open_tab("https://a.example.org/");
+        assert_eq!(asked(&mut b), None, "the user");
+        let nav = b.tab(id).unwrap().nav;
+        let page = |url: &str| {
+            let doc = crate::page::load_blocking(url::Url::parse("data:text/html,x").unwrap(), Default::default()).unwrap();
+            Arc::new(Page { principal: origin::Principal::of(&url::Url::parse(url).unwrap()), url: url::Url::parse(url).unwrap(), ..doc })
+        };
+        b.apply_load_event(LoadEvent::Done { tab: id, nav, result: Ok(page("https://a.example.org/")) });
+        let to = |url: &str, nav| LoadEvent::Navigate { tab: id, nav, url: url.into(), post: None, replace: false, sandbox: None };
+        assert!(b.apply_load_event(to("https://bank.test/pay", nav)));
+        let by = Some("example.org".to_string());
+        assert_eq!(asked(&mut b), by);
+        b.reload(id);
+        assert_eq!(asked(&mut b), by);
+        b.duplicate(id);
+        assert_eq!(asked(&mut b), by);
+        b.activate(id);
+        b.go_back(id);
+        assert_eq!(asked(&mut b), None);
+        b.go_forward(id);
+        assert_eq!(asked(&mut b), by);
+        b.navigate(id, "https://bank.test/pay");
+        assert_eq!(asked(&mut b), None, "typed by the user");
+        b.open_tab_for("https://bank.test/", by.clone());
+        assert_eq!(asked(&mut b), by);
     }
 
     #[test]

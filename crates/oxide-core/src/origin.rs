@@ -46,6 +46,11 @@ impl Principal {
         (self.opaque == 0).then_some(&self.url)
     }
 
+    /// The site it is of (empty: none).
+    pub fn site(&self) -> String {
+        self.named_by().map(oxide_net::cookies::site_of).unwrap_or_default()
+    }
+
     /// A URL of the origin, for requests: an opaque one is no server's.
     pub fn url(&self) -> &Url {
         &self.url

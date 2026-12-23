@@ -50,11 +50,27 @@ pub struct Watchdog {
     pending: Option<(u64, Instant)>,
     last_ping: Option<Instant>,
     reported: bool,
+    /// Since when a process has been starting that hasn't said it is ready.
+    starting: Option<Instant>,
 }
+
+/// How long a process may take to be ready. Loaded machines need seconds; one that takes
+/// this long never will be.
+const START_LIMIT: Duration = Duration::from_secs(60);
 
 impl Watchdog {
     pub fn new(config: WatchdogConfig) -> Self {
-        Self { config, seq: 0, pending: None, last_ping: None, reported: false }
+        Self { config, seq: 0, pending: None, last_ping: None, reported: false, starting: None }
+    }
+
+    /// For a renderer that is a process started `now`: it can't answer before it says that
+    /// it is [`ready`](Self::ready).
+    pub fn of_process(config: WatchdogConfig, now: Instant) -> Self {
+        Self { starting: Some(now), ..Self::new(config) }
+    }
+
+    pub fn ready(&mut self) {
+        self.starting = None;
     }
 
     /// How long the broker may sleep before the next [`Watchdog::tick`] is useful.
@@ -64,6 +80,9 @@ impl Watchdog {
 
     /// Advances the clock.
     pub fn tick(&mut self, now: Instant) -> WatchAction {
+        if let Some(since) = self.starting {
+            return if now.saturating_duration_since(since) >= START_LIMIT { WatchAction::Kill } else { WatchAction::None };
+        }
         match self.pending {
             None => {
                 if self.last_ping.is_some_and(|t| now.saturating_duration_since(t) < self.config.interval) {
@@ -141,6 +160,17 @@ mod tests {
             let WatchAction::Ping(seq) = w.tick(now) else { panic!("expected a ping") };
             assert!(!w.pong(seq));
         }
+    }
+
+    #[test]
+    fn a_process_that_never_gets_ready_is_killed() {
+        let t0 = Instant::now();
+        let mut w = Watchdog::of_process(cfg(), t0);
+        assert_eq!(w.tick(secs(t0, 59)), WatchAction::None, "it may be slow");
+        assert_eq!(w.tick(secs(t0, 60)), WatchAction::Kill);
+        let mut w = Watchdog::of_process(cfg(), t0);
+        w.ready();
+        assert_eq!(w.tick(secs(t0, 60)), WatchAction::Ping(1), "from then on it answers");
     }
 
     #[test]

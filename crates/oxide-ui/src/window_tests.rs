@@ -83,6 +83,20 @@ impl Window {
     }
 }
 
+/// There is one list for the window: a tab in the background can't close another's.
+#[test]
+fn only_a_page_on_screen_opens_a_list() {
+    let mut w = Window::new("<select id=s><option>a<option>b</select>");
+    let (tab, node) = (w.tab, w.id("s"));
+    let nav = w.shell.browser.tab(tab).unwrap().nav;
+    assert!(!w.shell.open_select_for_page(tab, nav + 1, node) && w.shell.select.is_none());
+    assert!(w.shell.open_select_for_page(tab, nav, node) && w.shell.select.is_some());
+    w.shell.browser.open_tab("oxide://about");
+    assert!(!w.shell.open_select_for_page(tab, nav, node));
+    assert!(w.shell.select.take().is_some(), "the list that was open stays");
+    assert!(!w.shell.open_select_for_page(tab, nav, node) && w.shell.select.is_none());
+}
+
 #[test]
 fn a_page_come_back_to_is_where_it_was() {
     let mut w = Window::new("<div style='height:3000px'></div>");

@@ -80,9 +80,9 @@ impl Browser {
                     LoadEvent::Navigate { nav: n, url: to, post, .. } if n == nav => {
                         let Ok(to) = url.join(&to) else { continue };
                         nav += 1;
-                        page = None;
+                        let by = page.take().map(|p| p.site());
                         frames.retain_tabs(|_| false, &mut loader);
-                        loader.start_with(TAB, nav, to, post, media);
+                        loader.start_with(TAB, nav, to, post, by, media);
                     }
                     _ => {}
                 }
