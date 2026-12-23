@@ -35,6 +35,7 @@ What is implemented today, by subsystem.
 - Cookie jar partitioned by top-level site (registrable domain from the public-suffix list), with `SameSite`, `Secure`, `HttpOnly` and persistent cookies; cookies for a public suffix are refused.
 - CORS for script requests, including preflights and credentialed requests.
 - WebSocket client connections (RFC 6455) for pages, made by the browser with the page's cookies, origin and HTTPS policy.
+- Ad and tracker blocking with EasyList and EasyPrivacy, for every kind of request. The lists update themselves, and the shield in the title bar turns it off for a site or everywhere.
 - Charset detection: BOM, `Content-Type`, `<meta>` prescan, then UTF-8.
 
 **HTML and CSS** (`oxide-html`, `oxide-css`)
@@ -78,10 +79,15 @@ What is implemented today, by subsystem.
 - On Windows, renderers drop their privileges, run at Low integrity and sit in a job object with memory and UI limits. A crashed renderer shows a recovery page without affecting other tabs; a hung one is flagged after 10 s (Wait / Stop page) and stopped after 30 s.
 - A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists), persistent cookies and each site's `localStorage` (partitioned by top-level site). The previous session is restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies with site storage.
 
+**Video and sound** (`oxide-media`)
+- MP4 (H.264, AAC) and WebM (VP8, VP9, AV1; Vorbis, Opus) files and Media Source Extensions, decoded by Windows in hardware where it can. VP9 and AV1 need Windows' decoder for them.
+
 **Browser UI** (`oxide-ui`)
 - Collapsible, resizable sidebar with navigation controls, omnibox, pinned essentials, workspaces and tree-style tab groups.
 - Floating command palette (`Ctrl+K` / `Ctrl+L`) with fuzzy search over open tabs, commands, workspaces, bookmarks and history; text that isn't a URL is searched on DuckDuckGo.
 - Split view, zen (fullscreen) mode, dark and light themes, background-tab hibernation after 10 minutes.
+- Downloads (`Ctrl+J`): progress, cancel, retry, open and show in folder. Existing files are never overwritten, and a page that saves several files at once has to ask.
+- A context menu for links and images in pages.
 - Internal pages: `oxide://newtab`, `oxide://about`, and `oxide://tokens`, a live specimen of the design system.
 - Docked DevTools (`F12`): an Elements panel with the DOM tree, computed styles and an element picker; a Console that shows the page's output and runs JavaScript in it; and a Network panel with a waterfall. `oxide --devtools` opens it at startup.
 
@@ -106,6 +112,8 @@ URL ─► oxide-net ─► oxide-html ─► oxide-css ─► oxide-layout ─�
 | [`oxide-html`](crates/oxide-html) | HTML tokenizer, tree builder, arena DOM and its mutation API, form state |
 | [`oxide-css`](crates/oxide-css) | CSS tokenizer and parser, selectors, media queries, values, cascade |
 | [`oxide-layout`](crates/oxide-layout) | Box generation, layout algorithms, display list |
+| [`oxide-media`](crates/oxide-media) | MP4 and WebM demuxers, Media Source buffers, decoding and sound output |
+| [`oxide-setup`](crates/oxide-setup) | Windows installer, the package format and signed release notes |
 | [`oxide-js`](crates/oxide-js) | JavaScript runtime on V8 behind Oxide's own engine interface, native DOM primitives and the JS prelude that builds the Web API |
 
 All third-party dependencies are pinned once in the root [`Cargo.toml`](Cargo.toml) and inherited by the member crates.
@@ -181,6 +189,15 @@ V8 gets security fixes about once a month, and a browser should follow them. On 
 5. Check that [`licenses/V8.txt`](licenses/V8.txt) still covers what the library contains, and update the version in it.
 6. Load a few real sites, and play a video.
 
+### Windows installer
+
+```bash
+cargo build --release -p oxide -p oxide-setup
+target/release/oxide-pack build target/release/oxide.exe target/release/oxide-setup.exe OxideSetup.exe
+```
+
+`OxideSetup.exe` installs Oxide for the current user, without administrator rights. It is removed in Windows' settings under *Installed apps*, which asks whether to delete history, bookmarks and the rest of the profile too. No release is published yet, and the file isn't signed, so Windows warns about it. How signed updates work is in [`HANDOFF.md`](HANDOFF.md) §6m.
+
 ### Keyboard shortcuts
 
 | Keys | Action |
@@ -192,6 +209,7 @@ V8 gets security fixes about once a month, and a browser should follow them. On 
 | `Ctrl+R` / `F5` | Reload |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Alt+←` / `Alt+→` | Back / forward (mouse back/forward buttons also work) |
+| `Ctrl+J` | Downloads |
 | `Ctrl+B` | Collapse or expand the sidebar |
 | `Ctrl+\` | Toggle split view |
 | `Ctrl+Alt+S` / `F11` | Zen mode (fullscreen, chrome hidden) |
@@ -228,8 +246,9 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phase 13 — YouTube's watch page:** its title, buttons and player controls show and work; ellipses, line clamping and grids that scroll; less memory for pages with much CSS.
 - [x] **Phase 14 — Using websites:** menus, dialogs, search boxes and lists that load more work on real sites; scripts reach frames of their own origin; web platform tests in CI.
 - [x] **Phase 15 — Stronger security:** page processes without network or access to your files, checks on all they say, pages that can't end the browser, and a monthly V8 update job.
+- [x] **Phase 16 — Everyday features:** downloads, an ad blocker, WebM video, and a Windows installer with signed updates (no release published yet).
 
-Next is **Phase 16: everyday features**, then smoothness (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
+Next is **Phase 17: smoothness** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
 
 ## Known limitations
 
@@ -239,7 +258,7 @@ A non-exhaustive list; [`HANDOFF.md`](HANDOFF.md) documents the current state in
 - **Layout:** no inline SVG; scroll containers scroll vertically only.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements, popover API or WebGL; `window.open` returns nothing; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
 - **Input:** no double-click word selection or `window.getSelection()`; no `<select multiple>` list box; textarea Up/Down follow the text's own lines, not the wrapped ones.
-- **Network:** no HTTP/3 and no content blocking; the HTTP cache keeps one `Vary` variant per URL.
+- **Network:** no HTTP/3; downloads can't be resumed; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** see [Platform status](#prerequisites) above.
 
 ## Contributing

@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-23):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Phase 14 (using websites) is done and on `main`. Phase 15 (stronger security) is done on branch `claude/phase15-b1e736`. Next: Phase 16 (everyday features), then 17 (see "Phases 14–17").** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-23):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Phase 14 (using websites) is done and on `main`. Phase 15 (stronger security) is done and on `main`. Phase 16 (everyday features) is done on branch `claude/phase16-e4c0ac`. Next: Phase 17 (see "Phases 14–17").** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -526,14 +526,28 @@ The differences are within what single runs vary; nothing got slower. A page pro
 | 15-I | ✅ Smaller points from the review | Untyped files must look like CSS; a process that isn't ready within 60 s is stopped; only a page on screen opens a list; one click or key is good for one fullscreen, and Escape for none; 64 MiB of CSS for a page |
 | 1.6 | macOS and Linux | No confinement at all |
 
-### Phase 16 — Everyday features
+### Phase 16 — Everyday features ✅
 
 | # | Task | Done when |
 |---|---|---|
-| 16-1 | Downloads | A file can be saved, followed, cancelled and opened from the UI |
-| 16-2 | Ad blocker (`adblock`) | Filter lists load and update; it can be turned off per site |
-| 16-3 | WebM video (12-5) | WebM files and streams play with sound |
-| 16-4 | Windows installer | Installs, updates and removes Oxide cleanly |
+| ✅ 16-1 | Downloads | A file can be saved, followed, cancelled and opened from the UI |
+| ✅ 16-2 | Ad blocker (`adblock`) | Filter lists load and update; it can be turned off per site |
+| ✅ 16-3 | WebM video (12-5) | WebM files and streams play with sound |
+| ✅ 16-4 | Windows installer | Installs, updates and removes Oxide cleanly |
+
+How it is built, and what was checked, is in HANDOFF §6m.
+
+**Open, in the order worth doing:**
+
+| # | Gap | Notes |
+|---|---|---|
+| 16-A | No release | The update key, the address, a certificate and a first package are the user's decisions. Without a key and address compiled in, a build never looks for updates; without a certificate, SmartScreen warns |
+| 16-B | Tried only in parts by hand | Windows' own *Installed apps* page and the setup program's dialogs; opening a file, "show in folder" and Retry in the real window; nobody listened to the sound of WebM |
+| 16-C | Downloads | No resume after a break, no "save as", no download over plain HTTP in HTTPS-only mode, no retry of a file that a form asked for |
+| 16-D | Ad blocker | Nothing is hidden inside shadow trees. Scriptlets, replacement resources, `removeparam`, CSP, procedural and `:style()` rules are ignored. Some sites keep blank room for ads. On a very slow start, the first page may show ads until it is reloaded |
+| 16-E | Several windows | Each is a process of its own and saves the open tabs over the others', so an update that restarts Oxide brings back one window's tabs. Older than this phase |
+| 16-F | WebM | Opus' first and last few milliseconds that should be cut are played |
+| 16-G | Installer | Oxide can't be chosen as the default browser, updates are always whole packages, there is no switch for looking for them, and 12 libraries name their licence without its text |
 
 ### Phase 17 — Smoothness
 
