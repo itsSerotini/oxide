@@ -50,6 +50,8 @@ pub struct Page {
     pub principal: Principal,
     /// Its sandbox keeps its scripts from running.
     pub no_scripts: bool,
+    /// Its sandbox keeps it from saving files.
+    pub no_downloads: bool,
     /// Who its requests are from. `top` is the top-level page, whose site partitions
     /// cookies: the page itself, except in frames.
     pub asker: Asker,
@@ -207,6 +209,9 @@ pub enum PageError {
     Stopped(String),
     #[error("Oxide can't display `{0}` content yet")]
     UnsupportedContent(String),
+    /// It is a file to save, not a page: nothing changes in the tab that asked for it.
+    #[error("This address is a file. It is in the downloads list")]
+    File(crate::downloads::Handoff),
 }
 
 impl PageError {
@@ -214,6 +219,7 @@ impl PageError {
         match self {
             PageError::Net(e) => e.title(),
             PageError::UnsupportedContent(_) => "Can't display this file",
+            PageError::File(_) => "This is a file",
             PageError::Crashed(_) => "This page crashed",
             PageError::Stopped(_) => "This page stopped responding",
         }
@@ -236,6 +242,21 @@ pub(crate) async fn fetch_style_resource(net: &NetClient, url: &Url, asker: &Ask
         return Ok(oxide_net::Response::synthetic(url.clone(), &mime, bytes));
     }
     net.fetch(Request::subresource(url.clone(), Destination::Style, asker), &|_, _| {}).await
+}
+
+/// Types shown as the text they are.
+fn is_text(content_type: &str) -> bool {
+    let ct = content_type.split(';').next().unwrap_or("").trim();
+    matches!(ct, "text/plain" | "text/css" | "application/json" | "text/xml" | "application/xml")
+        || ct.contains("javascript")
+        || ct.ends_with("+json")
+        || ct.ends_with("+xml")
+}
+
+/// Whether a response to a document request can be shown.
+pub(crate) fn can_show(r: &oxide_net::Response) -> bool {
+    let ct = r.content_type().unwrap_or("text/html").to_ascii_lowercase();
+    r.is_html() || is_text(&ct) || file_document(&ct, &r.url).is_some()
 }
 
 /// The page that shows a picture, video or sound opened by itself, as browsers make one.
@@ -394,15 +415,19 @@ pub async fn load_page_with(
         if let Some(p) = post {
             req = req.with_body(oxide_net::Method::POST, Some(p.body.into()), Some(&p.content_type));
         }
-        net.fetch(req, &move |got, total| {
+        let asked = req.clone();
+        let got = |got, total: Option<u64>| {
             let f = match total {
                 Some(t) if t > 0 => got as f32 / t as f32,
                 // Unknown length: creep towards 50% as bytes arrive.
                 _ => 1.0 - 1.0 / (1.0 + got as f32 / 65536.0),
             };
             p(0.05 + 0.55 * f.min(1.0));
-        })
-        .await?
+        };
+        match net.fetch_or_open(req, &got, &crate::downloads::is_file).await? {
+            oxide_net::Fetched::Page(r) => r,
+            oxide_net::Fetched::File(d) => return Err(PageError::File(crate::downloads::Handoff::new(d, asked))),
+        }
     };
     stats.fetch = start.elapsed();
     stats.bytes = resp.body.len();
@@ -410,11 +435,9 @@ pub async fn load_page_with(
     stats.redirects = resp.redirects;
     let content_type = resp.content_type().unwrap_or("text/html").to_string();
     let ct = content_type.to_ascii_lowercase();
-    let is_text =
-        ct.starts_with("text/plain") || ct.starts_with("text/css") || ct.starts_with("application/json") || ct.contains("javascript");
     // Errors keep their own page: a 404 with a picture isn't the picture.
     let file = if resp.status.is_success() { file_document(&ct, &resp.url) } else { None };
-    if !resp.is_html() && !is_text && file.is_none() {
+    if !resp.is_html() && !is_text(&ct) && file.is_none() {
         return Err(PageError::UnsupportedContent(content_type.split(';').next().unwrap_or("").trim().to_string()));
     }
     let final_url = resp.url.clone();
@@ -548,6 +571,7 @@ pub async fn load_page_with(
         url: final_url,
         principal,
         no_scripts: sandbox.no_scripts,
+        no_downloads: sandbox.no_downloads,
         asker,
         base,
         images: Arc::new(ImageStore::default()),

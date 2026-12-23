@@ -5259,6 +5259,33 @@
     }
   }
 
+  // Saves what a link with `download` leads to. False if it is another origin's, which
+  // decides itself.
+  function saveLink(href, name) {
+    const url = O.resolve(href);
+    if (/^blob:/i.test(url)) {
+      const b = blobStore.get(url);
+      if (b) O.saveData(b._bytes, name || b.name || '', b.type);
+      return true;
+    }
+    if (/^data:/i.test(url)) {
+      const m = /^data:([^,]*?)(;base64)?,([^]*)$/i.exec(url);
+      if (!m) return true;
+      try {
+        const raw = unescape(m[3].replace(/#.*$/, ''));
+        const text = m[2] ? atob(raw) : raw;
+        const bytes = new Uint8Array(text.length);
+        for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+        O.saveData(bytes, name, m[1].split(';')[0]);
+      } catch (_) {}
+      return true;
+    }
+    let own = false;
+    try { own = new URL(url).origin === O.origin(); } catch (_) {}
+    if (own) O.download(url, name);
+    return own;
+  }
+
   function dispatchActivation(el, ev) {
     const pre = preActivate(el);
     const proceed = dispatch(el, ev);
@@ -5299,6 +5326,8 @@
         const href = e.getAttribute('href').trim();
         if (/^javascript:/i.test(href)) {
           try { (0, eval)(decodeURIComponent(href.slice(11))); } catch (err) { reportError(err); }
+        } else if (e.hasAttribute('download') && saveLink(href, e.getAttribute('download'))) {
+          // Done: a file to save, not a place to go to.
         } else if ((e.getAttribute('target') || (document.querySelector('base[target]') || e).getAttribute('target') || '').toLowerCase() === '_blank') {
           O.openTab(href);
         } else {
@@ -5510,7 +5539,12 @@
       toCapture = null;
       captureTarget(el);
       if (button !== 0 && el.isConnected) dispatch(el, trusted(new PointerEvent('auxclick', init)));
-      if (button === 2 && el.isConnected) dispatch(el, trusted(new PointerEvent('contextmenu', init)));
+      if (button === 2 && el.isConnected && dispatch(el, trusted(new PointerEvent('contextmenu', init)))) {
+        const link = el.closest('a[href], area[href]');
+        const image = el.closest('img');
+        const at = [link ? link.href : '', image ? image.currentSrc || image.src : ''];
+        if (at[0] || at[1]) O.menu(String(at[0]), String(at[1]));
+      }
     }
     return a && b;
   };

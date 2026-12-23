@@ -118,7 +118,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
         Rect::new(x, y, inner_w, 0.0),
         &mut c.history,
         "Browsing history",
-        "Pages you visited. Open tabs stay open.",
+        "Pages you visited and the list of downloads. The files stay.",
     );
     y += tk.space.s3;
     y += widgets::checkbox(

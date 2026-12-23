@@ -85,6 +85,13 @@ struct WindowState {
     /// When the user last pressed a mouse button or key in a page: pages may only go
     /// fullscreen right after.
     page_input_at: Option<(TabId, Instant)>,
+    /// When and where the user last pressed the secondary button in a page: it may have a
+    /// menu right after.
+    page_menu_at: Option<(TabId, Instant, Point)>,
+    /// Which of the user's clicks led to a file already.
+    clicks: crate::downloads::Clicks,
+    /// The change of the downloads list that was saved last.
+    downloads_saved: u64,
     /// The tab whose element is shown fullscreen (the window is in zen mode for it).
     page_fullscreen: Option<TabId>,
     /// The pointer position last sent to a page.
@@ -168,6 +175,10 @@ impl App {
             }),
             profile.as_ref().map(|p| p.dir()),
         )?;
+        if let Some(p) = &profile {
+            loader.downloads().restore(p.downloads().unwrap_or_default());
+            shell.downloads.items = loader.downloads().items();
+        }
         loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
         // Page layout runs on its own thread; it wakes the event loop when one is ready.
         let layout_proxy = std::sync::Mutex::new(self.proxy.clone());
@@ -194,6 +205,9 @@ impl App {
             page_focus: None,
             copy_request: None,
             page_input_at: None,
+            page_menu_at: None,
+            clicks: Default::default(),
+            downloads_saved: 0,
             page_fullscreen: None,
             page_pointer: None,
             ime: None,
@@ -225,8 +239,25 @@ impl ApplicationHandler<Wake> for App {
             }
             w.window.request_redraw();
         }
+        if w.loader.downloads().take_news() {
+            w.shell.downloads.set(w.loader.downloads().items());
+            changed = true;
+        }
         for ev in w.loader.drain() {
             use oxide_core::loader::LoadEvent;
+            use oxide_core::page::PageError;
+            // A load that turned out to be a file: it is saved, and the tab or frame goes on
+            // with what it had.
+            if let LoadEvent::Done { tab, nav, result } = &ev {
+                let led = w.clicks.arrived(*tab);
+                if let Err(PageError::File(file)) = result {
+                    w.save_file(*tab, *nav, file, led);
+                }
+            }
+            if let LoadEvent::Navigate { tab, .. } = &ev {
+                let click = w.click_in(*tab);
+                w.clicks.led(*tab, click);
+            }
             // Frames update their own tree; messages between windows are delivered there.
             let browser = &w.shell.browser;
             let page_of = |t: oxide_core::TabId| match browser.tab(t).map(|t| (t.nav, &t.load)) {
@@ -245,7 +276,37 @@ impl ApplicationHandler<Wake> for App {
                     w.page_input_at.take_if(|(t, at)| at.elapsed() < Duration::from_secs(5) && frames.within(*t, *tab)).is_some()
                 };
                 if gesture && let Some((_, page)) = w.shell.page_of(*tab).filter(|(n, _)| n == nav) {
-                    w.shell.browser.open_tab_for(url, Some(page.site()));
+                    let new = w.shell.browser.open_tab_for(url, Some(page.site()));
+                    w.clicks.led(new, Some(Instant::now()));
+                    changed = true;
+                }
+                continue;
+            }
+            if let LoadEvent::Download { tab, nav, url, name } = ev {
+                if let Some((_, page)) = w.shell.page_of(tab).filter(|(n, _)| *n == nav) {
+                    let click = w.click_in(tab);
+                    let clicked = w.clicks.allows(click);
+                    let hint = oxide_core::downloads::Hint { name, origin: page.principal.url().clone() };
+                    w.loader.downloads().get(url, Some(hint), &page.asker, oxide_core::frames::is_frame(tab), clicked);
+                }
+                continue;
+            }
+            if let LoadEvent::SaveData { tab, nav, name, mime, data } = ev {
+                if let Some((_, page)) = w.shell.page_of(tab).filter(|(n, _)| *n == nav) {
+                    let click = w.click_in(tab);
+                    let clicked = w.clicks.allows(click);
+                    w.loader.downloads().save(data, &name, &mime, &page.site(), &page.url, clicked);
+                }
+                continue;
+            }
+            // A menu, right after the user asked for one there.
+            if let LoadEvent::Menu { tab, nav, link, image } = ev {
+                let frames = &w.shell.frames;
+                let asked = |(t, at, _): &mut (TabId, Instant, Point)| at.elapsed() < Duration::from_secs(2) && frames.within(tab, *t);
+                if let Some((.., at)) = w.page_menu_at.take_if(asked)
+                    && w.shell.page_of(tab).is_some_and(|(n, _)| n == nav)
+                {
+                    w.shell.page_menu = crate::page_menu::PageMenu::new(tab, nav, link, image, at);
                     changed = true;
                 }
                 continue;
@@ -325,7 +386,12 @@ impl ApplicationHandler<Wake> for App {
                 LoadEvent::Done { tab, .. } | LoadEvent::Updated { tab, .. } => Some(*tab),
                 _ => None,
             };
+            let file = if let LoadEvent::Done { tab, result: Err(PageError::File(_)), .. } = &ev { Some(*tab) } else { None };
             changed |= w.shell.browser.apply_load_event(ev);
+            if let Some(t) = file.and_then(|t| w.shell.browser.tab_any(t)) {
+                let (tab, y) = (t.id, t.place(t.cursor).scroll);
+                w.shell.come_back_to(tab, y);
+            }
             if let Some(tab) = synced
                 && let Some(t) = w.shell.browser.tab(tab)
                 && let oxide_core::LoadState::Loaded(page) = &t.load
@@ -367,10 +433,7 @@ impl ApplicationHandler<Wake> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(w) = self.win.as_mut() else { return };
         match event {
-            WindowEvent::CloseRequested => {
-                w.persist(true);
-                event_loop.exit();
-            }
+            WindowEvent::CloseRequested => w.close(event_loop, false),
             WindowEvent::RedrawRequested => w.frame(event_loop),
             WindowEvent::Resized(size) => {
                 let scale = w.window.scale_factor() as f32;
@@ -575,10 +638,98 @@ impl WindowState {
         }
     }
 
+    /// Closes the window. If files are still coming, it asks first (`sure`: it did).
+    fn close(&mut self, event_loop: &ActiveEventLoop, sure: bool) {
+        let panel = &mut self.shell.downloads;
+        if !sure && !panel.quitting && self.loader.downloads().active() > 0 {
+            (panel.open, panel.quitting) = (true, true);
+            self.window.request_redraw();
+            return;
+        }
+        self.loader.downloads().cancel_all();
+        self.persist(true);
+        event_loop.exit();
+    }
+
+    /// When the user last did something in a page, or in one of the pages around it.
+    fn click_in(&self, tab: TabId) -> Option<Instant> {
+        self.page_input_at
+            .filter(|(t, at)| {
+                at.elapsed() < crate::downloads::Clicks::FRESH && (self.shell.frames.within(tab, *t) || self.shell.frames.within(*t, tab))
+            })
+            .map(|(_, at)| at)
+    }
+
+    /// Saves what a tab or frame loaded, a file. `led`: the click that led there.
+    fn save_file(&mut self, tab: TabId, nav: u64, file: &oxide_core::downloads::Handoff, led: Option<Instant>) {
+        let (by, click) = match self.shell.frames.get(tab) {
+            Some(f) if f.nav == nav && f.may_download() => (Some(f.around.site.clone()), self.click_in(tab)),
+            Some(_) => return,
+            None => match self.shell.browser.tab_any(tab).filter(|t| t.nav == nav) {
+                Some(t) => (t.place(t.cursor).asked_by, led),
+                None => return,
+            },
+        };
+        let clicked = by.is_none() || self.clicks.allows(click);
+        self.loader.downloads().offer(file, by.as_deref(), clicked);
+    }
+
+    fn download_action(&mut self, a: crate::downloads::DownloadAction, event_loop: &ActiveEventLoop) {
+        use crate::downloads::DownloadAction as D;
+        let list = self.loader.downloads().clone();
+        let panel = &mut self.shell.downloads;
+        match a {
+            D::Allow(id) => list.allow(id),
+            D::Cancel(id) => list.cancel(id),
+            D::Retry(id) => list.retry(id),
+            D::Forget(id) => list.forget(id),
+            D::ForgetAll => list.forget_since(None),
+            D::Open(id) | D::Run(id) | D::Reveal(id) if list.file_of(id).is_none() => {
+                panel.gone.insert(id);
+                panel.confirm = None;
+            }
+            D::Open(id) => {
+                if !list.open(id, false) {
+                    panel.confirm = Some(id);
+                }
+            }
+            D::Run(id) => {
+                // Only what was asked about.
+                if panel.confirm.take() == Some(id) {
+                    list.open(id, true);
+                }
+            }
+            D::Reveal(id) => {
+                list.reveal(id);
+            }
+            D::Quit => return self.close(event_loop, true),
+        }
+        self.shell.downloads.set(list.items());
+        self.window.request_redraw();
+    }
+
+    fn menu_action(&mut self, tab: TabId, act: crate::page_menu::MenuAction) {
+        use crate::page_menu::MenuAction as M;
+        self.shell.page_menu = None;
+        let Some((_, page)) = self.shell.page_of(tab) else { return };
+        match act {
+            M::OpenInTab(url) => {
+                let new = self.shell.browser.open_tab_for(url.as_str(), Some(page.site()));
+                self.clicks.led(new, Some(Instant::now()));
+            }
+            M::Save(url) => {
+                self.loader.downloads().get(url, None, &page.asker, oxide_core::frames::is_frame(tab), true);
+            }
+            M::Copy(url) => set_clipboard(url.as_str()),
+        }
+    }
+
     /// Carries out the "Clear browsing data" sheet's choice.
     fn clear_browsing_data(&mut self, choice: crate::clear_data::ClearData) {
         let since = choice.range.since(std::time::SystemTime::now());
         if choice.history {
+            self.loader.downloads().forget_since(since);
+            self.shell.downloads.set(self.loader.downloads().items());
             match self.profile.as_mut() {
                 Some(profile) => {
                     // Record pending visits first, so the range covers them too.
@@ -615,6 +766,11 @@ impl WindowState {
         let changes = self.shell.browser.take_profile_changes();
         if let Err(e) = profile.apply(&changes) {
             tracing::warn!(error = %e, "couldn't save history or bookmarks");
+        }
+        if let Some(items) = self.loader.downloads().changed_since(&mut self.downloads_saved)
+            && let Err(e) = profile.save_downloads(&items)
+        {
+            tracing::warn!(error = %e, "couldn't save the list of downloads");
         }
         if force || self.last_save.elapsed() >= Duration::from_secs(2) {
             self.last_save = Instant::now();
@@ -673,6 +829,9 @@ impl WindowState {
                         pressed_page = Some(tab);
                     }
                     self.page_input_at = Some((tab, Instant::now()));
+                    if button == 2 {
+                        self.page_menu_at = self.input.mouse.map(|m| (tab, Instant::now(), m));
+                    }
                     self.loader.send(tab, HostMsg::PointerDown(n, button));
                 }
                 PageEvent::Up(n, button) => {
@@ -778,6 +937,8 @@ impl WindowState {
                 self.last_viewport = Some((width, height));
                 return;
             }
+            Action::Download(a) => return self.download_action(a, event_loop),
+            Action::PageMenu { tab, act } => return self.menu_action(tab, act),
             Action::ClearData(choice) => {
                 self.clear_browsing_data(choice);
                 return;
@@ -840,8 +1001,14 @@ impl WindowState {
             }
             a => a,
         };
+        // The user followed a link: it may be to a file.
+        let followed = if let Action::Navigate { tab, new_tab, .. } = action { Some((tab, new_tab)) } else { None };
         if let Some(wa) = self.shell.apply(action, Instant::now()) {
             self.window_action(wa, event_loop);
+        }
+        if let Some((tab, new_tab)) = followed {
+            let tab = if new_tab { self.shell.browser.workspace().active.unwrap_or(tab) } else { tab };
+            self.clicks.led(tab, Some(Instant::now()));
         }
     }
 
@@ -849,10 +1016,7 @@ impl WindowState {
         match wa {
             WindowAction::Minimize => self.window.set_minimized(true),
             WindowAction::ToggleMaximize => self.window.set_maximized(!self.window.is_maximized()),
-            WindowAction::Close => {
-                self.persist(true);
-                event_loop.exit();
-            }
+            WindowAction::Close => self.close(event_loop, false),
             WindowAction::ToggleFullscreen => {
                 let fs = self.shell.zen.then_some(Fullscreen::Borderless(None));
                 if self.capture.is_some() {
@@ -1069,6 +1233,20 @@ impl WindowState {
             return;
         }
 
+        if let Some(menu) = self.shell.page_menu.as_mut() {
+            match &event.logical_key {
+                Key::Named(NamedKey::ArrowDown) => menu.step(1),
+                Key::Named(NamedKey::ArrowUp) => menu.step(-1),
+                Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                    if let Some(a) = menu.choose() {
+                        self.apply(a, event_loop);
+                    }
+                }
+                _ => self.shell.page_menu = None,
+            }
+            return;
+        }
+
         // The clear-data sheet is modal: Esc closes it, and keys never reach the page.
         if self.shell.clear_data.open {
             match &event.logical_key {
@@ -1139,6 +1317,7 @@ impl WindowState {
                     self.apply(Action::OpenPalette(None, Target::NewTab), event_loop);
                     return;
                 }
+                "j" => Some(Command::Downloads),
                 "l" => Some(Command::OpenAddress),
                 "t" => Some(Command::NewTab),
                 "w" => Some(Command::CloseTab),

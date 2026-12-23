@@ -911,6 +911,17 @@ impl Broker {
         });
     }
 
+    fn refuse_download(&self) {
+        if let Some(log) = &self.log {
+            log.lock().console(
+                LogLevel::Error,
+                ConsoleSource::Browser,
+                "This frame is sandboxed without `allow-downloads`: it can't save files.",
+            );
+            (self.wake)();
+        }
+    }
+
     /// Does what the page's process asks, if it may. HANDOFF has the list of messages and
     /// what is checked for each.
     fn handle(&mut self, msg: FromPage, held: Option<Ticket>) {
@@ -942,6 +953,42 @@ impl Broker {
                     && url.len() <= MAX_URL
                 {
                     self.events.send(LoadEvent::OpenTab { tab: self.tab, nav: self.nav, url });
+                    (self.wake)();
+                }
+            }
+            FromPage::Download { url, mut name } => {
+                if self.page.no_downloads {
+                    return self.refuse_download();
+                }
+                name.truncate(name.floor_char_boundary(1024));
+                let web = |u: &Url| matches!(u.scheme(), "https" | "http") && u.as_str().len() <= MAX_URL;
+                let Some(url) = Url::parse(&url).ok().filter(web) else { return };
+                let (tab, nav) = (self.tab, self.nav);
+                self.events.send(if self.page.principal.has(&url) {
+                    LoadEvent::Download { tab, nav, url, name }
+                } else {
+                    // Another origin decides itself whether that is a file.
+                    LoadEvent::Navigate { tab, nav, url: url.into(), post: None, replace: false, sandbox: None }
+                });
+                (self.wake)();
+            }
+            FromPage::SaveData { mut name, mut mime, data } => {
+                if self.page.no_downloads {
+                    return self.refuse_download();
+                }
+                name.truncate(name.floor_char_boundary(1024));
+                mime.truncate(mime.floor_char_boundary(256));
+                self.events.send(LoadEvent::SaveData { tab: self.tab, nav: self.nav, name, mime, data });
+                (self.wake)();
+            }
+            FromPage::Menu { link, image } => {
+                // Only what a link may lead to: the user can open or save it from there.
+                let web = |u: Option<String>| {
+                    u.and_then(|u| Url::parse(&u).ok()).filter(|u| matches!(u.scheme(), "https" | "http") && u.as_str().len() <= MAX_URL)
+                };
+                let (link, image) = (web(link), web(image));
+                if link.is_some() || image.is_some() {
+                    self.events.send(LoadEvent::Menu { tab: self.tab, nav: self.nav, link, image });
                     (self.wake)();
                 }
             }
@@ -1270,6 +1317,7 @@ impl Broker {
             url,
             principal: p.principal.clone(),
             no_scripts: p.no_scripts,
+            no_downloads: p.no_downloads,
             asker: p.asker.clone(),
             base: p.base.clone(),
             status: p.status,
@@ -1823,9 +1871,15 @@ mod hostile_tests {
 
         fn message(&mut self) -> FromPage {
             let (node, id) = (self.node(), self.of(&[0u32, 1, 2, u32::MAX]));
-            match self.next() % 32 {
+            match self.next() % 35 {
                 0 | 1 => {
-                    let html = self.of(&["<p>a", "<video><canvas><select><option>", "<svg><g><rect></svg><input><textarea>", ""]);
+                    // The state below names more nodes than an empty page has, which ends the
+                    // browser's trust: rare, so that most pages live to send the rest.
+                    let html = if self.next().is_multiple_of(12) {
+                        ""
+                    } else {
+                        self.of(&["<p>a", "<video><canvas><select><option>", "<svg><g><rect></svg><input><textarea>"])
+                    };
                     let mut modals = [None; oxide_css::selector::MAX_MODALS];
                     modals[0] = Some(NodeId(self.next() as u32 % 6));
                     FromPage::Update {
@@ -1907,6 +1961,9 @@ mod hostile_tests {
                     let (width, height) = self.of(&[(1, 1), (0, 1), (1 << 16, 1 << 16), (8193, 1), (u32::MAX, 1)]);
                     FromPage::Canvas { node, width, height, pixels: vec![1; 4] }
                 }
+                31 => FromPage::Download { url: self.url(), name: self.text() },
+                32 => FromPage::SaveData { name: self.text(), mime: self.text(), data: vec![7; 9] },
+                33 => FromPage::Menu { link: Some(self.url()), image: (id == 1).then(|| self.url()) },
                 _ => {
                     let target = self.of(&[MessageTarget::Parent, MessageTarget::Top, MessageTarget::Child(node)]);
                     FromPage::PostMessage { target, data: self.text(), target_origin: self.url() }
@@ -1983,6 +2040,11 @@ mod hostile_tests {
                         assert!(!url.contains('\n') && Url::parse(&url).is_ok(), "{url}");
                     }
                     LoadEvent::OpenSelect { node, .. } => assert!(node.index() < 20),
+                    LoadEvent::Download { url, name, .. } => assert!(url.host_str() == Some("site.example") && name.len() <= 1024),
+                    LoadEvent::SaveData { name, mime, .. } => assert!(name.len() <= 1024 && mime.len() <= 256),
+                    LoadEvent::Menu { link, image, .. } => {
+                        assert!(link.iter().chain(&image).all(|u| matches!(u.scheme(), "http" | "https")));
+                    }
                     LoadEvent::Updated { .. } => updates += 1,
                     _ => {}
                 }

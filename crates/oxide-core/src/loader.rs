@@ -60,6 +60,29 @@ pub enum LoadEvent {
         nav: u64,
         url: String,
     },
+    /// The page wants to save what is at an address of its own origin (checked by the
+    /// broker) under a name of its choice.
+    Download {
+        tab: TabId,
+        nav: u64,
+        url: Url,
+        name: String,
+    },
+    /// The page wants to save something it made.
+    SaveData {
+        tab: TabId,
+        nav: u64,
+        name: String,
+        mime: String,
+        data: Vec<u8>,
+    },
+    /// The user asked for a menu on a link or a picture of the page.
+    Menu {
+        tab: TabId,
+        nav: u64,
+        link: Option<Url>,
+        image: Option<Url>,
+    },
     /// A page added, changed or moved to a history entry (addresses checked by the broker).
     History {
         tab: TabId,
@@ -168,8 +191,11 @@ pub struct Loader {
     watchdog: WatchdogConfig,
     /// DevTools' console and network log, per tab.
     logs: HashMap<TabId, SharedLog>,
+    /// Those of the pages that are still there while another loads in their tab.
+    old_logs: HashMap<TabId, SharedLog>,
     /// Every origin's `localStorage` (persisted in the profile).
     storage: Arc<crate::storage::LocalStorage>,
+    downloads: crate::downloads::Downloads,
 }
 
 impl Loader {
@@ -194,6 +220,7 @@ impl Loader {
         };
         let storage = crate::storage::LocalStorage::open(profile.map(|p| p.join("Local Storage.db")).as_deref());
         let (tx, rx) = channel();
+        let downloads = crate::downloads::Downloads::new(crate::downloads::default_dir(), net.clone(), rt.handle().clone(), wake.clone());
         Ok(Self {
             rt,
             net,
@@ -207,7 +234,9 @@ impl Loader {
             job: None,
             watchdog: WatchdogConfig::default(),
             logs: HashMap::new(),
+            old_logs: HashMap::new(),
             storage,
+            downloads,
         })
     }
 
@@ -271,6 +300,11 @@ impl Loader {
         self.storage.clear_all();
     }
 
+    /// The files the user saves.
+    pub fn downloads(&self) -> &crate::downloads::Downloads {
+        &self.downloads
+    }
+
     pub fn net(&self) -> &NetClient {
         &self.net
     }
@@ -297,13 +331,8 @@ impl Loader {
     /// parent and its `<iframe>` element. Requests and cookies are partitioned by the
     /// top-level page's URL.
     pub fn start_frame(&mut self, id: TabId, nav: u64, url: Url, load: FrameLoad, place: (TabId, NodeId), media: MediaContext) {
-        // The document it shows goes on until the next one arrives.
-        let host = self.hosts.remove(&id);
         self.start_inner(id, nav, url, None, None, Some(load), media);
         self.places.insert(id, (nav, place));
-        if let Some(h) = host {
-            self.hosts.insert(id, h);
-        }
     }
 
     /// Whether a frame's document runs in its parent's renderer.
@@ -322,7 +351,13 @@ impl Loader {
         frame: Option<FrameLoad>,
         media: MediaContext,
     ) {
+        // The document it shows goes on until the next one arrives: what comes can be a file.
+        let (host, log) = (self.hosts.remove(&tab), self.old_logs.remove(&tab).or_else(|| self.logs.remove(&tab)));
         self.cancel(tab);
+        if let Some(h) = host {
+            self.hosts.insert(tab, h);
+            self.old_logs.extend(log.map(|l| (tab, l)));
+        }
         // DevTools starts a fresh log with every navigation; the load task records its
         // requests (document, styles, images) into it.
         let log = TabLog::shared();
@@ -380,6 +415,7 @@ impl Loader {
         self.hosts.remove(&tab);
         self.places.remove(&tab);
         self.logs.remove(&tab);
+        self.old_logs.remove(&tab);
     }
 
     /// Sends a message to the tab's script thread. False if the page runs no scripts.
@@ -419,8 +455,15 @@ impl Loader {
             {
                 self.hosts.remove(tab);
             }
+            if let LoadEvent::Done { tab, result: Err(PageError::File(_)), .. } = e {
+                if let Some(log) = self.old_logs.remove(tab) {
+                    self.logs.insert(*tab, log);
+                }
+                continue;
+            }
             if let LoadEvent::Done { tab, nav, result } = e {
                 self.hosts.remove(tab);
+                self.old_logs.remove(tab);
                 let place = self.places.get(tab).filter(|(n, _)| n == nav).map(|(_, p)| *p);
                 if let Ok(page) = result
                     && (place.is_some() || !crate::frames::is_frame(*tab))

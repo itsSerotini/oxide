@@ -650,6 +650,9 @@ fn request(link: &dyn Link, req: HostRequest, sandbox: Option<String>) {
         }
         HostRequest::History(change) => FromPage::History(change),
         HostRequest::OpenTab(url) => FromPage::OpenTab(url),
+        HostRequest::Download { url, name } => FromPage::Download { url, name },
+        HostRequest::SaveData { name, mime, data } => FromPage::SaveData { name, mime, data },
+        HostRequest::Menu { link, image } => FromPage::Menu { link, image },
         HostRequest::Fetch { id, url, method, body, headers, mode, credentials } => {
             FromPage::Fetch { id, request: FetchRequest { url, method, body, headers, mode, credentials } }
         }

@@ -273,6 +273,23 @@ pub enum FromPage {
     History(oxide_js::HistoryChange),
     /// `window.open()`, a `target=_blank` link.
     OpenTab(String),
+    /// A link with `download`: save what it leads to. `name`: what the page calls it.
+    Download {
+        url: String,
+        name: String,
+    },
+    /// Save something the page made itself (a `blob:` or `data:` link with `download`).
+    SaveData {
+        name: String,
+        mime: String,
+        data: Vec<u8>,
+    },
+    /// The user clicked the page with the secondary button, and the page had no menu of its
+    /// own for that: the addresses of the link and the picture there.
+    Menu {
+        link: Option<String>,
+        image: Option<String>,
+    },
     Fetch {
         id: u32,
         request: FetchRequest,

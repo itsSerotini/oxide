@@ -6,6 +6,7 @@
 //! loader moves into sandboxed renderer processes behind IPC.
 
 pub mod devtools;
+pub mod downloads;
 pub mod fonts;
 pub mod frames;
 mod guard;
@@ -88,6 +89,17 @@ pub struct Place {
     pub asked_by: Option<String>,
 }
 
+/// What a tab showed when a load began.
+#[derive(Debug, Clone)]
+pub struct Before {
+    load: LoadState,
+    nav: u64,
+    title: String,
+    history: Vec<String>,
+    places: Vec<Place>,
+    cursor: usize,
+}
+
 /// Entries a tab keeps; the oldest go first.
 const MAX_HISTORY: usize = 100;
 /// Visited pages the browser keeps at hand; the oldest go first.
@@ -115,6 +127,11 @@ pub struct Tab {
     pub load: LoadState,
     /// Id of the tab's current navigation; events from older ones are ignored.
     pub nav: u64,
+    /// What it goes back to if the current load turns out to be a file to save.
+    before: Option<Box<Before>>,
+    /// The tab that was in front when this one opened: it is again if this one turns out to
+    /// be for a file only.
+    opener: Option<TabId>,
 }
 
 impl Tab {
@@ -124,6 +141,27 @@ impl Tab {
 
     pub fn place(&self, i: usize) -> Place {
         self.places.get(i).cloned().unwrap_or_default()
+    }
+
+    /// Notes what the tab shows, as it is about to go elsewhere.
+    fn note_before(&mut self) {
+        // While something loads, what was there before that counts.
+        if matches!(self.load, LoadState::Loading { .. }) {
+            return;
+        }
+        // A sleeping tab has nothing to go back to.
+        self.before = None;
+        if matches!(self.load, LoadState::Unloaded) && !self.is_internal() {
+            return;
+        }
+        self.before = Some(Box::new(Before {
+            load: self.load.clone(),
+            nav: self.nav,
+            title: self.title.clone(),
+            history: self.history.clone(),
+            places: self.places.clone(),
+            cursor: self.cursor,
+        }));
     }
 
     fn place_mut(&mut self) -> &mut Place {
@@ -347,6 +385,8 @@ impl Browser {
             last_active: Instant::now(),
             load: LoadState::Unloaded,
             nav: 0,
+            before: None,
+            opener: None,
         }
     }
 
@@ -366,6 +406,7 @@ impl Browser {
         t.hibernated = false;
         if t.is_internal() {
             t.load = LoadState::Unloaded;
+            t.before = None;
             return;
         }
         match url::Url::parse(t.url()) {
@@ -434,6 +475,10 @@ impl Browser {
             LoadEvent::ImagesUpdated { tab, .. } => self.tab(tab).is_some() || self.essentials.iter().any(|t| t.id == tab),
             LoadEvent::Updated { tab, nav, page } => {
                 let Some(t) = self.tab_mut_any(tab) else { return false };
+                if let Some(b) = t.before.as_mut().filter(|b| b.nav == nav && t.nav != nav && matches!(b.load, LoadState::Loaded(_))) {
+                    b.load = LoadState::Loaded(page);
+                    return false;
+                }
                 if t.nav != nav || !matches!(t.load, LoadState::Loaded(_)) {
                     return false;
                 }
@@ -448,6 +493,7 @@ impl Browser {
                 let Some(t) = self.tab_mut_any(tab).filter(|t| t.nav == nav) else { return false };
                 let by = t.page().map(|p| p.site()).unwrap_or_default();
                 if replace {
+                    t.note_before();
                     t.place_mut().asked_by = Some(by);
                     let c = t.cursor;
                     t.history[c] = url;
@@ -506,6 +552,9 @@ impl Browser {
             | LoadEvent::Copy { .. }
             | LoadEvent::OpenSelect { .. }
             | LoadEvent::OpenTab { .. }
+            | LoadEvent::Download { .. }
+            | LoadEvent::SaveData { .. }
+            | LoadEvent::Menu { .. }
             | LoadEvent::Fullscreen { .. } => false,
             LoadEvent::Hung { tab, nav, by_user } => {
                 let Some(t) = self.tab_mut_any(tab) else { return false };
@@ -521,12 +570,24 @@ impl Browser {
                 true
             }
             LoadEvent::Done { tab, nav, result } => {
+                let essential = self.is_essential(tab);
                 let Some(t) = self.tab_mut_any(tab) else { return false };
                 if !matches!(t.load, LoadState::Loading { nav: n, .. } if n == nav) {
                     return false;
                 }
+                let before = t.before.take();
                 let mut history_entry = None;
                 match result {
+                    // Nothing to show: the tab is as it was, or closes if it was only for this.
+                    Err(PageError::File(f)) => match before {
+                        Some(b) => {
+                            let Before { load, nav, title, history, places, cursor } = *b;
+                            (t.load, t.nav, t.title) = (load, nav, title);
+                            (t.history, t.places, t.cursor) = (history, places, cursor);
+                        }
+                        None if t.history.len() == 1 && !essential => self.close_tab_any(tab),
+                        None => t.load = LoadState::Failed(PageError::File(f)),
+                    },
                     Ok(page) => {
                         // Redirects: the history entry shows where we ended up.
                         let final_url = page.url.to_string();
@@ -596,6 +657,11 @@ impl Browser {
         }
     }
 
+    /// A tab of any workspace.
+    pub fn tab_any(&self, id: TabId) -> Option<&Tab> {
+        self.essentials.iter().chain(self.workspaces.iter().flat_map(|w| &w.tabs)).find(|t| t.id == id)
+    }
+
     pub fn active_tab(&self) -> Option<&Tab> {
         self.workspace().active.and_then(|id| self.tab(id))
     }
@@ -629,6 +695,7 @@ impl Browser {
         tab.place_mut().asked_by = asked_by;
         let id = tab.id;
         let ws = self.workspace_mut();
+        tab.opener = ws.active;
         let at = ws.active.and_then(|a| ws.tabs.iter().position(|t| t.id == a)).map_or(ws.tabs.len(), |i| i + 1);
         // Inherit the group so tree-style ordering stays intact.
         tab.group = ws.tabs.get(at.wrapping_sub(1)).and_then(|t| t.group);
@@ -636,6 +703,19 @@ impl Browser {
         ws.active = Some(id);
         self.request_load(id);
         id
+    }
+
+    /// Closes a tab of any workspace.
+    fn close_tab_any(&mut self, id: TabId) {
+        let Some(i) = self.workspaces.iter().position(|w| w.tabs.iter().any(|t| t.id == id)) else { return };
+        let shown = std::mem::replace(&mut self.active_workspace, i);
+        let ws = self.workspace();
+        let back = ws.tabs.iter().find(|t| t.id == id).and_then(|t| t.opener).filter(|_| ws.active == Some(id));
+        self.close_tab(id);
+        if let Some(o) = back.filter(|&o| self.is_essential(o) || self.workspace().tabs.iter().any(|t| t.id == o)) {
+            self.workspace_mut().active = Some(o);
+        }
+        self.active_workspace = shown;
     }
 
     pub fn close_tab(&mut self, id: TabId) {
@@ -667,6 +747,7 @@ impl Browser {
     /// it (`None`: the user).
     pub fn navigate_with(&mut self, id: TabId, url: &str, post: Option<PostBody>, asked_by: Option<String>) {
         if let Some(t) = self.tab_mut(id) {
+            t.note_before();
             t.push_entry(url, Place { asked_by, ..Place::default() });
             t.title = title_for_url(url);
         }
@@ -683,6 +764,9 @@ impl Browser {
         let Some(t) = self.tab_mut(id) else { return };
         let Some(to) = t.cursor.checked_add_signed(by as isize).filter(|&i| i < t.history.len()) else { return };
         let place = t.place(to);
+        if place.nav != t.nav || t.nav == 0 {
+            t.note_before();
+        }
         t.cursor = to;
         if place.nav == t.nav && t.nav != 0 && matches!(t.load, LoadState::Loaded(_)) {
             self.traversals.push((id, place.entry));
@@ -697,6 +781,9 @@ impl Browser {
     }
 
     pub fn reload(&mut self, id: TabId) {
+        if let Some(t) = self.tab_mut(id) {
+            t.note_before();
+        }
         self.request_load(id);
     }
 

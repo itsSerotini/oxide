@@ -72,6 +72,8 @@ pub struct Sandbox {
     pub opaque: bool,
     /// No `allow-scripts`.
     pub no_scripts: bool,
+    /// No `allow-downloads`.
+    pub no_downloads: bool,
 }
 
 impl Sandbox {
@@ -79,11 +81,15 @@ impl Sandbox {
     pub fn parse(value: Option<&str>) -> Self {
         let Some(v) = value else { return Self::default() };
         let allows = |k: &str| v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(k));
-        Self { opaque: !allows("allow-same-origin"), no_scripts: !allows("allow-scripts") }
+        Self { opaque: !allows("allow-same-origin"), no_scripts: !allows("allow-scripts"), no_downloads: !allows("allow-downloads") }
     }
 
     pub fn within(self, outer: Self) -> Self {
-        Self { opaque: self.opaque || outer.opaque, no_scripts: self.no_scripts || outer.no_scripts }
+        Self {
+            opaque: self.opaque || outer.opaque,
+            no_scripts: self.no_scripts || outer.no_scripts,
+            no_downloads: self.no_downloads || outer.no_downloads,
+        }
     }
 }
 
@@ -108,9 +114,9 @@ mod tests {
     #[test]
     fn sandboxes() {
         assert_eq!(Sandbox::parse(None), Sandbox::default());
-        assert_eq!(Sandbox::parse(Some("")), Sandbox { opaque: true, no_scripts: true });
-        assert_eq!(Sandbox::parse(Some("Allow-Scripts allow-same-origin")), Sandbox::default());
+        assert_eq!(Sandbox::parse(Some("")), Sandbox { opaque: true, no_scripts: true, no_downloads: true });
+        assert_eq!(Sandbox::parse(Some("Allow-Scripts allow-same-origin allow-downloads")), Sandbox::default());
         let inner = Sandbox::parse(None).within(Sandbox::parse(Some("allow-scripts")));
-        assert_eq!(inner, Sandbox { opaque: true, no_scripts: false }, "frames inside are as sandboxed");
+        assert_eq!(inner, Sandbox { opaque: true, no_scripts: false, no_downloads: true }, "frames inside are as sandboxed");
     }
 }

@@ -108,6 +108,13 @@ pub enum Action {
     },
     /// Clear the chosen browsing data (`app.rs` owns the profile and the network).
     ClearData(crate::clear_data::ClearData),
+    /// What the user does with a download (`app.rs` has the list).
+    Download(crate::downloads::DownloadAction),
+    /// A choice in the menu of a page's link or picture (`app.rs`).
+    PageMenu {
+        tab: TabId,
+        act: crate::page_menu::MenuAction,
+    },
     /// A DevTools request that needs the page's renderer or the loader (`app.rs`).
     DevTools(crate::devtools::DevToolsAction),
 }
@@ -176,6 +183,8 @@ pub struct Shell {
     /// macOS keeps native traffic lights in the sidebar's top-left corner.
     pub native_traffic_lights: bool,
     pub clear_data: crate::clear_data::ClearDataSheet,
+    pub downloads: crate::downloads::DownloadsPanel,
+    pub page_menu: Option<crate::page_menu::PageMenu>,
     pub devtools: crate::devtools::DevTools,
 }
 
@@ -214,6 +223,8 @@ impl Shell {
             perf: Perf::default(),
             native_traffic_lights: cfg!(target_os = "macos"),
             clear_data: Default::default(),
+            downloads: Default::default(),
+            page_menu: None,
             devtools: Default::default(),
         }
     }
@@ -293,6 +304,8 @@ impl Shell {
             | Action::PageScroll { .. }
             | Action::ClearData(_)
             | Action::SelectOption { .. }
+            | Action::Download(_)
+            | Action::PageMenu { .. }
             | Action::DevTools(_) => {}
             Action::OpenSelect { tab, node } => {
                 self.select = self.page_of(tab).and_then(|(_, p)| crate::select_popup::open(&p, tab, node));
@@ -410,6 +423,7 @@ impl Shell {
             Command::OpenDesignSystem => self.open_internal("oxide://tokens"),
             Command::About => self.open_internal("oxide://about"),
             Command::ClearBrowsingData => self.clear_data.open = true,
+            Command::Downloads => self.downloads.open = !self.downloads.open,
             Command::ToggleDevTools => self.devtools.toggle(),
             Command::PickElement => self.devtools.toggle_picker(),
             Command::SwitchWorkspace(i) => {

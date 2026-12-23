@@ -1087,3 +1087,113 @@ fn clicks_and_muting_count_for_a_tab_and_its_frames() {
         }
     }
 }
+
+/// Links with `download`, and what a page makes itself; a sandboxed frame saves nothing.
+#[test]
+fn pages_ask_to_save_files() {
+    let body = "<a id=own href='/data?x=1' download='my list.csv'>own</a>
+        <a id=other href='https://other.example/a.zip' download=mine.txt>other</a>
+        <a id=made download='made.txt'>made</a>
+        <a id=data href='data:text/csv;base64,YSxi' download>data</a>
+        <a id=plain href='data:text/plain,a%20b%23c' download='p.txt'>plain</a>
+        <a id=local href='file:///C:/Windows/win.ini' download>local</a>
+        <img id=pic src='/pic.png'><p id=p>text</p><a id=held href='/held'>held</a>
+        <script>
+          document.getElementById('made').href = URL.createObjectURL(new Blob(['h\u{e9}llo'], { type: 'text/plain' }));
+          document.getElementById('held').addEventListener('contextmenu', (e) => e.preventDefault());
+        </script>";
+    let port = serve_with(move |_, path, _| match path {
+        "/" => (String::new(), format!("<meta charset=utf-8>{body}")),
+        _ => Default::default(),
+    });
+    let mut loader = Loader::new(HttpsMode::Permissive, Arc::new(|| {})).unwrap();
+    let tab = TabId(1);
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    loader.start(tab, 1, url.clone(), MediaContext::default());
+    let page = wait(&mut loader, |e| match e {
+        LoadEvent::Done { result, .. } => Some(result.clone().unwrap()),
+        _ => None,
+    });
+    updated(&mut loader);
+    let node = |id: &str| by_id(&page.document, id);
+    let click = |l: &Loader, id: &str| assert!(l.send(tab, HostMsg::Click(node(id))));
+
+    click(&loader, "own");
+    let (u, n) = wait(&mut loader, |e| match e {
+        LoadEvent::Download { url, name, .. } => Some((url.clone(), name.clone())),
+        _ => None,
+    });
+    assert_eq!((u, n.as_str()), (url.join("/data?x=1").unwrap(), "my list.csv"));
+    // Another origin's file isn't named by this page.
+    click(&loader, "other");
+    let to = wait(&mut loader, |e| match e {
+        LoadEvent::Navigate { url, .. } => Some(url.clone()),
+        LoadEvent::Download { .. } => panic!("not this page's"),
+        _ => None,
+    });
+    assert_eq!(to, "https://other.example/a.zip");
+    click(&loader, "local");
+    let made =
+        [("made", "made.txt", "text/plain", "h\u{e9}llo"), ("data", "", "text/csv", "a,b"), ("plain", "p.txt", "text/plain", "a b#c")];
+    for (id, name, mime, text) in made {
+        click(&loader, id);
+        let got = wait(&mut loader, |e| match e {
+            LoadEvent::SaveData { name, mime, data, .. } => Some((name.clone(), mime.clone(), data.clone())),
+            LoadEvent::Navigate { url, .. } | LoadEvent::OpenTab { url, .. } => panic!("to {url}"),
+            LoadEvent::Download { url, .. } => panic!("saves {url}"),
+            _ => None,
+        });
+        assert_eq!((got.0.as_str(), got.1.as_str(), got.2), (name, mime, text.as_bytes().to_vec()), "{id}");
+    }
+
+    // The menu of a link and a picture; none on text, nor where the page has its own.
+    let right = |l: &Loader, id: &str| {
+        l.send(tab, HostMsg::PointerDown(Some(node(id)), 2));
+        l.send(tab, HostMsg::PointerUp(Some(node(id)), 2));
+    };
+    right(&loader, "p");
+    right(&loader, "held");
+    for (id, link, image) in [("own", Some("/data?x=1"), None), ("pic", None, Some("/pic.png"))] {
+        right(&loader, id);
+        let got = wait(&mut loader, |e| match e {
+            LoadEvent::Menu { link, image, .. } => Some((link.clone(), image.clone())),
+            _ => None,
+        });
+        assert_eq!(got, (link.map(|l| url.join(l).unwrap()), image.map(|i| url.join(i).unwrap())), "{id}");
+    }
+}
+
+/// A frame led to a file goes on with the page it has; the page around it still loads.
+#[test]
+fn a_frame_that_meets_a_file_stays_as_it_is() {
+    let port = serve_with(|_, path, _| match path {
+        "/" => (
+            String::new(),
+            "<title>t</title><script>onload = () => { document.title = 'loaded' }</script>
+             <iframe id=empty src='/file'></iframe><iframe id=full src='/page'></iframe>
+             <iframe id=boxed sandbox='allow-scripts' src='/file'></iframe>"
+                .into(),
+        ),
+        "/page" => (String::new(), "<p id=here>x</p><script>setTimeout(() => { location.href = '/slow' }, 1000)</script>".into()),
+        // Long enough to be seen on its way.
+        p => {
+            std::thread::sleep(Duration::from_millis(if p == "/slow" { 150 } else { 0 }));
+            ("Content-Disposition: attachment\r\n".into(), "x".into())
+        }
+    });
+    let (mut loader, mut frames, page) = run_until_title(&format!("http://127.0.0.1:{port}/"), "loaded");
+    let tab = TabId(1);
+    let of = |f: &oxide_core::frames::FrameTree, id: &str| f.frame_at(tab, 1, by_id(&page.document, id)).unwrap().id;
+    let (full, boxed) = (of(&frames, "full"), of(&frames, "boxed"));
+    assert!(!frames.get(boxed).unwrap().may_download());
+    let nav = frames.get(full).unwrap().nav;
+    let mut left = false;
+    run_frames(&mut loader, &mut frames, tab, page.clone(), |_, f| {
+        let f = f.get(full).unwrap();
+        left |= f.nav != nav;
+        left && f.nav == nav
+    });
+    let f = frames.get(full).unwrap();
+    assert!(f.page().is_some_and(|p| p.document.descendants(Document::ROOT).any(|n| p.document.text_content(n) == "x")));
+    assert!(loader.is_attached(full) || loader.has_host(full), "its scripts go on");
+}

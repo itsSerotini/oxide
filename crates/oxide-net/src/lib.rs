@@ -11,11 +11,13 @@ pub mod cache;
 pub mod charset;
 mod client;
 pub mod cookies;
+mod download;
 pub mod schema;
 pub mod websocket;
 
 pub use client::{Destination, NetClient, NetObserver, NetRecord, Progress, Request, Response, USER_AGENT};
 pub use cookies::Asker;
+pub use download::{Download, Fetched};
 pub use http::{HeaderName, Method};
 pub use url::Url;
 

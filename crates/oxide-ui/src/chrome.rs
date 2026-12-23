@@ -52,7 +52,9 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     }
 
     ui.set_layer(LAYER_OVERLAY);
+    crate::downloads::draw(ui, shell, w, h, actions);
     crate::select_popup::draw(ui, shell, w, h, actions);
+    crate::page_menu::draw(ui, shell, w, h, actions);
     palette(ui, shell, w, h, actions);
     crate::clear_data::draw(ui, shell, w, h, actions);
     ui.set_layer(LAYER_BASE);
@@ -223,16 +225,23 @@ fn sidebar(ui: &mut Ui, shell: &mut Shell, clip: Rect, actions: &mut Vec<Action>
     if ui.icon_button(id("sb.palette"), Icon::Command, Rect::new(x, fy, b, b), bg, true).clicked {
         actions.push(Action::OpenPalette(None, Target::NewTab));
     }
+    x -= b + tk.space.s1;
+    if crate::downloads::button(ui, &shell.downloads, Rect::new(x, fy, b, b), bg) {
+        actions.push(Action::Run(Command::Downloads));
+    }
     // Frame-time badge: CPU cost of the last frame, plus FPS while animating.
     let mut badge = String::with_capacity(24);
     use std::fmt::Write as _;
-    let _ = write!(badge, "{:.2} ms", shell.perf.build_ms + shell.perf.encode_ms);
-    if let Some(fps) = shell.perf.fps(ui.now) {
-        let _ = write!(badge, " · {fps} fps");
-    }
+    let _ = write!(badge, "{:.1} ms", shell.perf.build_ms + shell.perf.encode_ms);
     let ws_end = foot.x + n_ws as f32 * (b + tk.space.s1);
     let badge_r = Rect::new(ws_end + tk.space.s1, foot.y, x - ws_end - tk.space.s2, foot.h);
     let bstyle = tk.type_.badge;
+    if let Some(fps) = shell.perf.fps(ui.now) {
+        let more = format!("{badge} · {fps} fps");
+        if ui.measure(&bstyle, &more).width <= badge_r.w {
+            badge = more;
+        }
+    }
     ui.label(&bstyle, &badge, badge_r, p.text_tertiary, Align::End, Some(bg));
 
     // Resize grip on the sidebar's right edge.

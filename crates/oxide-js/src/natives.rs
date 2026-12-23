@@ -41,6 +41,22 @@ pub enum HostRequest {
     Replace(String),
     /// Open a new tab at this address (a `target=_blank` link, `window.open()`).
     OpenTab(String),
+    /// Save what is at this address of the page's origin (a link with `download`).
+    Download {
+        url: String,
+        name: String,
+    },
+    /// Save something the page made (a `blob:` or `data:` link with `download`).
+    SaveData {
+        name: String,
+        mime: String,
+        data: Vec<u8>,
+    },
+    /// A secondary click the page did nothing about, on a link or a picture.
+    Menu {
+        link: Option<String>,
+        image: Option<String>,
+    },
     /// The page moved in, or changed, the tab's session history.
     History(HistoryChange),
     /// Navigate with a POST body (a `method=post` form submission).
@@ -1305,6 +1321,29 @@ fn open_tab(c: &mut Call) -> Result<Value> {
     Ok(Value::Undefined)
 }
 
+/// `download(url, name)`: a link with `download` was followed.
+fn download(c: &mut Call) -> Result<Value> {
+    let (url, name) = (c.str(0)?, c.str(1)?);
+    with(|st| st.requests.push(HostRequest::Download { url, name }));
+    Ok(Value::Undefined)
+}
+
+/// `saveData(bytes, name, type)`: the same, for what the page made itself.
+fn save_data(c: &mut Call) -> Result<Value> {
+    let Some(data) = c.bytes(0)? else { return Ok(Value::Undefined) };
+    let (name, mime) = (c.str(1)?, c.str(2)?);
+    with(|st| st.requests.push(HostRequest::SaveData { name, mime, data }));
+    Ok(Value::Undefined)
+}
+
+/// `menu(link, image)`: the user asked for a menu there (empty: no such thing).
+fn menu(c: &mut Call) -> Result<Value> {
+    let (link, image) = (c.str(0)?, c.str(1)?);
+    let some = |s: String| (!s.is_empty()).then_some(s);
+    with(|st| st.requests.push(HostRequest::Menu { link: some(link), image: some(image) }));
+    Ok(Value::Undefined)
+}
+
 /// Changes the document's URL without navigating. Answers whether it may be that one:
 /// same-origin only, and pages without an origin (`data:`) can only change the fragment.
 fn set_url(c: &mut Call) -> Result<Value> {
@@ -1950,6 +1989,9 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("setUrl", set_url, 1),
         ("history", history, 2),
         ("openTab", open_tab, 1),
+        ("download", download, 2),
+        ("saveData", save_data, 3),
+        ("menu", menu, 2),
         ("viewport", viewport, 0),
         ("postMessage", post_message, 4),
         ("decodeUtf8", decode_utf8, 1),

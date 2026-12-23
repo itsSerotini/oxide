@@ -78,10 +78,26 @@ pub struct Frame {
     next_sandbox: Sandbox,
     pub nav: u64,
     pub load: FrameLoad,
+    /// The document it showed when its load began, and that one's navigation: it is back if
+    /// the load turns out to be a file.
+    before: Option<(u64, Arc<Page>)>,
     depth: u8,
 }
 
 impl Frame {
+    fn begin(&mut self, nav: u64) {
+        if let FrameLoad::Loaded(p) = &self.load {
+            self.before = Some((self.nav, p.clone()));
+        }
+        self.nav = nav;
+        self.load = FrameLoad::Loading;
+    }
+
+    /// Whether what is loaded in it may be a file to save.
+    pub fn may_download(&self) -> bool {
+        !self.sandbox.no_downloads
+    }
+
     pub fn page(&self) -> Option<&Arc<Page>> {
         match &self.load {
             FrameLoad::Loaded(p) => Some(p),
@@ -215,8 +231,7 @@ impl FrameTree {
                     if f.src != src {
                         f.src = src.clone();
                         self.next_nav += 1;
-                        f.nav = self.next_nav;
-                        f.load = FrameLoad::Loading;
+                        f.begin(self.next_nav);
                         let load = load(node, &src);
                         f.sandbox = load.sandbox;
                         loader.start_frame(id, f.nav, src.url, load, (parent, node), media(node));
@@ -250,6 +265,7 @@ impl FrameTree {
                             next_sandbox: sandbox,
                             nav,
                             load,
+                            before: None,
                             depth,
                         },
                     );
@@ -306,8 +322,7 @@ impl FrameTree {
             return;
         }
         self.next_nav += 1;
-        f.nav = self.next_nav;
-        f.load = FrameLoad::Loading;
+        f.begin(self.next_nav);
         f.sandbox = sandbox.within(f.next_sandbox);
         let load = crate::page::FrameLoad {
             around: f.around.clone(),
@@ -332,6 +347,9 @@ impl FrameTree {
             | LoadEvent::Navigate { tab, nav, .. }
             | LoadEvent::History { tab, nav, .. }
             | LoadEvent::OpenTab { tab, nav, .. }
+            | LoadEvent::Download { tab, nav, .. }
+            | LoadEvent::SaveData { tab, nav, .. }
+            | LoadEvent::Menu { tab, nav, .. }
             | LoadEvent::Crashed { tab, nav, .. }
             | LoadEvent::Unresponsive { tab, nav, .. }
             | LoadEvent::ScrollTo { tab, nav, .. }
@@ -353,7 +371,20 @@ impl FrameTree {
             LoadEvent::Done { result, .. } => {
                 let f = self.frames.get_mut(&tab).expect("checked");
                 let (parent, node) = (f.parent, f.node);
+                let before = f.before.take();
                 match result {
+                    // It goes on as it was, or stays empty. The page around it hears of
+                    // no load, as elsewhere, but its own `load` must not wait.
+                    Err(PageError::File(_)) => {
+                        let first = before.is_none();
+                        match before {
+                            Some((nav, page)) => (f.nav, f.load) = (nav, FrameLoad::Loaded(page)),
+                            None => f.load = FrameLoad::Failed(PageError::UnsupportedContent("file".into())),
+                        }
+                        if first {
+                            loader.send(parent, HostMsg::FrameLoaded { node, remote: true });
+                        }
+                    }
                     Ok(page) => {
                         f.load = FrameLoad::Loaded(page.clone());
                         loader.send(parent, HostMsg::FrameLoaded { node, remote: !loader.is_attached(tab) });
@@ -401,6 +432,9 @@ impl FrameTree {
             | LoadEvent::Copy { .. }
             | LoadEvent::OpenSelect { .. }
             | LoadEvent::OpenTab { .. }
+            | LoadEvent::Download { .. }
+            | LoadEvent::SaveData { .. }
+            | LoadEvent::Menu { .. }
             | LoadEvent::Fullscreen { .. }) => Some(e),
             // Frames keep their own entries: they are no steps of the tab's history.
             LoadEvent::History { .. } => None,

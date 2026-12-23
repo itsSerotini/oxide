@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use oxide_net::schema::{self, Migration, SchemaError};
 use rusqlite::{Connection, params};
 
+use crate::downloads::{DownloadId, Item, State};
 use crate::session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
 use crate::{Browser, HistoryEntry};
 
@@ -39,6 +40,13 @@ const MIGRATIONS: &[Migration] = &[
          ws INTEGER NOT NULL, pos INTEGER NOT NULL, title TEXT NOT NULL, history TEXT NOT NULL,
          cursor INTEGER NOT NULL, grp INTEGER, muted INTEGER NOT NULL,
          PRIMARY KEY (ws, pos)
+     );",
+    ),
+    // v2: the list of downloads, newest first.
+    Migration::Sql(
+        "CREATE TABLE downloads (
+         pos INTEGER PRIMARY KEY, name TEXT NOT NULL, origin TEXT NOT NULL, url TEXT NOT NULL, path TEXT,
+         received INTEGER NOT NULL, total INTEGER, state TEXT NOT NULL, finished INTEGER
      );",
     ),
 ];
@@ -147,6 +155,58 @@ impl Profile {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Saves the list of downloads in place of the one there was.
+    pub fn save_downloads(&mut self, items: &[Item]) -> Result<(), ProfileError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM downloads", [])?;
+        for (pos, i) in items.iter().enumerate() {
+            let state = match &i.state {
+                State::Asking => continue,
+                State::Running => "running",
+                State::Done => "done",
+                State::Cancelled => "cancelled",
+                State::Failed(why) => why,
+            };
+            let finished = i.finished.map(|t| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64));
+            // A path that isn't Unicode can't be kept as text: the entry stays, without its file.
+            let path = i.path.as_ref().and_then(|p| p.to_str());
+            tx.execute(
+                "INSERT INTO downloads (pos, name, origin, url, path, received, total, state, finished)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![pos as i64, i.name, i.from, i.url, path, i.received as i64, i.total.map(|t| t as i64), state, finished],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The list of downloads, newest first.
+    pub fn downloads(&self) -> Result<Vec<Item>, ProfileError> {
+        let mut stmt = self.conn.prepare("SELECT name, origin, url, path, received, total, state, finished FROM downloads ORDER BY pos")?;
+        let rows = stmt.query_map([], |r| {
+            let name: String = r.get(0)?;
+            Ok(Item {
+                id: DownloadId(0),
+                program: crate::downloads::names::is_program(&name),
+                name,
+                from: r.get(1)?,
+                url: r.get(2)?,
+                path: r.get::<_, Option<String>>(3)?.map(PathBuf::from),
+                received: r.get::<_, i64>(4)?.max(0) as u64,
+                total: r.get::<_, Option<i64>>(5)?.map(|t| t.max(0) as u64),
+                state: match r.get::<_, String>(6)?.as_str() {
+                    "running" => State::Running,
+                    "done" => State::Done,
+                    "cancelled" => State::Cancelled,
+                    why => State::Failed(why.to_string()),
+                },
+                speed: 0.0,
+                finished: r.get::<_, Option<i64>>(7)?.map(|t| SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(t.max(0) as u64)),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Saves the open session (skipped when nothing changed since the last save).

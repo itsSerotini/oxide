@@ -16,6 +16,7 @@ use url::Url;
 
 use crate::cache::HttpCache;
 use crate::cookies::{Ask, Asker, CookieJar};
+use crate::download::{Download, Fetched};
 use crate::{HttpsMode, NetError};
 
 const MAX_REDIRECTS: usize = 20;
@@ -34,6 +35,8 @@ pub enum Destination {
     Image,
     Script,
     Media,
+    /// A file the user saves.
+    Download,
 }
 
 impl Destination {
@@ -42,7 +45,7 @@ impl Destination {
             Destination::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             Destination::Style => "text/css,*/*;q=0.1",
             Destination::Image => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
-            Destination::Script | Destination::Media => "*/*",
+            Destination::Script | Destination::Media | Destination::Download => "*/*",
         }
     }
 }
@@ -353,13 +356,38 @@ impl NetClient {
     /// A request with redirects, cache (GET only), cookies, decompression and an
     /// overall timeout.
     pub async fn fetch(&self, req: Request, progress: Progress<'_>) -> Result<Response, NetError> {
+        match self.fetch_or_open(req, progress, &|_| false).await? {
+            Fetched::Page(r) => Ok(r),
+            Fetched::File(_) => Err(NetError::Http("unexpected file".into())),
+        }
+    }
+
+    /// Starts to get a file that is saved, not shown.
+    pub async fn download(&self, req: Request) -> Result<Download, NetError> {
+        match self.fetch_or_open(req, &|_, _| {}, &|_| true).await? {
+            Fetched::File(d) => Ok(d),
+            Fetched::Page(_) => Err(NetError::Http("no file".into())),
+        }
+    }
+
+    /// Like [`NetClient::fetch`], unless `is_file` says of the response's headers that it is
+    /// a file to save: its body stays where it is until it is asked for.
+    pub async fn fetch_or_open(
+        &self,
+        req: Request,
+        progress: Progress<'_>,
+        is_file: &(dyn Fn(&Response) -> bool + Send + Sync),
+    ) -> Result<Fetched, NetError> {
         let asked = self.observer.as_ref().map(|_| (req.method.to_string(), req.url.to_string(), req.destination, Instant::now()));
-        let result = match tokio::time::timeout(TIMEOUT, self.fetch_inner(req, progress)).await {
+        let result = match tokio::time::timeout(TIMEOUT, self.fetch_inner(req, progress, is_file)).await {
             Ok(r) => r,
             Err(_) => Err(NetError::Timeout),
         };
         if let (Some(observer), Some((method, url, destination, started))) = (&self.observer, asked) {
-            let ok = result.as_ref().ok();
+            let ok = result.as_ref().ok().map(|r| match r {
+                Fetched::Page(r) => r,
+                Fetched::File(d) => &d.head,
+            });
             observer(NetRecord {
                 method,
                 url: ok.map_or(url, |r| r.url.to_string()),
@@ -375,7 +403,13 @@ impl NetClient {
         result
     }
 
-    async fn fetch_inner(&self, req: Request, progress: Progress<'_>) -> Result<Response, NetError> {
+    async fn fetch_inner(
+        &self,
+        req: Request,
+        progress: Progress<'_>,
+        is_file: &(dyn Fn(&Response) -> bool + Send + Sync),
+    ) -> Result<Fetched, NetError> {
+        let whole = |r: Response| if is_file(&r) { Fetched::File(Download::whole(r)) } else { Fetched::Page(r) };
         let start = Instant::now();
         let mut url = self.upgrade(req.url.clone())?;
         // Requests we upgraded ourselves: a failure means the site lacks HTTPS.
@@ -417,7 +451,7 @@ impl NetClient {
                 }
             }
             let is_range = outgoing.contains_key(header::RANGE);
-            if is_range {
+            if is_range || req.destination == Destination::Download {
                 // Byte ranges must match uncompressed file offsets, and aren't keyed in the cache.
                 outgoing.insert(header::ACCEPT_ENCODING, http::HeaderValue::from_static("identity"));
             }
@@ -433,7 +467,7 @@ impl NetClient {
                 && c.is_fresh(Instant::now())
             {
                 progress(c.body.len() as u64, Some(c.body.len() as u64));
-                return Ok(Response {
+                return Ok(whole(Response {
                     url,
                     status: StatusCode::from_u16(c.status).unwrap_or(StatusCode::OK),
                     headers: c.headers.clone(),
@@ -442,7 +476,7 @@ impl NetClient {
                     redirects,
                     version: http::Version::HTTP_11,
                     elapsed: start.elapsed(),
-                });
+                }));
             }
 
             let mut builder = http::Request::builder().method(method.clone()).uri(url.as_str());
@@ -502,7 +536,7 @@ impl NetClient {
             {
                 self.inner.cache.lock().refresh(&key, &parts.headers);
                 progress(c.body.len() as u64, Some(c.body.len() as u64));
-                return Ok(Response {
+                return Ok(whole(Response {
                     url,
                     status: StatusCode::OK,
                     headers: c.headers,
@@ -511,9 +545,22 @@ impl NetClient {
                     redirects,
                     version: parts.version,
                     elapsed: start.elapsed(),
-                });
+                }));
             }
 
+            let head = Response {
+                url: url.clone(),
+                status: parts.status,
+                headers: parts.headers.clone(),
+                body: Bytes::new(),
+                from_cache: false,
+                redirects,
+                version: parts.version,
+                elapsed: start.elapsed(),
+            };
+            if is_file(&head) {
+                return Ok(Fetched::File(Download::live(head, body)));
+            }
             // A video or audio file opened as a page: its player fetches the parts it
             // needs, so the headers are all there is to read here.
             let mime = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_ascii_lowercase();
@@ -521,16 +568,7 @@ impl NetClient {
                 && parts.status.is_success()
                 && (mime.starts_with("video/") || mime.starts_with("audio/"))
             {
-                return Ok(Response {
-                    url,
-                    status: parts.status,
-                    headers: parts.headers,
-                    body: Bytes::new(),
-                    from_cache: false,
-                    redirects,
-                    version: parts.version,
-                    elapsed: start.elapsed(),
-                });
+                return Ok(Fetched::Page(head));
             }
 
             let total = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
@@ -565,7 +603,7 @@ impl NetClient {
                 ms = start.elapsed().as_millis() as u64,
                 "fetched"
             );
-            return Ok(Response {
+            return Ok(Fetched::Page(Response {
                 url,
                 status: parts.status,
                 headers: parts.headers,
@@ -574,7 +612,7 @@ impl NetClient {
                 redirects,
                 version: parts.version,
                 elapsed: start.elapsed(),
-            });
+            }));
         }
     }
 }

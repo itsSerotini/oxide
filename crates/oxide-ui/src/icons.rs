@@ -30,6 +30,8 @@ pub enum Icon {
     Bookmark,
     Maximize,
     Copy,
+    Download,
+    Folder,
     Shield,
     Command,
     CornerDownLeft,
@@ -70,6 +72,8 @@ impl Icon {
         Icon::Bookmark,
         Icon::Maximize,
         Icon::Copy,
+        Icon::Download,
+        Icon::Folder,
         Icon::Shield,
         Icon::Command,
         Icon::CornerDownLeft,
@@ -106,6 +110,8 @@ impl Icon {
             Icon::Bookmark => "bookmark",
             Icon::Maximize => "maximize",
             Icon::Copy => "copy",
+            Icon::Download => "download",
+            Icon::Folder => "folder",
             Icon::Shield => "shield",
             Icon::Command => "command",
             Icon::Check => "check",
@@ -326,6 +332,12 @@ fn strokes(icon: Icon) -> Vec<(Point, Point)> {
             p.rrect(9.0, 9.0, 21.0, 21.0, 2.0);
             p.line(&[(6.0, 15.0), (5.0, 15.0), (3.0, 13.0), (3.0, 5.0), (5.0, 3.0), (13.0, 3.0), (15.0, 5.0), (15.0, 6.0)]);
         }
+        Icon::Download => {
+            p.line(&[(12.0, 3.5), (12.0, 15.5)]);
+            p.line(&[(7.0, 10.5), (12.0, 15.5), (17.0, 10.5)]);
+            p.line(&[(4.0, 16.0), (4.0, 20.0), (20.0, 20.0), (20.0, 16.0)]);
+        }
+        Icon::Folder => p.closed(&[(3.0, 5.0), (9.5, 5.0), (12.0, 8.0), (21.0, 8.0), (21.0, 19.5), (3.0, 19.5)]),
         Icon::Shield => {
             p.closed(&[(12.0, 21.5), (7.0, 18.5), (4.5, 14.0), (4.5, 5.5), (12.0, 2.5), (19.5, 5.5), (19.5, 14.0), (17.0, 18.5)])
         }

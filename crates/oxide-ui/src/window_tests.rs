@@ -172,3 +172,75 @@ fn a_press_in_the_page_reports_until_its_release() {
     let events = w.frame();
     assert!(events.contains(&PageEvent::Up(None, 0)), "{events:?}");
 }
+
+/// The menu on a link acts for the page it was opened on, and goes with it.
+#[test]
+fn a_menu_belongs_to_its_page() {
+    use crate::page_menu::{MenuAction, PageMenu};
+    let mut w = Window::new("<p>x");
+    let nav = w.shell.browser.tab(w.tab).unwrap().nav;
+    let link = oxide_net::Url::parse("https://site.example/a.zip").unwrap();
+    assert_eq!(PageMenu::new(w.tab, nav, None, None, Point { x: 0.0, y: 0.0 }), None);
+    // Asked for at the window's edge, it still fits in it.
+    let mut menu = PageMenu::new(w.tab, nav, Some(link.clone()), None, Point { x: 999.0, y: 799.0 }).unwrap();
+    assert!(menu.choose().is_none());
+    menu.step(1);
+    menu.step(1);
+    let chosen = menu.choose();
+    assert!(matches!(&chosen, Some(Action::PageMenu { act: MenuAction::Save(u), .. }) if *u == link), "{chosen:?}");
+    w.shell.page_menu = Some(menu.clone());
+    w.frame();
+    assert!(w.shell.page_menu.is_some());
+    w.shell.page_menu = Some(PageMenu { nav: nav + 1, ..menu.clone() });
+    w.frame();
+    assert!(w.shell.page_menu.is_none(), "its page is gone");
+    w.shell.page_menu = Some(menu);
+    w.frame();
+    w.point(20.0, 300.0);
+    w.frame();
+    (w.input.pressed, w.input.down) = (true, true);
+    w.frame();
+    assert!(w.shell.page_menu.is_none(), "a click elsewhere closes it");
+}
+
+/// The downloads list comes up by itself, once, and is drawn in every state.
+#[test]
+fn the_downloads_list_shows_new_ones() {
+    use oxide_core::downloads::{DownloadId, Item, State};
+    let mut w = Window::new("<p>x");
+    let item = |id: u64, state: State| Item {
+        id: DownloadId(id),
+        name: format!("{}.exe", "long name ".repeat(20)),
+        from: "site.example".into(),
+        url: "https://site.example/a".into(),
+        path: None,
+        received: 10,
+        total: Some(20),
+        state,
+        program: true,
+        speed: 3.0,
+        finished: None,
+    };
+    let all = vec![
+        item(5, State::Asking),
+        item(4, State::Running),
+        item(3, State::Done),
+        item(2, State::Cancelled),
+        item(1, State::Failed("the disk is full".into())),
+    ];
+    w.shell.downloads.set(all[2..].to_vec());
+    assert!(!w.shell.downloads.open, "finished ones are no news");
+    w.shell.downloads.set(all.clone());
+    assert!(w.shell.downloads.open);
+    w.shell.downloads.confirm = Some(DownloadId(3));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    for _ in 0..40 {
+        w.frame();
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    w.shell.downloads.open = false;
+    w.shell.downloads.set(all[1..].to_vec());
+    assert!(!w.shell.downloads.open && w.shell.downloads.confirm.is_some());
+    w.shell.downloads.set(Vec::new());
+    assert!(w.shell.downloads.confirm.is_none());
+}

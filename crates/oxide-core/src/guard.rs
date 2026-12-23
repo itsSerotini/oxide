@@ -88,6 +88,7 @@ impl Events {
         let bytes = match &e {
             LoadEvent::PostMessage { data, .. } => data.len(),
             LoadEvent::Copy { text, .. } => text.len(),
+            LoadEvent::SaveData { data, .. } => data.len(),
             LoadEvent::Navigate { post: Some(p), .. } => p.body.len(),
             // Holds a document of its own.
             LoadEvent::Updated { .. } => 4 << 20,
