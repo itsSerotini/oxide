@@ -212,7 +212,8 @@ impl Stylesheet {
 pub const MAX_NESTING: usize = 128;
 
 /// How deep conditional rules (`@media`, `@supports`…) may be nested; deeper ones are skipped.
-const MAX_RULE_NESTING: usize = 64;
+/// A web platform test (scope-deep.html) nests 90.
+const MAX_RULE_NESTING: usize = 100;
 
 /// Builds the component-value tree from the tokens, read as they're needed.
 struct Parser<'a> {

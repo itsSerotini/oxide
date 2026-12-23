@@ -648,10 +648,11 @@ impl Broker {
         if self.sheets_requested.len() >= MAX_PAGE_SHEETS || !self.sheets_requested.insert(url.to_string()) {
             return;
         }
+        let page = self.page.principal.url().clone();
         let (net, top, store, me, media) =
             (self.net.clone(), self.page.top.clone(), self.page.sheet_store.clone(), self.me.clone(), self.page.media);
         self.rt.spawn(async move {
-            let parts = crate::page::fetch_sheet(net, url.clone(), top, media).await;
+            let parts = crate::page::fetch_sheet(net, url.clone(), page, top, media).await;
             let u = url.to_string();
             let _ = tokio::task::spawn_blocking(move || store.insert(&u, parts)).await;
             let _ = me.send(BrokerMsg::SheetLoaded(url.into()));
@@ -2013,6 +2014,24 @@ mod hostile_tests {
 
     fn reply(status: &str, headers: &str, body: &str) -> String {
         format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{body}", body.len())
+    }
+
+    /// A page from another site inside this one gets its style sheets, not its documents.
+    #[test]
+    fn only_style_sheets_are_read_as_such() {
+        let (rt, net) = runtime(oxide_net::HttpsMode::Permissive);
+        let port = server(|head| match head {
+            h if h.contains(" /a.css") => reply("200 OK", "content-type: text/css\r\n", "p { color: red }"),
+            _ => reply("200 OK", "content-type: text/html\r\n", "<p>private"),
+        });
+        let site = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let frame = Url::parse("https://frame.example/").unwrap();
+        let read = |path: &str, page: &Url| {
+            let f = crate::page::fetch_sheet(net.clone(), site.join(path).unwrap(), page.clone(), site.clone(), Default::default());
+            rt.block_on(f).is_some()
+        };
+        assert!(read("a.css", &site) && read("a.css", &frame) && read("page", &site));
+        assert!(!read("page", &frame));
     }
 
     /// A page's own server can redirect its `fetch()` anywhere: what another origin

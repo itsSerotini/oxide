@@ -923,7 +923,7 @@ fn a_video_file_opened_as_a_page_gets_a_player() {
 }
 
 #[test]
-fn muting_a_tab_silences_its_page_and_frames() {
+fn clicks_and_muting_count_for_a_tab_and_its_frames() {
     let mut browser = oxide_core::Browser::with_demo_session();
     let (one, two) = (browser.open_tab("https://a.test/"), browser.open_tab("https://b.test/"));
     let (mut loader, _, page) = load("<title>t</title><iframe srcdoc='<p>child</p>'></iframe>");
@@ -933,6 +933,10 @@ fn muting_a_tab_silences_its_page_and_frames() {
     let mut frames = oxide_core::frames::FrameTree::default();
     run_frames(&mut loader, &mut frames, one, page.clone(), |_, f| f.all().any(|f| f.page().is_some()));
     let child = frames.all().find_map(|f| f.page().cloned()).unwrap();
+    // A click in the frame is one in the page around it, and not the other way round.
+    let id = frames.all().next().unwrap().id;
+    assert!(frames.within(id, one) && frames.within(one, one));
+    assert!(!frames.within(one, id) && !frames.within(id, two) && !frames.within(two, one));
     for muted in [true, false] {
         browser.switch_workspace(0);
         browser.tab_mut(one).unwrap().muted = muted;

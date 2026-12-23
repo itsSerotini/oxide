@@ -271,14 +271,16 @@ fn only_stylesheets_pass_as_css() {
 
 /// Fetches a stylesheet and, recursively, its `@import`s, in cascade order (`None`: the
 /// sheet itself failed).
-pub(crate) async fn fetch_sheet(net: NetClient, url: Url, top: Url, ctx: MediaContext) -> Option<Vec<SheetPart>> {
-    fetch_sheet_in(net, url, top, ctx, Vec::new(), 0, Arc::default()).await
+pub(crate) async fn fetch_sheet(net: NetClient, url: Url, page: Url, top: Url, ctx: MediaContext) -> Option<Vec<SheetPart>> {
+    fetch_sheet_in(net, url, page, top, ctx, Vec::new(), 0, Arc::default()).await
 }
 
 /// `media`: the import conditions that led here. `imported`: how many were, so far.
+#[allow(clippy::too_many_arguments)]
 fn fetch_sheet_in(
     net: NetClient,
     url: Url,
+    page: Url,
     top: Url,
     ctx: MediaContext,
     media: Vec<String>,
@@ -297,7 +299,7 @@ fn fetch_sheet_in(
                 return None;
             }
         };
-        if !is_css(resp.content_type()) && resp.url.origin() != top.origin() {
+        if !is_css(resp.content_type()) && resp.url.origin() != page.origin() {
             tracing::debug!(url = %url, content_type = ?resp.content_type(), "not a stylesheet");
             return None;
         }
@@ -316,7 +318,7 @@ fn fetch_sheet_in(
                 if !m.is_empty() {
                     media.push(m.to_css());
                 }
-                let fut = fetch_sheet_in(net.clone(), u, top.clone(), ctx, media, depth + 1, imported.clone());
+                let fut = fetch_sheet_in(net.clone(), u, page.clone(), top.clone(), ctx, media, depth + 1, imported.clone());
                 set.spawn(async move { (i, fut.await) });
             }
             let mut results = set.join_all().await;
@@ -434,7 +436,7 @@ pub async fn load_page_with(
     let store = Arc::new(SheetStore::default());
     let mut set = tokio::task::JoinSet::new();
     for u in store.assemble(&document, &loaded_from, &media).missing.into_iter().take(MAX_STYLESHEETS) {
-        let fut = fetch_sheet(net.clone(), u.clone(), top.clone(), media);
+        let fut = fetch_sheet(net.clone(), u.clone(), principal.url().clone(), top.clone(), media);
         let store = store.clone();
         set.spawn(async move {
             let parts = fut.await;
