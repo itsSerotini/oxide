@@ -206,11 +206,22 @@ impl Stylesheet {
     }
 }
 
+/// How deep blocks and functions may be nested in a value or prelude. What is deeper is
+/// left out, which makes the declaration or selector around it invalid: everything that
+/// walks (or drops) these trees recurses, and pages choose how deep they are.
+pub const MAX_NESTING: usize = 128;
+
+/// How deep conditional rules (`@media`, `@supports`…) may be nested; deeper ones are skipped.
+const MAX_RULE_NESTING: usize = 64;
+
 /// Builds the component-value tree from the tokens, read as they're needed.
 struct Parser<'a> {
     tokens: Tokenizer<'a>,
     /// The next token, if it has been looked at (`Some(None)`: the end).
     peeked: Option<Option<Token>>,
+    /// Blocks and functions, and conditional rules, that are open.
+    depth: usize,
+    rule_depth: usize,
 }
 
 /// How a rule's prelude ended.
@@ -224,7 +235,7 @@ enum PreludeEnd {
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { tokens: Tokenizer::new(src), peeked: None }
+        Self { tokens: Tokenizer::new(src), peeked: None, depth: 0, rule_depth: 0 }
     }
 
     fn peek(&mut self) -> Option<&Token> {
@@ -237,6 +248,13 @@ impl<'a> Parser<'a> {
 
     fn component(&mut self) -> Option<ComponentValue> {
         let t = self.next_tok()?;
+        if self.depth >= MAX_NESTING
+            && let Some(close) = closing(&t)
+        {
+            self.skip_nested(close);
+            // Valid nowhere.
+            return Some(ComponentValue::Token(Token::Delim('\0')));
+        }
         Some(match t {
             Token::OpenCurly => ComponentValue::Block { open: '{', contents: self.block_contents(Token::CloseCurly) },
             Token::OpenSquare => ComponentValue::Block { open: '[', contents: self.block_contents(Token::CloseSquare) },
@@ -248,6 +266,7 @@ impl<'a> Parser<'a> {
 
     fn block_contents(&mut self, close: Token) -> Vec<ComponentValue> {
         let mut out = Vec::new();
+        self.depth += 1;
         while let Some(t) = self.peek() {
             if *t == close {
                 self.next_tok();
@@ -255,7 +274,23 @@ impl<'a> Parser<'a> {
             }
             out.extend(self.component());
         }
+        self.depth -= 1;
         out
+    }
+
+    /// Reads up to `close`, and all blocks in between, without recursion.
+    fn skip_nested(&mut self, close: Token) {
+        let mut open = vec![close];
+        while let Some(t) = self.next_tok() {
+            if open.last() == Some(&t) {
+                open.pop();
+                if open.is_empty() {
+                    return;
+                }
+            } else if let Some(close) = closing(&t) {
+                open.push(close);
+            }
+        }
     }
 
     /// All rules up to the end of the sheet or, inside an at-rule (`!top_level`), up to
@@ -322,6 +357,16 @@ impl<'a> Parser<'a> {
     fn at_rule(&mut self, name: &str, top_level: bool, source: &Arc<Source>, out: &mut Vec<Rule>) {
         let (prelude, end) = self.prelude(true, top_level);
         let block = end == PreludeEnd::Block;
+        if block && self.rule_depth >= MAX_RULE_NESTING {
+            self.tokens.skip_block();
+            return;
+        }
+        self.rule_depth += 1;
+        self.at_rule_block(name, prelude, block, source, out);
+        self.rule_depth -= 1;
+    }
+
+    fn at_rule_block(&mut self, name: &str, prelude: Vec<ComponentValue>, block: bool, source: &Arc<Source>, out: &mut Vec<Rule>) {
         match name {
             "media" if block => {
                 let rules = self.rules(false, source);
@@ -356,6 +401,16 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+}
+
+/// The token that ends the block or function `t` opens.
+fn closing(t: &Token) -> Option<Token> {
+    match t {
+        Token::OpenCurly => Some(Token::CloseCurly),
+        Token::OpenSquare => Some(Token::CloseSquare),
+        Token::OpenParen | Token::Function(_) => Some(Token::CloseParen),
+        _ => None,
     }
 }
 

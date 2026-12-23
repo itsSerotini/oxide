@@ -61,6 +61,7 @@ enum FamilyName {
 }
 
 struct Entry {
+    size: f32,
     buffer: Buffer,
     metrics: TextMetrics,
     last_used: u64,
@@ -91,6 +92,9 @@ const MONO_FAMILIES: &[&str] =
     &["JetBrains Mono", "Geist Mono", "SF Mono", "Cascadia Mono", "Cascadia Code", "Consolas", "DejaVu Sans Mono"];
 
 /// Common web fonts that aren't installed, mapped to a close local metric match.
+/// Text with larger glyphs than this, in screen px, isn't drawn: the atlas couldn't hold it.
+const MAX_GLYPHS: f32 = 2048.0;
+
 const ALIASES: &[(&str, &str)] = &[
     ("helvetica", "Arial"),
     ("helvetica neue", "Arial"),
@@ -257,7 +261,7 @@ impl TextSystem {
         let _span = tracing::trace_span!("text.shape", len = text.len()).entered();
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(style.size.max(0.1), style.line_height.max(0.1)));
         let metrics = self.shape_into(&mut buffer, style, text);
-        self.entries.insert(key, Entry { buffer, metrics, last_used: frame });
+        self.entries.insert(key, Entry { buffer, metrics, size: style.size, last_used: frame });
         (TextKey(key), metrics)
     }
 
@@ -299,6 +303,9 @@ impl TextSystem {
         let entries = &self.entries;
         let areas = items.iter().filter_map(|it| {
             let e = entries.get(&it.key.0)?;
+            if e.size * scale > MAX_GLYPHS {
+                return None;
+            }
             let c = it.clip;
             Some(TextArea {
                 buffer: &e.buffer,

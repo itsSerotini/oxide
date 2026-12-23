@@ -131,6 +131,24 @@ pub enum LoadEvent {
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// Tells the tab when its load ends in a panic, which would otherwise go on forever.
+struct Unfinished {
+    tab: TabId,
+    nav: u64,
+    tx: Sender<LoadEvent>,
+    wake: Waker,
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let result = Err(PageError::Crashed("Oxide couldn't process this page. Reload to try again.".into()));
+            let _ = self.tx.send(LoadEvent::Done { tab: self.tab, nav: self.nav, result });
+            (self.wake)();
+        }
+    }
+}
+
 pub struct Loader {
     rt: Runtime,
     net: NetClient,
@@ -160,10 +178,13 @@ impl Loader {
 
     /// Like [`Loader::new`]; with a profile folder, cookies and the HTTP cache persist.
     pub fn with_profile(mode: HttpsMode, wake: Waker, profile: Option<&std::path::Path>) -> std::io::Result<Self> {
+        oxide_css::style::start_threads();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(8)
             .thread_name("oxide-net")
+            // Pages are parsed and styled here.
+            .thread_stack_size(oxide_css::style::STACK_SIZE)
             .enable_all()
             .build()?;
         let net = {
@@ -310,9 +331,11 @@ impl Loader {
         });
         tracing::debug!(%url, ?tab, nav, "load start");
         let handle = self.rt.spawn(async move {
+            let unfinished = Unfinished { tab, nav, tx: tx.clone(), wake: wake.clone() };
             let result = crate::page::load_page_with(&net, url, post, frame, media, progress).await.map(Arc::new);
             let page = result.as_ref().ok().cloned();
             let _ = tx.send(LoadEvent::Done { tab, nav, result });
+            drop(unfinished);
             wake();
             // Images stream in after the page is shown; repaint at most every 50 ms.
             if let Some(page) = page {
@@ -355,6 +378,13 @@ impl Loader {
     /// Whether the tab has a live page thread (every loaded page does).
     pub fn has_host(&self, tab: TabId) -> bool {
         self.hosts.contains_key(&tab)
+    }
+
+    /// The window couldn't show a page (its layout or painting panicked): its tab gets the
+    /// crash page, like one whose process died.
+    pub fn crash(&self, tab: TabId, nav: u64, reason: &str) {
+        let _ = self.tx.send(LoadEvent::Crashed { tab, nav, reason: reason.to_string() });
+        (self.wake)();
     }
 
     /// Stops loads and script threads of tabs that are gone or hibernated.

@@ -60,15 +60,15 @@ fn sample(colors: &[[f32; 4]], pos: &[f32], mut t: f32, repeating: bool) -> [f32
     if t <= first {
         return colors[0];
     }
-    for i in 1..pos.len() {
-        if t <= pos[i] {
-            let span = pos[i] - pos[i - 1];
-            let f = if span > 1e-6 { (t - pos[i - 1]) / span } else { 1.0 };
-            let (a, b) = (colors[i - 1], colors[i]);
-            return std::array::from_fn(|k| a[k] + (b[k] - a[k]) * f);
-        }
+    // Positions never go down. There can be thousands of stops, for every pixel.
+    let i = pos.partition_point(|p| *p < t).max(1);
+    if i >= pos.len() {
+        return colors[colors.len() - 1];
     }
-    colors[colors.len() - 1]
+    let span = pos[i] - pos[i - 1];
+    let f = if span > 1e-6 { (t - pos[i - 1]) / span } else { 1.0 };
+    let (a, b) = (colors[i - 1], colors[i]);
+    std::array::from_fn(|k| a[k] + (b[k] - a[k]) * f)
 }
 
 /// Rasterises `g` for a box of `w` × `h` (CSS px) into premultiplied RGBA8 at the

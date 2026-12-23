@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use oxide_css::style::{Display, Float, Overflow, Position};
+use oxide_css::values::clamp_length;
 use oxide_css::{ComputedStyle, Styles};
 use oxide_html::{Document, FormState, NodeData, NodeId};
 
@@ -209,16 +210,18 @@ impl<'a> Builder<'a> {
     fn replaced(&self, n: NodeId, style: &ComputedStyle) -> Option<Replaced> {
         let e = self.doc.element(n)?;
         let px = |l: oxide_css::values::LengthPercentageAuto| l.lp().filter(|l| l.percent == 0.0).map(|l| l.px);
-        let attr_px = |a: &str| e.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
+        let sane = |v: &f32| v.is_finite();
+        let attr_px = |a: &str| e.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(sane);
         let size = |dw: f32, dh: f32| {
             let w = px(style.width).or_else(|| attr_px("width"));
             let h = px(style.height).or_else(|| attr_px("height"));
-            match (w, h) {
+            let (w, h) = match (w, h) {
                 (Some(w), Some(h)) => (w, h),
                 (Some(w), None) => (w, if dw > 0.0 { w * dh / dw } else { 0.0 }),
                 (None, Some(h)) => (if dh > 0.0 { h * dw / dh } else { 0.0 }, h),
                 (None, None) => (dw, dh),
-            }
+            };
+            (clamp_length(w), clamp_length(h))
         };
         Some(match &*e.name {
             "img" => {
@@ -231,7 +234,8 @@ impl<'a> Builder<'a> {
                 // Painted by node (the browser rasterises it). Without a size of its own an
                 // SVG takes its viewBox's, else the 300×150 default of replaced elements.
                 let vb = e.attr("viewbox").and_then(|v| {
-                    let n: Vec<f32> = v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|s| s.parse().ok()).collect();
+                    let n: Vec<f32> =
+                        v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|s| s.parse().ok()).filter(sane).collect();
                     (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| (n[2], n[3]))
                 });
                 let (dw, dh) = vb.unwrap_or((300.0, 150.0));
@@ -263,13 +267,13 @@ impl<'a> Builder<'a> {
                     },
                     _ => {
                         let (text, placeholder) = self.field_text(n);
-                        let cols = e.attr("size").and_then(|s| s.parse::<f32>().ok()).unwrap_or(20.0);
+                        let cols = e.attr("size").and_then(|s| s.parse::<f32>().ok()).filter(sane).unwrap_or(20.0).min(10_000.0);
                         Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: 0 }
                     }
                 }
             }
             "textarea" => {
-                let cols = e.attr("cols").and_then(|s| s.parse::<f32>().ok()).unwrap_or(20.0);
+                let cols = e.attr("cols").and_then(|s| s.parse::<f32>().ok()).filter(sane).unwrap_or(20.0).min(10_000.0);
                 let (text, placeholder) = self.field_text(n);
                 let rows = e.attr("rows").and_then(|s| s.trim().parse::<u32>().ok()).filter(|r| *r > 0).unwrap_or(2);
                 Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: rows.min(1000) }
@@ -384,9 +388,9 @@ impl<'a> Builder<'a> {
                             out.push(Child::Inline(InlineItem::Start { style: style.clone(), node: c }));
                             out.extend(kids);
                             out.push(Child::Inline(InlineItem::End { style, node: c }));
-                        } else if let Some(b) = self.element(c, link) {
+                        } else {
                             // Block-in-inline: treat the inline as a block (simplified split).
-                            out.push(Child::Block(b));
+                            out.push(Child::Block(self.container(c, style, kids, elink)));
                         }
                     }
                     d if d.is_inline_level()

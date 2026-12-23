@@ -719,6 +719,13 @@ impl Link for StdioLink {
 
 /// Entry point of `oxide --renderer`: sandbox, read the page, run it.
 pub fn main() -> i32 {
+    // A panic on any thread ends the process (the tab shows a crash page): nothing goes on
+    // with a page in an unknown state.
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        print(info);
+        std::process::abort();
+    }));
     // Confine the process before it sees any page content.
     let report = crate::sandbox::lower_current_process();
     let mut stdin = std::io::stdin().lock();

@@ -153,6 +153,9 @@ pub struct Shell {
     pub layouts: HashMap<TabId, crate::webview::CachedLayout>,
     /// Lays pages out off the UI thread (`None` in tests: layout runs inline).
     pub layout_worker: Option<crate::webview::LayoutWorker>,
+    /// Tabs and frames whose page couldn't be painted, with its navigation: they get a
+    /// crash page.
+    pub failed: Vec<(TabId, u64)>,
     /// Every tab's iframes (nested browsing contexts, see `oxide_core::frames`).
     pub frames: oxide_core::frames::FrameTree,
     /// Where each tab's frames were drawn last frame (on screen, clipped), outermost
@@ -198,6 +201,7 @@ impl Shell {
             scrolling: Default::default(),
             layouts: HashMap::new(),
             layout_worker: None,
+            failed: Vec::new(),
             frames: Default::default(),
             frame_rects: HashMap::new(),
             selections: HashMap::new(),

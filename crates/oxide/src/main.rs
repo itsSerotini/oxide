@@ -78,7 +78,10 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let Some(url) = url else { anyhow::bail!(USAGE) };
-    dump(&url, &opts)
+    // Laying a deep page out takes more stack than a main thread has everywhere.
+    let run = move || dump(&url, &opts);
+    let thread = std::thread::Builder::new().name("oxide-dump".into()).stack_size(oxide_css::style::STACK_SIZE).spawn(run)?;
+    thread.join().map_err(|_| anyhow::anyhow!("Oxide couldn't process this page"))?
 }
 
 /// `--dump` settings.

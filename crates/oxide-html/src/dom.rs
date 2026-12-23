@@ -203,6 +203,9 @@ impl Document {
                     return Err(format!("node {i}'s previous sibling doesn't point back"));
                 }
             }
+            if node.parent.is_none() && (node.prev_sibling.is_some() || node.next_sibling.is_some()) {
+                return Err(format!("node {i} has siblings but no parent"));
+            }
             if node.parent.is_some() && node.prev_sibling.is_none() && self.nodes[node.parent.unwrap().index()].first_child != Some(me) {
                 return Err(format!("node {i} is a first child its parent doesn't list"));
             }
@@ -226,10 +229,12 @@ impl Document {
                 state[i] = 2;
             }
         }
+        let mut listed = 0;
         for (i, node) in self.nodes.iter().enumerate() {
             let (mut c, mut steps) = (node.first_child, 0);
             while let Some(id) = c {
                 steps += 1;
+                listed += 1;
                 if steps > n {
                     return Err(format!("node {i}'s child list loops"));
                 }
@@ -238,6 +243,10 @@ impl Document {
                 }
                 c = self.nodes[id.index()].next_sibling;
             }
+        }
+        // Siblings that only link to each other are in no child list.
+        if listed != self.nodes.iter().filter(|n| n.parent.is_some()).count() {
+            return Err("a node isn't among its parent's children".into());
         }
         self.validate_shadows()?;
         Ok(())
@@ -374,6 +383,9 @@ impl Document {
     }
 
     fn dump_into(&self, id: NodeId, depth: usize, out: &mut String) {
+        if depth > 2 * crate::tree_builder::MAX_TREE_DEPTH {
+            return;
+        }
         for c in self.children(id) {
             let pad = "  ".repeat(depth);
             match &self.node(c).data {
@@ -474,7 +486,17 @@ mod validate_tests {
 
     #[test]
     fn broken_documents_are_refused() {
-        let corrupt: [fn(&mut Document); 7] = [
+        let corrupt: [fn(&mut Document); 9] = [
+            |d| {
+                // Its own sibling: walking siblings would never end.
+                let x = d.create(NodeData::Comment(String::new()));
+                (d.nodes[x.index()].prev_sibling, d.nodes[x.index()].next_sibling) = (Some(x), Some(x));
+            },
+            |d| {
+                let (x, l) = (d.create(NodeData::Comment(String::new())), li(d));
+                let n = &mut d.nodes[x.index()];
+                (n.parent, n.prev_sibling, n.next_sibling) = (Some(l), Some(x), Some(x));
+            },
             |d| d.nodes.clear(),
             |d| d.nodes[1].parent = Some(NodeId(9999)),
             |d| {

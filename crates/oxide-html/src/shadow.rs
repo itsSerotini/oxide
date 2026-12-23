@@ -205,6 +205,9 @@ impl Document {
         if self.shadows.len() != self.hosts.len() {
             return Err("shadow maps disagree".into());
         }
+        // Nodes from where the way up is known to end, so that each is walked once.
+        let mut clear = std::collections::HashSet::new();
+        let mut on_path = std::collections::HashSet::new();
         for (&host, &root) in &self.shadows {
             if host.index() >= n || root.index() >= n {
                 return Err("shadow root outside the document".into());
@@ -220,17 +223,17 @@ impl Document {
             }
             // A host inside its own shadow tree (directly or through other hosts)
             // would make the flat tree infinite.
-            let mut cur = host;
-            for _ in 0..=self.shadows.len() {
-                let top = self.tree_root(cur);
-                if top == root {
-                    return Err(format!("shadow host {} is inside its own shadow tree", host.0));
+            let mut path = Vec::new();
+            let mut at = Some(host);
+            while let Some(x) = at.filter(|x| !clear.contains(x)) {
+                if !on_path.insert(x) {
+                    return Err(format!("shadow host {} is inside its own shadow tree", x.0));
                 }
-                match self.shadow_host(top) {
-                    Some(h) => cur = h,
-                    None => break,
-                }
+                path.push(x);
+                at = self.node(x).parent.or_else(|| self.shadow_host(x));
             }
+            on_path.clear();
+            clear.extend(path);
         }
         Ok(())
     }

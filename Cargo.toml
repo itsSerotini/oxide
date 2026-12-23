@@ -139,5 +139,7 @@ opt-level = 3             # demuxing and colour conversion run per frame
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# A bug that a page sets off ends that page: its threads catch the panic (HANDOFF.md,
+# "Phase 15"). Renderer processes still end at once.
+panic = "unwind"
 debug = "line-tables-only"

@@ -355,6 +355,10 @@ impl Iterator for Tokenizer<'_> {
     type Item = Token;
 
     fn next(&mut self) -> Option<Token> {
+        // `</>` is nothing.
+        while self.mode == Mode::Data && self.src[self.pos..].starts_with("</>") {
+            self.pos += 3;
+        }
         let b = self.bytes();
         if self.pos >= b.len() {
             return None;
@@ -403,10 +407,6 @@ impl Iterator for Tokenizer<'_> {
                     let name = self.read_tag_name();
                     self.read_attrs()?;
                     Some(Token::EndTag { name })
-                }
-                Some(b'>') => {
-                    self.pos += 3;
-                    self.next()
                 }
                 None => {
                     self.pos = b.len();

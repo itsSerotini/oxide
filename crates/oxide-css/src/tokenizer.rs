@@ -317,7 +317,7 @@ impl<'a> Tokenizer<'a> {
                 self.pos += 1;
             }
         }
-        self.src[start..self.pos].parse().unwrap_or(0.0)
+        crate::values::clamp_number(self.src[start..self.pos].parse().unwrap_or(0.0))
     }
 
     fn numeric(&mut self) -> Token {

@@ -147,11 +147,13 @@ fn woff1_to_sfnt(d: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut tables: Vec<([u8; 4], u32, Vec<u8>)> = Vec::with_capacity(num);
+    let mut total = 0;
     for i in 0..num {
         let e = 44 + i * 20;
         let tag: [u8; 4] = d.get(e..e + 4)?.try_into().ok()?;
         let (off, comp, orig, sum) = (be32(d, e + 4)? as usize, be32(d, e + 8)? as usize, be32(d, e + 12)? as usize, be32(d, e + 16)?);
-        if orig > MAX_FONT_BYTES || comp > orig {
+        total += orig;
+        if total > 4 * MAX_FONT_BYTES || comp > orig {
             return None;
         }
         let raw = d.get(off..off.checked_add(comp)?)?;

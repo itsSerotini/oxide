@@ -38,6 +38,22 @@ pub struct LengthPercentage {
     pub percent: f32,
 }
 
+/// The longest length there is, in px (as in Chrome): sums and products of lengths in
+/// layout stay finite.
+pub const MAX_LENGTH: f32 = 33_554_428.0;
+
+/// `v` as a length that layout can count with.
+pub fn clamp_length(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(-MAX_LENGTH, MAX_LENGTH) }
+}
+
+/// The largest number a style can have: a few of them multiply without overflow.
+const MAX_NUMBER: f32 = 1e12;
+
+pub(crate) fn clamp_number(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(-MAX_NUMBER, MAX_NUMBER) }
+}
+
 impl LengthPercentage {
     pub const ZERO: Self = Self { px: 0.0, percent: 0.0 };
 
@@ -46,7 +62,7 @@ impl LengthPercentage {
     }
 
     pub fn resolve(self, reference: f32) -> f32 {
-        self.px + self.percent * reference / 100.0
+        clamp_length(self.px + self.percent * reference / 100.0)
     }
 
     pub fn is_zero(self) -> bool {
@@ -144,7 +160,7 @@ pub fn number(v: &[CV]) -> Option<f32> {
 }
 
 fn unit_to_px(n: f32, unit: &str, ctx: Option<&LengthContext>) -> Option<f32> {
-    Some(match unit {
+    Some(clamp_length(match unit {
         "px" => n,
         "pt" => n * 96.0 / 72.0,
         "pc" => n * 16.0,
@@ -168,7 +184,7 @@ fn unit_to_px(n: f32, unit: &str, ctx: Option<&LengthContext>) -> Option<f32> {
                 _ => return None,
             }
         }
-    })
+    }))
 }
 
 /// A linear combination produced by `calc()` and friends.
@@ -191,15 +207,20 @@ impl Calc {
 
     fn add(self, o: Calc, sign: f32) -> Calc {
         Calc {
-            px: self.px + sign * o.px,
-            percent: self.percent + sign * o.percent,
-            number: self.number + sign * o.number,
+            px: clamp_length(self.px + sign * o.px),
+            percent: clamp_number(self.percent + sign * o.percent),
+            number: clamp_number(self.number + sign * o.number),
             has_length: self.has_length || o.has_length,
         }
     }
 
     fn scale(self, k: f32) -> Calc {
-        Calc { px: self.px * k, percent: self.percent * k, number: self.number * k, has_length: self.has_length }
+        Calc {
+            px: clamp_length(self.px * k),
+            percent: clamp_number(self.percent * k),
+            number: clamp_number(self.number * k),
+            has_length: self.has_length,
+        }
     }
 }
 

@@ -140,10 +140,15 @@ impl Document {
     /// Deep-copies `src_node` from `src` into this document (detached). Returns the copy.
     pub fn import(&mut self, src: &Document, src_node: NodeId) -> NodeId {
         let copy = self.create(src.node(src_node).data.clone());
-        let children: Vec<NodeId> = src.children(src_node).collect();
-        for c in children {
-            let cc = self.import(src, c);
-            self.append(copy, cc);
+        // What is still to be copied, and where to. (Scripts nest as deep as they like.)
+        let mut todo: Vec<(NodeId, NodeId)> = src.children(src_node).map(|c| (c, copy)).collect();
+        todo.reverse();
+        while let Some((n, parent)) = todo.pop() {
+            let c = self.create(src.node(n).data.clone());
+            self.append(parent, c);
+            let at = todo.len();
+            todo.extend(src.children(n).map(|k| (k, c)));
+            todo[at..].reverse();
         }
         copy
     }
@@ -151,12 +156,13 @@ impl Document {
     /// Deep clone within this document (`cloneNode(true)`), or shallow.
     pub fn clone_node(&mut self, node: NodeId, deep: bool) -> NodeId {
         let copy = self.create(self.node(node).data.clone());
-        if deep {
-            let children: Vec<NodeId> = self.children(node).collect();
-            for c in children {
-                let cc = self.clone_node(c, true);
-                self.append(copy, cc);
-            }
+        let mut todo: Vec<(NodeId, NodeId)> = if deep { self.children(node).map(|c| (c, copy)).collect() } else { Vec::new() };
+        todo.reverse();
+        while let Some((n, parent)) = todo.pop() {
+            let c = self.create(self.node(n).data.clone());
+            self.append(parent, c);
+            let kids: Vec<NodeId> = self.children(n).collect();
+            todo.extend(kids.into_iter().rev().map(|k| (k, c)));
         }
         copy
     }
@@ -230,42 +236,55 @@ impl Document {
     }
 
     fn serialize_into(&self, node: NodeId, out: &mut String) {
-        match &self.node(node).data {
-            NodeData::Element(e) => {
-                let _ = write!(out, "<{}", e.name);
-                for a in &e.attrs {
-                    let v = a.value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;");
-                    let _ = write!(out, " {}=\"{v}\"", a.name);
-                }
-                out.push('>');
-                if is_void(&e.name) {
-                    return;
-                }
-                let raw = matches!(&*e.name, "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext");
-                for c in self.children(node) {
-                    if raw {
-                        if let Some(t) = self.node(c).text() {
-                            out.push_str(t);
-                        }
-                    } else {
-                        self.serialize_into(c, out);
+        enum Step {
+            Open(NodeId),
+            Close(NodeId),
+        }
+        let mut todo = vec![Step::Open(node)];
+        while let Some(step) = todo.pop() {
+            let n = match step {
+                Step::Open(n) => n,
+                Step::Close(n) => {
+                    if let Some(e) = self.element(n) {
+                        let _ = write!(out, "</{}>", e.name);
                     }
+                    continue;
                 }
-                let _ = write!(out, "</{}>", e.name);
-            }
-            NodeData::Text(t) => {
-                out.push_str(&t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\u{a0}', "&nbsp;"))
-            }
-            NodeData::Comment(c) => {
-                let _ = write!(out, "<!--{c}-->");
-            }
-            NodeData::Doctype { name, .. } => {
-                let _ = write!(out, "<!DOCTYPE {name}>");
-            }
-            NodeData::Document => {
-                for c in self.children(node) {
-                    self.serialize_into(c, out);
+            };
+            let raw = match &self.node(n).data {
+                NodeData::Element(e) => {
+                    let _ = write!(out, "<{}", e.name);
+                    for a in &e.attrs {
+                        let v = a.value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;");
+                        let _ = write!(out, " {}=\"{v}\"", a.name);
+                    }
+                    out.push('>');
+                    if is_void(&e.name) {
+                        continue;
+                    }
+                    todo.push(Step::Close(n));
+                    matches!(&*e.name, "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext")
                 }
+                NodeData::Text(t) => {
+                    out.push_str(&t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\u{a0}', "&nbsp;"));
+                    continue;
+                }
+                NodeData::Comment(c) => {
+                    let _ = write!(out, "<!--{c}-->");
+                    continue;
+                }
+                NodeData::Doctype { name, .. } => {
+                    let _ = write!(out, "<!DOCTYPE {name}>");
+                    continue;
+                }
+                NodeData::Document => false,
+            };
+            if raw {
+                self.children(n).filter_map(|c| self.node(c).text()).for_each(|t| out.push_str(t));
+            } else {
+                let at = todo.len();
+                todo.extend(self.children(n).map(Step::Open));
+                todo[at..].reverse();
             }
         }
     }

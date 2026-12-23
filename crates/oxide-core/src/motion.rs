@@ -120,7 +120,8 @@ impl Scheduler {
 }
 
 fn secs(s: f32) -> Duration {
-    Duration::from_secs_f32(s.clamp(0.0, 3600.0))
+    // A NaN is no time at all.
+    Duration::try_from_secs_f32(s.clamp(0.0, 3600.0)).unwrap_or_default()
 }
 
 #[cfg(test)]

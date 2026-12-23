@@ -13,7 +13,7 @@ use oxide_css::style::{
     Alignment, BorderStyle, BoxSizing, Clear, Display, FlexDirection, FlexWrap, Float, ListStylePosition, ListStyleType, Overflow,
     Position, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
 };
-use oxide_css::values::{ContentSize, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba};
+use oxide_css::values::{ContentSize, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, clamp_length};
 use oxide_css::{ComputedStyle, Styles};
 use oxide_html::{Document, FormState, NodeId};
 
@@ -25,6 +25,21 @@ use crate::text::{FontSpec, TextMeasurer};
 
 mod field;
 mod grid;
+
+/// How long one layout may take. A page can ask for work that grows much faster than the
+/// page does, and the window lays all its pages out on one thread: past this, the boxes
+/// that are left stay empty.
+const MAX_TIME: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 10 });
+
+/// Columns a table can have; cells past them share the last one.
+const MAX_COLUMNS: usize = 10_000;
+
+/// Words longer than this many characters are split in parts before they are fitted
+/// into lines.
+const LONG_WORD: usize = 512;
+
+/// Extents noted for inline elements around others ([`inline_extents`]).
+const MAX_INLINE_EXTENTS: usize = 1 << 20;
 
 #[derive(Debug, Clone, Default)]
 pub struct LayoutStats {
@@ -80,6 +95,9 @@ pub fn layout_document_with(
         redoing: 0,
         redone: 0,
         redo_limit: 4 * stats.boxes + 64,
+        until: t + MAX_TIME,
+        blocks: 0,
+        late: false,
         viewport_overflow: None,
     };
     // The root's `overflow`, or else the body's, is the viewport's (CSS Overflow §3.3).
@@ -272,6 +290,7 @@ fn inline_extents(doc: &Document, styles: &Styles, list: &DisplayList) -> Vec<Re
             && let Some(p) = doc.parent_element(at)
             && styles.get(p).is_some_and(|s| s.display == Display::Inline)
             && r.rect.w > 0.0
+            && out.len() < MAX_INLINE_EXTENTS
         {
             out.push(Region { node: p, kind: RegionKind::Inline, ..*r });
             at = p;
@@ -364,8 +383,14 @@ fn flex_sizes(items: &[Flexible], space: f32) -> Vec<f32> {
         })
         .collect();
     let mut first_free = None;
-    while !open.is_empty() {
-        let used: f32 = (0..items.len()).map(|k| if open.contains(&k) { items[k].base } else { sizes[k] }).sum();
+    let mut is_open = vec![false; items.len()];
+    open.iter().for_each(|&k| is_open[k] = true);
+    // Each round settles at least one item. Many that settle one by one are cut short.
+    for _ in 0..items.len().min(1000) {
+        if open.is_empty() {
+            break;
+        }
+        let used: f32 = (0..items.len()).map(|k| if is_open[k] { items[k].base } else { sizes[k] }).sum();
         let mut free = space - used;
         let initial = *first_free.get_or_insert(free);
         // Factors under 1 in all ask for only that part of the space.
@@ -396,6 +421,7 @@ fn flex_sizes(items: &[Flexible], space: f32) -> Vec<f32> {
             if !settled {
                 open.push(k);
             }
+            is_open[k] = !settled;
         }
     }
     sizes
@@ -533,8 +559,12 @@ struct Bfc {
 impl Bfc {
     /// The horizontal band available for a line at `y..y+h` within `x0..x1`.
     fn line_space(&self, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
+        Self::space_beside(&self.floats, y, h, x0, x1)
+    }
+
+    fn space_beside(floats: &[FloatBox], y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
         let (mut l, mut r) = (x0, x1);
-        for f in &self.floats {
+        for f in floats {
             if f.rect.y < y + h.max(1.0) && f.rect.bottom() > y {
                 if f.left {
                     l = l.max(f.rect.right());
@@ -554,11 +584,13 @@ impl Bfc {
                 y = y.max(f.rect.y.min(y));
             }
         }
-        let mut candidates: Vec<f32> = self.floats.iter().map(|f| f.rect.bottom()).filter(|b| *b > y).collect();
+        // Those that end above don't matter: there can be thousands.
+        let near: Vec<FloatBox> = self.floats.iter().filter(|f| f.rect.bottom() > y).copied().collect();
+        let mut candidates: Vec<f32> = near.iter().map(|f| f.rect.bottom()).collect();
         candidates.sort_by(f32::total_cmp);
         candidates.insert(0, y);
-        for cy in candidates {
-            let (l, r) = self.line_space(cy, h, x0, x1);
+        for cy in candidates.into_iter().take(1000) {
+            let (l, r) = Self::space_beside(&near, cy, h, x0, x1);
             if r - l >= w - 0.01 || (l == x0 && r == x1) {
                 let x = if left { l } else { r - w };
                 self.floats.push(FloatBox { rect: Rect::new(x, cy, w, h), left });
@@ -682,6 +714,11 @@ struct Ctx<'t, 'm> {
     redo_limit: usize,
     /// The element whose `overflow` the viewport took: its own box doesn't clip.
     viewport_overflow: Option<NodeId>,
+    /// When to give up ([`MAX_TIME`]), how many boxes were laid out, and whether it is
+    /// that late.
+    until: Instant,
+    blocks: usize,
+    late: bool,
 }
 
 /// A text run being accumulated on a line: (text, x, width, style, link, decoration).
@@ -695,6 +732,12 @@ fn atomic_box(items: &[InlineItem], idx: usize) -> &LayoutBox {
 }
 
 impl<'t> Ctx<'t, '_> {
+    /// Whether the layout has taken too long: what is left is to stay empty.
+    fn is_late(&mut self) -> bool {
+        self.late = self.late || Instant::now() > self.until;
+        self.late
+    }
+
     // ---- block layout ------------------------------------------------------------------
 
     /// Lays out a box whose border box sits at `at` in `bfc`'s coordinates.
@@ -712,6 +755,10 @@ impl<'t> Ctx<'t, '_> {
         absorb_top: bool,
     ) -> Fragment {
         let forced_h = self.forced_h.take();
+        self.blocks += 1;
+        if self.late || self.blocks.is_multiple_of(64) && self.is_late() {
+            return Fragment { node: b.node, order: b.order, link: b.link, ..Fragment::new() };
+        }
         let s = &*b.style;
         let bd = border(s);
         let pd = padding(s, cb_w);
@@ -811,7 +858,7 @@ impl<'t> Ctx<'t, '_> {
                 let (rw, rh) = replaced_size.unwrap_or((0.0, 0.0));
                 // Keep the aspect ratio when the width was constrained (e.g. `max-width: 100%`).
                 let scaled = matches!(r, Replaced::Image { .. }) && rw > 0.0 && (content_w - rw).abs() > 0.5;
-                let h = spec_h.unwrap_or(if scaled { rh * content_w / rw } else { rh });
+                let h = spec_h.unwrap_or(if scaled { clamp_length(rh * content_w / rw) } else { rh });
                 match r {
                     Replaced::Image { by_node: true, node, .. } => {
                         frag.items.push(Item::Image { rect: Rect::new(off.0, off.1, content_w, h), node: *node });
@@ -1244,7 +1291,7 @@ impl<'t> Ctx<'t, '_> {
             if let Some(v) = doc.element(n).and_then(|e| e.attr("value")).and_then(|v| v.trim().parse::<i64>().ok()) {
                 return v;
             }
-            start + i
+            start.saturating_add(i)
         };
         let alpha = |n: i64, upper: bool| {
             let mut n = n.max(1);
@@ -1534,7 +1581,7 @@ impl<'t> Ctx<'t, '_> {
             {
                 i += 1;
             }
-            if i >= n || self.clamp == Some(0) {
+            if i >= n || self.clamp == Some(0) || self.is_late() {
                 break;
             }
             let (lx0, lx1) = bfc.line_space(origin.1 + y, strut.line_height, origin.0, origin.0 + content_w);
@@ -1581,6 +1628,23 @@ impl<'t> Ctx<'t, '_> {
                     let (text, style, link, deco) = (text.clone(), style.clone(), *link, *deco);
                     let font = FontSpec::from_style(&style);
                     let bounds: Vec<usize> = text.char_indices().map(|(b, _)| b).skip(1).collect();
+                    // Every line measures what is left of the word: a huge one goes in parts.
+                    if bounds.len() > LONG_WORD {
+                        let mut parts = Vec::new();
+                        let mut from = 0;
+                        for to in bounds.into_iter().skip(LONG_WORD - 1).step_by(LONG_WORD).chain([text.len()]) {
+                            let part = text[from..to].to_string();
+                            let w = self.m.width(&part, &font);
+                            parts.push(Piece::Word { text: part, w, style: style.clone(), link, deco });
+                            parts.push(Piece::Soft);
+                            from = to;
+                        }
+                        parts.pop();
+                        let v = pieces.to_mut();
+                        v.splice(i..=i, parts);
+                        n = v.len();
+                        continue;
+                    }
                     // The longest prefix that fits (at least one character).
                     let (mut lo, mut hi) = (0usize, bounds.len() - 1);
                     while lo < hi {
@@ -1876,7 +1940,7 @@ impl<'t> Ctx<'t, '_> {
                     None => 0.0,
                 };
                 let max = c.style.max_width.map_or(f32::MAX, |l| border_box_width(&c.style, l, content_w));
-                let hyp = basis.clamp(min, max.max(min));
+                let hyp = basis.min(max).max(min);
                 its.push(It { b: c, mg, hyp, min, max, target: hyp });
             }
             // Line breaking.
@@ -2143,26 +2207,25 @@ impl<'t> Ctx<'t, '_> {
     /// `rowspan` from a row above. Returns the slots and the column count.
     fn table_slots(&self, rows: &[(&'t LayoutBox, Vec<&'t LayoutBox>)]) -> (Vec<Slot<'t>>, usize) {
         let nrows = rows.len();
-        let mut taken: std::collections::HashSet<(usize, usize)> = Default::default();
+        // The first row below the cells above, for each column.
+        let mut free_from: Vec<usize> = Vec::new();
         let mut slots = Vec::new();
         let mut ncols = 0;
         for (r, (_, cells)) in rows.iter().enumerate() {
             let mut col = 0;
             for &cell in cells {
-                while taken.contains(&(r, col)) {
+                while free_from.get(col).is_some_and(|&row| row > r) {
                     col += 1;
                 }
-                let colspan = self.colspan(cell);
+                col = col.min(MAX_COLUMNS - 1);
+                let colspan = self.colspan(cell).min(MAX_COLUMNS - col);
                 let rowspan = match self.rowspan(cell) {
                     0 => nrows - r,
                     n => n.min(nrows - r),
                 }
                 .max(1);
-                for rr in r..r + rowspan {
-                    for cc in col..col + colspan {
-                        taken.insert((rr, cc));
-                    }
-                }
+                free_from.resize(free_from.len().max(col + colspan), 0);
+                free_from[col..col + colspan].iter_mut().for_each(|row| *row = (*row).max(r + rowspan));
                 slots.push(Slot { cell, row: r, col, colspan, rowspan });
                 col += colspan;
                 ncols = ncols.max(col);

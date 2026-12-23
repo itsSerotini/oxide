@@ -18,6 +18,8 @@ use url::Url;
 /// Linked stylesheets fetched for a page as it loads.
 const MAX_STYLESHEETS: usize = 256;
 const MAX_IMPORT_DEPTH: usize = 4;
+/// Sheets one stylesheet may import, directly or not: each can import the same many again.
+const MAX_IMPORTS: usize = 256;
 
 #[derive(Debug, Clone, Default)]
 pub struct PageStats {
@@ -261,14 +263,20 @@ fn only_stylesheets_pass_as_css() {
 }
 
 /// Fetches a stylesheet and, recursively, its `@import`s, in cascade order (`None`: the
-/// sheet itself failed). `media`: the import conditions that led here.
-pub(crate) fn fetch_sheet(
+/// sheet itself failed).
+pub(crate) async fn fetch_sheet(net: NetClient, url: Url, top: Url, ctx: MediaContext) -> Option<Vec<SheetPart>> {
+    fetch_sheet_in(net, url, top, ctx, Vec::new(), 0, Arc::default()).await
+}
+
+/// `media`: the import conditions that led here. `imported`: how many were, so far.
+fn fetch_sheet_in(
     net: NetClient,
     url: Url,
     top: Url,
     ctx: MediaContext,
     media: Vec<String>,
     depth: usize,
+    imported: Arc<std::sync::atomic::AtomicUsize>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<SheetPart>>> + Send>> {
     Box::pin(async move {
         let resp = match fetch_style_resource(&net, &url, &top).await {
@@ -294,11 +302,14 @@ pub(crate) fn fetch_sheet(
             let mut set = tokio::task::JoinSet::new();
             for (i, (u, m)) in sheet.imports().filter(|(_, m)| sheets::could_match(m, &ctx)).enumerate() {
                 let Ok(u) = resp.url.join(u) else { continue };
+                if imported.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MAX_IMPORTS {
+                    break;
+                }
                 let mut media = media.clone();
                 if !m.is_empty() {
                     media.push(m.to_css());
                 }
-                let fut = fetch_sheet(net.clone(), u, top.clone(), ctx, media, depth + 1);
+                let fut = fetch_sheet_in(net.clone(), u, top.clone(), ctx, media, depth + 1, imported.clone());
                 set.spawn(async move { (i, fut.await) });
             }
             let mut results = set.join_all().await;
@@ -416,7 +427,7 @@ pub async fn load_page_with(
     let store = Arc::new(SheetStore::default());
     let mut set = tokio::task::JoinSet::new();
     for u in store.assemble(&document, &loaded_from, &media).missing.into_iter().take(MAX_STYLESHEETS) {
-        let fut = fetch_sheet(net.clone(), u.clone(), top.clone(), media, Vec::new(), 0);
+        let fut = fetch_sheet(net.clone(), u.clone(), top.clone(), media);
         let store = store.clone();
         set.spawn(async move {
             let parts = fut.await;
@@ -512,8 +523,13 @@ pub async fn load_page_with(
 
 /// Loads a page on a private runtime, for the CLI and tests.
 pub fn load_blocking(url: Url, media: MediaContext) -> Result<Page, PageError> {
-    let rt =
-        tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().map_err(|e| NetError::Http(e.to_string()))?;
+    oxide_css::style::start_threads();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .thread_stack_size(oxide_css::style::STACK_SIZE)
+        .build()
+        .map_err(|e| NetError::Http(e.to_string()))?;
     rt.block_on(async {
         let net = NetClient::new(oxide_net::HttpsMode::HttpsOnly);
         load_page(&net, url, media, Arc::new(|_| {})).await

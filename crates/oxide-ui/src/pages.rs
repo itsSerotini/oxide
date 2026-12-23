@@ -584,7 +584,18 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
             let mut embeds = Vec::new();
             shell.views.insert(tab.id, (frame, scroll));
             let selection = shell.selections.entry(tab.id).or_default();
-            let height = crate::webview::paint(ui, tab.id, page, &list, frame, &scrolled, actions, &mut embeds, selection);
+            let height = crate::webview::paint_safely(
+                ui,
+                (tab.id, tab.nav),
+                page,
+                &list,
+                frame,
+                &scrolled,
+                actions,
+                &mut embeds,
+                selection,
+                &mut shell.failed,
+            );
             let mut rects = Vec::new();
             let top = ui.layer();
             frames(ui, shell, tab.id, tab.nav, embeds, actions, &mut rects);
@@ -646,7 +657,18 @@ fn frames(
                         let mut inner = Vec::new();
                         shell.views.insert(id, (e.rect, scroll));
                         let selection = shell.selections.entry(id).or_default();
-                        let h = crate::webview::paint(ui, id, &page, &list, e.rect, &scrolled, actions, &mut inner, selection);
+                        let h = crate::webview::paint_safely(
+                            ui,
+                            (id, nav),
+                            &page,
+                            &list,
+                            e.rect,
+                            &scrolled,
+                            actions,
+                            &mut inner,
+                            selection,
+                            &mut shell.failed,
+                        );
                         shell.page_height.insert(id, h);
                         frames(ui, shell, id, nav, inner, actions, rects);
                     }

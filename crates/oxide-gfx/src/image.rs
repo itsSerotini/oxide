@@ -54,6 +54,8 @@ pub(crate) struct ImagePipeline {
     sampler: wgpu::Sampler,
     instances: wgpu::Buffer,
     capacity: usize,
+    /// Instances uploaded for this frame.
+    count: u32,
     textures: HashMap<u64, GpuTexture>,
     frame: u64,
 }
@@ -132,7 +134,7 @@ impl ImagePipeline {
         });
         let capacity = 64;
         let instances = Self::alloc(device, capacity);
-        Self { pipeline, tex_layout, sampler, instances, capacity, textures: HashMap::new(), frame: 0 }
+        Self { pipeline, tex_layout, sampler, instances, capacity, count: 0, textures: HashMap::new(), frame: 0 }
     }
 
     fn alloc(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -147,6 +149,8 @@ impl ImagePipeline {
     /// Uploads instance data and any textures not yet on the GPU.
     pub fn prepare<'a>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: impl Iterator<Item = &'a ImageDraw>) -> usize {
         self.frame += 1;
+        let side = device.limits().max_texture_dimension_2d;
+        let most = device.limits().max_buffer_size as usize / std::mem::size_of::<Instance>();
         let mut inst = Vec::new();
         for d in draws {
             let stale = self.textures.get(&d.id).is_some_and(|t| t.version != d.version);
@@ -162,7 +166,7 @@ impl ImagePipeline {
                 self.textures.remove(&d.id);
             }
             if !self.textures.contains_key(&d.id) {
-                if d.width == 0 || d.height == 0 || d.pixels.len() < (d.width * d.height * 4) as usize {
+                if d.width == 0 || d.height == 0 || d.width.max(d.height) > side || d.pixels.len() < (d.width * d.height * 4) as usize {
                     // Keep indices aligned with a fully transparent draw.
                     inst.push(Instance { rect: [0.0; 4], uv: [0.0; 4], clip: [0.0; 4], tint: [0.0; 4], params: [0.0, 0.0, 0.0, 0.0] });
                     continue;
@@ -184,8 +188,11 @@ impl ImagePipeline {
                 params: [d.radius, d.opacity, mode, 0.0],
             });
         }
+        // Pages say how many there are: past the most a buffer holds, the last are left out.
+        inst.truncate(most);
+        self.count = inst.len() as u32;
         if inst.len() > self.capacity {
-            self.capacity = inst.len().next_power_of_two();
+            self.capacity = inst.len().next_power_of_two().min(most);
             self.instances = Self::alloc(device, self.capacity);
         }
         if !inst.is_empty() {
@@ -227,7 +234,7 @@ impl ImagePipeline {
 
     /// Draws instance `index` (as uploaded by `prepare`) for image `id`.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, globals: &wgpu::BindGroup, id: u64, index: u32) {
-        let Some(t) = self.textures.get(&id) else { return };
+        let Some(t) = self.textures.get(&id).filter(|_| index < self.count) else { return };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, globals, &[]);
         pass.set_bind_group(1, &t.bind_group, &[]);

@@ -220,6 +220,9 @@ impl ApplicationHandler<Wake> for App {
         if let Some(worker) = w.shell.layout_worker.as_mut()
             && worker.collect(&mut w.shell.layouts)
         {
+            for (tab, nav) in worker.take_failed() {
+                w.loader.crash(tab, nav, "its layout failed");
+            }
             w.window.request_redraw();
         }
         for ev in w.loader.drain() {
@@ -484,6 +487,14 @@ impl WindowState {
         let had_actions = !actions.is_empty();
         for a in actions {
             self.apply(a, event_loop);
+        }
+        for (tab, nav) in self.shell.failed.drain(..) {
+            self.loader.crash(tab, nav, "it couldn't be painted");
+        }
+        if let Some(worker) = &mut self.shell.layout_worker {
+            for (tab, nav) in worker.take_failed() {
+                self.loader.crash(tab, nav, "its layout failed");
+            }
         }
         self.route_scrolling();
         self.dispatch_loads();

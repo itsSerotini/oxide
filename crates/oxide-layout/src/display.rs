@@ -497,9 +497,17 @@ struct Place {
 /// the spaces around that one hold it too.
 type Deferred<'f> = (&'f Fragment, Place, Vec<Xf>);
 
+/// Most steps (items painted, and moved by a transform or z-index afterwards) one page
+/// may take. Boxes in each other multiply them; past it the rest isn't painted.
+const MAX_WORK: usize = 300_000_000;
+/// Most items in a display list.
+const MAX_ITEMS: usize = 4_000_000;
+
 struct Flattener {
     out: DisplayList,
     geo: Geometry,
+    /// Steps taken so far.
+    work: usize,
 }
 
 impl Flattener {
@@ -518,8 +526,13 @@ impl Flattener {
         }
     }
 
+    fn full(&self) -> bool {
+        self.work > MAX_WORK || self.out.items.len() > MAX_ITEMS
+    }
+
     /// Applies `xf` to everything painted since `from`.
     fn transform_since(&mut self, from: Mark, xf: &Xf) {
+        self.work += (self.out.items.len() - from.items) + (self.geo.hits.len() - from.hits) + (self.geo.boxes.len() - from.boxes);
         for it in &mut self.out.items[from.items..] {
             xf.item(it);
         }
@@ -539,6 +552,13 @@ impl Flattener {
     /// With `content`, records where this box's own content starts (after its background,
     /// borders and clip): negative z-index descendants are moved there.
     fn paint<'f>(&mut self, f: &'f Fragment, at: Place, chain: &[Xf], deferred: &mut Vec<Deferred<'f>>, content: Option<&mut Mark>) {
+        if self.full() {
+            if let Some(c) = content {
+                *c = self.mark();
+            }
+            return;
+        }
+        self.work += 1 + chain.len();
         let x = at.parent.x + f.rect.x + f.rel.0;
         let y = at.parent.y + f.rect.y + f.rel.1;
         let opacity = at.opacity * f.opacity;
@@ -773,6 +793,9 @@ impl Flattener {
     /// Paints a positioned box. Returns the positioned boxes in it that stack beside it.
     fn paint_stacked<'f>(&mut self, (f, at, chain): Deferred<'f>) -> Vec<Deferred<'f>> {
         let mut nested = Vec::new();
+        if self.full() {
+            return nested;
+        }
         let start = self.mark();
         let around: Vec<usize> = self.geo.around(at.space).collect();
         for &space in around.iter().rev() {
@@ -799,6 +822,7 @@ impl Flattener {
     /// Moves everything painted since `from` back to `to` (an earlier mark), keeping
     /// hit and link regions in paint order with it.
     fn move_since(&mut self, from: Mark, to: Mark) {
+        self.work += (self.out.items.len() - to.items) + (self.geo.hits.len() - to.hits) + (self.geo.boxes.len() - to.boxes);
         fn rotate<T>(v: &mut [T], from: usize, to: usize) {
             if to < from {
                 let n = v.len() - from;
@@ -857,7 +881,7 @@ fn measure(f: &mut Fragment) -> Rect {
 pub fn flatten(root: &mut Fragment, width: f32, height: f32, background: Option<Rgba>) -> DisplayList {
     // The page scrolls to whatever overflows (e.g. `html { height: 100% }`).
     let height = height.max(measure(root).bottom() + root.rect.y);
-    let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() }, geo: Geometry::default() };
+    let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() }, geo: Geometry::default(), work: 0 };
     let mut deferred = Vec::new();
     let mut content = Mark::default();
     let all = Place { parent: Rect::default(), reach: Rect::default(), opacity: 1.0, space: None };

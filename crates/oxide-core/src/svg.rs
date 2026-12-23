@@ -15,6 +15,8 @@ use std::sync::Arc;
 use oxide_css::Styles;
 use oxide_html::{Document, NodeData, NodeId};
 
+use resvg::usvg::{self, roxmltree};
+
 use crate::image::{ImageStore, rasterize_svg};
 
 /// The image-store key of an inline `<svg>` element's bitmap.
@@ -28,6 +30,12 @@ pub type SvgCache = HashMap<NodeId, u64>;
 
 /// Most inline SVGs rasterised per page update (a page could hold thousands).
 const MAX_SVGS: usize = 2000;
+/// Deepest nesting of elements in an SVG that is drawn.
+const MAX_DEPTH: usize = 500;
+/// Largest SVG source.
+const MAX_BYTES: usize = 32 << 20;
+/// Most elements an SVG may stand for ([`expanded`]).
+const MAX_EXPANDED: usize = 1_000_000;
 
 /// Rasterises the document's outermost `<svg>` elements whose markup changed since
 /// `cache` last saw them. Returns whether any bitmap changed.
@@ -121,11 +129,12 @@ pub fn fit(doc: &Document, n: NodeId, (iw, ih): (f32, f32), (w, h): (f32, f32)) 
 /// a viewBox is drawn at the viewBox's size.
 pub fn markup(doc: &Document, n: NodeId, color: Option<(u8, u8, u8, u8)>, fill: oxide_css::style::Fill) -> String {
     let mut out = String::with_capacity(512);
-    write_node(doc, n, true, color, fill, &mut out);
+    write_node(doc, n, 0, color, fill, &mut out);
     out
 }
 
-fn write_node(doc: &Document, n: NodeId, root: bool, color: Option<(u8, u8, u8, u8)>, fill: oxide_css::style::Fill, out: &mut String) {
+fn write_node(doc: &Document, n: NodeId, depth: usize, color: Option<(u8, u8, u8, u8)>, fill: oxide_css::style::Fill, out: &mut String) {
+    let root = depth == 0;
     match &doc.node(n).data {
         NodeData::Text(t) => escape(t, false, out),
         NodeData::Element(e) => {
@@ -171,8 +180,8 @@ fn write_node(doc: &Document, n: NodeId, root: bool, color: Option<(u8, u8, u8, 
                 }
             }
             out.push('>');
-            for c in doc.children(n) {
-                write_node(doc, c, false, color, fill, out);
+            if depth < MAX_DEPTH {
+                doc.children(n).for_each(|c| write_node(doc, c, depth + 1, color, fill, out));
             }
             out.push_str("</");
             out.push_str(name);
@@ -180,6 +189,110 @@ fn write_node(doc: &Document, n: NodeId, root: bool, color: Option<(u8, u8, u8, 
         }
         _ => {}
     }
+}
+
+/// Parses an SVG. `None` if it is no valid one, or one made to exhaust the browser:
+/// elements in each other thousands deep, or a few that refer to each other so that they
+/// stand for millions.
+pub(crate) fn tree(bytes: &[u8]) -> Option<usvg::Tree> {
+    use std::io::Read;
+    let mut unpacked = Vec::new();
+    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+        flate2::read::GzDecoder::new(bytes).take(MAX_BYTES as u64 + 1).read_to_end(&mut unpacked).ok()?;
+        &unpacked
+    } else {
+        bytes
+    };
+    let text = std::str::from_utf8(bytes).ok().filter(|t| t.len() <= MAX_BYTES)?;
+    if xml_depth(text)? > MAX_DEPTH {
+        return None;
+    }
+    let options = roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: MAX_EXPANDED as u32, ..Default::default() };
+    let doc = roxmltree::Document::parse_with_options(text, options).ok()?;
+    let ids = doc.descendants().filter_map(|n| Some((n.attribute("id")?, n))).collect();
+    expanded(doc.root(), &ids, &mut HashMap::new(), 0)?;
+    usvg::Tree::from_xmltree(&doc, &usvg::Options::default(), &usvg::Resolvers::default()).ok()
+}
+
+/// How deep the elements of an XML document nest, without parsing it for real (parsers
+/// recurse). `None` if an entity of it stands for more markup or other entities.
+fn xml_depth(text: &str) -> Option<usize> {
+    let (mut depth, mut deepest) = (0usize, 0);
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at + 1..];
+        let after = |end: &str| rest.find(end).map_or("", |i| &rest[i + end.len()..]);
+        if rest.starts_with("!--") {
+            rest = after("-->");
+        } else if rest.starts_with("![CDATA[") {
+            rest = after("]]>");
+        } else if rest.starts_with("!ENTITY") {
+            let open = rest.find(['"', '\''])?;
+            let value = &rest[open + 1..];
+            let end = value.find(rest[open..].chars().next()?)?;
+            if value[..end].contains(['<', '&', '%']) {
+                return None;
+            }
+            rest = &value[end + 1..];
+        } else if rest.starts_with('/') {
+            depth = depth.saturating_sub(1);
+        } else if !rest.starts_with(['!', '?']) {
+            // To the end of the tag: a quoted value may hold a `>`.
+            let mut quote = None;
+            let mut last = ' ';
+            let end = rest.find(|c: char| {
+                match quote {
+                    Some(q) if c == q => quote = None,
+                    Some(_) => {}
+                    None if c == '"' || c == '\'' => quote = Some(c),
+                    None if c == '>' => return true,
+                    None => last = c,
+                }
+                false
+            })?;
+            deepest = deepest.max(depth + 1);
+            depth += usize::from(last != '/');
+            rest = &rest[end..];
+        }
+    }
+    Some(deepest)
+}
+
+/// How many elements `n` stands for, with what it refers to (`<use>`, patterns, masks)
+/// counted wherever it does, and how deep they nest. `None`: too many, or too deep.
+fn expanded<'a, 'i>(
+    n: roxmltree::Node<'a, 'i>,
+    ids: &HashMap<&'a str, roxmltree::Node<'a, 'i>>,
+    known: &mut HashMap<roxmltree::NodeId, (usize, usize)>,
+    depth: usize,
+) -> Option<(usize, usize)> {
+    if let Some(k) = known.get(&n.id()) {
+        return (depth + k.1 <= 2 * MAX_DEPTH).then_some(*k);
+    }
+    if depth > 2 * MAX_DEPTH {
+        return None;
+    }
+    // One that refers to itself is counted once: usvg leaves such references out.
+    known.insert(n.id(), (1, 1));
+    let named = |v: &'a str| {
+        let id = v
+            .trim()
+            .strip_prefix('#')
+            .or_else(|| v.split_once("url(").and_then(|(_, r)| r.trim_start_matches(['"', '\'', ' ']).strip_prefix('#')));
+        id.and_then(|id| ids.get(id.split(['"', '\'', ')', ' ']).next()?))
+    };
+    let referred = n.attributes().filter_map(|a| named(a.value())).copied();
+    let (mut size, mut levels) = (1usize, 0);
+    for c in n.children().filter(|c| c.is_element()).chain(referred) {
+        let (s, l) = expanded(c, ids, known, depth + 1)?;
+        size += s;
+        levels = levels.max(l);
+        if size > MAX_EXPANDED {
+            return None;
+        }
+    }
+    known.insert(n.id(), (size, levels + 1));
+    Some((size, levels + 1))
 }
 
 fn escape(s: &str, attr: bool, out: &mut String) {

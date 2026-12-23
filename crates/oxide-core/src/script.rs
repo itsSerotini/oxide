@@ -367,7 +367,19 @@ pub fn spawn(
             }),
         );
     }
-    std::thread::Builder::new().name(format!("oxide-broker-{}", tab.0)).spawn(move || broker.run(broker_rx)).ok()?;
+    std::thread::Builder::new()
+        .name(format!("oxide-broker-{}", tab.0))
+        .stack_size(oxide_css::style::STACK_SIZE)
+        .spawn(move || {
+            // Whatever goes wrong with a page's content ends that page, not the browser.
+            let (events, wake) = (broker.events.clone(), broker.wake.clone());
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| broker.run(broker_rx))).is_err() {
+                let reason = "Oxide couldn't process it".to_string();
+                let _ = events.send(LoadEvent::Crashed { tab, nav, reason });
+                wake();
+            }
+        })
+        .ok()?;
     Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing, documents, principal })
 }
 
@@ -633,7 +645,7 @@ impl Broker {
         let (net, top, store, me, media) =
             (self.net.clone(), self.page.top.clone(), self.page.sheet_store.clone(), self.me.clone(), self.page.media);
         self.rt.spawn(async move {
-            let parts = crate::page::fetch_sheet(net, url.clone(), top, media, Vec::new(), 0).await;
+            let parts = crate::page::fetch_sheet(net, url.clone(), top, media).await;
             let u = url.to_string();
             let _ = tokio::task::spawn_blocking(move || store.insert(&u, parts)).await;
             let _ = me.send(BrokerMsg::SheetLoaded(url.into()));
@@ -1103,7 +1115,7 @@ impl Broker {
                 let p = &self.page;
                 let is_canvas = p.document.get_element(node).is_some_and(|e| &*e.name == "canvas");
                 let area = width as u64 * height as u64;
-                if is_canvas && area > 0 && area <= 4096 * 4096 && pixels.len() as u64 == area * 4 {
+                if is_canvas && area > 0 && area <= 4096 * 4096 && width.max(height) <= 8192 && pixels.len() as u64 == area * 4 {
                     let img = crate::image::DecodedImage {
                         id: crate::image::new_image_id(),
                         version: 0,

@@ -23,6 +23,13 @@ use super::{Bfc, Ctx, border, border_box_height, border_box_width, margins, padd
 use crate::boxes::LayoutBox;
 use crate::display::Fragment;
 
+/// Tracks a grid can have on each axis. Lines and spans past them are the last (as in
+/// other browsers, with limits of their own).
+const MAX_TRACKS: usize = 10_000;
+
+/// Cells looked at to place a grid's items; past that, items may overlap.
+const MAX_CELLS: usize = 5_000_000;
+
 /// An item's placement: half-open ranges of track indices.
 #[derive(Debug, Clone)]
 struct Area {
@@ -42,7 +49,7 @@ fn expand(list: &[TrackEntry], available: Option<f32>, gap: f32) -> Vec<Track> {
         match e {
             TrackEntry::Track(t) => out.push(*t),
             TrackEntry::Repeat(Repeat::Count(n), ts) => {
-                for _ in 0..*n {
+                for _ in 0..(*n as usize).min(MAX_TRACKS / ts.len().max(1) + 1) {
                     out.extend(ts.iter().copied());
                 }
             }
@@ -65,6 +72,7 @@ fn expand(list: &[TrackEntry], available: Option<f32>, gap: f32) -> Vec<Track> {
                 }
             }
         }
+        out.truncate(MAX_TRACKS);
     }
     out
 }
@@ -81,13 +89,15 @@ fn resolve_axis(
     let line = |l: &GridLine, is_end: bool| -> Option<usize> {
         match l {
             GridLine::Line(n) if *n > 0 => Some((*n - 1) as usize),
-            GridLine::Line(n) => Some((lines + n).max(0) as usize),
+            GridLine::Line(n) => Some(lines.saturating_add(*n).max(0) as usize),
             GridLine::Name(name) => line_of(name, is_end),
             _ => None,
         }
     };
     let (s, e) = (line(start, false), line(end, true));
-    match (s, e) {
+    let (s, e) = (s.map(|s| s.min(MAX_TRACKS - 1)), e.map(|e| e.min(MAX_TRACKS)));
+    let spans = |n: &u32| (*n as usize).min(MAX_TRACKS);
+    let (start, span) = match (s, e) {
         (Some(s), Some(e)) => {
             let (a, b) = if e > s {
                 (s, e)
@@ -98,37 +108,50 @@ fn resolve_axis(
             };
             (Some(a), b - a)
         }
-        (Some(s), None) => (Some(s), if let GridLine::Span(n) = end { *n as usize } else { 1 }),
+        (Some(s), None) => (Some(s), if let GridLine::Span(n) = end { spans(n) } else { 1 }),
         (None, Some(e)) => {
-            let span = if let GridLine::Span(n) = start { *n as usize } else { 1 };
+            let span = if let GridLine::Span(n) = start { spans(n) } else { 1 };
             (Some(e.saturating_sub(span)), span.min(e.max(1)))
         }
         (None, None) => {
             let span = match (start, end) {
-                (GridLine::Span(n), _) | (_, GridLine::Span(n)) => *n as usize,
+                (GridLine::Span(n), _) | (_, GridLine::Span(n)) => spans(n),
                 _ => 1,
             };
             (None, span.max(1))
         }
-    }
+    };
+    (start, span.min(MAX_TRACKS - start.unwrap_or(0)))
 }
 
 /// An item placed on at most one axis: (item, row start, row span, column start,
 /// column span).
 type Partial = (usize, Option<usize>, usize, Option<usize>, usize);
 
+#[derive(Default)]
 struct Occupancy {
     cells: std::collections::HashSet<(usize, usize)>,
+    /// Cells looked at so far ([`MAX_CELLS`]).
+    work: std::cell::Cell<usize>,
 }
 
 impl Occupancy {
     fn free(&self, a: &Area) -> bool {
-        a.rows.clone().all(|r| a.cols.clone().all(|c| !self.cells.contains(&(r, c))))
+        a.rows.clone().all(|r| {
+            a.cols.clone().all(|c| {
+                self.work.set(self.work.get() + 1);
+                self.work.get() > MAX_CELLS || !self.cells.contains(&(r, c))
+            })
+        })
     }
 
     fn take(&mut self, a: &Area) {
         for r in a.rows.clone() {
             for c in a.cols.clone() {
+                self.work.set(self.work.get() + 1);
+                if self.work.get() > MAX_CELLS {
+                    return;
+                }
                 self.cells.insert((r, c));
             }
         }
@@ -231,11 +254,12 @@ fn size_tracks(tracks: &[Track], contrib: &[Contribution], available: Option<f32
     // Flexible tracks share what's left; a track whose share is below its base keeps its
     // base and drops out (CSS Grid §12.7.1).
     let mut flexible: Vec<usize> = (0..n).filter(|&i| flex[i] > 0.0).collect();
+    let mut shares: Vec<bool> = flex.iter().map(|f| *f > 0.0).collect();
     loop {
         if flexible.is_empty() {
             break;
         }
-        let fixed_part: f32 = (0..n).filter(|i| !flexible.contains(i)).map(|i| sizes[i]).sum();
+        let fixed_part: f32 = (0..n).filter(|&i| !shares[i]).map(|i| sizes[i]).sum();
         let total_fr: f32 = flexible.iter().map(|&i| flex[i]).sum::<f32>().max(1.0);
         let unit = ((avail - fixed_part) / total_fr).max(0.0);
         let too_small: Vec<usize> = flexible.iter().copied().filter(|&i| unit * flex[i] < base[i]).collect();
@@ -247,8 +271,9 @@ fn size_tracks(tracks: &[Track], contrib: &[Contribution], available: Option<f32
         }
         for i in too_small {
             sizes[i] = base[i];
-            flexible.retain(|&j| j != i);
+            shares[i] = false;
         }
+        flexible.retain(|&i| shares[i]);
     }
     sizes
 }
@@ -354,7 +379,7 @@ fn place<'t>(b: &'t LayoutBox, content_w: Option<f32>, spec_h: Option<f32>) -> P
         let range = if rows_axis { r } else { c };
         Some(if suffix_end { range.end } else { range.start })
     };
-    let mut occ = Occupancy { cells: Default::default() };
+    let mut occ = Occupancy::default();
     let mut placed: Vec<Option<Area>> = vec![None; items.len()];
     let mut partial: Vec<Partial> = Vec::new();
     for (k, it) in items.iter().enumerate() {

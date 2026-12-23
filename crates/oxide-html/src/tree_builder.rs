@@ -258,6 +258,24 @@ fn quirky(name: &str, public: Option<&str>, system: Option<&str>) -> bool {
         })
 }
 
+/// How deep elements are nested; what a page nests deeper becomes siblings, as in other
+/// browsers (they have the same number). Most of what walks a document recurses.
+pub const MAX_TREE_DEPTH: usize = 512;
+
+/// Open elements past [`MAX_TREE_DEPTH`] still count for matching end tags, but not without
+/// end: every start tag looks through them.
+const MAX_OPEN: usize = 2048;
+
+/// Formatting elements (`<b>`, `<a>`…) that are opened again in every new block.
+const MAX_FORMATTING: usize = 256;
+
+/// Where parsing stops: the memory is the browser's.
+const MAX_NODES: usize = 3_000_000;
+
+/// Elements the insertion mode depends on.
+const TABLE_PARTS: &[&str] =
+    &["html", "body", "table", "tbody", "thead", "tfoot", "tr", "td", "th", "caption", "colgroup", "select", "template"];
+
 pub struct TreeBuilder {
     doc: Document,
     mode: Mode,
@@ -331,7 +349,7 @@ impl TreeBuilder {
         tokens.scripting = self.scripting;
         loop {
             tokens.foreign = self.adjusted_current().is_some_and(|e| e.ns != Ns::Html);
-            let Some(t) = tokens.next() else { break };
+            let Some(t) = tokens.next().filter(|_| self.doc.len() < MAX_NODES) else { break };
             self.process(t);
         }
         self.finish();
@@ -438,7 +456,17 @@ impl TreeBuilder {
     }
 
     fn insert_ns(&mut self, name: Atom, attrs: Attrs, ns: Ns) -> NodeId {
-        let at = self.place(None);
+        if self.stack.len() >= MAX_OPEN && !self.current_is(TABLE_PARTS) {
+            self.stack.pop();
+        }
+        let mut at = self.place(None);
+        // Too deep: next to its parent, not in it.
+        if self.stack.len() > MAX_TREE_DEPTH
+            && at.1.is_none()
+            && let Some(p) = self.doc.node(at.0).parent
+        {
+            at.0 = p;
+        }
         let id = self.doc.create(NodeData::Element(ElementData::new(name.clone(), attrs)));
         self.put(id, at);
         self.stack.push(Open { id, name, ns });
@@ -539,6 +567,8 @@ impl TreeBuilder {
         let alike: Vec<usize> = (start..self.formatting.len()).filter(|&i| same(&self.formatting[i])).collect();
         if alike.len() >= 3 {
             self.formatting.remove(alike[0]);
+        } else if self.formatting.len() - start >= MAX_FORMATTING {
+            self.formatting.remove(start);
         }
         self.formatting.push(Formatting::Element { id, name, attrs });
     }

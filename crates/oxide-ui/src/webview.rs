@@ -115,7 +115,10 @@ struct LayoutJob {
 /// out); results come back through [`LayoutWorker::collect`] and a wake-up.
 pub struct LayoutWorker {
     jobs: std::sync::mpsc::Sender<LayoutJob>,
-    done: std::sync::mpsc::Receiver<(LayoutJob, CachedLayout)>,
+    /// Finished jobs (`None`: laying the page out panicked).
+    done: std::sync::mpsc::Receiver<(LayoutJob, Option<CachedLayout>)>,
+    /// Pages that couldn't be laid out, for the window to give their tabs a crash page.
+    failed: Vec<(TabId, u64)>,
     /// The job last sent per tab (page, width, images), so it isn't sent twice.
     inflight: HashMap<TabId, (usize, f32, u64)>,
 }
@@ -126,6 +129,7 @@ impl LayoutWorker {
         let (done_tx, done) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("oxide-layout".into())
+            .stack_size(oxide_css::style::STACK_SIZE)
             .spawn(move || {
                 let mut text = TextSystem::new();
                 while let Ok(first) = job_rx.recv() {
@@ -136,7 +140,12 @@ impl LayoutWorker {
                         latest.push(job);
                     }
                     for job in latest {
-                        let cached = run_layout(&mut text, &job.page, job.nav, job.width, job.height, job.images);
+                        let lay_out = || run_layout(&mut text, &job.page, job.nav, job.width, job.height, job.images);
+                        let cached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(lay_out)).ok();
+                        if cached.is_none() {
+                            // Nothing says what state the panic left it in.
+                            text = TextSystem::new();
+                        }
                         if done_tx.send((job, cached)).is_err() {
                             return;
                         }
@@ -145,7 +154,7 @@ impl LayoutWorker {
                 }
             })
             .expect("spawning the layout thread");
-        Self { jobs, done, inflight: HashMap::new() }
+        Self { jobs, done, failed: Vec::new(), inflight: HashMap::new() }
     }
 
     /// Moves finished layouts into `cache`. Returns whether any arrived.
@@ -157,9 +166,17 @@ impl LayoutWorker {
             if self.inflight.get(&job.tab) == Some(&key) {
                 self.inflight.remove(&job.tab);
             }
-            cache.insert(job.tab, cached);
+            match cached {
+                Some(cached) => drop(cache.insert(job.tab, cached)),
+                None => self.failed.push((job.tab, job.nav)),
+            }
         }
         any
+    }
+
+    /// Tabs whose page couldn't be laid out since the last call, with its navigation.
+    pub fn take_failed(&mut self) -> Vec<(TabId, u64)> {
+        std::mem::take(&mut self.failed)
     }
 
     /// Whether a layout is being computed (the UI keeps redrawing until it lands).
@@ -335,6 +352,33 @@ fn char_at(ui: &mut Ui, style: &TextStyle, text: &str, dx: f32) -> usize {
         }
     }
     best.0
+}
+
+/// Like [`paint`], but if that panics the page's tab is noted in `failed` and nothing more
+/// of it is painted.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_safely(
+    ui: &mut Ui,
+    (tab, nav): (TabId, u64),
+    page: &Page,
+    list: &DisplayList,
+    frame: Rect,
+    s: &Scrolled<'_>,
+    actions: &mut Vec<Action>,
+    embeds: &mut Vec<Embed>,
+    selection: &mut TextSelection,
+    failed: &mut Vec<(TabId, u64)>,
+) -> f32 {
+    let clip = ui.clip();
+    let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        paint(&mut *ui, tab, page, list, frame, s, &mut *actions, &mut *embeds, &mut *selection)
+    }));
+    painted.unwrap_or_else(|_| {
+        ui.restore_clip(clip);
+        embeds.clear();
+        failed.push((tab, nav));
+        frame.h
+    })
 }
 
 /// Paints the display list into `frame`, scrolled as `s` says. Returns the content height.

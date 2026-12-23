@@ -230,6 +230,16 @@ pub struct CustomProperties {
     inherited: Option<Arc<CustomProperties>>,
 }
 
+/// A chain is as long as the page is deep: dropped one by one, not each inside the other.
+impl Drop for CustomProperties {
+    fn drop(&mut self) {
+        let mut next = self.inherited.take();
+        while let Some(mut p) = next.and_then(Arc::into_inner) {
+            next = p.inherited.take();
+        }
+    }
+}
+
 impl CustomProperties {
     /// Up to this many are copied to a child that sets its own, so that a deep tree
     /// doesn't make a long chain to look through.
@@ -260,9 +270,41 @@ impl CustomProperties {
     }
 }
 
+/// Elements nested deeper than this have no style, and so aren't shown. The parser doesn't
+/// nest them this deep, but scripts can. Layout and painting recurse: see [`STACK_SIZE`].
+pub const MAX_DEPTH: u16 = 1000;
+
+/// The largest font size there is, in px (as in Chrome and Firefox).
+const MAX_FONT_SIZE: f32 = 10_000.0;
+
+/// For threads that style, lay out or paint pages: enough for [`MAX_DEPTH`] levels of the
+/// layout that takes most, and for dropping the results. Only what's used takes memory.
+pub const STACK_SIZE: usize = 64 << 20;
+
+/// Gives the threads that match selectors room for deep pages too. Once, before any
+/// styling (later calls change nothing).
+pub fn start_threads() {
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(STACK_SIZE / 4).thread_name(|i| format!("oxide-style-{i}")).build_global();
+}
+
+/// What `id` inherits from. `None`: it isn't shown, being too deep.
+fn parent_style(
+    doc: &Document,
+    id: NodeId,
+    styles: &[Option<Arc<ComputedStyle>>],
+    initial: &Arc<ComputedStyle>,
+) -> Option<Arc<ComputedStyle>> {
+    match style_parent(doc, id) {
+        Some(p) => styles[p.index()].clone().filter(|s| s.depth < MAX_DEPTH),
+        None => Some(initial.clone()),
+    }
+}
+
 /// Computed values for one element. Lengths are in CSS px; percentages are kept for layout.
 #[derive(Debug, Clone)]
 pub struct ComputedStyle {
+    /// How deep the element is in the tree ([`MAX_DEPTH`]).
+    pub depth: u16,
     pub display: Display,
     pub position: Position,
     pub float: Float,
@@ -405,6 +447,7 @@ impl ComputedStyle {
     /// Initial values (CSS "initial" for every property).
     pub fn initial() -> Self {
         ComputedStyle {
+            depth: 0,
             display: Display::Inline,
             position: Position::Static,
             float: Float::None,
@@ -1275,7 +1318,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                     values::length_percentage(v, &pctx).map(|l| l.resolve(parent.font_size))
                 }
             };
-            set!(s.font_size, size.filter(|s| *s >= 0.0))
+            set!(s.font_size, size.filter(|s| *s >= 0.0).map(|s| s.min(MAX_FONT_SIZE)))
         }
         "font-weight" => set!(s.font_weight, font_weight(v, parent.font_weight)),
         "font-style" => set!(
@@ -1286,7 +1329,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             s.line_height,
             match values::single(v) {
                 Some(c) if c.ident().is_some_and(|i| i.eq_ignore_ascii_case("normal")) => Some(LineHeight::Normal),
-                Some(CV::Token(Token::Number(n))) if *n >= 0.0 => Some(LineHeight::Number(*n)),
+                Some(CV::Token(Token::Number(n))) if *n >= 0.0 => Some(LineHeight::Number(n.min(MAX_FONT_SIZE))),
                 _ => lp(v).map(|l| LineHeight::Px(l.resolve(s.font_size))),
             }
         ),
@@ -1541,51 +1584,79 @@ enum NoValue {
     Missing,
     /// It leads back to `path[_]`: those properties, from there on, have no value.
     Cycle(usize),
+    /// It would be too big, or nested too deep.
+    TooMuch,
 }
+
+/// Component values one `var()` substitution may give.
+const MAX_SUBSTITUTED: usize = 16 << 10;
+/// And all the custom properties of a document together. `--a: var(--b) var(--b)` doubles
+/// from element to element or from property to property.
+const MAX_CUSTOM: usize = 4 << 20;
 
 fn substitute(v: &[CV], custom: &CustomProperties) -> Option<Vec<CV>> {
-    substitute_in(v, custom, &mut Vec::new()).ok()
+    Substitution { custom, path: Vec::new(), left: MAX_SUBSTITUTED, depth: 0 }.run(v).ok()
 }
 
-/// `path`: the custom properties whose values are being substituted.
-fn substitute_in<'c>(v: &'c [CV], custom: &'c CustomProperties, path: &mut Vec<&'c str>) -> Result<Vec<CV>, NoValue> {
-    let mut out = Vec::with_capacity(v.len());
-    for c in v {
-        match c {
-            CV::Function { name, args } if name == "var" => {
-                let mut parts = args.splitn(2, |a| matches!(a, CV::Token(Token::Comma)));
-                let first = parts.next().and_then(|p| significant(p).next());
-                let var_name = first.and_then(|c| c.ident()).ok_or(NoValue::Missing)?;
-                let fallback = parts.next();
-                if let Some(i) = path.iter().position(|p| *p == var_name) {
-                    return Err(NoValue::Cycle(i));
-                }
-                let value = match custom.get(var_name) {
-                    // Absurd nesting has no value.
-                    Some(val) if path.len() < 16 => {
-                        path.push(var_name);
-                        let r = substitute_in(val, custom, path);
-                        path.pop();
-                        r
-                    }
-                    _ => Err(NoValue::Missing),
-                };
-                match value {
-                    Ok(v) => out.extend(v),
-                    Err(NoValue::Cycle(i)) if i < path.len() => return Err(NoValue::Cycle(i)),
-                    Err(_) => out.extend(substitute_in(fallback.ok_or(NoValue::Missing)?, custom, path)?),
-                }
-            }
-            CV::Function { name, args } => {
-                out.push(CV::Function { name: name.clone(), args: substitute_in(args, custom, path)? });
-            }
-            CV::Block { open, contents } => {
-                out.push(CV::Block { open: *open, contents: substitute_in(contents, custom, path)? });
-            }
-            t => out.push(t.clone()),
+struct Substitution<'c> {
+    custom: &'c CustomProperties,
+    /// The custom properties whose values are being substituted.
+    path: Vec<&'c str>,
+    /// How many component values it may still make.
+    left: usize,
+    /// Blocks, functions and `var()`s it is in: as many as the parser allows, so results
+    /// are no deeper than what is written out.
+    depth: usize,
+}
+
+impl<'c> Substitution<'c> {
+    fn run(&mut self, v: &'c [CV]) -> Result<Vec<CV>, NoValue> {
+        if self.depth >= crate::parser::MAX_NESTING {
+            return Err(NoValue::TooMuch);
         }
+        self.depth += 1;
+        let r = self.values(v);
+        self.depth -= 1;
+        r
     }
-    Ok(out)
+
+    fn values(&mut self, v: &'c [CV]) -> Result<Vec<CV>, NoValue> {
+        let mut out = Vec::new();
+        for c in v {
+            self.left = self.left.checked_sub(1).ok_or(NoValue::TooMuch)?;
+            match c {
+                CV::Function { name, args } if name == "var" => {
+                    let mut parts = args.splitn(2, |a| matches!(a, CV::Token(Token::Comma)));
+                    let first = parts.next().and_then(|p| significant(p).next());
+                    let var_name = first.and_then(|c| c.ident()).ok_or(NoValue::Missing)?;
+                    let fallback = parts.next();
+                    if let Some(i) = self.path.iter().position(|p| *p == var_name) {
+                        return Err(NoValue::Cycle(i));
+                    }
+                    let value = match self.custom.get(var_name) {
+                        // Absurd nesting has no value.
+                        Some(val) if self.path.len() < 16 => {
+                            self.path.push(var_name);
+                            let r = self.run(val);
+                            self.path.pop();
+                            r
+                        }
+                        _ => Err(NoValue::Missing),
+                    };
+                    match value {
+                        Ok(v) => out.extend(v),
+                        Err(NoValue::Cycle(i)) if i < self.path.len() => return Err(NoValue::Cycle(i)),
+                        Err(NoValue::TooMuch) => return Err(NoValue::TooMuch),
+                        Err(_) => out.extend(self.run(fallback.ok_or(NoValue::Missing)?)?),
+                    }
+                }
+                CV::Function { name, args } => out.push(CV::Function { name: name.clone(), args: self.run(args)? }),
+                CV::Block { open, contents } => out.push(CV::Block { open: *open, contents: self.run(contents)? }),
+                t => out.push(t.clone()),
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn has_var(v: &[CV]) -> bool {
@@ -1701,8 +1772,11 @@ impl<'a> RuleIndex<'a> {
         {
             push(l);
         }
-        for c in &e.classes {
-            if let Some(l) = self.by_class.get(c) {
+        // Each class once: an element can repeat one any number of times.
+        let mut seen = std::collections::HashSet::new();
+        for (i, c) in e.classes.iter().enumerate() {
+            let repeated = if e.classes.len() <= 16 { e.classes[..i].contains(c) } else { !seen.insert(c) };
+            if let Some(l) = self.by_class.get(c).filter(|_| !repeated) {
                 push(l);
             }
         }
@@ -2066,10 +2140,9 @@ pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleConte
         return 0;
     }
     // Drop roots inside other roots; they're restyled with their ancestor.
-    let mut tops: Vec<NodeId> =
-        roots.iter().copied().filter(|&r| !roots.iter().any(|&o| o != r && doc.is_inclusive_ancestor(o, r))).collect();
+    let all: std::collections::HashSet<NodeId> = roots.iter().copied().collect();
+    let mut tops: Vec<NodeId> = all.iter().copied().filter(|&r| !doc.ancestors(r).any(|a| all.contains(&a))).collect();
     tops.sort();
-    tops.dedup();
     let sheets = shadow_sheets(doc);
     let scopes = Scopes::new(doc, author, ctx, &sheets);
     if styles.styles.len() < doc.len() {
@@ -2078,17 +2151,18 @@ pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleConte
     let initial = Arc::new(ComputedStyle::initial());
     let mut root_font_size = doc.document_element().and_then(|r| styles.get(r)).map_or(16.0, |s| s.font_size);
     let mut count = 0;
+    let mut room = MAX_CUSTOM;
     for top in tops {
         for id in cascade_order(doc, top, true) {
             let Some(e) = doc.element(id) else { continue };
+            let Some(parent_style) = parent_style(doc, id, &styles.styles, &initial) else { continue };
             // Children of `display: none` subtrees still get styles; layout skips them.
             let mut rules = SmallVec::new();
             scopes.candidates(doc, &ctx.state, id, 0, &mut rules);
             let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
             let m = Matched { rules: rules.to_vec(), inline, hints: presentational_hints(doc, id) };
-            let parent_style = style_parent(doc, id).and_then(|p| styles.styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
             let is_root = doc.node(id).parent == Some(Document::ROOT);
-            let style = cascade_one(&m, &parent_style, is_root, root_font_size, ctx);
+            let style = cascade_one(&m, &parent_style, is_root, root_font_size, ctx, &mut room);
             if is_root {
                 root_font_size = style.font_size;
             }
@@ -2101,7 +2175,7 @@ pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleConte
                     continue;
                 }
                 let pm = Matched { rules: prules.to_vec(), inline: Vec::new(), hints: Vec::new() };
-                let ps = cascade_one(&pm, &style, false, root_font_size, ctx);
+                let ps = cascade_one(&pm, &style, false, root_font_size, ctx, &mut room);
                 if ps.content.is_some() && ps.display != Display::None {
                     map.insert(id, Arc::new(ps));
                 }
@@ -2123,6 +2197,7 @@ fn style_top_layer(
     styles: &mut Styles,
 ) {
     styles.backdrop.clear();
+    let mut room = MAX_CUSTOM;
     let root_font_size = doc.document_element().and_then(|r| styles.get(r)).map_or(16.0, |s| s.font_size);
     for (i, id) in ctx.state.modals.iter().enumerate().filter_map(|(i, m)| Some((i, (*m)?))) {
         let Some(Some(style)) = styles.styles.get_mut(id.index()) else { continue };
@@ -2137,7 +2212,7 @@ fn style_top_layer(
         let mut rules = SmallVec::new();
         index.candidates(doc, &ctx.state, id, &mut rules);
         let m = Matched { rules: rules.to_vec(), inline: Vec::new(), hints: Vec::new() };
-        let mut b = cascade_one(&m, style, false, root_font_size, ctx);
+        let mut b = cascade_one(&m, style, false, root_font_size, ctx, &mut room);
         if b.display != Display::None {
             b.top_layer = i as u8 + 1;
             b.backdrop_of = Some(id);
@@ -2189,14 +2264,15 @@ fn cascade(doc: &Document, scopes: &Scopes<'_>, ctx: &StyleContext) -> Styles {
     let initial = Arc::new(ComputedStyle::initial());
     let mut styles: Vec<Option<Arc<ComputedStyle>>> = vec![None; doc.len()];
     let mut root_font_size = 16.0;
+    let mut room = MAX_CUSTOM;
     let mut before = HashMap::new();
     let mut after = HashMap::new();
     for (id, matched) in order.into_iter().zip(matched) {
         let i = id.index();
         let Some((m, before_rules, after_rules)) = matched else { continue };
-        let parent_style = style_parent(doc, id).and_then(|p| styles[p.index()].clone()).unwrap_or_else(|| initial.clone());
+        let Some(parent_style) = parent_style(doc, id, &styles, &initial) else { continue };
         let is_root = doc.node(id).parent == Some(Document::ROOT);
-        let style = cascade_one(&m, &parent_style, is_root, root_font_size, ctx);
+        let style = cascade_one(&m, &parent_style, is_root, root_font_size, ctx, &mut room);
         if is_root {
             root_font_size = style.font_size;
         }
@@ -2206,7 +2282,7 @@ fn cascade(doc: &Document, scopes: &Scopes<'_>, ctx: &StyleContext) -> Styles {
                 continue;
             }
             let pm = Matched { rules, inline: Vec::new(), hints: Vec::new() };
-            let ps = cascade_one(&pm, &style, false, root_font_size, ctx);
+            let ps = cascade_one(&pm, &style, false, root_font_size, ctx, &mut room);
             if ps.content.is_some() && ps.display != Display::None {
                 map.insert(id, Arc::new(ps));
             }
@@ -2229,7 +2305,14 @@ fn cascade(doc: &Document, scopes: &Scopes<'_>, ctx: &StyleContext) -> Styles {
 /// (cascade level, specificity, source order, index in block, declaration)
 type Ranked<'a> = (u8, u32, u32, u32, &'a Declaration);
 
-fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_size: f32, ctx: &StyleContext) -> ComputedStyle {
+fn cascade_one(
+    m: &Matched,
+    parent: &ComputedStyle,
+    is_root: bool,
+    root_font_size: f32,
+    ctx: &StyleContext,
+    room: &mut usize,
+) -> ComputedStyle {
     // (level, specificity, order, index) → declaration
     let mut decls: SmallVec<[Ranked; 64]> = SmallVec::new();
     for r in &m.rules {
@@ -2257,6 +2340,7 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
     decls.sort_by_key(|(l, s, o, k, _)| (*l, *s, *o, *k));
 
     let mut s = ComputedStyle::inherit(parent);
+    s.depth = parent.depth.saturating_add(1);
 
     // Custom properties first (they're inherited and feed var()).
     let mut custom: Option<CustomProperties> = None;
@@ -2278,7 +2362,11 @@ fn cascade_one(m: &Matched, parent: &ComputedStyle, is_root: bool, root_font_siz
             .iter()
             .filter_map(|(k, v)| {
                 let v = v.as_ref().filter(|v| has_var(v))?;
-                Some((k.clone(), substitute_in(v, &map, &mut vec![k]).ok().map(Arc::new)))
+                let limit = MAX_SUBSTITUTED.min(*room);
+                let mut sub = Substitution { custom: &map, path: vec![k], left: limit, depth: 0 };
+                let value = sub.run(v).ok().map(Arc::new);
+                *room -= limit - sub.left;
+                Some((k.clone(), value))
             })
             .collect();
         for (k, v) in resolved {

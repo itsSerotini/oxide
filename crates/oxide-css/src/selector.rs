@@ -181,6 +181,9 @@ pub fn parse_list(input: &[CV]) -> Option<Vec<Selector>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// How many compounds a selector may have (`a b c` has three).
+const MAX_COMPOUNDS: usize = 512;
+
 /// Forgiving list for `:is()`/`:where()`: invalid entries are skipped.
 fn parse_forgiving(input: &[CV]) -> Vec<Selector> {
     input.split(|c| matches!(c, CV::Token(Token::Comma))).filter_map(parse_complex).collect()
@@ -192,7 +195,16 @@ fn parse_complex(input: &[CV]) -> Option<Selector> {
 
 /// The arguments of `:has()`: as if each began with the element it is on.
 fn parse_relative(input: &[CV]) -> Option<Vec<Selector>> {
-    let inner = |p: &Pseudo| matches!(p, Pseudo::Has(_));
+    // Not inside another one, however deep: matching would cost n² or more.
+    fn inner(p: &Pseudo) -> bool {
+        match p {
+            Pseudo::Has(_) => true,
+            Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(Some(l)) => {
+                l.iter().any(|s| s.compounds.iter().any(|c| c.pseudos.iter().any(inner)))
+            }
+            _ => false,
+        }
+    }
     let anchor = || Compound { pseudos: vec![Pseudo::Anchor], ..Default::default() };
     let parse = |part: &[CV]| parse_after(trim(part), Some(anchor()));
     let list: Vec<Selector> = input.split(|c| matches!(c, CV::Token(Token::Comma))).map(parse).collect::<Option<_>>()?;
@@ -227,6 +239,9 @@ fn parse_after(input: &[CV], anchor: Option<Compound>) -> Option<Selector> {
             // The one that takes the most work comes last.
             cur.pseudos.sort_by_key(|p| matches!(p, Pseudo::Has(_)));
             cur.pseudos.shrink_to_fit();
+            if compounds.len() >= MAX_COMPOUNDS {
+                return None;
+            }
             compounds.push(std::mem::take(cur));
             *has = false;
         }
@@ -604,6 +619,18 @@ impl ElementState {
     }
 }
 
+/// How matching part of a selector went.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Match {
+    Yes,
+    /// Not here: another sibling, or another ancestor, may do.
+    TryAnySibling,
+    /// Not here nor at any sibling: another ancestor may do.
+    TryAnyAncestor,
+    /// Nor at any ancestor.
+    Never,
+}
+
 impl Selector {
     /// Whether the selector matches `el` (pseudo-element selectors never match an element).
     pub fn matches(&self, doc: &Document, el: NodeId) -> bool {
@@ -612,12 +639,12 @@ impl Selector {
 
     /// Like [`Selector::matches`], with dynamic element state.
     pub fn matches_in(&self, doc: &Document, state: &ElementState, el: NodeId) -> bool {
-        self.pseudo_element.is_none() && self.match_from(0, doc, state, el)
+        self.pseudo_element.is_none() && self.matches_originating(doc, state, el)
     }
 
     /// Ignores the pseudo-element, for generating `::before`/`::after` boxes later.
     pub fn matches_originating(&self, doc: &Document, state: &ElementState, el: NodeId) -> bool {
-        self.match_from(0, doc, state, el)
+        self.match_from(0, doc, state, el) == Match::Yes
     }
 
     /// Whether any compound uses a dynamic state pseudo-class (`:hover`, `:focus`…).
@@ -657,7 +684,7 @@ impl Selector {
     fn matches_from(&self, doc: &Document, state: &ElementState, anchor: NodeId) -> bool {
         let state = &ElementState { anchor: Some(anchor), ..*state };
         let direct = self.compounds.len() == 2;
-        let is = |n: NodeId| self.match_from(0, doc, state, n);
+        let is = |n: NodeId| self.matches_originating(doc, state, n);
         match self.combinators.last() {
             Some(Combinator::Child) if direct => doc.children(anchor).any(is),
             Some(c @ (Combinator::NextSibling | Combinator::SubsequentSibling)) => {
@@ -675,38 +702,37 @@ impl Selector {
         }
     }
 
-    fn match_from(&self, idx: usize, doc: &Document, state: &ElementState, el: NodeId) -> bool {
+    /// Matches the compounds from `idx` on, going outwards from `el`. A failure says from
+    /// where trying again can help: without that, `div div div …` on nested `div`s would try
+    /// every way to choose ancestors.
+    fn match_from(&self, idx: usize, doc: &Document, state: &ElementState, el: NodeId) -> Match {
         if !compound_matches(&self.compounds[idx], doc, state, el) {
-            return false;
+            return Match::TryAnySibling;
         }
         if idx + 1 == self.compounds.len() {
-            return true;
+            return Match::Yes;
         }
-        match self.combinators[idx] {
-            Combinator::Child => match_parent(doc, el).is_some_and(|p| self.match_from(idx + 1, doc, state, p)),
-            Combinator::Descendant => {
-                let mut cur = match_parent(doc, el);
-                while let Some(p) = cur {
-                    if self.match_from(idx + 1, doc, state, p) {
-                        return true;
-                    }
-                    cur = match_parent(doc, p);
-                }
-                false
-            }
-            Combinator::Slotted => doc.assigned_slot(el).is_some_and(|s| self.match_from(idx + 1, doc, state, s)),
-            Combinator::NextSibling => doc.prev_element_sibling(el).is_some_and(|s| self.match_from(idx + 1, doc, state, s)),
-            Combinator::SubsequentSibling => {
-                let mut cur = doc.prev_element_sibling(el);
-                while let Some(s) = cur {
-                    if self.match_from(idx + 1, doc, state, s) {
-                        return true;
-                    }
-                    cur = doc.prev_element_sibling(s);
-                }
-                false
+        let combinator = &self.combinators[idx];
+        // No element is left on this side: another start among the siblings has none either.
+        let none_left = if combinator.is_sibling() { Match::TryAnyAncestor } else { Match::Never };
+        let step = |from: NodeId| match combinator {
+            Combinator::Child | Combinator::Descendant => match_parent(doc, from),
+            Combinator::Slotted => doc.assigned_slot(from),
+            Combinator::NextSibling | Combinator::SubsequentSibling => doc.prev_element_sibling(from),
+        };
+        let mut cur = step(el);
+        while let Some(n) = cur {
+            let r = self.match_from(idx + 1, doc, state, n);
+            match (r, combinator) {
+                (Match::Yes, _) => return r,
+                (_, Combinator::Slotted) => return Match::TryAnyAncestor,
+                (Match::Never, _) | (_, Combinator::NextSibling) => return r,
+                (_, Combinator::Child) => return Match::TryAnyAncestor,
+                (Match::TryAnyAncestor, Combinator::SubsequentSibling) => return r,
+                _ => cur = step(n),
             }
         }
+        none_left
     }
 
     /// The rightmost compound, used to bucket rules.

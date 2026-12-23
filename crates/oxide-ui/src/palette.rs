@@ -102,7 +102,8 @@ impl Palette {
             self.selected_all = false;
         } else if word {
             let trimmed = self.query.trim_end().len();
-            let cut = self.query[..trimmed].rfind(|c: char| c.is_whitespace() || c == '/' || c == '.').map_or(0, |i| i + 1);
+            let cut = self.query[..trimmed].char_indices().rfind(|(_, c)| c.is_whitespace() || matches!(c, '/' | '.'));
+            let cut = cut.map_or(0, |(i, c)| i + c.len_utf8());
             self.query.truncate(cut);
         } else {
             self.query.pop();

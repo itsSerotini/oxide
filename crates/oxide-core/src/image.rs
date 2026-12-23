@@ -167,12 +167,13 @@ pub fn decode(bytes: &[u8], content_type: Option<&str>, url: &str) -> Option<Dec
 
 /// Rasterises an SVG at twice its intrinsic size so it stays crisp on HiDPI screens.
 fn decode_svg(bytes: &[u8]) -> Option<DecodedImage> {
-    use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
+    use resvg::tiny_skia;
+    let tree = crate::svg::tree(bytes)?;
     let size = tree.size();
     let (w, h) = (size.width().max(1.0), size.height().max(1.0));
-    let scale = (2.0f32).min(MAX_DIM as f32 / w.max(h)).max(0.01);
-    let (rw, rh) = ((w * scale).ceil().max(1.0) as u32, (h * scale).ceil().max(1.0) as u32);
+    let scale = (2.0f32).min(MAX_DIM as f32 / w.max(h));
+    let side = |v: f32| ((v * scale).ceil() as u32).clamp(1, MAX_DIM);
+    let (rw, rh) = (side(w), side(h));
     let mut pixmap = tiny_skia::Pixmap::new(rw, rh)?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     // tiny-skia pixmaps are already premultiplied RGBA8.
@@ -189,8 +190,8 @@ fn decode_svg(bytes: &[u8]) -> Option<DecodedImage> {
 
 /// Rasterises an SVG so its longer side is `px` pixels (for icons drawn at a known size).
 pub fn rasterize_svg(bytes: &[u8], px: u32) -> Option<DecodedImage> {
-    use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
+    use resvg::tiny_skia;
+    let tree = crate::svg::tree(bytes)?;
     let size = tree.size();
     let (w, h) = (size.width().max(1.0), size.height().max(1.0));
     let scale = px.clamp(1, MAX_DIM) as f32 / w.max(h);

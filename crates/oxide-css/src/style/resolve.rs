@@ -72,7 +72,7 @@ impl Resolver {
             let m = Matched { rules: rules.to_vec(), inline, hints: presentational_hints(doc, n) };
             let parent = style_parent(doc, n).and_then(|p| done.0.get(&p).cloned()).unwrap_or_else(|| initial.clone());
             let is_root = doc.node(n).parent == Some(Document::ROOT);
-            let style = cascade_one(&m, &parent, is_root, self.root_font_size(doc, done), &ctx);
+            let style = cascade_one(&m, &parent, is_root, self.root_font_size(doc, done), &ctx, &mut MAX_CUSTOM.clone());
             done.0.insert(n, Arc::new(style));
         }
         done.0.get(&id).cloned()
@@ -85,7 +85,7 @@ impl Resolver {
         let mut rules = SmallVec::new();
         self.scopes.candidates(doc, &ctx.state, id, if before { 1 } else { 2 }, &mut rules);
         let m = Matched { rules: rules.to_vec(), inline: Vec::new(), hints: Vec::new() };
-        Some(Arc::new(cascade_one(&m, &parent, false, self.root_font_size(doc, done), &ctx)))
+        Some(Arc::new(cascade_one(&m, &parent, false, self.root_font_size(doc, done), &ctx, &mut MAX_CUSTOM.clone())))
     }
 
     fn root_font_size(&self, doc: &Document, done: &Resolved) -> f32 {

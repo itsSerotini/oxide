@@ -17,6 +17,8 @@ pub(crate) struct QuadPipeline {
     layout: wgpu::BindGroupLayout,
     instances: wgpu::Buffer,
     capacity: usize,
+    /// Quads uploaded for this frame.
+    count: u32,
 }
 
 const ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
@@ -85,7 +87,7 @@ impl QuadPipeline {
         });
         let capacity = 1024;
         let instances = Self::alloc(device, capacity);
-        Self { pipeline, globals, bind_group, layout, instances, capacity }
+        Self { pipeline, globals, bind_group, layout, instances, capacity, count: 0 }
     }
 
     fn alloc(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -98,8 +100,12 @@ impl QuadPipeline {
     }
 
     pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Quad], size: (u32, u32), scale: f32) {
+        // Pages say how many there are: past the most a buffer holds, the last are left out.
+        let most = device.limits().max_buffer_size as usize / std::mem::size_of::<Quad>();
+        let quads = &quads[..quads.len().min(most)];
+        self.count = quads.len() as u32;
         if quads.len() > self.capacity {
-            self.capacity = quads.len().next_power_of_two();
+            self.capacity = quads.len().next_power_of_two().min(most);
             self.instances = Self::alloc(device, self.capacity);
         }
         if !quads.is_empty() {
@@ -119,6 +125,7 @@ impl QuadPipeline {
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>) {
+        let range = range.start..range.end.min(self.count);
         if range.is_empty() {
             return;
         }
