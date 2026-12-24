@@ -1619,12 +1619,17 @@ One JSON file for all settings, another kind for a theme. A file is read like an
 
 - 741 tests, clippy, Rust 1.91, the benches once, and the web platform tests: 24,262 pass, and nothing that passed stopped.
 - **In the running app** (off screen, throwaway profile, local server): a file cut off at 400,000 of 1,000,000 bytes, Oxide killed, started again, resumed: one request for the rest, and the same bytes. Two windows with their own tabs came back after both were killed, after both were closed one after the other, and after "Close All Windows"; one closed alone stayed closed. A link went to the window used last, and with none open came with the tabs of last time. An option in place of an address was refused. With "clear history" on, two windows closed at the same moment left none. The page menu, the panel with a stopped file, the question for a file from outside and the row in the settings were looked at.
-- **Registry:** written, read and removed under a throwaway key. Nothing was registered for real, and no installer was run: see 19-A.
+- **Registry:** written, read and removed under a throwaway key in the tests. For real only in Windows Sandbox, where the whole way of a new user was tried: 19-A in NEXT_STEPS has what was done and what was mended.
 - The diff was reviewed for paths, addresses, the registry and races, by its author alone.
+
+### A new window (`oxide-ui/src/app/fit.rs`)
+
+- Windows chooses the place; before it is shown, the window is moved, and made smaller if need be, so that all of it is beside the taskbar. One the user starts comes to the front; last time's other windows don't. "Save As" names the file's ending as its type, as Windows may hide it and adds it only then to a name typed without one.
 
 ### Lessons
 
 - **Let the system say who is alive.** A lock goes with its process; a flag in a database stays after a crash.
+- **Try it on a computer that isn't yours.** Half an hour on a clean Windows with a smaller screen found what 741 tests and a large monitor hadn't.
 - **Save before you know you are last.** What a closing window writes after it has let go can undo the clearing by the one that is last.
 
 ---

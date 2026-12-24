@@ -618,14 +618,15 @@ How it is built: HANDOFF §6o. Open:
 | # | Task | Done when |
 |---|---|---|
 | 19-1 ✅ | The gaps of Phase 16 a new user would meet: 16-C (resume, "save as"), 16-E (every window's tabs come back), 16-I (default browser) | Each is closed or written down as accepted: below |
-| 19-2 | The parts nobody tried by hand (16-B, 19-A) | Tried on a clean Windows |
+| 19-2 ✅ | The parts nobody tried by hand (16-B, 19-A) | Tried on a clean Windows: 19-A |
 | 19-3 | The release itself (16-A) | A package is published and an installed copy updates to it. **The user decides:** the update key and address, and whether to buy a certificate |
 
 **What 19-1 leaves** (HANDOFF §6p has the design):
 
 | # | Area | Gap |
 |---|---|---|
-| 19-A | To try on a clean Windows, in 19-2 | Nothing was registered on the computer this was written on. To see there: Oxide is on the list after installing; *Choose…* in the settings opens the right page (`ms-settings:defaultapps?registeredAppUser=Oxide`), and that page sets it with one button although Oxide names only `http` and `https`, no `.htm` files; the settings say so after that; links from Mail, Word and the Run box open in the window used last, which comes to the front; with none open, one opens; an update keeps it; removing Oxide takes it off, and Windows asks for another browser. Also "Save As" in the system's own window, and closing it |
+| 19-A | Tried in Windows Sandbox on 2026-12-24 (Windows 11, build 26100) | ✅ The setup program's dialogs, the page of Windows' settings with its one button *Set default*, and what Oxide's settings say after it; links from other programs in the open window, in one that was minimised, and with none open; *Save As* with a yes and a no; opening a file and its folder; a second window; an update while Oxide is open, which keeps tabs, windows and the choice of browser; removing it through *Installed apps*, with nothing of Oxide's left and links back in Edge. **Mended there:** a new window could reach behind the taskbar, with the buttons of its last row; a name typed in *Save As* lost its ending; Oxide opened behind other windows after installing; the setup program had no icon, and Windows wrote "oxide". **Not tried:** links from Mail and Word (the Sandbox has neither), the download of an update from a real server (19-3), the sound of WebM. One page failed once with "Site not found" right after the update; ten starts after it had no such fault |
+| 19-E | The first start | A new user gets the demo tabs of development (*Design System*, Hacker News, Rust docs, four pinned sites) and its invented history. **The user decides** what they should see |
 | 19-B | Downloads | Each window has a list of its own: clearing it in one leaves the others'. The place chosen in "Save As" isn't kept over a restart: the file then finishes in that folder under its own name, or in the usual folder if the server has another file by then. If a server answers with another file, what was there is dropped before the new one has come. A signed address that has expired can't go on |
 | 19-C | Save page | Only the HTML, asked for again: a page that came from a form isn't saved, nor what scripts made of it, nor its images and styles. No Ctrl+S, as many web apps have one of their own |
 | 19-D | Windows | **Accepted:** a window closed more than a minute before the last one doesn't come back ("Close All Windows" is for that). Where windows were and how large isn't kept. An Oxide from before this change can't open the profile any more |
