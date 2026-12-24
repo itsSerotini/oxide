@@ -13,10 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **626 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **633 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 14; 626 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 24,244 of the 32,988 subtests in the pages it compares pass (§6k, §6n); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 14; 633 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: 24,260 of the 32,988 subtests in the pages it compares pass (§6k, §6n); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -1476,6 +1476,7 @@ With a certificate, sign `oxide.exe` and `oxide-setup.exe` first, pack them, the
 - The window is painted into a texture that stays. The next scene is compared with the last one, item by item, and only the areas that differ are painted. While something scrolls (`Scroller`), its part of the picture is moved first. Nobody has to report damage: sticky headers, video, canvas, frames and overlays show up as items that differ.
 - GPU memory: two pictures of the window's size, whatever the page's length. A resize or a new scale starts from nothing.
 - Smooth scrolling goes by whole pixels of the screen, so that the picture can be moved.
+- A page has as many scrollers as it likes: they are matched by their order, else through a map (50,000: 0.3 to 2.4 ms).
 
 ### Values that change over time (`oxide-css/src/animate.rs`, `easing.rs`)
 
@@ -1486,7 +1487,8 @@ With a certificate, sign `oxide.exe` and `oxide-setup.exe` first, pack them, the
 - **A transition starts from the style a script last looked at**, even one the browser never had. So a script that looks has the page styled in its process, and the next update says what was seen (`MotionUpdate`). Looking has a time budget (400 ms at once, then 5%).
 - **`element.animate()`** (`oxide-js/src/animations.js`): `Animation`, `KeyframeEffect`, `finished`, `cancel`, `reverse`, `playbackRate`, …
 - **`prefers-reduced-motion`** follows Windows' setting and is read again when the window gets the focus. The page decides what it does; Oxide's own smooth scrolling stops.
-- **Untrusted:** `MotionUpdate::check` and `ScriptEffect::is_valid` check all a page sends. At most 10,000 effects, 5,000 seen styles and 4 MiB of keyframe text.
+- **Untrusted:** `MotionUpdate::check` and `ScriptEffect::is_valid` check all a page sends. At most 10,000 effects, 5,000 seen styles (with 16 MiB of lists) and 16 MiB of keyframes.
+- **One budget for all animations of a page** (`Room`): 64 MiB of values, counted by their size (a `var()` makes thousands of shadows out of little), and per restyle some 16 million component values read, about 0.3 s. It is spent before the work is done. What has no room is at its end at once, and isn't tried again until its style changes.
 
 ### A page at rest takes no frames
 
@@ -1519,8 +1521,9 @@ With a certificate, sign `oxide.exe` and `oxide-setup.exe` first, pack them, the
 ### Checked
 
 - **Compared with doing it all again:** `OXIDE_CHECK_RESTYLE=1` and `OXIDE_CHECK_LAYOUT=1` compare each result in any program and panic at a difference. The web tests run with both without one, as do random changes (25,000 pages for styles, 80,000 for layout, 4,000 × 14 pictures); `OXIDE_SEEDS=n` runs more.
-- 626 tests, clippy, Rust 1.91; web tests: 24,244 of 32,988 subtests in the pages compared. The subset has no `css-animations`, `css-transitions` or `web-animations` folder.
-- `hostile_pages.rs` has floods of animations, keyframes and transitions.
+- 633 tests, clippy, Rust 1.91; web tests: 24,260 of 32,988 subtests in the pages compared. The subset has no `css-animations`, `css-transitions` or `web-animations` folder.
+- `hostile_pages.rs` has floods of animations, keyframes, transitions, long values and scrollers.
+- **A new size reaches the page's process before the layout of that size** (`ScriptHandle::set_viewport` sends it itself). When it went through the broker, the layout could overtake it, and `resize` and media queries' `change` came 200 ms late.
 - In the off-screen window: transforms, fading, sizes, colours, transitions and `element.animate()`; YouTube and Wikipedia as before; an MP4 plays.
 - **Not tried:** a real screen (tearing, how it feels), a second monitor with another scale, reduced motion switched in Windows while Oxide runs, a real minimised window, macOS and Linux.
 
