@@ -286,6 +286,15 @@ mod tests {
         assert_eq!(press("+", KeyCode::Equal, ctrl | ModifiersState::SHIFT), Some(Command::ZoomIn));
         assert_eq!(press("=", KeyCode::Equal, ctrl), Some(Command::ZoomIn));
         assert_eq!(press("t", KeyCode::KeyT, ModifiersState::empty()), None);
+        // AltGr reaches Oxide without Ctrl and Alt, and types; both of them are a shortcut.
+        let mut s = Settings::default();
+        s.set("keys.reload", "Ctrl+Alt+Q");
+        let slash = |mods| {
+            let chords = Chord::of_key(&Key::Character("/".into()), PhysicalKey::Code(KeyCode::KeyQ), mods, false);
+            command(&s, &chords)
+        };
+        assert_eq!(slash(ModifiersState::empty()), None);
+        assert_eq!(slash(ctrl | ModifiersState::ALT), Some(Command::Reload));
         // Polish: AltGr and S types a letter.
         assert_eq!(press("ś", KeyCode::KeyS, ctrl | ModifiersState::ALT), None);
     }

@@ -89,6 +89,23 @@ fn every_part_fits_every_window() {
     }
 }
 
+/// Beside another page there may be hardly any room.
+#[test]
+fn a_sliver_of_a_window_does_no_harm() {
+    for section in Section::ALL {
+        for w in [30.0, 260.0, 300.0, 420.0] {
+            let mut b = Bench::new(section);
+            b.shell.settings.set("layout.side-open", "0");
+            let text = r#"{"oxide":"settings","version":1,"values":{"privacy.https":"off"}}"#;
+            b.shell.settings_page.read(What::Settings, text, &mut b.shell.settings);
+            b.shell.settings_page.open = Some("look.font".into());
+            b.size = (w, 420.0);
+            b.frame();
+            b.frame();
+        }
+    }
+}
+
 /// The control of every setting is where the Tab key goes.
 #[test]
 fn the_keyboard_reaches_every_setting() {

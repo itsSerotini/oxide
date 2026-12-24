@@ -2,7 +2,7 @@
 //! keyboard alone. The window draws it itself, from the list of settings
 //! ([`crate::settings::all`]); no web page can open it, and none is asked for any part of it.
 //!
-//! A change counts at once. One that gives up some safety is explained first, and waits for
+//! A change counts at once. One that `defs.rs` has a warning for is explained first, and waits for
 //! a second yes ([`Ask`]).
 
 mod parts;
@@ -267,7 +267,8 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, (tab, url): (TabId, &str), frame: Re
     let nav_w = 208.0;
     let (gap, margin) = (tk.space.s8, if wide { tk.space.s6 } else { tk.space.s4 });
     let room = frame.w - 2.0 * margin - if wide { nav_w + gap } else { 0.0 };
-    let w = room.min(720.0).floor();
+    // (Narrower than this it is cut off.)
+    let w = room.clamp(200.0, 720.0).floor();
     let left = (frame.x + margin + ((room - w) * 0.5).max(0.0)).round();
     let top = frame.y + tk.space.s8 - scroll;
 

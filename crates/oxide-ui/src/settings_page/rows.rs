@@ -472,7 +472,7 @@ impl Page<'_, '_> {
         let (h, head) = (tk.size.group_header, tk.space.s8);
         let area = self.under(head + tk.space.s2 + h * ROWS as f32);
         let b = tk.size.icon_button;
-        let filter = Rect::new(area.x, area.y, (area.w - 2.0 * b - 96.0).min(280.0), head);
+        let filter = Rect::new(area.x, area.y, (area.w - 2.0 * b - 96.0).clamp(24.0, 280.0), head);
         let query = self.st.font_query.clone();
         let out = text_field(self.ui, id(("set.fonts", key)), filter, &query, Options { hint: "Find a font", ..Options::default() });
         if let Some(t) = out.changed {
