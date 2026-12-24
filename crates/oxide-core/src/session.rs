@@ -93,6 +93,28 @@ impl Browser {
 
     /// Rebuilds a browser from a saved session. Tabs come back unloaded and load when
     /// first shown (the active one immediately). An empty session yields one new tab.
+    /// Forgets the tabs of all workspaces, and what was to be loaded for them. The pinned
+    /// ones stay, and load once they are shown.
+    pub fn forget_tabs(&mut self) {
+        for ws in &mut self.workspaces {
+            (ws.tabs, ws.groups, ws.active, ws.split) = Default::default();
+        }
+        self.pending.clear();
+        self.traversals.clear();
+        for t in self.essentials.iter_mut().filter(|t| matches!(t.load, LoadState::Loading { .. })) {
+            t.load = LoadState::Unloaded;
+        }
+    }
+
+    /// Every workspace shows something: an empty one gets a tab, which loads once it is shown.
+    pub fn show_something(&mut self, workspace: usize, url: &str) {
+        if self.workspaces.get(workspace).is_some_and(|w| w.tabs.is_empty()) {
+            let t = self.make_tab(url);
+            self.workspaces[workspace].active = Some(t.id);
+            self.workspaces[workspace].tabs.push(t);
+        }
+    }
+
     pub fn from_session(session: Session, history: Vec<HistoryEntry>, bookmarks: Vec<HistoryEntry>) -> Self {
         let mut b = Browser {
             essentials: Vec::new(),
@@ -141,13 +163,8 @@ impl Browser {
             b.workspaces.push(Workspace { name: "Personal".into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None });
         }
         b.active_workspace = session.active_workspace.min(b.workspaces.len() - 1);
-        // Every workspace shows something.
         for i in 0..b.workspaces.len() {
-            if b.workspaces[i].tabs.is_empty() {
-                let t = b.make_tab("oxide://newtab");
-                b.workspaces[i].active = Some(t.id);
-                b.workspaces[i].tabs.push(t);
-            }
+            b.show_something(i, "oxide://newtab");
         }
         if let Some(a) = b.workspace().active {
             b.activate(a);
@@ -204,6 +221,27 @@ mod tests {
         // Groups map back to the right tabs.
         let docs = &r.workspaces[0].groups[0];
         assert_eq!(r.workspaces[0].tabs.iter().filter(|t| t.group == Some(docs.id)).count(), 3);
+    }
+
+    /// What was open isn't asked of anyone if the user starts with something else.
+    #[test]
+    fn forgotten_tabs_are_not_loaded() {
+        let mut b = Browser::with_demo_session();
+        let id = b.open_tab("https://secret.test/");
+        b.activate(id);
+        let s = b.session();
+        let mut r = Browser::from_session(s.clone(), Vec::new(), Vec::new());
+        assert_eq!(r.pending.len(), 1);
+        r.forget_tabs();
+        assert!(r.take_load_requests().is_empty() && r.workspaces.iter().all(|w| w.tabs.is_empty() && w.active.is_none()));
+        // A pinned tab that was shown loads when it is shown again.
+        let mut r = Browser::from_session(s, Vec::new(), Vec::new());
+        let pinned = r.essentials[0].id;
+        r.activate(pinned);
+        r.forget_tabs();
+        assert!(r.take_load_requests().is_empty());
+        r.activate(pinned);
+        assert_eq!(r.take_load_requests().len(), 1);
     }
 
     #[test]

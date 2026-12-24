@@ -291,15 +291,18 @@ impl Shell {
             "pages" => self.settings.lines("start.pages").filter_map(oxide_core::as_address).collect(),
             _ => Vec::new(),
         };
-        for ws in &mut self.browser.workspaces {
-            (ws.tabs, ws.groups, ws.active, ws.split) = Default::default();
+        self.browser.forget_tabs();
+        let new_tab = self.new_tab_url();
+        let shown = self.browser.active_workspace;
+        for i in (0..self.browser.workspaces.len()).filter(|i| *i != shown) {
+            self.browser.show_something(i, &new_tab);
         }
         for url in &pages {
             self.browser.open_tab(url);
         }
         match self.browser.workspace().tabs.first().map(|t| t.id) {
             Some(first) => self.browser.activate(first),
-            None if !more => drop(self.browser.open_tab(&self.new_tab_url())),
+            None if !more => drop(self.browser.open_tab(&new_tab)),
             None => {}
         }
     }
