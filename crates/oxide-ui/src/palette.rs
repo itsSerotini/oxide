@@ -2,11 +2,13 @@
 
 use std::time::Instant;
 
-use oxide_core::{Browser, TabId, resolve_input};
+use oxide_core::{Browser, TabId};
 
 use crate::commands::Command;
 use crate::fuzzy;
 use crate::icons::Icon;
+use crate::settings::engines::{self, Typed};
+use crate::settings::{Settings, keys};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -21,6 +23,8 @@ pub enum PaletteAction {
     SwitchTab(TabId),
     Open(String),
     Run(Command),
+    /// Show this setting.
+    Setting(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +52,8 @@ pub struct Palette {
     /// First visible row.
     pub scroll: usize,
     dirty: bool,
+    /// The settings it was made with.
+    settings: u64,
 }
 
 impl Default for Palette {
@@ -62,6 +68,7 @@ impl Default for Palette {
             opened_at: Instant::now(),
             scroll: 0,
             dirty: true,
+            settings: 0,
         }
     }
 }
@@ -143,21 +150,25 @@ impl Palette {
     }
 
     /// Rebuilds the ranked result list if the query or the browser changed.
-    pub fn refresh(&mut self, browser: &Browser) {
-        if !self.dirty {
+    pub fn refresh(&mut self, browser: &Browser, settings: &Settings) {
+        if !std::mem::take(&mut self.dirty) && self.settings == settings.revision() {
             return;
         }
-        self.dirty = false;
+        self.settings = settings.revision();
         self.items.clear();
         let q = if self.selected_all { "" } else { self.query.trim() };
 
         if !q.is_empty() {
-            let url = resolve_input(q);
-            let is_search = url.starts_with("https://duckduckgo.com/?q=");
+            let typed = engines::typed(settings, q);
+            let url = typed.url();
+            let (is_search, title, detail) = match &typed {
+                Typed::Go(url) => (false, format!("Open {q}"), url.clone()),
+                Typed::Search { with, words } => (true, format!("Search for “{words}”"), with.name.clone()),
+            };
             self.items.push(Item {
                 icon: if is_search { Icon::Search } else { Icon::Globe },
-                title: if is_search { format!("Search for “{q}”") } else { format!("Open {q}") },
-                detail: if is_search { "DuckDuckGo".into() } else { url.clone() },
+                title,
+                detail,
                 detail_is_url: !is_search,
                 kind: if is_search { "Search" } else { "Go" },
                 action: PaletteAction::Open(url),
@@ -193,13 +204,30 @@ impl Palette {
                 if q.is_empty() { 30 } else { 12 },
             );
         }
+        for d in crate::settings::all().iter().filter(|d| !q.is_empty() && !d.key.starts_with("keys.")) {
+            push(
+                &mut self.items,
+                Item {
+                    icon: d.section.icon(),
+                    title: d.title.clone(),
+                    detail: format!("{} · {}", d.section.title(), d.group),
+                    detail_is_url: false,
+                    kind: "Setting",
+                    action: PaletteAction::Setting(&d.key),
+                    score: 0,
+                },
+                &d.title,
+                d.words,
+                0,
+            );
+        }
         let commands = Command::PALETTE.iter().copied().chain((0..browser.workspaces.len()).map(Command::SwitchWorkspace));
         for c in commands {
             let title = match c {
                 Command::SwitchWorkspace(i) => format!("Switch to {}", browser.workspaces[i].name),
-                _ => c.title().to_string(),
+                _ => c.title(),
             };
-            let detail = c.shortcut().to_string();
+            let detail = keys::shown(settings, c);
             let key = title.clone();
             push(
                 &mut self.items,
@@ -245,7 +273,7 @@ mod tests {
         let mut p = Palette::default();
         p.show(None, Target::NewTab, Instant::now());
         p.insert("toggle side");
-        p.refresh(&b);
+        p.refresh(&b, &Settings::default());
         // First row is always the raw "search for" entry; the command comes next.
         assert_eq!(p.items[0].kind, "Search");
         assert_eq!(p.items[1].action, PaletteAction::Run(Command::ToggleSidebar));

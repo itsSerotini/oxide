@@ -22,21 +22,35 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     let slow = tk.motion.slow;
 
     let zen_t = ui.animate(id("zen"), if shell.zen { 1.0 } else { 0.0 }, slow);
-    let open = shell.sidebar_open && !shell.zen;
+    let open = shell.sidebar_open() && !shell.zen;
     let sb_t = ui.animate(id("sidebar"), if open { 1.0 } else { 0.0 }, slow);
-    let sidebar_w = (shell.sidebar_width * sb_t).round();
-    let top_h = (tk.size.titlebar * (1.0 - zen_t)).round();
+    let at = match shell.settings.get("layout.tabs") {
+        "top" => TabsAt::Top,
+        "right" => TabsAt::Right,
+        _ => TabsAt::Left,
+    };
+    let side_w = if at == TabsAt::Top { 0.0 } else { (sidebar_width(shell) * sb_t).round() };
+    let strip_h = if at == TabsAt::Top { (tk.size.titlebar * sb_t).round() } else { 0.0 };
+    let bar_h = (tk.size.titlebar * (1.0 - zen_t)).round();
+    let top_h = strip_h + bar_h;
     let framed = sb_t * (1.0 - zen_t);
     let inset = (tk.size.viewport_inset * framed).round();
     let radius = tk.radius.md * framed;
 
     ui.set_layer(LAYER_BASE);
     shell.shield_button = Rect::default();
+    shell.tip = None;
 
     // Viewport frame(s), with DevTools docked underneath when open.
     // Pages record where they're drawn as they paint (select popups anchor to them).
     shell.drawn = std::mem::take(&mut shell.views);
-    let area = Rect::new(sidebar_w, top_h, w - sidebar_w - inset, h - top_h - inset);
+    // The frame has a margin on the sides where no sidebar is.
+    let (left, right) = match at {
+        TabsAt::Left => (side_w, inset),
+        TabsAt::Right => (inset, side_w),
+        TabsAt::Top => (inset, inset),
+    };
+    let area = Rect::new(left, top_h, w - left - right, h - top_h - inset);
     crate::devtools::begin_frame(shell);
     let dock_t = ui.animate(id("devtools"), if shell.devtools.open { 1.0 } else { 0.0 }, tk.motion.base);
     let (page_area, dock) = crate::devtools::split(&shell.devtools, area, dock_t, tk.space.s1);
@@ -45,22 +59,107 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     }
     viewport(ui, shell, page_area, radius, framed, actions);
 
-    if top_h > 0.5 {
-        top_bar(ui, shell, Rect::new(sidebar_w, top_h - tk.size.titlebar, w - sidebar_w, tk.size.titlebar), sb_t, actions);
+    if bar_h > 0.5 {
+        let x = if at == TabsAt::Left { side_w } else { 0.0 };
+        let bar = Rect::new(x, top_h - tk.size.titlebar, w - x, tk.size.titlebar);
+        top_bar(ui, shell, bar, at, sb_t, actions);
     }
-    if sidebar_w > 0.5 {
-        sidebar(ui, shell, Rect::new(0.0, 0.0, sidebar_w, h), actions);
+    if strip_h > 0.5 {
+        tab_strip(ui, shell, Rect::new(0.0, strip_h - tk.size.titlebar, w, tk.size.titlebar), actions);
+    }
+    match at {
+        TabsAt::Left if side_w > 0.5 => sidebar(ui, shell, Rect::new(0.0, 0.0, side_w, h), at, actions),
+        TabsAt::Right if side_w > 0.5 => sidebar(ui, shell, Rect::new(w - side_w, top_h, side_w, h - top_h), at, actions),
+        _ => {}
+    }
+    if top_h > 0.5 {
+        caption_buttons(ui, shell, Rect::new(0.0, top_h.min(tk.size.titlebar) - tk.size.titlebar, w, tk.size.titlebar), actions);
     }
 
     ui.set_layer(LAYER_OVERLAY);
+    shell.over.clear();
+    crate::popups::draw(ui, shell, page_area, actions);
+    zoom_note(ui, shell, page_area);
+    // (Text is over all else of its layer: what covers it needs one of its own.)
+    ui.set_layer(LAYER_OVERLAY + 1);
     crate::downloads::draw(ui, shell, w, h, actions);
-    crate::shield::draw(ui, shell, w, actions);
+    crate::shield::draw(ui, shell, w, h, actions);
     crate::updates::draw(ui, shell, w, h, actions);
     crate::select_popup::draw(ui, shell, w, h, actions);
     crate::page_menu::draw(ui, shell, w, h, actions);
+    ui.set_layer(LAYER_OVERLAY + 2);
     palette(ui, shell, w, h, actions);
     crate::clear_data::draw(ui, shell, w, h, actions);
+    tip(ui, shell, w, h);
     ui.set_layer(LAYER_BASE);
+}
+
+/// Where the list of tabs is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabsAt {
+    Left,
+    Right,
+    Top,
+}
+
+fn sidebar_width(shell: &Shell) -> f32 {
+    shell.settings.number("layout.side-width")
+}
+
+/// How wide the window's own buttons are.
+fn captions_width(shell: &Shell, tk: &crate::tokens::DesignTokens) -> f32 {
+    if shell.native_traffic_lights { 0.0 } else { 3.0 * tk.size.caption_button }
+}
+
+/// What the button under the pointer is for, once it stays there.
+fn tip(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32) {
+    const WAIT: f32 = 0.6;
+    let Some((title, command, at)) = shell.tip.take().filter(|_| !ui.input.down && !shell.palette.open) else {
+        shell.tip_since = None;
+        return;
+    };
+    if shell.tip_since.as_ref().is_none_or(|(t, _)| *t != title) {
+        shell.tip_since = Some((title.clone(), ui.now));
+    }
+    let since = shell.tip_since.as_ref().map_or(0.0, |(_, t)| ui.now.saturating_duration_since(*t).as_secs_f32());
+    if since < WAIT {
+        ui.animate_at(Some(ui.clock + f64::from(WAIT - since) + 0.01));
+        return;
+    }
+    let tk = ui.theme.tokens;
+    let p = *ui.theme.p();
+    let keys = command.map(|c| crate::settings::keys::shown(&shell.settings, c)).unwrap_or_default();
+    let (style, badge) = (tk.type_.meta, tk.type_.badge);
+    let tw = ui.measure(&style, &title).width.ceil();
+    let kw = if keys.is_empty() { 0.0 } else { ui.measure(&badge, &keys).width.ceil() + tk.space.s2 };
+    let (tip_w, tip_h) = (tw + kw + 2.0 * tk.space.s2, style.line_height + tk.space.s2);
+    let x = (at.center().x - tip_w * 0.5).clamp(tk.space.s1, (w - tip_w - tk.space.s1).max(tk.space.s1)).round();
+    let y = if at.bottom() + tk.space.s1 + tip_h < h { at.bottom() + tk.space.s1 } else { at.y - tk.space.s1 - tip_h };
+    let r = Rect::new(x, y, tip_w, tip_h);
+    ui.quad(Quad::shadow(r.translate(0.0, 2.0), tk.radius.sm, 8.0, p.shadow));
+    ui.panel(r, p.bg_elevated, tk.radius.sm, p.border_strong);
+    let inner = r.inset_xy(tk.space.s2, 0.0);
+    ui.label(&style, &title, inner, p.text_primary, Align::Start, None);
+    ui.label(&badge, &keys, inner, p.text_tertiary, Align::End, None);
+}
+
+/// Says how large a page is shown, after the user changed that.
+fn zoom_note(ui: &mut Ui, shell: &mut Shell, area: Rect) {
+    const SHOWN: f32 = 1.5;
+    let Some(since) = shell.zoomed else { return };
+    let gone = ui.now.saturating_duration_since(since).as_secs_f32();
+    let Some(tab) = shell.browser.active_tab().map(|t| t.id).filter(|_| gone < SHOWN) else {
+        shell.zoomed = None;
+        return;
+    };
+    ui.animate_at(Some(ui.clock + f64::from(SHOWN - gone) + 0.01));
+    let tk = ui.theme.tokens;
+    let p = *ui.theme.p();
+    let text = format!("{:.0} %", shell.zoom_of(tab) * 100.0);
+    let r = Rect::new(area.right() - tk.space.s4 - 64.0, area.y + tk.space.s4, 64.0, tk.space.s8);
+    ui.quad(Quad::shadow(r.translate(0.0, 2.0), tk.radius.md, 8.0, p.shadow));
+    ui.panel(r, p.bg_elevated, tk.radius.md, p.border_strong);
+    ui.label(&tk.type_.title, &text, r, p.text_primary, Align::Center, None);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -75,6 +174,8 @@ fn favicon(ui: &mut Ui, url: &str, r: Rect, bg: Color, opacity: f32) {
     }
     let internal = match url {
         "oxide://tokens" => Some(Icon::Layers),
+        "oxide://blank" => Some(Icon::Globe),
+        u if u.starts_with("oxide://settings") => Some(Icon::Settings),
         u if u.starts_with("oxide://") => Some(Icon::Shield),
         _ => None,
     };
@@ -97,52 +198,56 @@ fn favicon(ui: &mut Ui, url: &str, r: Rect, bg: Color, opacity: f32) {
 // ---------------------------------------------------------------------------------------
 // Sidebar
 
-fn sidebar(ui: &mut Ui, shell: &mut Shell, clip: Rect, actions: &mut Vec<Action>) {
+fn sidebar(ui: &mut Ui, shell: &mut Shell, clip: Rect, at: TabsAt, actions: &mut Vec<Action>) {
     let tk = ui.theme.tokens;
     let p = *ui.theme.p();
-    let full = shell.sidebar_width;
+    let full = sidebar_width(shell);
     let pad = tk.space.s2;
     // Slide rather than squash while collapsing.
-    let r = Rect::new(clip.w - full, 0.0, full, clip.h);
+    let r = Rect::new(if at == TabsAt::Left { clip.right() - full } else { clip.x }, clip.y, full, clip.h);
     let prev_clip = ui.push_clip(clip);
     let bg = p.bg_sidebar;
-
-    // Row 1: window drag strip with navigation controls.
-    let row = Rect::new(r.x + pad, 0.0, full - 2.0 * pad, tk.size.titlebar);
-    ui.drag_region(Rect::new(r.x, 0.0, full, tk.size.titlebar));
     let b = tk.size.icon_button;
-    let by = row.y + ((row.h - b) * 0.5).round();
-    let mut x = row.x + if shell.native_traffic_lights { 76.0 } else { 0.0 };
-    if ui.icon_button(id("sb.toggle"), Icon::PanelLeft, Rect::new(x, by, b, b), bg, true).clicked {
-        actions.push(Action::Run(Command::ToggleSidebar));
-    }
-    x = row.right();
-    let tab = shell.browser.active_tab();
-    let (can_back, can_fwd) = tab.map_or((false, false), |t| (t.can_go_back(), t.can_go_forward()));
-    for (key, icon, cmd, enabled) in [
-        ("sb.reload", Icon::RotateCw, Command::Reload, tab.is_some()),
-        ("sb.fwd", Icon::ArrowRight, Command::Forward, can_fwd),
-        ("sb.back", Icon::ArrowLeft, Command::Back, can_back),
-    ] {
-        x -= b;
-        if ui.icon_button(id(key), icon, Rect::new(x, by, b, b), bg, enabled).clicked {
-            actions.push(Action::Run(cmd));
-        }
-        x -= tk.space.s1;
-    }
+    let mut y = r.y;
 
-    // Omnibox field.
-    let mut y = tk.size.titlebar;
-    let field = Rect::new(r.x + pad, y, full - 2.0 * pad, tk.size.omnibox);
-    omnibox_field(ui, shell, field, actions);
-    y += tk.size.omnibox + tk.space.s3;
+    if shell.settings.get("layout.address") == "side" {
+        // Row 1: window drag strip with the buttons beside the address.
+        let row = Rect::new(r.x + pad, y, full - 2.0 * pad, tk.size.titlebar);
+        ui.drag_region(Rect::new(r.x, y, full, tk.size.titlebar));
+        let by = row.y + ((row.h - b) * 0.5).round();
+        let mut x = row.x + if shell.native_traffic_lights && at == TabsAt::Left { 76.0 } else { 0.0 };
+        let mut buttons = crate::layout::at(&shell.settings, "layout.nav");
+        if buttons.first() == Some(&"sidebar") {
+            crate::layout::draw(ui, shell, "layout.nav", buttons.remove(0), Rect::new(x, by, b, b), bg, actions);
+            x += b + tk.space.s1;
+        }
+        let step = b + tk.space.s1;
+        buttons.truncate(((row.right() - x + tk.space.s1) / step).max(0.0) as usize);
+        x = row.right() + tk.space.s1 - buttons.len() as f32 * step;
+        for name in buttons {
+            crate::layout::draw(ui, shell, "layout.nav", name, Rect::new(x, by, b, b), bg, actions);
+            x += step;
+        }
+        y += tk.size.titlebar;
+
+        // Omnibox field.
+        let field = Rect::new(r.x + pad, y, full - 2.0 * pad, tk.size.omnibox);
+        omnibox_field(ui, shell, field, actions);
+        y += tk.size.omnibox + tk.space.s3;
+    } else if shell.native_traffic_lights && at == TabsAt::Left {
+        ui.drag_region(Rect::new(r.x, y, full, tk.size.titlebar));
+        y += tk.size.titlebar;
+    } else {
+        y += pad;
+    }
 
     // Essentials.
     let gap = tk.space.s2;
     let cols = shell.browser.essentials.len().max(1) as f32;
     let tile_w = ((full - 2.0 * pad - gap * (cols - 1.0)) / cols).floor();
     let active = shell.browser.workspace().active;
-    for (i, t) in shell.browser.essentials.iter().enumerate() {
+    let pinned = shell.settings.bool("layout.pinned") && !shell.browser.essentials.is_empty();
+    for (i, t) in shell.browser.essentials.iter().enumerate().filter(|_| pinned) {
         let tr = Rect::new(r.x + pad + i as f32 * (tile_w + gap), y, tile_w, tk.size.essential);
         let resp = ui.interact(id(("ess", t.id)), tr, true);
         let is_active = active == Some(t.id);
@@ -166,7 +271,9 @@ fn sidebar(ui: &mut Ui, shell: &mut Shell, clip: Rect, actions: &mut Vec<Action>
             actions.push(Action::Activate(t.id));
         }
     }
-    y += tk.size.essential + tk.space.s4;
+    if pinned {
+        y += tk.size.essential + tk.space.s4;
+    }
 
     // Workspace header.
     let header = Rect::new(r.x + pad, y, full - 2.0 * pad, tk.size.group_header);
@@ -176,7 +283,7 @@ fn sidebar(ui: &mut Ui, shell: &mut Shell, clip: Rect, actions: &mut Vec<Action>
     ui.label(&label, &name, label_r, p.text_tertiary, Align::Start, Some(bg));
     let plus = Rect::new(header.right() - b, header.y, b, header.h);
     if ui.icon_button(id("sb.newtab"), Icon::Plus, plus, bg, true).clicked {
-        actions.push(Action::OpenPalette(None, Target::NewTab));
+        actions.push(Action::Run(Command::NewTab));
     }
     y += tk.size.group_header + tk.space.s1;
 
@@ -197,9 +304,59 @@ fn sidebar(ui: &mut Ui, shell: &mut Shell, clip: Rect, actions: &mut Vec<Action>
     let foot = Rect::new(r.x + pad, r.bottom() - footer_h, full - 2.0 * pad, footer_h);
     ui.hairline_h(r.x + pad, foot.y, full - 2.0 * pad, p.border);
     let fy = foot.y + ((foot.h - b) * 0.5).round();
-    let n_ws = shell.browser.workspaces.len();
-    for i in 0..n_ws {
-        let br = Rect::new(foot.x + i as f32 * (b + tk.space.s1), fy, b, b);
+    let ws_end = workspace_dots(ui, shell, foot.x, fy, bg, actions);
+    let step = b + tk.space.s1;
+    let mut buttons = crate::layout::at(&shell.settings, "layout.foot");
+    buttons.truncate(((foot.right() - ws_end + tk.space.s1) / step).max(0.0) as usize);
+    let x = foot.right() + tk.space.s1 - buttons.len() as f32 * step;
+    for (i, name) in buttons.into_iter().enumerate() {
+        crate::layout::draw(ui, shell, "layout.foot", name, Rect::new(x + i as f32 * step, fy, b, b), bg, actions);
+    }
+    // Frame-time badge: CPU cost of the last frame, plus FPS while animating.
+    let shown = shell.settings.bool("layout.frame-time");
+    let mut badge = if shown { format!("{:.1} ms", shell.perf.build_ms + shell.perf.encode_ms) } else { String::new() };
+    let badge_r = Rect::new(ws_end + tk.space.s1, foot.y, x - ws_end - tk.space.s2, foot.h);
+    let bstyle = tk.type_.badge;
+    if let Some(fps) = shell.perf.fps(ui.now).filter(|_| shown) {
+        let more = format!("{badge} · {fps} fps");
+        if ui.measure(&bstyle, &more).width <= badge_r.w {
+            badge = more;
+        }
+    }
+    ui.label(&bstyle, &badge, badge_r, p.text_tertiary, Align::End, Some(bg));
+
+    // Resize grip on the edge beside the page.
+    let edge = if at == TabsAt::Left { clip.right() - tk.size.resize_grip } else { clip.x - tk.size.resize_grip };
+    let grip = Rect::new(edge, clip.y + tk.size.titlebar, tk.size.resize_grip * 2.0, clip.h - tk.size.titlebar);
+    let resp = ui.interact(id("sb.grip"), grip, false);
+    if resp.hovered || shell.sidebar_drag.is_some() {
+        ui.cursor = CursorKind::ResizeEw;
+    }
+    if let Some(m) = ui.input.mouse {
+        if resp.press_started {
+            shell.sidebar_drag = Some((m.x, full));
+        }
+        if let Some((start_x, start_w)) = shell.sidebar_drag {
+            if ui.input.down {
+                let by = if at == TabsAt::Left { m.x - start_x } else { start_x - m.x };
+                actions.push(Action::SidebarWidth(start_w + by));
+            } else {
+                shell.sidebar_drag = None;
+            }
+        }
+    }
+
+    ui.restore_clip(prev_clip);
+}
+
+/// The dots that switch workspaces. Returns where they end.
+fn workspace_dots(ui: &mut Ui, shell: &Shell, x: f32, y: f32, bg: Color, actions: &mut Vec<Action>) -> f32 {
+    let tk = ui.theme.tokens;
+    let p = *ui.theme.p();
+    let b = tk.size.icon_button;
+    let n = if shell.settings.bool("layout.workspaces") { shell.browser.workspaces.len() } else { 0 };
+    for i in 0..n {
+        let br = Rect::new(x + i as f32 * (b + tk.space.s1), y, b, b);
         let resp = ui.interact(id(("ws", i)), br, true);
         let fill = ui.theme.interactive_fill(bg, 1.0, resp.press_t);
         ui.fill(br, bg.with_alpha(0.0).mix(fill, resp.hover_t), tk.radius.sm);
@@ -219,54 +376,125 @@ fn sidebar(ui: &mut Ui, shell: &mut Shell, clip: Rect, actions: &mut Vec<Action>
             actions.push(Action::Run(Command::SwitchWorkspace(i)));
         }
     }
-    let mut x = foot.right() - b;
-    let theme_icon = if ui.theme.mode == crate::tokens::ThemeMode::Dark { Icon::Sun } else { Icon::Moon };
-    if ui.icon_button(id("sb.theme"), theme_icon, Rect::new(x, fy, b, b), bg, true).clicked {
-        actions.push(Action::Run(Command::ToggleTheme));
-    }
-    x -= b + tk.space.s1;
-    if ui.icon_button(id("sb.palette"), Icon::Command, Rect::new(x, fy, b, b), bg, true).clicked {
-        actions.push(Action::OpenPalette(None, Target::NewTab));
-    }
-    x -= b + tk.space.s1;
-    if crate::downloads::button(ui, &shell.downloads, Rect::new(x, fy, b, b), bg) {
-        actions.push(Action::Run(Command::Downloads));
-    }
-    // Frame-time badge: CPU cost of the last frame, plus FPS while animating.
-    let mut badge = String::with_capacity(24);
-    use std::fmt::Write as _;
-    let _ = write!(badge, "{:.1} ms", shell.perf.build_ms + shell.perf.encode_ms);
-    let ws_end = foot.x + n_ws as f32 * (b + tk.space.s1);
-    let badge_r = Rect::new(ws_end + tk.space.s1, foot.y, x - ws_end - tk.space.s2, foot.h);
-    let bstyle = tk.type_.badge;
-    if let Some(fps) = shell.perf.fps(ui.now) {
-        let more = format!("{badge} · {fps} fps");
-        if ui.measure(&bstyle, &more).width <= badge_r.w {
-            badge = more;
-        }
-    }
-    ui.label(&bstyle, &badge, badge_r, p.text_tertiary, Align::End, Some(bg));
+    x + n as f32 * (b + tk.space.s1)
+}
 
-    // Resize grip on the sidebar's right edge.
-    let grip = Rect::new(clip.right() - tk.size.resize_grip, tk.size.titlebar, tk.size.resize_grip * 2.0, clip.h - tk.size.titlebar);
-    let resp = ui.interact(id("sb.grip"), grip, false);
-    if resp.hovered || shell.sidebar_drag.is_some() {
-        ui.cursor = CursorKind::ResizeEw;
+/// The tabs along the top of the window.
+fn tab_strip(ui: &mut Ui, shell: &mut Shell, r: Rect, actions: &mut Vec<Action>) {
+    enum Part {
+        Pinned(Tab),
+        Group(GroupId, String, bool),
+        Tab(Tab),
     }
-    if let Some(m) = ui.input.mouse {
-        if resp.press_started {
-            shell.sidebar_drag = Some((m.x, shell.sidebar_width));
+    let tk = ui.theme.tokens;
+    let p = *ui.theme.p();
+    let bg = p.bg_sidebar;
+    ui.drag_region(r);
+    let (b, gap) = (tk.size.icon_button, tk.space.s1);
+    let by = r.y + ((r.h - b) * 0.5).round();
+    let mut x = r.x + tk.space.s2 + if shell.native_traffic_lights { 76.0 } else { 0.0 };
+    if shell.browser.workspaces.len() > 1 {
+        x = workspace_dots(ui, shell, x, by, bg, actions) + gap;
+    }
+    // Room to drag the window by stays free.
+    let end = r.right() - captions_width(shell, &tk) - tk.space.s8;
+
+    let ws = shell.browser.workspace();
+    let active = ws.active;
+    let mut parts: Vec<Part> = Vec::new();
+    if shell.settings.bool("layout.pinned") {
+        parts.extend(shell.browser.essentials.iter().cloned().map(Part::Pinned));
+    }
+    let mut seen: Vec<GroupId> = Vec::new();
+    for t in &ws.tabs {
+        match t.group.and_then(|g| ws.groups.iter().find(|x| x.id == g)) {
+            None => parts.push(Part::Tab(t.clone())),
+            Some(g) if !seen.contains(&g.id) => {
+                seen.push(g.id);
+                parts.push(Part::Group(g.id, g.name.clone(), g.collapsed));
+                if !g.collapsed {
+                    parts.extend(ws.tabs.iter().filter(|x| x.group == Some(g.id)).cloned().map(Part::Tab));
+                }
+            }
+            Some(_) => {}
         }
-        if let Some((start_x, start_w)) = shell.sidebar_drag {
-            if ui.input.down {
-                actions.push(Action::SidebarWidth(start_w + m.x - start_x));
-            } else {
-                shell.sidebar_drag = None;
+    }
+    let meta = tk.type_.meta;
+    let mut widths: Vec<f32> = Vec::new();
+    for part in &parts {
+        widths.push(match part {
+            Part::Pinned(_) => tk.size.tab,
+            Part::Group(_, name, _) => (ui.measure(&meta, name).width + tk.icon.size + tk.space.s4).ceil(),
+            Part::Tab(_) => 0.0,
+        });
+    }
+    let tabs = parts.iter().filter(|q| matches!(q, Part::Tab(_))).count().max(1) as f32;
+    let fixed: f32 = widths.iter().sum::<f32>() + parts.len() as f32 * gap;
+    let room = (end - x - b - gap).max(0.0);
+    let tab_w = ((room - fixed) / tabs).clamp(88.0, 220.0).floor();
+    widths.iter_mut().filter(|w| **w == 0.0).for_each(|w| *w = tab_w);
+    let total: f32 = widths.iter().sum::<f32>() + parts.len() as f32 * gap;
+
+    // More than fit are scrolled, by the wheel and so that the active one is in sight.
+    let list = Rect::new(x, r.y, room.min(total), r.h);
+    let max_scroll = (total - gap - list.w).max(0.0);
+    if ui.input.mouse.is_some_and(|m| list.contains(m)) {
+        shell.list_scroll += ui.input.scroll + ui.input.scroll_x;
+    }
+    if shell.strip_active != active {
+        shell.strip_active = active;
+        let mut at = 0.0;
+        for (part, w) in parts.iter().zip(&widths) {
+            if matches!(part, Part::Pinned(t) | Part::Tab(t) if Some(t.id) == active) {
+                shell.list_scroll = shell.list_scroll.min(at).max(at + w - list.w);
+            }
+            at += w + gap;
+        }
+    }
+    shell.list_scroll = shell.list_scroll.clamp(0.0, max_scroll);
+    let scroll = ui.animate(id("strip.scroll"), shell.list_scroll, tk.motion.scroll).round();
+    let prev = ui.push_clip(list);
+    let ty = r.y + ((r.h - tk.size.tab) * 0.5).round();
+    let mut at = x - scroll;
+    for (part, w) in parts.iter().zip(&widths) {
+        let tr = Rect::new(at, ty, *w, tk.size.tab);
+        at += w + gap;
+        if tr.right() < list.x || tr.x > list.right() {
+            continue;
+        }
+        match part {
+            Part::Group(g, name, collapsed) => group_row(ui, *g, name, *collapsed, None, tr, actions),
+            Part::Tab(t) => tab_row(ui, shell, t, 0, false, tr, actions),
+            Part::Pinned(t) => {
+                let resp = ui.interact(id(("ess", t.id)), tr, true);
+                let is_active = active == Some(t.id);
+                let fill = if is_active { p.bg_elevated } else { bg.mix(ui.theme.interactive_fill(bg, 1.0, resp.press_t), resp.hover_t) };
+                if is_active {
+                    ui.panel(tr, fill, tk.radius.md, p.border);
+                } else {
+                    ui.fill(tr, fill, tk.radius.md);
+                }
+                let c = tr.center();
+                let half = tk.icon.size * 0.5;
+                favicon(ui, t.url(), Rect::new(c.x - half, c.y - half, tk.icon.size, tk.icon.size), fill, 1.0);
+                if resp.focused {
+                    ui.focus_ring(tr, tk.radius.md);
+                }
+                if resp.press_started || (resp.clicked && resp.focused) {
+                    actions.push(Action::Activate(t.id));
+                }
             }
         }
     }
-
-    ui.restore_clip(prev_clip);
+    ui.restore_clip(prev);
+    let plus = Rect::new(list.right() + gap, by, b, b);
+    let resp = ui.icon_button(id("strip.newtab"), Icon::Plus, plus, bg, true);
+    if resp.hovered || resp.focused {
+        shell.tip = Some(("New tab".into(), Some(Command::NewTab), plus));
+    }
+    if resp.clicked {
+        actions.push(Action::Run(Command::NewTab));
+    }
 }
 
 fn omnibox_field(ui: &mut Ui, shell: &Shell, field: Rect, actions: &mut Vec<Action>) {
@@ -358,7 +586,7 @@ fn tab_list(ui: &mut Ui, shell: &Shell, list: Rect, actions: &mut Vec<Action>) -
         // Skip work for rows that are scrolled out of view, but keep their height.
         if rr.bottom() >= list.y && rr.y <= list.bottom() {
             match *row {
-                Row::Group { id: g, name, collapsed, count } => group_row(ui, g, name, collapsed, count, rr, actions),
+                Row::Group { id: g, name, collapsed, count } => group_row(ui, g, name, collapsed, Some(count), rr, actions),
                 Row::Tab { tab, depth, last_in_group } => tab_row(ui, shell, tab, depth, last_in_group, rr, actions),
                 Row::NewTab => new_tab_row(ui, rr, actions),
             }
@@ -384,7 +612,7 @@ mod smallset {
     }
 }
 
-fn group_row(ui: &mut Ui, g: GroupId, name: &str, collapsed: bool, count: usize, r: Rect, actions: &mut Vec<Action>) {
+fn group_row(ui: &mut Ui, g: GroupId, name: &str, collapsed: bool, count: Option<usize>, r: Rect, actions: &mut Vec<Action>) {
     let tk = ui.theme.tokens;
     let p = *ui.theme.p();
     let resp = ui.interact(id(("group", g.0)), r, true);
@@ -396,11 +624,12 @@ fn group_row(ui: &mut Ui, g: GroupId, name: &str, collapsed: bool, count: usize,
     let ir = Rect::new(r.x + tk.space.s1, r.y, tk.icon.size, r.h);
     ui.icon(chev, ir.inset_xy(2.0, 0.0), p.text_primary, tk.icon.rest_opacity * 0.8, under);
     let mut count_buf = [0u8; 8];
-    let count_s = fmt_usize(count, &mut count_buf);
+    let count_s = count.map_or("", |n| fmt_usize(n, &mut count_buf));
     let style = tk.type_.badge;
-    let cr = Rect::new(r.right() - tk.space.s8, r.y, tk.space.s8 - tk.space.s2, r.h);
+    let count_w = if count.is_some() { tk.space.s8 } else { tk.space.s2 };
+    let cr = Rect::new(r.right() - count_w, r.y, count_w - tk.space.s2, r.h);
     ui.label(&style, count_s, cr, p.text_tertiary, Align::End, None);
-    let tr = Rect::new(ir.right() + tk.space.s2, r.y, cr.x - ir.right() - tk.space.s3, r.h);
+    let tr = Rect::new(ir.right() + tk.space.s2, r.y, cr.x - ir.right() - if count.is_some() { tk.space.s3 } else { tk.space.s1 }, r.h);
     let title = tk.type_.meta;
     ui.label(&title, name, tr, p.text_secondary, Align::Start, Some(under));
     if resp.focused {
@@ -516,113 +745,94 @@ fn new_tab_row(ui: &mut Ui, r: Rect, actions: &mut Vec<Action>) {
         ui.focus_ring(r, tk.radius.md);
     }
     if resp.clicked {
-        actions.push(Action::OpenPalette(None, Target::NewTab));
+        actions.push(Action::Run(Command::NewTab));
     }
 }
 
 // ---------------------------------------------------------------------------------------
 // Compact top bar
 
-fn top_bar(ui: &mut Ui, shell: &mut Shell, r: Rect, sb_t: f32, actions: &mut Vec<Action>) {
+/// Minimize, maximize and close, at the right of `r` (Windows and Linux).
+fn caption_buttons(ui: &mut Ui, shell: &Shell, r: Rect, actions: &mut Vec<Action>) {
+    if shell.native_traffic_lights {
+        return;
+    }
+    let tk = ui.theme.tokens;
+    let p = *ui.theme.p();
+    let bg = p.bg_sidebar;
+    let mut right = r.right();
+    let cw = tk.size.caption_button;
+    let max_icon = if shell.maximized { Icon::WinRestore } else { Icon::WinMaximize };
+    for (key, icon, action, danger) in [
+        ("cap.close", Icon::WinClose, WindowAction::Close, true),
+        ("cap.max", max_icon, WindowAction::ToggleMaximize, false),
+        ("cap.min", Icon::WinMinimize, WindowAction::Minimize, false),
+    ] {
+        right -= cw;
+        let cr = Rect::new(right, r.y, cw, r.h);
+        let resp = ui.interact(id(key), cr, false);
+        let (hover_bg, fg_hover) = if danger {
+            (p.danger.shade(-0.1 * resp.press_t), p.on_danger)
+        } else {
+            (ui.theme.interactive_fill(bg, 1.5, resp.press_t), p.text_primary)
+        };
+        let fill = bg.mix(hover_bg, resp.hover_t);
+        ui.fill(cr, hover_bg.with_alpha(resp.hover_t), 0.0);
+        let fg = p.text_primary.mix(fg_hover, resp.hover_t);
+        ui.icon(icon, cr, fg, 0.9, fill);
+        if resp.clicked {
+            actions.push(Action::Window(action));
+        }
+    }
+}
+
+fn top_bar(ui: &mut Ui, shell: &mut Shell, r: Rect, at: TabsAt, sb_t: f32, actions: &mut Vec<Action>) {
     let tk = ui.theme.tokens;
     let p = *ui.theme.p();
     let bg = p.bg_sidebar;
     ui.drag_region(r);
     let b = tk.size.icon_button;
+    let step = b + tk.space.s1;
     let by = r.y + ((r.h - b) * 0.5).round();
+    let strip = at == TabsAt::Top && sb_t >= 0.5;
+    // The address is here where no sidebar has it.
+    let address = at == TabsAt::Top || sb_t < 0.5 || shell.settings.get("layout.address") == "top";
+    let nav = if address { crate::layout::at(&shell.settings, "layout.nav") } else { Vec::new() };
 
-    // Right: caption buttons (Windows/Linux), then page actions.
-    let mut right = r.right();
-    if !shell.native_traffic_lights {
-        let cw = tk.size.caption_button;
-        let max_icon = if shell.maximized { Icon::WinRestore } else { Icon::WinMaximize };
-        for (key, icon, action, danger) in [
-            ("cap.close", Icon::WinClose, WindowAction::Close, true),
-            ("cap.max", max_icon, WindowAction::ToggleMaximize, false),
-            ("cap.min", Icon::WinMinimize, WindowAction::Minimize, false),
-        ] {
-            right -= cw;
-            let cr = Rect::new(right, r.y, cw, r.h);
-            let resp = ui.interact(id(key), cr, false);
-            let (hover_bg, fg_hover) = if danger {
-                (p.danger.shade(-0.1 * resp.press_t), p.on_danger)
-            } else {
-                (ui.theme.interactive_fill(bg, 1.5, resp.press_t), p.text_primary)
-            };
-            let fill = bg.mix(hover_bg, resp.hover_t);
-            ui.fill(cr, hover_bg.with_alpha(resp.hover_t), 0.0);
-            let fg = p.text_primary.mix(fg_hover, resp.hover_t);
-            ui.icon(icon, cr, fg, 0.9, fill);
-            if resp.clicked {
-                actions.push(Action::Window(action));
+    let mut x = r.x + tk.space.s2 + if shell.native_traffic_lights && !strip && (at != TabsAt::Left || sb_t < 0.5) { 76.0 } else { 0.0 };
+    let end = r.right() - tk.space.s2 - if strip { 0.0 } else { captions_width(shell, &tk) };
+
+    // Right: the buttons the user wants here; with the tabs above, those of the foot too.
+    let mut buttons = crate::layout::at(&shell.settings, "layout.top");
+    if at == TabsAt::Top {
+        for name in crate::layout::at(&shell.settings, "layout.foot") {
+            if !buttons.contains(&name) && !nav.contains(&name) {
+                buttons.push(name);
             }
         }
-        right -= tk.space.s2;
-    } else {
-        right -= tk.space.s2;
     }
+    // Where there is little room the address goes first; what has none is in the palette.
+    let least = if address { 140.0 + nav.len() as f32 * step } else { 0.0 };
+    buttons.truncate(((end - x - least) / step).max(0.0) as usize);
+    let mut right = end + tk.space.s1 - buttons.len() as f32 * step;
+    let first = right;
+    for name in buttons {
+        crate::layout::draw(ui, shell, "layout.top", name, Rect::new(right, by, b, b), bg, actions);
+        right += step;
+    }
+    let right = first;
 
-    let has_tab = shell.browser.active_tab().is_some();
-    let split_on = shell.browser.workspace().split.is_some();
-    let bookmarked = shell.is_bookmarked();
-    let (shield, shield_on) = (shell.shield.filters.is_some(), crate::shield::is_on(shell));
-    for (key, icon, action, on) in [
-        ("top.more", Icon::More, Action::OpenPalette(None, Target::NewTab), false),
-        ("top.split", Icon::Columns, Action::Run(Command::ToggleSplit), split_on),
-        ("top.star", Icon::Star, Action::ToggleBookmark, bookmarked),
-    ] {
-        right -= b;
-        let br = Rect::new(right, by, b, b);
-        if on {
-            ui.fill(br, p.bg_surface, tk.radius.sm);
+    // Left: page identity, or the address with its buttons.
+    if address {
+        for name in nav {
+            crate::layout::draw(ui, shell, "layout.nav", name, Rect::new(x, by, b, b), bg, actions);
+            x += step;
         }
-        if ui.icon_button(id(key), icon, br, if on { p.bg_surface } else { bg }, has_tab || key == "top.more").clicked {
-            actions.push(action);
-        }
-        right -= tk.space.s1;
-    }
-    if shield {
-        right -= b;
-        let br = Rect::new(right, by, b, b);
-        shell.shield_button = br;
-        if ui.icon_button(id("top.shield"), Icon::Shield, br, bg, true).clicked {
-            actions.push(Action::Run(Command::AdBlocker));
-        }
-        // Struck through where it is off.
-        if !shield_on {
-            let c = br.center();
-            for i in 0..16 {
-                let d = i as f32 - 7.5;
-                ui.fill(Rect::new(c.x + d - 0.75, c.y + d - 0.75, 1.5, 1.5), p.text_primary, 0.5);
-            }
-        }
-        right -= tk.space.s1;
-    }
-
-    // Left: page identity, or full navigation when the sidebar is collapsed.
-    let mut x = r.x + tk.space.s2;
-    if sb_t < 0.5 {
-        if shell.native_traffic_lights {
-            x += 76.0;
-        }
-        let tab = shell.browser.active_tab();
-        let (can_back, can_fwd) = tab.map_or((false, false), |t| (t.can_go_back(), t.can_go_forward()));
-        for (key, icon, action, enabled) in [
-            ("top.toggle", Icon::PanelLeft, Command::ToggleSidebar, true),
-            ("top.back", Icon::ArrowLeft, Command::Back, can_back),
-            ("top.fwd", Icon::ArrowRight, Command::Forward, can_fwd),
-            ("top.reload", Icon::RotateCw, Command::Reload, tab.is_some()),
-        ] {
-            if ui.icon_button(id(key), icon, Rect::new(x, by, b, b), bg, enabled).clicked {
-                actions.push(Action::Run(action));
-            }
-            x += b + tk.space.s1;
-        }
-        x += tk.space.s2;
-        let fw = (right - x - tk.space.s4).clamp(0.0, 480.0);
-        let field = Rect::new(x, r.y + ((r.h - tk.size.icon_button) * 0.5).round(), fw, tk.size.icon_button);
-        omnibox_field(ui, shell, field, actions);
-    } else if let Some(tab) = shell.browser.active_tab() {
+        x += tk.space.s1;
+        let most = if at == TabsAt::Top || shell.settings.get("layout.address") == "top" { 900.0 } else { 480.0 };
+        let fw = (right - x - tk.space.s4).clamp(0.0, most);
+        omnibox_field(ui, shell, Rect::new(x, by, fw, b), actions);
+    } else if let Some(tab) = shell.browser.active_tab().filter(|_| shell.settings.bool("layout.title")) {
         x += tk.space.s1;
         let style = tk.type_.title;
         let avail = (right - x - tk.space.s4).max(0.0);
@@ -721,7 +931,7 @@ fn palette(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Act
     if t <= 0.001 {
         return;
     }
-    shell.palette.refresh(&shell.browser);
+    shell.palette.refresh(&shell.browser, &shell.settings);
     let pal = &shell.palette;
 
     // Scrim: dims the window and closes the palette on click.
@@ -780,7 +990,7 @@ fn palette(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Act
     }
     // Caret, blinking from the moment the palette opened.
     let since = ui.now.saturating_duration_since(pal.opened_at).as_secs_f32();
-    let blink_on = ((since / tk.motion.caret_blink) as u32).is_multiple_of(2);
+    let blink_on = !tk.motion.caret_blink.is_finite() || ((since / tk.motion.caret_blink) as u32).is_multiple_of(2);
     if pal.open && blink_on && !pal.selected_all {
         let qw = if pal.query.is_empty() { 0.0 } else { ui.measure(&style, &pal.query).width.min(text_r.w - 2.0) };
         let cy = text_r.y + ((text_r.h - style.line_height) * 0.5).round();
