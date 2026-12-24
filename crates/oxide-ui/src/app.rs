@@ -1243,8 +1243,8 @@ impl WindowState {
         let pressed = state == ElementState::Pressed;
         match button {
             MouseButton::Left => {}
-            MouseButton::Back if pressed => return self.apply(Action::Run(Command::Back), event_loop),
-            MouseButton::Forward if pressed => return self.apply(Action::Run(Command::Forward), event_loop),
+            MouseButton::Back if pressed => return self.apply_and_draw(Action::Run(Command::Back), event_loop),
+            MouseButton::Forward if pressed => return self.apply_and_draw(Action::Run(Command::Forward), event_loop),
             MouseButton::Middle | MouseButton::Right => {
                 self.input.other_buttons.push((if button == MouseButton::Right { 2 } else { 1 }, pressed));
                 self.window.request_redraw();
