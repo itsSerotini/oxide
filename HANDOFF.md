@@ -1557,7 +1557,7 @@ Done on branch `claude/phase18-93ce7e`. NEXT_STEPS has the tasks (18-1 to 18-9) 
 
 ### The page and the window
 
-- `oxide://settings` (or `/<section>`) is `settings_page/`: `mod.rs` the frame and search, `rows.rs` a control for each `Kind`, `parts.rs` what has a shape of its own (themes, buttons, shortcuts, sites, lists, files). Text counts on Enter or on leaving the field. A dangerous choice needs a second yes.
+- `oxide://settings` (or `/<section>`) is `settings_page/`: `mod.rs` the frame and search, `rows.rs` a control for each `Kind`, `parts.rs` what has a shape of its own (themes, buttons, shortcuts, sites, lists, files). Text counts on Enter or on leaving the field. Two choices need a second yes: connections that needn't be secure (for all sites), and a downloads folder on another computer. Other switches, the ad blocker's and cookies too, count at once.
 - **Look** (`look.rs`): `look::theme(&Settings)` makes the design tokens, so everything that takes its values from them follows. Themes are values for the `look.*` keys.
 - **Layout** (`layout.rs`): the buttons' places are lists of names; `chrome.rs` draws whatever they say. Tabs along the top have a second bar for the address. A window that has lost its gear still opens settings with Ctrl+comma, the palette and the address.
 - **Shortcuts** (`keys.rs`): `Chord`s by key name, matched in `on_key` after text fields and before the page.
@@ -1566,21 +1566,24 @@ Done on branch `claude/phase18-93ce7e`. NEXT_STEPS has the tasks (18-1 to 18-9) 
 
 ### Network and pages
 
-- `NetClient::set_policy(Policy)`: HTTPS, cookies, autoplay and languages, with exceptions per site. HTTPS: a request on a secure page is always secure; else the asked site's own setting counts, then the page's. "Secure if possible" tries HTTPS for 6 s, then goes without, and such a page gets its files the same way.
+- `NetClient::set_policy(Policy)`: HTTPS, cookies, autoplay and languages, with exceptions per site. HTTPS: a request on a secure page is always secure; else the asked site's own setting counts, then the page's. "Secure if possible" tries HTTPS for 6 s, then goes without, and such a page gets its files the same way. A site whose cookies are blocked has none on other sites' pages either.
 - Autoplay and `navigator.languages` reach a page's process as `Wants`. A click or key in the page ends the block on sound.
 - **Pop-ups** (`popups.rs`): what a page opens without a click is kept (20 a page) and announced over it. The user opens it or allows the site.
-- **Ad blocker:** 15 lists to pick from, lists by address and own rules (`Filters::set_lists`). Each list is an engine of its own, so that a block says whose rule it was; exceptions of one count for all.
+- **Ad blocker:** 15 lists to pick from, lists by address and own rules (`Filters::set_lists`). Each list is an engine of its own, so that a block says whose rule it was; exceptions of one count for all. At most 32 lists by address count, and four are read at a time. A list that fails is asked for again alone, ever later; edits don't bring that forward. Lists come over HTTPS on every hop, whatever the user wants of pages (`NetClient::always_secure`).
 - **Pages can't reach settings:** no `oxide:` address opens for a page (`Browser::open_tab_for`, `navigate_with`, `Popups::block`), and internal pages run no scripts.
-- **Clearing on exit** is done by the last window of a profile: each holds `open.lock` shared, and the one that gets it alone clears.
+- **Clearing on exit** is done by the last window of a profile: each holds `open.lock` shared, and the one that gets it alone clears, by what the profile says then: another window may have changed it a moment before.
+
+- **Whose page it is:** `host_of` and `site_name` parse the address, so that neither `https://bank.com@evil.test/` nor a `data:` address shows a server that isn't asked. Use `shown_url` for whole addresses. A long name loses its start, not its end.
+- **Web fonts** have names of their own in the font system (`web font <css name>: …`), and only pages find them.
 
 ### Files
 
-One JSON file for all settings, another kind for a theme. A file is read like any input from outside (size, version, each value checked); the page shows what it would change, and what of that weakens protection, before it counts. An export to a typed path never replaces a file.
+One JSON file for all settings, another kind for a theme. A file is read like any input from outside (size, version, each value checked); before it counts, the page says how much it changes, and `news.rs` compares the settings before and after: what is less protected (also for single sites, and because the file leaves something out), and where it leads (searches, own engines, start, home and new tab pages, the downloads folder, lists and rules of the ad blocker). An export to a typed path never replaces a file.
 
 ### Checked
 
 - **In the running app** (off screen, with a throwaway profile): every section of the page at 1360×860, the page and the ad blocker's panel in small windows too, light and dark, tabs left, right and along the top, the address in the top bar, themes, accent, zoom, dark pages, a blocked tab, a changed shortcut, typing in the search field. A change shows in another window within about a second and is there after a restart. A page at rest under a still pointer uses no processor time. History is cleared when the last of two windows closes.
-- **By tests:** the Tab key reaches every setting, a second yes for less safety, clashing shortcuts, export and import, sites, damaged values, pages that ask for `oxide:` addresses.
+- **By tests:** the Tab key reaches every setting, a second yes for connections that aren't secure, what an imported file gives up, clashing shortcuts, export and import, sites, damaged values, pages that ask for `oxide:` addresses.
 - **Not:** the file and folder windows of the system, and the rest of NEXT_STEPS 18-A.
 
 ### Lessons

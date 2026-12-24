@@ -598,13 +598,13 @@ The user's request (2026-12-24): a full configuration menu, "completely customiz
 | 18-8 ✅ | Privacy and sites: cookies, HTTPS-only, clearing data on exit, autoplay, pop-ups; exceptions per site | Each can be set for all sites and for one; a blocked pop-up is announced and can be let through |
 | 18-9 ✅ | Export and import all settings as one file | Another profile takes them over; the file is checked like any other untrusted input |
 
-**Limits.** Web pages can never read or change settings: `oxide://settings` is drawn by the browser itself, like the other internal pages. The sandbox and the separation of sites are not settings. A setting that weakens protection, such as HTTPS-only, says so before it is turned off.
+**Limits.** Web pages can never read or change settings: `oxide://settings` is drawn by the browser itself, like the other internal pages. The sandbox and the separation of sites are not settings. Turning off secure connections for all sites, and a downloads folder on another computer, ask first. A settings file says what it would loosen before it counts.
 
 How it is built: HANDOFF §6o. Open:
 
 | # | What | Detail |
 |---|---|---|
-| 18-A | Not tried by hand | The file and folder windows of the system (they would have opened on the user's screen), a real IME in the new text fields, shortcuts with Ctrl, Alt or Shift in the running app (covered by unit tests), several monitors |
+| 18-A | Not tried by hand | The file and folder windows of the system (they would have opened on the user's screen), a real IME in the new text fields, shortcuts with Ctrl, Alt or Shift in the running app (covered by unit tests), AltGr on a keyboard layout that has it, several monitors |
 | 18-B | "Block all" cookies | Blocks cookies only: `localStorage` still works on the page |
 | 18-C | Dark pages | Sites that follow `prefers-color-scheme` go dark; a page without colours of its own stays white (`color-scheme` isn't applied to the canvas) |
 | 18-D | Clearing on exit | Doesn't happen when Oxide is killed or the computer goes off. Open tabs stay, without their back lists |
