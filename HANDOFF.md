@@ -1371,6 +1371,7 @@ An SVG is measured before it is drawn (`expanded`). Every reference counts: seve
 Every request says which site asks. For things in a page that is `Page::asker` (`Asker`): the tab's page, which partitions the jar, and the site of the document **if everything around it is of that site too**; otherwise nobody's, and only `SameSite=None` cookies go along or get set. `document.cookie` follows the same rule. For a tab's page it is `asked_by`, the site whose page led there (`None`: the user):
 
 - another site's link gets `Lax` cookies, its form (any method but GET and the like) none of them. A cookie that says nothing of `SameSite` still goes with such forms for its first 2 minutes, because sign-ins that come back with a form need it. Other browsers do the same.
+- **Redirects** (`Ask::led_by`): what a site or the user asks for itself, but over another site, is `Ask::Led`: no `Strict` cookies, and `Lax` ones only for a tab's page. Cookies that say nothing of `SameSite` still go along, because sign-ins and payments lead away and back. Firefox does the same; Chrome gives them all, after its stricter check broke sites. A cookie's row has an empty `same_site` if it said nothing; rows of an older Oxide say `Lax`. `script::js_fetch` follows redirects itself and passes `Request::way`.
 - A history entry keeps its `asked_by`: going back, loading again and duplicating a tab ask as the first time.
 - A frame's document is asked for by whoever navigates it. What it is afterwards depends on what is around it only.
 
@@ -1676,7 +1677,7 @@ Phases 8–18 are done as far as they go (§6e–§6o). Phase 19 (first release)
 - **YouTube playback stops at about 48 s again** (2026-12-22, evening), on the Phase 12 and Phase 13 builds alike; earlier that day builds played past 60 s (§6h). Its server answers 403: the attestation of §6f and §6g. Don't work around it.
 - **A release:** the update key, the address, a certificate and the first published package are the user's to decide (§6m). Until then nobody gets updates.
 - **What's left of smoothness:** NEXT_STEPS 17-A to 17-I.
-- **What's left of settings:** NEXT_STEPS 18-A to 18-H.
+- **What's left of settings:** NEXT_STEPS 18-A to 18-G.
 - **Workers:** fetch/XHR, IndexedDB and WebSockets inside workers, module and shared workers, detaching transferred ArrayBuffers (V8 has `ArrayBuffer.prototype.transfer`; `messaging.js` still copies).
 - **Phase 9 follow-ups (limits listed in §6f):** incremental network body streaming for `Response.body`, shared memory and GPU NV12→RGBA for high-res video, audio time-stretching for rates ≠ 1, frame fullscreen, non-Windows decoding/audio, HDR.
 

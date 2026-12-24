@@ -1585,7 +1585,7 @@ async fn js_fetch(net: &NetClient, mut req: JsFetch, what: Destination, page: &U
     let mut body = req.body.take().map(Into::into);
     // Each redirect is a request of its own to the policy: a page's own server may send it
     // anywhere. Once another origin was involved, the response is that origin's to share.
-    let (mut crossed, mut hops) = (false, 0);
+    let (mut crossed, mut way) = (false, Vec::new());
     let (r, same_origin, opaque, credentials) = loop {
         let here = url.origin() == page.origin();
         crossed |= !here;
@@ -1639,6 +1639,7 @@ async fn js_fetch(net: &NetClient, mut req: JsFetch, what: Destination, page: &U
         let mut request = Request::subresource(url.clone(), what, asker).with_body(method.clone(), body.clone(), None);
         request.headers = req.headers.clone();
         request.follow = false;
+        request.way.clone_from(&way);
         request.credentials = credentials;
         if !same_origin || !matches!(request.method.as_str(), "GET" | "HEAD") {
             request.browser_headers.push(("origin".into(), origin.clone()));
@@ -1652,8 +1653,8 @@ async fn js_fetch(net: &NetClient, mut req: JsFetch, what: Destination, page: &U
         }
         let next = if r.status.is_redirection() { header(&r, "location") } else { None };
         let Some(next) = next else { break (r, same_origin, opaque, credentials) };
-        hops += 1;
-        if hops > 20 {
+        way.push(url.clone());
+        if way.len() > 20 {
             return Err("too many redirects".into());
         }
         let mut next = r.url.join(next).map_err(|e| e.to_string())?;

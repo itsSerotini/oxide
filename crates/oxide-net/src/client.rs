@@ -79,6 +79,8 @@ pub struct Request {
     pub credentials: bool,
     /// Follow redirects (else the response is the redirect itself).
     pub follow: bool,
+    /// The addresses that led here, if the one who asks follows redirects itself.
+    pub way: Vec<Url>,
 }
 
 impl Request {
@@ -95,6 +97,7 @@ impl Request {
             browser_headers: Vec::new(),
             credentials: true,
             follow: true,
+            way: Vec::new(),
         }
     }
 
@@ -111,6 +114,7 @@ impl Request {
             browser_headers: Vec::new(),
             credentials: true,
             follow: true,
+            way: Vec::new(),
         }
     }
 
@@ -611,6 +615,7 @@ impl NetClient {
         let mut method = req.method.clone();
         let mut body_bytes = req.body.clone();
         let mut extra = req.headers.clone();
+        let mut way = req.way.clone();
         // A page of a site without HTTPS, where the user wants it only if there is one: the
         // address to ask again without. (Once: it may answer by leading back.)
         let mut plain: Option<Url> = None;
@@ -626,6 +631,7 @@ impl NetClient {
                 return Err(NetError::Blocked);
             }
             let by = req.asked_by.clone();
+            let page = req.top_level.is_none() && method.is_safe();
             let (top, ask) = match req.top_level.clone() {
                 Some(top) => {
                     let ask = Asker { site: by.unwrap_or_default(), ..Asker::page(&top) }.ask(&url);
@@ -633,6 +639,7 @@ impl NetClient {
                 }
                 None => (url.clone(), Ask::for_tab(by.as_deref(), &url, !method.is_safe())),
             };
+            let ask = ask.led_by(&way, &url, page);
             let key = cache_key(&url);
             // The request's headers, built before the cache lookup so `Vary` can see them.
             let mut outgoing = http::HeaderMap::new();
@@ -752,6 +759,7 @@ impl NetClient {
                     }
                     let next = url.join(loc).map_err(|_| NetError::InvalidUrl(loc.to_string()))?;
                     tracing::debug!(from = %url, to = %next, status = %parts.status, "redirect");
+                    way.push(url.clone());
                     // 303 always, and 301/302 for POST, continue as a body-less GET
                     // (Fetch §4.4); 307/308 keep the method and body.
                     let s = parts.status.as_u16();
@@ -949,6 +957,57 @@ mod tests {
         assert!(!p.takes_cookies(&tracker, &news) && !p.takes_cookies(&news, &news) && p.takes_cookies(&tracker, &tracker));
         let p = Policy { cookies: CookiePolicy::None, ..of("tracker.test", CookiePolicy::All) };
         assert!(!p.takes_cookies(&tracker, &news), "what a site may on its own pages it may not on others'");
+    }
+
+    /// A site gets its `SameSite` cookies only if no other site was asked on the way.
+    #[tokio::test]
+    async fn redirects_over_other_sites_take_no_strict_cookies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0; 2048];
+                    let n = c.read(&mut buf).await.unwrap_or(0);
+                    let asked = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    // `/to/localhost/to/127.0.0.1/end` goes that way; the end says what cookies came.
+                    let path = asked.split(' ').nth(1).unwrap_or_default().to_string();
+                    let answer = match path.strip_prefix("/to/").and_then(|p| p.split_once('/')) {
+                        Some((host, rest)) => format!(
+                            "HTTP/1.1 302 x\r\nLocation: http://{host}:{port}/{rest}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        None => {
+                            let got = asked.lines().find_map(|l| l.strip_prefix("cookie: ")).unwrap_or("none");
+                            format!(
+                                "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{got}",
+                                got.len()
+                            )
+                        }
+                    };
+                    let _ = c.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        let net = NetClient::new(HttpsMode::Permissive);
+        let at = |path: &str| Url::parse(&format!("http://127.0.0.1:{port}/{path}")).unwrap();
+        let page = Asker::page(&at(""));
+        for c in ["strict=1; SameSite=Strict; Path=/", "lax=1; SameSite=Lax; Path=/", "unsaid=1; Path=/"] {
+            net.store_cookie(&at(""), &page, c);
+        }
+        let get = async |r: Request| net.fetch(r, &|_, _| {}).await.unwrap().text();
+        let part = |path: &str| Request::subresource(at(path), Destination::Image, &page);
+        let all = "strict=1; lax=1; unsaid=1";
+        for (path, tab, img) in
+            [("end", all, all), ("to/127.0.0.1/end", all, all), ("to/localhost/to/127.0.0.1/end", "lax=1; unsaid=1", "unsaid=1")]
+        {
+            assert_eq!(get(Request::document(at(path))).await, tab, "{path}");
+            assert_eq!(get(part(path)).await, img, "{path}");
+        }
+        // One who follows redirects itself says which way it came.
+        let mut r = part("end");
+        r.way = vec![Url::parse("http://localhost/").unwrap()];
+        assert_eq!(get(r).await, "unsaid=1");
     }
 
     /// Without HTTPS a page comes all the same, also from the next server it leads to.

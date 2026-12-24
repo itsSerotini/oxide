@@ -42,6 +42,8 @@ pub struct StoredCookie {
     /// Said nothing of `SameSite`: until then, forms of other sites get it too. Sign-ins
     /// that come back with a form need this, and other browsers allow it for as long.
     posts_until: Option<Instant>,
+    /// Said nothing of `SameSite`.
+    unsaid: bool,
 }
 
 /// The document that asks for something, as cookies see it: `SameSite` ones go only to
@@ -79,6 +81,10 @@ pub enum Ask {
     Navigation { form: bool },
     /// By another site, for something in a page.
     CrossSite,
+    /// By itself or by the user, but another site was asked first and led here: it, too, can
+    /// have chosen what is asked for (`page`: the tab goes there, with a request that
+    /// changes nothing).
+    Led { page: bool },
 }
 
 impl Ask {
@@ -87,10 +93,19 @@ impl Ask {
         if by.is_none_or(|site| is_site(site, url)) { Ask::SameSite } else { Ask::Navigation { form } }
     }
 
+    /// The same after the redirects `way`. (`page`: see [`Ask::Led`].)
+    pub fn led_by(self, way: &[Url], url: &Url, page: bool) -> Self {
+        let here = site_of(url);
+        if self == Ask::SameSite && way.iter().any(|u| site_of(u) != here) { Ask::Led { page } } else { self }
+    }
+
     fn gets(self, c: &StoredCookie, now: Instant) -> bool {
         match (self, c.same_site) {
             (Ask::SameSite, _) | (_, SameSite::None) => true,
             (Ask::Navigation { form }, SameSite::Lax) => !form || c.posts_until.is_some_and(|t| t > now),
+            // Sign-ins and payments lead through other sites and back: they keep cookies that
+            // don't say that this isn't wanted, as in Firefox. (Chrome gives them all.)
+            (Ask::Led { page }, SameSite::Lax) => page || c.unsaid,
             _ => false,
         }
     }
@@ -99,6 +114,10 @@ impl Ask {
 fn is_site(site: &str, url: &Url) -> bool {
     !site.is_empty() && site == site_of(url)
 }
+
+/// What the store has for a cookie without `SameSite`. (An older Oxide reads it as `Lax`,
+/// and wrote that.)
+const UNSAID: &str = "";
 
 /// How long a cookie without `SameSite` goes with other sites' forms.
 const POSTS_FOR: Duration = Duration::from_secs(120);
@@ -133,7 +152,7 @@ pub fn site_of(url: &Url) -> String {
 /// [`site_of`] for a bare host name.
 pub fn site_of_host(host: &str) -> String {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() {
+    if is_ip(&host) {
         return host;
     }
     psl::domain_str(&host).map_or_else(|| host.clone(), str::to_string)
@@ -178,8 +197,14 @@ fn default_path(url: &Url) -> String {
     }
 }
 
+fn is_ip(host: &str) -> bool {
+    host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Whether `host` is `domain` or below it. Nothing is below an IP address, though it may
+/// look so (`10.0.0.1` and `0.0.1`).
 fn domain_matches(host: &str, domain: &str) -> bool {
-    host == domain || (host.ends_with(domain) && host[..host.len() - domain.len()].ends_with('.'))
+    host == domain || (!domain.is_empty() && !is_ip(host) && host.strip_suffix(domain).is_some_and(|h| h.ends_with('.')))
 }
 
 fn path_matches(req: &str, cookie: &str) -> bool {
@@ -195,12 +220,14 @@ impl CookieJar {
             return;
         }
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        let (domain, host_only) = match c.domain() {
+        // A dot at the start says nothing (`domain` is without it); one at the end is a part
+        // of the name (RFC 6265bis §5.6.3), which only a host that is written so has.
+        let domain = c.domain().map(str::to_ascii_lowercase);
+        let (domain, host_only) = match domain.filter(|d| !d.is_empty()) {
             Some(d) => {
-                let d = d.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
-                if is_public_suffix(&d) {
+                if is_ip(&host) || is_public_suffix(d.trim_end_matches('.')) {
                     // RFC 6265 §5.3 step 5: a public suffix is only allowed as the host
-                    // itself, and then the cookie is host-only.
+                    // itself, and then the cookie is host-only. So is an address.
                     if d != host {
                         return;
                     }
@@ -247,6 +274,7 @@ impl CookieJar {
             expires,
             partition: site_of(top_level),
             posts_until: c.same_site().is_none().then(|| Instant::now() + POSTS_FOR),
+            unsaid: c.same_site().is_none(),
         };
         let replaced = |o: &StoredCookie| {
             o.name == stored.name && o.domain == stored.domain && o.path == stored.path && o.partition == stored.partition
@@ -296,6 +324,7 @@ impl CookieJar {
         if let Ok(mut stmt) =
             conn.prepare("SELECT name, value, domain, host_only, path, secure, http_only, same_site, expires, partition FROM cookies")
             && let Ok(rows) = stmt.query_map([], |r| {
+                let same_site: String = r.get(7)?;
                 Ok(StoredCookie {
                     name: r.get(0)?,
                     value: r.get(1)?,
@@ -304,7 +333,7 @@ impl CookieJar {
                     path: r.get(4)?,
                     secure: r.get(5)?,
                     http_only: r.get(6)?,
-                    same_site: match r.get::<_, String>(7)?.as_str() {
+                    same_site: match same_site.as_str() {
                         "Strict" => SameSite::Strict,
                         "None" => SameSite::None,
                         _ => SameSite::Lax,
@@ -312,6 +341,7 @@ impl CookieJar {
                     expires: Some(instant_from_unix_ms(r.get(8)?)),
                     partition: r.get(9)?,
                     posts_until: None,
+                    unsaid: same_site == UNSAID,
                 })
             })
         {
@@ -332,6 +362,7 @@ impl CookieJar {
         let same_site = match c.same_site {
             SameSite::Strict => "Strict",
             SameSite::None => "None",
+            _ if c.unsaid => UNSAID,
             _ => "Lax",
         };
         let _ = conn.execute(
@@ -642,6 +673,51 @@ mod tests {
         assert_eq!(sent(&mut jar, &u("https://api.example.com/x"), &page).as_deref(), Some("sid=1"));
         assert_eq!(sent(&mut jar, &u("https://www.example.com/a/c"), &page).as_deref(), Some("sid=1; local=2"));
         assert_eq!(sent(&mut jar, &u("https://www.example.com/z"), &page).as_deref(), Some("sid=1"));
+    }
+
+    /// An address has no parts that other hosts share, and a dot at the end is another name.
+    #[test]
+    fn domains_that_are_none_are_rejected() {
+        for (page, domain, sets) in [
+            ("https://127.0.0.1/", "127.0.0.1", true),
+            ("https://127.0.0.1/", "0.0.1", false),
+            ("https://127.0.0.1/", "1", false),
+            ("https://[::1]/", "[::1]", true),
+            ("https://[::1]/", "1]", false),
+            ("https://www.example.com/", "example.com.", false),
+            ("https://www.example.com/", "..example.com", false),
+            ("https://www.example.com/", ".example.com", true),
+            ("https://www.example.com/", "", true),
+            ("https://www.example.com/", ".", true),
+            ("https://www.example.com./", "example.com.", true),
+            ("https://www.example.com./", "example.com", false),
+            ("https://www.example.com./", "com.", false),
+        ] {
+            let mut jar = CookieJar::default();
+            set(&mut jar, &u(page), &u(page), &format!("a=1; Domain={domain}; Path=/"));
+            assert_eq!(!jar.is_empty(), sets, "{page} {domain}");
+            assert_eq!(sent(&mut jar, &u(page), &u(page)).is_some(), sets, "{page} {domain}");
+        }
+        // What an older Oxide kept for the end of an address isn't sent to others.
+        assert!(!domain_matches("10.0.0.1", "0.0.1") && domain_matches("a.b.test", "b.test") && !domain_matches("ab.test", "b.test"));
+    }
+
+    /// Another site that was asked on the way may have chosen the request.
+    #[test]
+    fn a_way_over_other_sites_is_not_the_sites_own() {
+        let (a, b) = (u("https://www.a.test/x"), u("https://b.test/"));
+        let own = Ask::SameSite;
+        assert_eq!(own.led_by(&[], &a, true), own);
+        assert_eq!(own.led_by(&[u("http://a.test/"), u("https://m.a.test/")], &a, true), own);
+        assert_eq!(own.led_by(&[a.clone(), b.clone()], &a, true), Ask::Led { page: true });
+        assert_eq!(Ask::CrossSite.led_by(std::slice::from_ref(&b), &a, false), Ask::CrossSite);
+        let mut jar = CookieJar::default();
+        for c in ["strict=1; SameSite=Strict", "lax=1; SameSite=Lax", "unsaid=1", "none=1; SameSite=None; Secure"] {
+            jar.set_from_header(&a, &a, own, c);
+        }
+        let mut get = |page: bool| jar.header_for(&a, &a, Ask::Led { page }).unwrap();
+        assert_eq!(get(true), "lax=1; unsaid=1; none=1");
+        assert_eq!(get(false), "unsaid=1; none=1");
     }
 
     #[test]

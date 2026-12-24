@@ -527,7 +527,7 @@ The differences are within what single runs vary; nothing got slower. A page pro
 | 15-E | Canvas text can't use fonts installed for one user | The browser would have to hand them over |
 | 15-F | Text straight inside `display: table` isn't shown | Older than this phase; found with nested tables |
 | 15-G | ✅ One web platform test page failed now and then | A bug of ours: a page's `load` didn't wait for its frames, so scripts found them empty by chance. 24 of 24 runs are the same now (HANDOFF §6l) |
-| 15-H | ✅ `SameSite` cookies ignored who asks | Worse than noted: besides frames, any site's form or link got `Strict` and `Lax` cookies. The jar now knows the site that asks (HANDOFF §6l). Left, as in other browsers: a redirect counts as asked by whoever asked first; a restored session counts as asked by the user |
+| 15-H | ✅ `SameSite` cookies ignored who asks | Worse than noted: besides frames, any site's form or link got `Strict` and `Lax` cookies. The jar now knows the site that asks (HANDOFF §6l). Redirects over other sites count too since 18-H. Left, as in other browsers: a restored session counts as asked by the user |
 | 15-I | ✅ Smaller points from the review | Untyped files must look like CSS; a process that isn't ready within 60 s is stopped; only a page on screen opens a list; one click or key is good for one fullscreen, and Escape for none; 64 MiB of CSS for a page |
 | 1.6 | macOS and Linux | No confinement at all |
 
@@ -611,7 +611,7 @@ How it is built: HANDOFF §6o. Open:
 | 18-E | Zoom | The address shown for a link under the pointer grows with the page. `devicePixelRatio` has the zoom, not the screen's scale (as before) |
 | 18-F | "Only secure" | Its error page has no button to allow the site: that is under Privacy and sites |
 | 18-G | Language | Of pages only: Oxide itself speaks English |
-| 18-H | Older faults found on the way | `SameSite` cookies aren't checked again after a redirect to another site; an IP address or a trailing dot is let through in a cookie's `Domain`; a damaged date in the list of downloads stops the start; `setTimeout` with an enormous delay ends the page's process; in split view, a wheel turn that waited for the page can scroll the other side; the background of `<body>` doesn't fill the window (the sheet of the browser gives `<html>` one), and text in fields takes the page's colour, which dark pages show |
+| 18-H | ✅ Older faults found on the way | Fixed before Phase 19: a site gets no `Strict` cookies (nor `Lax` ones for things in a page) once a redirect led over another site (HANDOFF §6l); an IP address or a trailing dot in a cookie's `Domain`; a damaged date in the list of downloads; timers with enormous delays, in workers too; the waiting wheel turn in split view; the background of `<body>` fills the page, and fields have a text colour of their own |
 
 ### Phase 19 — First release
 

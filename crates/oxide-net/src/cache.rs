@@ -370,7 +370,7 @@ impl DiskCache {
         }
         // Rebase the wall-clock age onto `Instant`. If the entry is older than this
         // process's clock can express, it's stale: it must be revalidated.
-        let age = Duration::from_millis((unix_ms(now) - stored).max(0) as u64);
+        let age = Duration::from_millis(unix_ms(now).saturating_sub(stored).max(0) as u64);
         let (stored_at, max_age) = match Instant::now().checked_sub(age) {
             Some(t) => (t, max_age.map(|s| Duration::from_secs(s.max(0) as u64))),
             None => (Instant::now(), Some(Duration::ZERO)),
