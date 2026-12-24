@@ -35,7 +35,8 @@ pub struct TextStyle {
 
 impl TextStyle {
     pub fn wrapped(mut self, width: f32) -> Self {
-        self.wrap = Some(width);
+        // (There may be no room at all.)
+        self.wrap = Some(width.max(1.0));
         self
     }
 }
@@ -97,6 +98,8 @@ pub struct TextSystem {
     version: usize,
     /// Installed families, lower-cased → real name.
     installed: HashMap<String, String>,
+    /// Web fonts: what pages call them, lower-cased → the name they have here.
+    web: HashMap<String, String>,
     families: Vec<FamilyName>,
     family_ids: HashMap<String, u16>,
     /// Web fonts already added (kept alive, compared by address).
@@ -213,6 +216,7 @@ impl TextSystem {
             page_fonts: Default::default(),
             version: 0,
             installed,
+            web: HashMap::new(),
             families: Vec::new(),
             family_ids: HashMap::new(),
             web_fonts: Vec::new(),
@@ -269,10 +273,23 @@ impl TextSystem {
             return false;
         }
         self.web_fonts.push(data.clone());
-        let ids = self.font_system.db_mut().load_font_source(glyphon::fontdb::Source::Binary(data));
-        let name = ids.first().and_then(|id| self.font_system.db().face(*id)).and_then(|f| f.families.first().map(|(n, _)| n.clone()));
+        // A name of its own: whatever the file says it is called, neither the window nor other
+        // pages get it in place of an installed font.
+        let css = css_family.trim().to_lowercase();
+        let db = self.font_system.db_mut();
+        let mut name = None;
+        for id in db.load_font_source(glyphon::fontdb::Source::Binary(data)) {
+            let Some(mut face) = db.face(id).cloned() else { continue };
+            db.remove_face(id);
+            let own = face.families.first().map_or("", |(n, _)| n.as_str());
+            let (own, lang) = (format!("web font {css}: {own}"), face.families.first().map(|f| f.1));
+            let Some(lang) = lang else { continue };
+            face.families = vec![(own.clone(), lang)];
+            db.push_face_info(face);
+            name.get_or_insert(own);
+        }
         let Some(name) = name else { return false };
-        self.installed.insert(css_family.trim().to_lowercase(), name);
+        self.web.insert(css, name);
         // Stacks resolved before the font arrived may pick it now, and what was measured
         // may measure otherwise.
         self.family_ids.clear();
@@ -305,8 +322,9 @@ impl TextSystem {
                 }
                 "cursive" | "fantasy" | "math" | "emoji" | "fangsong" => Some(FamilyName::SansSerif),
                 _ => self
-                    .installed
+                    .web
                     .get(&lower)
+                    .or_else(|| self.installed.get(&lower))
                     .cloned()
                     .or_else(|| ALIASES.iter().find(|(a, _)| *a == lower).and_then(|(_, t)| self.installed.get(&t.to_lowercase()).cloned()))
                     .map(FamilyName::Named),
@@ -521,6 +539,29 @@ mod web_font_tests {
         let web = ts.measure_width(&style(after), "iiii").width;
         let installed = ts.measure_width(&style(FontRole::Mono), "iiii").width;
         assert!((web - installed).abs() < 0.01, "same font, same width: {web} vs {installed}");
+        assert!(!ts.families().iter().any(|f| f.to_lowercase().contains("brand code")), "the user can't choose it");
+    }
+
+    /// A page's font called like an installed one, in its file too, is the page's only.
+    #[test]
+    fn a_web_font_stays_out_of_the_window() {
+        let file = |name: &str| std::fs::read(format!("C:/Windows/Fonts/{name}")).ok().map(std::sync::Arc::new);
+        let (Some(arial), Some(courier)) = (file("arial.ttf"), file("cour.ttf")) else { return };
+        let mut ts = TextSystem::new();
+        let style = |role| TextStyle { size: 16.0, line_height: 20.0, weight: 400, role, tracking: 0.0, wrap: None, italic: false };
+        ts.set_ui_fonts("Arial", "");
+        let (all, was) = (ts.families(), ts.measure_width(&style(FontRole::Ui), "iiiWWW").width);
+        let faces = |ts: &TextSystem| ts.font_system.db().faces().filter(|f| f.families.iter().any(|(n, _)| n == "Arial")).count();
+        let n = faces(&ts);
+        assert!(ts.add_font("Arial", courier));
+        ts.set_ui_fonts("", "");
+        ts.set_ui_fonts("Arial", "");
+        assert_eq!(ts.ui_family(), "Arial");
+        assert_eq!(ts.measure_width(&style(FontRole::Ui), "iiiWWW").width, was);
+        let page = ts.resolve_family(&["Arial".into()]);
+        assert_ne!(ts.measure_width(&style(page), "iiiWWW").width, was, "the page has its own");
+        assert!(ts.add_font("Other", arial));
+        assert_eq!((ts.families(), faces(&ts)), (all, n));
     }
 
     #[test]
