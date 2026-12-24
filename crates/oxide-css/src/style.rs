@@ -2119,6 +2119,11 @@ fn shadow_sheets(doc: &Document) -> ShadowSheets {
     out
 }
 
+/// Every sheet of the shadow trees of `doc`.
+pub fn sheets_in_shadow_trees(doc: &Document) -> Vec<Arc<Stylesheet>> {
+    shadow_sheets(doc).into_iter().flat_map(|(_, sheets)| sheets).collect()
+}
+
 /// Rule indexes for every tree scope: the document's, and one per distinct set of
 /// shadow-tree stylesheets (shared by every shadow root that has those sheets).
 struct Scopes<'a> {

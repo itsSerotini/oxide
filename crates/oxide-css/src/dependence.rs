@@ -76,7 +76,8 @@ pub fn selected_attributes<'a>(sheets: impl IntoIterator<Item = &'a Stylesheet>)
     out
 }
 
-/// Whether any declaration in `sheets`, or any `style` attribute in `doc`, uses a
+/// Whether any declaration in `sheets`, or any `style` attribute in `doc` (its shadow
+/// trees included, whose sheets are to be among `sheets`), uses a
 /// viewport unit (`vw`, `vh`, `vmin`, `vmax`, `vi`, `vb` and their `s`/`l`/`d` forms):
 /// then every viewport size change changes computed values.
 pub fn uses_viewport_units(sheets: &[&Stylesheet], doc: &Document) -> bool {
@@ -99,7 +100,11 @@ pub fn uses_viewport_units(sheets: &[&Stylesheet], doc: &Document) -> bool {
         })
     }
     sheets.iter().any(|s| in_rules(&s.rules))
-        || doc.descendants(Document::ROOT).filter_map(|n| doc.element(n)?.attr("style")).any(|s| in_decls(&parse_style_attribute(s)))
+        || std::iter::once(Document::ROOT)
+            .chain(doc.shadow_hosts().filter_map(|h| doc.shadow_root(h)))
+            .flat_map(|root| doc.descendants(root))
+            .filter_map(|n| doc.element(n)?.attr("style"))
+            .any(|s| in_decls(&parse_style_attribute(s)))
 }
 
 /// Whether any rule could have something transition or animate.

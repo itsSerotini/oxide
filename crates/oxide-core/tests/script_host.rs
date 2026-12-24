@@ -247,6 +247,31 @@ fn media_queries_and_viewport_units_follow_the_viewport() {
 }
 
 #[test]
+fn components_follow_the_viewport() {
+    use oxide_css::values::Rgba;
+    let shadow = |style: &str, inside: &str| {
+        format!("<div id=h><template shadowrootmode=open><style>{style}</style>{inside}</template></div><p>x</p>")
+    };
+    let inner = |page: &Page| {
+        let host = by_id(&page.document, "h");
+        let root = page.document.shadow_root(host).expect("a shadow root");
+        page.document.descendants(root).find(|&n| page.document.element(n).is_some_and(|e| &*e.name == "b")).unwrap()
+    };
+    let narrow = |html: &str| {
+        let (mut loader, tab, page) = load(html);
+        assert!(page.media.width > 500.0);
+        loader.set_viewport(tab, MediaContext { width: 400.0, height: 300.0, ..page.media });
+        updated(&mut loader)
+    };
+    let page = narrow(&shadow("@media (max-width: 500px) { b { color: rgb(255, 0, 0) } }", "<b>b</b>"));
+    assert_eq!(page.styles.get(inner(&page)).unwrap().color, Rgba::rgb(0xff0000), "a component's media query");
+    let page = narrow(&shadow("b { display: block; width: 50vw }", "<b>b</b>"));
+    assert_eq!(page.styles.get(inner(&page)).unwrap().width.to_string(), "200px", "a component's viewport units");
+    let page = narrow(&shadow("", "<b style='display: block; width: 50vw'>b</b>"));
+    assert_eq!(page.styles.get(inner(&page)).unwrap().width.to_string(), "200px", "also in a style attribute");
+}
+
+#[test]
 fn a_page_hears_of_its_new_size_before_its_layout() {
     let (mut loader, tab, page) = load(
         "<script>const log = []; for (const e of ['resize', 'scroll']) addEventListener(e, () => { log.push(e); document.title = log });

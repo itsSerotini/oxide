@@ -1267,18 +1267,21 @@ impl Broker {
         }
         let hide = p.hiding.as_ref().map(|h| h.current());
         let refs: Vec<&Stylesheet> = p.sheets.iter().chain(hide.as_deref()).collect();
+        // Components have sheets of their own.
+        let shadow = oxide_css::style::sheets_in_shadow_trees(&p.document);
+        let all: Vec<&Stylesheet> = refs.iter().copied().chain(shadow.iter().map(|s| &**s)).collect();
         let size_changed = (p.media.width, p.media.height) != (media.width, media.height);
         let doc_key = (Arc::as_ptr(&p.document) as usize, Arc::as_ptr(&p.sheets) as usize);
         let vp_units = match self.viewport_units {
             Some((k, v)) if k == doc_key => v,
             _ => {
-                let v = oxide_css::dependence::uses_viewport_units(&refs, &p.document);
+                let v = oxide_css::dependence::uses_viewport_units(&all, &p.document);
                 self.viewport_units = Some((doc_key, v));
                 v
             }
         };
         let restyle = (size_changed && vp_units)
-            || oxide_css::dependence::media_results(&refs, &p.media) != oxide_css::dependence::media_results(&refs, &media);
+            || oxide_css::dependence::media_results(&all, &p.media) != oxide_css::dependence::media_results(&all, &media);
         if !restyle {
             // Nothing visible changes; later restyles use the new media.
             self.page = Arc::new(Page { media, styles: Arc::new(p.styles.same_for(media)), ..(*p).clone() });
