@@ -458,7 +458,7 @@ fn rows() -> Vec<(Section, Vec<Row>)> {
                     "blocker.own-lists",
                     "Lists",
                     "Lists from other addresses",
-                    "One a line, https only. In the format of Adblock Plus.",
+                    "One a line, https only, and no more than 32. In the format of Adblock Plus.",
                     "adblock filters subscribe url custom",
                     Lines { hint: "https://example.com/list.txt", check: is_list_address },
                     "",

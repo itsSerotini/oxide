@@ -257,6 +257,8 @@ pub struct NetClient {
     observer: Option<NetObserver>,
     filters: Option<crate::filter::Filters>,
     timeout: Duration,
+    /// Never without HTTPS, whatever the user wants of pages.
+    secure: bool,
 }
 
 struct Inner {
@@ -318,10 +320,14 @@ impl Policy {
 
     /// Whether what `url` is asked for on the page `top` may go with cookies, and set some.
     fn takes_cookies(&self, url: &Url, top: &Url) -> bool {
-        let page = crate::cookies::site_of(top);
+        let (page, own) = (crate::cookies::site_of(top), crate::cookies::site_of(url));
+        // A site that may have none has none on other sites' pages either.
+        if self.sites.get(&own).is_some_and(|s| s.cookies == Some(CookiePolicy::None)) {
+            return false;
+        }
         match self.sites.get(&page).and_then(|s| s.cookies).unwrap_or(self.cookies) {
             CookiePolicy::All => true,
-            CookiePolicy::NoThirdParty => crate::cookies::site_of(url) == page,
+            CookiePolicy::NoThirdParty => own == page,
             CookiePolicy::None => false,
         }
     }
@@ -375,6 +381,7 @@ impl NetClient {
             observer: None,
             filters: None,
             timeout: TIMEOUT,
+            secure: false,
         }
     }
 
@@ -392,6 +399,11 @@ impl NetClient {
     /// The same client, more patient, or less: how long a whole request may take.
     pub fn with_timeout(&self, timeout: Duration) -> Self {
         Self { timeout, ..self.clone() }
+    }
+
+    /// The same client, but every address on the way is asked over HTTPS.
+    pub fn always_secure(&self) -> Self {
+        Self { secure: true, ..self.clone() }
     }
 
     /// Tells the observer of a WebSocket that wasn't opened.
@@ -496,6 +508,9 @@ impl NetClient {
     /// Whether requests to `url` on the page `top` (`None`: it is the page) are made over
     /// HTTPS whatever they say. All those of a secure page are.
     pub fn is_upgraded(&self, url: &Url, top: Option<&Url>) -> bool {
+        if self.secure {
+            return true;
+        }
         let policy = self.policy();
         let Some(top) = top else { return policy.https_for(url) != HttpsMode::Permissive };
         // What the user wants for that very site goes first.
@@ -693,6 +708,7 @@ impl NetClient {
             let asked = self.inner.client.request(http_req);
             // A site without HTTPS may not even say so: it has less time where there is another way.
             let first = plain.is_some()
+                && !self.secure
                 && !fell_back
                 && req.top_level.is_none()
                 && method.is_safe()
@@ -917,6 +933,24 @@ mod tests {
         assert!(net.is_upgraded(&bank, Some(&old)) && net.is_upgraded(&old, None));
     }
 
+    /// A site without cookies has none on others' pages, and a page without them has none at all.
+    #[test]
+    fn a_block_of_either_site_counts() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let (news, tracker) = (u("https://www.news.test/"), u("https://t.tracker.test/x"));
+        let of = |site: &str, c| Policy {
+            sites: [(site.to_string(), SitePolicy { cookies: Some(c), ..Default::default() })].into(),
+            ..Default::default()
+        };
+        assert!(Policy::default().takes_cookies(&tracker, &news));
+        let p = of("tracker.test", CookiePolicy::None);
+        assert!(!p.takes_cookies(&tracker, &news) && !p.takes_cookies(&tracker, &tracker) && p.takes_cookies(&news, &news));
+        let p = of("news.test", CookiePolicy::None);
+        assert!(!p.takes_cookies(&tracker, &news) && !p.takes_cookies(&news, &news) && p.takes_cookies(&tracker, &tracker));
+        let p = Policy { cookies: CookiePolicy::None, ..of("tracker.test", CookiePolicy::All) };
+        assert!(!p.takes_cookies(&tracker, &news), "what a site may on its own pages it may not on others'");
+    }
+
     /// Without HTTPS a page comes all the same, also from the next server it leads to.
     #[tokio::test]
     async fn https_first_does_without() {
@@ -942,6 +976,12 @@ mod tests {
         let url = Url::parse(&format!("http://127.0.0.1:{port}/go")).unwrap();
         let r = net.fetch(Request::document(url), &|_, _| {}).await.unwrap();
         assert_eq!((r.url.scheme(), r.url.path(), &r.body[..]), ("http", "/end", &b"ok"[..]));
+        // What has to be secure doesn't do without, on no hop.
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/end")).unwrap();
+        for mode in [HttpsMode::HttpsFirst, HttpsMode::Permissive] {
+            let net = NetClient::new(mode).always_secure();
+            assert!(net.is_upgraded(&url, None) && net.fetch(Request::document(url.clone()), &|_, _| {}).await.is_err());
+        }
     }
 
     #[test]

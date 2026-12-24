@@ -162,12 +162,28 @@ struct Kept {
     own: bool,
 }
 
+impl Kept {
+    /// Its name in the settings, or its address.
+    fn name(&self) -> &str {
+        if self.own { &self.url } else { &self.file }
+    }
+}
+
+impl Status {
+    /// Says of all lists what is known of each.
+    fn sum_up(&mut self, dir: &Path, kept: &[Kept]) {
+        self.updated = kept.iter().map(|k| checked(dir, k)).min().flatten();
+        let title = |name: &str| kept.iter().find(|k| k.name() == name).map_or("", |k| k.title.as_str());
+        self.problem = self.lists.iter().find_map(|l| Some(format!("{}: {}", title(&l.name), l.problem.as_ref()?)));
+    }
+}
+
 impl Lists {
     fn kept(&self) -> Vec<Kept> {
         let known = SOURCES.iter().filter(|s| self.known.iter().any(|n| n == s.file));
         let mut all: Vec<Kept> =
             known.map(|s| Kept { file: s.file.into(), title: s.title.into(), url: s.url.into(), own: false }).collect();
-        for url in &self.own {
+        for url in self.own.iter().take(MOST_OWN) {
             let k = Kept { file: format!("{OWN}{:016x}", name_of(url)), title: short_title(url), url: url.clone(), own: true };
             if !all.contains(&k) {
                 all.push(k);
@@ -176,6 +192,11 @@ impl Lists {
         all
     }
 }
+
+/// The most lists of the user's own that count.
+pub const MOST_OWN: usize = 32;
+/// How many lists are read at the same time.
+const AT_ONCE: usize = 4;
 
 /// How files of the user's own lists begin.
 const OWN: &str = "own-";
@@ -336,6 +357,7 @@ impl Filters {
             me.0.reading.send_replace(false);
             changed();
             let mut retry = RETRY;
+            let mut again = std::time::Instant::now();
             let mut wait = Duration::ZERO;
             loop {
                 tokio::select! {
@@ -349,24 +371,29 @@ impl Filters {
                     me.0.reading.send_replace(false);
                     changed();
                 }
-                let failed = me.0.status.lock().problem.is_some();
                 let asked = me.0.asked.swap(false, Ordering::Relaxed);
+                let late = std::time::Instant::now() >= again;
+                let kept = me.0.lists.lock().kept();
                 // While it is off, nothing is asked of anyone.
-                if asked || (me.is_on() && (failed || me.due_in(&dir).is_zero())) {
+                let wanted: Vec<Kept> = kept.into_iter().filter(|k| asked || me.is_on() && me.wants(&dir, k, late)).collect();
+                if !wanted.is_empty() {
                     me.0.status.lock().updating = true;
                     changed();
-                    let result = me.update(&net, &dir, asked || failed).await;
-                    let mut s = me.0.status.lock();
-                    s.problem = result.err();
-                    if let Some(p) = &s.problem {
+                    me.update(&net, &dir, &wanted).await;
+                    if let Some(p) = &me.0.status.lock().problem {
                         tracing::warn!(problem = %p, "the filter lists couldn't be updated");
+                    }
+                    if late || asked {
+                        again = std::time::Instant::now() + retry;
+                        retry = (retry * 2).min(RETRY_MOST);
                     }
                 }
                 me.0.status.lock().updating = false;
                 changed();
                 wait = if me.0.status.lock().problem.is_some() {
-                    retry = (retry * 2).min(RETRY_MOST);
-                    retry / 2
+                    // The others may be due before.
+                    let left = again.saturating_duration_since(std::time::Instant::now());
+                    left.min(me.due_in(&dir)).max(Duration::from_secs(1))
                 } else {
                     retry = RETRY;
                     // A computer that slept hours past the time hears of it soon.
@@ -533,35 +560,44 @@ impl Filters {
                 }
             }
             let mut all: Vec<Option<Arc<Compiled>>> = Vec::new();
-            std::thread::scope(|s| {
-                let each: Vec<_> = of
-                    .iter()
-                    .map(|k| {
-                        let (from, old) = (&from, &old);
-                        s.spawn(move || {
-                            let made_from = (k.file.clone(), Some(checked(from, k)?));
-                            if let Some(c) = old.iter().find(|c| c.from == made_from) {
-                                return Some(c.clone());
-                            }
-                            let p = path(from, k);
-                            let text = read_list(&p)?;
-                            let built = match check(&text, 0, k.own) {
-                                Ok(_) => build(k.title.as_str().into(), &text, made_from, false),
-                                Err(why) => {
-                                    tracing::warn!(list = k.file, why, "a filter list on disk is damaged");
-                                    None
-                                }
-                            };
-                            if built.is_none() {
-                                // It is asked for again as if there were none.
-                                let _ = std::fs::remove_file(p);
-                            }
-                            built.map(Arc::new)
-                        })
-                    })
-                    .collect();
-                all.extend(each.into_iter().map(|h| h.join().ok().flatten()));
-            });
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let made: Mutex<Vec<Option<Arc<Compiled>>>> = Mutex::new(vec![None; of.len()]);
+            {
+                let one = |k: &Kept| {
+                    let made_from = (k.file.clone(), Some(checked(&from, k)?));
+                    if let Some(c) = old.iter().find(|c| c.from == made_from) {
+                        return Some(c.clone());
+                    }
+                    let p = path(&from, k);
+                    let text = read_list(&p)?;
+                    let built = match check(&text, 0, k.own) {
+                        Ok(_) => build(k.title.as_str().into(), &text, made_from, false),
+                        Err(why) => {
+                            tracing::warn!(list = k.file, why, "a filter list on disk is damaged");
+                            None
+                        }
+                    };
+                    if built.is_none() {
+                        // It is asked for again as if there were none.
+                        let _ = std::fs::remove_file(p);
+                    }
+                    built.map(Arc::new)
+                };
+                let work = || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(k) = of.get(i) else { return };
+                        let c = one(k);
+                        made.lock()[i] = c;
+                    }
+                };
+                std::thread::scope(|s| {
+                    for _ in 0..AT_ONCE.min(of.len()) {
+                        s.spawn(work);
+                    }
+                });
+            }
+            all.append(&mut made.into_inner());
             if !lists.rules.is_empty() {
                 let text = lists.rules.join("\n");
                 let made_from = (text.clone(), None);
@@ -579,51 +615,47 @@ impl Filters {
         let mut s = self.0.status.lock();
         let was = std::mem::take(&mut s.lists);
         let all = kept.iter().zip(rules).map(|(k, rules)| {
-            let name = if k.own { k.url.clone() } else { k.file.clone() };
+            let name = k.name().to_string();
             let problem = was.iter().find(|l| l.name == name).and_then(|l| l.problem.clone());
             ListStatus { name, rules, problem }
         });
         s.lists = all.collect();
-        s.updated = kept.iter().map(|l| checked(dir, l)).min().flatten();
+        s.sum_up(dir, &kept);
         tracing::info!(rules = s.rules, ms = t.elapsed().as_millis() as u64, "filter lists ready");
     }
 
-    /// How long until a list is to be asked for again.
-    fn due_in(&self, dir: &Path) -> Duration {
-        let of = |s: &Kept| {
-            let age = checked(dir, s)?.elapsed().unwrap_or(Duration::MAX);
-            Some(expires(&path(dir, s)).saturating_sub(age))
-        };
-        self.0.lists.lock().kept().iter().map(|s| of(s).unwrap_or_default()).min().unwrap_or(SELDOM)
+    /// Whether a list couldn't be had the last time.
+    fn failed(&self, k: &Kept) -> bool {
+        self.0.status.lock().lists.iter().any(|l| l.name == k.name() && l.problem.is_some())
     }
 
-    /// Gets the lists that are due (`all`: every one), and uses them.
-    async fn update(&self, net: &NetClient, dir: &Path, all: bool) -> Result<(), String> {
-        let mut problem = Ok(());
-        let mut new = false;
+    /// Whether a list is to be asked for now. One that failed waits until it is `late`.
+    fn wants(&self, dir: &Path, k: &Kept, late: bool) -> bool {
+        if self.failed(k) { late } else { due(dir, k).is_zero() }
+    }
+
+    /// How long until a list is to be asked for again, but for those that failed.
+    fn due_in(&self, dir: &Path) -> Duration {
         let kept = self.0.lists.lock().kept();
-        for s in &kept {
-            let p = path(dir, s);
-            let due = checked(dir, s).is_none_or(|t| t.elapsed().unwrap_or(Duration::MAX) >= expires(&p));
-            if !due && !all {
-                continue;
-            }
-            let got = get(net, s, &p).await;
-            let name = if s.own { &s.url } else { &s.file };
-            if let Some(l) = self.0.status.lock().lists.iter_mut().find(|l| l.name == *name) {
+        kept.iter().filter(|k| !self.failed(k)).map(|k| due(dir, k)).min().unwrap_or(SELDOM)
+    }
+
+    /// Gets these lists, and uses them.
+    async fn update(&self, net: &NetClient, dir: &Path, wanted: &[Kept]) {
+        let mut new = false;
+        for k in wanted {
+            let got = get(net, k, &path(dir, k)).await;
+            if let Some(l) = self.0.status.lock().lists.iter_mut().find(|l| l.name == k.name()) {
                 l.problem = got.as_ref().err().cloned();
             }
-            match got {
-                Ok(changed) => new |= changed,
-                Err(why) => problem = Err(format!("{}: {why}", s.title)),
-            }
+            new |= got.unwrap_or(false);
         }
         if new {
             self.reload(dir).await;
         } else {
-            self.0.status.lock().updated = kept.iter().map(|l| checked(dir, l)).min().flatten();
+            let kept = self.0.lists.lock().kept();
+            self.0.status.lock().sum_up(dir, &kept);
         }
-        problem
     }
 }
 
@@ -653,6 +685,12 @@ fn matching(engines: &[Arc<Compiled>], r: &AdRequest) -> Option<BlockedBy> {
     let (i, found) = by?;
     let excepted = engines[..i].iter().any(|c| c.engine.check_network_request_subset(r, true, false).exception.is_some());
     (!excepted).then_some(found)
+}
+
+/// How long until a list is to be asked for again.
+fn due(dir: &Path, k: &Kept) -> Duration {
+    let age = checked(dir, k).map(|t| t.elapsed().unwrap_or(Duration::MAX));
+    age.map_or(Duration::ZERO, |age| expires(&path(dir, k)).saturating_sub(age))
 }
 
 fn path(dir: &Path, s: &Kept) -> PathBuf {
@@ -725,7 +763,7 @@ async fn get(net: &NetClient, s: &Kept, to: &Path) -> Result<bool, String> {
     // The cache may know that the list is still the same, but not decide that by itself.
     let headers = vec![("cache-control".into(), "no-cache".into())];
     let req = Request { credentials: false, destination: Destination::Fetch, headers, ..Request::document(url) };
-    let r = net.with_timeout(GET_WAIT).fetch(req, &|_, _| {}).await.map_err(|e| e.to_string())?;
+    let r = net.with_timeout(GET_WAIT).always_secure().fetch(req, &|_, _| {}).await.map_err(|e| e.to_string())?;
     if !r.status.is_success() || r.url.scheme() != "https" {
         return Err(format!("the server answered with {}", r.status.as_u16()));
     }
@@ -1008,6 +1046,38 @@ mod tests {
         // The page of a tab is the user's choice.
         let own = net.fetch(Request::document(to("/ads/1")), &|_, _| {}).await;
         assert!(!matches!(own, Err(NetError::Blocked)));
+    }
+
+    /// One list that fails isn't a reason to get the others again, nor is every edit one to
+    /// ask for it.
+    #[tokio::test]
+    async fn only_what_failed_is_asked_for_again() {
+        let dir = std::env::temp_dir().join(format!("oxide-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = Filters::new(dir.clone());
+        let own: Vec<String> = (0..100).map(|i| format!("https://lists.example/{i}.txt")).collect();
+        f.set_lists(Lists { known: Vec::new(), own, rules: vec!["||mine.example^".into()] });
+        let kept = f.0.lists.lock().kept();
+        assert_eq!(kept.len(), MOST_OWN);
+        for (i, k) in kept.iter().enumerate().skip(1) {
+            std::fs::write(path(&dir, k), format!("||ads{i}.example^\n")).unwrap();
+        }
+        f.reload(&dir).await;
+        let s = f.status();
+        assert_eq!((s.lists.len(), s.lists[0].rules, s.lists[5].rules, s.rules), (MOST_OWN, None, Some(1), MOST_OWN));
+        assert_eq!(&*f.0.engines.read()[4].title, kept[5].title, "in their order");
+        let wanted = |late| kept.iter().filter(|k| f.wants(&dir, k, late)).count();
+        assert_eq!((wanted(false), f.due_in(&dir)), (1, Duration::ZERO), "the one that isn't here");
+        f.0.status.lock().lists[0].problem = Some("no".into());
+        f.reload(&dir).await;
+        assert!(f.status().problem.is_some_and(|p| p.contains("0.txt")));
+        assert_eq!((wanted(false), wanted(true)), (0, 1), "it waits, and the others aren't due");
+        assert!(f.due_in(&dir) > Duration::from_secs(3600));
+        f.set_lists(Lists { known: Vec::new(), own: vec![kept[1].url.clone()], rules: Vec::new() });
+        f.reload(&dir).await;
+        assert_eq!(f.status().problem, None, "of a list that is gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Rules nobody would write are read, or not, and do no harm.
