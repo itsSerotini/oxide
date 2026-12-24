@@ -137,14 +137,16 @@ fn lay_out(
     // Absolutely positioned boxes whose containing block is the initial containing block.
     // Those inside them that are fixed join the queue.
     let icb = Rect::new(-frag.rect.x, -frag.rect.y, viewport_w, viewport_h);
+    let mut follows_height = follows_height(&root.style, false);
     loop {
         let pending = std::mem::take(&mut ctx.abs[0].pending);
         if pending.is_empty() {
             break;
         }
+        follows_height |= pending.iter().any(|b| self::follows_height(&b.style, true));
         ctx.absolutes(pending, icb, &mut frag);
     }
-    let content_h = (frag.rect.bottom() + m_root.b).max(bfc.bottom()).max(viewport_h);
+    let content_h = (frag.rect.bottom() + m_root.b).max(bfc.bottom());
 
     // Canvas background: the root's, else the body's (CSS Backgrounds §2.11.2).
     let canvas = Some(root.style.background()).filter(|c| c.a > 0).or_else(|| body.map(|b| b.style.background()).filter(|c| c.a > 0));
@@ -158,6 +160,8 @@ fn lay_out(
     let memos = ctx.memos;
     let mut list = display::flatten(&frag, viewport_w, content_h, canvas);
     list.revision = doc.revision;
+    (list.content_height, list.follows_height) = (list.height, follows_height);
+    list.height = list.height.max(viewport_h);
     let inlines = inline_extents(doc, styles, &list);
     let geometry = Arc::make_mut(&mut list.geometry);
     geometry.inlines = inlines;
@@ -274,6 +278,13 @@ fn clamp_intrinsic_width(s: &ComputedStyle, w: f32) -> f32 {
 fn definite(l: LPA, base: Option<f32>) -> Option<f32> {
     let l = l.lp()?;
     if l.percent != 0.0 { Some(l.resolve(base?)) } else { Some(l.px) }
+}
+
+/// Whether how high a box is, or where, depends on the height of its containing block.
+fn follows_height(s: &ComputedStyle, absolute: bool) -> bool {
+    let by = |l: LPA| l.lp().is_some_and(|l| l.percent != 0.0);
+    let sizes = [s.height, s.min_height, s.max_height.map_or(LPA::Auto, LPA::Lp), s.inset.top, s.inset.bottom];
+    sizes.into_iter().any(by) || absolute && !s.inset.bottom.is_auto()
 }
 
 /// Clamps a border-box height by `min-height` and `max-height`.

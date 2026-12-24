@@ -1,4 +1,4 @@
-//! Renders a loaded page: runs layout (cached per tab and viewport width), paints the
+//! Renders a loaded page: runs layout (cached per tab and viewport size), paints the
 //! display list into the viewport frame with culling and clips, and handles link
 //! hover and clicks.
 
@@ -82,13 +82,14 @@ impl TextMeasurer for PageMeasurer<'_> {
     }
 }
 
-/// A page laid out for one viewport width.
+/// A page laid out for one viewport size.
 pub struct CachedLayout {
     /// The page snapshot it was laid out from (held, so its address can't be reused).
     page: Arc<Page>,
     /// The navigation it belongs to: a stale layout is only shown for the same one.
     nav: u64,
     width: f32,
+    height: f32,
     /// The page's image-store version the layout used (intrinsic sizes).
     images: u64,
     /// The time its animations were at.
@@ -103,7 +104,7 @@ pub struct CachedLayout {
 
 impl CachedLayout {
     fn new(job: &LayoutJob, (list, stats): (DisplayList, LayoutStats), time: Duration) -> Self {
-        let LayoutJob { nav, page, width, images, at, .. } = job;
+        let LayoutJob { nav, page, width, height, images, at, .. } = job;
         tracing::debug!(
             url = %page.url,
             width,
@@ -114,12 +115,13 @@ impl CachedLayout {
             "layout"
         );
         let (page, list) = (page.clone(), Arc::new(list));
-        CachedLayout { page, nav: *nav, width: *width, images: *images, at: *at, in_view: None, list, stats, time }
+        CachedLayout { page, nav: *nav, width: *width, height: *height, images: *images, at: *at, in_view: None, list, stats, time }
     }
 
-    fn matches(&self, page: &Arc<Page>, width: f32, images: u64, now: f64) -> bool {
+    fn matches(&self, page: &Arc<Page>, (width, height): (f32, f32), images: u64, now: f64) -> bool {
         Arc::ptr_eq(&self.page, page)
             && self.width == width
+            && self.list.same_at_height(self.height, height)
             && self.images == images
             && !page.animations.moved_on(self.at, now, |n| self.shows(n))
     }
@@ -139,6 +141,15 @@ struct LayoutJob {
     at: f64,
 }
 
+/// What makes a job another one: the page, its size and its images.
+type JobKey = (usize, f32, f32, u64);
+
+impl LayoutJob {
+    fn key(&self) -> JobKey {
+        (Arc::as_ptr(&self.page) as usize, self.width, self.height, self.images)
+    }
+}
+
 /// Lays pages out on its own thread, so a large page never stalls the UI.
 ///
 /// It measures text with its own [`TextSystem`]: the same fonts and shaper as the UI's,
@@ -150,8 +161,8 @@ pub struct LayoutWorker {
     done: std::sync::mpsc::Receiver<(LayoutJob, Option<CachedLayout>)>,
     /// Pages that couldn't be laid out, for the window to give their tabs a crash page.
     failed: Vec<(TabId, u64)>,
-    /// The job last sent per tab (page, width, images), so it isn't sent twice.
-    inflight: HashMap<TabId, (usize, f32, u64)>,
+    /// The job last sent per tab, so it isn't sent twice.
+    inflight: HashMap<TabId, JobKey>,
 }
 
 impl LayoutWorker {
@@ -197,8 +208,7 @@ impl LayoutWorker {
         let mut any = false;
         for (job, cached) in self.done.try_iter() {
             any = true;
-            let key = (Arc::as_ptr(&job.page) as usize, job.width, job.images);
-            if self.inflight.get(&job.tab) == Some(&key) {
+            if self.inflight.get(&job.tab) == Some(&job.key()) {
                 self.inflight.remove(&job.tab);
             }
             match cached {
@@ -224,7 +234,7 @@ impl LayoutWorker {
     }
 
     fn request(&mut self, job: LayoutJob) {
-        let key = (Arc::as_ptr(&job.page) as usize, job.width, job.images);
+        let key = job.key();
         if self.inflight.get(&job.tab) != Some(&key) {
             self.inflight.insert(job.tab, key);
             let _ = self.jobs.send(job);
@@ -302,7 +312,7 @@ fn resources_version(page: &Page) -> u64 {
     page.images.version() ^ (page.fonts.version() << 40)
 }
 
-/// The layout to paint for `page` at `width`.
+/// The layout to paint for `page` in a viewport of this size.
 ///
 /// With a worker, a missing or outdated layout is requested in the background and the
 /// last one for the same navigation is returned meanwhile (`None` until a new page's
@@ -323,7 +333,7 @@ pub fn layout_for(
     let images = resources_version(page);
     let job = LayoutJob { tab, nav, page: page.clone(), width, height, images, at: now };
     let Some(worker) = worker else {
-        if !cache.get(&tab).is_some_and(|c| c.matches(page, width, images, now)) {
+        if !cache.get(&tab).is_some_and(|c| c.matches(page, (width, height), images, now)) {
             let t = Instant::now();
             let out = lay_out(text, page, width, height, now);
             cache.insert(tab, CachedLayout::new(&job, out, t.elapsed()));
@@ -332,7 +342,7 @@ pub fn layout_for(
     };
     worker.collect(cache);
     if let Some(c) = cache.get(&tab)
-        && c.matches(page, width, images, now)
+        && c.matches(page, (width, height), images, now)
     {
         return Some(c.list.clone());
     }
@@ -1129,6 +1139,45 @@ mod worker_tests {
         assert_eq!(resized.width, 400.0);
         // Another navigation never sees this one's layout.
         assert!(layout_for(&mut cache, Some(&mut worker), TabId(1), 8, &page("<p>next</p>"), 400.0, 600.0, &mut text, 0.0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod height_tests {
+    use super::*;
+
+    /// Lays a page out in a window 600 px high, then in another. Returns both layouts.
+    fn resized(html: &str, height: f32) -> [Arc<DisplayList>; 2] {
+        let url = oxide_net::Url::parse(&format!("data:text/html,<!doctype html><body style='margin:0'>{html}")).unwrap();
+        let page = Arc::new(oxide_core::page::load_blocking(url, oxide_css::media::MediaContext::default()).unwrap());
+        let (mut cache, mut text) = (HashMap::new(), TextSystem::new());
+        [600.0, height].map(|h| layout_for(&mut cache, None, TabId(1), 1, &page, 800.0, h, &mut text, 0.0).unwrap())
+    }
+
+    fn bottom_of_last_box(list: &DisplayList) -> f32 {
+        list.geometry.hits.iter().map(|b| b.rect.y + b.rect.h).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn what_depends_on_the_height_follows_it() {
+        let bar = "<p>x</p><div style='position:fixed;bottom:0;height:30px;width:100px'>bar</div>";
+        let [_, lower] = resized(bar, 400.0);
+        assert_eq!(bottom_of_last_box(&lower), 400.0, "a bar at the bottom");
+        let full = "<style>html,body{height:100%25}</style><div style='height:100%25;width:9px'></div>";
+        let [_, lower] = resized(full, 400.0);
+        assert_eq!((bottom_of_last_box(&lower), lower.height), (400.0, 400.0), "percentages of the window");
+        let [_, higher] = resized("<p>short</p>", 900.0);
+        assert_eq!(higher.height, 900.0, "a page fills the window");
+    }
+
+    #[test]
+    fn a_height_that_doesnt_matter_lays_nothing_out() {
+        // (Something fixed at the top doesn't need the height either.)
+        let page = "<div style='position:fixed;top:0'>bar</div><div style='height:3000px'>long</div>";
+        for height in [400.0, 900.0] {
+            let [before, after] = resized(page, height);
+            assert!(Arc::ptr_eq(&before, &after));
+        }
     }
 }
 

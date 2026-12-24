@@ -583,6 +583,10 @@ pub struct DisplayList {
     pub geometry: Arc<Geometry>,
     pub width: f32,
     pub height: f32,
+    /// The height its content alone gives it: it is at least as high as the viewport.
+    pub content_height: f32,
+    /// Whether anything but `height` depends on how high the viewport is.
+    pub follows_height: bool,
     /// The canvas background (propagated from the root or body element).
     pub background: Option<Rgba>,
     /// Text fields' character geometry.
@@ -592,6 +596,12 @@ pub struct DisplayList {
 }
 
 impl DisplayList {
+    /// Whether the page, laid out for a viewport `from` high, looks the same in one `to`
+    /// high.
+    pub fn same_at_height(&self, from: f32, to: f32) -> bool {
+        from == to || !self.follows_height && self.content_height >= from.max(to)
+    }
+
     /// The first thing that is not the same in `other`, apart from rounding.
     pub fn difference(&self, other: &DisplayList) -> Option<String> {
         /// Compares two descriptions, numbers by their value.
