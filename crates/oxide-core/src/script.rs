@@ -118,6 +118,29 @@ impl Documents {
     }
 }
 
+/// What a new size may change in the styles of a document.
+struct Sized {
+    /// Which document, with which sheets. (Weak: their places aren't used again.)
+    of: (std::sync::Weak<oxide_html::Document>, std::sync::Weak<Vec<Stylesheet>>),
+    /// The sheets of its components.
+    shadow: Vec<Arc<Stylesheet>>,
+    /// Whether anything is measured by the window.
+    units: bool,
+}
+
+impl Sized {
+    fn of(p: &Page, sheets: &[&Stylesheet]) -> Self {
+        let shadow = oxide_css::style::sheets_in_shadow_trees(&p.document);
+        let all: Vec<&Stylesheet> = sheets.iter().copied().chain(shadow.iter().map(|s| &**s)).collect();
+        let units = oxide_css::dependence::uses_viewport_units(&all, &p.document);
+        Self { of: (Arc::downgrade(&p.document), Arc::downgrade(&p.sheets)), shadow, units }
+    }
+
+    fn is_of(&self, p: &Page) -> bool {
+        self.of.0.as_ptr() == Arc::as_ptr(&p.document) && self.of.1.as_ptr() == Arc::as_ptr(&p.sheets)
+    }
+}
+
 /// What the user wants of documents on the page `top`.
 fn wants(net: &NetClient, top: &Url) -> oxide_js::Wants {
     let p = net.policy();
@@ -369,7 +392,7 @@ pub fn spawn(
         },
         closing: closing.clone(),
         log,
-        viewport_units: None,
+        sized: None,
         storage: storage.clone(),
         storage_key: storage_key.clone(),
         storage_id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
@@ -493,8 +516,8 @@ struct Broker {
     closing: Arc<AtomicBool>,
     /// The tab's DevTools log (console output, blocked requests).
     log: Option<SharedLog>,
-    /// Whether the current document's styles use viewport units, keyed by document and sheets.
-    viewport_units: Option<((usize, usize), bool)>,
+    /// What a new size may change in the styles of a document.
+    sized: Option<Sized>,
     storage: Arc<crate::storage::LocalStorage>,
     /// Whose `localStorage` the page uses (`None`: an opaque origin).
     storage_key: Option<crate::storage::StorageKey>,
@@ -1285,21 +1308,15 @@ impl Broker {
         }
         let hide = p.hiding.as_ref().map(|h| h.current());
         let refs: Vec<&Stylesheet> = p.sheets.iter().chain(hide.as_deref()).collect();
-        // Components have sheets of their own.
-        let shadow = oxide_css::style::sheets_in_shadow_trees(&p.document);
-        let all: Vec<&Stylesheet> = refs.iter().copied().chain(shadow.iter().map(|s| &**s)).collect();
+        // Components have sheets of their own. (A window that is dragged has many sizes.)
+        if self.sized.as_ref().is_none_or(|s| !s.is_of(&p)) {
+            self.sized = Some(Sized::of(&p, &refs));
+        }
+        let Some(sized) = &self.sized else { return };
+        let all: Vec<&Stylesheet> = refs.iter().copied().chain(sized.shadow.iter().map(|s| &**s)).collect();
         let size_changed = (p.media.width, p.media.height) != (media.width, media.height);
-        let doc_key = (Arc::as_ptr(&p.document) as usize, Arc::as_ptr(&p.sheets) as usize);
-        let vp_units = match self.viewport_units {
-            Some((k, v)) if k == doc_key => v,
-            _ => {
-                let v = oxide_css::dependence::uses_viewport_units(&all, &p.document);
-                self.viewport_units = Some((doc_key, v));
-                v
-            }
-        };
         let text = |m: &oxide_css::media::MediaContext| (m.font_size, m.min_font_size);
-        let restyle = (size_changed && vp_units)
+        let restyle = (size_changed && sized.units)
             || text(&p.media) != text(&media)
             || oxide_css::dependence::media_results(&all, &p.media) != oxide_css::dependence::media_results(&all, &media);
         if !restyle {

@@ -2119,9 +2119,11 @@ fn shadow_sheets(doc: &Document) -> ShadowSheets {
     out
 }
 
-/// Every sheet of the shadow trees of `doc`.
+/// The sheets of the shadow trees of `doc`, each once however many trees have it.
 pub fn sheets_in_shadow_trees(doc: &Document) -> Vec<Arc<Stylesheet>> {
-    shadow_sheets(doc).into_iter().flat_map(|(_, sheets)| sheets).collect()
+    let mut seen = std::collections::HashSet::new();
+    let all = shadow_sheets(doc).into_iter().flat_map(|(_, sheets)| sheets);
+    all.filter(|s| seen.insert(Arc::as_ptr(s))).collect()
 }
 
 /// Rule indexes for every tree scope: the document's, and one per distinct set of
