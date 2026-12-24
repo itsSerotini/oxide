@@ -217,8 +217,11 @@ pub(crate) struct State {
     pub doc: Document,
     pub url: Url,
     pub viewport: (f32, f32),
-    /// The user wants less motion.
-    pub reduced_motion: bool,
+    /// What the user wants of pages, for media queries (its size is `viewport`).
+    pub prefers: oxide_css::media::MediaContext,
+    pub wants: crate::Wants,
+    /// The user has done something in the page.
+    pub activated: bool,
     pub motion: crate::motion::Motion,
     pub dirty: bool,
     /// Counts changes to the document, and to what decides its stylesheets.
@@ -368,6 +371,7 @@ pub(crate) fn install_frame(doc: Document, url: Url, viewport: (f32, f32), initi
         s.local_storage = p.local_storage.clone();
         s.loaded_from = p.base();
         s.principal = p.principal.clone();
+        (s.prefers, s.wants) = (p.prefers, p.wants.clone());
         s.modules.share_fetcher(&p.modules);
     });
     let realm = LAST.get() + 1;
@@ -435,7 +439,9 @@ impl State {
         State {
             doc,
             viewport,
-            reduced_motion: false,
+            prefers: Default::default(),
+            wants: Default::default(),
+            activated: false,
             motion: Default::default(),
             dirty: false,
             generation: 0,
@@ -1409,6 +1415,25 @@ fn viewport(_: &mut Call) -> Result<Value> {
     Ok(Value::list([Value::from(w), Value::from(h)]))
 }
 
+/// `wants()`: the languages the user reads, the best first, and what sound and video may do
+/// now by themselves (`"block"`, `"muted"` or `""`: anything).
+fn wants(_: &mut Call) -> Result<Value> {
+    with(|st| {
+        let play = match st.wants.autoplay {
+            _ if st.activated => "",
+            crate::Autoplay::Allow => "",
+            crate::Autoplay::Muted => "muted",
+            crate::Autoplay::Block => "block",
+        };
+        Ok(Value::list([Value::from(play)].into_iter().chain(st.wants.languages.iter().map(|l| Value::from(l.as_str())))))
+    })
+}
+
+/// How many device pixels a CSS pixel is.
+fn pixel_ratio(_: &mut Call) -> Result<Value> {
+    Ok(Value::from(with(|st| st.prefers.device_pixel_ratio)))
+}
+
 /// Local storage per origin: `lsGet(key)`, `lsKeys()`, `lsSet(key, value)` (false when over
 /// the quota), `lsRemove(key)`, `lsClear()`. Writes are also sent to the browser.
 fn ls_get(c: &mut Call) -> Result<Value> {
@@ -2010,6 +2035,8 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("saveData", save_data, 3),
         ("menu", menu, 2),
         ("viewport", viewport, 0),
+        ("wants", wants, 0),
+        ("pixelRatio", pixel_ratio, 0),
         ("postMessage", post_message, 4),
         ("decodeUtf8", decode_utf8, 1),
         ("lsGet", ls_get, 1),

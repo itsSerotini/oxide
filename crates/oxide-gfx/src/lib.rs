@@ -20,4 +20,4 @@ pub use geom::{Point, Rect};
 pub use image::ImageDraw;
 pub use renderer::{FrameStats, Gfx, Offscreen};
 pub use scene::{Layer, Quad, Scene, TextItem};
-pub use text::{FontRole, TextKey, TextMetrics, TextStyle, TextSystem};
+pub use text::{FontRole, PageFonts, TextKey, TextMetrics, TextStyle, TextSystem};

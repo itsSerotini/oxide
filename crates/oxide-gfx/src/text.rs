@@ -60,6 +60,14 @@ enum FamilyName {
     SansSerif,
 }
 
+/// The fonts pages get where they name none, or only a kind (empty: Oxide's choice).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageFonts {
+    pub serif: String,
+    pub sans: String,
+    pub mono: String,
+}
+
 struct Entry {
     size: f32,
     buffer: Buffer,
@@ -81,6 +89,12 @@ pub struct TextSystem {
     frame: u64,
     ui_family: String,
     mono_family: String,
+    /// What the user chose for the window instead of them.
+    own_ui: Option<String>,
+    own_mono: Option<String>,
+    page_fonts: std::sync::Arc<PageFonts>,
+    /// New whenever the window's or the pages' fonts are.
+    version: usize,
     /// Installed families, lower-cased → real name.
     installed: HashMap<String, String>,
     families: Vec<FamilyName>,
@@ -194,6 +208,10 @@ impl TextSystem {
             frame: 0,
             ui_family,
             mono_family,
+            own_ui: None,
+            own_mono: None,
+            page_fonts: Default::default(),
+            version: 0,
             installed,
             families: Vec::new(),
             family_ids: HashMap::new(),
@@ -203,11 +221,45 @@ impl TextSystem {
     }
 
     pub fn ui_family(&self) -> &str {
-        &self.ui_family
+        self.own_ui.as_ref().unwrap_or(&self.ui_family)
     }
 
     pub fn mono_family(&self) -> &str {
-        &self.mono_family
+        self.own_mono.as_ref().unwrap_or(&self.mono_family)
+    }
+
+    /// The names of the fonts that are installed, in order.
+    pub fn families(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.installed.iter().filter(|(k, name)| **k == name.to_lowercase()).map(|(_, n)| n.clone()).collect();
+        v.sort_by_key(|n| n.to_lowercase());
+        v
+    }
+
+    fn installed(&self, name: &str) -> Option<String> {
+        self.installed.get(&name.trim().to_lowercase()).cloned()
+    }
+
+    /// The fonts of the window's own text (empty, or not installed: Oxide's choice).
+    pub fn set_ui_fonts(&mut self, ui: &str, mono: &str) {
+        let new = (self.installed(ui), self.installed(mono));
+        if new != (self.own_ui.clone(), self.own_mono.clone()) {
+            (self.own_ui, self.own_mono) = new;
+            self.version += 1;
+        }
+    }
+
+    pub fn page_fonts(&self) -> &std::sync::Arc<PageFonts> {
+        &self.page_fonts
+    }
+
+    /// The fonts pages get where they name only a kind. Stacks resolve again.
+    pub fn set_page_fonts(&mut self, fonts: &std::sync::Arc<PageFonts>) {
+        if self.page_fonts != *fonts {
+            self.page_fonts = fonts.clone();
+            self.family_ids.clear();
+            self.widths.clear();
+            self.version += 1;
+        }
     }
 
     /// Adds a web font (TrueType/OpenType data) that pages call `css_family`. Returns
@@ -225,12 +277,13 @@ impl TextSystem {
         // may measure otherwise.
         self.family_ids.clear();
         self.widths.clear();
+        self.version += 1;
         true
     }
 
-    /// Changes whenever a web font is added.
+    /// Changes whenever a web font is added, or the user chooses others.
     pub fn fonts_version(&self) -> usize {
-        self.web_fonts.len()
+        self.version
     }
 
     /// Resolves a CSS `font-family` stack to the first family that is installed.
@@ -242,10 +295,11 @@ impl TextSystem {
         let mut chosen = None;
         for name in stack {
             let lower = name.trim().to_lowercase();
+            let own = |wanted: &str| self.installed(wanted).map(FamilyName::Named);
             let f = match lower.as_str() {
-                "serif" | "ui-serif" => Some(FamilyName::Serif),
-                "sans-serif" => Some(FamilyName::SansSerif),
-                "monospace" | "ui-monospace" => Some(FamilyName::Named(self.mono_family.clone())),
+                "serif" | "ui-serif" => own(&self.page_fonts.serif).or(Some(FamilyName::Serif)),
+                "sans-serif" => own(&self.page_fonts.sans).or(Some(FamilyName::SansSerif)),
+                "monospace" | "ui-monospace" => own(&self.page_fonts.mono).or_else(|| Some(FamilyName::Named(self.mono_family.clone()))),
                 "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" | "segoe ui" => {
                     Some(FamilyName::Named(self.ui_family.clone()))
                 }
@@ -262,7 +316,7 @@ impl TextSystem {
                 break;
             }
         }
-        let fam = chosen.unwrap_or(FamilyName::Serif);
+        let fam = chosen.or_else(|| self.installed(&self.page_fonts.serif).map(FamilyName::Named)).unwrap_or(FamilyName::Serif);
         let id = self.families.iter().position(|f| *f == fam).unwrap_or_else(|| {
             self.families.push(fam);
             self.families.len() - 1
@@ -273,10 +327,12 @@ impl TextSystem {
 
     fn key(&self, style: &TextStyle, text: &str) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        if matches!(style.role, FontRole::Family(_)) {
-            // Another weight of a page's font shapes the same text otherwise. (What was
-            // shaped before keeps its key: a scene may refer to it.)
-            self.web_fonts.len().hash(&mut h);
+        // Another weight of a page's font shapes the same text otherwise, and so does another
+        // font for the window. (What was shaped before keeps its key: a scene may refer to it.)
+        match style.role {
+            FontRole::Family(_) => self.web_fonts.len().hash(&mut h),
+            FontRole::Ui => self.own_ui.hash(&mut h),
+            FontRole::Mono => self.own_mono.hash(&mut h),
         }
         text.hash(&mut h);
         style.size.to_bits().hash(&mut h);
@@ -294,8 +350,8 @@ impl TextSystem {
         buffer.set_wrap(if style.wrap.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
         buffer.set_size(style.wrap, None);
         let family = match style.role {
-            FontRole::Ui => Family::Name(&self.ui_family),
-            FontRole::Mono => Family::Name(&self.mono_family),
+            FontRole::Ui => Family::Name(self.own_ui.as_ref().unwrap_or(&self.ui_family)),
+            FontRole::Mono => Family::Name(self.own_mono.as_ref().unwrap_or(&self.mono_family)),
             FontRole::Family(i) => match self.families.get(i as usize) {
                 Some(FamilyName::Named(n)) => Family::Name(n),
                 Some(FamilyName::SansSerif) => Family::SansSerif,
@@ -465,6 +521,33 @@ mod web_font_tests {
         let web = ts.measure_width(&style(after), "iiii").width;
         let installed = ts.measure_width(&style(FontRole::Mono), "iiii").width;
         assert!((web - installed).abs() < 0.01, "same font, same width: {web} vs {installed}");
+    }
+
+    #[test]
+    fn the_user_chooses_fonts_for_the_window_and_for_pages() {
+        let mut ts = TextSystem::new();
+        if !["arial", "courier new"].iter().all(|f| ts.installed.contains_key(*f)) {
+            return;
+        }
+        assert!(ts.families().iter().any(|f| f == "Arial"));
+        let style = |role| TextStyle { size: 16.0, line_height: 20.0, weight: 400, role, tracking: 0.0, wrap: None, italic: false };
+        let own = ts.measure(&style(FontRole::Ui), "iiiWWW").width;
+        let serif = ts.resolve_family(&["serif".into()]);
+        ts.set_ui_fonts("courier NEW", "no such font");
+        let wide = ts.measure(&style(FontRole::Ui), "iiiWWW").width;
+        assert!(wide != own && ts.ui_family() == "Courier New" && ts.own_mono.is_none());
+        let v = ts.fonts_version();
+        ts.set_page_fonts(&std::sync::Arc::new(PageFonts { serif: "Courier New".into(), ..Default::default() }));
+        assert!(ts.fonts_version() > v);
+        for stack in [&["serif".to_string()][..], &[], &["Nothing Like It".to_string()]] {
+            let now = ts.resolve_family(stack);
+            assert_ne!(now, serif);
+            assert_eq!(ts.measure_width(&style(now), "iiiWWW").width, wide);
+        }
+        ts.set_ui_fonts("", "");
+        ts.set_page_fonts(&Default::default());
+        assert_eq!(ts.resolve_family(&["serif".into()]), serif);
+        assert_eq!(ts.measure(&style(FontRole::Ui), "iiiWWW").width, own);
     }
 
     #[test]

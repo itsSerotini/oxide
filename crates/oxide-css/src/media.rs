@@ -5,7 +5,7 @@ use crate::tokenizer::Token;
 use crate::values::{LengthContext, math};
 
 /// What media queries are evaluated against.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MediaContext {
     /// Viewport size in CSS px.
     pub width: f32,
@@ -13,11 +13,29 @@ pub struct MediaContext {
     pub dark: bool,
     pub device_pixel_ratio: f32,
     pub reduced_motion: bool,
+    /// The size of text where a page doesn't say (`medium`), and the smallest it may have.
+    pub font_size: f32,
+    pub min_font_size: f32,
+}
+
+impl MediaContext {
+    /// What isn't about the size of the viewport is the same.
+    pub fn same_wants(&self, o: &Self) -> bool {
+        *self == MediaContext { width: self.width, height: self.height, ..*o }
+    }
 }
 
 impl Default for MediaContext {
     fn default() -> Self {
-        Self { width: 1280.0, height: 800.0, dark: false, device_pixel_ratio: 1.0, reduced_motion: false }
+        Self {
+            width: 1280.0,
+            height: 800.0,
+            dark: false,
+            device_pixel_ratio: 1.0,
+            reduced_motion: false,
+            font_size: 16.0,
+            min_font_size: 0.0,
+        }
     }
 }
 
@@ -122,12 +140,12 @@ fn in_parens(c: &CV, ctx: &MediaContext) -> Option<bool> {
 }
 
 /// A feature value in canonical units (px for lengths, dppx for resolutions).
-fn value(c: &CV) -> Option<f32> {
+fn value(c: &CV, em: f32) -> Option<f32> {
     match c {
         CV::Token(Token::Number(n)) => Some(*n),
         CV::Token(Token::Dimension(n, u)) => Some(match u.as_str() {
             "px" => *n,
-            "em" | "rem" => n * 16.0,
+            "em" | "rem" => n * em,
             "pt" => n * 96.0 / 72.0,
             "pc" => n * 16.0,
             "in" => n * 96.0,
@@ -140,7 +158,7 @@ fn value(c: &CV) -> Option<f32> {
         }),
         CV::Function { name, args } => {
             // `em` is the initial font size here, whatever the page sets.
-            let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_width: 0.0, viewport_height: 0.0 };
+            let ctx = LengthContext { font_size: em, root_font_size: em, viewport_width: 0.0, viewport_height: 0.0 };
             math(name, args, &ctx)
         }
         _ => None,
@@ -170,10 +188,10 @@ fn compare(actual: f32, op: &str, v: f32) -> bool {
 }
 
 /// Parses `a/b` ratios and plain values.
-fn parse_value(v: &[CV]) -> Option<f32> {
+fn parse_value(v: &[CV], em: f32) -> Option<f32> {
     match v {
-        [x] => value(x),
-        [a, CV::Token(Token::Delim('/')), b] => Some(value(a)? / value(b)?.max(f32::EPSILON)),
+        [x] => value(x, em),
+        [a, CV::Token(Token::Delim('/')), b] => Some(value(a, em)? / value(b, em)?.max(f32::EPSILON)),
         _ => None,
     }
 }
@@ -208,7 +226,7 @@ fn feature(f: &[CV], ctx: &MediaContext) -> bool {
                 _ => false,
             };
         }
-        let Some(v) = parse_value(rest) else { return false };
+        let Some(v) = parse_value(rest, ctx.font_size) else { return false };
         let (base, op) = if let Some(b) = name.strip_prefix("min-") {
             (b, ">=")
         } else if let Some(b) = name.strip_prefix("max-") {
@@ -223,7 +241,7 @@ fn feature(f: &[CV], ctx: &MediaContext) -> bool {
         return feature_value(base, ctx).is_some_and(|a| compare(a, op, v));
     }
     // Range syntax: `width >= 600px`, `400px <= width < 800px`.
-    let parts = split_range(f);
+    let parts = split_range(f, ctx.font_size);
     match parts.as_slice() {
         [Part::Name(n), Part::Op(op), Part::Value(v)] => feature_value(n, ctx).is_some_and(|a| compare(a, op, *v)),
         [Part::Value(v), Part::Op(op), Part::Name(n)] => feature_value(n, ctx).is_some_and(|a| compare(*v, op, a)),
@@ -240,7 +258,7 @@ enum Part {
     Value(f32),
 }
 
-fn split_range(f: &[CV]) -> Vec<Part> {
+fn split_range(f: &[CV], em: f32) -> Vec<Part> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < f.len() {
@@ -263,13 +281,13 @@ fn split_range(f: &[CV]) -> Vec<Part> {
             other => {
                 // Ratio values: `16/9`.
                 if let (Some(CV::Token(Token::Delim('/'))), Some(b)) = (f.get(i + 1), f.get(i + 2))
-                    && let (Some(a), Some(b)) = (value(other), value(b))
+                    && let (Some(a), Some(b)) = (value(other, em), value(b, em))
                 {
                     out.push(Part::Value(a / b.max(f32::EPSILON)));
                     i += 3;
                     continue;
                 }
-                match value(other) {
+                match value(other, em) {
                     Some(v) => out.push(Part::Value(v)),
                     None => return Vec::new(),
                 }

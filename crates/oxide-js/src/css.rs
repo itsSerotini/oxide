@@ -94,7 +94,7 @@ impl State {
     }
 
     pub fn media(&self) -> MediaContext {
-        MediaContext { width: self.viewport.0, height: self.viewport.1, reduced_motion: self.reduced_motion, ..Default::default() }
+        MediaContext { width: self.viewport.0, height: self.viewport.1, ..self.prefers }
     }
 
     /// The URL relative URLs in the page resolve against.

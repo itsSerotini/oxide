@@ -903,7 +903,7 @@ fn cascade_levels(
     styles: &mut Styles,
     room: &AtomicUsize,
 ) -> Option<usize> {
-    let initial = Arc::new(ComputedStyle::initial());
+    let initial = Arc::new(ComputedStyle { font_size: ctx.media.font_size, ..ComputedStyle::initial() });
     let old = from.map(|(_, old)| old);
     let mark_of = |n: NodeId| from.map_or(ALL, |(marks, _)| marks[n.index()]);
     let mut root_font_size = doc.document_element().and_then(|r| old?.get(r)).map_or(16.0, |s| s.font_size);

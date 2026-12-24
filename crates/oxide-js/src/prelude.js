@@ -1800,6 +1800,12 @@
     s.lastTimeupdate = now;
     fireMedia(el, 'timeupdate');
   }
+  // Until the user does something in the page, sound may be off by their wish.
+  const mediaVolume = (el, s) => {
+    const off = O.wants()[0] === 'muted';
+    if (off || s.hushed || s.muted !== null || s.volume !== 1 || el.hasAttribute('muted')) O.mediaCmd('volume', s.player, s.volume, el.muted || off);
+    s.hushed = off;
+  };
   function detachMedia(el, s) {
     if (s.player) { O.mediaCmd('detach', s.player); mediaPlayers.delete(s.player); s.player = 0; }
     if (s.source) { s.source._detach(); s.source = null; }
@@ -1811,7 +1817,7 @@
     mediaPlayers.set(s.player, el);
     s.currentSrc = resolved;
     O.mediaCmd('attachUrl', s.player, el.__oxideId, resolved);
-    if (s.muted !== null || s.volume !== 1 || el.hasAttribute('muted')) O.mediaCmd('volume', s.player, s.volume, el.muted);
+    mediaVolume(el, s);
     if (s.rate !== 1) O.mediaCmd('rate', s.player, s.rate);
     if (!s.paused) O.mediaCmd('play', s.player);
     return true;
@@ -1919,7 +1925,7 @@
       const s = mediaState(this);
       if (s.volume === v) return;
       s.volume = v;
-      if (s.player) O.mediaCmd('volume', s.player, v, this.muted);
+      if (s.player) O.mediaCmd('volume', s.player, v, this.muted || !!s.hushed);
       fireMedia(this, 'volumechange');
     }),
     muted: accessor(function () { const s = mediaState(this); return s.muted === null ? this.hasAttribute('muted') : s.muted; }, function (v) {
@@ -1927,7 +1933,7 @@
       v = !!v;
       if (this.muted === v) { s.muted = v; return; }
       s.muted = v;
-      if (s.player) O.mediaCmd('volume', s.player, s.volume, v);
+      if (s.player) O.mediaCmd('volume', s.player, s.volume, v || !!s.hushed);
       fireMedia(this, 'volumechange');
     }),
     defaultMuted: accessor(function () { return this.hasAttribute('muted'); }, function (v) { if (v) this.setAttribute('muted', ''); else this.removeAttribute('muted'); }),
@@ -1960,6 +1966,9 @@
       const s = mediaState(this);
       if (s.error && s.error.code === 4) return Promise.reject(new DOMException('The element has no supported sources.', 'NotSupportedError'));
       if (s.network === 0) loadMedia(this);
+      if (s.paused && O.wants()[0] === 'block') {
+        return Promise.reject(new DOMException("play() failed because the user didn't interact with the document first.", 'NotAllowedError'));
+      }
       if (s.ended && s.rate >= 0) seekMedia(this, 0);
       const p = new Promise((resolve, reject) => s.playPromises.push({ resolve, reject }));
       if (s.paused) {
@@ -2102,7 +2111,7 @@
       this._state.player = player;
       O.mediaCmd('attach', player, el.__oxideId, this._id);
       const s = mediaState(el);
-      if (s.muted !== null || s.volume !== 1 || el.hasAttribute('muted')) O.mediaCmd('volume', player, s.volume, el.muted);
+      mediaVolume(el, s);
       if (s.rate !== 1) O.mediaCmd('rate', player, s.rate);
       setTimeout(() => {
         if (this._state.el !== el) return;
@@ -2297,6 +2306,12 @@
         break;
     }
   };
+  // The user's languages, or what may play by itself, are others now.
+  global.__oxide_wants = () => {
+    for (const el of mediaPlayers.values()) { const s = mediaState(el); if (s.player) mediaVolume(el, s); }
+    if (languagesTold !== navigator.languages.join()) { languagesTold = navigator.languages.join(); dispatch(global, new Event('languagechange')); }
+  };
+  let languagesTold = '';
   // Elements the parser created with a source (or `autoplay`) load once scripts run.
   global.__oxide_mediaParsed = () => {
     for (const el of document.querySelectorAll('video, audio')) {
@@ -4840,6 +4855,12 @@
   };
   global.CSS = CSS;
 
+  let languageList = Object.freeze(['en-US', 'en']);
+  const userLanguages = () => {
+    const l = O.wants().slice(1);
+    if (l.length && l.join() !== languageList.join()) languageList = Object.freeze(l);
+    return languageList;
+  };
   const viewportPx = (i) => Math.floor(O.viewport()[i]);
   // ---------------------------------------------------------------- window
   const document = wrap(0);
@@ -4861,7 +4882,7 @@
     localStorage: localStorageArea, sessionStorage: sessionStorageArea, StorageEvent,
     navigator: {
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
-      vendor: '', language: 'en-US', languages: ['en-US', 'en'], onLine: true, cookieEnabled: true, hardwareConcurrency: 4,
+      vendor: '', get language() { return this.languages[0]; }, get languages() { return userLanguages(); }, onLine: true, cookieEnabled: true, hardwareConcurrency: 4,
       maxTouchPoints: 0, webdriver: false, doNotTrack: '1',
       // No plugins, and PDFs don't open in the browser.
       plugins: Object.assign(Object.create(PluginArray.prototype), { length: 0 }), mimeTypes: Object.assign(Object.create(MimeTypeArray.prototype), { length: 0 }),
@@ -4871,7 +4892,7 @@
     },
     // Whole CSS pixels, like the platform (`long`): servers reject fractional sizes.
     screen: { get width() { return viewportPx(0); }, get height() { return viewportPx(1); }, get availWidth() { return viewportPx(0); }, get availHeight() { return viewportPx(1); }, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, orientation: { type: "landscape-primary", angle: 0, addEventListener() {}, removeEventListener() {} } },
-    devicePixelRatio: 1, isSecureContext: true,
+    isSecureContext: true,
     performance,
     crypto: {
       // Every byte of the array from the OS CSPRNG (Math.random is neither secure nor
@@ -4978,6 +4999,7 @@
   function ComputedStyle(id, pseudo) { this[ownerId] = id; this[ownerPseudo] = pseudo; }
   ComputedStyle.prototype = computedMembers;
   const computedStyle = (id, pseudo) => new Proxy(new ComputedStyle(id, pseudo), declarationProxy);
+  Object.defineProperty(global, 'devicePixelRatio', { get: () => O.pixelRatio(), set(v) { Object.defineProperty(global, 'devicePixelRatio', { value: v, writable: true, configurable: true }); }, configurable: true });
   Object.defineProperty(global, 'innerWidth', { get: () => viewportPx(0), configurable: true });
   Object.defineProperty(global, 'innerHeight', { get: () => viewportPx(1), configurable: true });
 

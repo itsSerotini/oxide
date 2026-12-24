@@ -179,7 +179,7 @@ fn less_motion_is_a_media_feature() {
     let mut r = rt("<style>@media (prefers-reduced-motion: reduce) { p { width: 5px } }</style><p id=a></p>");
     run(&mut r, "window.m = matchMedia('(prefers-reduced-motion: reduce)'); window.heard = 0; m.addEventListener('change', () => heard++)");
     expect(&mut r, "m.matches", "false");
-    r.set_reduced_motion(true);
+    r.set_media(oxide_css::media::MediaContext { reduced_motion: true, ..Default::default() });
     expect(&mut r, "[m.matches, heard, css(a, 'width')].join()", "true,1,5px");
 }
 

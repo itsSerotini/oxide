@@ -2030,7 +2030,7 @@ impl Styles {
         };
         let mut s = base.clone();
         let mut props: Vec<Prop> = Vec::new();
-        declare(&mut s, decls.iter().filter(|d| !d.important), parent.unwrap_or(&initial), units, Some(work), |name| {
+        declare(&mut s, decls.iter().filter(|d| !d.important), parent.unwrap_or(&initial), (units, &self.media), Some(work), |name| {
             if let Some(p) = Prop::from_name(name)
                 && !props.contains(&p)
             {
@@ -2383,11 +2383,11 @@ fn cascade_one(
 
     let units = LengthContext {
         font_size: 0.0,
-        root_font_size: if is_root { 16.0 } else { root_font_size },
+        root_font_size: if is_root { ctx.media.font_size } else { root_font_size },
         viewport_width: ctx.media.width,
         viewport_height: ctx.media.height,
     };
-    declare(&mut s, decls.iter().map(|d| d.4), parent, units, None, |_| {});
+    declare(&mut s, decls.iter().map(|d| d.4), parent, (units, &ctx.media), None, |_| {});
 
     // Computed-value fixups.
     s.legacy_box &= matches!(s.display, Display::Flex | Display::InlineFlex);
@@ -2431,13 +2431,16 @@ fn declare<'a>(
     s: &mut ComputedStyle,
     decls: impl Iterator<Item = &'a Declaration> + Clone,
     parent: &ComputedStyle,
-    units: LengthContext,
+    (units, media): (LengthContext, &crate::media::MediaContext),
     mut work: Option<&mut usize>,
     mut set_name: impl FnMut(&str),
 ) {
     let initial = ComputedStyle::initial();
     // Two passes: font properties first, so em units elsewhere see the final font-size.
     for pass in 0..2 {
+        if pass == 1 && s.font_size > 0.0 {
+            s.font_size = s.font_size.max(media.min_font_size);
+        }
         for d in decls.clone() {
             if d.name.starts_with("--") {
                 continue;
@@ -2465,8 +2468,19 @@ fn declare<'a>(
             let dname = unprefix(&d.name);
             let mut set = |name: &str, v: &[CV]| {
                 set_name(name);
-                if pass == 1 && name == "font-size" {
-                    return; // already applied in pass 0 via the `font` shorthand
+                if name == "font-size" {
+                    if pass == 1 {
+                        return; // already applied in pass 0 via the `font` shorthand
+                    }
+                    // Sizes with a name go by the one the user wants.
+                    if media.font_size != 16.0
+                        && let Some(k) = keyword(v)
+                        && let Some((_, px)) =
+                            FONT_SIZE_KEYWORDS.iter().find(|(n, _)| *n == if k == "initial" { "medium" } else { k.as_str() })
+                    {
+                        s.font_size = px * media.font_size / 16.0;
+                        return;
+                    }
                 }
                 match keyword(v).as_deref() {
                     Some("inherit") => {
@@ -3083,6 +3097,18 @@ mod tests {
         assert!(span < outer);
         let st = compute_styles(&doc, &[], &StyleContext::default());
         assert_eq!(st.get(span).unwrap().color, Rgba::rgb(0xff0000));
+    }
+
+    /// The size the user wants counts where the page says none, and for what goes by it.
+    #[test]
+    fn the_users_text_size() {
+        let doc = oxide_html::parse("<p id=p>x</p><h1 id=h>y</h1><i id=i style='font-size:12px'>z</i><b id=b style='font-size:2px'>s</b>");
+        let sheet = parse_stylesheet("@media (min-width: 40em) { #p { color: red } }");
+        let media = MediaContext { width: 1000.0, font_size: 32.0, min_font_size: 9.0, ..Default::default() };
+        let s = compute_styles(&doc, &[&sheet], &StyleContext { media, ..Default::default() });
+        let size = |id| by_id(&doc, &s, id).font_size;
+        assert_eq!((size("p"), size("h"), size("i"), size("b")), (32.0, 64.0, 12.0, 9.0));
+        assert_ne!(by_id(&doc, &s, "p").color, Rgba::rgb(0xff0000), "40em are 1280px then");
     }
 
     #[test]

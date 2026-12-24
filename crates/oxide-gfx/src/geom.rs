@@ -67,6 +67,11 @@ impl Rect {
         Rect::new(c.x - self.w * s * 0.5, c.y - self.h * s * 0.5, self.w * s, self.h * s)
     }
 
+    /// Everything `z` times as large, from the window's corner.
+    pub fn zoomed(&self, z: f32) -> Rect {
+        Rect::new(self.x * z, self.y * z, self.w * z, self.h * z)
+    }
+
     pub fn translate(&self, dx: f32, dy: f32) -> Rect {
         Rect::new(self.x + dx, self.y + dy, self.w, self.h)
     }

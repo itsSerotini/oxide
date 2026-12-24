@@ -57,6 +57,26 @@ impl Quad {
         parts
     }
 
+    /// The same thing `z` times as large, from the window's corner. (Its clip isn't: it is
+    /// set last.)
+    pub fn zoomed(mut self, z: f32) -> Self {
+        let shadow = self.params[2] == KIND_SHADOW;
+        let all = |v: &mut [f32; 4]| v.iter_mut().for_each(|v| *v *= z);
+        all(&mut self.rect);
+        all(&mut self.line);
+        if shadow && self.params[1] > 0.0 {
+            // What it leaves out.
+            all(&mut self.border_color);
+            all(&mut self.color2);
+        }
+        self.params[0] *= z;
+        if !shadow {
+            self.params[1] *= z;
+        }
+        self.params[3] *= z;
+        self
+    }
+
     /// The same rect with its corner at (x, y).
     #[cfg(test)]
     pub(crate) fn at(mut self, x: f32, y: f32) -> Self {

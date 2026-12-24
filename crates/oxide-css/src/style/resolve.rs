@@ -67,7 +67,7 @@ impl Resolver {
             chain.push(n);
             next = style_parent(doc, n);
         }
-        let initial = Arc::new(ComputedStyle::initial());
+        let initial = Arc::new(ComputedStyle { font_size: ctx.media.font_size, ..ComputedStyle::initial() });
         for n in chain.into_iter().rev() {
             let e = doc.element(n)?;
             let mut rules = SmallVec::new();

@@ -471,15 +471,29 @@ impl Runtime {
         natives::with(|st| st.motion_came(after, effects));
     }
 
-    /// Whether the user wants less motion.
-    pub fn set_reduced_motion(&mut self, reduced: bool) {
+    /// What the user wants of pages (its size counts for nothing here).
+    pub fn set_media(&mut self, media: oxide_css::media::MediaContext) {
         let changed = natives::with(|st| {
-            let changed = std::mem::replace(&mut st.reduced_motion, reduced) != reduced;
+            let changed = !std::mem::replace(&mut st.prefers, media).same_wants(&media);
             st.sheet_generation += changed as u64;
             changed
         });
         if changed {
             self.call_global("__oxide_media", &[]);
+        }
+    }
+
+    pub fn set_wants(&mut self, wants: Wants) {
+        let changed = natives::with(|st| std::mem::replace(&mut st.wants, wants.clone()) != wants);
+        if changed {
+            self.call_global("__oxide_wants", &[]);
+        }
+    }
+
+    /// The user did something in the page: from now on it may play what it wants.
+    pub fn activate(&mut self) {
+        if natives::with(|st| !std::mem::replace(&mut st.activated, true) && st.wants.autoplay != Autoplay::Allow) {
+            self.call_global("__oxide_wants", &[]);
         }
     }
 
@@ -786,6 +800,24 @@ impl Runtime {
     }
 }
 
+/// What sound and video a page may start before the user does something in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Autoplay {
+    #[default]
+    Allow,
+    /// Without its sound.
+    Muted,
+    Block,
+}
+
+/// What the user wants of a page, besides what media queries tell.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct Wants {
+    /// The languages they read, the best first (none: Oxide's own).
+    pub languages: Vec<String>,
+    pub autoplay: Autoplay,
+}
+
 /// A document for a frame of the page's own origin.
 pub struct FrameDocument {
     pub document: Document,
@@ -796,9 +828,8 @@ pub struct FrameDocument {
     pub base: Url,
     /// Whether its sandbox lets scripts run.
     pub scripts: bool,
-    pub viewport: (f32, f32),
-    /// The user wants less motion.
-    pub reduced_motion: bool,
+    pub media: oxide_css::media::MediaContext,
+    pub wants: Wants,
 }
 
 /// Same-origin frames. Their documents live in the page's runtime as *realms*, so scripts
@@ -842,11 +873,12 @@ impl Runtime {
             }
             self.close_frame(old, false);
         }
-        let realm = self.within(parent, |_| natives::install_frame(doc.document, doc.url, doc.viewport, None));
+        let realm = self.within(parent, |_| natives::install_frame(doc.document, doc.url, (doc.media.width, doc.media.height), None));
         self.engine.show_frame(realm, key);
         self.within(realm, |rt| {
             rt.set_identity(doc.principal, doc.base, doc.scripts);
-            rt.set_reduced_motion(doc.reduced_motion);
+            rt.set_media(doc.media);
+            rt.set_wants(doc.wants);
         });
         Some((realm, false))
     }

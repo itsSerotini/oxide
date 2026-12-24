@@ -35,8 +35,8 @@ fn document(url: &str, html: &str) -> FrameDocument {
         base: url.clone(),
         scripts: true,
         url,
-        viewport: (300.0, 150.0),
-        reduced_motion: false,
+        media: oxide_css::media::MediaContext { width: 300.0, height: 150.0, ..Default::default() },
+        wants: Default::default(),
     }
 }
 
