@@ -7,6 +7,9 @@
 //! - **While it comes** a file has a name of ours (`.oxide-part`), so that nothing takes it
 //!   for what it isn't yet. Only when all of it is there does it get its own name, which is
 //!   never one that is taken ([`names`]).
+//! - **What was cut short** can go on later, also after a restart, if the server can tell
+//!   whether it still has the same file ([`oxide_net::resume`]). Its part stays until then,
+//!   or until its entry goes. One the user cancels is deleted at once.
 //! - **It is marked** as from the internet before its first byte is written, so Windows and
 //!   other programs are careful with it.
 //! - **Opening** is the user's own act. For programs it takes a second one.
@@ -19,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use oxide_net::resume::Partial;
 use oxide_net::{Destination, Download, NetClient, Request};
 use parking_lot::Mutex;
 use url::Url;
@@ -36,6 +40,10 @@ const ASKING_BYTES: usize = 64 << 20;
 const KEPT: usize = 200;
 /// How much is gathered before it is written.
 const WRITE: usize = 512 << 10;
+/// How often what came is made to last: after a crash or a power cut it goes on from there.
+const SAFE_EVERY: Duration = Duration::from_secs(5);
+/// Why a file isn't whole that was on its way as the window closed.
+const CLOSED: &str = "Oxide was closed before it was finished";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DownloadId(pub u64);
@@ -72,6 +80,8 @@ pub struct Item {
     pub asked: Option<Asked>,
     /// It waits for the user to say where it goes ([`Downloads::allow_as`]).
     pub choose: bool,
+    /// What is there of it, in the unfinished file at `path`, if it can go on from there.
+    pub part: Option<Partial>,
 }
 
 /// Whose request a download was: it decides which cookies go with it.
@@ -118,7 +128,24 @@ struct Entry {
     to: Option<PathBuf>,
     /// In place of one that is there: the user was asked.
     over: bool,
+    /// The user wants to say where it goes, once its server has said what it is.
+    save_as: bool,
     cancel: Arc<Cancel>,
+}
+
+impl Entry {
+    fn new(item: Item, what: Option<What>, again: Option<Box<Request>>, by: String) -> Self {
+        Self { item, what, again, hint: None, by, to: None, over: false, save_as: false, cancel: Arc::default() }
+    }
+
+    /// Deletes what is there of a file that won't go on.
+    fn drop_part(&mut self) {
+        if self.item.part.take().is_some()
+            && let Some(p) = self.item.path.take().filter(|p| is_part(p))
+        {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// A name from a page. It counts for files of the page's own origin.
@@ -132,6 +159,16 @@ pub struct Hint {
 struct Cancel {
     on: AtomicBool,
     wake: tokio::sync::Notify,
+    /// The window closes: what came is kept.
+    closing: AtomicBool,
+    closes: tokio::sync::Notify,
+}
+
+/// How far [`Downloads::run`] came.
+enum Came {
+    Whole(Part, String),
+    /// The user has to say where it goes.
+    Asks,
 }
 
 /// A response that is a file, on its way from the page loader to the list. Whoever comes
@@ -260,12 +297,36 @@ impl Downloads {
         let name = name_for(&d.head, None);
         let total = d.total();
         let again = (asked.method == oxide_net::Method::GET).then(|| Box::new(Request { destination: Destination::Download, ..asked }));
-        self.add(What::Open(Box::new(d)), again, name, &url, None, by, clicked, total)
+        self.add(What::Open(Box::new(d)), again, name, &url, None, by, clicked, total, false)
     }
 
     /// Gets `url` to save it: a link of a page with `download`, or one the user picked to
     /// save. `asker` is the document it is in.
     pub fn get(&self, url: Url, hint: Option<Hint>, asker: &oxide_net::Asker, in_frame: bool, clicked: bool) -> bool {
+        self.get_with(url, hint, asker, in_frame, clicked, false)
+    }
+
+    /// Like [`Downloads::get`], for a file whose place the user wants to choose: it asks once
+    /// the server has said what it is ([`Downloads::take_asks`]).
+    pub fn get_as(&self, url: Url, asker: &oxide_net::Asker, in_frame: bool) -> bool {
+        self.get_with(url, None, asker, in_frame, true, true)
+    }
+
+    /// Saves the page the user is on, as its server sends it: `url`, in a place they choose.
+    /// `asked_by`: the site that led there, as for the page itself.
+    pub fn save_page(&self, url: Url, title: &str, html: bool, asked_by: Option<String>) -> bool {
+        let mut req = Request { destination: Destination::Download, asked_by, ..Request::document(url.clone()) };
+        // Some servers have another answer for other programs.
+        req.headers.push(("accept".into(), PAGE.into()));
+        // (A title is no path.)
+        let name = if html { format!("{}.html", title.replace(['/', '\\'], "-")) } else { String::new() };
+        let hint = html.then(|| Hint { name, origin: url.clone() });
+        let name = names::safe(&hint.as_ref().map(|h| h.name.clone()).or_else(|| names::from_url(&url)).unwrap_or_default(), "");
+        let again = Some(Box::new(req.clone()));
+        self.add(What::Get(Box::new(req)), again, name, &url, hint, None, true, None, true)
+    }
+
+    fn get_with(&self, url: Url, hint: Option<Hint>, asker: &oxide_net::Asker, in_frame: bool, clicked: bool, save_as: bool) -> bool {
         // As if the link was followed.
         let mut req = Request::document(url.clone());
         req.destination = Destination::Download;
@@ -274,13 +335,13 @@ impl Downloads {
         let own = hint.as_ref().filter(|h| h.origin.origin() == url.origin()).map(|h| h.name.clone());
         let name = names::safe(&own.or_else(|| names::from_url(&url)).unwrap_or_default(), "");
         let again = Some(Box::new(req.clone()));
-        self.add(What::Get(Box::new(req)), again, name, &url, hint, Some(&asker.site), clicked, None)
+        self.add(What::Get(Box::new(req)), again, name, &url, hint, Some(&asker.site), clicked, None, save_as)
     }
 
     /// Saves something the page `by` made.
     pub fn save(&self, data: Vec<u8>, name: &str, mime: &str, by: &str, page: &Url, clicked: bool) -> bool {
         let total = Some(data.len() as u64);
-        self.add(What::Data(data), None, names::safe(name, mime), page, None, Some(by), clicked, total)
+        self.add(What::Data(data), None, names::safe(name, mime), page, None, Some(by), clicked, total, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -294,9 +355,11 @@ impl Downloads {
         by: Option<&str>,
         clicked: bool,
         total: Option<u64>,
+        save_as: bool,
     ) -> bool {
         let unasked = by.is_some() && !clicked;
-        let choose = self.0.choose.load(Ordering::SeqCst);
+        // (With "save as" it asks a moment later.)
+        let choose = self.0.choose.load(Ordering::SeqCst) && !save_as;
         let ask = unasked || choose;
         let by = by.unwrap_or_default().to_string();
         let id = {
@@ -335,8 +398,9 @@ impl Downloads {
                 speed: 0.0,
                 finished: None,
                 choose,
+                part: None,
             };
-            l.entries.insert(0, Entry { item, what: Some(what), again, hint, by, to: None, over: false, cancel: Arc::default() });
+            l.entries.insert(0, Entry { hint, save_as, ..Entry::new(item, Some(what), again, by) });
             l.trim();
             l.changes += 1;
             id
@@ -368,6 +432,14 @@ impl Downloads {
         true
     }
 
+    /// The files whose place the user wants to choose now, each once.
+    pub fn take_asks(&self) -> Vec<DownloadId> {
+        let mut l = self.0.list.lock();
+        let asks =
+            l.entries.iter_mut().filter_map(|e| (e.item.state == State::Asking && std::mem::take(&mut e.save_as)).then_some(e.item.id));
+        asks.collect()
+    }
+
     /// The user's yes to a file a page wants to save.
     pub fn allow(&self, id: DownloadId) {
         {
@@ -394,6 +466,7 @@ impl Downloads {
                     e.what = None;
                     e.cancel.on.store(true, Ordering::SeqCst);
                     e.cancel.wake.notify_one();
+                    e.drop_part();
                 }
                 _ => return,
             }
@@ -402,27 +475,25 @@ impl Downloads {
         self.tell();
     }
 
-    /// Stops every one, as the browser closes, and waits a moment for their files to go.
-    pub fn cancel_all(&self) {
-        let ids: Vec<DownloadId> = self
-            .0
-            .list
-            .lock()
-            .entries
-            .iter()
-            .filter(|e| matches!(e.item.state, State::Running | State::Asking))
-            .map(|e| e.item.id)
-            .collect();
-        for id in &ids {
-            self.cancel(*id);
-        }
-        let until = Instant::now() + Duration::from_secs(2);
-        while Arc::strong_count(&self.0) > 1 && !ids.is_empty() && self.0.turns.available_permits() < AT_A_TIME && Instant::now() < until {
+    /// Stops every one, as the browser closes, and waits a moment for their files. What can
+    /// go on next time is kept.
+    pub fn close_all(&self) {
+        let asking: Vec<DownloadId> = {
+            let l = self.0.list.lock();
+            for e in l.entries.iter().filter(|e| e.item.is_active()) {
+                e.cancel.closing.store(true, Ordering::SeqCst);
+                e.cancel.closes.notify_one();
+            }
+            l.entries.iter().filter(|e| e.item.state == State::Asking).map(|e| e.item.id).collect()
+        };
+        asking.into_iter().for_each(|id| self.cancel(id));
+        let until = Instant::now() + Duration::from_secs(3);
+        while (self.active() > 0 || self.0.turns.available_permits() < AT_A_TIME) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    /// Starts over a download that failed or was cancelled.
+    /// Goes on with a download that failed, or starts it over if it can't or was cancelled.
     pub fn retry(&self, id: DownloadId) {
         {
             let mut l = self.0.list.lock();
@@ -433,25 +504,27 @@ impl Downloads {
             };
             e.what = Some(What::Get(req));
             e.cancel = Arc::default();
-            e.item = Item { state: State::Running, received: 0, total: None, speed: 0.0, finished: None, path: None, ..e.item.clone() };
+            let there = e.item.part.as_ref().map(|p| (p.have, p.total, e.item.path.clone()));
+            let (received, total, path) = there.unwrap_or_default();
+            e.item = Item { state: State::Running, received, total, speed: 0.0, finished: None, path, ..e.item.clone() };
             l.changes += 1;
         }
         self.start(id);
         self.tell();
     }
 
-    /// Takes a finished one off the list. Its file stays.
+    /// Takes one off the list. Its file stays if it is whole.
     pub fn forget(&self, id: DownloadId) {
         let mut l = self.0.list.lock();
-        l.entries.retain(|e| e.item.id != id || matches!(e.item.state, State::Running | State::Asking));
+        l.remove_if(|e| e.item.id == id && !matches!(e.item.state, State::Running | State::Asking));
         l.changes += 1;
     }
 
     /// Takes those off the list that finished at or after `since` (`None`: all).
     pub fn forget_since(&self, since: Option<SystemTime>) {
         let mut l = self.0.list.lock();
-        l.entries.retain(|e| {
-            matches!(e.item.state, State::Running | State::Asking) || since.is_some_and(|s| e.item.finished.is_some_and(|f| f < s))
+        l.remove_if(|e| {
+            !matches!(e.item.state, State::Running | State::Asking) && !since.is_some_and(|s| e.item.finished.is_some_and(|f| f < s))
         });
         l.changes += 1;
     }
@@ -491,15 +564,26 @@ impl Downloads {
     }
 
     /// Puts back the list of an earlier run, newest first. What was still running then has
-    /// failed: its rest is deleted.
+    /// failed; what is there of it stays only if it can go on.
     pub fn restore(&self, items: Vec<Item>) {
         let mut l = self.0.list.lock();
         for mut item in items.into_iter().take(KEPT) {
             if item.state == State::Running {
-                item.state = State::Failed("Oxide was closed before it was finished".into());
-                if let Some(p) = item.path.take().filter(|p| p.extension().is_some_and(|e| e == PART)) {
-                    let _ = std::fs::remove_file(p);
+                item.state = State::Failed(CLOSED.into());
+                item.finished.get_or_insert_with(SystemTime::now);
+            }
+            item.speed = 0.0;
+            if !matches!(item.state, State::Done) {
+                // (A path that isn't of a file of ours is none.)
+                item.path = item.path.filter(|p| is_part(p));
+                let there = item.path.as_deref().is_some_and(|p| item.part.as_ref().is_some_and(|k| length(p) >= Some(k.have)));
+                if !there || !item.can_retry() {
+                    item.part = None;
+                    if let Some(p) = item.path.take() {
+                        let _ = std::fs::remove_file(p);
+                    }
                 }
+                item.received = item.part.as_ref().map_or(item.received, |p| p.have);
             }
             l.next += 1;
             item.id = DownloadId(l.next);
@@ -507,7 +591,7 @@ impl Downloads {
                 .ok()
                 .filter(|u| matches!(u.scheme(), "http" | "https"))
                 .map(|u| Box::new(ask_again(u, item.asked.as_ref())));
-            l.entries.push(Entry { item, what: None, again, hint: None, by: String::new(), to: None, over: false, cancel: Arc::default() });
+            l.entries.push(Entry::new(item, None, again, String::new()));
         }
     }
 
@@ -519,15 +603,19 @@ impl Downloads {
                 return;
             };
             let run = async {
-                let _turn = turns.acquire_owned().await;
-                me.run(id, what, hint).await
+                let _turn = tokio::select! {
+                    t = turns.acquire_owned() => t,
+                    () = cancel.closes() => return Err(CLOSED.to_string()),
+                };
+                me.run(id, what, hint, &cancel).await
             };
             let result = tokio::select! {
                 r = run => r,
                 () = cancel.stopped() => return,
             };
             let result = match result {
-                Ok((part, name)) => {
+                Ok(Came::Asks) => return me.tell(),
+                Ok(Came::Whole(part, name)) => {
                     let over = me.with(id, |e| e.over).unwrap_or(false);
                     blocking(move || part.finish(&name, over)).await
                 }
@@ -553,11 +641,15 @@ impl Downloads {
                         e.item.program = names::is_program(&e.item.name);
                         e.item.path = Some(path);
                         e.item.total = Some(e.item.received);
+                        e.item.part = None;
                         State::Done
                     }
                     Err(why) => {
-                        tracing::info!(name = %e.item.name, %why, "download failed");
-                        e.item.path = None;
+                        tracing::info!(name = %e.item.name, %why, goes_on = e.item.part.is_some(), "download failed");
+                        match &e.item.part {
+                            Some(p) => e.item.received = p.have,
+                            None => e.item.path = None,
+                        }
                         State::Failed(why)
                     }
                 };
@@ -573,12 +665,12 @@ impl Downloads {
     }
 
     /// Gets all of a file. What is left to do is to give it its name.
-    async fn run(&self, id: DownloadId, what: What, hint: Option<Hint>) -> Result<(Part, String), String> {
+    async fn run(&self, id: DownloadId, what: What, hint: Option<Hint>, cancel: &Cancel) -> Result<Came, String> {
         let to = self.with(id, |e| e.to.clone()).flatten();
         let usual = self.dir();
         let dir = to.as_ref().and_then(|t| Some(t.parent()?.to_path_buf())).or(usual).ok_or("there is no downloads folder")?;
         let own = to.and_then(|t| Some(t.file_name()?.to_string_lossy().into_owned()));
-        let mut d = match what {
+        let d = match what {
             What::Data(data) => {
                 let name = own.or_else(|| self.with(id, |e| e.item.name.clone())).unwrap_or_default();
                 let mut part = Part::create(&dir, None)?;
@@ -586,45 +678,166 @@ impl Downloads {
                 let n = data.len() as u64;
                 let part = blocking(move || part.write(&data).map(|()| part)).await?;
                 self.with(id, |e| e.item.received = n);
-                return Ok((part, name));
+                return Ok(Came::Whole(part, name));
             }
             What::Open(d) => *d,
             What::Get(req) => {
-                let d = self.0.net.download(*req).await.map_err(|e| e.to_string())?;
-                if !d.head.status.is_success() {
-                    return Err(match d.head.status.as_u16() {
-                        404 | 410 => "the server doesn't have this file".into(),
-                        401 | 403 => "the server didn't allow it".into(),
-                        n => format!("the server answered with an error ({n})"),
+                let (asks, kept) = self.with(id, |e| (e.save_as, e.item.part.clone().zip(e.item.path.clone()))).unwrap_or_default();
+                if let Some((partial, path)) = kept {
+                    match self.go_on(&req, partial, path, cancel).await? {
+                        Ok((d, part, partial)) => {
+                            let name = own.or_else(|| self.with(id, |e| names::safe(&e.item.name, ""))).unwrap_or_default();
+                            return self.take(id, d, part, Some(partial), name, cancel).await;
+                        }
+                        // Another file by now, or nobody can tell.
+                        Err(Some(d)) => return self.take_new(id, d, dir, own, hint, cancel).await,
+                        Err(None) => {}
+                    }
+                    self.with(id, |e| e.item.part = None);
+                }
+                let d = answer(self.ask(*req, cancel).await?)?;
+                if asks {
+                    let name = name_for(&d.head, hint.as_ref());
+                    let waits = self.with(id, |e| {
+                        // (Unless the user has stopped it.)
+                        if !e.item.is_active() || cancel.on.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        (e.item.program, e.item.total) = (names::is_program(&name), d.total());
+                        (e.item.name, e.item.state, e.item.choose) = (name, State::Asking, true);
+                        e.what = Some(What::Open(Box::new(d)));
                     });
+                    return waits.map(|()| Came::Asks).ok_or_else(|| "it was taken off the list".into());
                 }
                 d
             }
         };
+        self.take_new(id, d, dir, own, hint, cancel).await
+    }
+
+    /// Asks a server, unless the window closes meanwhile.
+    async fn ask(&self, req: Request, cancel: &Cancel) -> Result<Download, String> {
+        tokio::select! {
+            d = self.0.net.download(req) => d.map_err(|e| e.to_string()),
+            () = cancel.closes() => Err(CLOSED.into()),
+        }
+    }
+
+    /// Asks for the rest of a file. If the server has another one by now, or can't tell, the
+    /// inner error has the answer with all of it, if it is one. The part that is there stays
+    /// unless it is of no more use.
+    #[allow(clippy::type_complexity)]
+    async fn go_on(
+        &self,
+        req: &Request,
+        partial: Partial,
+        path: PathBuf,
+        cancel: &Cancel,
+    ) -> Result<Result<(Download, Part, Partial), Option<Download>>, String> {
+        let (at, have) = (path.clone(), partial.have);
+        let Ok(part) = blocking(move || Part::reopen(at, have)).await else { return Ok(Err(None)) };
+        let d = self.ask(partial.ask(req.clone()), cancel).await.inspect_err(|_| tracing::debug!("the rest didn't come"))?;
+        if let Some(total) = partial.goes_on(&d.head).filter(|_| !d.is_encoded()) {
+            tracing::info!(have, total, "a download goes on");
+            system::mark(&part.path, Some(&d.head.url));
+            return Ok(Ok((d, part, Partial { total: Some(total), ..partial })));
+        }
+        match d.head.status.as_u16() {
+            // Not the part that was asked for, or no such part.
+            206 | 416 | 412 => {}
+            200 => {
+                part.delete();
+                return Ok(Err(Some(d)));
+            }
+            // It may have the file again later.
+            _ => return Err(answer(d).err().unwrap_or_else(|| "the server didn't send the file".into())),
+        }
+        part.delete();
+        Ok(Err(None))
+    }
+
+    /// Takes a file from its start.
+    async fn take_new(
+        &self,
+        id: DownloadId,
+        d: Download,
+        dir: PathBuf,
+        own: Option<String>,
+        hint: Option<Hint>,
+        cancel: &Cancel,
+    ) -> Result<Came, String> {
         let name = own.unwrap_or_else(|| name_for(&d.head, hint.as_ref()));
-        let mut part = Part::create(&dir, Some(&d.head.url))?;
-        let total = d.total();
+        let part = Part::create(&dir, Some(&d.head.url))?;
+        let partial = Partial::of(&d.head, d.total(), d.is_encoded()).filter(|_| self.with(id, |e| e.again.is_some()) == Some(true));
+        self.take(id, d, part, partial, name, cancel).await
+    }
+
+    /// Takes what comes, to the end. `partial`: what is needed to go on if that comes early.
+    async fn take(
+        &self,
+        id: DownloadId,
+        mut d: Download,
+        mut part: Part,
+        mut partial: Option<Partial>,
+        name: String,
+        cancel: &Cancel,
+    ) -> Result<Came, String> {
+        let from = partial.as_ref().map_or(0, |p| p.have);
+        let total = partial.as_ref().and_then(|p| p.total).or(d.total());
         self.with(id, |e| {
             e.item.name = name.clone();
             e.item.program = names::is_program(&name);
-            e.item.total = total;
+            (e.item.total, e.item.received) = (total, from);
             e.item.path = Some(part.path.clone());
+            // (Nothing of it is there yet that lasts.)
+            e.item.part = partial.clone().filter(|p| p.have > 0);
         });
         // So that a crash leaves nothing behind: the list knows of the part file.
         self.0.list.lock().changes += 1;
         self.tell();
-        let (mut got, mut gathered) = (0u64, Vec::new());
-        let (mut told, mut at_told) = (Instant::now(), 0u64);
-        loop {
-            let chunk = d.chunk().await.map_err(|e| e.to_string())?;
-            let over = chunk.is_none();
-            if let Some(c) = chunk {
-                got += c.len() as u64;
-                gathered.extend_from_slice(&c);
-            }
-            if gathered.len() >= WRITE || over && !gathered.is_empty() {
+        let (mut got, mut gathered) = (from, Vec::new());
+        let (mut told, mut at_told) = (Instant::now(), from);
+        let mut safe = Instant::now();
+        let end = loop {
+            let chunk = tokio::select! {
+                c = d.chunk() => c.map_err(|e| e.to_string()),
+                () = cancel.closes() => Err(CLOSED.into()),
+            };
+            let ended = !matches!(chunk, Ok(Some(_)));
+            let failed: Option<String> = match chunk {
+                // It isn't that file, then.
+                Ok(Some(c)) if partial.as_ref().is_some_and(|p| p.total.is_some_and(|t| got + c.len() as u64 > t)) => {
+                    partial = None;
+                    Some("the server sent more than the file has".into())
+                }
+                Ok(Some(c)) => {
+                    got += c.len() as u64;
+                    gathered.extend_from_slice(&c);
+                    None
+                }
+                Ok(None) if partial.as_ref().is_some_and(|p| p.total.is_some_and(|t| t != got)) => {
+                    Some("the connection ended before the file did".into())
+                }
+                Ok(None) => None,
+                Err(e) => Some(e),
+            };
+            let over = ended || failed.is_some();
+            // What has come is worth keeping, and is noted once it lasts.
+            let keep = partial.is_some() && got > 0 && (failed.is_some() || safe.elapsed() >= SAFE_EVERY);
+            if gathered.len() >= WRITE || (over || keep) && !gathered.is_empty() {
                 let data = std::mem::take(&mut gathered);
                 part = blocking(move || part.write(&data).map(|()| part)).await?;
+            }
+            if keep && let Some(p) = &mut partial {
+                part = blocking(move || part.sync().map(|()| part)).await?;
+                p.have = got;
+                part.keep = true;
+                safe = Instant::now();
+                let mut l = self.0.list.lock();
+                if let Some(e) = l.entries.iter_mut().find(|e| e.item.id == id) {
+                    e.item.part = Some(p.clone());
+                    l.changes += 1;
+                }
             }
             let passed = told.elapsed();
             if over || passed >= Duration::from_millis(150) {
@@ -636,11 +849,33 @@ impl Downloads {
                 (told, at_told) = (Instant::now(), got);
                 self.tell();
             }
-            if over {
-                break;
+            match failed {
+                Some(why) => break Err(why),
+                None if over => break Ok(()),
+                None => {}
+            }
+        };
+        match end {
+            Ok(()) => Ok(Came::Whole(part, name)),
+            Err(why) => {
+                part.keep = partial.is_some_and(|p| p.have > 0);
+                if !part.keep {
+                    self.with(id, |e| e.item.part = None);
+                }
+                Err(why)
             }
         }
-        Ok((part, name))
+    }
+}
+
+/// An answer that has a file, or what the server says instead.
+fn answer(d: Download) -> Result<Download, String> {
+    match d.head.status.as_u16() {
+        206 => Err("the server sent only a part of it".into()),
+        200..=299 => Ok(d),
+        404 | 410 => Err("the server doesn't have this file".into()),
+        401 | 403 => Err("the server didn't allow it".into()),
+        n => Err(format!("the server answered with an error ({n})")),
     }
 }
 
@@ -661,7 +896,14 @@ impl List {
     fn trim(&mut self) {
         while self.entries.len() > KEPT {
             let Some(i) = self.entries.iter().rposition(|e| !matches!(e.item.state, State::Running | State::Asking)) else { return };
-            self.entries.remove(i);
+            self.entries.remove(i).drop_part();
+        }
+    }
+
+    /// Takes entries off the list, and what is there of files that aren't whole.
+    fn remove_if(&mut self, goes: impl Fn(&Entry) -> bool) {
+        for e in self.entries.extract_if(.., |e| goes(e)) {
+            { e }.drop_part();
         }
     }
 }
@@ -670,6 +912,12 @@ impl Cancel {
     async fn stopped(&self) {
         while !self.on.load(Ordering::SeqCst) {
             self.wake.notified().await;
+        }
+    }
+
+    async fn closes(&self) {
+        while !self.closing.load(Ordering::SeqCst) {
+            self.closes.notified().await;
         }
     }
 }
@@ -697,10 +945,24 @@ fn shown(url: &Url) -> String {
 /// The ending of a file that isn't complete.
 const PART: &str = "oxide-part";
 
-/// A file that isn't complete. It is deleted unless it is finished.
+/// What a page is asked for with.
+const PAGE: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+/// Whether a path is of an unfinished file of ours.
+fn is_part(p: &Path) -> bool {
+    p.is_absolute() && p.extension().is_some_and(|e| e == PART)
+}
+
+/// The length of a plain file (a link to one is none).
+fn length(p: &Path) -> Option<u64> {
+    p.symlink_metadata().ok().filter(|m| m.is_file()).map(|m| m.len())
+}
+
+/// A file that isn't complete. It is deleted unless it is finished or can go on.
 struct Part {
     path: PathBuf,
     file: Option<std::fs::File>,
+    keep: bool,
 }
 
 impl Part {
@@ -714,7 +976,7 @@ impl Part {
             let path = dir.join(format!("Unfinished {:08x}.{PART}", (tag ^ (tag >> 32)) as u32));
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => {
-                    let part = Self { path, file: Some(file) };
+                    let part = Self { path, file: Some(file), keep: false };
                     system::mark(&part.path, from);
                     return Ok(part);
                 }
@@ -723,6 +985,28 @@ impl Part {
             }
         }
         Err("the file can't be written".into())
+    }
+
+    /// Opens one that is there, to go on after its first `have` bytes: what follows them may
+    /// not have lasted.
+    fn reopen(path: PathBuf, have: u64) -> Result<Self, String> {
+        use std::io::{Seek, SeekFrom};
+        let bad = |e: std::io::Error| format!("the file can't be written ({e})");
+        if !is_part(&path) || length(&path).is_none_or(|n| n < have) {
+            return Err("what was there of it is gone".into());
+        }
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).map_err(bad)?;
+        file.set_len(have).and_then(|()| file.seek(SeekFrom::End(0))).map_err(bad)?;
+        Ok(Self { path, file: Some(file), keep: true })
+    }
+
+    /// Makes what was written last.
+    fn sync(&mut self) -> Result<(), String> {
+        self.file.as_ref().map_or(Ok(()), std::fs::File::sync_data).map_err(|e| format!("the file can't be written ({e})"))
+    }
+
+    fn delete(mut self) {
+        self.keep = false;
     }
 
     fn write(&mut self, data: &[u8]) -> Result<(), String> {
@@ -737,6 +1021,7 @@ impl Part {
     fn finish(mut self, name: &str, over: bool) -> Result<PathBuf, String> {
         // Windows moves no open file.
         self.file = None;
+        self.keep = false;
         let dir = self.path.parent().ok_or("no folder")?.to_path_buf();
         for n in 0..10_000 {
             let to = dir.join(if n == 0 { name.to_string() } else { names::numbered(name, n) });
@@ -758,7 +1043,7 @@ impl Part {
 impl Drop for Part {
     fn drop(&mut self) {
         self.file = None;
-        if !self.path.as_os_str().is_empty() {
+        if !self.keep && !self.path.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&self.path);
         }
     }

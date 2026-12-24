@@ -112,7 +112,10 @@ fn status(i: &Item, gone: bool) -> String {
         State::Done if gone => "It isn't there any more".into(),
         State::Done => format!("{}{from}", size(i.received)),
         State::Cancelled => format!("Cancelled{from}"),
-        State::Failed(why) => format!("Failed: {why}"),
+        State::Failed(why) => match &i.part {
+            Some(p) => format!("Stopped at {}: {why}", i.total.map_or(size(p.have), |t| format!("{} of {}", size(p.have), size(t)))),
+            None => format!("Failed: {why}"),
+        },
     }
 }
 
@@ -193,7 +196,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
         let n = panel.active();
         let what = if n == 1 { "a download".to_string() } else { format!("{n} downloads") };
         let line = Rect::new(r.x + pad, y, r.w - 2.0 * pad, meta.line_height);
-        ui.label(&meta, &format!("Closing Oxide now cancels {what}."), line, p.text_primary, Align::Start, Some(bg));
+        ui.label(&meta, &format!("Closing Oxide now interrupts {what}."), line, p.text_primary, Align::Start, Some(bg));
         let ry = y + meta.line_height + tk.space.s2;
         let (quit, stay) = (widgets::button_width(ui, "Close anyway"), widgets::button_width(ui, "Keep downloading"));
         let sr = Rect::new(r.right() - pad - stay, ry, stay, tk.space.s8);
@@ -290,7 +293,8 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
                     if icon_button(ui, "dl.forget", Icon::X) {
                         act(DownloadAction::Forget(i.id));
                     }
-                    if i.can_retry() && icon_button(ui, "dl.retry", Icon::RotateCw) {
+                    // (What is there of it stays in sight: it goes on from there.)
+                    if i.can_retry() && icon_button(ui, "dl.retry", if i.part.is_some() { Icon::Download } else { Icon::RotateCw }) {
                         act(DownloadAction::Retry(i.id));
                     }
                     if i.state == State::Done && !gone && icon_button(ui, "dl.reveal", Icon::Folder) {

@@ -1,4 +1,4 @@
-//! The menu on a link or a picture of a page: drawn by the browser, so a page can neither
+//! The menu of a page, or of a link or picture in it: drawn by the browser, so a page can neither
 //! see nor press what is in it.
 
 use oxide_core::TabId;
@@ -12,7 +12,11 @@ use crate::ui::{Align, Ui, id};
 pub enum MenuAction {
     OpenInTab(Url),
     Save(Url),
+    /// The same, where the user says.
+    SaveAs(Url),
     Copy(Url),
+    SavePage,
+    Reload,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,20 +30,25 @@ pub struct PageMenu {
 }
 
 impl PageMenu {
-    pub fn new(tab: TabId, nav: u64, link: Option<Url>, image: Option<Url>, at: Point) -> Option<Self> {
-        use MenuAction::{Copy, OpenInTab, Save};
+    pub fn new(tab: TabId, nav: u64, link: Option<Url>, image: Option<Url>, at: Point) -> Self {
+        use MenuAction::{Copy, OpenInTab, Reload, Save, SaveAs, SavePage};
         let mut rows = Vec::new();
         if let Some(u) = link {
             rows.push(("Open Link in New Tab", OpenInTab(u.clone())));
             rows.push(("Save Link", Save(u.clone())));
+            rows.push(("Save Link As…", SaveAs(u.clone())));
             rows.push(("Copy Link Address", Copy(u)));
         }
         if let Some(u) = image {
             rows.push(("Open Image in New Tab", OpenInTab(u.clone())));
             rows.push(("Save Image", Save(u.clone())));
+            rows.push(("Save Image As…", SaveAs(u.clone())));
             rows.push(("Copy Image Address", Copy(u)));
         }
-        (!rows.is_empty()).then_some(Self { tab, nav, rows, at, hover: None })
+        if rows.is_empty() {
+            rows.extend([("Reload Page", Reload), ("Save Page As…", SavePage)]);
+        }
+        Self { tab, nav, rows, at, hover: None }
     }
 
     pub fn step(&mut self, by: i32) {

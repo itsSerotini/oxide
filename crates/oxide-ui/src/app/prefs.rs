@@ -36,7 +36,8 @@ pub(super) enum Done {
     Folder(PathBuf),
     Read(What, Result<String, String>),
     Wrote(What, Result<PathBuf, String>),
-    Place(DownloadId, PathBuf),
+    /// Where a file goes. Without a path the user changed their mind.
+    Place(DownloadId, Option<PathBuf>),
 }
 
 pub(super) struct Prefs {
@@ -297,7 +298,11 @@ impl WindowState {
                 Done::Read(what, Ok(text)) => page.read(what, &text, s),
                 Done::Wrote(what, Ok(path)) => page.say(what, format!("Written to {}", path.display())),
                 Done::Read(what, Err(e)) | Done::Wrote(what, Err(e)) => page.say(what, e),
-                Done::Place(id, path) => {
+                Done::Place(id, None) => {
+                    self.loader.downloads().cancel(id);
+                    self.shell.downloads.set(self.loader.downloads().items());
+                }
+                Done::Place(id, Some(path)) => {
                     // (The system has asked about a file that is there.)
                     let good = self.loader.downloads().allow_as(id, &path, true);
                     self.shell.downloads.misplaced = (!good).then_some(id);
@@ -315,6 +320,7 @@ impl WindowState {
         set: impl FnOnce(rfd::FileDialog) -> rfd::FileDialog,
         ask: impl FnOnce(rfd::FileDialog) -> Option<PathBuf> + Send + 'static,
         then: impl FnOnce(PathBuf) -> Done + Send + 'static,
+        otherwise: Done,
     ) {
         // One at a time, and none over a window nobody sees.
         if self.prefs.asking || self.capture.is_some() {
@@ -322,7 +328,7 @@ impl WindowState {
         }
         self.prefs.asking = true;
         let dialog = set(rfd::FileDialog::new().set_parent(&*self.window));
-        self.prefs.background(move || ask(dialog).map_or(Done::Nothing, then));
+        self.prefs.background(move || ask(dialog).map_or(otherwise, then));
     }
 
     pub(super) fn settings_action(&mut self, a: SettingsAction) {
@@ -340,21 +346,28 @@ impl WindowState {
                     |d| d.set_file_name(name).add_filter("JSON", &["json"]),
                     |d| d.save_file(),
                     move |path| Done::Wrote(what, write_new(&path, &text, true).map(|()| path)),
+                    Done::Nothing,
                 );
             }
             #[cfg(windows)]
             SettingsAction::Import(what, None) => {
-                self.ask_path(|d| d.add_filter("JSON", &["json"]), |d| d.pick_file(), move |path| Done::Read(what, read_text(&path)));
+                self.ask_path(
+                    |d| d.add_filter("JSON", &["json"]),
+                    |d| d.pick_file(),
+                    move |path| Done::Read(what, read_text(&path)),
+                    Done::Nothing,
+                );
             }
             #[cfg(windows)]
-            SettingsAction::PickFolder => self.ask_path(|d| d, |d| d.pick_folder(), Done::Folder),
+            SettingsAction::PickFolder => self.ask_path(|d| d, |d| d.pick_folder(), Done::Folder, Done::Nothing),
             #[cfg(not(windows))]
             _ => {}
         }
     }
 
-    /// Has the user say where a file goes.
-    pub(super) fn ask_place(&mut self, id: DownloadId) {
+    /// Has the user say where a file goes. `only`: they asked for just that, so closing the
+    /// system's window means that they don't want it.
+    pub(super) fn ask_place(&mut self, id: DownloadId, only: bool) {
         #[cfg(windows)]
         {
             let list = self.loader.downloads();
@@ -366,11 +379,12 @@ impl WindowState {
                     None => d.set_file_name(name),
                 },
                 |d| d.save_file(),
-                move |path| Done::Place(id, path),
+                move |path| Done::Place(id, Some(path)),
+                if only { Done::Place(id, None) } else { Done::Nothing },
             );
         }
         #[cfg(not(windows))]
-        let _ = id;
+        let _ = (id, only);
     }
 
     pub(super) fn shield_action(&mut self, a: ShieldAction, event_loop: &ActiveEventLoop) {

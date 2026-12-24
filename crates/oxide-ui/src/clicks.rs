@@ -484,7 +484,7 @@ mod tests {
 
     impl Drop for Bench {
         fn drop(&mut self) {
-            self.loader.downloads().cancel_all();
+            self.loader.downloads().close_all();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }

@@ -5,6 +5,7 @@
 //!   partitioned [`cookies`] jar.
 //! - [`charset`]: HTML encoding sniffing.
 //! - [`filter`]: the ad blocker, which every request passes.
+//! - [`resume`]: going on with a file that came only in part.
 //!
 //! Planned: HTTP/3 (`quinn` + `h3`), disk cache, DNS prefetch.
 
@@ -14,6 +15,7 @@ mod client;
 pub mod cookies;
 mod download;
 pub mod filter;
+pub mod resume;
 pub mod schema;
 pub mod websocket;
 

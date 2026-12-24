@@ -1360,7 +1360,7 @@ fn save_data(c: &mut Call) -> Result<Value> {
     Ok(Value::Undefined)
 }
 
-/// `menu(link, image)`: the user asked for a menu there (empty: no such thing).
+/// `menu(link, image)`: the user asked for a menu there (empty: there is no such thing).
 fn menu(c: &mut Call) -> Result<Value> {
     let (link, image) = (c.str(0)?, c.str(1)?);
     let some = |s: String| (!s.is_empty()).then_some(s);

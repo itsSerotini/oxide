@@ -184,6 +184,11 @@ impl Download {
         self.announced.filter(|_| self.codings.is_empty())
     }
 
+    /// Whether it comes compressed: then a place in it is no place in the file.
+    pub fn is_encoded(&self) -> bool {
+        !self.codings.is_empty()
+    }
+
     /// Counts what came out of the decoders.
     fn count(&mut self, made: usize) -> Result<(), NetError> {
         self.made += made as u64;

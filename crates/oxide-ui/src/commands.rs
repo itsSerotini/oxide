@@ -36,6 +36,9 @@ pub enum Command {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    SavePage,
+    NewWindow,
+    CloseAllWindows,
 }
 
 impl Command {
@@ -67,12 +70,17 @@ impl Command {
         Command::ZoomIn,
         Command::ZoomOut,
         Command::ZoomReset,
+        Command::SavePage,
+        Command::NewWindow,
+        Command::CloseAllWindows,
     ];
 
     /// Every command that can have a shortcut, as the settings page lists them.
     pub const ALL: &[Command] = &[
         Command::NewTab,
         Command::CloseTab,
+        Command::NewWindow,
+        Command::CloseAllWindows,
         Command::DuplicateTab,
         Command::NextTab,
         Command::PrevTab,
@@ -83,6 +91,7 @@ impl Command {
         Command::Reload,
         Command::Home,
         Command::ToggleBookmark,
+        Command::SavePage,
         Command::ZoomIn,
         Command::ZoomOut,
         Command::ZoomReset,
@@ -139,6 +148,9 @@ impl Command {
             Command::ZoomIn => "zoom-in",
             Command::ZoomOut => "zoom-out",
             Command::ZoomReset => "zoom-reset",
+            Command::SavePage => "save-page",
+            Command::NewWindow => "new-window",
+            Command::CloseAllWindows => "close-all",
             Command::SwitchWorkspace(0) => "workspace-1",
             Command::SwitchWorkspace(1) => "workspace-2",
             Command::SwitchWorkspace(2) => "workspace-3",
@@ -150,6 +162,7 @@ impl Command {
     pub fn keys(self) -> &'static str {
         match self {
             Command::NewTab => "Ctrl+T",
+            Command::NewWindow => "Ctrl+N",
             Command::CloseTab => "Ctrl+W",
             Command::Reload => "Ctrl+R F5",
             Command::Back => "Alt+Left",
@@ -211,6 +224,9 @@ impl Command {
             Command::ZoomIn => "Zoom In",
             Command::ZoomOut => "Zoom Out",
             Command::ZoomReset => "Usual Zoom",
+            Command::SavePage => "Save Page As…",
+            Command::NewWindow => "New Window",
+            Command::CloseAllWindows => "Close All Windows",
         };
         title.into()
     }
@@ -248,6 +264,9 @@ impl Command {
             Command::ZoomIn => Icon::Plus,
             Command::ZoomOut => Icon::Minus,
             Command::ZoomReset => Icon::Search,
+            Command::SavePage => Icon::Download,
+            Command::NewWindow => Icon::WinRestore,
+            Command::CloseAllWindows => Icon::X,
         }
     }
 }

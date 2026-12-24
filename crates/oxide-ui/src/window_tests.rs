@@ -219,9 +219,10 @@ fn a_menu_belongs_to_its_page() {
     let mut w = Window::new("<p>x");
     let nav = w.shell.browser.tab(w.tab).unwrap().nav;
     let link = oxide_net::Url::parse("https://site.example/a.zip").unwrap();
-    assert_eq!(PageMenu::new(w.tab, nav, None, None, Point { x: 0.0, y: 0.0 }), None);
+    let plain = PageMenu::new(w.tab, nav, None, None, Point { x: 0.0, y: 0.0 });
+    assert!(plain.rows.iter().any(|r| r.1 == MenuAction::SavePage));
     // Asked for at the window's edge, it still fits in it.
-    let mut menu = PageMenu::new(w.tab, nav, Some(link.clone()), None, Point { x: 999.0, y: 799.0 }).unwrap();
+    let mut menu = PageMenu::new(w.tab, nav, Some(link.clone()), None, Point { x: 999.0, y: 799.0 });
     assert!(menu.choose().is_none());
     menu.step(1);
     menu.step(1);
@@ -261,6 +262,7 @@ fn the_downloads_list_shows_new_ones() {
         finished: None,
         asked: None,
         choose: false,
+        part: None,
     };
     let all = vec![
         item(5, State::Asking),

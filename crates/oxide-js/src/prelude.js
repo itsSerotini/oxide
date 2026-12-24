@@ -5570,7 +5570,7 @@
         const link = el.closest('a[href], area[href]');
         const image = el.closest('img');
         const at = [link ? link.href : '', image ? image.currentSrc || image.src : ''];
-        if (at[0] || at[1]) O.menu(String(at[0]), String(at[1]));
+        O.menu(String(at[0]), String(at[1]));
       }
     }
     return a && b;

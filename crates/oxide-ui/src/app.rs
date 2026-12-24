@@ -266,6 +266,9 @@ impl ApplicationHandler<Wake> for App {
         }
         if w.loader.downloads().take_news() {
             w.shell.downloads.set(w.loader.downloads().items());
+            for id in w.loader.downloads().take_asks() {
+                w.ask_place(id, true);
+            }
             changed = true;
         }
         changed |= w.settings_news();
@@ -294,7 +297,7 @@ impl ApplicationHandler<Wake> for App {
                 if let Some((.., at)) = w.page_menu_at.take_if(asked)
                     && w.shell.page_of(tab).is_some_and(|(n, _)| n == nav)
                 {
-                    w.shell.page_menu = crate::page_menu::PageMenu::new(tab, nav, link, image, at);
+                    w.shell.page_menu = Some(crate::page_menu::PageMenu::new(tab, nav, link, image, at));
                     changed = true;
                 }
                 continue;
@@ -684,7 +687,7 @@ impl WindowState {
             self.window.request_redraw();
             return;
         }
-        self.loader.downloads().cancel_all();
+        self.loader.downloads().close_all();
         // What is still being typed counts, and what is to be forgotten goes.
         self.shell.settings_page.end_frame(&mut self.shell.settings);
         self.store_settings(true);
@@ -699,7 +702,7 @@ impl WindowState {
         let panel = &mut self.shell.downloads;
         match a {
             D::Allow(id) => list.allow(id),
-            D::AllowAs(id, None) => return self.ask_place(id),
+            D::AllowAs(id, None) => return self.ask_place(id, false),
             D::AllowAs(id, Some(path)) => panel.misplaced = (!list.allow_as(id, &path, false)).then_some(id),
             D::Cancel(id) => list.cancel(id),
             D::Retry(id) => list.retry(id),
@@ -767,8 +770,21 @@ impl WindowState {
             M::Save(url) => {
                 self.loader.downloads().get(url, None, &page.asker, oxide_core::frames::is_frame(tab), true);
             }
+            M::SaveAs(url) => {
+                self.loader.downloads().get_as(url, &page.asker, oxide_core::frames::is_frame(tab));
+            }
             M::Copy(url) => set_clipboard(url.as_str()),
+            M::SavePage => self.save_page(self.shell.frames.root_of(tab)),
+            M::Reload => self.shell.browser.reload(self.shell.frames.root_of(tab)),
         }
+    }
+
+    /// Saves the page of a tab as its server sends it, where the user says.
+    fn save_page(&mut self, tab: TabId) {
+        let (Some(t), Some((_, page))) = (self.shell.browser.tab_any(tab), self.shell.page_of(tab)) else { return };
+        let Some(url) = oxide_net::Url::parse(t.url()).ok().filter(|u| matches!(u.scheme(), "http" | "https")) else { return };
+        let html = page.content_type.to_ascii_lowercase().contains("html");
+        self.loader.downloads().save_page(url, &t.title, html, t.place(t.cursor).asked_by);
     }
 
     /// Carries out the "Clear browsing data" sheet's choice.
@@ -1099,6 +1115,12 @@ impl WindowState {
             WindowAction::Minimize => self.window.set_minimized(true),
             WindowAction::ToggleMaximize => self.window.set_maximized(!self.window.is_maximized()),
             WindowAction::Close => self.close(event_loop, false),
+            WindowAction::SavePage => {
+                if let Some(tab) = self.shell.browser.active_tab().map(|t| t.id) {
+                    self.save_page(tab);
+                }
+            }
+            WindowAction::New | WindowAction::CloseAll => {}
             WindowAction::ToggleFullscreen => {
                 let fs = self.shell.zen.then_some(Fullscreen::Borderless(None));
                 if self.capture.is_some() {

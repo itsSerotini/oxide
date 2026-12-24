@@ -163,7 +163,7 @@ fn what_is_not_whole_leaves_nothing() {
     // As the browser closes.
     b.list.retry(id);
     b.until("again", |i| i[0].path.is_some());
-    b.list.cancel_all();
+    b.list.close_all();
     b.until("no file", |_| b.folder.files().is_empty());
     assert_eq!(b.list.active(), 0);
 }
@@ -216,6 +216,7 @@ fn a_list_comes_back_without_what_was_not_finished() {
         finished: None,
         asked: None,
         choose: false,
+        part: None,
     };
     let by = |by: Option<&str>, top: Option<&str>| Some(Asked { by: by.map(Into::into), top: top.map(Into::into) });
     let saved = [
@@ -347,4 +348,245 @@ fn the_user_says_where_a_file_goes() {
     assert!(b.list.save(vec![1], "c.txt", "", "site.example", &page, true));
     b.settled();
     assert!(b.folder.0.join("other").join("c.txt").exists(), "another folder counts at once");
+}
+
+fn head_of(head: &str, name: &str) -> Option<String> {
+    let at = |l: &&str| l.split(':').next().is_some_and(|k| k.eq_ignore_ascii_case(name));
+    head.lines().find(at).and_then(|l| Some(l.split_once(':')?.1.trim().to_string()))
+}
+
+/// A server with a file of `BIG` bytes that breaks off after `BREAK` of them when it is asked
+/// for all. What it says of the rest is up to `rest`, and it notes what it was asked.
+const BIG: usize = 300_000;
+const BREAK: usize = 100_000;
+
+fn big(seed: usize) -> Vec<u8> {
+    (0..BIG).map(|i| ((i / 7 + seed) % 251) as u8).collect()
+}
+
+fn breaking(rest: impl Fn(&str, usize) -> Vec<Vec<u8>> + Send + Sync + 'static) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let port = server(move |head| {
+        let range = head_of(head, "range");
+        log.lock().push(format!("{} {}", range.as_deref().unwrap_or("all"), head_of(head, "if-range").unwrap_or_default()));
+        match range.and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok()) {
+            Some(from) => rest(head, from),
+            None => vec![
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {BIG}\r\netag: \"v1\"\r\ncontent-type: application/zip\r\n\r\n").into_bytes(),
+                big(0)[..BREAK].to_vec(),
+            ],
+        }
+    });
+    (port, asked)
+}
+
+fn rest_of(body: &[u8], from: usize, tag: &str) -> Vec<Vec<u8>> {
+    let (n, all) = (body.len() - from, body.len());
+    let head = format!(
+        "HTTP/1.1 206 Partial Content\r\ncontent-length: {n}\r\netag: {tag}\r\ncontent-range: bytes {from}-{}/{all}\r\n\r\n",
+        all - 1
+    );
+    vec![head.into_bytes(), body[from..].to_vec()]
+}
+
+fn whole(body: &[u8], tag: &str) -> Vec<Vec<u8>> {
+    reply(&format!("etag: {tag}\r\ncontent-type: application/zip\r\n"), body)
+}
+
+#[test]
+fn what_broke_off_goes_on_where_it_was() {
+    let b = bench("resume");
+    let (port, asked) = breaking(|_, from| rest_of(&big(0), from, "\"v1\""));
+    b.get(port, "/a.zip");
+    let items = b.settled();
+    let part = items[0].part.clone().expect("it can go on");
+    assert_eq!((part.have as usize, part.total, items[0].received as usize), (BREAK, Some(BIG as u64), BREAK));
+    assert!(matches!(items[0].state, State::Failed(_)) && b.folder.files().len() == 1, "{items:?}");
+    assert!(b.list.file_of(items[0].id).is_none(), "nothing opens before it is whole");
+    b.list.retry(items[0].id);
+    let items = b.settled();
+    assert_eq!((&items[0].state, items[0].received as usize, &items[0].part), (&State::Done, BIG, &None));
+    assert!(std::fs::read(b.folder.0.join("a.zip")).unwrap() == big(0));
+    assert_eq!(b.folder.files(), ["a.zip"]);
+    if cfg!(windows) {
+        assert!(std::fs::read_to_string(b.folder.0.join("a.zip:Zone.Identifier")).unwrap().contains("ZoneId=3"));
+    }
+    assert_eq!(*asked.lock(), ["all ".to_string(), format!("bytes={BREAK}- \"v1\"")]);
+}
+
+/// Whatever a server does, the result is one file of its own, never two joined.
+#[test]
+fn parts_of_two_files_are_never_joined() {
+    type Rest = fn(&str, usize) -> Vec<Vec<u8>>;
+    let cases: [(&str, Rest); 6] = [
+        ("the file changed, and all of the new one comes", |_, _| whole(&big(9), "\"v2\"")),
+        ("it knows no ranges", |_, _| whole(&big(9), "\"v1\"")),
+        (
+            "it ignores the condition",
+            |h, from| if h.contains(" /b/") { whole(&big(9), "\"v2\"") } else { rest_of(&big(9), from, "\"v2\"") },
+        ),
+        ("it sends another part", |_, from| rest_of(&big(9), from + 1, "\"v1\"")),
+        ("it is shorter now", |_, from| rest_of(&big(9)[..BIG - 5], from, "\"v1\"")),
+        ("there is no such part", |_, _| vec![b"HTTP/1.1 416 No\r\ncontent-length: 0\r\n\r\n".to_vec()]),
+    ];
+    for (what, rest) in cases {
+        let b = bench("changed");
+        let first = Arc::new(AtomicBool::new(true));
+        let port =
+            server(move |head| match head_of(head, "range").and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok()) {
+                Some(from) => rest(head, from),
+                None if first.swap(false, Ordering::SeqCst) => {
+                    vec![format!("HTTP/1.1 200 OK\r\ncontent-length: {BIG}\r\netag: \"v1\"\r\n\r\n").into_bytes(), big(0)[..BREAK].to_vec()]
+                }
+                None => whole(&big(9), "\"v2\""),
+            });
+        b.get(port, "/a.zip");
+        let id = b.settled()[0].id;
+        b.list.retry(id);
+        let items = b.settled();
+        assert_eq!((&items[0].state, items[0].received as usize), (&State::Done, BIG), "{what}");
+        assert_eq!(b.folder.files(), ["a.zip"], "{what}");
+        assert!(std::fs::read(b.folder.0.join("a.zip")).unwrap() == big(9), "{what}");
+    }
+}
+
+/// A server that says nothing of the version, or that never sends ranges, leaves no part.
+#[test]
+fn what_cannot_go_on_leaves_nothing_and_what_goes_takes_its_part() {
+    let b = bench("no-resume");
+    let port = server(|h| {
+        let more = if h.contains("weak") {
+            "etag: W/\"v1\"\r\n"
+        } else if h.contains("none") {
+            "etag: \"v1\"\r\naccept-ranges: none\r\n"
+        } else {
+            "etag: \"v1\"\r\n"
+        };
+        vec![format!("HTTP/1.1 200 OK\r\ncontent-length: 99\r\n{more}\r\n").into_bytes(), vec![1; 50]]
+    });
+    for path in ["/weak", "/none"] {
+        b.get(port, path);
+        assert_eq!((b.settled()[0].part.clone(), b.folder.files().len()), (None, 0), "{path}");
+    }
+    b.get(port, "/good");
+    let id = b.settled()[0].id;
+    assert_eq!(b.folder.files().len(), 1);
+    b.list.forget(id);
+    assert!(b.folder.files().is_empty(), "off the list, its part goes");
+    b.get(port, "/good");
+    b.settled();
+    b.list.forget_since(None);
+    assert!(b.folder.files().is_empty() && b.list.items().is_empty());
+}
+
+/// Closing the browser keeps what came, and the next run goes on with it.
+#[test]
+fn a_file_goes_on_after_a_restart() {
+    let b = bench("restart");
+    let body = big(0);
+    let port = server(move |head| match head_of(head, "range").and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok()) {
+        Some(from) => rest_of(&body, from, "\"v1\""),
+        None => vec![
+            format!("HTTP/1.1 200 OK\r\ncontent-length: {BIG}\r\netag: \"v1\"\r\n\r\n").into_bytes(),
+            body[..BREAK].to_vec(),
+            Vec::new(),
+        ],
+    });
+    b.get(port, "/a.bin");
+    b.until("begins", |i| i[0].path.is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    b.list.close_all();
+    let items = b.list.items();
+    assert_eq!((&items[0].state, items[0].part.as_ref().map(|p| p.have as usize)), (&State::Failed(CLOSED.into()), Some(BREAK)));
+    let mut p = crate::profile::Profile::in_memory().unwrap();
+    p.save_downloads(&items).unwrap();
+    // A power cut can leave more in the file than is sure to be right.
+    let path = items[0].path.clone().unwrap();
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0; 5000]).unwrap();
+
+    let again = Downloads::new(Some(b.folder.0.clone()), b.net.clone(), b.rt.handle().clone(), Arc::new(|| {}));
+    let b = Bench { list: again, ..b };
+    // Another one was killed with the program: what is noted counts.
+    let mut saved = p.downloads().unwrap();
+    assert_eq!(saved, items.iter().map(|i| Item { id: DownloadId(0), finished: saved[0].finished, ..i.clone() }).collect::<Vec<_>>());
+    saved[0].state = State::Running;
+    b.list.restore(saved);
+    assert!(b.list.items()[0].part.is_some());
+    b.list.retry(b.list.items()[0].id);
+    let items = b.settled();
+    assert_eq!(items[0].state, State::Done, "{items:?}");
+    assert!(std::fs::read(b.folder.0.join("a.bin")).unwrap() == big(0));
+    assert_eq!(b.folder.files(), ["a.bin"]);
+
+    // One cancelled while it goes on is gone.
+    let port = server(|head| match head_of(head, "range") {
+        Some(_) => vec![
+            format!("HTTP/1.1 206 P\r\ncontent-length: 50\r\netag: \"v1\"\r\ncontent-range: bytes 50-99/100\r\n\r\n12").into_bytes(),
+            Vec::new(),
+        ],
+        None => vec![b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\netag: \"v1\"\r\n\r\n".to_vec(), vec![1; 50]],
+    });
+    b.get(port, "/c.bin");
+    let id = b.settled()[0].id;
+    b.list.retry(id);
+    b.until("goes on", |i| i[0].total == Some(100));
+    std::thread::sleep(Duration::from_millis(100));
+    b.list.cancel(id);
+    b.until("no file", |i| i[0].state == State::Cancelled && b.folder.files() == ["a.bin"]);
+    // From its start then.
+    b.list.retry(id);
+    b.until("breaks", |i| matches!(i[0].state, State::Failed(_)) && i[0].received == 50);
+}
+
+/// A list that was damaged, or that someone wrote in, deletes and changes no file of others.
+#[test]
+fn a_part_is_only_a_file_of_ours() {
+    let b = bench("ours");
+    std::fs::create_dir_all(&b.folder.0).unwrap();
+    let (mine, short) = (b.folder.0.join("mine.txt"), b.folder.0.join("Unfinished 2.oxide-part"));
+    std::fs::write(&mine, vec![1; 100]).unwrap();
+    std::fs::write(&short, vec![1; 10]).unwrap();
+    let port = server(|_| whole(&big(1), "\"v1\""));
+    b.get(port, "/x");
+    let good = b.settled()[0].clone();
+    b.list.forget_since(None);
+    let part = Partial { validator: oxide_net::resume::Validator::parse("\"v1\"").unwrap(), place: "x".into(), have: 50, total: None };
+    let item = |p: &Path| Item { state: State::Failed("x".into()), path: Some(p.into()), part: Some(part.clone()), ..good.clone() };
+    b.list.restore(vec![item(&mine), item(&short), item(Path::new("Unfinished 3.oxide-part"))]);
+    assert!(b.list.items().iter().all(|i| i.part.is_none()));
+    assert!(!short.exists() && std::fs::read(&mine).unwrap() == [1; 100]);
+    assert!(Part::reopen(mine.clone(), 50).is_err());
+}
+
+/// "Save as": the server is asked first, so that the name is the right one, and nothing is
+/// written before the user has said where.
+#[test]
+fn save_as_asks_once_the_name_is_known() {
+    let b = bench("save-as");
+    let port = server(|h| match h {
+        h if h.contains(" /page") => {
+            assert_eq!(head_of(h, "accept").as_deref(), Some(PAGE));
+            reply("content-type: text/html\r\n", b"<p>x")
+        }
+        h if h.contains(" /gone") => vec![b"HTTP/1.1 404 No\r\ncontent-length: 0\r\n\r\n".to_vec()],
+        _ => reply("content-disposition: attachment; filename=report.pdf\r\n", b"pdf"),
+    });
+    let at = |p: &str| Url::parse(&format!("http://127.0.0.1:{port}{p}")).unwrap();
+    let asker = Asker::page(&Url::parse("https://site.example/").unwrap());
+    let asks = || b.until("asks", |i| i.iter().any(|i| i.state == State::Asking))[0].clone();
+    assert!(b.list.get_as(at("/get?id=3"), &asker, false));
+    let item = asks();
+    assert_eq!((item.name.as_str(), item.choose, b.folder.files().len()), ("report.pdf", true, 0));
+    assert_eq!((b.list.take_asks(), b.list.take_asks()), (vec![item.id], vec![]), "once");
+    std::fs::create_dir_all(&b.folder.0).unwrap();
+    assert!(b.list.allow_as(item.id, &b.folder.0.join("mine.pdf"), true));
+    b.settled();
+    assert!(b.list.save_page(at("/page"), "News: today / now", true, None));
+    let item = asks();
+    assert_eq!(item.name, "News_ today - now.html");
+    b.list.cancel(item.id);
+    assert_eq!((b.list.items().len(), b.folder.files()), (1, vec!["mine.pdf".to_string()]));
+    b.list.get_as(at("/gone"), &asker, false);
+    assert!(matches!(b.settled()[0].state, State::Failed(_)) && b.list.take_asks().is_empty());
 }

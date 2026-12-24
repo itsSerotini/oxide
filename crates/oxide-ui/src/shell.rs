@@ -17,7 +17,13 @@ pub enum WindowAction {
     Minimize,
     ToggleMaximize,
     Close,
+    /// All windows of this profile. Their tabs come back next time.
+    CloseAll,
+    /// Another window.
+    New,
     ToggleFullscreen,
+    /// The page of the active tab becomes a file.
+    SavePage,
 }
 
 /// Pointer activity over a page, with the element under the pointer.
@@ -528,6 +534,9 @@ impl Shell {
             Command::ZoomIn => self.zoom(1),
             Command::ZoomOut => self.zoom(-1),
             Command::ZoomReset => self.zoom(0),
+            Command::SavePage => return Some(WindowAction::SavePage),
+            Command::NewWindow => return Some(WindowAction::New),
+            Command::CloseAllWindows => return Some(WindowAction::CloseAll),
             Command::OpenAddress => {
                 let url = self.browser.active_tab().map(|t| t.url().to_string());
                 self.palette.show(url.as_deref(), Target::CurrentTab, now);

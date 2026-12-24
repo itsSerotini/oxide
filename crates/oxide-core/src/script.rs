@@ -1046,10 +1046,8 @@ impl Broker {
                     u.and_then(|u| Url::parse(&u).ok()).filter(|u| matches!(u.scheme(), "https" | "http") && u.as_str().len() <= MAX_URL)
                 };
                 let (link, image) = (web(link), web(image));
-                if link.is_some() || image.is_some() {
-                    self.events.send(LoadEvent::Menu { tab: self.tab, nav: self.nav, link, image });
-                    (self.wake)();
-                }
+                self.events.send(LoadEvent::Menu { tab: self.tab, nav: self.nav, link, image });
+                (self.wake)();
             }
             FromPage::History(mut change) => {
                 use oxide_js::HistoryChange::{Push, Replace};

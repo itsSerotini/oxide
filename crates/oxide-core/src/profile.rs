@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use oxide_net::resume::{Partial, Validator};
 use oxide_net::schema::{self, Migration, SchemaError};
 use rusqlite::{Connection, params};
 
@@ -59,6 +60,13 @@ const MIGRATIONS: &[Migration] = &[
     ),
     // v5: what the user has set for a site alone.
     Migration::Sql("CREATE TABLE site_settings (site TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (site, key));"),
+    // v6: what is needed to go on with a file that came in part: which version of it, from
+    // where, and how much of it is sure to be there.
+    Migration::Sql(
+        "ALTER TABLE downloads ADD COLUMN validator TEXT;
+         ALTER TABLE downloads ADD COLUMN place TEXT;
+         ALTER TABLE downloads ADD COLUMN have INTEGER;",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -270,8 +278,9 @@ impl Profile {
             let who = i.asked.as_ref().map(|a| if a.by.is_some() { "site" } else { "user" });
             let (site, top) = i.asked.as_ref().map_or((None, None), |a| (a.by.as_deref(), a.top.as_deref()));
             tx.execute(
-                "INSERT INTO downloads (pos, name, origin, url, path, received, total, state, finished, who, site, top)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO downloads (pos, name, origin, url, path, received, total, state, finished, who, site, top,
+                                        validator, place, have)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     pos as i64,
                     i.name,
@@ -284,7 +293,10 @@ impl Profile {
                     finished,
                     who,
                     site,
-                    top
+                    top,
+                    i.part.as_ref().map(|p| p.validator.as_str()),
+                    i.part.as_ref().map(|p| p.place.as_str()),
+                    i.part.as_ref().map(|p| p.have as i64),
                 ],
             )?;
         }
@@ -296,10 +308,17 @@ impl Profile {
     pub fn downloads(&self) -> Result<Vec<Item>, ProfileError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, origin, url, path, received, total, state, finished, who, site, top FROM downloads ORDER BY pos")?;
+            .prepare("SELECT name, origin, url, path, received, total, state, finished, who, site, top, validator, place, have FROM downloads ORDER BY pos")?;
         let rows = stmt.query_map([], |r| {
             let name: String = r.get(0)?;
+            let total = r.get::<_, Option<i64>>(5)?.map(|t| t.max(0) as u64);
+            // (What was damaged can't go on, and starts over.)
+            let version = r.get::<_, Option<String>>(11).ok().flatten().and_then(|v| Validator::parse(&v));
+            let place = r.get::<_, Option<String>>(12).ok().flatten();
+            let have = r.get::<_, Option<i64>>(13).ok().flatten().and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0);
+            let part = version.zip(place).zip(have).map(|((validator, place), have)| Partial { validator, place, have, total });
             Ok(Item {
+                part,
                 id: DownloadId(0),
                 program: crate::downloads::names::is_program(&name),
                 name,
@@ -307,7 +326,7 @@ impl Profile {
                 url: r.get(2)?,
                 path: r.get::<_, Option<String>>(3)?.map(PathBuf::from),
                 received: r.get::<_, i64>(4)?.max(0) as u64,
-                total: r.get::<_, Option<i64>>(5)?.map(|t| t.max(0) as u64),
+                total,
                 state: match r.get::<_, String>(6)?.as_str() {
                     "running" => State::Running,
                     "done" => State::Done,
