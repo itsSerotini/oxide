@@ -17,7 +17,7 @@ use crate::tokens::{Palette, ThemeMode};
 use crate::ui::{Align, id};
 use crate::widgets;
 
-use super::{Ask, Page, SettingsAction, What};
+use super::{Ask, Page, SettingsAction, Standing, What};
 
 impl Page<'_, '_> {
     /// Buttons side by side. Returns the one that was clicked.
@@ -316,6 +316,27 @@ impl Page<'_, '_> {
         };
         layout::put(self.s, name, place, to);
         self.st.held = Some((to.map(|t| t.0), name));
+    }
+
+    // ---- the system's choice ------------------------------------------------------------------
+
+    pub(super) fn default_browser(&mut self) {
+        if !std::mem::replace(&mut self.st.looked, true) {
+            self.actions.push(Action::Settings(SettingsAction::LookDefault));
+        }
+        self.heading("Default browser");
+        let (detail, label, can) = match self.st.standing {
+            None => ("", "Choose…", false),
+            Some(Standing::Chosen) => ("Links in other programs open in Oxide.", "Change…", true),
+            Some(Standing::Other) => ("Links in other programs open in another browser. You choose in Windows' settings.", "Choose…", true),
+            Some(Standing::Cannot(why)) => (why, "Choose…", false),
+        };
+        let detail = self.st.unopened.clone().unwrap_or_else(|| detail.into());
+        let w = crate::widgets::button_width(self.ui, label);
+        let r = self.row("Open links of other programs", &detail, (w, self.ui.theme.tokens.space.s8), None);
+        if crate::widgets::button(self.ui, id("settings.default"), r, label, false, can) {
+            self.actions.push(Action::Settings(SettingsAction::ChooseDefault));
+        }
     }
 
     // ---- shortcuts ----------------------------------------------------------------------------

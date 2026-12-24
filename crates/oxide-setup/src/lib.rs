@@ -4,7 +4,10 @@
 //! - [`package`]: what a setup program carries: Oxide's files, behind its own code.
 //! - [`release`]: the signed note that says which package is the newest one.
 //! - [`install`]: putting the files in place, and taking them away again.
+//! - [`browser`]: being one of the browsers the user can choose for links.
 
+#[cfg(windows)]
+pub mod browser;
 #[cfg(windows)]
 pub mod install;
 pub mod package;

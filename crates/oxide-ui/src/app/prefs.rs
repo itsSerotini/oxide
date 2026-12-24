@@ -38,6 +38,8 @@ pub(super) enum Done {
     Wrote(What, Result<PathBuf, String>),
     /// Where a file goes. Without a path the user changed their mind.
     Place(DownloadId, Option<PathBuf>),
+    Standing(oxide_core::default_browser::Standing),
+    Chose(Result<(), String>),
 }
 
 pub(super) struct Prefs {
@@ -293,7 +295,10 @@ impl WindowState {
         }
         while let Ok(done) = self.prefs.done.1.try_recv() {
             changed = true;
-            self.prefs.asking = false;
+            // (Those have no window of the system that is waited for.)
+            if !matches!(done, Done::Standing(_) | Done::Chose(_)) {
+                self.prefs.asking = false;
+            }
             let (page, s) = (&mut self.shell.settings_page, &mut self.shell.settings);
             match done {
                 Done::Nothing => {}
@@ -301,6 +306,8 @@ impl WindowState {
                 Done::Read(what, Ok(text)) => page.read(what, &text, s),
                 Done::Wrote(what, Ok(path)) => page.say(what, format!("Written to {}", path.display())),
                 Done::Read(what, Err(e)) | Done::Wrote(what, Err(e)) => page.say(what, e),
+                Done::Standing(s) => page.standing = Some(s),
+                Done::Chose(r) => page.unopened = r.err(),
                 Done::Place(id, None) => {
                     self.loader.downloads().cancel(id);
                     self.shell.downloads.set(self.loader.downloads().items());
@@ -336,6 +343,10 @@ impl WindowState {
 
     pub(super) fn settings_action(&mut self, a: SettingsAction) {
         match a {
+            SettingsAction::LookDefault => self.prefs.background(|| Done::Standing(oxide_core::default_browser::look())),
+            // (No window of the system over one that nobody sees.)
+            SettingsAction::ChooseDefault if self.capture.is_some() => {}
+            SettingsAction::ChooseDefault => self.prefs.background(|| Done::Chose(oxide_core::default_browser::choose())),
             SettingsAction::Export(what, Some(path)) => {
                 let text = self.shell.settings_page.content(what, &self.shell.settings);
                 self.prefs.background(move || Done::Wrote(what, write_new(&path, &text, false).map(|()| path)));

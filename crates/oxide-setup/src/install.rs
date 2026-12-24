@@ -130,6 +130,12 @@ impl Place {
         HSTRING::from(format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{}", self.entry))
     }
 
+    /// The key that what Windows should know of the browser goes in, when it is tried out:
+    /// then Windows shouldn't.
+    fn trial_key(&self) -> Option<String> {
+        self.root.as_ref().map(|_| format!(r"Software\{}", self.entry))
+    }
+
     /// The version that is installed.
     pub fn installed(&self) -> Option<Version> {
         if !self.browser().exists() {
@@ -317,8 +323,16 @@ fn register<F>(place: &Place, package: &Package<F>) -> Result<()> {
             result = result.and(RegSetValueExW(key, &HSTRING::from(name), None, REG_DWORD, Some(&n.to_le_bytes())).ok());
         }
         let _ = RegCloseKey(key);
-        result.context("Windows' list of apps can't be changed")
+        result.context("Windows' list of apps can't be changed")?;
     }
+    // Oxide works without that, too.
+    let _ = register_browser(place);
+    Ok(())
+}
+
+/// Puts Oxide on the list of browsers the user can choose from ([`crate::browser`]).
+pub fn register_browser(place: &Place) -> Result<()> {
+    crate::browser::register(&place.browser(), place.trial_key().as_deref())
 }
 
 fn shortcut(place: &Place) -> Result<()> {
@@ -341,7 +355,7 @@ fn unregister(place: &Place) -> Result<()> {
     // SAFETY: a plain call.
     let r = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &place.key()) };
     ensure!(r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND, "the entry in Windows' list of apps can't be removed");
-    Ok(())
+    crate::browser::unregister(place.trial_key().as_deref())
 }
 
 /// Whether a folder is really there, and not a link to another one: what that has in it
@@ -479,7 +493,15 @@ pub fn remove_profile(place: &Place) -> Result<bool> {
             del(&f)?;
         }
     }
-    for dir in [&filters, &cache] {
+    // The locks by which windows know of each other.
+    let windows = p.join("Windows");
+    for f in files_in(&windows) {
+        if name_of(&f).strip_suffix(".lock").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            del(&f)?;
+        }
+    }
+    del(&p.join("open.lock"))?;
+    for dir in [&filters, &cache, &windows] {
         if own_folder(dir) {
             remove_empty(dir);
         }
@@ -551,7 +573,18 @@ mod tests {
         let place = Place::within(&d).unwrap();
         fs::create_dir_all(place.profile.join("Cache")).unwrap();
         fs::create_dir_all(place.profile.join("Filters")).unwrap();
-        for f in ["browser.db", "browser.db-wal", "cookies.db", "Local Storage.db", r"Cache\http.db", r"Filters\easylist.txt"] {
+        fs::create_dir_all(place.profile.join("Windows")).unwrap();
+        for f in [
+            "open.lock",
+            r"Windows\1.lock",
+            r"Windows\12.lock",
+            "browser.db",
+            "browser.db-wal",
+            "cookies.db",
+            "Local Storage.db",
+            r"Cache\http.db",
+            r"Filters\easylist.txt",
+        ] {
             fs::write(place.profile.join(f), "x").unwrap();
         }
         fs::write(place.profile.join("mine.txt"), "x").unwrap();

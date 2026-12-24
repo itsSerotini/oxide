@@ -544,6 +544,10 @@ impl ApplicationHandler<Wake> for App {
                 if let (WindowEvent::Focused(true), Some(p)) = (&event, &w.profile) {
                     p.used();
                 }
+                if event == WindowEvent::Focused(true) {
+                    // They may come from Windows' settings.
+                    w.shell.settings_page.looked = false;
+                }
                 // (The user may come from the system's settings.)
                 w.shell.reduced_motion = look::reduced_motion(&w.shell.settings);
                 w.window.request_redraw();

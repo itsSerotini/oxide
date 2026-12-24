@@ -283,3 +283,26 @@ fn an_address_names_a_part() {
     assert_eq!(page.section, Section::Privacy);
     assert!(find("page.zoom").is_some());
 }
+
+/// The page looks once, and has the system asked only when the user wants it.
+#[test]
+fn the_default_browser_is_the_users_choice() {
+    let button = id("settings.default");
+    let mut b = Bench::new(Section::Look);
+    b.shell.settings_page.show(Section::General);
+    let looks = |actions: Vec<Action>| actions.iter().filter(|a| matches!(a, Action::Settings(SettingsAction::LookDefault))).count();
+    assert_eq!((looks(b.frame()), looks(b.frame())), (1, 0));
+    for (standing, can) in [(Standing::Cannot("why"), false), (Standing::Other, true), (Standing::Chosen, true)] {
+        b.shell.settings_page.standing = Some(standing);
+        b.frame();
+        b.frame();
+        assert_eq!(b.state.focus_order.contains(&button), can, "{standing:?}");
+    }
+    assert!(b.press(button).contains(&Action::Settings(SettingsAction::ChooseDefault)));
+    // Back from the system's page, it looks again.
+    b.shell.settings_page.looked = false;
+    assert_eq!(looks(b.frame()), 1);
+    b.shell.settings_page.find("default browser");
+    b.frame();
+    assert!(b.state.focus_order.contains(&id(("settings.place", "Default browser"))));
+}

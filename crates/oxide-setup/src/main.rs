@@ -186,7 +186,11 @@ mod setup {
             }
         }
         closed(o.quiet, || install::install(place, &mut p))?;
-        if !o.quiet && !o.update && dialog(&format!("Oxide {} is installed. Open it now?", p.version), MB_YESNO | MB_ICONINFORMATION) {
+        let done = format!(
+            "Oxide {} is installed. Open it now?\n\nTo open the links of other programs in it, choose it in Oxide's settings.",
+            p.version
+        );
+        if !o.quiet && !o.update && dialog(&done, MB_YESNO | MB_ICONINFORMATION) {
             open_browser(place)?;
         }
         Ok(())

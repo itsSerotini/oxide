@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use oxide_core::TabId;
+use oxide_core::default_browser::Standing;
 use oxide_gfx::{Color, Rect};
 use oxide_net::filter::Status;
 
@@ -38,6 +39,10 @@ pub enum SettingsAction {
     PickFolder,
     Export(What, Option<PathBuf>),
     Import(What, Option<PathBuf>),
+    /// Looks which browser links open in ([`SettingsPage::standing`]).
+    LookDefault,
+    /// Opens the system's page where the user chooses it.
+    ChooseDefault,
 }
 
 /// A change that waits for a second yes.
@@ -93,6 +98,12 @@ pub struct SettingsPage {
     drawn: bool,
     /// The page was just opened: the search field gets the keyboard.
     pub start: bool,
+    /// Whether links of other programs open in Oxide, once that is known.
+    pub standing: Option<Standing>,
+    /// It is being looked up, or is as new as it need be.
+    pub looked: bool,
+    /// Why the system's page didn't open.
+    pub unopened: Option<String>,
 }
 
 impl SettingsPage {
@@ -103,6 +114,8 @@ impl SettingsPage {
             drafts: std::mem::take(&mut self.drafts),
             urls: std::mem::take(&mut self.urls),
             paths: std::mem::take(&mut self.paths),
+            standing: self.standing,
+            looked: self.looked,
             ..Self::default()
         };
     }
@@ -243,6 +256,7 @@ const PLACES: &[(&str, &str, Section)] = &[
     ("Export and import all settings", "export import backup file copy move transfer save load", Section::Data),
     ("Reset everything", "reset defaults restore factory", Section::Data),
     ("Sites with settings of their own", "site exceptions permissions per site allow block", Section::Privacy),
+    ("Default browser", "default browser links open other programs system windows choose", Section::General),
     ("Clear browsing data", "clear delete history cookies cache", Section::Privacy),
 ];
 
@@ -381,6 +395,9 @@ impl Page<'_, '_> {
             if !groups.contains(&d.group) {
                 groups.push(d.group);
             }
+        }
+        if section == Section::General {
+            self.default_browser();
         }
         for g in groups {
             self.heading(g);
