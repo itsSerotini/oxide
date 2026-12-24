@@ -22,7 +22,53 @@ pub struct Quad {
     line: [f32; 4],
 }
 
+/// A quad's places apart from the rest of it, to compare it with others elsewhere.
+pub(crate) struct Parts {
+    pub rect: Rect,
+    /// Left, top, right, bottom.
+    pub clip: [f32; 4],
+    /// A stroke's ends, or the corners of what a shadow leaves out (others: of its rect).
+    pub more: [f32; 4],
+    /// What stays the same wherever it is.
+    pub style: [f32; 16],
+    /// How far it paints past its rect.
+    pub reach: f32,
+    /// One colour, edge to edge.
+    pub plain: bool,
+}
+
 impl Quad {
+    pub(crate) fn parts(&self) -> Parts {
+        let [x, y, w, h] = self.rect;
+        let (shadow, segment) = (self.params[2] == KIND_SHADOW, self.params[2] == KIND_SEGMENT);
+        let [bx, by, bw, bh] = self.border_color;
+        let (more, border, line) = match (shadow && self.params[1] > 0.0, segment) {
+            (true, _) => ([bx, by, bx + bw, by + bh], [0.0; 4], self.line),
+            (_, true) => (self.line, self.border_color, [0.0; 4]),
+            _ => ([x, y, x + w, y + h], self.border_color, self.line),
+        };
+        let mut style = [0.0; 16];
+        for (to, from) in style.chunks_mut(4).zip([self.color, self.color2, border, line]) {
+            to.copy_from_slice(&from);
+        }
+        let mut parts = Parts { rect: Rect::new(x, y, w, h), clip: self.clip, more, style, reach: 0.0, plain: false };
+        parts.plain = !shadow && !segment && self.color == self.color2 && self.params[1] == 0.0 && self.line == [0.0; 4];
+        parts.reach = if shadow { self.params[3] } else { 0.0 };
+        parts
+    }
+
+    /// The same rect with its corner at (x, y).
+    #[cfg(test)]
+    pub(crate) fn at(mut self, x: f32, y: f32) -> Self {
+        (self.rect[0], self.rect[1]) = (x, y);
+        self
+    }
+
+    /// Border width, kind and extra: the numbers [`Parts::style`] doesn't have.
+    pub(crate) fn numbers(&self) -> [f32; 4] {
+        self.params
+    }
+
     /// What it covers, unless it is invisible.
     pub fn covers(&self) -> Option<Rect> {
         // A shadow keeps what it leaves out in the other colours.
@@ -157,12 +203,15 @@ impl Layer {
 #[derive(Debug, Default)]
 pub struct Scene {
     layers: Vec<Layer>,
+    /// What scrolls, and how far it has: a hint for keeping most of the last picture.
+    pub scrollers: Vec<crate::Scroller>,
 }
 
 impl Scene {
     /// Empties the scene but keeps every allocation for the next frame.
     pub fn clear(&mut self) {
         self.layers.iter_mut().for_each(Layer::clear);
+        self.scrollers.clear();
     }
 
     pub fn layer(&mut self, i: usize) -> &mut Layer {

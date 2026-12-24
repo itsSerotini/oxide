@@ -6,6 +6,7 @@
 //! Phase 3 adds display lists from layout, layer trees and damage tracking.
 
 mod color;
+mod damage;
 mod geom;
 mod image;
 mod quad;
@@ -14,8 +15,9 @@ mod scene;
 mod text;
 
 pub use color::Color;
+pub use damage::Scroller;
 pub use geom::{Point, Rect};
 pub use image::ImageDraw;
-pub use renderer::{FrameStats, Gfx};
+pub use renderer::{FrameStats, Gfx, Offscreen};
 pub use scene::{Layer, Quad, Scene, TextItem};
 pub use text::{FontRole, TextKey, TextMetrics, TextStyle, TextSystem};

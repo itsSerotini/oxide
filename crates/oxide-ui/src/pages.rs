@@ -52,7 +52,11 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         shell.browser.note_scroll(tab.id, target);
     }
     let took = if shell.scroll_jumps.remove(&tab.id) { 0.0 } else { tk.motion.scroll };
-    let scroll = ui.animate(id(("page.scroll", tab.id)), target, took).round();
+    let scroll = ui.animate(id(("page.scroll", tab.id)), target, took);
+    // On the way there it moves by whole pixels of the screen, which most of the last
+    // picture can move by too.
+    let there = (scroll - target).abs() < 0.5;
+    let scroll = if there { target.round() } else { (scroll * ui.scale).round() / ui.scale };
 
     let progress = tab.load_progress();
     let height = if tab.hibernated {

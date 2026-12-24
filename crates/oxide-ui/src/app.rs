@@ -501,8 +501,10 @@ impl WindowState {
             self.shell.shield.blocked = logs.map(|l| l.lock().blocked).sum();
         }
         let mut actions = Vec::new();
+        let scale = self.gfx.scale();
         let outcome = {
             let mut ui = Ui::new(&mut self.scene, &mut self.gfx.text, theme, &self.input, &mut self.ui_state, now);
+            ui.scale = scale;
             chrome::build(&mut ui, &mut self.shell, w, h, &mut actions);
             ui.finish()
         };

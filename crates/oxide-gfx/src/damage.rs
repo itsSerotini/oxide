@@ -1,0 +1,479 @@
+//! What of the last frame's picture can stay.
+//!
+//! A pixel depends only on the things drawn over it, in order. So a frame's scene is kept
+//! as a list of [`Item`]s, and where the next one has the same items in the same order,
+//! the picture stays as it is; only [`Damage::areas`] are painted again. While something
+//! scrolls ([`Scroller`]), its part of the picture is moved first, and compared with the
+//! last scene moved just as far.
+//!
+//! Nothing here is told what changed: sticky headers, videos, animations and overlays all
+//! show up as items that differ.
+
+use std::collections::HashMap;
+
+use crate::{Color, Quad, Rect, Scene, TextSystem};
+
+/// Coordinates are compared in parts of a screen pixel, so that the way a position was
+/// computed (what was scrolled off it) makes no difference.
+const PX: i32 = 256;
+/// The most areas painted again apart from each other.
+const AREAS: usize = 4;
+/// Painting again more than this share of the window is no better than all of it.
+const MOST: f64 = 0.7;
+const NONE: i32 = i32::MAX;
+
+/// Left, top, right, bottom, in parts of a pixel.
+type Box4 = [i32; 4];
+
+fn units(v: f32, scale: f32) -> i32 {
+    // Far away is far enough: `NONE` stays out of reach.
+    (v as f64 * scale as f64 * PX as f64).round().clamp(-1e9, 1e9) as i32
+}
+
+fn box_of(r: Rect, scale: f32) -> Box4 {
+    [units(r.x, scale), units(r.y, scale), units(r.right(), scale), units(r.bottom(), scale)]
+}
+
+fn cut(a: Box4, b: Box4) -> Box4 {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
+fn empty(b: Box4) -> bool {
+    b[0] >= b[2] || b[1] >= b[3]
+}
+
+fn moved(b: Box4, (dx, dy): (i32, i32)) -> Box4 {
+    [b[0].saturating_add(dx), b[1].saturating_add(dy), b[2].saturating_add(dx), b[3].saturating_add(dy)]
+}
+
+/// A part of the window whose content scrolls: a page, or something in one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scroller {
+    /// The same from frame to frame.
+    pub id: u64,
+    pub area: Rect,
+    /// How far it is scrolled.
+    pub at: (f32, f32),
+}
+
+/// Whole pixels of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Area {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+impl Area {
+    pub fn all((w, h): (u32, u32)) -> Self {
+        Area { x0: 0, y0: 0, x1: w, y1: h }
+    }
+
+    /// The pixels `b` touches in a window of `size`.
+    fn around(b: Box4, (w, h): (u32, u32)) -> Option<Self> {
+        let low = |v: i32, most: u32| v.div_euclid(PX).clamp(0, most as i32) as u32;
+        let high = |v: i32, most: u32| (v.div_euclid(PX) + (v.rem_euclid(PX) > 0) as i32).clamp(0, most as i32) as u32;
+        let a = Area { x0: low(b[0], w), y0: low(b[1], h), x1: high(b[2], w), y1: high(b[3], h) };
+        (a.x0 < a.x1 && a.y0 < a.y1).then_some(a)
+    }
+
+    pub fn pixels(&self) -> u64 {
+        (self.x1 - self.x0) as u64 * (self.y1 - self.y0) as u64
+    }
+
+    fn with(&self, o: &Area) -> Area {
+        Area { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
+    }
+
+    fn units(&self) -> Box4 {
+        [self.x0 as i32 * PX, self.y0 as i32 * PX, self.x1 as i32 * PX, self.y1 as i32 * PX]
+    }
+}
+
+/// Something in a scene.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Item {
+    /// Its box. For text, where it starts.
+    edges: Box4,
+    clip: Box4,
+    /// What else has a place: a stroke's ends, or what a shadow leaves out.
+    more: Box4,
+    /// Everything about it that isn't a place, mixed.
+    rest: u64,
+    /// The most it can paint, inside its clip.
+    ink: Box4,
+    /// One colour from edge to edge: only where the edges are makes a difference.
+    plain: bool,
+}
+
+/// Mixes numbers into one (as wyhash does).
+#[derive(Clone, Copy)]
+struct Mix(u64);
+
+impl Mix {
+    fn add(&mut self, v: u64) {
+        let m = (self.0 ^ v ^ 0x9e37_79b9_7f4a_7c15) as u128 * 0xe703_7ed1_a0b4_28db;
+        self.0 = (m as u64) ^ ((m >> 64) as u64) ^ v.rotate_left(29);
+    }
+
+    fn floats(&mut self, v: &[f32]) {
+        for p in v.chunks(2) {
+            self.add((p[0] + 0.0).to_bits() as u64 | ((p.get(1).copied().unwrap_or(0.0) + 0.0).to_bits() as u64) << 32);
+        }
+    }
+
+    fn boxed(&mut self, b: &Box4) {
+        self.add(b[0] as u32 as u64 | (b[1] as u32 as u64) << 32);
+        self.add(b[2] as u32 as u64 | (b[3] as u32 as u64) << 32);
+    }
+}
+
+impl Item {
+    fn quad(q: &Quad, scale: f32, seed: u64) -> Item {
+        let parts = q.parts();
+        let mut rest = Mix(seed);
+        rest.floats(&parts.style);
+        rest.floats(&q.numbers());
+        let clip = cut(parts.clip.map(|v| units(v, scale)), [-NONE, -NONE, NONE, NONE]);
+        let edges = box_of(parts.rect, scale);
+        let pad = if parts.plain { 0 } else { units(parts.reach, scale) + PX };
+        // Edges are drawn on whole pixels.
+        let grown = [edges[0] - pad - PX / 2, edges[1] - pad - PX / 2, edges[2] + pad + PX / 2, edges[3] + pad + PX / 2];
+        let ink = if parts.plain { edges.map(|v| (v + PX / 2).div_euclid(PX) * PX) } else { grown };
+        let more = parts.more.map(|v| units(v, scale));
+        Item { edges, clip, more, rest: rest.0, ink: cut(ink, clip), plain: parts.plain }
+    }
+
+    /// How it compares with others: the same for two items that paint the same pixels of
+    /// `kept`, after moving `by`. Edges and clips from there on make no difference.
+    fn key(&self, by: (i32, i32), kept: Option<Box4>) -> u64 {
+        let mut clip = moved(self.clip, by);
+        let mut edges = moved(self.edges, by);
+        let past = |side: usize, v: i32, than: i32| if side < 2 { v <= than } else { v >= than };
+        for side in 0..4 {
+            // A clip has no part in it if the item ends well before.
+            let out = if side < 2 { -PX } else { PX };
+            let free = self.plain && past(side, clip[side], edges[side].saturating_add(out));
+            // One colour cut off well before its edge could end anywhere.
+            if self.plain && past(side, edges[side], clip[side].saturating_add(out)) {
+                edges[side] = NONE;
+            }
+            if free {
+                clip[side] = NONE;
+            }
+            if let Some(kept) = kept {
+                if clip[side] != NONE && past(side, clip[side], kept[side]) {
+                    clip[side] = NONE;
+                }
+                if self.plain && edges[side] != NONE && past(side, edges[side], kept[side]) {
+                    edges[side] = NONE;
+                }
+            }
+        }
+        let mut m = Mix(self.rest);
+        m.boxed(&edges);
+        m.boxed(&clip);
+        if !self.plain {
+            m.boxed(&moved(self.more, by));
+        }
+        m.0
+    }
+
+    /// Whether it may paint some of `areas`.
+    pub fn in_any(&self, areas: &[Area]) -> bool {
+        areas.iter().any(|a| !empty(cut(self.ink, a.units())))
+    }
+}
+
+/// The scene's items, in the order they are painted (each layer's quads and images, then
+/// its text, then what is over it).
+pub(crate) fn items(scene: &Scene, text: &mut TextSystem, scale: f32, seed: u64, out: &mut Vec<Item>) {
+    out.clear();
+    for layer in scene.layers() {
+        let mut images = layer.images.iter().peekable();
+        for i in 0..=layer.under.len() {
+            while let Some((_, d)) = images.next_if(|(mark, _)| *mark <= i) {
+                let mut rest = Mix(seed ^ 1);
+                rest.add(d.id);
+                rest.add(d.version);
+                rest.floats(&d.uv);
+                rest.floats(&[d.radius, d.opacity]);
+                rest.floats(&d.mask.map_or([-1.0; 4], Color::to_array));
+                let (edges, clip) = (box_of(d.rect, scale), box_of(d.clip, scale));
+                let ink = cut([edges[0] - PX, edges[1] - PX, edges[2] + PX, edges[3] + PX], clip);
+                out.push(Item { edges, clip, more: edges, rest: rest.0, ink, plain: false });
+            }
+            if let Some(q) = layer.under.get(i) {
+                out.push(Item::quad(q, scale, seed));
+            }
+        }
+        // Marks past the last quad.
+        debug_assert!(images.next().is_none());
+        for t in &layer.text {
+            let mut rest = Mix(seed ^ 2);
+            rest.add(t.key.0);
+            rest.floats(&t.color.to_array());
+            let clip = box_of(t.clip, scale);
+            let ink = text.ink(t.key);
+            let drawn = crate::text::has_lines(&ink, t.y, &t.clip, scale);
+            // Raised glyphs are put on whole pixels towards the top of the window, which is
+            // down for those above it: that makes them another shape there.
+            rest.add(match ink.raised {
+                (0.0, 0.0) => 0,
+                (high, _) if t.y + high > 1.0 => 0,
+                (_, low) if t.y + low < -1.0 => 1,
+                _ => 2 + t.y.to_bits() as u64,
+            });
+            let ink = box_of(ink.rect.translate(t.x, t.y), scale);
+            let ink = cut([ink[0] - PX, ink[1] - PX, ink[2] + PX, ink[3] + PX], if drawn { clip } else { [0; 4] });
+            let (x, y) = (units(t.x, scale), units(t.y, scale));
+            let edges = [x, y, x, y];
+            out.push(Item { edges, clip, more: edges, rest: rest.0, ink, plain: false });
+        }
+        out.extend(layer.over.iter().map(|q| Item::quad(q, scale, seed)));
+    }
+}
+
+/// Part of the picture that moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Moved {
+    /// What is moved: where it is now, all of it inside what scrolls.
+    pub to: Area,
+    /// How far, in pixels.
+    pub by: (i32, i32),
+}
+
+/// What makes the last picture into the next one.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Damage {
+    pub moved: Option<Moved>,
+    /// What to paint again, after moving.
+    pub areas: Vec<Area>,
+}
+
+impl Damage {
+    pub fn all(size: (u32, u32)) -> Self {
+        Damage { moved: None, areas: vec![Area::all(size)] }
+    }
+
+    fn add(&mut self, b: Box4, size: (u32, u32)) {
+        let Some(a) = Area::around(b, size) else { return };
+        self.areas.push(a);
+        if self.areas.len() <= AREAS {
+            return;
+        }
+        // Too many: the two that waste the least together become one.
+        let mut best = (0, 1, i64::MAX);
+        for i in 0..self.areas.len() {
+            for j in i + 1..self.areas.len() {
+                let (a, b) = (&self.areas[i], &self.areas[j]);
+                let waste = a.with(b).pixels() as i64 - (a.pixels() + b.pixels()) as i64;
+                if waste < best.2 {
+                    best = (i, j, waste);
+                }
+            }
+        }
+        let b = self.areas.swap_remove(best.1);
+        self.areas[best.0] = self.areas[best.0].with(&b);
+    }
+
+    fn pixels(&self) -> u64 {
+        self.areas.iter().map(Area::pixels).sum()
+    }
+
+    /// Joins areas that are better painted as one.
+    fn join(&mut self) {
+        let mut i = 0;
+        while i < self.areas.len() {
+            let a = self.areas[i];
+            let other = (i + 1..self.areas.len()).find(|&j| {
+                let b = &self.areas[j];
+                a.with(b).pixels() <= a.pixels() + b.pixels()
+            });
+            match other {
+                Some(j) => {
+                    self.areas[i] = a.with(&self.areas.swap_remove(j));
+                    i = 0;
+                }
+                None => i += 1,
+            }
+        }
+    }
+}
+
+/// The largest part of the window that scrolled since the last frame by whole pixels, and
+/// how far.
+fn scrolled(before: &[Scroller], now: &[Scroller], size: (u32, u32), scale: f32) -> Option<(Box4, Moved)> {
+    let mut best: Option<(Box4, Moved)> = None;
+    for n in now {
+        let Some(b) = before.iter().find(|b| b.id == n.id && b.area == n.area) else { continue };
+        let by = ((b.at.0 - n.at.0) as f64 * scale as f64, (b.at.1 - n.at.1) as f64 * scale as f64);
+        let whole = (by.0.round(), by.1.round());
+        if whole == (0.0, 0.0) || (by.0 - whole.0).abs() > 1e-3 || (by.1 - whole.1).abs() > 1e-3 {
+            continue;
+        }
+        if whole.0.abs() > size.0 as f64 || whole.1.abs() > size.1 as f64 {
+            continue;
+        }
+        let by = (whole.0 as i32, whole.1 as i32);
+        // The pixels that are all inside it, and those of them that stay so.
+        let area = box_of(n.area, scale);
+        let up = |v: i32| -(-v).div_euclid(PX) * PX;
+        let down = |v: i32| v.div_euclid(PX) * PX;
+        let area = [up(area[0]).max(0), up(area[1]).max(0), down(area[2]).min(size.0 as i32 * PX), down(area[3]).min(size.1 as i32 * PX)];
+        if empty(area) {
+            continue;
+        }
+        let kept = cut(area, moved(area, (by.0 * PX, by.1 * PX)));
+        let Some(to) = (!empty(kept)).then(|| Area::around(kept, size)).flatten() else { continue };
+        if best.as_ref().is_none_or(|(_, m)| m.to.pixels() < to.pixels()) {
+            best = Some((area, Moved { to, by }));
+        }
+    }
+    best
+}
+
+/// Adds what differs between two lists of (key, ink).
+fn differences(before: &[(u64, Box4)], now: &[(u64, Box4)], mut found: impl FnMut(Box4)) {
+    let same = |(a, b): &(&(u64, Box4), &(u64, Box4))| a.0 == b.0;
+    let start = before.iter().zip(now).take_while(same).count();
+    let (before, now) = (&before[start..], &now[start..]);
+    let end = before.iter().rev().zip(now.iter().rev()).take_while(same).count();
+    let (before, now) = (&before[..before.len() - end], &now[..now.len() - end]);
+    // The nth of each kind goes with the other's nth.
+    let mut places: HashMap<u64, Vec<usize>> = HashMap::with_capacity(before.len());
+    for (i, (key, _)) in before.iter().enumerate().rev() {
+        places.entry(*key).or_default().push(i);
+    }
+    let pairs: Vec<Option<usize>> = now.iter().map(|(key, _)| places.get_mut(key).and_then(Vec::pop)).collect();
+    // Those that are in the same order in both: the longest rising row of places.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut previous = vec![usize::MAX; now.len()];
+    for (i, p) in pairs.iter().enumerate() {
+        let Some(p) = p else { continue };
+        let at = ends.partition_point(|&e| pairs[e] < Some(*p));
+        if at > 0 {
+            previous[i] = ends[at - 1];
+        }
+        if at == ends.len() {
+            ends.push(i);
+        } else {
+            ends[at] = i;
+        }
+    }
+    let (mut stays, mut stay_before) = (vec![false; now.len()], vec![false; before.len()]);
+    let mut at = ends.last().copied().unwrap_or(usize::MAX);
+    while let Some(Some(p)) = pairs.get(at) {
+        (stays[at], stay_before[*p]) = (true, true);
+        at = previous[at];
+    }
+    now.iter().zip(&stays).filter(|(_, s)| !**s).for_each(|((_, ink), _)| found(*ink));
+    before.iter().zip(&stay_before).filter(|(_, s)| !**s).for_each(|((_, ink), _)| found(*ink));
+}
+
+/// What to do to the last picture, of `before`, to get the one of `now`.
+pub(crate) fn compare(
+    (before, scrolled_before): (&[Item], &[Scroller]),
+    (now, scrolled_now): (&[Item], &[Scroller]),
+    size: (u32, u32),
+    scale: f32,
+) -> Damage {
+    let mut damage = Damage::default();
+    let whole = Area::all(size).units();
+    let scrolled = scrolled(scrolled_before, scrolled_now, size, scale);
+    let list = |items: &[Item], by: (i32, i32), kept: Option<Box4>, area: Option<Box4>| -> Vec<(u64, Box4)> {
+        let within = |ink: Box4, b: Box4| ink[0] >= b[0] && ink[1] >= b[1] && ink[2] <= b[2] && ink[3] <= b[3];
+        items
+            .iter()
+            .filter_map(|i| {
+                let ink = cut(moved(i.ink, by), kept.unwrap_or(whole));
+                // Around what scrolls, only what reaches out of it counts.
+                (!empty(ink) && area.is_none_or(|a| !within(ink, a))).then(|| (i.key(by, kept), ink))
+            })
+            .collect()
+    };
+    let still = (0, 0);
+    let area = scrolled.map(|(area, _)| area);
+    differences(&list(before, still, None, area), &list(now, still, None, area), |ink| damage.add(ink, size));
+    if let Some((area, m)) = scrolled {
+        let kept = Some(m.to.units());
+        let by = (m.by.0 * PX, m.by.1 * PX);
+        differences(&list(before, by, kept, None), &list(now, still, kept, None), |ink| damage.add(ink, size));
+        // What came into view.
+        let k = m.to.units();
+        damage.add([area[0], area[1], area[2], k[1]], size);
+        damage.add([area[0], k[3], area[2], area[3]], size);
+        damage.add([area[0], k[1], k[0], k[3]], size);
+        damage.add([k[2], k[1], area[2], k[3]], size);
+        damage.moved = Some(m);
+    }
+    damage.join();
+    if damage.pixels() as f64 > Area::all(size).pixels() as f64 * MOST {
+        return Damage::all(size);
+    }
+    damage
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: (u32, u32) = (200, 100);
+
+    fn list(quads: &[Quad]) -> Vec<Item> {
+        quads.iter().map(|q| Item::quad(q, 1.0, 7)).collect()
+    }
+
+    fn quad(x: f32, y: f32, w: f32, h: f32) -> Quad {
+        Quad::rect(Rect::new(x, y, w, h), Color::BLACK).radius(3.0)
+    }
+
+    fn area(x0: u32, y0: u32, x1: u32, y1: u32) -> Area {
+        Area { x0, y0, x1, y1 }
+    }
+
+    #[test]
+    fn only_what_differs_is_painted_again() {
+        let (a, b, c) = (quad(10.0, 10.0, 20.0, 20.0), quad(100.0, 10.0, 20.0, 20.0), quad(100.0, 60.0, 20.0, 20.0));
+        let of = |x: &[Quad], y: &[Quad]| compare((&list(x), &[]), (&list(y), &[]), SIZE, 1.0);
+        assert_eq!(of(&[a, b], &[a, b]), Damage::default());
+        assert_eq!(of(&[a, b], &[a]).areas, [area(98, 8, 122, 32)]);
+        assert_eq!(of(&[a, b], &[a, c]).areas, [area(98, 58, 122, 82), area(98, 8, 122, 32)]);
+        // The order counts, whatever stays on top.
+        assert_eq!(of(&[a, b], &[b, a]).areas.len(), 1);
+        assert_eq!(of(&[a, a], &[a]).areas, [area(8, 8, 32, 32)]);
+    }
+
+    #[test]
+    fn what_scrolls_moves_and_what_stays_is_painted_again() {
+        let frame = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let scene = |y: f32| {
+            let back = Quad::rect(frame, Color::WHITE).clip(frame);
+            let header = Quad::rect(Rect::new(0.0, 0.0, 200.0, 10.0), Color::BLACK).clip(frame);
+            let cards = (0..20).map(|i| quad(10.0, i as f32 * 30.0 - y, 50.0, 20.0).clip(frame));
+            let seen = cards.filter(|q| q.covers().is_some_and(|r| r.h > 0.0));
+            std::iter::once(back).chain(seen).chain([header]).collect::<Vec<_>>()
+        };
+        let at = |y: f32| [Scroller { id: 1, area: frame, at: (0.0, y) }];
+        let d = compare((&list(&scene(100.0)), &at(100.0)), (&list(&scene(120.0)), &at(120.0)), SIZE, 1.0);
+        assert_eq!(d.moved, Some(Moved { to: area(0, 0, 200, 80), by: (0, -20) }));
+        assert_eq!(d.areas, [area(0, 0, 200, 10), area(0, 80, 200, 100)]);
+        // Not by whole pixels, or somewhere else altogether: nothing to move.
+        let half = compare((&list(&scene(100.0)), &at(100.0)), (&list(&scene(120.5)), &at(120.5)), SIZE, 1.0);
+        assert_eq!(half, Damage { moved: None, areas: vec![area(8, 0, 62, 100)] });
+        let far = compare((&list(&scene(0.0)), &at(0.0)), (&list(&scene(400.0)), &at(400.0)), SIZE, 1.0);
+        assert_eq!((far.moved, far.areas.len()), (None, 1));
+    }
+
+    #[test]
+    fn many_changes_become_a_few_areas() {
+        let all: Vec<Quad> = (0..60).map(|i| quad((i % 20) as f32 * 10.0, (i / 20) as f32 * 40.0, 4.0, 4.0)).collect();
+        let some: Vec<Quad> = all.iter().enumerate().filter(|(i, _)| i % 20 == 3 || i % 20 == 4).map(|(_, q)| *q).collect();
+        let d = compare((&list(&all), &[]), (&list(&some), &[]), SIZE, 1.0);
+        assert!(!d.areas.is_empty() && d.areas.len() <= AREAS, "{d:?}");
+        // Hostile numbers are only numbers.
+        let odd = [f32::NAN, f32::INFINITY, -1e30, 0.0].map(|v| quad(v, v, v, v));
+        compare((&list(&odd), &[]), (&list(&all), &[]), SIZE, 1.0);
+    }
+}

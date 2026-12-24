@@ -40,11 +40,15 @@ struct Instance {
     params: [f32; 4],
 }
 
+/// How many bytes of images stay on the GPU (more only while that much is on the screen).
+const TEXTURES_MOST: u64 = 256 << 20;
+
 struct GpuTexture {
     bind_group: wgpu::BindGroup,
     texture: wgpu::Texture,
     size: (u32, u32),
     version: u64,
+    /// The frame it was last on the screen.
     last_used: u64,
 }
 
@@ -146,6 +150,13 @@ impl ImagePipeline {
         })
     }
 
+    /// Image `id` is on the screen, whether it is painted again or not.
+    pub fn seen(&mut self, id: u64) {
+        if let Some(t) = self.textures.get_mut(&id) {
+            t.last_used = self.frame + 1;
+        }
+    }
+
     /// Uploads instance data and any textures not yet on the GPU.
     pub fn prepare<'a>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: impl Iterator<Item = &'a ImageDraw>) -> usize {
         self.frame += 1;
@@ -198,12 +209,27 @@ impl ImagePipeline {
         if !inst.is_empty() {
             queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&inst));
         }
-        // Drop textures nobody has drawn for a while.
-        if self.textures.len() > 256 {
-            let frame = self.frame;
-            self.textures.retain(|_, t| frame - t.last_used < 600);
-        }
+        self.make_room();
         inst.len()
+    }
+
+    /// Drops the textures that were off the screen the longest when all of them are too
+    /// much. Those come from the decoded images again when they are back.
+    fn make_room(&mut self) {
+        let bytes = |t: &GpuTexture| t.size.0 as u64 * t.size.1 as u64 * 4;
+        let mut all: u64 = self.textures.values().map(bytes).sum();
+        if all <= TEXTURES_MOST && self.textures.len() <= 4096 {
+            return;
+        }
+        let mut old: Vec<(u64, u64)> =
+            self.textures.iter().filter(|(_, t)| t.last_used < self.frame).map(|(id, t)| (t.last_used, *id)).collect();
+        old.sort_unstable();
+        for (_, id) in old {
+            if all <= TEXTURES_MOST / 2 && self.textures.len() <= 2048 {
+                break;
+            }
+            all -= self.textures.remove(&id).as_ref().map_or(0, bytes);
+        }
     }
 
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, d: &ImageDraw) {

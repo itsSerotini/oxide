@@ -466,7 +466,11 @@ pub fn paint(
     // moved for the one it is in.
     let placed = list.geometry.place(s);
     let moved = std::cell::Cell::new((0.0f32, 0.0f32));
-    let to_screen = |x: f32, y: f32| (frame.x + x + moved.get().0, frame.y + y + moved.get().1 - scroll);
+    // A place on the page is rounded a little first: what is left of it after scrolling is
+    // then the same however far that was.
+    let fine = |v: f32| (v * 64.0).round() / 64.0;
+    let to_screen = |x: f32, y: f32| (frame.x + (fine(x) + moved.get().0), frame.y + (fine(y) + (moved.get().1 - scroll)));
+    ui.scroller(id(("page", tab)), frame, (0.0, scroll));
     // Open spaces: the clip and the move around each, and which one to draw scrollbars
     // for, how opaque.
     type Bars = Option<(usize, f32)>;
@@ -626,7 +630,11 @@ pub fn paint(
                 let (sp, p) = (&list.geometry.spaces[*space], placed[*space]);
                 let around = ui.clip();
                 if sp.clips() {
-                    ui.push_clip(Rect::new(frame.x + p.seen.x, frame.y + p.seen.y - scroll, p.seen.w, p.seen.h));
+                    ui.push_clip(Rect::new(frame.x + p.seen.x, frame.y + (p.seen.y - scroll), p.seen.w, p.seen.h));
+                }
+                if let (Some(node), Some(_)) = (sp.scroller(), own) {
+                    let (x, y) = sp.offset(s);
+                    ui.scroller(id(("scroller", tab, node)), Rect::EVERYTHING, (x * sp.scale.0, y * sp.scale.1));
                 }
                 let bars = own.filter(|o| *o > 0.0 && (sp.user_scrolls().0 || sp.user_scrolls().1));
                 open.push((around, moved.get(), bars.map(|o| (*space, o))));

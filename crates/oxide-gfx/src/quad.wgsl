@@ -17,9 +17,15 @@ struct Inst {
     @location(6) line: vec4<f32>,
 };
 
+// The nearest pixel edge. Halves always go up (`round` sends them to the even one), so that
+// what is scrolled by whole pixels keeps its shape.
+const NUDGE: f32 = 1.0 / 1024.0;
+fn on_pixel(v: vec2<f32>) -> vec2<f32> {
+    return floor(v + vec2<f32>(0.5 + NUDGE));
+}
+
 struct VOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) p: vec2<f32>,
     @location(1) @interpolate(flat) rect: vec4<f32>,
     @location(2) @interpolate(flat) color: vec4<f32>,
     @location(3) @interpolate(flat) color2: vec4<f32>,
@@ -37,9 +43,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     var bw = 0.0;
     if (kind < 1.5) {
         // Snap rect edges to the device pixel grid so hairlines stay crisp.
-        let x0 = round(r.x);
-        let y0 = round(r.y);
-        r = vec4<f32>(x0, y0, round(r.x + r.z) - x0, round(r.y + r.w) - y0);
+        let at = on_pixel(r.xy);
+        r = vec4<f32>(at, on_pixel(r.xy + r.zw) - at);
         if (inst.params.y > 0.0) {
             bw = max(1.0, round(inst.params.y * s));
         }
@@ -54,7 +59,6 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
 
     var out: VOut;
     out.pos = vec4<f32>(p.x / g.screen.x * 2.0 - 1.0, 1.0 - p.y / g.screen.y * 2.0, 0.0, 1.0);
-    out.p = p;
     out.rect = r;
     out.color = inst.color;
     out.color2 = inst.color2;
@@ -62,11 +66,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     if (kind > 1.5 && kind < 2.5) {
         // What the shadow leaves out, on the same pixels as the box itself.
         let h = inst.border_color * s;
-        let at = round(h.xy);
-        out.border_color = vec4<f32>(at, round(h.xy + h.zw) - at);
+        let at = on_pixel(h.xy);
+        out.border_color = vec4<f32>(at, on_pixel(h.xy + h.zw) - at);
         out.color2 = inst.color2 * s;
     }
-    out.clip = inst.clip * s;
+    out.clip = inst.clip * s - vec4<f32>(NUDGE);
     out.params = vec4<f32>(inst.params.x * s, bw, kind, inst.params.w * s);
     out.line = inst.line * s;
     return out;
@@ -92,23 +96,25 @@ fn sd_rrect(p: vec2<f32>, c: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
-    if (in.p.x < in.clip.x || in.p.y < in.clip.y || in.p.x >= in.clip.z || in.p.y >= in.clip.w) {
+    // `pos` is the middle of the pixel, exactly: places passed on from the corners would be
+    // a little off, another way each time something scrolls.
+    if (in.pos.x < in.clip.x || in.pos.y < in.clip.y || in.pos.x >= in.clip.z || in.pos.y >= in.clip.w) {
         discard;
     }
     let kind = in.params.z;
     let half = in.rect.zw * 0.5;
     let c = in.rect.xy + half;
     // Rects and shadows carry per-corner radii in `line`.
-    let radius = corner_radius(in.p, c, in.line, half);
+    let radius = corner_radius(in.pos.xy, c, in.line, half);
 
     if (kind < 1.5) {
-        let d = sd_rrect(in.p, c, half, radius);
+        let d = sd_rrect(in.pos.xy, c, half, radius);
         let cov = clamp(0.5 - d, 0.0, 1.0);
         var t = 0.0;
         if (kind < 0.5) {
-            t = clamp((in.p.x - in.rect.x) / max(in.rect.z, 1.0), 0.0, 1.0);
+            t = clamp((in.pos.x - in.rect.x) / max(in.rect.z, 1.0), 0.0, 1.0);
         } else {
-            t = clamp((in.p.y - in.rect.y) / max(in.rect.w, 1.0), 0.0, 1.0);
+            t = clamp((in.pos.y - in.rect.y) / max(in.rect.w, 1.0), 0.0, 1.0);
         }
         let fill = mix(in.color, in.color2, t);
         let bw = in.params.y;
@@ -122,18 +128,18 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         return vec4<f32>(rgb, a) * cov;
     } else if (kind < 2.5) {
         let blur = max(in.params.w, 1.0);
-        let d = sd_rrect(in.p, c, half, radius);
+        let d = sd_rrect(in.pos.xy, c, half, radius);
         var a = in.color.a * (1.0 - smoothstep(-blur, blur, d));
         if (in.params.y > 0.0) {
             let h = in.border_color.zw * 0.5;
             let hc = in.border_color.xy + h;
-            a *= clamp(0.5 + sd_rrect(in.p, hc, h, corner_radius(in.p, hc, in.color2, h)), 0.0, 1.0);
+            a *= clamp(0.5 + sd_rrect(in.pos.xy, hc, h, corner_radius(in.pos.xy, hc, in.color2, h)), 0.0, 1.0);
         }
         return vec4<f32>(in.color.rgb * a, a);
     } else {
         let a = in.line.xy;
         let b = in.line.zw;
-        let pa = in.p - a;
+        let pa = in.pos.xy - a;
         let ba = b - a;
         let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-4), 0.0, 1.0);
         let d = length(pa - ba * h) - in.params.w * 0.5;

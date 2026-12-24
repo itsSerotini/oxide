@@ -23,9 +23,11 @@ oxide-core.workspace = true
 oxide-gfx.workspace = true
 oxide-net.workspace = true
 oxide-ui.workspace = true
+pollster.workspace = true
 postcard.workspace = true
 url.workspace = true
 criterion.workspace = true
+image.workspace = true
 mimalloc.workspace = true
 
 [target."cfg(windows)".dev-dependencies]

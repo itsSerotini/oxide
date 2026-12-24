@@ -136,6 +136,8 @@ pub struct Ui<'a> {
     pub state: &'a mut UiState,
     pub now: Instant,
     pub cursor: CursorKind,
+    /// Screen pixels per px.
+    pub scale: f32,
     layer: usize,
     /// In a page: the text on this layer. A layer's text is above its boxes, so a box
     /// that covers some goes on the next one.
@@ -169,6 +171,7 @@ impl<'a> Ui<'a> {
             state,
             now,
             cursor: CursorKind::Default,
+            scale: 1.0,
             layer: 0,
             under: None,
             covered: false,
@@ -291,6 +294,11 @@ impl<'a> Ui<'a> {
         let hover_t = self.animate(id ^ HOVER, if hovered || focused { 1.0 } else { 0.0 }, fast);
         let press_t = self.animate(id ^ PRESS, if held && hovered { 1.0 } else { 0.0 }, fast);
         Response { hovered, pressed: held && hovered, press_started, clicked, focused, hover_t, press_t }
+    }
+
+    /// The content of `area` is scrolled `at` far: most of the last picture of it can stay.
+    pub fn scroller(&mut self, id: Id, area: Rect, at: (f32, f32)) {
+        self.scene.scrollers.push(oxide_gfx::Scroller { id, area: area.intersect(&self.clip), at });
     }
 
     /// Swallows pointer input over `rect` without drawing (blocks what is underneath).

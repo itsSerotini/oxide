@@ -6,7 +6,7 @@ use glyphon::{
     Weight, Wrap,
 };
 
-use crate::TextItem;
+use crate::{Rect, TextItem};
 
 /// Which typeface family a run uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,7 +42,7 @@ impl TextStyle {
 
 /// Handle to a shaped buffer in the [`TextSystem`] cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TextKey(u64);
+pub struct TextKey(pub(crate) u64);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TextMetrics {
@@ -65,6 +65,8 @@ struct Entry {
     buffer: Buffer,
     metrics: TextMetrics,
     last_used: u64,
+    /// Where its glyphs can be, from its top-left corner (worked out when asked for).
+    ink: Option<Ink>,
 }
 
 /// Shaping cache. Text is shaped once and reused while it stays on screen, so steady-state
@@ -85,6 +87,62 @@ pub struct TextSystem {
     family_ids: HashMap<String, u16>,
     /// Web fonts already added (kept alive, compared by address).
     web_fonts: Vec<std::sync::Arc<Vec<u8>>>,
+    /// The box around all of each font's glyphs, in em: left, bottom, right, top.
+    boxes: HashMap<glyphon::fontdb::ID, [f32; 4]>,
+}
+
+/// Where a text's glyphs can be, from its top-left corner: at least as large as what they
+/// paint.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Ink {
+    pub rect: Rect,
+    /// Where the glyphs that aren't on the line (accents on letters) are from there, the
+    /// highest and the lowest.
+    pub raised: (f32, f32),
+    /// The height of its lines.
+    pub height: f32,
+}
+
+/// For fonts that don't say.
+const TYPICAL_BOX: [f32; 4] = [-0.5, -0.5, 1.5, 1.2];
+
+/// The box around all glyphs of a font, in em (its `head` table).
+fn glyph_box(data: &[u8], offset: u32) -> Option<[f32; 4]> {
+    let u16_at = |i: usize| Some(u16::from_be_bytes(data.get(i..i + 2)?.try_into().ok()?));
+    let start = offset as usize;
+    let tables = u16_at(start.checked_add(4)?)? as usize;
+    let table = (0..tables).map(|i| start + 12 + i * 16).find(|&i| data.get(i..i + 4) == Some(b"head"))?;
+    let head = u32::from_be_bytes(data.get(table + 8..table + 12)?.try_into().ok()?) as usize;
+    let em = u16_at(head.checked_add(18)?)?.max(1) as f32;
+    let side = |i: usize| Some((u16_at(head + 36 + i * 2)? as i16) as f32 / em);
+    let b = [side(0)?, side(1)?, side(2)?, side(3)?];
+    (b[0] < b[2] && b[1] < b[3]).then_some(b)
+}
+
+/// The pixels a clip lets text through to: left, top, right, bottom.
+fn bounds(c: &Rect, scale: f32) -> TextBounds {
+    TextBounds {
+        left: (c.x * scale + NUDGE).floor() as i32,
+        top: (c.y * scale + NUDGE).floor() as i32,
+        right: (c.right() * scale - NUDGE).ceil() as i32,
+        bottom: (c.bottom() * scale - NUDGE).ceil() as i32,
+    }
+}
+
+/// Whether any line of a text is drawn. One that isn't in its clip is left out, even if
+/// some of its glyphs reach into it.
+pub(crate) fn has_lines(ink: &Ink, y: f32, clip: &Rect, scale: f32) -> bool {
+    let (b, top) = (bounds(clip, scale), on_pixel(y * scale));
+    clip.w > 0.0 && clip.h > 0.0 && top <= b.bottom as f32 && b.top as f32 <= top + ink.height * scale
+}
+
+/// Puts what is computed to be just beside the middle of a pixel, or its edge, always on
+/// the same side of it.
+const NUDGE: f32 = 1.0 / 1024.0;
+
+/// The nearest whole pixel: the same one wherever the text is scrolled to.
+fn on_pixel(v: f32) -> f32 {
+    (v + 0.5 + NUDGE).floor()
 }
 
 const UI_FAMILIES: &[&str] = &["Inter", "Inter Variable", "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Cantarell"];
@@ -137,6 +195,7 @@ impl TextSystem {
             families: Vec::new(),
             family_ids: HashMap::new(),
             web_fonts: Vec::new(),
+            boxes: HashMap::new(),
         }
     }
 
@@ -266,7 +325,7 @@ impl TextSystem {
         let _span = tracing::trace_span!("text.shape", len = text.len()).entered();
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(style.size.max(0.1), style.line_height.max(0.1)));
         let metrics = self.shape_into(&mut buffer, style, text);
-        self.entries.insert(key, Entry { buffer, metrics, size: style.size, last_used: frame });
+        self.entries.insert(key, Entry { buffer, metrics, size: style.size, last_used: frame, ink: None });
         (TextKey(key), metrics)
     }
 
@@ -294,6 +353,34 @@ impl TextSystem {
         m
     }
 
+    pub(crate) fn ink(&mut self, key: TextKey) -> Ink {
+        let Some(e) = self.entries.get_mut(&key.0) else { return Ink::default() };
+        if let Some(ink) = e.ink {
+            return ink;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (0.0f32, 0.0f32, e.metrics.width, e.metrics.height);
+        let mut raised = (0.0f32, 0.0f32);
+        for run in e.buffer.layout_runs() {
+            for g in run.glyphs {
+                let from_line = g.y - g.y_offset * g.font_size;
+                raised = (raised.0.min(from_line), raised.1.max(from_line));
+                let boxes = &mut self.boxes;
+                let fonts = &mut self.font_system;
+                let b = *boxes.entry(g.font_id).or_insert_with(|| {
+                    let font = fonts.get_font(g.font_id, g.font_weight);
+                    font.and_then(|f| glyph_box(f.as_swash().data, f.as_swash().offset)).unwrap_or(TYPICAL_BOX)
+                });
+                // Slanted and emboldened glyphs reach a little further than the font says.
+                let (x, y, s) = (g.x + g.x_offset * g.font_size, run.line_y + g.y - g.y_offset * g.font_size, g.font_size);
+                (x0, x1) = (x0.min(x + (b[0].min(0.0) - 0.3) * s), x1.max(x + (b[2].max(1.0) + 0.3) * s));
+                (y0, y1) = (y0.min(y - (b[3].max(1.0) + 0.1) * s), y1.max(y - (b[1].min(-0.3) - 0.1) * s));
+            }
+        }
+        let ink = Ink { rect: Rect::new(x0, y0, x1 - x0, y1 - y0), raised, height: e.buffer.layout_runs().map(|r| r.line_height).sum() };
+        e.ink = Some(ink);
+        ink
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &mut self,
@@ -308,21 +395,16 @@ impl TextSystem {
         let entries = &self.entries;
         let areas = items.iter().filter_map(|it| {
             let e = entries.get(&it.key.0)?;
-            if e.size * scale > MAX_GLYPHS {
+            if e.size * scale > MAX_GLYPHS || it.clip.w <= 0.0 || it.clip.h <= 0.0 {
                 return None;
             }
             let c = it.clip;
             Some(TextArea {
                 buffer: &e.buffer,
-                left: (it.x * scale).round(),
-                top: (it.y * scale).round(),
+                left: on_pixel(it.x * scale),
+                top: on_pixel(it.y * scale),
                 scale,
-                bounds: TextBounds {
-                    left: (c.x * scale).floor() as i32,
-                    top: (c.y * scale).floor() as i32,
-                    right: (c.right() * scale).ceil() as i32,
-                    bottom: (c.bottom() * scale).ceil() as i32,
-                },
+                bounds: bounds(&c, scale),
                 default_color: it.color.to_glyphon(),
                 custom_glyphs: &[],
             })
