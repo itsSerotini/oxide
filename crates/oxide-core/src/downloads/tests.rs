@@ -48,7 +48,15 @@ fn server(answer: impl Fn(&str) -> Vec<Vec<u8>> + Send + Sync + 'static) -> u16 
                         _ => return,
                     }
                 }
-                for piece in answer(&String::from_utf8_lossy(&head)) {
+                let mut pieces = answer(&String::from_utf8_lossy(&head));
+                // It answers once and goes, and has to say so: the browser would otherwise ask
+                // again on a connection that is about to end.
+                if let Some(first) = pieces.first_mut().filter(|p| !String::from_utf8_lossy(p).contains("connection: close"))
+                    && let Some(line) = first.windows(2).position(|w| w == b"\r\n")
+                {
+                    first.splice(line..line, *b"\r\nconnection: close");
+                }
+                for piece in pieces {
                     if piece.is_empty() {
                         // Until the browser goes.
                         let _ = s.read(&mut buf);
