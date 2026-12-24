@@ -108,16 +108,53 @@ impl Clicks {
     }
 
     /// The page of `tab` wants a new tab. It gets one right after the user did something in
-    /// it, and the same click is good for one file, here or there.
+    /// it, and the same click is good for one file, here or there. Otherwise the user is
+    /// told, or has said that this site may.
     pub fn open_tab(&mut self, shell: &mut Shell, (tab, nav): (TabId, u64), url: &str, no_downloads: bool) -> bool {
         let Some((_, page)) = shell.page_of(tab).filter(|(n, _)| *n == nav) else { return false };
-        let Some(i) = self.take(shell, tab) else { return false };
+        let Some(i) = self.take(shell, tab) else {
+            let root = shell.frames.root_of(tab);
+            let Some(at) = nav_of(shell, root) else { return false };
+            let no_downloads = no_downloads || self.may_not_save(shell, tab);
+            let news = shell.popups.block((root, at), url, page.site(), no_downloads);
+            let allowed = match shell.site_of(root) {
+                Some(site) => shell.settings.for_site(&site, "popups") == "allow",
+                None => shell.settings.get("privacy.popups") == "allow",
+            };
+            if news && allowed {
+                self.open_last(shell, root);
+            }
+            return news;
+        };
         let new = shell.browser.open_tab_for(url, Some(page.site()));
         self.led(shell, new, i.files.then_some(i.at), false);
         if no_downloads || self.may_not_save(shell, tab) {
             self.forbid(shell, new);
         }
         true
+    }
+
+    /// Opens the last tab that was blocked for a page that may open some. Each address once,
+    /// and not without end: the list of them stays.
+    fn open_last(&mut self, shell: &mut Shell, root: TabId) {
+        if let Some((url, by, no_downloads)) = shell.popups.pass(root) {
+            self.open_for(shell, &url, by, no_downloads);
+        }
+    }
+
+    /// Opens what was blocked: the user says so.
+    pub fn open_blocked(&mut self, shell: &mut Shell, blocked: crate::popups::Blocked) {
+        for (url, by, no_downloads) in blocked.urls {
+            self.open_for(shell, &url, by, no_downloads);
+        }
+    }
+
+    fn open_for(&mut self, shell: &mut Shell, url: &str, by: String, no_downloads: bool) {
+        let new = shell.browser.open_tab_for(url, Some(by));
+        self.led(shell, new, None, false);
+        if no_downloads {
+            self.forbid(shell, new);
+        }
     }
 
     /// The user followed a link in the page of `from`, which `to` now loads. If the page has
@@ -578,13 +615,27 @@ mod tests {
             let mut b = Bench::new(&format!("tab{button}"), OTHER, LINKS);
             let url = b.shell.page_of(b.tab).unwrap().1.url.join("/file").unwrap();
             let at = (b.tab, nav_of(&b.shell, b.tab).unwrap());
-            assert!(!b.clicks.open_tab(&mut b.shell, at, url.as_str(), false), "nobody clicked");
+            let tabs = |b: &Bench| b.shell.browser.workspace().tabs.len();
+            let n = tabs(&b);
+            assert!(b.clicks.open_tab(&mut b.shell, at, url.as_str(), false), "nobody clicked: the user is told");
+            assert_eq!((tabs(&b), b.shell.popups.of(b.tab).unwrap().urls.len()), (n, 1));
             b.clicks.button(&b.shell, b.tab, button);
             assert!(!b.clicks.open_tab(&mut b.shell, (at.0, at.1 + 1), url.as_str(), false), "another page's wish");
             assert!(b.clicks.open_tab(&mut b.shell, at, url.as_str(), false), "which didn't use it up");
             assert!(!b.clicks.open_tab(&mut b.shell, at, url.as_str(), false), "once");
             assert_eq!(b.saved(), saved);
         }
+        // A site that may open tabs opens each once, and those save no files by themselves.
+        let mut b = Bench::new("allowed", OTHER, LINKS);
+        let site = b.shell.site_of(b.tab).unwrap();
+        b.shell.settings.set_site(&site, "popups", Some("allow"));
+        let at = (b.tab, nav_of(&b.shell, b.tab).unwrap());
+        let n = b.shell.browser.workspace().tabs.len();
+        for i in 0..100 {
+            b.clicks.open_tab(&mut b.shell, at, &format!("https://x.test/{}", i / 2), false);
+        }
+        assert_eq!(b.shell.browser.workspace().tabs.len(), n + 20, "but not without end");
+        assert!(b.shell.popups.of(b.tab).is_none());
         // A link followed with a click that the page has saved a file for.
         let mut b = Bench::new("both", OTHER, LINKS);
         let tab = b.tab;

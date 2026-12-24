@@ -2,7 +2,8 @@
 //! starts or a page asks for one, and goes at a click elsewhere. Opening, cancelling and
 //! the rest are [`DownloadAction`]s that `app.rs` carries out.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use oxide_core::downloads::{DownloadId, Item, State};
 use oxide_gfx::{Quad, Rect, TextStyle};
@@ -13,10 +14,12 @@ use crate::shell::{Action, Shell};
 use crate::ui::{Align, Ui, id};
 use crate::widgets;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadAction {
     /// The user's answer to a page that wants to save a file.
     Allow(DownloadId),
+    /// The same, and where it goes (`None`: the user is asked in a window of the system).
+    AllowAs(DownloadId, Option<PathBuf>),
     Cancel(DownloadId),
     Retry(DownloadId),
     Forget(DownloadId),
@@ -41,6 +44,11 @@ pub struct DownloadsPanel {
     /// The user closes the window while files are coming.
     pub quitting: bool,
     scroll: f32,
+    /// Where files go by default, and where the user wants single ones.
+    pub folder: Option<PathBuf>,
+    places: HashMap<DownloadId, String>,
+    /// That can't be.
+    pub misplaced: Option<DownloadId>,
 }
 
 impl DownloadsPanel {
@@ -50,6 +58,7 @@ impl DownloadsPanel {
         self.open |= items.iter().any(|i| matches!(i.state, State::Asking | State::Running) && !known.contains(&i.id));
         self.confirm = self.confirm.filter(|c| items.iter().any(|i| i.id == *c));
         self.quitting &= items.iter().any(Item::is_active);
+        self.places.retain(|id, _| items.iter().any(|i| i.id == *id && i.state == State::Asking));
         self.items = items;
     }
 
@@ -145,8 +154,12 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
     let row_h = title.line_height + meta.line_height + tk.space.s5;
     let head_h = b + 2.0 * tk.space.s2;
     let quit_h = if panel.quitting { meta.line_height + tk.space.s8 + tk.space.s6 } else { 0.0 };
+    // A file whose place the user is asked for has a line for it.
+    let place_h = tk.space.s8 + tk.space.s2;
+    let wants_place = |i: &Item| i.state == State::Asking && i.choose;
+    let extra = panel.items.iter().filter(|i| wants_place(i)).count() as f32 * place_h;
     let n = panel.items.len().max(1) as f32;
-    let ph = (head_h + quit_h + n * row_h + tk.space.s2).min((h - tk.space.s12).max(head_h + row_h)).min(520.0);
+    let ph = (head_h + quit_h + n * row_h + extra + tk.space.s2).min((h - tk.space.s12).max(head_h + row_h)).min(520.0);
     let pw = 400.0f32.min(w - tk.space.s4);
     let r = Rect::new((w - pw - tk.space.s4).round(), (h - ph - tk.space.s4).round() + (1.0 - t) * tk.space.s2, pw, ph);
     // A click elsewhere closes it, and does what it does there.
@@ -156,6 +169,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
     ui.quad(Quad::shadow(r.translate(0.0, 8.0), tk.radius.lg, 24.0, p.shadow.fade(t)));
     ui.quad(Quad::rect(r, p.bg_elevated.fade(t)).radius(tk.radius.lg).border(tk.size.hairline, p.border_strong.fade(t)));
     let over = ui.block(id("dl.block"), r).hovered;
+    shell.over.push(r);
     if t < 0.98 {
         return;
     }
@@ -199,15 +213,17 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
         ui.label(&meta, "Files you save are listed here.", list, p.text_tertiary, Align::Center, None);
         return;
     }
-    let max_scroll = (panel.items.len() as f32 * row_h - list.h).max(0.0);
-    if over {
+    let max_scroll = (panel.items.len() as f32 * row_h + extra - list.h).max(0.0);
+    if over || ui.input.mouse.is_some_and(|m| list.contains(m)) {
         panel.scroll += ui.input.scroll;
     }
     panel.scroll = panel.scroll.clamp(0.0, max_scroll);
     let prev = ui.push_clip(list);
-    for (n, i) in panel.items.iter().enumerate() {
-        let row = Rect::new(r.x, y + n as f32 * row_h - panel.scroll, r.w, row_h);
-        if row.bottom() < list.y || row.y > list.bottom() {
+    let mut next = y - panel.scroll;
+    for i in &panel.items {
+        let row = Rect::new(r.x, next, r.w, row_h);
+        next += row_h + if wants_place(i) { place_h } else { 0.0 };
+        if next < list.y || row.y > list.bottom() {
             continue;
         }
         let gone = panel.gone.contains(&i.id);
@@ -223,8 +239,29 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
             clicked
         };
         if i.state == State::Asking {
-            if text_button(ui, "dl.allow", "Save", true) {
-                act(DownloadAction::Allow(i.id));
+            let usual = panel.folder.as_ref().map(|d| d.join(&i.name).display().to_string()).unwrap_or_default();
+            let place = panel.places.get(&i.id).cloned().unwrap_or_else(|| usual.clone());
+            let mut save = text_button(ui, "dl.allow", "Save", true);
+            if i.choose {
+                let b = if cfg!(windows) { tk.size.icon_button + tk.space.s1 } else { 0.0 };
+                let line = Rect::new(r.x + pad, row.bottom() - tk.space.s1, r.w - 2.0 * pad, tk.space.s8);
+                let field = Rect::new(line.x, line.y, line.w - b, line.h);
+                let out = crate::text_field::text_field(ui, id(("dl.place", i.id)), field, &place, Default::default());
+                if let Some(t) = out.changed {
+                    panel.places.insert(i.id, t);
+                    panel.misplaced = None;
+                }
+                save |= out.entered;
+                let folder = Rect::new(line.right() - tk.size.icon_button, line.y + 2.0, tk.size.icon_button, tk.size.icon_button);
+                if b > 0.0 && ui.icon_button(id(("dl.where", i.id)), Icon::Folder, folder, bg, true).clicked {
+                    act(DownloadAction::AllowAs(i.id, None));
+                }
+            }
+            if save {
+                match panel.places.get(&i.id).filter(|p| **p != usual) {
+                    Some(p) => act(DownloadAction::AllowAs(i.id, Some(PathBuf::from(p.trim().trim_matches('"'))))),
+                    None => act(DownloadAction::Allow(i.id)),
+                }
             }
             if text_button(ui, "dl.deny", "Don't", false) {
                 act(DownloadAction::Cancel(i.id));
@@ -280,7 +317,13 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
         let ty = row.y + tk.space.s2;
         let color = if gone || matches!(i.state, State::Cancelled) { p.text_tertiary } else { p.text_primary };
         ui.label(&title, &name, Rect::new(text.x, ty, text.w, title.line_height), color, Align::Start, None);
-        let line = if asked { "Run this program? Only if you trust it.".into() } else { status(i, gone) };
+        let line = match i.state {
+            _ if asked => "Run this program? Only if you trust it.".into(),
+            State::Asking if panel.misplaced == Some(i.id) => "It can't go there: that is no full path of a file".into(),
+            State::Asking if i.choose && !i.from.is_empty() => format!("From {} · where should it go?", i.from),
+            State::Asking if i.choose => "Where should it go?".into(),
+            _ => status(i, gone),
+        };
         let sr = Rect::new(text.x, ty + title.line_height + 1.0, text.w, meta.line_height);
         ui.label(&meta, &line, sr, p.text_secondary, Align::Start, Some(bg));
         if i.state == State::Running {
@@ -296,9 +339,9 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
 }
 
 /// The button in the sidebar's foot: it shows how far the downloads are.
-pub fn button(ui: &mut Ui, panel: &DownloadsPanel, r: Rect, bg: oxide_gfx::Color) -> bool {
+pub fn button(ui: &mut Ui, panel: &DownloadsPanel, key: crate::ui::Id, r: Rect, bg: oxide_gfx::Color) -> crate::ui::Response {
     let p = *ui.theme.p();
-    let clicked = ui.icon_button(id("sb.downloads"), Icon::Download, r, bg, true).clicked;
+    let resp = ui.icon_button(key, Icon::Download, r, bg, true);
     if panel.active() > 0 {
         let bar = Rect::new(r.x + 4.0, r.bottom() - 3.0, r.w - 8.0, 2.0);
         ui.fill(bar, p.border_strong, 1.0);
@@ -306,7 +349,7 @@ pub fn button(ui: &mut Ui, panel: &DownloadsPanel, r: Rect, bg: oxide_gfx::Color
     } else if panel.items.iter().any(|i| i.state == State::Asking) {
         ui.fill(Rect::new(r.right() - 8.0, r.y + 4.0, 4.0, 4.0), p.accent, 2.0);
     }
-    clicked
+    resp
 }
 
 #[cfg(test)]
