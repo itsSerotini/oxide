@@ -707,13 +707,18 @@ impl Runtime {
     }
 
     pub fn set_viewport(&mut self, w: f32, h: f32) {
-        natives::with(|st| {
-            let changed = st.viewport != (w, h) && st.viewport.0 > 0.0;
-            st.viewport = (w, h);
+        let changed = natives::with(|st| {
+            let old = std::mem::replace(&mut st.viewport, (w, h));
+            if old == (w, h) {
+                return false;
+            }
             st.moved();
-            st.user_acted(changed);
+            st.user_acted(old.0 > 0.0);
+            true
         });
-        self.call_global("__oxide_resize", &[]);
+        if changed {
+            self.call_global("__oxide_resize", &[]);
+        }
     }
 
     /// Where the browser's layout put things, for tests: elements' border boxes on the

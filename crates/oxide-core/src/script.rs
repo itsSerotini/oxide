@@ -148,8 +148,10 @@ impl ScriptHandle {
     }
 
     /// The viewport the page is shown in: the broker re-runs the cascade if a media
-    /// query or viewport unit now resolves differently, and tells the renderer.
+    /// query or viewport unit now resolves differently. The renderer hears of it from here,
+    /// so that it does before it gets a layout of that size.
     pub fn set_viewport(&self, media: oxide_css::media::MediaContext) {
+        self.send(HostMsg::Resize(media.width, media.height, media.reduced_motion));
         let _ = self.broker.send(BrokerMsg::Viewport(media));
     }
 
@@ -1256,14 +1258,13 @@ impl Broker {
         }
     }
 
-    /// A new viewport: the renderer learns the size (`innerWidth`, `matchMedia`), and the
+    /// A new viewport (the renderer knows: [`ScriptHandle::set_viewport`]). The
     /// cascade re-runs only if a media condition or a viewport unit resolves differently.
     fn resize(&mut self, media: oxide_css::media::MediaContext) {
         let p = self.page.clone();
         if p.media == media {
             return;
         }
-        self.to_page.send(ToPage::Host(HostMsg::Resize(media.width, media.height, media.reduced_motion)));
         let hide = p.hiding.as_ref().map(|h| h.current());
         let refs: Vec<&Stylesheet> = p.sheets.iter().chain(hide.as_deref()).collect();
         let size_changed = (p.media.width, p.media.height) != (media.width, media.height);

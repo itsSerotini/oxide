@@ -247,6 +247,26 @@ fn media_queries_and_viewport_units_follow_the_viewport() {
 }
 
 #[test]
+fn a_page_hears_of_its_new_size_before_its_layout() {
+    let (mut loader, tab, page) = load(
+        "<script>const log = []; for (const e of ['resize', 'scroll']) addEventListener(e, () => { log.push(e); document.title = log });
+         matchMedia('(max-width: 500px)').onchange = () => log.push('media')</script>",
+    );
+    for (width, y, events) in [(400.0, 10.0, "resize,media,scroll"), (600.0, 20.0, "resize,media,scroll,resize,media,scroll")] {
+        loader.set_viewport(tab, MediaContext { width, ..page.media });
+        // `resize` waits for the layout. Did that come first, it would come much later.
+        let geometry = Arc::new(oxide_layout::Geometry::default());
+        loader.send(tab, HostMsg::Layout { revision: page.document.revision, geometry, width, height: 1000.0 });
+        loader.send(tab, HostMsg::Scroll(0.0, y));
+        let title = wait(&mut loader, |e| match e {
+            LoadEvent::Updated { page, .. } => page.title.clone().filter(|t| t.split(',').count() >= events.split(',').count()),
+            _ => None,
+        });
+        assert_eq!(title, events);
+    }
+}
+
+#[test]
 fn resizing_a_page_that_doesnt_depend_on_the_viewport_restyles_nothing() {
     let (mut loader, tab, page) = load("<style>p { color: red; width: 50% }</style><p>x</p>");
     loader.set_viewport(tab, MediaContext { width: 333.0, height: 222.0, ..page.media });

@@ -695,7 +695,7 @@ css/cssom-view/MediaQueryList-addListener-handleEvent.html OK 6 1-6
 css/cssom-view/MediaQueryList-addListener-removeListener.html OK 8 2-7
 css/cssom-view/MediaQueryList-change-event-after-matches-read.html OK 2 1-2
 css/cssom-view/MediaQueryList-change-event-matches-value.html OK 1 1
-css/cssom-view/MediaQueryList-extends-EventTarget-interop.html OK 8 2-3,5,8
+css/cssom-view/MediaQueryList-extends-EventTarget-interop.html OK 8 8
 css/cssom-view/MediaQueryList-extends-EventTarget.html OK 7 1-3,5
 css/cssom-view/MediaQueryListEvent.html OK 6 4-6
 css/cssom-view/Screen-pixelDepth-Screen-colorDepth001.html OK 2 -
@@ -893,7 +893,7 @@ css/cssom-view/scrollWidthHeight-not-scrollable-fractional-zoom.html OK 5 -
 css/cssom-view/scrollWidthHeight-overflow-visible-margin-collapsing.html OK 140 -
 css/cssom-view/scrollWidthHeight-overflow-visible-negative-margins.html OK 50 11-40
 css/cssom-view/scrolling-no-browsing-context.html OK 1 1
-css/cssom-view/scrolling-quirks-vs-nonquirks.html OK 30 2-13,18-21
+css/cssom-view/scrolling-quirks-vs-nonquirks.html OK 30 2-13,17-27
 css/cssom-view/scrollingElement.html OK 8 1-8
 css/cssom-view/scrollintoview-containingblock-chain.html OK 1 -
 css/cssom-view/scrollintoview-zero-height-item.html OK 1 1
