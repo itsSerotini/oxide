@@ -15,12 +15,16 @@ const RESIZE: &str = "\u{0}resize ";
 const TYPE: &str = "\u{0}type ";
 
 fn main() -> anyhow::Result<()> {
+    // Logs are written without `log_internal_errors`: whoever started Oxide may have taken its
+    // output and be gone, and telling of it on the error output, gone too, ends the thread.
+    //
     // A renderer process (started by the browser): its own minimal entry point.
     if std::env::args().nth(1).as_deref() == Some("--renderer") {
         tracing_subscriber::fmt()
             .with_env_filter(EnvFilter::try_from_env("OXIDE_LOG").unwrap_or_else(|_| EnvFilter::new("warn")))
             .with_writer(std::io::stderr)
             .with_target(false)
+            .log_internal_errors(false)
             .init();
         std::process::exit(oxide_core::renderer::main());
     }
@@ -29,6 +33,7 @@ fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_env("OXIDE_LOG").unwrap_or_else(|_| EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn,naga=warn")),
         )
         .with_target(false)
+        .log_internal_errors(false)
         .init();
 
     // Windows starts it so for a link in another program. What follows is from anywhere: it is
