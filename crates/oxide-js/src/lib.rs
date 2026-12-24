@@ -18,6 +18,7 @@ mod geometry;
 mod input;
 mod measure;
 mod modules;
+mod motion;
 mod natives;
 mod text;
 mod worker;
@@ -29,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use oxide_css::animate::{Effect, Part, ScriptEffect, Seen, Target};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
@@ -42,6 +44,7 @@ pub use worker::{WorkerEvent, WorkerHost};
 
 const PRELUDE: &str = include_str!("prelude.js");
 const CSSOM: &str = include_str!("cssom.js");
+const ANIMATIONS: &str = include_str!("animations.js");
 /// Scripts that take longer than this (parse, compile and run) are logged at info.
 const SLOW_SCRIPT: Duration = Duration::from_millis(100);
 
@@ -139,7 +142,13 @@ impl Runtime {
         natives::install(doc, url, viewport);
         let mut engine = Engine::new(Options { loader: Some(Rc::new(modules::Current)), ..Options::default() });
         // Structured clone and MessagePorts are shared with workers (worker.rs).
-        let scripts = &[(worker::SHARED, "shared.js"), (worker::MESSAGING, "messaging.js"), (CSSOM, "cssom.js"), (PRELUDE, "prelude.js")];
+        let scripts = &[
+            (worker::SHARED, "shared.js"),
+            (worker::MESSAGING, "messaging.js"),
+            (CSSOM, "cssom.js"),
+            (ANIMATIONS, "animations.js"),
+            (PRELUDE, "prelude.js"),
+        ];
         if let Err(e) = engine.set_up(Setup { object: "__oxide", natives: natives::natives(), scripts }) {
             // A bug in Oxide, not in the page.
             panic!("the web APIs failed: {e}");
@@ -436,8 +445,42 @@ impl Runtime {
 
     /// A CSS transition or animation event the browser scheduled from a restyle:
     /// `transitionrun`, `transitionstart`, `transitionend`, `animationstart` or `animationend`.
-    pub fn motion_event(&mut self, node: NodeId, event: &str, name: &str, elapsed: f32) {
-        self.call_global("__oxide_motion", &[Value::from(node.0), Value::from(event), Value::from(name), Value::from(elapsed)]);
+    pub fn motion_event(&mut self, node: NodeId, part: Part, event: &str, name: &str, elapsed: f32) {
+        let pseudo = match part {
+            Part::Element => "",
+            Part::Before => "::before",
+            Part::After => "::after",
+        };
+        let args = [Value::from(node.0), Value::from(event), Value::from(name), Value::from(elapsed), Value::from(pseudo)];
+        self.call_global("__oxide_motion", &args);
+    }
+
+    /// The browser gets the page as it is now (`document`: if that changed): the values
+    /// scripts have seen since the last time, and what they animate, if that changed.
+    pub fn motion_update(&mut self, document: Option<Arc<Document>>) -> (Seen, Option<Vec<ScriptEffect>>) {
+        natives::with(|st| st.motion_update(document))
+    }
+
+    /// The browser has the page as `document`, before any update.
+    pub fn shown_as(&mut self, document: Arc<Document>) {
+        natives::with(|st| st.shown_as(document));
+    }
+
+    /// What animates in the page, as the browser has it after `after` updates.
+    pub fn motion_came(&mut self, after: u64, effects: Vec<(Target, Vec<Effect>)>) {
+        natives::with(|st| st.motion_came(after, effects));
+    }
+
+    /// Whether the user wants less motion.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        let changed = natives::with(|st| {
+            let changed = std::mem::replace(&mut st.reduced_motion, reduced) != reduced;
+            st.sheet_generation += changed as u64;
+            changed
+        });
+        if changed {
+            self.call_global("__oxide_media", &[]);
+        }
     }
 
     /// What this renderer can decode (answers `canPlayType` and `isTypeSupported`): asked
@@ -664,13 +707,18 @@ impl Runtime {
     }
 
     pub fn set_viewport(&mut self, w: f32, h: f32) {
-        natives::with(|st| {
-            let changed = st.viewport != (w, h) && st.viewport.0 > 0.0;
-            st.viewport = (w, h);
+        let changed = natives::with(|st| {
+            let old = std::mem::replace(&mut st.viewport, (w, h));
+            if old == (w, h) {
+                return false;
+            }
             st.moved();
-            st.user_acted(changed);
+            st.user_acted(old.0 > 0.0);
+            true
         });
-        self.call_global("__oxide_resize", &[]);
+        if changed {
+            self.call_global("__oxide_resize", &[]);
+        }
     }
 
     /// Where the browser's layout put things, for tests: elements' border boxes on the
@@ -749,6 +797,8 @@ pub struct FrameDocument {
     /// Whether its sandbox lets scripts run.
     pub scripts: bool,
     pub viewport: (f32, f32),
+    /// The user wants less motion.
+    pub reduced_motion: bool,
 }
 
 /// Same-origin frames. Their documents live in the page's runtime as *realms*, so scripts
@@ -794,7 +844,10 @@ impl Runtime {
         }
         let realm = self.within(parent, |_| natives::install_frame(doc.document, doc.url, doc.viewport, None));
         self.engine.show_frame(realm, key);
-        self.within(realm, |rt| rt.set_identity(doc.principal, doc.base, doc.scripts));
+        self.within(realm, |rt| {
+            rt.set_identity(doc.principal, doc.base, doc.scripts);
+            rt.set_reduced_motion(doc.reduced_motion);
+        });
         Some((realm, false))
     }
 
@@ -856,6 +909,8 @@ mod frame_tests;
 mod geometry_tests;
 #[cfg(test)]
 mod limits_tests;
+#[cfg(test)]
+mod motion_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -5,9 +5,10 @@ use anyhow::{Context, Result};
 use glyphon::{Cache, ColorMode, Resolution, TextAtlas, TextRenderer, Viewport};
 use winit::window::Window;
 
+use crate::damage::{self, Area, Damage, Item};
 use crate::image::ImagePipeline;
 use crate::quad::QuadPipeline;
-use crate::{Color, Quad, Scene, TextSystem};
+use crate::{Color, Quad, Rect, Scene, Scroller, TextSystem};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameStats {
@@ -15,24 +16,48 @@ pub struct FrameStats {
     pub encode_ms: f32,
     pub quads: usize,
     pub texts: usize,
+    /// How much of the window was painted (0 to 1); the rest of the picture stayed.
+    pub painted: f32,
     pub presented: bool,
+}
+
+/// Paints scenes into textures.
+struct Painter {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    format: wgpu::TextureFormat,
+    quads: QuadPipeline,
+    images: ImagePipeline,
+    scratch: Vec<Quad>,
+    atlas: TextAtlas,
+    viewport: Viewport,
+    text_renderers: Vec<TextRenderer>,
+    kept: Option<Kept>,
+    /// Makes a hash of what is painted that pages can't foresee.
+    seed: u64,
+}
+
+/// The last picture, and what it is of.
+struct Kept {
+    picture: wgpu::Texture,
+    /// The one before it: a moved picture is copied there, and back the next time.
+    other: Option<wgpu::Texture>,
+    items: Vec<Item>,
+    scrollers: Vec<Scroller>,
+    scale: f32,
+    clear: Color,
+    /// The fonts its text was shaped with.
+    fonts: usize,
 }
 
 /// The GPU context for one window.
 pub struct Gfx {
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    painter: Painter,
     config: wgpu::SurfaceConfiguration,
     scale: f32,
-    quads: QuadPipeline,
-    images: ImagePipeline,
-    scratch: Vec<Quad>,
     pub text: TextSystem,
-    atlas: TextAtlas,
-    viewport: Viewport,
-    text_renderers: Vec<TextRenderer>,
     adapter_info: wgpu::AdapterInfo,
     /// Whether the next frame is to be kept, and the last one that was.
     capture: bool,
@@ -77,8 +102,11 @@ impl Gfx {
         } else {
             caps.alpha_modes[0]
         };
+        // The picture is kept between frames and copied to the window. Where that can't be,
+        // each frame is painted from nothing.
+        let copy = caps.usages & wgpu::TextureUsages::COPY_DST;
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | copy,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
@@ -91,27 +119,13 @@ impl Gfx {
         surface.configure(&device, &config);
         tracing::info!(?format, ?present_mode, "surface configured");
 
-        let cache = Cache::new(&device);
-        let viewport = Viewport::new(&device, &cache);
-        let color_mode = if format.is_srgb() { ColorMode::Accurate } else { ColorMode::Web };
-        let atlas = TextAtlas::with_color_mode(&device, &queue, &cache, format, color_mode);
-        let quads = QuadPipeline::new(&device, format);
-        let images = ImagePipeline::new(&device, format, quads.globals_layout());
-
         Ok(Self {
             instance,
             surface,
-            device,
-            queue,
+            painter: Painter::new(device, queue, format),
             config,
             scale: window.scale_factor() as f32,
-            quads,
-            images,
-            scratch: Vec::with_capacity(1024),
             text: TextSystem::new(),
-            atlas,
-            viewport,
-            text_renderers: Vec::new(),
             adapter_info,
             capture: false,
             captured: None,
@@ -139,14 +153,14 @@ impl Gfx {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        self.surface.configure(&self.painter.device, &self.config);
     }
 
     /// Keeps the next presented frame's pixels for [`Gfx::take_capture`].
     pub fn capture_next_frame(&mut self) {
         if !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
             self.config.usage |= wgpu::TextureUsages::COPY_SRC;
-            self.surface.configure(&self.device, &self.config);
+            self.surface.configure(&self.painter.device, &self.config);
         }
         self.capture = true;
     }
@@ -156,11 +170,161 @@ impl Gfx {
         self.captured.take()
     }
 
+    /// Paints `scene` and presents it.
+    pub fn render(&mut self, scene: &Scene, clear: Color) -> FrameStats {
+        let start = Instant::now();
+        let mut stats = FrameStats::default();
+
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => f,
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                self.surface.configure(&self.painter.device, &self.config);
+                f
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return stats;
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.painter.device, &self.config);
+                return stats;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                match self.instance.create_surface(self.window.clone()) {
+                    Ok(s) => {
+                        self.surface = s;
+                        self.surface.configure(&self.painter.device, &self.config);
+                    }
+                    Err(err) => tracing::error!(?err, "surface recreation failed"),
+                }
+                return stats;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                tracing::error!("surface validation error");
+                return stats;
+            }
+        };
+
+        let size = (self.config.width, self.config.height);
+        let mut encoder;
+        if self.config.usage.contains(wgpu::TextureUsages::COPY_DST) && frame.texture.format() == self.painter.format {
+            let picture;
+            (encoder, picture) = self.painter.next(&mut self.text, scene, size, self.scale, clear, &mut stats);
+            encoder.copy_texture_to_texture(picture.as_image_copy(), frame.texture.as_image_copy(), picture.size());
+        } else {
+            let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let all = Damage::all(size).areas;
+            encoder = self.painter.encoder();
+            self.painter.paint(&mut encoder, &mut self.text, scene, (&all, None), &view, size, self.scale, clear, &mut stats);
+        }
+        let copy = std::mem::take(&mut self.capture).then(|| self.painter.copy_frame(&frame.texture, &mut encoder));
+        self.painter.queue.submit(Some(encoder.finish()));
+        if let Some((buffer, stride)) = copy {
+            self.captured = self.painter.read_frame(&buffer, stride, size).map(|pixels| (size.0, size.1, pixels));
+        }
+        self.window.pre_present_notify();
+        self.painter.queue.present(frame);
+        self.painter.atlas.trim();
+        self.text.end_frame();
+
+        stats.presented = true;
+        stats.encode_ms = start.elapsed().as_secs_f32() * 1000.0;
+        stats
+    }
+}
+
+impl Painter {
+    fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let cache = Cache::new(&device);
+        let viewport = Viewport::new(&device, &cache);
+        let color_mode = if format.is_srgb() { ColorMode::Accurate } else { ColorMode::Web };
+        let atlas = TextAtlas::with_color_mode(&device, &queue, &cache, format, color_mode);
+        let quads = QuadPipeline::new(&device, format);
+        let images = ImagePipeline::new(&device, format, quads.globals_layout());
+        let scratch = Vec::with_capacity(1024);
+        let seed = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0);
+        Self { device, queue, format, quads, images, scratch, atlas, viewport, text_renderers: Vec::new(), kept: None, seed }
+    }
+
+    fn encoder(&self) -> wgpu::CommandEncoder {
+        self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("oxide frame") })
+    }
+
+    fn picture(&self, (width, height): (u32, u32)) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("oxide picture"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    /// Records what makes the last picture into one of `scene`, and returns it.
+    fn next(
+        &mut self,
+        text: &mut TextSystem,
+        scene: &Scene,
+        size: (u32, u32),
+        scale: f32,
+        clear: Color,
+        stats: &mut FrameStats,
+    ) -> (wgpu::CommandEncoder, wgpu::Texture) {
+        let mut encoder = self.encoder();
+        let mut kept = self.kept.take().filter(|k| (k.picture.width(), k.picture.height()) == size);
+        let mut items = Vec::new();
+        damage::items(scene, text, scale, self.seed, &mut items);
+        // A see-through window's areas can't be wiped by painting over them.
+        let usable = kept.as_mut().filter(|k| k.scale == scale && k.clear == clear && clear.a >= 1.0 && k.fonts == text.fonts_version());
+        let damage = match &usable {
+            Some(k) => damage::compare((&k.items, &k.scrollers), (&items, &scene.scrollers), size, scale),
+            None => Damage::all(size),
+        };
+        if let (Some(k), Some(m)) = (usable, damage.moved) {
+            let to = k.other.take().unwrap_or_else(|| self.picture(size));
+            let mut copy = |a: Area, (dx, dy): (i32, i32)| {
+                if a.x0 >= a.x1 || a.y0 >= a.y1 {
+                    return;
+                }
+                let at = |x: u32, y: u32, texture| wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                };
+                let from = at(a.x0.saturating_add_signed(-dx), a.y0.saturating_add_signed(-dy), &k.picture);
+                let extent = wgpu::Extent3d { width: a.x1 - a.x0, height: a.y1 - a.y0, depth_or_array_layers: 1 };
+                encoder.copy_texture_to_texture(from, at(a.x0, a.y0, &to), extent);
+            };
+            // What moved, and all that is around it.
+            let t = m.to;
+            copy(t, m.by);
+            copy(Area { x0: 0, y0: 0, x1: size.0, y1: t.y0 }, (0, 0));
+            copy(Area { x0: 0, y0: t.y1, x1: size.0, y1: size.1 }, (0, 0));
+            copy(Area { x0: 0, y0: t.y0, x1: t.x0, y1: t.y1 }, (0, 0));
+            copy(Area { x0: t.x1, y0: t.y0, x1: size.0, y1: t.y1 }, (0, 0));
+            k.other = Some(std::mem::replace(&mut k.picture, to));
+        }
+        let (picture, other) = match kept {
+            Some(k) => (k.picture, k.other),
+            None => (self.picture(size), None),
+        };
+        if !damage.areas.is_empty() {
+            let view = picture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.paint(&mut encoder, text, scene, (&damage.areas, Some(&items)), &view, size, scale, clear, stats);
+        }
+        let fonts = text.fonts_version();
+        self.kept = Some(Kept { picture: picture.clone(), other, items, scrollers: scene.scrollers.clone(), scale, clear, fonts });
+        (encoder, picture)
+    }
+
     /// Records a copy of the frame into a buffer that can be read; also its row stride.
     fn copy_frame(&self, frame: &wgpu::Texture, encoder: &mut wgpu::CommandEncoder) -> (wgpu::Buffer, u32) {
         let stride = (frame.width() * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("oxide capture"),
+            label: Some("oxide copy"),
             size: stride as u64 * frame.height() as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
@@ -175,7 +339,7 @@ impl Gfx {
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
         let data = buffer.slice(..).get_mapped_range().ok()?;
-        let bgra = matches!(self.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        let bgra = matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         for row in data.chunks(stride as usize).take(h as usize) {
             for p in row[..(w * 4) as usize].chunks(4) {
@@ -185,129 +349,318 @@ impl Gfx {
         Some(out)
     }
 
-    /// Paints `scene` and presents it.
-    pub fn render(&mut self, scene: &Scene, clear: Color) -> FrameStats {
-        let start = Instant::now();
-        let mut stats = FrameStats::default();
-
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => f,
-            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                self.surface.configure(&self.device, &self.config);
-                f
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return stats;
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
-                return stats;
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                match self.instance.create_surface(self.window.clone()) {
-                    Ok(s) => {
-                        self.surface = s;
-                        self.surface.configure(&self.device, &self.config);
-                    }
-                    Err(err) => tracing::error!(?err, "surface recreation failed"),
-                }
-                return stats;
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                tracing::error!("surface validation error");
-                return stats;
-            }
-        };
-
+    /// Records the painting of `areas` of `scene` into `view`. With the scene's `items`,
+    /// those elsewhere are left out.
+    #[allow(clippy::too_many_arguments)]
+    fn paint(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        text: &mut TextSystem,
+        scene: &Scene,
+        (areas, items): (&[Area], Option<&[Item]>),
+        view: &wgpu::TextureView,
+        size: (u32, u32),
+        scale: f32,
+        clear: Color,
+        stats: &mut FrameStats,
+    ) {
         let prepare = tracing::trace_span!("gfx.prepare").entered();
-        let size = (self.config.width, self.config.height);
         self.viewport.update(&self.queue, Resolution { width: size.0, height: size.1 });
+        let whole = areas == [Area::all(size)];
+        // Asked once for each item, in the order of `damage::items`.
+        let mut next = items.filter(|_| !whole).map(|i| i.iter());
+        let mut wanted = || next.as_mut().is_none_or(|n| n.next().is_none_or(|i| i.in_any(areas)));
 
-        // One instance buffer for the whole frame; remember each layer's ranges.
+        // One instance buffer for the whole frame, and what to draw in order.
+        enum Step {
+            Quads(std::ops::Range<u32>),
+            Image(u64, u32),
+            Text(usize),
+        }
+        let mut steps = Vec::new();
+        let mut images = Vec::new();
+        let mut texts = Vec::new();
         self.scratch.clear();
-        let mut ranges = Vec::with_capacity(scene.layers().len());
+        // Wipes an area before it is painted again.
+        self.scratch.push(Quad::rect(Rect::new(-1.0, -1.0, size.0 as f32 / scale + 2.0, size.1 as f32 / scale + 2.0), clear));
         for layer in scene.layers() {
-            let a = self.scratch.len() as u32;
-            self.scratch.extend_from_slice(&layer.under);
-            let b = self.scratch.len() as u32;
-            self.scratch.extend_from_slice(&layer.over);
-            let c = self.scratch.len() as u32;
-            ranges.push((a..b, b..c));
-        }
-        self.quads.upload(&self.device, &self.queue, &self.scratch, size, self.scale);
-        self.images.prepare(&self.device, &self.queue, scene.layers().iter().flat_map(|l| l.images.iter().map(|(_, d)| d)));
-
-        // Many layers have no text: only the others need a renderer, in order.
-        for (i, layer) in scene.layers().iter().filter(|l| !l.text.is_empty()).enumerate() {
-            if self.text_renderers.len() <= i {
-                self.text_renderers.push(TextRenderer::new(&mut self.atlas, &self.device, wgpu::MultisampleState::default(), None));
+            let mut start = self.scratch.len() as u32;
+            let mut marked = layer.images.iter().peekable();
+            for i in 0..=layer.under.len() {
+                while let Some((_, d)) = marked.next_if(|(mark, _)| *mark <= i) {
+                    // The cache keeps what is on the screen, painted again or not.
+                    self.images.seen(d.id);
+                    if wanted() {
+                        let end = self.scratch.len() as u32;
+                        steps.push(Step::Quads(start..end));
+                        steps.push(Step::Image(d.id, images.len() as u32));
+                        images.push(d);
+                        start = end;
+                    }
+                }
+                if let Some(q) = layer.under.get(i)
+                    && wanted()
+                {
+                    self.scratch.push(*q);
+                }
             }
-            stats.texts += layer.text.len();
-            self.text.prepare(
-                &mut self.text_renderers[i],
-                &self.device,
-                &self.queue,
-                &mut self.atlas,
-                &self.viewport,
-                &layer.text,
-                self.scale,
-            );
+            steps.push(Step::Quads(start..self.scratch.len() as u32));
+            texts.clear();
+            texts.extend(layer.text.iter().filter(|_| wanted()).copied());
+            // Many layers have no text: only the others need a renderer.
+            if !texts.is_empty() {
+                let i = steps.iter().filter(|s| matches!(s, Step::Text(_))).count();
+                if self.text_renderers.len() <= i {
+                    self.text_renderers.push(TextRenderer::new(&mut self.atlas, &self.device, wgpu::MultisampleState::default(), None));
+                }
+                stats.texts += texts.len();
+                text.prepare(&mut self.text_renderers[i], &self.device, &self.queue, &mut self.atlas, &self.viewport, &texts, scale);
+                steps.push(Step::Text(i));
+            }
+            let start = self.scratch.len() as u32;
+            self.scratch.extend(layer.over.iter().filter(|_| wanted()));
+            steps.push(Step::Quads(start..self.scratch.len() as u32));
         }
+        self.quads.upload(&self.device, &self.queue, &self.scratch, size, scale);
+        self.images.prepare(&self.device, &self.queue, images.into_iter());
         drop(prepare);
 
         let _encode = tracing::trace_span!("gfx.encode").entered();
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("oxide frame") });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("oxide main pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear.to_wgpu()), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let mut image_index = 0u32;
-            let mut text_index = 0;
-            for (i, layer) in scene.layers().iter().enumerate() {
-                let (under, over) = ranges[i].clone();
-                // Quads up to each image's mark, then the image, then the rest.
-                let mut cursor = under.start;
-                for (mark, draw) in &layer.images {
-                    let end = (under.start + *mark as u32).min(under.end);
-                    self.quads.draw(&mut pass, cursor..end);
-                    self.images.draw(&mut pass, self.quads.globals(), draw.id, image_index);
-                    image_index += 1;
-                    cursor = end;
-                }
-                self.quads.draw(&mut pass, cursor..under.end);
-                if !layer.text.is_empty() {
-                    if let Err(err) = self.text_renderers[text_index].render(&self.atlas, &self.viewport, &mut pass) {
-                        tracing::warn!(?err, "text render failed");
+        let load = if whole { wgpu::LoadOp::Clear(clear.to_wgpu()) } else { wgpu::LoadOp::Load };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("oxide main pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        for a in areas {
+            if !whole {
+                pass.set_scissor_rect(a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0);
+                self.quads.draw(&mut pass, 0..1);
+            }
+            for step in &steps {
+                match step {
+                    Step::Quads(range) => self.quads.draw(&mut pass, range.clone()),
+                    Step::Image(id, index) => self.images.draw(&mut pass, self.quads.globals(), *id, *index),
+                    Step::Text(i) => {
+                        if let Err(err) = self.text_renderers[*i].render(&self.atlas, &self.viewport, &mut pass) {
+                            tracing::warn!(?err, "text render failed");
+                        }
                     }
-                    text_index += 1;
                 }
-                self.quads.draw(&mut pass, over);
             }
         }
-        let copy = std::mem::take(&mut self.capture).then(|| self.copy_frame(&frame.texture, &mut encoder));
-        self.queue.submit(Some(encoder.finish()));
-        if let Some((buffer, stride)) = copy {
-            self.captured = self.read_frame(&buffer, stride, size).map(|pixels| (size.0, size.1, pixels));
-        }
-        self.window.pre_present_notify();
-        self.queue.present(frame);
-        self.atlas.trim();
-        self.text.end_frame();
+        stats.quads = self.scratch.len() - 1;
+        stats.painted = areas.iter().map(Area::pixels).sum::<u64>() as f32 / Area::all(size).pixels().max(1) as f32;
+    }
+}
 
-        stats.quads = self.scratch.len();
-        stats.presented = true;
+/// Paints without a window, to measure and to compare pictures.
+pub struct Offscreen {
+    painter: Painter,
+    target: Option<wgpu::Texture>,
+    size: (u32, u32),
+    pub scale: f32,
+    pub text: TextSystem,
+    pub adapter: String,
+}
+
+impl Offscreen {
+    /// `software`: without the GPU, for how it would be on a very slow one. `None`: there
+    /// is none to use.
+    pub async fn new(width: u32, height: u32, scale: f32, software: bool) -> Option<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: software,
+            ..Default::default()
+        };
+        let adapter = instance.request_adapter(&options).await.ok()?;
+        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default()).await.ok()?;
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let adapter = adapter.get_info().name;
+        let size = (width, height);
+        Some(Self { painter: Painter::new(device, queue, format), target: None, size, scale, text: TextSystem::new(), adapter })
+    }
+
+    /// Paints `scene` and waits until the GPU is done with it. `encode_ms` in the stats is
+    /// without the waiting.
+    pub fn render(&mut self, scene: &Scene, clear: Color) -> FrameStats {
+        let start = Instant::now();
+        let mut stats = FrameStats::default();
+        let (encoder, picture) = self.painter.next(&mut self.text, scene, self.size, self.scale, clear, &mut stats);
+        self.target = Some(picture);
+        self.painter.queue.submit(Some(encoder.finish()));
         stats.encode_ms = start.elapsed().as_secs_f32() * 1000.0;
+        self.painter.atlas.trim();
+        self.text.end_frame();
+        stats.presented = self.painter.device.poll(wgpu::PollType::wait_indefinitely()).is_ok();
         stats
+    }
+
+    /// Paints the next frame from nothing.
+    pub fn forget(&mut self) {
+        self.painter.kept = None;
+    }
+
+    /// The pixels (RGBA) of the last frame.
+    pub fn pixels(&self) -> Option<Vec<u8>> {
+        let mut encoder = self.painter.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let (buffer, stride) = self.painter.copy_frame(self.target.as_ref()?, &mut encoder);
+        self.painter.queue.submit(Some(encoder.finish()));
+        self.painter.read_frame(&buffer, stride, self.size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FontRole, ImageDraw, TextItem, TextStyle};
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as u32) % n
+        }
+
+        fn color(&mut self) -> Color {
+            let a = [1.0, 1.0, 0.5][self.below(3) as usize];
+            Color::rgba(self.below(256) as f32 / 255.0, self.below(256) as f32 / 255.0, self.below(256) as f32 / 255.0, a)
+        }
+    }
+
+    /// Something on a page of 300 by 2000 px, or fixed over it.
+    #[derive(Clone)]
+    struct Thing {
+        at: (f32, f32),
+        fixed: bool,
+        clip: Option<Rect>,
+        what: What,
+    }
+
+    #[derive(Clone)]
+    enum What {
+        Quad(Quad),
+        Text(TextStyle, String, Color),
+        Image(ImageDraw),
+    }
+
+    fn thing(r: &mut Random) -> Thing {
+        let part = |r: &mut Random| r.below(4) as f32 * 0.25;
+        let at = (r.below(280) as f32 + part(r), r.below(2000) as f32 + part(r));
+        let (w, h) = (4.0 + r.below(120) as f32 + part(r), 2.0 + r.below(90) as f32 + part(r));
+        let rect = Rect::new(0.0, 0.0, w, h);
+        let (c, c2, corner) = (r.color(), r.color(), r.below(12) as f32);
+        let what = match r.below(9) {
+            0 | 1 => What::Quad(Quad::rect(rect, c)),
+            2 => What::Quad(Quad::rect(rect, c).radius(corner).border(1.0 + r.below(3) as f32 * 0.5, c2)),
+            3 => What::Quad(Quad::rect(rect, c).radius(corner).gradient_v(c2)),
+            4 => What::Quad(Quad::shadow(rect, corner, 1.0 + r.below(20) as f32, c)),
+            5 => What::Image(ImageDraw {
+                id: 1 + r.below(3) as u64,
+                version: 0,
+                width: 2,
+                height: 2,
+                pixels: [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 90, 90, 90, 90].into(),
+                rect,
+                uv: [0.0, 0.0, 1.0 + r.below(3) as f32, 1.0],
+                clip: Rect::EVERYTHING,
+                radius: corner,
+                opacity: 1.0,
+                mask: (r.below(3) == 0).then_some(c),
+            }),
+            _ => {
+                let size = 8.0 + r.below(40) as f32;
+                let role = if r.below(2) == 0 { FontRole::Ui } else { FontRole::Mono };
+                let style = TextStyle { size, line_height: size, weight: 400, role, tracking: 0.0, wrap: None, italic: r.below(3) == 0 };
+                What::Text(style, ["Hello fj", "A\u{0301}\u{0302}\u{0303}gy", "ÅÇ|_", "words"][r.below(4) as usize].into(), c)
+            }
+        };
+        let clip = (r.below(3) == 0).then(|| Rect::new(at.0 + part(r), at.1 + 5.0, w * 0.7, h * 0.7));
+        Thing { at, fixed: r.below(12) == 0, clip, what }
+    }
+
+    fn build(scene: &mut Scene, text: &mut TextSystem, things: &[Thing], scroll: f32, frame: Rect) {
+        scene.clear();
+        scene.layer(0).under.push(Quad::rect(frame, Color::WHITE));
+        scene.scrollers.push(Scroller { id: 9, area: frame, at: (0.0, scroll) });
+        for (i, t) in things.iter().enumerate() {
+            let dy = if t.fixed { frame.y - (t.at.1 - t.at.1 % 100.0) } else { frame.y - scroll };
+            let (x, y) = (frame.x + t.at.0, t.at.1 + dy);
+            let clip = t.clip.map_or(frame, |c| c.translate(frame.x, dy).intersect(&frame));
+            let layer = scene.layer(i * 4 / things.len());
+            match &t.what {
+                What::Quad(q) => layer.under.push(q.at(x, y).clip(clip)),
+                What::Image(d) => layer.images.push((layer.under.len(), ImageDraw { rect: d.rect.translate(x, y), clip, ..d.clone() })),
+                What::Text(style, words, color) => {
+                    let key = text.layout(style, words).0;
+                    layer.text.push(TextItem { key, x, y, clip, color: *color });
+                }
+            }
+        }
+    }
+
+    /// Scrolls and changes random scenes; each picture made from the last one has to be
+    /// the one painted from nothing.
+    #[test]
+    fn kept_pictures_are_like_new_ones() {
+        let seeds = std::env::var("OXIDE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
+        // On one thread: Windows' software renderer (`d3d10warp.dll`) crashes when several
+        // devices of one process paint at the same time.
+        compare_pictures(&(0..seeds).collect::<Vec<u64>>());
+    }
+
+    fn compare_pictures(seeds: &[u64]) {
+        let (w, h, frames) = (330, 260, seeds.len() as u32 * 14);
+        let make = || pollster::block_on(Offscreen::new(w, h, 1.0, true));
+        let Some((mut kept, mut new)) = make().zip(make()) else { return };
+        let (mut scene, mut stayed) = (Scene::default(), 0);
+        for &seed in seeds {
+            let r = &mut Random(seed);
+            let scale = [1.0, 1.0, 1.25, 1.5][r.below(4) as usize];
+            (kept.scale, new.scale) = (scale, scale);
+            let frame = Rect::new(8.0, 12.0, 240.0, 150.0);
+            let mut things: Vec<Thing> = (0..5 + r.below(150)).map(|_| thing(r)).collect();
+            let mut scroll = 0.0f32;
+            for step in 0..14 {
+                match r.below(6) {
+                    0 => scroll = r.below(1800) as f32,
+                    1..=3 => scroll = (scroll + (r.below(81) as f32 - 30.0) * if r.below(2) == 0 { 1.0 } else { 0.8 }).clamp(0.0, 1800.0),
+                    _ => {}
+                }
+                if r.below(3) == 0 {
+                    let (i, j) = (r.below(things.len() as u32) as usize, r.below(things.len() as u32) as usize);
+                    match r.below(4) {
+                        0 => things[i] = thing(r),
+                        1 => things.swap(i, j),
+                        2 => things.insert(i, thing(r)),
+                        _ if things.len() > 2 => drop(things.remove(i)),
+                        _ => {}
+                    }
+                }
+                build(&mut scene, &mut kept.text, &things, scroll, frame);
+                let clear = Color::rgba(0.2, 0.3, 0.4, 1.0);
+                stayed += (kept.render(&scene, clear).painted < 1.0) as u32;
+                build(&mut scene, &mut new.text, &things, scroll, frame);
+                new.forget();
+                new.render(&scene, clear);
+                let (a, b) = (kept.pixels().unwrap(), new.pixels().unwrap());
+                let wrong = a.iter().zip(&b).position(|(a, b)| a.abs_diff(*b) > 2);
+                if let Some(i) = wrong {
+                    let (x, y, count) = (i as u32 / 4 % w, i as u32 / 4 / w, a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 2).count());
+                    panic!("seed {seed}, step {step}, scale {scale}: {count} values differ, the first at {x}, {y}: {} for {}", a[i], b[i]);
+                }
+            }
+        }
+        assert!(stayed >= frames / 4, "only {stayed} frames kept any of the last");
     }
 }

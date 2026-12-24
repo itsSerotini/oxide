@@ -62,7 +62,9 @@ pub struct Page {
     pub content_type: String,
     pub title: Option<String>,
     pub document: Arc<Document>,
+    /// (As the sheets have them: what animates is in `animations`.)
     pub styles: Arc<Styles>,
+    pub animations: Arc<oxide_css::animate::Animations>,
     /// Typed values, focus and caret (owned by the page thread; empty at load).
     pub form: Arc<oxide_html::FormState>,
     pub stats: PageStats,
@@ -600,6 +602,7 @@ pub async fn load_page_with(
         title,
         document: Arc::new(document),
         styles: Arc::new(styles),
+        animations: Arc::default(),
         form: Arc::default(),
         stats,
     })

@@ -2,18 +2,21 @@
 //! display list into the viewport frame with culling and clips, and handles link
 //! hover and clicks.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxide_core::TabId;
 use oxide_core::image::{DecodedImage, img_source};
 use oxide_core::page::Page;
+use oxide_css::paint::Transform;
 use oxide_css::style::{BgSize, Cursor};
+use oxide_css::values::LengthPercentage as LP;
 use oxide_gfx::ImageDraw;
 use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_html::NodeId;
-use oxide_layout::display::BgImage;
+use oxide_layout::display::{BgImage, Xf};
 use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, Scrolled, TextMeasurer};
 
 use crate::shell::{Action, PageEvent};
@@ -88,14 +91,41 @@ pub struct CachedLayout {
     width: f32,
     /// The page's image-store version the layout used (intrinsic sizes).
     images: u64,
+    /// The time its animations were at.
+    at: f64,
+    /// Which of the elements that animate were in view when it was last painted (`None`:
+    /// it wasn't yet).
+    in_view: Option<HashSet<NodeId>>,
     pub list: Arc<DisplayList>,
     pub stats: LayoutStats,
     pub time: Duration,
 }
 
 impl CachedLayout {
-    fn matches(&self, page: &Arc<Page>, width: f32, images: u64) -> bool {
-        Arc::ptr_eq(&self.page, page) && self.width == width && self.images == images
+    fn new(job: &LayoutJob, (list, stats): (DisplayList, LayoutStats), time: Duration) -> Self {
+        let LayoutJob { nav, page, width, images, at, .. } = job;
+        tracing::debug!(
+            url = %page.url,
+            width,
+            boxes = stats.boxes,
+            items = stats.paint_items,
+            height = list.height,
+            ms = time.as_secs_f32() * 1000.0,
+            "layout"
+        );
+        let (page, list) = (page.clone(), Arc::new(list));
+        CachedLayout { page, nav: *nav, width: *width, images: *images, at: *at, in_view: None, list, stats, time }
+    }
+
+    fn matches(&self, page: &Arc<Page>, width: f32, images: u64, now: f64) -> bool {
+        Arc::ptr_eq(&self.page, page)
+            && self.width == width
+            && self.images == images
+            && !page.animations.moved_on(self.at, now, |n| self.shows(n))
+    }
+
+    fn shows(&self, n: NodeId) -> bool {
+        self.in_view.as_ref().is_none_or(|v| v.contains(&n))
     }
 }
 
@@ -106,6 +136,7 @@ struct LayoutJob {
     width: f32,
     height: f32,
     images: u64,
+    at: f64,
 }
 
 /// Lays pages out on its own thread, so a large page never stalls the UI.
@@ -131,7 +162,7 @@ impl LayoutWorker {
             .name("oxide-layout".into())
             .stack_size(oxide_css::style::STACK_SIZE)
             .spawn(move || {
-                let mut text = TextSystem::new();
+                let mut layouter = PageLayouter::default();
                 while let Ok(first) = job_rx.recv() {
                     // Only the newest job per tab matters.
                     let mut latest: Vec<LayoutJob> = Vec::new();
@@ -140,11 +171,15 @@ impl LayoutWorker {
                         latest.push(job);
                     }
                     for job in latest {
-                        let lay_out = || run_layout(&mut text, &job.page, job.nav, job.width, job.height, job.images);
+                        let lay_out = || {
+                            let t = Instant::now();
+                            let out = layouter.lay_out(job.tab, &job.page, job.width, job.height, job.at);
+                            CachedLayout::new(&job, out, t.elapsed())
+                        };
                         let cached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(lay_out)).ok();
                         if cached.is_none() {
                             // Nothing says what state the panic left it in.
-                            text = TextSystem::new();
+                            layouter = PageLayouter::default();
                         }
                         if done_tx.send((job, cached)).is_err() {
                             return;
@@ -167,7 +202,11 @@ impl LayoutWorker {
                 self.inflight.remove(&job.tab);
             }
             match cached {
-                Some(cached) => drop(cache.insert(job.tab, cached)),
+                Some(mut cached) => {
+                    // About the same is in view.
+                    cached.in_view = cache.remove(&job.tab).filter(|c| Arc::ptr_eq(&c.page, &job.page)).and_then(|c| c.in_view);
+                    cache.insert(job.tab, cached);
+                }
                 None => self.failed.push((job.tab, job.nav)),
             }
         }
@@ -193,32 +232,61 @@ impl LayoutWorker {
     }
 }
 
-/// Lays a page out in a viewport.
-pub fn lay_out(text: &mut TextSystem, page: &Page, width: f32, height: f32) -> (DisplayList, oxide_layout::LayoutStats) {
+/// How many pages a [`PageLayouter`] remembers.
+const PAGES_KNOWN: usize = 6;
+
+/// Lays pages out as they change, reusing what is still true.
+#[derive(Default)]
+pub struct PageLayouter {
+    text: TextSystem,
+    /// The pages laid out last, the newest at the end, and the fonts they were measured with.
+    known: Vec<(TabId, oxide_layout::Layouter)>,
+    fonts: usize,
+}
+
+impl PageLayouter {
+    /// Lays the page of `tab` out in a viewport, as its animations have it at `now`.
+    pub fn lay_out(&mut self, tab: TabId, page: &Page, width: f32, height: f32, now: f64) -> (DisplayList, LayoutStats) {
+        register_fonts(&mut self.text, page);
+        if self.fonts != self.text.fonts_version() {
+            self.fonts = self.text.fonts_version();
+            self.known.clear();
+        }
+        let mut layouter = match self.known.iter().position(|k| k.0 == tab) {
+            Some(i) => self.known.remove(i).1,
+            None => Default::default(),
+        };
+        let out = lay_out_with(&mut layouter, &mut self.text, page, width, height, now);
+        if self.known.len() == PAGES_KNOWN {
+            self.known.remove(0);
+        }
+        self.known.push((tab, layouter));
+        out
+    }
+}
+
+/// Lays a page out in a viewport, as its animations have it at `now`.
+pub fn lay_out(text: &mut TextSystem, page: &Page, width: f32, height: f32, now: f64) -> (DisplayList, LayoutStats) {
     register_fonts(text, page);
+    lay_out_with(&mut Default::default(), text, page, width, height, now)
+}
+
+fn lay_out_with(
+    layouter: &mut oxide_layout::Layouter,
+    text: &mut TextSystem,
+    page: &Page,
+    width: f32,
+    height: f32,
+    now: f64,
+) -> (DisplayList, LayoutStats) {
+    let styles = page.animations.laid_out(&page.document, &page.styles, now);
     let mut m = PageMeasurer::new(text);
     let sizes = |n: NodeId| match page.document.element(n).is_some_and(|e| &*e.name == "video") {
         // Not `node_image`: that advances the video to the current picture.
         true => page.players.size_of(n),
         false => node_image(page, n).map(|i| (i.width, i.height)),
     };
-    oxide_layout::layout_document_with(&page.document, &page.styles, &page.form, width, height, &mut m, &sizes)
-}
-
-fn run_layout(text: &mut TextSystem, page: &Arc<Page>, nav: u64, width: f32, height: f32, images: u64) -> CachedLayout {
-    let t = Instant::now();
-    let (list, stats) = lay_out(text, page, width, height);
-    let time = t.elapsed();
-    tracing::info!(
-        url = %page.url,
-        width,
-        boxes = stats.boxes,
-        items = stats.paint_items,
-        height = list.height,
-        ms = time.as_secs_f32() * 1000.0,
-        "layout"
-    );
-    CachedLayout { page: page.clone(), nav, width, images, list: Arc::new(list), stats, time }
+    layouter.layout(&page.document, &styles, &page.form, width, height, &mut m, &sizes)
 }
 
 /// Adds `page`'s web fonts to `text` (once each).
@@ -249,23 +317,54 @@ pub fn layout_for(
     width: f32,
     height: f32,
     text: &mut TextSystem,
+    now: f64,
 ) -> Option<Arc<DisplayList>> {
     let width = width.floor();
     let images = resources_version(page);
+    let job = LayoutJob { tab, nav, page: page.clone(), width, height, images, at: now };
     let Some(worker) = worker else {
-        if !cache.get(&tab).is_some_and(|c| c.matches(page, width, images)) {
-            cache.insert(tab, run_layout(text, page, nav, width, height, images));
+        if !cache.get(&tab).is_some_and(|c| c.matches(page, width, images, now)) {
+            let t = Instant::now();
+            let out = lay_out(text, page, width, height, now);
+            cache.insert(tab, CachedLayout::new(&job, out, t.elapsed()));
         }
         return cache.get(&tab).map(|c| c.list.clone());
     };
     worker.collect(cache);
     if let Some(c) = cache.get(&tab)
-        && c.matches(page, width, images)
+        && c.matches(page, width, images, now)
     {
         return Some(c.list.clone());
     }
-    worker.request(LayoutJob { tab, nav, page: page.clone(), width, height, images });
+    worker.request(job);
     cache.get(&tab).filter(|c| c.nav == nav).map(|c| c.list.clone())
+}
+
+/// Has frames painted while something in a page that was just painted needs another layout
+/// to move on, or when it next will.
+pub fn keep_moving(ui: &mut Ui, cache: &mut HashMap<TabId, CachedLayout>, tab: TabId, page: &Page, frame: Rect, s: &Scrolled<'_>) {
+    if page.animations.is_empty() {
+        return;
+    }
+    let Some(c) = cache.get_mut(&tab) else { return };
+    let g = &c.list.geometry;
+    let placed = g.place(s);
+    let moving: HashSet<NodeId> = page.animations.targets().map(|t| t.node).collect();
+    let v = ui.clip().intersect(&frame);
+    let view = oxide_layout::Rect::new(v.x, v.y, v.w, v.h);
+    let mut shown = HashSet::new();
+    // (Generated content goes by its element. What something else moves counts as in view.)
+    let effects = &c.list.effects;
+    for r in g.hits.iter().chain(&g.boxes).chain(&g.inlines).filter(|r| moving.contains(&r.node)) {
+        let shift = r.space.map_or((0.0, 0.0), |i| placed[i as usize].shift);
+        let on_screen = r.rect.translate(frame.x + shift.0, frame.y + shift.1 - s.page.1);
+        if !effects.is_empty() || r.rect.w <= 0.0 || r.rect.h <= 0.0 || on_screen.intersects(&view) {
+            shown.insert(r.node);
+        }
+    }
+    let next = page.animations.next_layout(ui.clock, |n| shown.contains(&n));
+    c.in_view = Some(shown);
+    ui.animate_at(next);
 }
 
 fn color(c: oxide_css::values::Rgba) -> Color {
@@ -285,6 +384,24 @@ pub struct Embed {
     pub page: (f32, f32),
 }
 
+/// What moves and fades part of a page while it is painted.
+struct Moving {
+    /// Where it puts a place on the page that scrolling moved by `from`.
+    place: Xf,
+    from: (f32, f32),
+    opacity: f32,
+    first_space: usize,
+    /// How far scrolling moved what is being painted in it.
+    inside: (f32, f32),
+}
+
+impl Moving {
+    /// Where it puts what scrolling has moved by `shift`.
+    fn at(&self, shift: (f32, f32)) -> Xf {
+        self.place.after(&Xf { tx: shift.0 - self.from.0, ty: shift.1 - self.from.1, ..Xf::IDENTITY })
+    }
+}
+
 /// Layers left free for a frame's page.
 const EMBED_LAYERS: usize = 6;
 
@@ -297,6 +414,8 @@ type TextPos = (usize, usize);
 pub struct TextSelection {
     /// The display list the positions index (`None`: nothing selected).
     list: Option<usize>,
+    /// The runs of text the selection starts and ends in, to find it in the next list.
+    runs: [String; 2],
     anchor: TextPos,
     focus: TextPos,
     /// Where the primary button went down, and the text field it went down in.
@@ -337,6 +456,21 @@ impl TextSelection {
 
     pub fn clear(&mut self) {
         self.list = None;
+    }
+
+    /// Goes on in the next layout of the page, if the text is still where it was in it.
+    fn carry_to(&mut self, list: &DisplayList) {
+        let text = |at: TextPos| if let Some(PaintItem::Text { text, .. }) = list.items.get(at.0) { Some(text) } else { None };
+        let same = self.list.is_some() && text(self.anchor) == Some(&self.runs[0]) && text(self.focus) == Some(&self.runs[1]);
+        self.list = same.then_some(list as *const DisplayList as usize);
+    }
+
+    fn note_runs(&mut self, list: &DisplayList) {
+        for (at, run) in [self.anchor, self.focus].into_iter().zip(&mut self.runs) {
+            if let Some(PaintItem::Text { text, .. }) = list.items.get(at.0) {
+                run.clone_from(text);
+            }
+        }
     }
 }
 
@@ -401,8 +535,8 @@ pub fn paint(
     let resp = ui.interact(id(("page", tab)), frame, false);
     let list_key = list as *const DisplayList as usize;
     if selection.list.is_some_and(|l| l != list_key) {
-        // A new layout: positions in the old one mean nothing now.
-        selection.clear();
+        // A new layout: positions in the old one may mean nothing now.
+        selection.carry_to(list);
     }
     // Where to look for a text position: the pointer while pressing or dragging in text.
     let pressing = resp.press_started && ui.input.mouse.is_some_and(|m| frame.contains(m));
@@ -419,14 +553,32 @@ pub fn paint(
     // Where scrolling has put what is in each space, and how far what is being painted
     // moved for the one it is in.
     let placed = list.geometry.place(s);
-    let moved = std::cell::Cell::new((0.0f32, 0.0f32));
-    let to_screen = |x: f32, y: f32| (frame.x + x + moved.get().0, frame.y + y + moved.get().1 - scroll);
+    let moved = Cell::new((0.0f32, 0.0f32));
+    // A place on the page is rounded a little first: what is left of it after scrolling is
+    // then the same however far that was.
+    let fine = |v: f32| (v * 64.0).round() / 64.0;
+    let to_screen = |x: f32, y: f32| (frame.x + (fine(x) + moved.get().0), frame.y + (fine(y) + (moved.get().1 - scroll)));
+    ui.scroller(id(("page", tab)), frame, (0.0, scroll));
     // Open spaces: the clip and the move around each, and which one to draw scrollbars
     // for, how opaque.
     type Bars = Option<(usize, f32)>;
     let mut open: Vec<(Rect, (f32, f32), Bars)> = Vec::new();
+    // What moves or fades what is being painted, on top of scrolling, and what did before.
+    let mut effect: Option<Moving> = None;
+    let mut effects: Vec<(Option<Moving>, (f32, f32))> = Vec::new();
     let mut roles: HashMap<usize, FontRole> = HashMap::new();
     for (index, item) in list.items.iter().enumerate() {
+        let own;
+        let item = match (&effect, item) {
+            (_, PaintItem::PushSpace { .. } | PaintItem::PopSpace | PaintItem::PushEffect(_) | PaintItem::PopEffect) | (None, _) => item,
+            (Some(e), _) if e.opacity <= 0.0 => continue,
+            (Some(e), _) => {
+                // (Its place says how far it moved, too.)
+                moved.set((0.0, 0.0));
+                own = e.at(e.inside).shown(item, e.opacity);
+                &own
+            }
+        };
         if let Some((y0, y1)) = item.y_range()
             && (y1 + moved.get().1 < top || y0 + moved.get().1 > bottom)
         {
@@ -505,10 +657,14 @@ pub fn paint(
                 let r = Rect::new(x, y, rect.w, rect.h);
                 ui.quad(Quad::rect(r, Color::rgba(0.5, 0.5, 0.5, 0.12)).border(1.0, Color::rgba(0.5, 0.5, 0.5, 0.25)));
             }
-            PaintItem::Image { rect, node } => {
+            PaintItem::Image { rect, node, opacity } => {
                 let (x, y) = to_screen(rect.x, rect.y);
                 let r = Rect::new(x, y, rect.w, rect.h);
+                let draw =
+                    |img: &DecodedImage, rect: Rect| ImageDraw { opacity: *opacity, ..draw(img, rect, [0.0, 0.0, 1.0, 1.0], 0.0, None) };
                 if page.document.element(*node).is_some_and(|e| &*e.name == "iframe") {
+                    // Its page isn't laid out again while something scales it.
+                    let r = if let PaintItem::Image { rect, .. } = &list.items[index] { Rect::new(x, y, rect.w, rect.h) } else { r };
                     let layer = ui.layer() + 1;
                     embeds.push(Embed { node: *node, rect: r, clip: ui.clip(), layer, page: (frame.x, frame.y - scroll) });
                     ui.begin_page(layer + EMBED_LAYERS);
@@ -520,7 +676,7 @@ pub fn paint(
                         let s = (r.w / img.width).min(r.h / img.height);
                         let (w, h) = (img.width * s, img.height * s);
                         let fit = Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h);
-                        ui.image(draw(&img, fit, [0.0, 0.0, 1.0, 1.0], 0.0, None));
+                        ui.image(draw(&img, fit));
                     }
                     if page.players.animating() {
                         ui.wants_redraw = true;
@@ -531,10 +687,10 @@ pub fn paint(
                     Some(img) if page.document.element(*node).is_some_and(|e| &*e.name == "svg") => {
                         let (dx, dy, w, h) = oxide_core::svg::fit(&page.document, *node, (img.width, img.height), (r.w, r.h));
                         let prev = ui.push_clip(r);
-                        ui.image(draw(&img, Rect::new(r.x + dx, r.y + dy, w, h), [0.0, 0.0, 1.0, 1.0], 0.0, None));
+                        ui.image(draw(&img, Rect::new(r.x + dx, r.y + dy, w, h)));
                         ui.restore_clip(prev);
                     }
-                    Some(img) => ui.image(draw(&img, r, [0.0, 0.0, 1.0, 1.0], 0.0, None)),
+                    Some(img) => ui.image(draw(&img, r)),
                     // An SVG with nothing to draw draws nothing.
                     None if page.document.element(*node).is_some_and(|e| &*e.name == "svg") => {}
                     // Still loading (or broken): a quiet placeholder of the right size.
@@ -544,11 +700,11 @@ pub fn paint(
                     None => {}
                 }
             }
-            PaintItem::BackgroundImage { rect, image } => {
+            PaintItem::BackgroundImage { rect, image, opacity } => {
                 let (x, y) = to_screen(rect.x, rect.y);
                 let r = Rect::new(x, y, rect.w, rect.h);
                 if let Some(img) = page.base.join(&image.url).ok().and_then(|u| page.images.get(u.as_str())) {
-                    paint_background(ui, &img, r, image);
+                    paint_background(ui, &img, r, image, *opacity);
                 }
             }
             PaintItem::Shadow { rect, radius, blur, color: c, around: (inner, corners) } => {
@@ -559,7 +715,7 @@ pub fn paint(
                     Quad::shadow(Rect::new(x, y, rect.w, rect.h), 0.0, blur.max(0.5), color(*c)).radii(*radius).except(inner, *corners),
                 );
             }
-            PaintItem::Gradient { rect, paint } => {
+            PaintItem::Gradient { rect, paint, opacity } => {
                 let (x, y) = to_screen(rect.x, rect.y);
                 let (id, pixels, (tw, th)) = crate::gradient::texture(paint, rect.w, rect.h);
                 ui.image(ImageDraw {
@@ -572,29 +728,107 @@ pub fn paint(
                     uv: [0.0, 0.0, 1.0, 1.0],
                     clip: Rect::EVERYTHING,
                     radius: paint.radius[0],
-                    opacity: 1.0,
+                    opacity: *opacity,
                     mask: None,
                 });
             }
             PaintItem::PushSpace { space, own } => {
                 let (sp, p) = (&list.geometry.spaces[*space], placed[*space]);
-                let around = ui.clip();
-                if sp.clips() {
-                    ui.push_clip(Rect::new(frame.x + p.seen.x, frame.y + p.seen.y - scroll, p.seen.w, p.seen.h));
+                let (around, before) = (ui.clip(), effect.as_ref().map_or(moved.get(), |e| e.inside));
+                match &mut effect {
+                    Some(e) => {
+                        // (What is around the effect has cut it off, and stays where it is.)
+                        if sp.clips() && *space >= e.first_space {
+                            let at = sp.parent.map_or((0.0, 0.0), |i| placed[i].shift);
+                            moved.set((0.0, 0.0));
+                            let r = e.at(at).rect(sp.clip);
+                            let (x, y) = to_screen(r.x, r.y);
+                            ui.push_clip(Rect::new(x, y, r.w, r.h));
+                        }
+                        e.inside = p.shift;
+                    }
+                    None => {
+                        if sp.clips() {
+                            ui.push_clip(Rect::new(frame.x + p.seen.x, frame.y + (p.seen.y - scroll), p.seen.w, p.seen.h));
+                        }
+                        if let (Some(node), Some(_)) = (sp.scroller(), own) {
+                            let (x, y) = sp.offset(s);
+                            ui.scroller(id(("scroller", tab, node)), Rect::EVERYTHING, (x * sp.scale.0, y * sp.scale.1));
+                        }
+                    }
                 }
                 let bars = own.filter(|o| *o > 0.0 && (sp.user_scrolls().0 || sp.user_scrolls().1));
-                open.push((around, moved.get(), bars.map(|o| (*space, o))));
+                open.push((around, before, bars.map(|o| (*space, o))));
                 moved.set(p.shift);
             }
             PaintItem::PopSpace => {
                 let Some((around, before, bars)) = open.pop() else { continue };
                 moved.set(before);
+                let (mut place, mut fade) = (Xf::IDENTITY, 1.0);
+                if let Some(e) = &mut effect {
+                    e.inside = before;
+                    moved.set((0.0, 0.0));
+                    (place, fade) = (e.at(before), e.opacity);
+                }
                 if let Some((i, opacity)) = bars {
                     let sp = &list.geometry.spaces[i];
-                    let (x, y) = to_screen(sp.clip.x, sp.clip.y);
-                    scrollbars(ui, sp, sp.offset(s), Rect::new(x, y, sp.clip.w, sp.clip.h), opacity);
+                    let r = place.rect(sp.clip);
+                    let (x, y) = to_screen(r.x, r.y);
+                    scrollbars(ui, sp, sp.offset(s), Rect::new(x, y, r.w, r.h), opacity * fade);
                 }
                 ui.restore_clip(around);
+            }
+            PaintItem::PushEffect(i) => {
+                let e = &list.effects[*i];
+                let shift = effect.as_ref().map_or(moved.get(), |e| e.inside);
+                let own = e.space.map_or((0.0, 0.0), |i| placed[i].shift);
+                // Its styles now, or as they were when the page was laid out.
+                let base = page.animations.base(e.of.target, &page.styles);
+                let now = base.map(|b| page.animations.shown(e.of.target, b, ui.clock));
+                let around = effect.as_ref().map_or(Xf { tx: own.0, ty: own.1, ..Xf::IDENTITY }, |a| a.at(own));
+                let place = |t: Option<(Transform, (LP, LP))>| match t.filter(|_| e.of.moves) {
+                    Some((t, origin)) => around.after(&e.placed(&t, origin)),
+                    None => around,
+                };
+                let next = page.animations.next_frame(e.of.target, ui.clock);
+                if next.is_some() {
+                    // Nothing has to be painted for what stays out of view.
+                    let v = ui.clip().intersect(&frame);
+                    let view = oxide_layout::Rect::new(v.x, v.y, v.w, v.h);
+                    let b = e.bounds;
+                    let seen = |t: Transform| {
+                        let r = place(now.map(|n| (t, n.origin))).rect(b);
+                        r.translate(frame.x, frame.y - scroll).intersects(&view)
+                    };
+                    let mut places = base.map(|b| page.animations.places(e.of.target, b)).unwrap_or_default();
+                    places.extend(now.map(|n| n.transform));
+                    // (On its way between two places it may cross the view.)
+                    let on_way = || {
+                        let all = places.iter().map(|t| place(now.map(|n| (*t, n.origin))).rect(b));
+                        all.reduce(|a, b| a.union(&b)).is_some_and(|r| r.translate(frame.x, frame.y - scroll).intersects(&view))
+                    };
+                    if !e.of.moves || places.iter().any(|t| seen(*t)) || on_way() {
+                        ui.animate_at(next);
+                    }
+                }
+                let opacity = if e.of.fades { now.map_or(1.0, |n| n.opacity) } else { 1.0 };
+                let opacity = opacity * effect.as_ref().map_or(1.0, |e| e.opacity);
+                let new = Moving {
+                    place: place(now.map(|n| (n.transform, n.origin))),
+                    from: own,
+                    opacity,
+                    first_space: e.first_space,
+                    inside: own,
+                };
+                effects.push((effect.replace(new), shift));
+            }
+            PaintItem::PopEffect => {
+                let Some((around, shift)) = effects.pop() else { continue };
+                effect = around;
+                if let Some(e) = &mut effect {
+                    e.inside = shift;
+                }
+                moved.set(shift);
             }
         }
     }
@@ -678,6 +912,7 @@ pub fn paint(
                     selection.list = Some(list_key);
                     selection.anchor = pos;
                     selection.focus = pos;
+                    selection.note_runs(list);
                 }
             }
         }
@@ -700,6 +935,7 @@ pub fn paint(
                         && selection.list == Some(list_key)
                     {
                         selection.focus = pos;
+                        selection.note_runs(list);
                     }
                 }
             }
@@ -799,7 +1035,7 @@ fn draw(img: &DecodedImage, rect: Rect, uv: [f32; 4], radius: f32, mask: Option<
 
 /// Tile size, position and repetition for a CSS background or mask layer (CSS
 /// Backgrounds §3.6–3.9), drawn as one quad with repeating texture coordinates.
-fn paint_background(ui: &mut Ui, img: &DecodedImage, area: Rect, layer: &BgImage) {
+fn paint_background(ui: &mut Ui, img: &DecodedImage, area: Rect, layer: &BgImage, opacity: f32) {
     let (iw, ih) = (img.width.max(1.0), img.height.max(1.0));
     let (tw, th) = match layer.size {
         BgSize::Auto => (iw, ih),
@@ -837,7 +1073,8 @@ fn paint_background(ui: &mut Ui, img: &DecodedImage, area: Rect, layer: &BgImage
     let dest = Rect::new(x0, y0, x1 - x0, y1 - y0);
     let prev = ui.push_clip(area);
     let mask = layer.mask.map(color);
-    ui.image(draw(img, dest, [u0, v0, u1, v1], if layer.repeat == (true, true) { layer.radius[0] } else { 0.0 }, mask));
+    let radius = if layer.repeat == (true, true) { layer.radius[0] } else { 0.0 };
+    ui.image(ImageDraw { opacity, ..draw(img, dest, [u0, v0, u1, v1], radius, mask) });
     ui.restore_clip(prev);
 }
 
@@ -861,7 +1098,7 @@ mod worker_tests {
     ) -> Arc<DisplayList> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            if let Some(l) = layout_for(cache, Some(worker), TabId(1), 7, page, width, 600.0, text)
+            if let Some(l) = layout_for(cache, Some(worker), TabId(1), 7, page, width, 600.0, text, 0.0)
                 && stale.is_none_or(|s| !Arc::ptr_eq(s, &l))
             {
                 return l;
@@ -881,17 +1118,17 @@ mod worker_tests {
         let mut cache = HashMap::new();
         let mut text = TextSystem::new();
         let p = page("<p>hello world</p>");
-        assert!(layout_for(&mut cache, Some(&mut worker), TabId(1), 7, &p, 800.0, 600.0, &mut text).is_none(), "nothing yet");
+        assert!(layout_for(&mut cache, Some(&mut worker), TabId(1), 7, &p, 800.0, 600.0, &mut text, 0.0).is_none(), "nothing yet");
         let first = settle(&mut cache, &mut worker, &mut text, &p, 800.0, None);
         assert_eq!(first.width, 800.0);
         assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the UI was woken");
         // A resize: the old layout is shown until the new one lands.
-        let meanwhile = layout_for(&mut cache, Some(&mut worker), TabId(1), 7, &p, 400.0, 600.0, &mut text).unwrap();
+        let meanwhile = layout_for(&mut cache, Some(&mut worker), TabId(1), 7, &p, 400.0, 600.0, &mut text, 0.0).unwrap();
         assert!(Arc::ptr_eq(&meanwhile, &first) || meanwhile.width == 400.0);
         let resized = settle(&mut cache, &mut worker, &mut text, &p, 400.0, Some(&first));
         assert_eq!(resized.width, 400.0);
         // Another navigation never sees this one's layout.
-        assert!(layout_for(&mut cache, Some(&mut worker), TabId(1), 8, &page("<p>next</p>"), 400.0, 600.0, &mut text).is_none());
+        assert!(layout_for(&mut cache, Some(&mut worker), TabId(1), 8, &page("<p>next</p>"), 400.0, 600.0, &mut text, 0.0).is_none());
     }
 }
 

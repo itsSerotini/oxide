@@ -616,7 +616,7 @@ impl<'t> Ctx<'t, '_> {
             if frag.baseline.is_none() {
                 frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
             }
-            frag.children.push(f);
+            frag.inside().children.push(f);
         }
         let used = row_sizes.iter().sum::<f32>() + row_gap * (n_rows.saturating_sub(1)) as f32;
         let end = row_y.last().zip(row_sizes.last()).map_or(0.0, |(y, h)| y + h);

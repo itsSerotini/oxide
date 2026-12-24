@@ -2,23 +2,24 @@
 //!
 //! 1. Rules are bucketed by their subject's id / class / tag (like Servo's SelectorMap),
 //!    with media queries evaluated once up front.
-//! 2. Selector matching runs in parallel across elements (rayon); it only reads the DOM.
-//! 3. A sequential pass in tree order sorts each element's declarations by origin,
-//!    importance, specificity and source order, resolves custom properties and `var()`,
-//!    expands shorthands and computes values against the parent (inheritance).
+//! 2. The tree is styled level by level, the elements of a level in parallel (rayon):
+//!    selectors are matched, and each element's declarations are sorted by origin,
+//!    importance, specificity and source order; custom properties and `var()` are
+//!    resolved, shorthands expanded, and values computed against the parent.
+//! 3. When something changes, [`restyle`] does that only for the elements it can affect.
 
 pub mod resolve;
+pub mod restyle;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
 
 use oxide_html::{Atom, Document, NodeId};
-use rayon::prelude::*;
 use smallvec::SmallVec;
 
 use crate::parser::{Block, ComponentValue as CV, Declaration, Rule, Stylesheet, parse_style_attribute, parse_stylesheet};
-use crate::selector::{ElementState, PseudoElement, Selector};
+use crate::selector::{Ancestors, ElementState, PseudoElement, Selector};
 use crate::tokenizer::Token;
 use crate::values::{
     self, ColorValue, ContentSize, LengthContext, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, keyword, significant,
@@ -105,7 +106,7 @@ impl Display {
 
 macro_rules! keyword_enum {
     ($name:ident { $($variant:ident = $kw:literal),+ $(,)? } default $default:ident) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         pub enum $name { $($variant),+ }
         impl Default for $name { fn default() -> Self { $name::$default } }
         impl $name {
@@ -223,11 +224,31 @@ impl<T: Copy> Sides<T> {
 ///
 /// An element holds what it sets and shares the rest with its parent: sites define
 /// thousands at the root, and any number of elements set a few more.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct CustomProperties {
     /// `None`: back to the initial value, which is none.
     own: HashMap<String, Option<Arc<Vec<CV>>>>,
     inherited: Option<Arc<CustomProperties>>,
+}
+
+/// Compared level by level: chains are long, and mostly shared.
+impl PartialEq for CustomProperties {
+    fn eq(&self, other: &Self) -> bool {
+        let (mut a, mut b) = (self, other);
+        loop {
+            if std::ptr::eq(a, b) {
+                return true;
+            }
+            if a.own != b.own {
+                return false;
+            }
+            (a, b) = match (&a.inherited, &b.inherited) {
+                (Some(x), Some(y)) => (x, y),
+                (None, None) => return true,
+                _ => return false,
+            };
+        }
+    }
 }
 
 /// A chain is as long as the page is deep: dropped one by one, not each inside the other.
@@ -287,24 +308,15 @@ pub fn start_threads() {
     let _ = rayon::ThreadPoolBuilder::new().stack_size(STACK_SIZE / 4).thread_name(|i| format!("oxide-style-{i}")).build_global();
 }
 
-/// What `id` inherits from. `None`: it isn't shown, being too deep.
-fn parent_style(
-    doc: &Document,
-    id: NodeId,
-    styles: &[Option<Arc<ComputedStyle>>],
-    initial: &Arc<ComputedStyle>,
-) -> Option<Arc<ComputedStyle>> {
-    match style_parent(doc, id) {
-        Some(p) => styles[p.index()].clone().filter(|s| s.depth < MAX_DEPTH),
-        None => Some(initial.clone()),
-    }
-}
-
 /// Computed values for one element. Lengths are in CSS px; percentages are kept for layout.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
+    /// It took a value from its parent (`inherit`) that isn't inherited by itself.
+    pub(crate) inherits_more: bool,
     /// How deep the element is in the tree ([`MAX_DEPTH`]).
     pub depth: u16,
+    /// The painter moves or fades it (set by [`crate::animate`], not by the cascade).
+    pub composited: Option<crate::animate::Composited>,
     pub display: Display,
     pub position: Position,
     pub float: Float,
@@ -447,7 +459,9 @@ impl ComputedStyle {
     /// Initial values (CSS "initial" for every property).
     pub fn initial() -> Self {
         ComputedStyle {
+            inherits_more: false,
             depth: 0,
+            composited: None,
             display: Display::Inline,
             position: Position::Static,
             float: Float::None,
@@ -1594,8 +1608,22 @@ const MAX_SUBSTITUTED: usize = 16 << 10;
 /// from element to element or from property to property.
 const MAX_CUSTOM: usize = 4 << 20;
 
-fn substitute(v: &[CV], custom: &CustomProperties) -> Option<Vec<CV>> {
-    Substitution { custom, path: Vec::new(), left: MAX_SUBSTITUTED, depth: 0 }.run(v).ok()
+/// `work`: how many component values there is time for, less those it reads.
+fn substitute(v: &[CV], custom: &CustomProperties, work: &mut usize) -> Option<Vec<CV>> {
+    let left = MAX_SUBSTITUTED.min(*work);
+    let mut sub = Substitution { custom, path: Vec::new(), left, depth: 0 };
+    let out = sub.run(v).ok();
+    *work -= left - sub.left;
+    out
+}
+
+/// How many component values there are in `v`.
+pub(crate) fn weight(v: &[CV]) -> usize {
+    let of = |c: &CV| match c {
+        CV::Function { args: v, .. } | CV::Block { contents: v, .. } => 1 + weight(v),
+        _ => 1,
+    };
+    v.iter().map(of).sum()
 }
 
 struct Substitution<'c> {
@@ -1659,6 +1687,13 @@ impl<'c> Substitution<'c> {
     }
 }
 
+fn take(room: &AtomicUsize, used: usize) {
+    let mut left = room.load(Relaxed);
+    while let Err(now) = room.compare_exchange_weak(left, left.saturating_sub(used), Relaxed, Relaxed) {
+        left = now;
+    }
+}
+
 fn has_var(v: &[CV]) -> bool {
     v.iter().any(|c| match c {
         CV::Function { name, args } => name == "var" || has_var(args),
@@ -1703,12 +1738,6 @@ struct RuleIndex<'a> {
     count: usize,
     /// Which rules this index holds: element rules, or one pseudo-element's.
     pseudo: Option<PseudoElement>,
-    /// Index only selectors that depend on element state.
-    only_state: bool,
-    /// Some indexed state selector has its state pseudo-class outside the subject.
-    beyond_subject: bool,
-    /// Or outside of the subject's ancestors (`:has(:focus)`, `input:focus + label`).
-    beyond_subtree: bool,
 }
 
 impl<'a> RuleIndex<'a> {
@@ -1722,13 +1751,9 @@ impl<'a> RuleIndex<'a> {
                 Rule::Style(sr) => {
                     *order += 1;
                     for sel in &sr.selectors {
-                        if sel.pseudo_element != self.pseudo || (self.only_state && !sel.is_state_dependent()) {
+                        if sel.pseudo_element != self.pseudo {
                             continue;
                         }
-                        if self.only_state && sel.state_beyond_subject() {
-                            self.beyond_subject = true;
-                        }
-                        self.beyond_subtree |= self.only_state && sel.state_beyond_subtree();
                         let ir = IndexedRule { selector: sel, block: &sr.block, origin, order: *order };
                         let subj = sel.subject();
                         let bucket = if let Some(id) = &subj.id {
@@ -1749,20 +1774,17 @@ impl<'a> RuleIndex<'a> {
                         self.add_rules(rules, origin, ctx, order);
                     }
                 }
-                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => {}
+                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => {}
             }
         }
     }
 
-    fn reaches_descendants(&self) -> bool {
-        self.beyond_subject
-    }
-
-    fn candidates(&self, doc: &Document, state: &ElementState, el: NodeId, out: &mut SmallVec<[IndexedRule<'a>; 32]>) {
+    /// The rules that match `el`; `around`: what its ancestors are.
+    fn candidates(&self, doc: &Document, state: &ElementState, el: NodeId, around: &Ancestors, out: &mut SmallVec<[IndexedRule<'a>; 32]>) {
         let Some(e) = doc.element(el) else { return };
         let mut push = |list: &Vec<IndexedRule<'a>>| {
             for r in list {
-                if r.selector.matches_originating(doc, state, el) {
+                if r.selector.could_match(around) && r.selector.matches_originating(doc, state, el) {
                     out.push(*r);
                 }
             }
@@ -1896,8 +1918,12 @@ pub struct Styles {
     pub state: ElementState,
     pub rules_indexed: usize,
     pub selectors_matched: usize,
-    pub match_time: Duration,
-    pub cascade_time: Duration,
+    /// What they were computed from, for [`restyle`](restyle::Restyler::restyle).
+    media: crate::media::MediaContext,
+    sheets: Arc<Vec<Stylesheet>>,
+    shadow: Arc<ShadowSheets>,
+    /// What is left of [`MAX_CUSTOM`].
+    room: usize,
 }
 
 impl Styles {
@@ -1923,8 +1949,109 @@ impl Styles {
         self.backdrop.get(&id)
     }
 
+    /// The same styles for another viewport: one that no rule or unit tells apart.
+    pub fn same_for(&self, media: crate::media::MediaContext) -> Self {
+        Self { media, ..self.clone() }
+    }
+
+    /// What the styles come from: the same as long as this is.
+    pub(crate) fn origin(&self) -> StylesOrigin {
+        StylesOrigin(self.sheets.clone(), self.shadow.clone(), self.media)
+    }
+
+    /// The `@keyframes` that apply. Of two with one name, the later counts.
+    pub(crate) fn keyframes(&self) -> HashMap<String, Arc<[crate::parser::Keyframe]>> {
+        fn walk(rules: &[Rule], media: &crate::media::MediaContext, out: &mut HashMap<String, Arc<[crate::parser::Keyframe]>>) {
+            for r in rules {
+                match r {
+                    Rule::Keyframes(name, frames) => {
+                        out.insert(name.clone(), frames.clone());
+                    }
+                    Rule::Media { media: m, rules } if m.matches(media) => walk(rules, media, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        // (Shadow trees' are for all: names that clash there are rare.)
+        for s in self.shadow.iter().flat_map(|(_, l)| l.iter().map(|s| &**s)).chain(self.sheets.iter()) {
+            if s.applies(&self.media) {
+                walk(&s.rules, &self.media, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The pseudo-elements there are.
+    pub(crate) fn generated(&self) -> impl Iterator<Item = crate::animate::Target> + '_ {
+        use crate::animate::{Part, Target};
+        let before = self.before.keys().map(|n| Target { node: *n, part: Part::Before });
+        before.chain(self.after.keys().map(|n| Target { node: *n, part: Part::After }))
+    }
+
+    /// Has the painter move or fade the box of `n`.
+    pub fn composite(&mut self, n: NodeId, how: Option<crate::animate::Composited>) {
+        if let Some(Some(s)) = self.styles.get_mut(n.index()) {
+            Arc::make_mut(s).composited = how;
+        }
+    }
+
+    pub(crate) fn put(&mut self, t: crate::animate::Target, style: Arc<ComputedStyle>) {
+        use crate::animate::Part;
+        match t.part {
+            Part::Element => {
+                if let Some(s) = self.styles.get_mut(t.node.index()) {
+                    *s = Some(style);
+                }
+            }
+            Part::Before => drop(self.before.insert(t.node, style)),
+            Part::After => drop(self.after.insert(t.node, style)),
+        }
+    }
+
+    /// `base`, the style of `t`, with what a keyframe declares; and which of the
+    /// properties that animate it sets.
+    pub(crate) fn with_declarations(
+        &self,
+        doc: &Document,
+        t: crate::animate::Target,
+        base: &ComputedStyle,
+        decls: &[Declaration],
+        work: &mut usize,
+    ) -> (ComputedStyle, Vec<crate::animate::Prop>) {
+        use crate::animate::{Part, Prop};
+        let parent = if t.part == Part::Element { style_parent(doc, t.node).and_then(|p| self.get(p)) } else { self.get(t.node) };
+        let initial = ComputedStyle::initial();
+        let units = LengthContext {
+            font_size: 0.0,
+            root_font_size: doc.document_element().and_then(|r| self.get(r)).map_or(16.0, |s| s.font_size),
+            viewport_width: self.media.width,
+            viewport_height: self.media.height,
+        };
+        let mut s = base.clone();
+        let mut props: Vec<Prop> = Vec::new();
+        declare(&mut s, decls.iter().filter(|d| !d.important), parent.unwrap_or(&initial), units, Some(work), |name| {
+            if let Some(p) = Prop::from_name(name)
+                && !props.contains(&p)
+            {
+                props.push(p);
+            }
+        });
+        (s, props)
+    }
+
     pub fn element_count(&self) -> usize {
         self.styles.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+/// The sheets and the screen styles were computed for.
+#[derive(Clone)]
+pub(crate) struct StylesOrigin(Arc<Vec<Stylesheet>>, Arc<ShadowSheets>, crate::media::MediaContext);
+
+impl PartialEq for StylesOrigin {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &o.0) && Arc::ptr_eq(&self.1, &o.1) && self.2 == o.2
     }
 }
 
@@ -1937,14 +2064,8 @@ struct Matched<'a> {
 
 /// Computes styles for every element. `author` sheets are in cascade order (imports
 /// already spliced in before the sheet that imports them).
-fn build_index<'a>(
-    doc: &Document,
-    author: &[&'a Stylesheet],
-    ctx: &StyleContext,
-    pseudo: Option<PseudoElement>,
-    only_state: bool,
-) -> RuleIndex<'a> {
-    let mut index = RuleIndex { pseudo, only_state, ..Default::default() };
+fn build_index<'a>(doc: &Document, author: &[&'a Stylesheet], ctx: &StyleContext, pseudo: Option<PseudoElement>) -> RuleIndex<'a> {
+    let mut index = RuleIndex { pseudo, ..Default::default() };
     let mut order = 0;
     index.add_sheet(ua_sheet(), Origin::UserAgent, ctx, &mut order);
     if !doc.has_doctype {
@@ -1959,9 +2080,12 @@ fn build_index<'a>(
     index
 }
 
+/// The sheets of each shadow tree, by its root.
+type ShadowSheets = Vec<(NodeId, Vec<Arc<Stylesheet>>)>;
+
 /// The stylesheets of each shadow tree: its `<style>` elements and the sheets it adopted,
 /// parsed (and cached, as every instance of a component usually carries the same styles).
-fn shadow_sheets(doc: &Document) -> Vec<(NodeId, Vec<Arc<Stylesheet>>)> {
+fn shadow_sheets(doc: &Document) -> ShadowSheets {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, Arc<Stylesheet>>>> = OnceLock::new();
     fn parsed(cache: &Mutex<HashMap<String, Arc<Stylesheet>>>, text: &str) -> Arc<Stylesheet> {
@@ -2008,7 +2132,7 @@ const PSEUDOS: [Option<PseudoElement>; 3] = [None, Some(PseudoElement::Before), 
 
 impl<'a> Scopes<'a> {
     fn new(doc: &Document, author: &[&'a Stylesheet], ctx: &StyleContext, sheets: &'a [(NodeId, Vec<Arc<Stylesheet>>)]) -> Self {
-        let doc_index = PSEUDOS.map(|p| build_index(doc, author, ctx, p, false));
+        let doc_index = PSEUDOS.map(|p| build_index(doc, author, ctx, p));
         let mut shared = Vec::new();
         let mut by_set: HashMap<Vec<usize>, usize> = HashMap::new();
         let mut shadows = HashMap::new();
@@ -2016,7 +2140,7 @@ impl<'a> Scopes<'a> {
             let key: Vec<usize> = list.iter().map(|s| Arc::as_ptr(s) as usize).collect();
             let i = *by_set.entry(key).or_insert_with(|| {
                 let refs: Vec<&'a Stylesheet> = list.iter().map(|s| &**s).collect();
-                shared.push(PSEUDOS.map(|p| build_index(doc, &refs, ctx, p, false)));
+                shared.push(PSEUDOS.map(|p| build_index(doc, &refs, ctx, p)));
                 shared.len() - 1
             });
             shadows.insert(*root, i);
@@ -2031,19 +2155,26 @@ impl<'a> Scopes<'a> {
     /// The rules matching `el` for `which` (0: the element, 1: `::before`, 2: `::after`):
     /// its own tree's, plus `:host` rules of its shadow tree if it's a host and
     /// `::slotted` rules of its parent's shadow tree if it's slotted.
-    fn candidates(&self, doc: &Document, state: &ElementState, el: NodeId, which: usize, out: &mut SmallVec<[IndexedRule<'a>; 32]>) {
+    fn candidates(
+        &self,
+        doc: &Document,
+        state: &ElementState,
+        (el, around): (NodeId, &Ancestors),
+        which: usize,
+        out: &mut SmallVec<[IndexedRule<'a>; 32]>,
+    ) {
         if self.shadows.is_empty() {
-            self.doc[which].candidates(doc, state, el, out);
+            self.doc[which].candidates(doc, state, el, around, out);
             return;
         }
         match self.scope_of(doc.tree_root(el)) {
-            Some(s) => s[which].candidates(doc, state, el, out),
-            None => self.doc[which].candidates(doc, state, el, out),
+            Some(s) => s[which].candidates(doc, state, el, around, out),
+            None => self.doc[which].candidates(doc, state, el, around, out),
         }
         let mut cross = |root: NodeId, keep: &dyn Fn(&Selector) -> bool| {
             if let Some(s) = self.scope_of(root) {
                 let mut extra = SmallVec::new();
-                s[which].candidates(doc, state, el, &mut extra);
+                s[which].candidates(doc, state, el, around, &mut extra);
                 out.extend(extra.into_iter().filter(|r| r.origin == Origin::Author && keep(r.selector)).map(|mut r| {
                     r.origin = Origin::Shadow;
                     r
@@ -2059,133 +2190,79 @@ impl<'a> Scopes<'a> {
     }
 }
 
-/// Elements in cascade order: the flat tree's pre-order when there are shadow roots
-/// (so inheritance follows what's rendered), the document's otherwise.
-fn cascade_order(doc: &Document, top: NodeId, include_top: bool) -> Vec<NodeId> {
-    let mut out: Vec<NodeId> = if include_top { vec![top] } else { Vec::new() };
-    if doc.has_shadow_roots() {
-        out.extend(doc.flat_descendants(top));
-    } else {
-        out.extend(doc.descendants(top));
-    }
-    out
-}
-
 /// The element a node inherits from (its flat-tree parent).
-fn style_parent(doc: &Document, id: NodeId) -> Option<NodeId> {
+pub(crate) fn style_parent(doc: &Document, id: NodeId) -> Option<NodeId> {
     if doc.has_shadow_roots() { doc.flat_parent(id).filter(|&p| doc.element(p).is_some()) } else { doc.parent_element(id) }
 }
 
-/// Updates `styles` for a change of element state (`ctx.state` vs `styles.state`):
-/// only elements whose state-dependent rules match differently are restyled, together
-/// with their subtrees (for inheritance). Returns how many elements were restyled.
-pub fn restyle_for_state(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext, styles: &mut Styles) -> usize {
-    let old = styles.state;
-    let new = ctx.state;
-    if old == new {
-        return 0;
-    }
-    // Shadow trees: state can reach across scopes (hosts match `:hover` from inside);
-    // restyle everything rather than track it.
+/// The elements that inherit from `id`: its children in the flat tree when there are
+/// shadow roots (so inheritance follows what's rendered), the document's otherwise.
+pub(crate) fn style_children(doc: &Document, id: NodeId, mut each: impl FnMut(NodeId)) {
     if doc.has_shadow_roots() {
-        *styles = compute_styles(doc, author, ctx);
-        return doc.len();
+        doc.flat_children(id).into_iter().filter(|&c| doc.element(c).is_some()).for_each(each);
+    } else {
+        doc.children(id).filter(|&c| doc.element(c).is_some()).for_each(&mut each);
     }
-    styles.state = new;
-    let changed = old.changed_elements(&new, doc);
-    if changed.is_empty() {
-        return 0;
-    }
-    // Which elements' state-dependent matches differ between the two states?
-    let state_indexes = [None, Some(PseudoElement::Before), Some(PseudoElement::After)].map(|p| build_index(doc, author, ctx, p, true));
-    if state_indexes.iter().all(|i| i.count == 0) {
-        return 0;
-    }
-    let reaches_descendants = state_indexes.iter().any(|i| i.reaches_descendants());
-    let differs = |el: NodeId| {
-        state_indexes.iter().any(|index| {
-            let (mut a, mut b) = (SmallVec::new(), SmallVec::new());
-            index.candidates(doc, &old, el, &mut a);
-            index.candidates(doc, &new, el, &mut b);
-            let key = |v: &SmallVec<[IndexedRule; 32]>| {
-                v.iter().map(|r| (r.order, r.selector as *const Selector as usize)).collect::<SmallVec<[_; 8]>>()
-            };
-            key(&a) != key(&b)
-        })
-    };
-    let mut roots: Vec<NodeId> = Vec::new();
-    if state_indexes.iter().any(|i| i.beyond_subtree) {
-        roots = doc.descendants(Document::ROOT).filter(|&n| doc.element(n).is_some() && differs(n)).collect();
-        return restyle_subtrees(doc, author, ctx, styles, &roots);
-    }
-    for &c in &changed {
-        if reaches_descendants {
-            // `.menu:hover .item`: descendants can change without the element changing.
-            for n in std::iter::once(c).chain(doc.descendants(c)) {
-                if doc.element(n).is_some() && differs(n) {
-                    roots.push(n);
-                }
-            }
-        } else if differs(c) {
-            roots.push(c);
-        }
-    }
-    restyle_subtrees(doc, author, ctx, styles, &roots)
 }
 
-/// Recomputes the styles of `roots` and everything below them (ancestors' styles are
-/// taken as they are). Returns the number of elements restyled.
-pub fn restyle_subtrees(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext, styles: &mut Styles, roots: &[NodeId]) -> usize {
-    if roots.is_empty() {
-        return 0;
-    }
-    // Drop roots inside other roots; they're restyled with their ancestor.
-    let all: std::collections::HashSet<NodeId> = roots.iter().copied().collect();
-    let mut tops: Vec<NodeId> = all.iter().copied().filter(|&r| !doc.ancestors(r).any(|a| all.contains(&a))).collect();
-    tops.sort();
-    let sheets = shadow_sheets(doc);
-    let scopes = Scopes::new(doc, author, ctx, &sheets);
-    if styles.styles.len() < doc.len() {
-        styles.styles.resize(doc.len(), None);
-    }
-    let initial = Arc::new(ComputedStyle::initial());
-    let mut root_font_size = doc.document_element().and_then(|r| styles.get(r)).map_or(16.0, |s| s.font_size);
-    let mut count = 0;
-    let mut room = MAX_CUSTOM;
-    for top in tops {
-        for id in cascade_order(doc, top, true) {
-            let Some(e) = doc.element(id) else { continue };
-            let Some(parent_style) = parent_style(doc, id, &styles.styles, &initial) else { continue };
-            // Children of `display: none` subtrees still get styles; layout skips them.
-            let mut rules = SmallVec::new();
-            scopes.candidates(doc, &ctx.state, id, 0, &mut rules);
-            let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
-            let m = Matched { rules: rules.to_vec(), inline, hints: presentational_hints(doc, id) };
-            let is_root = doc.node(id).parent == Some(Document::ROOT);
-            let style = cascade_one(&m, &parent_style, is_root, root_font_size, ctx, &mut room);
-            if is_root {
-                root_font_size = style.font_size;
-            }
-            for (which, is_before) in [(1, true), (2, false)] {
-                let mut prules = SmallVec::new();
-                scopes.candidates(doc, &ctx.state, id, which, &mut prules);
-                let map = if is_before { &mut styles.before } else { &mut styles.after };
-                map.remove(&id);
-                if prules.is_empty() {
-                    continue;
-                }
-                let pm = Matched { rules: prules.to_vec(), inline: Vec::new(), hints: Vec::new() };
-                let ps = cascade_one(&pm, &style, false, root_font_size, ctx, &mut room);
-                if ps.content.is_some() && ps.display != Display::None {
-                    map.insert(id, Arc::new(ps));
-                }
-            }
-            styles.styles[id.index()] = Some(Arc::new(style));
-            count += 1;
+/// The rules for one element and its pseudo-elements.
+struct MatchedElement<'a> {
+    own: Matched<'a>,
+    before: Vec<IndexedRule<'a>>,
+    after: Vec<IndexedRule<'a>>,
+}
+
+/// Selector matching: reads only the document and the index.
+fn match_element<'a>(
+    doc: &Document,
+    scopes: &Scopes<'a>,
+    state: &ElementState,
+    (id, around): (NodeId, &Ancestors),
+    found: &mut SmallVec<[IndexedRule<'a>; 32]>,
+) -> Option<MatchedElement<'a>> {
+    let e = doc.element(id)?;
+    let mut matching = |which| {
+        found.clear();
+        scopes.candidates(doc, state, (id, around), which, found);
+        found.to_vec()
+    };
+    let (rules, before, after) = (matching(0), matching(1), matching(2));
+    let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
+    let hints = presentational_hints(doc, id);
+    Some(MatchedElement { own: Matched { rules, inline, hints }, before, after })
+}
+
+/// An element's style and those of its generated content, if it has any.
+struct ElementStyles {
+    own: ComputedStyle,
+    before: Option<ComputedStyle>,
+    after: Option<ComputedStyle>,
+    /// How many rules it took.
+    rules: usize,
+}
+
+fn cascade_element(
+    m: MatchedElement<'_>,
+    parent: &ComputedStyle,
+    is_root: bool,
+    root_font_size: f32,
+    ctx: &StyleContext,
+    room: &AtomicUsize,
+) -> ElementStyles {
+    let rules = m.own.rules.len() + m.before.len() + m.after.len();
+    let own = cascade_one(&m.own, parent, is_root, root_font_size, ctx, room);
+    let root_font_size = if is_root { own.font_size } else { root_font_size };
+    // Generated content: the element is the pseudo-element's parent.
+    let pseudo = |rules: Vec<IndexedRule<'_>>| {
+        if rules.is_empty() {
+            return None;
         }
-    }
-    style_top_layer(doc, author, ctx, &sheets, styles);
-    count
+        let m = Matched { rules, inline: Vec::new(), hints: Vec::new() };
+        let s = cascade_one(&m, &own, false, root_font_size, ctx, room);
+        (s.content.is_some() && s.display != Display::None).then_some(s)
+    };
+    let (before, after) = (pseudo(m.before), pseudo(m.after));
+    ElementStyles { own, before, after, rules }
 }
 
 /// Puts the modal dialogs in front, in order, and styles their backdrops.
@@ -2197,7 +2274,7 @@ fn style_top_layer(
     styles: &mut Styles,
 ) {
     styles.backdrop.clear();
-    let mut room = MAX_CUSTOM;
+    let room = AtomicUsize::new(MAX_CUSTOM);
     let root_font_size = doc.document_element().and_then(|r| styles.get(r)).map_or(16.0, |s| s.font_size);
     for (i, id) in ctx.state.modals.iter().enumerate().filter_map(|(i, m)| Some((i, (*m)?))) {
         let Some(Some(style)) = styles.styles.get_mut(id.index()) else { continue };
@@ -2208,11 +2285,11 @@ fn style_top_layer(
         s.display = s.display.blockify();
         let tree = doc.tree_root(id);
         let own: Option<Vec<&Stylesheet>> = shadow.iter().find(|(r, _)| *r == tree).map(|(_, l)| l.iter().map(|s| &**s).collect());
-        let index = build_index(doc, own.as_deref().unwrap_or(author), ctx, Some(PseudoElement::Backdrop), false);
+        let index = build_index(doc, own.as_deref().unwrap_or(author), ctx, Some(PseudoElement::Backdrop));
         let mut rules = SmallVec::new();
-        index.candidates(doc, &ctx.state, id, &mut rules);
+        index.candidates(doc, &ctx.state, id, &Ancestors::UNKNOWN, &mut rules);
         let m = Matched { rules: rules.to_vec(), inline: Vec::new(), hints: Vec::new() };
-        let mut b = cascade_one(&m, style, false, root_font_size, ctx, &mut room);
+        let mut b = cascade_one(&m, style, false, root_font_size, ctx, &room);
         if b.display != Display::None {
             b.top_layer = i as u8 + 1;
             b.backdrop_of = Some(id);
@@ -2222,84 +2299,7 @@ fn style_top_layer(
 }
 
 pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext) -> Styles {
-    let t0 = Instant::now();
-    let sheets = shadow_sheets(doc);
-    let scopes = Scopes::new(doc, author, ctx, &sheets);
-    let index_time = t0.elapsed();
-    let mut styles = cascade(doc, &scopes, ctx);
-    style_top_layer(doc, author, ctx, &sheets, &mut styles);
-    styles.match_time += index_time;
-    styles
-}
-
-/// The full cascade over indexed rules.
-fn cascade(doc: &Document, scopes: &Scopes<'_>, ctx: &StyleContext) -> Styles {
-    let t0 = Instant::now();
-    // Parallel selector matching: read-only over the DOM and the index.
-    // Only the nodes in the tree (scripts leave many detached), in tree order, not id
-    // order: scripts can move nodes under parents created later. Most have few rules and
-    // no pseudo-elements, and what's kept for each is no larger than that.
-    let order = cascade_order(doc, Document::ROOT, false);
-    type WithPseudos<'a> = (Matched<'a>, Vec<IndexedRule<'a>>, Vec<IndexedRule<'a>>);
-    let matched: Vec<Option<WithPseudos>> = order
-        .par_iter()
-        .map_init(SmallVec::new, |found, &id| {
-            let e = doc.element(id)?;
-            let mut matching = |which| {
-                found.clear();
-                scopes.candidates(doc, &ctx.state, id, which, found);
-                found.to_vec()
-            };
-            let (rules, before, after) = (matching(0), matching(1), matching(2));
-            let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
-            let hints = presentational_hints(doc, id);
-            Some((Matched { rules, inline, hints }, before, after))
-        })
-        .collect();
-    let match_time = t0.elapsed();
-    let selectors_matched = matched.iter().flatten().map(|(m, b, a)| m.rules.len() + b.len() + a.len()).sum();
-
-    // Sequential cascade in tree order (parents have lower ids than children).
-    let t1 = Instant::now();
-    let initial = Arc::new(ComputedStyle::initial());
-    let mut styles: Vec<Option<Arc<ComputedStyle>>> = vec![None; doc.len()];
-    let mut root_font_size = 16.0;
-    let mut room = MAX_CUSTOM;
-    let mut before = HashMap::new();
-    let mut after = HashMap::new();
-    for (id, matched) in order.into_iter().zip(matched) {
-        let i = id.index();
-        let Some((m, before_rules, after_rules)) = matched else { continue };
-        let Some(parent_style) = parent_style(doc, id, &styles, &initial) else { continue };
-        let is_root = doc.node(id).parent == Some(Document::ROOT);
-        let style = cascade_one(&m, &parent_style, is_root, root_font_size, ctx, &mut room);
-        if is_root {
-            root_font_size = style.font_size;
-        }
-        // Generated content: the element is the pseudo-element's parent.
-        for (rules, map) in [(before_rules, &mut before), (after_rules, &mut after)] {
-            if rules.is_empty() {
-                continue;
-            }
-            let pm = Matched { rules, inline: Vec::new(), hints: Vec::new() };
-            let ps = cascade_one(&pm, &style, false, root_font_size, ctx, &mut room);
-            if ps.content.is_some() && ps.display != Display::None {
-                map.insert(id, Arc::new(ps));
-            }
-        }
-        styles[i] = Some(Arc::new(style));
-    }
-    Styles {
-        styles,
-        before,
-        after,
-        backdrop: HashMap::new(),
-        state: ctx.state,
-        rules_indexed: scopes.doc[0].count,
-        selectors_matched,
-        match_time,
-        cascade_time: t1.elapsed(),
-    }
+    resolve::Resolver::new(doc, author.iter().map(|s| (*s).clone()).collect(), ctx.media).styles(doc, ctx.state)
 }
 
 /// (cascade level, specificity, source order, index in block, declaration)
@@ -2311,7 +2311,7 @@ fn cascade_one(
     is_root: bool,
     root_font_size: f32,
     ctx: &StyleContext,
-    room: &mut usize,
+    room: &AtomicUsize,
 ) -> ComputedStyle {
     // (level, specificity, order, index) → declaration
     let mut decls: SmallVec<[Ranked; 64]> = SmallVec::new();
@@ -2362,10 +2362,11 @@ fn cascade_one(
             .iter()
             .filter_map(|(k, v)| {
                 let v = v.as_ref().filter(|v| has_var(v))?;
-                let limit = MAX_SUBSTITUTED.min(*room);
+                let limit = MAX_SUBSTITUTED.min(room.load(Relaxed));
                 let mut sub = Substitution { custom: &map, path: vec![k], left: limit, depth: 0 };
                 let value = sub.run(v).ok().map(Arc::new);
-                *room -= limit - sub.left;
+                let used = limit - sub.left;
+                take(room, used);
                 Some((k.clone(), value))
             })
             .collect();
@@ -2375,63 +2376,13 @@ fn cascade_one(
         s.custom = Arc::new(map);
     }
 
-    let initial = ComputedStyle::initial();
-    let base_ctx = |font_size: f32| LengthContext {
-        font_size,
+    let units = LengthContext {
+        font_size: 0.0,
         root_font_size: if is_root { 16.0 } else { root_font_size },
         viewport_width: ctx.media.width,
         viewport_height: ctx.media.height,
     };
-
-    // Two passes: font properties first, so em units elsewhere see the final font-size.
-    for pass in 0..2 {
-        for (_, _, _, _, d) in &decls {
-            if d.name.starts_with("--") {
-                continue;
-            }
-            let font_prop = matches!(d.name.as_str(), "font-size" | "font");
-            if (pass == 0) != font_prop {
-                continue;
-            }
-            let value: std::borrow::Cow<[CV]> = if has_var(&d.value) {
-                match substitute(&d.value, &s.custom) {
-                    Some(v) => std::borrow::Cow::Owned(v),
-                    None => std::borrow::Cow::Owned(vec![CV::Token(Token::Ident("unset".into()))]),
-                }
-            } else {
-                std::borrow::Cow::Borrowed(&d.value)
-            };
-            let lctx = base_ctx(s.font_size);
-            let wide = keyword(&value).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
-            let dname = unprefix(&d.name);
-            let longhands = expand(dname, &value, wide.as_deref());
-            let items: Vec<(String, Vec<CV>)> = match longhands {
-                Some(list) => list,
-                None => vec![(dname.to_string(), value.into_owned())],
-            };
-            for (name, v) in items {
-                if pass == 1 && name == "font-size" {
-                    continue; // already applied in pass 0 via the `font` shorthand
-                }
-                match keyword(&v).as_deref() {
-                    Some("inherit") => {
-                        copy_longhand(&name, &mut s, parent);
-                    }
-                    Some("initial") => {
-                        copy_longhand(&name, &mut s, &initial);
-                    }
-                    Some("unset" | "revert" | "revert-layer") => {
-                        let src = if is_inherited(&name) { parent } else { &initial };
-                        copy_longhand(&name, &mut s, src);
-                    }
-                    _ => {
-                        let lctx = if name == "font-size" { lctx } else { base_ctx(s.font_size) };
-                        apply(&name, &v, &mut s, parent, &lctx);
-                    }
-                }
-            }
-        }
-    }
+    declare(&mut s, decls.iter().map(|d| d.4), parent, units, None, |_| {});
 
     // Computed-value fixups.
     s.legacy_box &= matches!(s.display, Display::Flex | Display::InlineFlex);
@@ -2466,6 +2417,81 @@ fn cascade_one(
         }
     }
     s
+}
+
+/// Applies declarations, in order. `units`: what relative units mean, except the font
+/// size; `work`: how many component values there is time to read; `set_name` hears of each
+/// longhand that is set.
+fn declare<'a>(
+    s: &mut ComputedStyle,
+    decls: impl Iterator<Item = &'a Declaration> + Clone,
+    parent: &ComputedStyle,
+    units: LengthContext,
+    mut work: Option<&mut usize>,
+    mut set_name: impl FnMut(&str),
+) {
+    let initial = ComputedStyle::initial();
+    // Two passes: font properties first, so em units elsewhere see the final font-size.
+    for pass in 0..2 {
+        for d in decls.clone() {
+            if d.name.starts_with("--") {
+                continue;
+            }
+            let font_prop = matches!(d.name.as_str(), "font-size" | "font");
+            if (pass == 0) != font_prop {
+                continue;
+            }
+            if let Some(w) = &mut work {
+                **w = w.saturating_sub(1 + weight(&d.value));
+                if **w == 0 {
+                    return;
+                }
+            }
+            let value: std::borrow::Cow<[CV]> = if has_var(&d.value) {
+                match substitute(&d.value, &s.custom, work.as_deref_mut().unwrap_or(&mut MAX_SUBSTITUTED.clone())) {
+                    Some(v) => std::borrow::Cow::Owned(v),
+                    None => std::borrow::Cow::Owned(vec![CV::Token(Token::Ident("unset".into()))]),
+                }
+            } else {
+                std::borrow::Cow::Borrowed(&d.value)
+            };
+            let lctx = LengthContext { font_size: s.font_size, ..units };
+            let wide = keyword(&value).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
+            let dname = unprefix(&d.name);
+            let mut set = |name: &str, v: &[CV]| {
+                set_name(name);
+                if pass == 1 && name == "font-size" {
+                    return; // already applied in pass 0 via the `font` shorthand
+                }
+                match keyword(v).as_deref() {
+                    Some("inherit") => {
+                        copy_longhand(name, s, parent);
+                        s.inherits_more |= !is_inherited(name);
+                    }
+                    Some("initial") => {
+                        copy_longhand(name, s, &initial);
+                    }
+                    Some("unset" | "revert" | "revert-layer") => {
+                        let src = if is_inherited(name) { parent } else { &initial };
+                        copy_longhand(name, s, src);
+                    }
+                    _ => {
+                        let lctx = if name == "font-size" { lctx } else { LengthContext { font_size: s.font_size, ..units } };
+                        apply(name, v, s, parent, &lctx);
+                    }
+                }
+            };
+            match expand(dname, &value, wide.as_deref()) {
+                Some(list) => {
+                    if let Some(w) = &mut work {
+                        **w = w.saturating_sub(list.len());
+                    }
+                    list.iter().for_each(|(name, v)| set(name, v));
+                }
+                None => set(dname, &value),
+            }
+        }
+    }
 }
 
 /// HTML's "presentational hints": legacy attributes mapped to CSS (HTML §15.3).
@@ -3052,49 +3078,6 @@ mod tests {
         assert!(span < outer);
         let st = compute_styles(&doc, &[], &StyleContext::default());
         assert_eq!(st.get(span).unwrap().color, Rgba::rgb(0xff0000));
-    }
-
-    #[test]
-    fn state_restyle_matches_a_full_cascade() {
-        let doc = oxide_html::parse(
-            "<!doctype html><ul class=menu><li id=a><a id=l href=#>x<b id=b>y</b></a></li><li id=c><input id=i><b>n</b></li></ul><p id=p>z</p>",
-        );
-        let sheet = parse_stylesheet(
-            "a:hover { color: rgb(255, 0, 0) } li:hover > a { text-decoration: underline }
-             .menu:hover #p, .menu:hover li { background-color: rgb(0, 0, 255) }
-             input:focus + b, #a:has(:active) { text-decoration: underline } ul:has(b:hover) { color: rgb(3, 3, 3) } input:focus ~ b { color: rgb(4, 4, 4) }
-             input:focus { border-color: rgb(0, 255, 0) } li:focus-within { color: rgb(1, 2, 3) }
-             a:active::after { content: '!' }",
-        );
-        let id = |s: &str| doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(s))).unwrap();
-        let base = StyleContext::default();
-        let mut styles = compute_styles(&doc, &[&sheet], &base);
-        let states = [
-            ElementState { hover: Some(id("b")), ..Default::default() },
-            ElementState { hover: Some(id("b")), active: Some(id("l")), ..Default::default() },
-            ElementState { hover: Some(id("i")), focus: Some(id("i")), ..Default::default() },
-            ElementState::NONE,
-        ];
-        for state in states {
-            let ctx = StyleContext { state, ..base };
-            restyle_for_state(&doc, &[&sheet], &ctx, &mut styles);
-            let full = compute_styles(&doc, &[&sheet], &ctx);
-            for n in doc.descendants(Document::ROOT).filter(|&n| doc.element(n).is_some()) {
-                let (a, b) = (styles.get(n).unwrap(), full.get(n).unwrap());
-                assert_eq!(
-                    (a.color, a.background(), a.text_decoration_line),
-                    (b.color, b.background(), b.text_decoration_line),
-                    "{state:?} {n:?}"
-                );
-                assert_eq!(styles.after(n).is_some(), full.after(n).is_some(), "{state:?} ::after {n:?}");
-            }
-        }
-        // The hovered link (inside the hovered <li>) is red and underlined.
-        let ctx = StyleContext { state: states[0], ..base };
-        let full = compute_styles(&doc, &[&sheet], &ctx);
-        assert_eq!(full.get(id("l")).unwrap().color, Rgba::rgb(0xff0000));
-        assert_eq!(full.get(id("c")).unwrap().background(), Rgba::rgb(0x0000ff));
-        assert_eq!(full.get(id("p")).unwrap().background(), Rgba::TRANSPARENT);
     }
 
     #[test]

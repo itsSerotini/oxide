@@ -1,11 +1,13 @@
 //! Value parsing straight to computed values: lengths (with `calc()`, `min()`, `max()`,
 //! `clamp()`), colours, numbers.
 
+use serde::{Deserialize, Serialize};
+
 use crate::parser::ComponentValue as CV;
 use crate::tokenizer::Token;
 
 /// 8-bit sRGB with alpha.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub struct Rgba {
     pub r: u8,
     pub g: u8,
@@ -32,7 +34,7 @@ impl Rgba {
 }
 
 /// A computed `<length-percentage>`: `px + percent% of the reference`, resolved in layout.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct LengthPercentage {
     pub px: f32,
     pub percent: f32,
@@ -81,7 +83,7 @@ impl std::fmt::Display for LengthPercentage {
 }
 
 /// `min-content`, `max-content` and `fit-content`: a size found from what is in the box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContentSize {
     Min,
     Max,
@@ -89,7 +91,7 @@ pub enum ContentSize {
 }
 
 /// `auto | <length-percentage>`, and for `width` and `height` the content sizes.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub enum LengthPercentageAuto {
     #[default]
     Auto,
@@ -373,7 +375,7 @@ pub fn length_px(c: &CV, ctx: &LengthContext) -> Option<f32> {
 // Colours
 
 /// A parsed colour, before `currentcolor` is resolved.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum ColorValue {
     Rgba(Rgba),
     CurrentColor,

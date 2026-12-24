@@ -136,6 +136,8 @@ pub struct Ui<'a> {
     pub state: &'a mut UiState,
     pub now: Instant,
     pub cursor: CursorKind,
+    /// Screen pixels per px.
+    pub scale: f32,
     layer: usize,
     /// In a page: the text on this layer. A layer's text is above its boxes, so a box
     /// that covers some goes on the next one.
@@ -148,6 +150,11 @@ pub struct Ui<'a> {
     drag_regions: Vec<Rect>,
     /// Set by widgets that need another frame (e.g. hover resolved late).
     pub wants_redraw: bool,
+    /// The time pages' animations are at ([`oxide_css::animate::clock`]).
+    pub clock: f64,
+    /// Whether they move, and when they next do.
+    animates: bool,
+    wake: Option<f64>,
 }
 
 impl<'a> Ui<'a> {
@@ -169,6 +176,7 @@ impl<'a> Ui<'a> {
             state,
             now,
             cursor: CursorKind::Default,
+            scale: 1.0,
             layer: 0,
             under: None,
             covered: false,
@@ -181,6 +189,9 @@ impl<'a> Ui<'a> {
             },
             drag_regions: Vec::new(),
             wants_redraw: false,
+            clock: oxide_css::animate::clock(),
+            animates: false,
+            wake: None,
         }
     }
 
@@ -201,9 +212,21 @@ impl<'a> Ui<'a> {
         let over_drag = self.input.mouse.is_some_and(|m| self.drag_regions.iter().any(|r| r.contains(m)));
         UiOutcome {
             redraw: hot_changed || animating || self.wants_redraw,
+            animates: self.animates,
+            wake: self.wake.map(|at| self.now + std::time::Duration::from_secs_f64((at - self.clock).clamp(0.0, 1e6))),
             animating,
             cursor: self.cursor,
             in_drag_region: over_drag && self.state.hot.is_none(),
+        }
+    }
+
+    /// Something in a page looks different at `at`, on the page's clock (`None`: never):
+    /// a frame is painted then.
+    pub fn animate_at(&mut self, at: Option<f64>) {
+        match at {
+            Some(at) if at <= self.clock => self.animates = true,
+            Some(at) => self.wake = Some(self.wake.map_or(at, |w| w.min(at))),
+            None => {}
         }
     }
 
@@ -291,6 +314,14 @@ impl<'a> Ui<'a> {
         let hover_t = self.animate(id ^ HOVER, if hovered || focused { 1.0 } else { 0.0 }, fast);
         let press_t = self.animate(id ^ PRESS, if held && hovered { 1.0 } else { 0.0 }, fast);
         Response { hovered, pressed: held && hovered, press_started, clicked, focused, hover_t, press_t }
+    }
+
+    /// The content of `area` is scrolled `at` far: most of the last picture of it can stay.
+    pub fn scroller(&mut self, id: Id, area: Rect, at: (f32, f32)) {
+        let area = area.intersect(&self.clip);
+        if area.w > 0.0 && area.h > 0.0 {
+            self.scene.scrollers.push(oxide_gfx::Scroller { id, area, at });
+        }
     }
 
     /// Swallows pointer input over `rect` without drawing (blocks what is underneath).
@@ -441,6 +472,10 @@ impl<'a> Ui<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct UiOutcome {
     pub redraw: bool,
+    /// Something in a page moves: there is another frame to paint, if anyone sees it.
+    pub animates: bool,
+    /// When something in a page next does.
+    pub wake: Option<Instant>,
     pub animating: bool,
     pub cursor: CursorKind,
     /// Pointer is over empty chrome that drags the window.

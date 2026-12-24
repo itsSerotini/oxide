@@ -23,7 +23,7 @@ pub fn media_results(sheets: &[&Stylesheet], ctx: &MediaContext) -> Vec<bool> {
                     walk(rules, ctx, out);
                 }
                 Rule::Import { media, .. } => out.push(media.matches(ctx)),
-                Rule::Style(_) | Rule::FontFace(_) | Rule::Keyframes(_) => {}
+                Rule::Style(_) | Rule::FontFace(_) | Rule::Keyframes(..) => {}
             }
         }
     }
@@ -65,7 +65,7 @@ pub fn selected_attributes<'a>(sheets: impl IntoIterator<Item = &'a Stylesheet>)
             match r {
                 Rule::Style(s) => in_selectors(&s.selectors, out),
                 Rule::Media { rules, .. } => in_rules(rules, out),
-                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => {}
+                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => {}
             }
         }
     }
@@ -95,11 +95,23 @@ pub fn uses_viewport_units(sheets: &[&Stylesheet], doc: &Document) -> bool {
         rules.iter().any(|r| match r {
             Rule::Style(s) => mentions_viewport_unit(s.block.text()) && s.block.any(|d| in_values(&d.value)),
             Rule::Media { rules, .. } => in_rules(rules),
-            Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => false,
+            Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => false,
         })
     }
     sheets.iter().any(|s| in_rules(&s.rules))
         || doc.descendants(Document::ROOT).filter_map(|n| doc.element(n)?.attr("style")).any(|s| in_decls(&parse_style_attribute(s)))
+}
+
+/// Whether any rule could have something transition or animate.
+pub fn names_motion(sheets: &[Stylesheet]) -> bool {
+    fn in_rules(rules: &[Rule]) -> bool {
+        rules.iter().any(|r| match r {
+            Rule::Style(s) => ["transition", "animation"].iter().any(|w| s.block.text().contains(w)),
+            Rule::Media { rules, .. } => in_rules(rules),
+            Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => false,
+        })
+    }
+    sheets.iter().any(|s| in_rules(&s.rules))
 }
 
 /// Whether text could contain a viewport unit: a digit, then the unit's `v` (after an `s`,

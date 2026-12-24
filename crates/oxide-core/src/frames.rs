@@ -342,6 +342,7 @@ impl FrameTree {
         self.next_nav += 1;
         f.begin(self.next_nav);
         f.sandbox = sandbox.within(f.next_sandbox);
+        let media = MediaContext { width: 300.0, height: 150.0, ..page.media };
         let load = crate::page::FrameLoad {
             around: f.around.clone(),
             // The document in it asks, not the one around it.
@@ -350,7 +351,7 @@ impl FrameTree {
             sandbox: f.sandbox,
             html,
         };
-        loader.start_frame(id, f.nav, url, load, (f.parent, f.node), MediaContext { width: 300.0, height: 150.0, ..Default::default() });
+        loader.start_frame(id, f.nav, url, load, (f.parent, f.node), media);
     }
 
     /// Applies a loader event if it's about a frame. Events for tabs (and frame scroll

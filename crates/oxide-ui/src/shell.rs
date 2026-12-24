@@ -121,6 +121,13 @@ pub enum Action {
     DevTools(crate::devtools::DevToolsAction),
 }
 
+impl Action {
+    /// What a page on screen reports each frame, whether it changed or not.
+    pub fn is_report(&self) -> bool {
+        matches!(self, Self::PageInput { .. } | Self::PageGeometry { .. } | Self::PageScroll { .. } | Self::PageViewport { .. })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Perf {
     pub build_ms: f32,
@@ -156,6 +163,8 @@ pub struct Shell {
     pub page_height: HashMap<TabId, f32>,
     /// Pages that scripts scrolled: they are there at once, without the wheel's animation.
     pub scroll_jumps: std::collections::HashSet<TabId>,
+    /// The user wants less motion.
+    pub reduced_motion: bool,
     /// Scroll positions of elements inside pages, and the wheel.
     pub scrolling: crate::scrolling::Scrolling,
     /// Page layouts, cached per tab and viewport width.
@@ -213,6 +222,7 @@ impl Shell {
             coming_back: HashMap::new(),
             page_height: HashMap::new(),
             scroll_jumps: Default::default(),
+            reduced_motion: oxide_core::reduced_motion(),
             scrolling: Default::default(),
             layouts: HashMap::new(),
             layout_worker: None,

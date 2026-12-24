@@ -5,7 +5,6 @@
 //! out a second time.
 
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +24,10 @@ use crate::text::{FontSpec, TextMeasurer};
 
 mod field;
 mod grid;
+mod memo;
+
+pub use memo::Layouter;
+use memo::{Given, Memo};
 
 /// How long one layout may take. A page can ask for work that grows much faster than the
 /// page does, and the window lays all its pages out on one thread: past this, the boxes
@@ -46,6 +49,8 @@ pub struct LayoutStats {
     pub boxes: usize,
     pub box_time: Duration,
     pub layout_time: Duration,
+    /// Making the display list from it.
+    pub flatten_time: Duration,
     pub paint_items: usize,
 }
 
@@ -64,7 +69,22 @@ pub fn layout_document(
 }
 
 /// Lays out a styled document; `form` supplies typed values and the focused field's caret.
+/// To lay out the same page again after a change, a [`Layouter`] is faster.
 pub fn layout_document_with(
+    doc: &Document,
+    styles: &Styles,
+    form: &FormState,
+    viewport_w: f32,
+    viewport_h: f32,
+    m: &mut dyn TextMeasurer,
+    sizes: boxes::ImageSizes<'_>,
+) -> (DisplayList, LayoutStats) {
+    lay_out(&mut Layouter::default(), doc, styles, form, viewport_w, viewport_h, m, sizes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lay_out(
+    known: &mut Layouter,
     doc: &Document,
     styles: &Styles,
     form: &FormState,
@@ -80,15 +100,23 @@ pub fn layout_document_with(
     };
     root.number(&mut 0);
     stats.boxes = root.count();
+    // The root's `overflow`, or else the body's, is the viewport's (CSS Overflow §3.3).
+    let is_body = |c: &&LayoutBox| c.node.and_then(|n| doc.element(n)).is_some_and(|e| &*e.name == "body");
+    let body = root.children.iter().find(is_body);
+    let says = |b: &LayoutBox| b.style.overflow_x != Overflow::Visible || b.style.overflow_y != Overflow::Visible;
+    let from = std::iter::once(&root).chain(body).find(|b| says(b));
+    let viewport_overflow = from.and_then(|b| b.node);
+    let locked = from.is_some_and(|b| matches!(b.style.overflow_y, Overflow::Hidden | Overflow::Clip));
+    let memos = known.memos_for(&root, stats.boxes, viewport_overflow);
+    let mut by_order = Vec::with_capacity(stats.boxes);
+    root.in_order(&mut by_order);
     stats.box_time = t.elapsed();
 
     let t = Instant::now();
     let mut ctx = Ctx {
         m,
-        doc,
-        form,
-        intrinsic: HashMap::new(),
-        pieces: HashMap::new(),
+        memos,
+        by_order,
         abs: Vec::new(),
         clamp: None,
         forced_h: None,
@@ -98,15 +126,8 @@ pub fn layout_document_with(
         until: t + MAX_TIME,
         blocks: 0,
         late: false,
-        viewport_overflow: None,
+        viewport_overflow,
     };
-    // The root's `overflow`, or else the body's, is the viewport's (CSS Overflow §3.3).
-    let is_body = |c: &&LayoutBox| c.node.and_then(|n| doc.element(n)).is_some_and(|e| &*e.name == "body");
-    let body = root.children.iter().find(is_body);
-    let says = |b: &LayoutBox| b.style.overflow_x != Overflow::Visible || b.style.overflow_y != Overflow::Visible;
-    let from = std::iter::once(&root).chain(body).find(|b| says(b));
-    ctx.viewport_overflow = from.and_then(|b| b.node);
-    let locked = from.is_some_and(|b| matches!(b.style.overflow_y, Overflow::Hidden | Overflow::Clip));
     ctx.abs.push(AbsFrame::default());
     let mut bfc = Bfc::default();
     let m_root = margins(&root.style, viewport_w);
@@ -130,14 +151,22 @@ pub fn layout_document_with(
     if canvas.is_some() && frag.background.as_ref().map(|b| b.color) == canvas {
         frag.background = None;
     }
-    let mut list = display::flatten(&mut frag, viewport_w, content_h, canvas);
+    stats.layout_time = t.elapsed();
+    let t = Instant::now();
+    // What was cut short isn't worth keeping.
+    let whole = !ctx.late && ctx.may_redo();
+    let memos = ctx.memos;
+    let mut list = display::flatten(&frag, viewport_w, content_h, canvas);
     list.revision = doc.revision;
     let inlines = inline_extents(doc, styles, &list);
     let geometry = Arc::make_mut(&mut list.geometry);
     geometry.inlines = inlines;
     geometry.locked = locked;
-    stats.layout_time = t.elapsed();
+    stats.flatten_time = t.elapsed();
     stats.paint_items = list.items.len();
+    if whole {
+        known.keep(root, memos);
+    }
     (list, stats)
 }
 
@@ -299,10 +328,6 @@ fn inline_extents(doc: &Document, styles: &Styles, list: &DisplayList) -> Vec<Re
     out
 }
 
-fn address(b: &LayoutBox) -> usize {
-    b as *const LayoutBox as usize
-}
-
 /// How a flex or grid container `parent` aligns an out-of-flow `child` (see
 /// [`StaticPosition`]).
 fn static_align(parent: &ComputedStyle, child: &ComputedStyle) -> (f32, f32) {
@@ -327,12 +352,13 @@ fn static_align(parent: &ComputedStyle, child: &ComputedStyle) -> (f32, f32) {
 
 /// The static positions noted under `frag`, relative to its border box: all of them
 /// (`all`), or only those of boxes `frag`'s contains.
-fn collect_statics(frag: &Fragment, at: (f32, f32), all: bool, out: &mut HashMap<usize, StaticPosition>) {
+fn collect_statics(frag: &Fragment, at: (f32, f32), shift: u32, all: bool, out: &mut HashMap<u32, StaticPosition>) {
+    let shift = shift.wrapping_add(frag.shift);
     for s in &frag.statics {
-        out.insert(s.of, StaticPosition { rect: s.rect.translate(at.0, at.1), ..*s });
+        out.insert(s.of.wrapping_add(shift), StaticPosition { rect: s.rect.translate(at.0, at.1), ..*s });
     }
-    for c in frag.children.iter().filter(|c| all || !c.contains_absolute) {
-        collect_statics(c, (at.0 + c.rect.x + c.rel.0, at.1 + c.rect.y + c.rel.1), all, out);
+    for c in frag.children().iter().filter(|c| all || !c.contains_absolute) {
+        collect_statics(c, (at.0 + c.rect.x + c.rel.0, at.1 + c.rect.y + c.rel.1), shift, all, out);
     }
 }
 
@@ -500,7 +526,9 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
     f.visible = s.visibility == Visibility::Visible;
     f.no_hit = s.pointer_events == oxide_css::style::PointerEvents::None;
     f.backdrop_of = s.backdrop_of;
-    f.opacity = s.opacity;
+    // What the painter fades is opaque here.
+    f.opacity = if s.composited.is_some_and(|c| c.fades) { 1.0 } else { s.opacity };
+    f.effect = s.composited;
     use oxide_css::paint::ImageSource;
     // Outer shadows (inset ones aren't painted).
     f.shadows = s
@@ -544,22 +572,35 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
 // ---------------------------------------------------------------------------------------
 // Floats
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct FloatBox {
     rect: Rect,
     left: bool,
 }
 
 /// Float exclusions of one block formatting context, in its coordinate space.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Bfc {
     floats: Vec<FloatBox>,
+    /// The highest place asked about: floats that end above it made no difference.
+    top: f32,
+}
+
+impl Default for Bfc {
+    fn default() -> Self {
+        Self { floats: Vec::new(), top: f32::INFINITY }
+    }
 }
 
 impl Bfc {
-    /// The horizontal band available for a line at `y..y+h` within `x0..x1`.
-    fn line_space(&self, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
-        Self::space_beside(&self.floats, y, h, x0, x1)
+    /// The band available at `y..y+h` of a box `w` wide at `x`: where it starts in the
+    /// box, and its width.
+    fn line_space(&mut self, y: f32, h: f32, x: f32, w: f32) -> (f32, f32) {
+        self.top = self.top.min(y);
+        match Self::space_beside(&self.floats, y, h, x, x + w) {
+            (l, r) if l == x && r == x + w => (0.0, w),
+            (l, r) => (l - x, r - l),
+        }
     }
 
     fn space_beside(floats: &[FloatBox], y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
@@ -578,6 +619,7 @@ impl Bfc {
 
     fn place(&mut self, w: f32, h: f32, left: bool, y_min: f32, x0: f32, x1: f32) -> (f32, f32) {
         let mut y = y_min;
+        self.top = self.top.min(y);
         // Floats stack below earlier floats on the same side (simplified rule 5).
         for f in &self.floats {
             if f.left == left {
@@ -603,7 +645,9 @@ impl Bfc {
         (x, cy)
     }
 
-    fn clear_y(&self, clear: Clear) -> f32 {
+    /// The end of the floats that `clear` avoids, for a box at `y`.
+    fn clear_y(&mut self, y: f32, clear: Clear) -> f32 {
+        self.top = self.top.min(y);
         self.floats
             .iter()
             .filter(|f| match clear {
@@ -698,10 +742,9 @@ struct AbsFrame<'t> {
 
 struct Ctx<'t, 'm> {
     m: &'m mut dyn TextMeasurer,
-    doc: &'t Document,
-    form: &'t FormState,
-    intrinsic: HashMap<*const LayoutBox, (f32, f32)>,
-    pieces: HashMap<*const LayoutBox, Rc<Vec<Piece>>>,
+    /// What is known of each box, by its number, and the boxes themselves.
+    memos: Vec<Memo>,
+    by_order: Vec<&'t LayoutBox>,
     abs: Vec<AbsFrame<'t>>,
     /// Lines left to show in the `-webkit-line-clamp` box being laid out.
     clamp: Option<u32>,
@@ -759,6 +802,19 @@ impl<'t> Ctx<'t, '_> {
         if self.late || self.blocks.is_multiple_of(64) && self.is_late() {
             return Fragment { node: b.node, order: b.order, link: b.link, ..Fragment::new() };
         }
+        let own_bfc = establishes_bfc(b);
+        let given = Given { cb_w, cb_h, w: forced_w, h: forced_h, absorb_top, clamp: self.clamp.filter(|_| !own_bfc) };
+        if let Some(f) = self.recall(b, &given, own_bfc, bfc, at) {
+            return f;
+        }
+        let before = self.before(bfc);
+        let f = self.block_anew(b, &given, own_bfc, bfc, at);
+        self.keep(b, given, own_bfc, bfc, at, before, &f);
+        f
+    }
+
+    fn block_anew(&mut self, b: &'t LayoutBox, given: &Given, new_bfc: bool, bfc: &mut Bfc, at: (f32, f32)) -> Fragment {
+        let Given { cb_w, cb_h, w: forced_w, h: forced_h, absorb_top, .. } = *given;
         let s = &*b.style;
         let bd = border(s);
         let pd = padding(s, cb_w);
@@ -797,7 +853,6 @@ impl<'t> Ctx<'t, '_> {
             self.redone += 1;
         }
 
-        let new_bfc = establishes_bfc(b);
         let mut own_bfc = Bfc::default();
         let (bfc, origin) = if new_bfc { (&mut own_bfc, (0.0, 0.0)) } else { (bfc, at) };
         let content_origin = (origin.0 + bd.l + pd.l, origin.1 + bd.t + pd.t);
@@ -810,7 +865,9 @@ impl<'t> Ctx<'t, '_> {
             None => definite(s.height, cb_h).map(content_of),
         };
 
-        let positioned = s.position != Position::Static;
+        // What is transformed, or moved by the painter, is a containing block too.
+        let transformed = s.transform.is_some() || s.translate.is_some() || s.scale.is_some() || s.composited.is_some_and(|c| c.moves);
+        let positioned = s.position != Position::Static || transformed;
         if positioned {
             self.abs.push(AbsFrame::default());
             frag.contains_absolute = true;
@@ -841,7 +898,7 @@ impl<'t> Ctx<'t, '_> {
                 // a growing middle).
                 match definite(s.min_height, cb_h).map(content_of) {
                     Some(min) if spec_h.is_none() && min > h + 0.5 && self.may_redo() => {
-                        frag.children.clear();
+                        frag.inside().children.clear();
                         frag.statics.clear();
                         frag.baseline = None;
                         self.redo(|c| c.flex_or_grid(b, content_w, Some(min), off, &mut frag))
@@ -861,10 +918,10 @@ impl<'t> Ctx<'t, '_> {
                 let h = spec_h.unwrap_or(if scaled { clamp_length(rh * content_w / rw) } else { rh });
                 match r {
                     Replaced::Image { by_node: true, node, .. } => {
-                        frag.items.push(Item::Image { rect: Rect::new(off.0, off.1, content_w, h), node: *node });
+                        frag.inside().items.push(Item::Image { rect: Rect::new(off.0, off.1, content_w, h), node: *node });
                     }
                     Replaced::Image { .. } if content_w >= 8.0 && h >= 8.0 => {
-                        frag.items.push(Item::Placeholder { rect: Rect::new(off.0, off.1, content_w, h) });
+                        frag.inside().items.push(Item::Placeholder { rect: Rect::new(off.0, off.1, content_w, h) });
                     }
                     Replaced::Check { checked, radio } => {
                         let size = content_w.min(h).max(8.0);
@@ -874,10 +931,10 @@ impl<'t> Ctx<'t, '_> {
                         let accent = Rgba::rgb(0xD96B43);
                         let white = Rgba::rgb(0xffffff);
                         if *checked {
-                            frag.items.push(Item::Rect { rect, color: accent, radius });
+                            frag.inside().items.push(Item::Rect { rect, color: accent, radius });
                             if *radio {
                                 let d = size * 0.32;
-                                frag.items.push(Item::Rect {
+                                frag.inside().items.push(Item::Rect {
                                     rect: Rect::new(rect.x + d, rect.y + d, size - 2.0 * d, size - 2.0 * d),
                                     color: white,
                                     radius: [size; 4],
@@ -891,7 +948,7 @@ impl<'t> Ctx<'t, '_> {
                                     ..FontSpec::from_style(s)
                                 };
                                 let tw = self.m.width("✓", &font);
-                                frag.items.push(Item::Text {
+                                frag.inside().items.push(Item::Text {
                                     x: rect.x + (size - tw) / 2.0,
                                     y: rect.y,
                                     width: tw,
@@ -906,13 +963,16 @@ impl<'t> Ctx<'t, '_> {
                             }
                         } else {
                             let gray = Rgba::rgb(0x767676);
-                            frag.items.push(Item::Rect { rect, color: white, radius });
-                            frag.items.push(Item::Border { rect, paint: BorderPaint { widths: [1.0; 4], colors: [gray; 4], radius } });
+                            frag.inside().items.push(Item::Rect { rect, color: white, radius });
+                            frag.inside()
+                                .items
+                                .push(Item::Border { rect, paint: BorderPaint { widths: [1.0; 4], colors: [gray; 4], radius } });
                         }
                         frag.baseline = Some(rect.bottom() - 2.0);
                     }
-                    Replaced::Control { text, placeholder, rows, .. } => {
-                        clip_content |= self.text_control(b, s, text, *placeholder, *rows > 0, off, content_w, h, &mut frag);
+                    Replaced::Control { text, placeholder, rows, field, .. } => {
+                        clip_content |=
+                            self.text_control(b, s, (text, *placeholder), field.as_ref(), *rows > 0, off, content_w, h, &mut frag);
                     }
                     _ => {}
                 }
@@ -936,7 +996,7 @@ impl<'t> Ctx<'t, '_> {
             }
         }
         // A button centres its contents (HTML, "button layout").
-        if h > content_h + 0.5 && matches!(b.kind, BoxKind::Block | BoxKind::Inline(_)) && self.is_button(b) {
+        if h > content_h + 0.5 && matches!(b.kind, BoxKind::Block | BoxKind::Inline(_)) && Self::is_button(b) {
             frag.shift_content((h - content_h) / 2.0);
         }
         bb_w = content_w + bd.h() + pd.h();
@@ -959,13 +1019,19 @@ impl<'t> Ctx<'t, '_> {
         if s.display == Display::ListItem {
             self.marker(b, &mut frag, off);
         }
+        if s.composited.is_some() {
+            (frag.positioned, frag.stacks) = (true, true);
+        }
         if positioned {
             let frame = self.abs.pop().expect("pushed above");
             let cb = Rect::new(bd.l, bd.t, bb_w - bd.h(), frag.rect.h - bd.v());
             self.absolutes(frame.pending, cb, &mut frag);
             frag.positioned = true;
-            frag.z = s.z_index.unwrap_or(0);
-            frag.stacks = s.z_index.is_some() || s.position == Position::Sticky;
+            if s.position != Position::Static {
+                frag.z = s.z_index.unwrap_or(0);
+                frag.stacks |= s.z_index.is_some();
+            }
+            frag.stacks |= transformed || s.position == Position::Sticky;
             if s.position == Position::Sticky {
                 let px = |l: LPA| definite(l, None);
                 let inset = [px(s.inset.top), px(s.inset.right), px(s.inset.bottom), px(s.inset.left)];
@@ -993,7 +1059,7 @@ impl<'t> Ctx<'t, '_> {
         // Out-of-flow children are placed as if each were the container's only item.
         let rect = Rect::new(off.0, off.1, content_w, spec_h.unwrap_or(h));
         for c in b.children.iter().filter(|c| c.is_out_of_flow()) {
-            self.defer_absolute(c, StaticPosition { of: address(c), rect, align: static_align(&b.style, &c.style) }, frag);
+            self.defer_absolute(c, StaticPosition { of: c.order, rect, align: static_align(&b.style, &c.style) }, frag);
         }
         h
     }
@@ -1084,19 +1150,19 @@ impl<'t> Ctx<'t, '_> {
         for child in &b.children {
             if child.is_out_of_flow() {
                 let rect = Rect::new(off.0, off.1 + y + pending, 0.0, 0.0);
-                self.defer_absolute(child, StaticPosition { of: address(child), rect, align: (0.0, 0.0) }, frag);
+                self.defer_absolute(child, StaticPosition { of: child.order, rect, align: (0.0, 0.0) }, frag);
                 continue;
             }
             if child.is_float() {
                 let f = self.float(child, content_w, bfc, origin, y + pending, off);
-                frag.children.push(f);
+                frag.inside().children.push(f);
                 continue;
             }
             let mg = margins(&child.style, content_w);
             let top = self.collapsed_top(child, content_w);
             let mut gap = if first && absorb_top { 0.0 } else { collapse(pending, top) };
             if child.style.clear != Clear::None {
-                let cy = bfc.clear_y(child.style.clear) - origin.1;
+                let cy = bfc.clear_y(origin.1 + y + gap, child.style.clear) - origin.1;
                 if y + gap < cy {
                     gap = cy - y;
                 }
@@ -1105,16 +1171,12 @@ impl<'t> Ctx<'t, '_> {
             first = false;
             let absorb = Self::can_absorb_top(child, content_w);
             // A box with its own formatting context must not overlap floats: narrow it.
-            let (band_x, band_w) = if establishes_bfc(child) && !bfc.floats.is_empty() {
-                let (l, r) = bfc.line_space(origin.1 + y, 1.0, origin.0, origin.0 + content_w);
-                (l - origin.0, r - l)
-            } else {
-                (0.0, content_w)
-            };
+            let (band_x, band_w) =
+                if establishes_bfc(child) { bfc.line_space(origin.1 + y, 1.0, origin.0, content_w) } else { (0.0, content_w) };
             let mut forced = (band_w < content_w && child.style.width.is_auto() && !matches!(child.kind, BoxKind::Table))
                 .then(|| (band_w - mg.l - mg.r).max(0.0));
             // A button is as wide as its contents, whatever its `display` (HTML, "button layout").
-            if child.style.width.is_auto() && self.is_button(child) {
+            if child.style.width.is_auto() && Self::is_button(child) {
                 forced = Some(self.shrink_to_fit(child, (band_w - mg.l - mg.r).max(0.0), content_w));
             }
             let mut f = self.block(child, content_w, content_h, bfc, (origin.0 + band_x + mg.l, origin.1 + y), forced, absorb);
@@ -1141,7 +1203,7 @@ impl<'t> Ctx<'t, '_> {
             {
                 frag.baseline = Some(f.rect.y + bl);
             }
-            frag.children.push(f);
+            frag.inside().children.push(f);
         }
         if carry_bottom { (y, Some(pending)) } else { (y + pending, None) }
     }
@@ -1153,7 +1215,7 @@ impl<'t> Ctx<'t, '_> {
         let mut f = self.block(child, content_w, None, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
         let mut y_min = origin.1 + y;
         if child.style.clear != Clear::None {
-            y_min = y_min.max(bfc.clear_y(child.style.clear));
+            y_min = y_min.max(bfc.clear_y(y_min, child.style.clear));
         }
         let left = child.style.float == Float::Left;
         let (fx, fy) = bfc.place(f.rect.w + mg.l + mg.r, f.rect.h + mg.t + mg.b, left, y_min, origin.0, origin.0 + content_w);
@@ -1178,31 +1240,34 @@ impl<'t> Ctx<'t, '_> {
     /// Leaves an absolutely positioned child of `frag`'s box to its containing block,
     /// noting where it would have been.
     fn defer_absolute(&mut self, child: &'t LayoutBox, at: StaticPosition, frag: &mut Fragment) {
-        let fixed = child.style.position == Position::Fixed;
-        let frame = if fixed { self.abs.first_mut() } else { self.abs.last_mut() };
-        if let Some(frame) = frame {
-            frame.pending.push(child);
-        }
+        self.abs_frame(child).pending.push(child);
         frag.statics.push(at);
     }
 
+    /// The boxes that wait for the same containing block as `b`.
+    fn abs_frame(&mut self, b: &LayoutBox) -> &mut AbsFrame<'t> {
+        let frame = if b.style.position == Position::Fixed { 0 } else { self.abs.len() - 1 };
+        &mut self.abs[frame]
+    }
+
     /// Lays out the boxes that waited for `frag`'s, their containing block.
-    fn absolutes(&mut self, pending: Vec<&'t LayoutBox>, cb: Rect, frag: &mut Fragment) {
+    fn absolutes(&mut self, mut pending: Vec<&'t LayoutBox>, cb: Rect, frag: &mut Fragment) {
         let by_statics = |b: &LayoutBox| {
             let i = &b.style.inset;
             i.left.is_auto() && i.right.is_auto() || i.top.is_auto() && i.bottom.is_auto()
         };
+        pending.sort_by_key(|b| b.order);
         // Known only now that everything between the two has its place.
         let mut statics = HashMap::new();
         if pending.iter().any(|b| by_statics(b)) {
             // Only `position: fixed` looks past a nearer positioned box.
             let fixed = pending.iter().any(|b| b.style.position == Position::Fixed);
-            collect_statics(frag, (0.0, 0.0), fixed, &mut statics);
+            collect_statics(frag, (0.0, 0.0), 0, fixed, &mut statics);
         }
         for b in pending {
-            let at = statics.get(&address(b)).copied();
+            let at = statics.get(&b.order).copied();
             let f = self.absolute(b, cb, at);
-            frag.children.push(f);
+            frag.inside().children.push(f);
         }
     }
 
@@ -1271,28 +1336,7 @@ impl<'t> Ctx<'t, '_> {
 
     fn marker(&mut self, b: &LayoutBox, frag: &mut Fragment, off: (f32, f32)) {
         let s = &b.style;
-        let ordinal = || -> i64 {
-            let Some(n) = b.node else { return 1 };
-            let doc = self.doc;
-            let start = doc
-                .parent_element(n)
-                .and_then(|p| doc.element(p))
-                .and_then(|p| p.attr("start"))
-                .and_then(|v| v.trim().parse::<i64>().ok())
-                .unwrap_or(1);
-            let mut i = 0;
-            let mut cur = doc.prev_element_sibling(n);
-            while let Some(c) = cur {
-                if doc.element(c).is_some_and(|e| &*e.name == "li") {
-                    i += 1;
-                }
-                cur = doc.prev_element_sibling(c);
-            }
-            if let Some(v) = doc.element(n).and_then(|e| e.attr("value")).and_then(|v| v.trim().parse::<i64>().ok()) {
-                return v;
-            }
-            start.saturating_add(i)
-        };
+        let ordinal = b.attrs.ordinal;
         let alpha = |n: i64, upper: bool| {
             let mut n = n.max(1);
             let mut s = String::new();
@@ -1334,12 +1378,12 @@ impl<'t> Ctx<'t, '_> {
             ListStyleType::Disc => "•".to_string(),
             ListStyleType::Circle => "◦".to_string(),
             ListStyleType::Square => "▪".to_string(),
-            ListStyleType::Decimal => format!("{}.", ordinal()),
-            ListStyleType::DecimalLeadingZero => format!("{:02}.", ordinal()),
-            ListStyleType::LowerAlpha | ListStyleType::LowerLatin => format!("{}.", alpha(ordinal(), false)),
-            ListStyleType::UpperAlpha | ListStyleType::UpperLatin => format!("{}.", alpha(ordinal(), true)),
-            ListStyleType::LowerRoman => format!("{}.", roman(ordinal(), false)),
-            ListStyleType::UpperRoman => format!("{}.", roman(ordinal(), true)),
+            ListStyleType::Decimal => format!("{}.", ordinal),
+            ListStyleType::DecimalLeadingZero => format!("{:02}.", ordinal),
+            ListStyleType::LowerAlpha | ListStyleType::LowerLatin => format!("{}.", alpha(ordinal, false)),
+            ListStyleType::UpperAlpha | ListStyleType::UpperLatin => format!("{}.", alpha(ordinal, true)),
+            ListStyleType::LowerRoman => format!("{}.", roman(ordinal, false)),
+            ListStyleType::UpperRoman => format!("{}.", roman(ordinal, true)),
             ListStyleType::DisclosureOpen => "▾".to_string(),
             ListStyleType::DisclosureClosed => "▸".to_string(),
         };
@@ -1351,7 +1395,7 @@ impl<'t> Ctx<'t, '_> {
             ListStylePosition::Outside => off.0 - w - font.size * 0.5,
             ListStylePosition::Inside => off.0,
         };
-        frag.items.push(Item::Text {
+        frag.inside().items.push(Item::Text {
             x,
             y: line_base - base,
             width: w,
@@ -1367,9 +1411,8 @@ impl<'t> Ctx<'t, '_> {
 
     // ---- inline layout -----------------------------------------------------------------
 
-    fn pieces(&mut self, b: &'t LayoutBox, items: &'t [InlineItem]) -> Rc<Vec<Piece>> {
-        let key = b as *const LayoutBox;
-        if let Some(p) = self.pieces.get(&key) {
+    fn pieces(&mut self, b: &'t LayoutBox, items: &'t [InlineItem]) -> Arc<Vec<Piece>> {
+        if let Some(p) = &self.memos[b.order as usize].pieces {
             return p.clone();
         }
         let mut out = Vec::new();
@@ -1476,13 +1519,13 @@ impl<'t> Ctx<'t, '_> {
                 }
             }
         }
-        let rc = Rc::new(out);
-        self.pieces.insert(key, rc.clone());
-        rc
+        let out = Arc::new(out);
+        self.memos[b.order as usize].pieces = Some(out.clone());
+        out
     }
 
-    fn is_button(&self, b: &LayoutBox) -> bool {
-        b.node.and_then(|n| self.doc.element(n)).is_some_and(|e| &*e.name == "button")
+    fn is_button(b: &LayoutBox) -> bool {
+        b.attrs.button
     }
 
     /// Shortens a line until an ellipsis fits after it within `avail` (at least one
@@ -1584,10 +1627,9 @@ impl<'t> Ctx<'t, '_> {
             if i >= n || self.clamp == Some(0) || self.is_late() {
                 break;
             }
-            let (lx0, lx1) = bfc.line_space(origin.1 + y, strut.line_height, origin.0, origin.0 + content_w);
-            let (lx0, lx1) = (lx0 - origin.0, lx1 - origin.0);
+            let (lx0, space) = bfc.line_space(origin.1 + y, strut.line_height, origin.0, content_w);
             let line_indent = if first_line { indent } else { 0.0 };
-            let avail = (lx1 - lx0 - line_indent).max(0.0);
+            let avail = (space - line_indent).max(0.0);
             let mut line: Vec<(usize, f32)> = Vec::new();
             let mut w = 0.0f32;
             let mut last_break: Option<usize> = None;
@@ -1852,7 +1894,7 @@ impl<'t> Ctx<'t, '_> {
                             };
                             f.rect.x = off.0 + x + mg.l;
                             f.rect.y = off.1 + baseline - a + mg.t;
-                            frag.children.push(f);
+                            frag.inside().children.push(f);
                         }
                     }
                     Piece::Start { style, .. } => {
@@ -1883,9 +1925,9 @@ impl<'t> Ctx<'t, '_> {
             first_line = false;
         }
         // Backgrounds of inline elements go under all text.
-        frag.items.extend(bgs);
-        frag.items.extend(texts);
-        frag.items.extend(rings);
+        frag.inside().items.extend(bgs);
+        frag.inside().items.extend(texts);
+        frag.inside().items.extend(rings);
         (y, first_baseline)
     }
 
@@ -2044,9 +2086,9 @@ impl<'t> Ctx<'t, '_> {
                         frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
                     }
                 }
-                let first_child = frag.children.len();
-                frag.children.extend(frags);
-                line_children.push(first_child..frag.children.len());
+                let first_child = frag.children().len();
+                frag.inside().children.extend(frags);
+                line_children.push(first_child..frag.children().len());
                 y += cross;
                 if li + 1 < lines.len() {
                     y += row_gap;
@@ -2068,7 +2110,7 @@ impl<'t> Ctx<'t, '_> {
                 };
                 for (li, range) in line_children.into_iter().enumerate() {
                     let dy = start + between * li as f32;
-                    for c in &mut frag.children[range] {
+                    for c in &mut frag.inside().children[range] {
                         c.rect.y += dy;
                     }
                 }
@@ -2139,7 +2181,7 @@ impl<'t> Ctx<'t, '_> {
                 if frag.baseline.is_none() {
                     frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
                 }
-                frag.children.push(f);
+                frag.inside().children.push(f);
             }
             let content = (y - row_gap - between).max(0.0);
             spec_h.unwrap_or(content)
@@ -2184,25 +2226,6 @@ impl<'t> Ctx<'t, '_> {
         (rows, captions)
     }
 
-    fn colspan(&self, cell: &LayoutBox) -> usize {
-        cell.node
-            .and_then(|n| self.doc.element(n))
-            .and_then(|e| e.attr("colspan"))
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(1)
-            .clamp(1, 1000)
-    }
-
-    /// `rowspan` (0 means "to the end of the table").
-    fn rowspan(&self, cell: &LayoutBox) -> usize {
-        cell.node
-            .and_then(|n| self.doc.element(n))
-            .and_then(|e| e.attr("rowspan"))
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(1)
-            .min(65534)
-    }
-
     /// Places cells on the table grid: each takes the first column not covered by a
     /// `rowspan` from a row above. Returns the slots and the column count.
     fn table_slots(&self, rows: &[(&'t LayoutBox, Vec<&'t LayoutBox>)]) -> (Vec<Slot<'t>>, usize) {
@@ -2218,8 +2241,8 @@ impl<'t> Ctx<'t, '_> {
                     col += 1;
                 }
                 col = col.min(MAX_COLUMNS - 1);
-                let colspan = self.colspan(cell).min(MAX_COLUMNS - col);
-                let rowspan = match self.rowspan(cell) {
+                let colspan = cell.attrs.colspan.min(MAX_COLUMNS - col);
+                let rowspan = match cell.attrs.rowspan {
                     0 => nrows - r,
                     n => n.min(nrows - r),
                 }
@@ -2294,9 +2317,7 @@ impl<'t> Ctx<'t, '_> {
         cols(b, &mut columns);
         let mut at = 0;
         for c in columns {
-            let span = c.node.and_then(|n| self.doc.element(n)).and_then(|e| e.attr("span"));
-            let span = span.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 1000);
-            let end = (at + span).min(ncols);
+            let end = (at + c.attrs.span).min(ncols);
             widths[at..end].fill(c.style.width.lp().map(|w| w.resolve(target)));
             at = end;
         }
@@ -2364,7 +2385,7 @@ impl<'t> Ctx<'t, '_> {
             f.rect.x = off.0;
             f.rect.y = off.1 + y;
             y += f.rect.h;
-            frag.children.push(f);
+            frag.inside().children.push(f);
         }
         y += if ncols > 0 { spacing } else { 0.0 };
         let mut col_x = Vec::with_capacity(ncols + 1);
@@ -2417,7 +2438,7 @@ impl<'t> Ctx<'t, '_> {
             if !std::ptr::eq(*row, b) {
                 let bg = row.style.background();
                 if bg.a > 0 {
-                    frag.items.push(Item::Rect {
+                    frag.inside().items.push(Item::Rect {
                         rect: Rect::new(off.0 + spacing, off.1 + y, content_w - 2.0 * spacing, row_h[r]),
                         color: bg,
                         radius: [0.0; 4],
@@ -2441,7 +2462,7 @@ impl<'t> Ctx<'t, '_> {
             if frag.baseline.is_none() {
                 frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
             }
-            frag.children.push(f);
+            frag.inside().children.push(f);
         }
         (content_w, y)
     }
@@ -2450,9 +2471,8 @@ impl<'t> Ctx<'t, '_> {
 
     /// (min-content, max-content) border-box widths.
     fn intrinsic(&mut self, b: &'t LayoutBox) -> (f32, f32) {
-        let key = b as *const LayoutBox;
-        if let Some(v) = self.intrinsic.get(&key) {
-            return *v;
+        if let Some(v) = self.memos[b.order as usize].intrinsic {
+            return v;
         }
         let s = &*b.style;
         let fixed = s.width.lp().filter(|w| w.percent == 0.0).map(|w| border_box_width(s, w, 0.0));
@@ -2468,7 +2488,7 @@ impl<'t> Ctx<'t, '_> {
             }
         };
         let result = (clamp_intrinsic_width(s, result.0), clamp_intrinsic_width(s, result.1));
-        self.intrinsic.insert(key, result);
+        self.memos[b.order as usize].intrinsic = Some(result);
         result
     }
 
@@ -2670,7 +2690,7 @@ mod tests {
         });
         assert_eq!(shadow.map(|(r, b)| (r.y, r.h, b)), Some((28.0, 100.0, 16.0)), "offset, size and blur scale too");
         let grad = d.items.iter().find_map(|i| match i {
-            PaintItem::Gradient { rect, paint } => Some((*rect, paint.radius)),
+            PaintItem::Gradient { rect, paint, .. } => Some((*rect, paint.radius)),
             _ => None,
         });
         assert_eq!(grad.map(|(r, rad)| (r.w, rad)), Some((200.0, [1.0, 2.0, 3.0, 4.0])));
@@ -3202,6 +3222,40 @@ mod tests {
         assert_eq!(place(5), (40.0, h / 2.0, 20.0));
         assert_eq!((r[&6].x, r[&6].w), (20.0, 60.0));
         assert_eq!((r[&7].x, r[&7].w), (80.0, 20.0));
+    }
+
+    #[test]
+    fn what_the_painter_moves_is_wrapped_with_all_that_is_in_it() {
+        use oxide_css::animate::{Composited, Target};
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div style='transform:scale(2);transform-origin:0 0;width:100px'>\
+             <div id=a style='width:50px;height:20px;background:red;transform:translateX(10px)'>\
+             <p style='position:absolute;margin:0;left:5px;top:3px;width:4px;height:4px;background:blue'></p></div></div></body>",
+        );
+        let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
+        let a =
+            doc.descendants(oxide_html::Document::ROOT).find(|n| doc.element(*n).is_some_and(|e| e.id.as_deref() == Some("a"))).unwrap();
+        let list = |composited| {
+            let mut styles = styles.clone();
+            styles.composite(a, composited);
+            layout_document(&doc, &styles, 400.0, 300.0, &mut FixedMeasurer, &|_| None).0
+        };
+        let rects = |l: &DisplayList| -> Vec<Rect> {
+            l.items.iter().filter_map(|i| if let PaintItem::Rect { rect, .. } = i { Some(*rect) } else { None }).collect()
+        };
+        let plain = list(None);
+        let l = list(Some(Composited { target: Target::element(a), moves: true, fades: false }));
+        let want = [Rect::new(20.0, 0.0, 100.0, 40.0), Rect::new(30.0, 6.0, 8.0, 8.0)];
+        assert_eq!((rects(&plain), rects(&l)), (want.to_vec(), want.to_vec()));
+        assert!(matches!(l.items.first(), Some(PaintItem::PushEffect(0))) && matches!(l.items.last(), Some(PaintItem::PopEffect)));
+        let s = styles.get(a).unwrap();
+        // As laid out, nothing moves; 30px instead of 10 is 40 more on the page.
+        let same = l.effects[0].placed(&s.transform.unwrap(), s.transform_origin).rect(want[1]);
+        assert!((same.x - 30.0).abs() < 1e-3 && (same.w - 8.0).abs() < 1e-3);
+        let mut t = s.transform.unwrap();
+        t.tx.px = 30.0;
+        assert!((l.effects[0].placed(&t, s.transform_origin).rect(want[1]).x - 70.0).abs() < 1e-3);
+        assert_eq!(l.effects[0].bounds, want[0]);
     }
 
     #[test]

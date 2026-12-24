@@ -104,10 +104,12 @@ struct WindowState {
     capture: Option<Capture>,
     capture_frame_at: Option<Instant>,
     /// The viewport size last sent to each tab's broker, and the latest one shown.
-    viewports: std::collections::HashMap<oxide_core::TabId, (u64, f32, f32)>,
+    viewports: std::collections::HashMap<oxide_core::TabId, (u64, f32, f32, bool)>,
     last_viewport: Option<(f32, f32)>,
     /// The layout and scroll position last sent to each tab's page.
-    geometry_sent: std::collections::HashMap<oxide_core::TabId, (u64, usize)>,
+    geometry_sent: std::collections::HashMap<oxide_core::TabId, (u64, u64, usize, Instant)>,
+    /// When a layout that was held back is to be sent.
+    geometry_due: Option<Instant>,
     scroll_sent: std::collections::HashMap<oxide_core::TabId, (u64, i64, i64)>,
 }
 
@@ -201,7 +203,14 @@ impl App {
             ui_state: UiState::default(),
             input: Input::default(),
             modifiers: ModifiersState::empty(),
-            outcome: UiOutcome { redraw: false, animating: false, cursor: CursorKind::Default, in_drag_region: false },
+            outcome: UiOutcome {
+                redraw: false,
+                animates: false,
+                wake: None,
+                animating: false,
+                cursor: CursorKind::Default,
+                in_drag_region: false,
+            },
             edge: None,
             cursor: CursorIcon::Default,
             shown: false,
@@ -222,6 +231,7 @@ impl App {
             viewports: Default::default(),
             last_viewport: None,
             geometry_sent: Default::default(),
+            geometry_due: None,
             scroll_sent: Default::default(),
             last_save: Instant::now(),
             next_blink: None,
@@ -248,8 +258,8 @@ impl ApplicationHandler<Wake> for App {
             w.shell.downloads.set(w.loader.downloads().items());
             changed = true;
         }
-        // News of its lists comes this way.
-        changed |= w.shell.shield.open;
+        // News of its lists comes this way, and what pages log.
+        changed |= w.shell.shield.open || w.shell.devtools.open;
         // So does that of a new version.
         let version = w.shell.update.updates.as_ref().map(oxide_core::updates::Updates::state);
         changed |= version != w.version;
@@ -373,7 +383,11 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
-        if let (StartCause::ResumeTimeReached { .. }, Some(w)) = (cause, &self.win) {
+        if let (StartCause::ResumeTimeReached { .. }, Some(w)) = (cause, &mut self.win)
+            && w.next_blink.is_some_and(|t| Instant::now() >= t)
+        {
+            // (Once: a window that is put away may not get to paint.)
+            w.next_blink = None;
             w.window.request_redraw();
         }
     }
@@ -430,22 +444,32 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             WindowEvent::Ime(ime) => w.on_ime(ime),
-            WindowEvent::Focused(_) | WindowEvent::Occluded(false) => w.window.request_redraw(),
+            WindowEvent::Focused(_) | WindowEvent::Occluded(false) => {
+                // (The user may come from the system's settings.)
+                w.shell.reduced_motion = oxide_core::reduced_motion();
+                w.window.request_redraw();
+            }
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Windows rarely asks a window outside the desktop to paint, so a captured one
-        // keeps its own time.
-        if let Some(w) = self.win.as_mut().filter(|w| w.capture.is_some()) {
-            if w.capture_frame_at.is_none_or(|t| Instant::now() >= t) {
-                w.capture_frame_at = Some(Instant::now() + Duration::from_millis(30));
+        let mut next = self.win.as_ref().and_then(|w| w.next_blink);
+        // Windows may not ask a window outside the desktop to paint, so a captured one also
+        // paints when its picture is wanted, and every second.
+        if let Some(w) = self.win.as_mut()
+            && let Some(c) = &w.capture
+        {
+            let now = Instant::now();
+            if c.is_wanted() || w.capture_frame_at.is_none_or(|t| now >= t) {
+                w.capture_frame_at = Some(now + Duration::from_secs(1));
                 w.frame(event_loop);
+                next = w.next_blink;
             }
-            return event_loop.set_control_flow(w.capture_frame_at.map_or(ControlFlow::Poll, ControlFlow::WaitUntil));
+            let look = now + Duration::from_millis(30);
+            next = Some(next.map_or(look, |t| t.min(look)));
         }
-        let flow = match self.win.as_ref().and_then(|w| w.next_blink) {
+        let flow = match next {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         };
@@ -471,6 +495,9 @@ fn acts(event: &KeyEvent) -> bool {
         _ => types(event),
     }
 }
+
+/// The least time between two layouts of one document that its page hears of.
+const GEOMETRY_PACE: Duration = Duration::from_millis(100);
 
 impl WindowState {
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
@@ -501,8 +528,10 @@ impl WindowState {
             self.shell.shield.blocked = logs.map(|l| l.lock().blocked).sum();
         }
         let mut actions = Vec::new();
+        let scale = self.gfx.scale();
         let outcome = {
             let mut ui = Ui::new(&mut self.scene, &mut self.gfx.text, theme, &self.input, &mut self.ui_state, now);
+            ui.scale = scale;
             chrome::build(&mut ui, &mut self.shell, w, h, &mut actions);
             ui.finish()
         };
@@ -517,7 +546,7 @@ impl WindowState {
         }
         if stats.presented {
             self.shell.perf.encode_ms = stats.encode_ms;
-            if outcome.animating {
+            if outcome.animating || outcome.animates {
                 self.shell.perf.record_present(now);
             }
         }
@@ -531,10 +560,11 @@ impl WindowState {
         self.outcome = outcome;
 
         // Page pointer reports arrive every frame; they never count as "something
-        // happened" for redraw purposes (that would redraw forever).
+        // happened" for redraw purposes, as other reports don't (that would redraw forever).
         let (page_input, actions): (Vec<Action>, Vec<Action>) = actions.into_iter().partition(|a| matches!(a, Action::PageInput { .. }));
+        let acted = page_input.iter().any(|a| !matches!(a, Action::PageInput { event: PageEvent::Hover(_), .. }));
         self.route_page_input(page_input, pressed_this_frame);
-        let had_actions = !actions.is_empty();
+        let had_actions = acted || !actions.iter().all(Action::is_report);
         for a in actions {
             self.apply(a, event_loop);
         }
@@ -548,18 +578,22 @@ impl WindowState {
         }
         self.route_scrolling();
         self.dispatch_loads();
-        self.persist(false);
+        let save = self.persist(false);
         self.update_cursor();
         self.update_ime();
 
-        // Caret blink is the only timer; everything else is event- or animation-driven.
-        self.next_blink = self.shell.palette.open.then(|| {
+        // The caret's blink, what waits in pages and what is to be saved are the only timers; everything else is
+        // event- or animation-driven.
+        let blink = self.shell.palette.open.then(|| {
             let half = theme.tokens.motion.caret_blink;
             let since = now.saturating_duration_since(self.shell.palette.opened_at).as_secs_f32();
             let next = ((since / half).floor() + 1.0) * half;
             self.shell.palette.opened_at + Duration::from_secs_f32(next)
         });
-        if outcome.redraw || busy || had_actions || !stats.presented {
+        self.next_blink = [blink, outcome.wake, self.geometry_due.take(), save].into_iter().flatten().min();
+        // Nobody sees pages move in a window that is put away.
+        let seen = self.window.is_minimized() != Some(true);
+        if outcome.redraw || busy || had_actions || seen && (outcome.animates || !stats.presented) {
             self.window.request_redraw();
         }
     }
@@ -604,7 +638,7 @@ impl WindowState {
         let (width, height) = self.last_viewport.unwrap_or_else(|| {
             ((w - if self.shell.sidebar_open && !self.shell.zen { self.shell.sidebar_width } else { 0.0 }).max(320.0), h)
         });
-        let media = oxide_css::media::MediaContext { width, height, ..Default::default() };
+        let media = oxide_css::media::MediaContext { width, height, reduced_motion: self.shell.reduced_motion, ..Default::default() };
         for r in requests {
             self.shell.come_back_to(r.tab, r.scroll);
             self.loader.start_with(r.tab, r.nav, r.url, r.post, r.asked_by, media);
@@ -761,8 +795,9 @@ impl WindowState {
 
     /// Records history/bookmark changes right away, and saves the open session at most
     /// every 2 seconds (`force`: now, e.g. on exit). Unchanged sessions aren't rewritten.
-    fn persist(&mut self, force: bool) {
-        let Some(profile) = self.profile.as_mut() else { return };
+    /// Returns when to save what is left for later.
+    fn persist(&mut self, force: bool) -> Option<Instant> {
+        let profile = self.profile.as_mut()?;
         let changes = self.shell.browser.take_profile_changes();
         if let Err(e) = profile.apply(&changes) {
             tracing::warn!(error = %e, "couldn't save history or bookmarks");
@@ -772,12 +807,16 @@ impl WindowState {
         {
             tracing::warn!(error = %e, "couldn't save the list of downloads");
         }
-        if force || self.last_save.elapsed() >= Duration::from_secs(2) {
-            self.last_save = Instant::now();
-            if let Err(e) = profile.save_session(&self.shell.browser.session()) {
-                tracing::warn!(error = %e, "couldn't save the session");
-            }
+        let due = self.last_save + Duration::from_secs(2);
+        let now = Instant::now();
+        if !force && now < due {
+            return Some(due);
         }
+        self.last_save = now;
+        if let Err(e) = profile.save_session(&self.shell.browser.session()) {
+            tracing::warn!(error = %e, "couldn't save the session");
+        }
+        None
     }
 
     /// Tells pages about the wheel, and about their elements that scrolled.
@@ -911,8 +950,16 @@ impl WindowState {
         let action = match action {
             Action::PageGeometry { tab, nav, list: crate::shell::LayoutRef(list) } => {
                 // Once per layout: each element's border box (the union of its regions).
-                let key = (nav, std::sync::Arc::as_ptr(&list) as usize);
-                if self.geometry_sent.insert(tab, key) != Some(key) {
+                let (at, now) = (std::sync::Arc::as_ptr(&list) as usize, Instant::now());
+                let last = self.geometry_sent.get(&tab).filter(|l| l.0 == nav);
+                if last.is_none_or(|l| l.2 != at) {
+                    // While the same document animates, scripts don't hear of every step.
+                    if let Some(l) = last.filter(|l| l.1 == list.revision && now < l.3 + GEOMETRY_PACE) {
+                        let due = l.3 + GEOMETRY_PACE;
+                        self.geometry_due = Some(self.geometry_due.map_or(due, |d| d.min(due)));
+                        return;
+                    }
+                    self.geometry_sent.insert(tab, (nav, list.revision, at, now));
                     let msg = oxide_core::script::HostMsg::Layout {
                         revision: list.revision,
                         geometry: list.geometry.clone(),
@@ -932,8 +979,10 @@ impl WindowState {
             }
             Action::PageViewport { tab, nav, width, height } => {
                 // Once per page and size: the page reports its old media until restyled.
-                if self.viewports.insert(tab, (nav, width, height)) != Some((nav, width, height)) {
-                    let media = oxide_css::media::MediaContext { width, height, ..Default::default() };
+                let reduced_motion = self.shell.reduced_motion;
+                let key = (nav, width, height, reduced_motion);
+                if self.viewports.insert(tab, key) != Some(key) {
+                    let media = oxide_css::media::MediaContext { width, height, reduced_motion, ..Default::default() };
                     self.loader.set_viewport(tab, media);
                 }
                 self.last_viewport = Some((width, height));

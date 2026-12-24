@@ -162,9 +162,16 @@ pub enum Rule {
     /// `@font-face`: its descriptors as declarations (`font-family`, `src`,
     /// `font-weight`, `font-style`).
     FontFace(Vec<Declaration>),
-    /// `@keyframes <name>`: only the name is kept (the browser fires animation events
-    /// for animations whose keyframes exist; values don't animate yet).
-    Keyframes(String),
+    /// `@keyframes <name>`.
+    Keyframes(String, Arc<[Keyframe]>),
+}
+
+/// One block of `@keyframes`.
+#[derive(Debug, Clone)]
+pub struct Keyframe {
+    /// 0 to 1, for each of its selectors.
+    pub offsets: Vec<f32>,
+    pub block: Block,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -200,7 +207,7 @@ impl Stylesheet {
                 .map(|r| match r {
                     Rule::Style(_) => 1,
                     Rule::Media { rules, .. } => count(rules),
-                    Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => 0,
+                    Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => 0,
                 })
                 .sum()
         }
@@ -386,24 +393,61 @@ impl<'a> Parser<'a> {
                 }
                 out.push(Rule::FontFace(decls));
             }
+            "keyframes" | "-webkit-keyframes" if block => {
+                let frames = self.keyframes(source);
+                let name = prelude.iter().find(|c| !c.is_ws()).and_then(|c| match c {
+                    ComponentValue::Token(Token::String(s)) => Some(s.clone()),
+                    c => c.ident().map(str::to_string),
+                });
+                out.extend(name.map(|n| Rule::Keyframes(n, frames)));
+            }
             _ => {
                 if block {
                     self.tokens.skip_block();
                 }
-                match name {
-                    "import" => out.extend(import(&prelude)),
-                    "keyframes" | "-webkit-keyframes" if block => {
-                        let name = prelude.iter().find(|c| !c.is_ws()).and_then(|c| match c {
-                            ComponentValue::Token(Token::String(s)) => Some(s.clone()),
-                            c => c.ident().map(str::to_string),
-                        });
-                        out.extend(name.map(Rule::Keyframes));
-                    }
-                    // @page, @namespace, @counter-style… are not used yet.
-                    _ => {}
+                // (@page, @namespace, @counter-style… are not used yet.)
+                if name == "import" {
+                    out.extend(import(&prelude));
                 }
             }
         }
+    }
+}
+
+impl Parser<'_> {
+    /// The blocks of an `@keyframes`, up to its closing brace.
+    fn keyframes(&mut self, source: &Arc<Source>) -> Arc<[Keyframe]> {
+        let mut out = Vec::new();
+        loop {
+            match self.peek() {
+                None => break,
+                Some(Token::CloseCurly) => {
+                    self.next_tok();
+                    break;
+                }
+                Some(_) => {}
+            }
+            let (prelude, end) = self.prelude(false, false);
+            if end == PreludeEnd::NoBlock {
+                continue;
+            }
+            let start = self.tokens.position() as u32;
+            let end = self.tokens.skip_block() as u32;
+            let offset = |s: &[ComponentValue]| match s.iter().filter(|c| !c.is_ws()).collect::<Vec<_>>()[..] {
+                [ComponentValue::Token(Token::Percentage(p))] if (0.0..=100.0).contains(p) => Some(p / 100.0),
+                [c] => c.ident().and_then(|i| match i.to_ascii_lowercase().as_str() {
+                    "from" => Some(0.0),
+                    "to" => Some(1.0),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let offsets: Option<Vec<f32>> = prelude.split(|c| *c == ComponentValue::Token(Token::Comma)).map(offset).collect();
+            if let Some(offsets) = offsets {
+                out.push(Keyframe { offsets, block: Block { source: source.clone(), start, end, parsed: OnceLock::new() } });
+            }
+        }
+        out.into()
     }
 }
 
@@ -619,7 +663,7 @@ mod tests {
         );
         let Rule::Media { rules, .. } = &s.rules[0] else { panic!() };
         assert_eq!(rules.len(), 3, "{rules:?}");
-        assert!(matches!(&rules[2], Rule::Keyframes(k) if k == "k"));
+        assert!(matches!(&rules[2], Rule::Keyframes(k, _) if k == "k"));
         assert_eq!(s.rules.len(), 3, "{:?}", s.rules);
     }
 

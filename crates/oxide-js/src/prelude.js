@@ -1225,7 +1225,6 @@
       return png.length ? 'data:image/png;base64,' + btoa(byteString(png)) : 'data:,';
     }
     toBlob(cb, type) { const u = this.toDataURL(type); setTimeout(() => cb(u === 'data:,' ? null : new Blob([Uint8Array.from(atob(u.slice(22)), (c) => c.charCodeAt(0))], { type: 'image/png' })), 0); }
-    animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, onfinish: null }; }
   }
   // What `el.innerHTML = html` would make inside `context`, as nodes.
   function parseIn(context, html) {
@@ -4968,7 +4967,7 @@
   // (`for…in` doesn't list them).
   const ownerId = Symbol('id'), ownerPseudo = Symbol('pseudo');
   const computedMembers = Object.create(CSSStyleDeclaration.prototype);
-  const computedValue = (d, k) => { cssom.flush(); return O.computed(d[ownerId], d[ownerPseudo], propertyName(k)) ?? ''; };
+  const computedValue = (d, k) => { cssom.flush(); animations.flush(); return O.computed(d[ownerId], d[ownerPseudo], propertyName(k)) ?? ''; };
   const namesOf = (d) => (O.computed(d[ownerId], d[ownerPseudo], 'display') === null ? [] : computedNames);
   for (const [k, value] of Object.entries({
     _write: readOnly, setProperty: readOnly, removeProperty: readOnly,
@@ -4988,11 +4987,17 @@
     location: global.location, fetch: (u) => startFetch(u, {}), base64: (b) => btoa(byteString(b)), eventHandler,
     loaded: () => (readyState === 'complete' ? Promise.resolve() : new Promise((r) => global.addEventListener('load', r, { once: true }))),
   });
-  // Rules scripts change are handed over together, a little later; what depends on them can't
-  // be measured before that.
+  const animations = global.__oxide_animations({
+    O, document, DOMException, EventTarget, Event, Element, dispatch, trusted, eventHandler, idOf, methods: Element.prototype,
+    setTimer: (f, ms) => addTimer(f, ms, false, [], false), clearTimer: global.clearTimeout,
+  });
+  delete global.__oxide_animations;
+  Object.assign(global, animations.globals);
+  // Rules and animations scripts change are handed over together, a little later; what
+  // depends on them can't be measured before that.
   for (const name of ['rect', 'pageRect', 'metrics', 'hitTest', 'scrollers', 'scrollState', 'scrollTo', 'elScroll', 'setElScroll']) {
     const measure = O[name];
-    O[name] = (...args) => { cssom.flush(); return measure(...args); };
+    O[name] = (...args) => { cssom.flush(); animations.flush(); return measure(...args); };
   }
   delete global.__oxide_cssom;
   documentFonts = cssom.fonts;
@@ -5648,10 +5653,10 @@
   global.__oxide_fire = (id, type) => { const el = wrap(id); if (el) dispatch(el, new Event(type)); };
   // CSS transition and animation events (scheduled by the browser from restyles; values
   // don't animate yet). They bubble, can't be cancelled, and only reach connected elements.
-  global.__oxide_motion = (id, type, name, elapsed) => {
+  global.__oxide_motion = (id, type, name, elapsed, pseudoElement) => {
     const el = wrap(id);
     if (!el || !el.isConnected) return;
-    const init = { bubbles: true, cancelable: false, elapsedTime: elapsed, pseudoElement: '' };
+    const init = { bubbles: true, cancelable: false, elapsedTime: elapsed, pseudoElement };
     const ev = type.startsWith('transition') ? new TransitionEvent(type, { ...init, propertyName: name }) : new AnimationEvent(type, { ...init, animationName: name });
     dispatch(el, trusted(ev));
   };
@@ -5694,6 +5699,7 @@
     clearTimeout(resizeDue); resizeDue = 0;
     dispatch(global, new Event('resize')); mediaChanged();
   };
+  global.__oxide_media = mediaChanged;
   global.__oxide_resize = () => { clearTimeout(resizeDue); resizeDue = setTimeout(fireResize, 200); };
   // Images the parser created load like any other.
   updateImagesIn(0);

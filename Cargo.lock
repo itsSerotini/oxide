@@ -2578,6 +2578,7 @@ name = "oxide-bench"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "image",
  "mimalloc",
  "oxide-core",
  "oxide-css",
@@ -2587,6 +2588,8 @@ dependencies = [
  "oxide-layout",
  "oxide-net",
  "oxide-ui",
+ "pollster",
+ "postcard",
  "url",
  "windows-sys 0.61.2",
 ]
@@ -2641,6 +2644,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "glyphon",
+ "pollster",
  "tracing",
  "wgpu",
  "winit",

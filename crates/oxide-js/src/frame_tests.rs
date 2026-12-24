@@ -36,6 +36,7 @@ fn document(url: &str, html: &str) -> FrameDocument {
         scripts: true,
         url,
         viewport: (300.0, 150.0),
+        reduced_motion: false,
     }
 }
 

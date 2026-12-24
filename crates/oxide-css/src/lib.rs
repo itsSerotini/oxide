@@ -8,8 +8,10 @@
 //! - [`style`]: the cascade — rule bucketing, parallel selector matching (rayon),
 //!   origin/importance ordering, inheritance, custom properties, computed values.
 
+pub mod animate;
 pub mod cssom;
 pub mod dependence;
+pub mod easing;
 pub mod grid;
 pub mod media;
 pub mod motion;
@@ -24,4 +26,4 @@ pub mod values;
 
 pub use parser::{Declaration, Rule, Stylesheet, parse_stylesheet};
 pub use selector::ElementState;
-pub use style::{ComputedStyle, Origin, StyleContext, Styles, compute_styles, restyle_for_state, restyle_subtrees, supports};
+pub use style::{ComputedStyle, Origin, StyleContext, Styles, compute_styles, restyle::Restyler, supports};

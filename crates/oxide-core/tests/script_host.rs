@@ -247,6 +247,26 @@ fn media_queries_and_viewport_units_follow_the_viewport() {
 }
 
 #[test]
+fn a_page_hears_of_its_new_size_before_its_layout() {
+    let (mut loader, tab, page) = load(
+        "<script>const log = []; for (const e of ['resize', 'scroll']) addEventListener(e, () => { log.push(e); document.title = log });
+         matchMedia('(max-width: 500px)').onchange = () => log.push('media')</script>",
+    );
+    for (width, y, events) in [(400.0, 10.0, "resize,media,scroll"), (600.0, 20.0, "resize,media,scroll,resize,media,scroll")] {
+        loader.set_viewport(tab, MediaContext { width, ..page.media });
+        // `resize` waits for the layout. Did that come first, it would come much later.
+        let geometry = Arc::new(oxide_layout::Geometry::default());
+        loader.send(tab, HostMsg::Layout { revision: page.document.revision, geometry, width, height: 1000.0 });
+        loader.send(tab, HostMsg::Scroll(0.0, y));
+        let title = wait(&mut loader, |e| match e {
+            LoadEvent::Updated { page, .. } => page.title.clone().filter(|t| t.split(',').count() >= events.split(',').count()),
+            _ => None,
+        });
+        assert_eq!(title, events);
+    }
+}
+
+#[test]
 fn resizing_a_page_that_doesnt_depend_on_the_viewport_restyles_nothing() {
     let (mut loader, tab, page) = load("<style>p { color: red; width: 50% }</style><p>x</p>");
     loader.set_viewport(tab, MediaContext { width: 333.0, height: 222.0, ..page.media });
@@ -968,8 +988,7 @@ fn images_a_script_adds_are_fetched_and_report_load_and_error() {
 
 #[test]
 fn css_transition_and_animation_events_fire_after_restyles() {
-    // YouTube's guide waited forever for `transitionend`: the browser now schedules the
-    // events from its restyle diff (values still jump; only the events are timed).
+    // YouTube's guide waited forever for `transitionend`.
     let html = r#"<style>
         @keyframes pop { to { opacity: 1 } }
         #box { transition: opacity 40ms 10ms }
@@ -1000,6 +1019,48 @@ fn css_transition_and_animation_events_fire_after_restyles() {
         "transitionrun:opacity:0.00:box:true animationstart:pop:0.00:box:true transitionstart:opacity:0.00:box:true \
          transitionend:opacity:0.04:box:true animationend:pop:0.06:box:true"
     );
+}
+
+/// The page's process and the browser agree about what moves, however it was started.
+#[test]
+fn pages_see_and_show_values_that_move() {
+    let html = r#"<style>
+        #a { transition: width 200ms linear; width: 0 } #a.on { width: 100px }
+        @keyframes k { from { height: 0 } to { height: 80px } }
+    </style><div id=a></div><div id=b></div><p id=log></p>
+    <script>
+        const [a, b, log] = ['a', 'b', 'log'].map((i) => document.getElementById(i));
+        const width = () => parseFloat(getComputedStyle(a).width);
+        let last = -1, steps = 0, back = 0;
+        setTimeout(() => {
+            b.animate({ opacity: [0, 1] }, { duration: 300 }).finished.then(() => { log.textContent += ' finished'; });
+            a.className = 'on';
+            const look = () => {
+                const w = width();
+                if (w < last) back++; else if (w > last && w > 0 && w < 100) steps++;
+                last = w;
+                if (w < 100) setTimeout(look, 10);
+            };
+            look();
+        }, 50);
+        a.addEventListener('transitionend', () => { log.textContent += ` ended:${width()}:${steps > 3}:${back}`; });
+    </script>"#;
+    let (mut loader, _tab, page) = load(html);
+    let (a, b) = (by_id(&page.document, "a"), by_id(&page.document, "b"));
+    let (mut animated, mut most) = ([false; 2], 0);
+    let page = wait(&mut loader, |e| match e {
+        LoadEvent::Updated { page, .. } => {
+            let targets: Vec<_> = page.animations.targets().map(|t| t.node).collect();
+            animated = [animated[0] | targets.contains(&a), animated[1] | targets.contains(&b)];
+            most = most.max(targets.len());
+            let t = page.document.text_content(by_id(&page.document, "log"));
+            (t.contains("ended") && t.contains("finished") && page.animations.is_empty()).then(|| page.clone())
+        }
+        _ => None,
+    });
+    assert_eq!((animated, most), ([true; 2], 2));
+    let log = page.document.text_content(by_id(&page.document, "log"));
+    assert!(log.contains("ended:100:true:0"), "{log}");
 }
 
 /// Styles scripts add count (they used to be ignored): `<style>` text, `insertRule`,

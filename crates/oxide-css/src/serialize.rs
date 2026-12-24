@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use crate::easing::Easing;
 use crate::grid::GridLine;
 use crate::paint::ImageSource;
 use crate::style::*;
@@ -23,9 +24,13 @@ pub const PROPERTIES: &[&str] = &[
     "align-items",
     "align-self",
     "animation-delay",
+    "animation-direction",
     "animation-duration",
+    "animation-fill-mode",
     "animation-iteration-count",
     "animation-name",
+    "animation-play-state",
+    "animation-timing-function",
     "background-color",
     "background-image",
     "background-position",
@@ -121,6 +126,7 @@ pub const PROPERTIES: &[&str] = &[
     "transition-delay",
     "transition-duration",
     "transition-property",
+    "transition-timing-function",
     "translate",
     "vertical-align",
     "visibility",
@@ -190,6 +196,10 @@ fn image(i: &Option<ImageSource>) -> Option<String> {
 
 fn seconds(list: &[f32]) -> String {
     list.iter().map(|s| format!("{}s", num(*s))).collect::<Vec<_>>().join(", ")
+}
+
+fn list<T>(list: &[T], one: impl Fn(&T) -> String) -> String {
+    list.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
 fn names(list: &[String]) -> String {
@@ -372,6 +382,11 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "transition-property" => names(&s.motion.transition_property),
         "transition-duration" => seconds(&s.motion.transition_duration),
         "transition-delay" => seconds(&s.motion.transition_delay),
+        "transition-timing-function" => list(&s.motion.transition_easing, Easing::to_css),
+        "animation-timing-function" => list(&s.motion.animation_easing, Easing::to_css),
+        "animation-direction" => list(&s.motion.animation_direction, |d| d.as_str().into()),
+        "animation-fill-mode" => list(&s.motion.animation_fill, |f| f.as_str().into()),
+        "animation-play-state" => list(&s.motion.animation_play, |p| p.as_str().into()),
         "animation-name" => names(&s.motion.animation_name),
         "animation-duration" => seconds(&s.motion.animation_duration),
         "animation-delay" => seconds(&s.motion.animation_delay),

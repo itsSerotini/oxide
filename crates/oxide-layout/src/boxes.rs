@@ -2,21 +2,37 @@
 
 use std::sync::Arc;
 
-use oxide_css::style::{Display, Float, Overflow, Position};
+use oxide_css::style::{Display, Float, ListStyleType, Overflow, Position};
 use oxide_css::values::clamp_length;
 use oxide_css::{ComputedStyle, Styles};
 use oxide_html::{Document, FormState, NodeData, NodeId};
 
 use crate::display::Hit;
 
-#[derive(Debug)]
+/// A text field being edited: the caret and the selection (in chars), and the text being
+/// composed with an input method.
+#[derive(Debug, PartialEq)]
+pub struct Editing {
+    pub caret: usize,
+    pub selection: Option<(usize, usize)>,
+    pub preedit: String,
+}
+
+/// A control the user can type in.
+#[derive(Debug, PartialEq)]
+pub struct Field {
+    /// It has the focus.
+    pub editing: Option<Editing>,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Replaced {
     /// `<img>`, `<video>`, `<canvas>`, `<iframe>`…. With `by_node`, the browser paints the
     /// element's content (an image, a frame); the others are placeholders.
     Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, by_node: bool },
     /// Form controls showing text: buttons, selects and text fields. `rows` is a
     /// `<textarea>`'s visible line count (0 for single-line controls).
-    Control { text: String, placeholder: bool, width: f32, rows: u32 },
+    Control { text: String, placeholder: bool, width: f32, rows: u32, field: Option<Field> },
     /// A checkbox or radio button (13×13), drawn natively.
     Check { checked: bool, radio: bool },
 }
@@ -47,6 +63,33 @@ pub enum InlineItem {
     },
 }
 
+impl InlineItem {
+    /// Whether `o` is the same item, apart from the boxes inside.
+    fn is_like(&self, o: &InlineItem) -> bool {
+        use InlineItem::*;
+        match (self, o) {
+            (Text { text: a, style: sa, link: la }, Text { text: b, style: sb, link: lb }) => a == b && la == lb && same_style(sa, sb),
+            (Start { style: a, node: na }, Start { style: b, node: nb }) | (End { style: a, node: na }, End { style: b, node: nb }) => {
+                na == nb && same_style(a, b)
+            }
+            (Atomic { link: a, .. }, Atomic { link: b, .. }) => a == b,
+            (Break { style: a }, Break { style: b }) => same_style(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Whether two styles are the same to layout, which doesn't use custom properties (there
+/// can be thousands).
+fn same_style(a: &Arc<ComputedStyle>, b: &Arc<ComputedStyle>) -> bool {
+    if Arc::ptr_eq(a, b) || Arc::ptr_eq(&a.custom, &b.custom) {
+        return a == b;
+    }
+    let mut a = (**a).clone();
+    a.custom = b.custom.clone();
+    a == **b
+}
+
 #[derive(Debug)]
 pub enum BoxKind {
     /// A block container whose children are all block-level boxes.
@@ -60,6 +103,50 @@ pub enum BoxKind {
     Replaced(Replaced),
 }
 
+/// What layout needs to know about a box's element besides its style.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Attrs {
+    pub button: bool,
+    pub colspan: usize,
+    /// 0 means "to the end of the table".
+    pub rowspan: usize,
+    /// How many columns a `<col>` stands for.
+    pub span: usize,
+    /// A list item's number.
+    pub ordinal: i64,
+}
+
+impl Attrs {
+    /// Those of a box without an element.
+    const NONE: Self = Self { button: false, colspan: 1, rowspan: 1, span: 1, ordinal: 1 };
+
+    fn of(doc: &Document, n: NodeId, style: &ComputedStyle) -> Self {
+        let Some(e) = doc.element(n) else { return Self::NONE };
+        let number = |a: &str| e.attr(a).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1);
+        use ListStyleType::*;
+        let numbered = style.display == Display::ListItem
+            && !matches!(style.list_style_type, None | Disc | Circle | Square | DisclosureOpen | DisclosureClosed);
+        Self {
+            button: &*e.name == "button",
+            colspan: number("colspan").clamp(1, 1000),
+            rowspan: number("rowspan").min(65534),
+            span: number("span").clamp(1, 1000),
+            ordinal: if numbered { ordinal(doc, n) } else { 1 },
+        }
+    }
+}
+
+/// The number of list item `n`: its `value`, or else its place in the list.
+fn ordinal(doc: &Document, n: NodeId) -> i64 {
+    let number = |e: NodeId, a: &str| doc.element(e).and_then(|e| e.attr(a)).and_then(|v| v.trim().parse::<i64>().ok());
+    if let Some(v) = number(n, "value") {
+        return v;
+    }
+    let start = doc.parent_element(n).and_then(|p| number(p, "start")).unwrap_or(1);
+    let before = std::iter::successors(doc.prev_element_sibling(n), |c| doc.prev_element_sibling(*c));
+    start.saturating_add(before.filter(|c| doc.element(*c).is_some_and(|e| &*e.name == "li")).count() as i64)
+}
+
 #[derive(Debug)]
 pub struct LayoutBox {
     pub node: Option<NodeId>,
@@ -70,9 +157,35 @@ pub struct LayoutBox {
     pub link: Option<NodeId>,
     /// Its place in tree order, for painting ([`LayoutBox::number`]).
     pub order: u32,
+    pub attrs: Attrs,
 }
 
 impl LayoutBox {
+    /// This subtree's boxes in the order [`number`](Self::number) counts them.
+    pub fn in_order<'t>(&'t self, out: &mut Vec<&'t LayoutBox>) {
+        out.push(self);
+        if let BoxKind::Inline(items) = &self.kind {
+            for i in items {
+                if let InlineItem::Atomic { lbox, .. } = i {
+                    lbox.in_order(out);
+                }
+            }
+        }
+        for c in &self.children {
+            c.in_order(out);
+        }
+    }
+
+    /// Whether `o` is the same box, apart from the boxes inside.
+    pub(crate) fn is_like(&self, o: &LayoutBox) -> bool {
+        let kind = match (&self.kind, &o.kind) {
+            (BoxKind::Inline(a), BoxKind::Inline(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.is_like(b)),
+            (BoxKind::Replaced(a), BoxKind::Replaced(b)) => a == b,
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        };
+        kind && self.node == o.node && self.link == o.link && self.attrs == o.attrs && same_style(&self.style, &o.style)
+    }
+
     /// Numbers this subtree's boxes in tree order, from `next`.
     pub fn number(&mut self, next: &mut u32) {
         self.order = *next;
@@ -161,7 +274,15 @@ impl<'a> Builder<'a> {
         }
         let link = if is_link(self.doc, n) { Some(n) } else { link };
         if let Some(r) = self.replaced(n, &style) {
-            return Some(LayoutBox { node: Some(n), style, kind: BoxKind::Replaced(r), children: Vec::new(), link, order: 0 });
+            return Some(LayoutBox {
+                node: Some(n),
+                attrs: Attrs::of(self.doc, n, &style),
+                style,
+                kind: BoxKind::Replaced(r),
+                children: Vec::new(),
+                link,
+                order: 0,
+            });
         }
         let kind_hint = match style.display {
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => Some(BoxKind::Flex),
@@ -175,11 +296,19 @@ impl<'a> Builder<'a> {
             Some(BoxKind::Flex) => {
                 // Every in-flow child of a flex container is a flex item (anonymous for text).
                 let kids = self.block_level_children(children, &style, true);
-                LayoutBox { node: Some(n), style, kind: BoxKind::Flex, children: kids, link, order: 0 }
+                LayoutBox {
+                    node: Some(n),
+                    attrs: Attrs::of(self.doc, n, &style),
+                    style,
+                    kind: BoxKind::Flex,
+                    children: kids,
+                    link,
+                    order: 0,
+                }
             }
             Some(kind @ (BoxKind::Table | BoxKind::TableRow)) => {
                 let kids = self.block_level_children(children, &style, false);
-                LayoutBox { node: Some(n), style, kind, children: kids, link, order: 0 }
+                LayoutBox { node: Some(n), attrs: Attrs::of(self.doc, n, &style), style, kind, children: kids, link, order: 0 }
             }
             Some(BoxKind::TableCell) | None => {
                 let mut b = self.container(n, style, children, link);
@@ -189,6 +318,7 @@ impl<'a> Builder<'a> {
                             // Cells keep their inline content in an anonymous child.
                             let anon = LayoutBox {
                                 node: None,
+                                attrs: Attrs::NONE,
                                 style: anonymous_style(&b.style),
                                 kind: BoxKind::Inline(items),
                                 children: Vec::new(),
@@ -264,11 +394,12 @@ impl<'a> Builder<'a> {
                         placeholder: false,
                         width: 0.0,
                         rows: 0,
+                        field: None,
                     },
                     _ => {
                         let (text, placeholder) = self.field_text(n);
                         let cols = e.attr("size").and_then(|s| s.parse::<f32>().ok()).filter(sane).unwrap_or(20.0).min(10_000.0);
-                        Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: 0 }
+                        Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: 0, field: self.field(n) }
                     }
                 }
             }
@@ -276,7 +407,7 @@ impl<'a> Builder<'a> {
                 let cols = e.attr("cols").and_then(|s| s.parse::<f32>().ok()).filter(sane).unwrap_or(20.0).min(10_000.0);
                 let (text, placeholder) = self.field_text(n);
                 let rows = e.attr("rows").and_then(|s| s.trim().parse::<u32>().ok()).filter(|r| *r > 0).unwrap_or(2);
-                Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: rows.min(1000) }
+                Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: rows.min(1000), field: self.field(n) }
             }
             "select" => {
                 // The selected option (or the first), with a marker that it opens.
@@ -285,10 +416,20 @@ impl<'a> Builder<'a> {
                     .shown_option(n)
                     .map(|o| self.doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" "))
                     .unwrap_or_default();
-                Replaced::Control { text: format!("{label}  \u{25BE}"), placeholder: false, width: 0.0, rows: 0 }
+                Replaced::Control { text: format!("{label}  \u{25BE}"), placeholder: false, width: 0.0, rows: 0, field: None }
             }
             _ => return None,
         })
+    }
+
+    /// The state of control `n`, if the user can type in it.
+    fn field(&self, n: NodeId) -> Option<Field> {
+        let editing = self.form.caret_in(n).map(|caret| Editing {
+            caret,
+            selection: self.form.selection_in(n),
+            preedit: self.form.preedit.clone().unwrap_or_default(),
+        });
+        oxide_html::form::is_text_field(self.doc, n).then_some(Field { editing })
     }
 
     /// What a text field shows: its value (masked for passwords), else its placeholder.
@@ -335,7 +476,7 @@ impl<'a> Builder<'a> {
             }
             d => {
                 let kind = if text.is_empty() { BoxKind::Block } else { BoxKind::Inline(vec![text_item(text)]) };
-                let b = LayoutBox { node: None, style: ps.clone(), kind, children: Vec::new(), link, order: 0 };
+                let b = LayoutBox { node: None, attrs: Attrs::NONE, style: ps.clone(), kind, children: Vec::new(), link, order: 0 };
                 if d.is_inline_level() && ps.float == Float::None {
                     out.push(Child::Inline(InlineItem::Atomic { lbox: Box::new(b), link }));
                 } else {
@@ -363,6 +504,7 @@ impl<'a> Builder<'a> {
                     let style = b.clone();
                     out.push(Child::Block(LayoutBox {
                         node: None,
+                        attrs: Attrs::NONE,
                         style,
                         kind: BoxKind::Block,
                         children: Vec::new(),
@@ -430,10 +572,10 @@ impl<'a> Builder<'a> {
                 })
                 .collect();
             let kind = if has_content(&items) { BoxKind::Inline(items) } else { BoxKind::Block };
-            return LayoutBox { node: Some(n), style, kind, children: Vec::new(), link, order: 0 };
+            return LayoutBox { node: Some(n), attrs: Attrs::of(self.doc, n, &style), style, kind, children: Vec::new(), link, order: 0 };
         }
         let kids = self.block_level_children(children, &style, false);
-        LayoutBox { node: Some(n), style, kind: BoxKind::Block, children: kids, link, order: 0 }
+        LayoutBox { node: Some(n), attrs: Attrs::of(self.doc, n, &style), style, kind: BoxKind::Block, children: kids, link, order: 0 }
     }
 
     /// Wraps runs of inline children in anonymous blocks.
@@ -454,6 +596,7 @@ impl<'a> Builder<'a> {
                 if shows(&items) {
                     out.push(LayoutBox {
                         node: None,
+                        attrs: Attrs::NONE,
                         style: anonymous_style(style),
                         kind: BoxKind::Inline(items),
                         children: Vec::new(),

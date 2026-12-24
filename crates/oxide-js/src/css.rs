@@ -8,12 +8,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use oxide_css::ElementState;
+use oxide_css::animate::{Part, Target};
 use oxide_css::media::{MediaContext, MediaList};
 use oxide_css::parser::{Rule, parse_values, to_css};
 use oxide_css::serialize::{PROPERTIES, Used, property};
 use oxide_css::sheets::{SheetPart, SheetStore, base_url};
 use oxide_css::style::resolve::{Resolved, Resolver};
+use oxide_css::{ElementState, Restyler, StyleContext};
 use oxide_html::{Document, NodeData, NodeId};
 use url::Url;
 
@@ -48,6 +49,9 @@ pub(crate) struct Styles {
     /// Styles worked out since the document or its state last changed.
     done: Resolved,
     done_for: Option<(u64, ElementState)>,
+    /// The last styles of the whole document, and the document as it was.
+    all: Option<(Arc<Document>, Arc<oxide_css::Styles>)>,
+    restyler: Restyler,
     /// The first `<base href>`, with the generation it was looked up in.
     base: Option<(u64, Option<String>)>,
 }
@@ -55,6 +59,13 @@ pub(crate) struct Styles {
 /// Elements that say which stylesheets a document has.
 fn is_sheet_element(doc: &Document, n: NodeId) -> bool {
     doc.element(n).is_some_and(|e| matches!(&*e.name, "style" | "link" | "base"))
+}
+
+impl Styles {
+    /// The document as it was last styled as a whole.
+    pub fn styled_document(&self) -> Option<Arc<Document>> {
+        self.all.as_ref().map(|a| a.0.clone())
+    }
 }
 
 impl State {
@@ -82,8 +93,8 @@ impl State {
         }
     }
 
-    fn media(&self) -> MediaContext {
-        MediaContext { width: self.viewport.0, height: self.viewport.1, ..Default::default() }
+    pub fn media(&self) -> MediaContext {
+        MediaContext { width: self.viewport.0, height: self.viewport.1, reduced_motion: self.reduced_motion, ..Default::default() }
     }
 
     /// The URL relative URLs in the page resolve against.
@@ -184,14 +195,35 @@ impl State {
         !current || self.styles.selected_attributes.contains(&oxide_html::Atom::from(attr))
     }
 
+    /// The document's stylesheets as they are now.
+    pub fn sheets_now(&mut self) -> &[oxide_css::Stylesheet] {
+        self.resolver().sheets()
+    }
+
     /// Every element's style in the document as it is now.
-    pub fn all_styles(&mut self) -> oxide_css::Styles {
+    pub fn all_styles(&mut self) -> Arc<oxide_css::Styles> {
+        let (doc, sheets) = (Arc::new(self.doc.clone()), self.sheet_generation);
+        self.styles_of(doc, self.estate, sheets)
+    }
+
+    /// Every element's style in a document of a moment ago, with the sheets of then.
+    pub fn styles_of(&mut self, now: Arc<Document>, state: ElementState, sheets: u64) -> Arc<oxide_css::Styles> {
         self.resolver();
-        let r = &self.styles.resolver.as_ref().expect("just made").2;
-        r.styles(&self.doc, self.estate)
+        let media = self.media();
+        let then = (sheets != self.sheet_generation).then(|| self.styles.store.assemble(&now, &self.loaded_from, &media).sheets);
+        let Styles { resolver, all, restyler, .. } = &mut self.styles;
+        let sheets: Vec<_> = then.as_deref().unwrap_or_else(|| resolver.as_ref().expect("just made").2.sheets()).iter().collect();
+        let ctx = StyleContext { media, state };
+        let styles = Arc::new(match all.take() {
+            Some((doc, styles)) => restyler.restyle(&doc, &styles, &now, &sheets, &ctx),
+            None => restyler.style(&now, &sheets, &ctx),
+        });
+        *all = Some((now, styles.clone()));
+        styles
     }
 
     pub fn computed(&mut self, id: NodeId, pseudo: &str, name: &str) -> Option<String> {
+        let looked = self.look();
         self.resolver();
         let now = (self.generation, self.estate);
         if self.styles.done_for != Some(now) {
@@ -206,7 +238,13 @@ impl State {
             "" => (r.style(&self.doc, self.estate, done, id)?, Used { size: own, container: outer }),
             p => (r.pseudo(&self.doc, self.estate, done, id, p == "before")?, Used { size: None, container: own }),
         };
-        property(&style, name, &used)
+        let part = match pseudo {
+            "" => Part::Element,
+            "before" => Part::Before,
+            _ => Part::After,
+        };
+        let moving = self.moving_style(looked.as_ref(), Target { node: id, part }, &style);
+        property(moving.as_deref().unwrap_or(&style), name, &used)
     }
 }
 

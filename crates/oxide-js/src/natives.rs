@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use oxide_css::ElementState;
-use oxide_css::media::{MediaContext, MediaList};
+use oxide_css::media::MediaList;
 use oxide_css::parser::parse_values;
 use oxide_css::selector::{Selector, parse_list};
 use oxide_html::{Document, FormState, NodeData, NodeId};
@@ -217,6 +217,9 @@ pub(crate) struct State {
     pub doc: Document,
     pub url: Url,
     pub viewport: (f32, f32),
+    /// The user wants less motion.
+    pub reduced_motion: bool,
+    pub motion: crate::motion::Motion,
     pub dirty: bool,
     /// Counts changes to the document, and to what decides its stylesheets.
     pub generation: u64,
@@ -432,6 +435,8 @@ impl State {
         State {
             doc,
             viewport,
+            reduced_motion: false,
+            motion: Default::default(),
             dirty: false,
             generation: 0,
             sheet_generation: 0,
@@ -1540,8 +1545,7 @@ fn post_message(c: &mut Call) -> Result<Value> {
 
 fn match_media(c: &mut Call) -> Result<Value> {
     let q = c.str(0)?;
-    let (w, h) = with(|st| st.viewport);
-    let mc = MediaContext { width: w, height: h, ..Default::default() };
+    let mc = with(|st| st.media());
     Ok(Value::from(MediaList::parse(&parse_values(&q)).matches(&mc)))
 }
 
@@ -2070,7 +2074,7 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("takeNode", take_node, 2),
         ("realm", realm, 0),
     ];
-    [table, crate::geometry::NATIVES, crate::css::NATIVES, crate::text::NATIVES, crate::write::NATIVES].concat()
+    [table, crate::geometry::NATIVES, crate::css::NATIVES, crate::motion::NATIVES, crate::text::NATIVES, crate::write::NATIVES].concat()
 }
 
 /// `OXIDE_TRACE_DOM=1`: logs destructive DOM operations (debugging aid).

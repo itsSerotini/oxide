@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::parser::ComponentValue as CV;
 use crate::tokenizer::Token;
 use crate::values::{self, ColorValue, LengthContext, LengthPercentage as LP, significant};
@@ -224,7 +226,7 @@ pub fn image_source(v: &[CV], ctx: &LengthContext) -> Option<Option<ImageSource>
 }
 
 /// One `box-shadow` layer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Shadow {
     pub x: f32,
     pub y: f32,
@@ -269,7 +271,7 @@ pub fn box_shadow(v: &[CV], ctx: &LengthContext) -> Option<Arc<[Shadow]>> {
 
 /// A 2D transform reduced to scale and translation (applied about the origin).
 /// Rotation and skew aren't rendered: such transforms are kept as identity.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Transform {
     pub sx: f32,
     pub sy: f32,

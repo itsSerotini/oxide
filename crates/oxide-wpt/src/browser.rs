@@ -27,7 +27,7 @@ const LIMITS: (Duration, Duration) = (Duration::from_secs(15), Duration::from_se
 pub struct Browser {
     root: PathBuf,
     server: Server,
-    text: oxide_gfx::TextSystem,
+    layouter: oxide_ui::webview::PageLayouter,
     /// The sizes of `<iframe>`s.
     embeds: HashMap<(TabId, NodeId), (f32, f32)>,
 }
@@ -38,7 +38,7 @@ type LaidOut = HashMap<TabId, (*const Page, MediaContext)>;
 impl Browser {
     pub fn new(root: PathBuf) -> Self {
         let server = Server::start(root.clone()).expect("a local port");
-        Self { root, server, text: oxide_gfx::TextSystem::new(), embeds: HashMap::new() }
+        Self { root, server, layouter: Default::default(), embeds: HashMap::new() }
     }
 
     pub fn run(&mut self, path: &str) -> Outcome {
@@ -112,10 +112,10 @@ impl Browser {
         if (page.media.width, page.media.height) != (media.width, media.height) {
             loader.set_viewport(tab, media);
         }
-        let (list, _) = oxide_ui::webview::lay_out(&mut self.text, page, media.width, media.height);
+        let (list, _) = self.layouter.lay_out(tab, page, media.width, media.height, oxide_css::animate::clock());
         self.embeds.retain(|(t, _), _| *t != tab);
         for item in &list.items {
-            if let oxide_layout::PaintItem::Image { rect, node } = item
+            if let oxide_layout::PaintItem::Image { rect, node, .. } = item
                 && page.document.element(*node).is_some_and(|e| &*e.name == "iframe")
             {
                 self.embeds.insert((tab, *node), (rect.w.round(), rect.h.round()));

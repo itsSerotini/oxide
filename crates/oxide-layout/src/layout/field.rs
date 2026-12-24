@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use oxide_css::style::ComputedStyle;
 
 use super::Ctx;
-use crate::boxes::LayoutBox;
+use crate::boxes::{Editing, Field, LayoutBox};
 use crate::display::{FieldLine, Fragment, Hit, Item, TextField};
 use crate::{FontSpec, Rect};
 
@@ -61,8 +61,8 @@ impl Ctx<'_, '_> {
         &mut self,
         b: &LayoutBox,
         s: &ComputedStyle,
-        text: &str,
-        placeholder: bool,
+        (text, placeholder): (&str, bool),
+        field: Option<&Field>,
         multiline: bool,
         origin: (f32, f32),
         w: f32,
@@ -72,15 +72,15 @@ impl Ctx<'_, '_> {
         let font = FontSpec::from_style(s);
         let lh = font.line_height;
         let base = self.m.baseline(&font);
-        let field = b.node.filter(|&n| oxide_html::form::is_text_field(self.doc, n));
+        let editing = field.and_then(|f| f.editing.as_ref());
         // An IME composition shows at the caret (underlined), and the caret after it.
-        let preedit = field.filter(|&n| self.form.focus == Some(n)).and(self.form.preedit.as_deref()).filter(|p| !p.is_empty());
+        let preedit = editing.filter(|e| !e.preedit.is_empty());
         let mut composed = None;
         let owned;
         let (text, placeholder) = match preedit {
-            Some(p) => {
+            Some(Editing { preedit: p, caret, .. }) => {
                 let mut chars: Vec<char> = if placeholder { Vec::new() } else { text.chars().collect() };
-                let c = self.form.caret.min(chars.len());
+                let c = (*caret).min(chars.len());
                 let n = p.chars().count();
                 chars.splice(c..c, p.chars());
                 composed = Some((c, c + n));
@@ -114,7 +114,7 @@ impl Ctx<'_, '_> {
             .collect();
 
         // The caret (focused field only) and the scroll that keeps it in view.
-        let caret = field.and_then(|n| self.form.caret_in(n)).map(|c| match composed {
+        let caret = editing.map(|e| e.caret).map(|c| match composed {
             Some((_, end)) => end,
             None if placeholder => 0,
             None => c,
@@ -139,7 +139,7 @@ impl Ctx<'_, '_> {
         let mut overflow = shift_x > 0.0 || shift_y > 0.0;
 
         // The selection, under the text: Oxide's accent, translucent.
-        if let Some((a, z)) = field.and_then(|n| self.form.selection_in(n)).filter(|_| !placeholder) {
+        if let Some((a, z)) = editing.and_then(|e| e.selection).filter(|_| !placeholder) {
             for (i, (start, t)) in lines.iter().enumerate() {
                 let end = start + t.chars().count();
                 let (from, to) = (a.max(*start), z.min(end));
@@ -150,7 +150,7 @@ impl Ctx<'_, '_> {
                 }
                 let x0 = xs[i][from - start];
                 let x1 = xs[i][to - start] + if newline { font.size * 0.3 } else { 0.0 };
-                frag.items.push(Item::Rect {
+                frag.inside().items.push(Item::Rect {
                     rect: Rect::new(left + x0, top + i as f32 * lh, x1 - x0, lh),
                     color: oxide_css::values::Rgba { r: 0xD9, g: 0x6B, b: 0x43, a: 0x55 },
                     radius: [0.0; 4],
@@ -165,7 +165,7 @@ impl Ctx<'_, '_> {
             if t.is_empty() || y + lh <= origin.1 || y >= origin.1 + h {
                 continue;
             }
-            frag.items.push(Item::Text {
+            frag.inside().items.push(Item::Text {
                 x: left,
                 y,
                 width: tw.min(w),
@@ -186,20 +186,26 @@ impl Ctx<'_, '_> {
                 if from < to {
                     let (x0, x1) = (xs[i][from - start], xs[i][to - start]);
                     let y = top + i as f32 * lh + base + (font.size * 0.12).max(1.0);
-                    frag.items.push(Item::Rect { rect: Rect::new(left + x0, y.round(), x1 - x0, 1.0), color: s.color, radius: [0.0; 4] });
+                    frag.inside().items.push(Item::Rect {
+                        rect: Rect::new(left + x0, y.round(), x1 - x0, 1.0),
+                        color: s.color,
+                        radius: [0.0; 4],
+                    });
                 }
             }
         }
         if let Some((li, cx)) = caret_pos {
             let mut caret_color = s.color;
             caret_color.a = caret_color.a.max(200);
-            frag.items.push(Item::Rect {
+            frag.inside().items.push(Item::Rect {
                 rect: Rect::new((left + cx).round(), top + li as f32 * lh, 1.0, lh),
                 color: caret_color,
                 radius: [0.0; 4],
             });
         }
-        if let Some(node) = field {
+        if field.is_some()
+            && let Some(node) = b.node
+        {
             let lines = if placeholder { vec![(0, String::new())] } else { lines };
             let field_lines = lines
                 .iter()
@@ -212,7 +218,7 @@ impl Ctx<'_, '_> {
                     xs: if placeholder { vec![0.0] } else { xs[i].clone() },
                 })
                 .collect();
-            frag.items.push(Item::Field(Box::new(TextField {
+            frag.inside().items.push(Item::Field(Box::new(TextField {
                 node,
                 rect: Rect::new(origin.0, origin.1, w, h),
                 lines: field_lines,

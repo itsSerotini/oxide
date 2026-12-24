@@ -20,7 +20,7 @@ mod text;
 
 pub use display::{DisplayList, PaintItem};
 pub use geometry::{Geometry, Scrolled};
-pub use layout::{LayoutStats, layout_document, layout_document_with};
+pub use layout::{LayoutStats, Layouter, layout_document, layout_document_with};
 pub use text::{FixedMeasurer, FontSpec, TextMeasurer};
 
 /// An axis-aligned rectangle in CSS px.

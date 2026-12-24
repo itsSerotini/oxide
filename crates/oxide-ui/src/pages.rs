@@ -51,8 +51,12 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     if tab.load_progress().is_none() && !shell.coming_back.contains_key(&tab.id) {
         shell.browser.note_scroll(tab.id, target);
     }
-    let took = if shell.scroll_jumps.remove(&tab.id) { 0.0 } else { tk.motion.scroll };
-    let scroll = ui.animate(id(("page.scroll", tab.id)), target, took).round();
+    let took = if shell.scroll_jumps.remove(&tab.id) || shell.reduced_motion { 0.0 } else { tk.motion.scroll };
+    let scroll = ui.animate(id(("page.scroll", tab.id)), target, took);
+    // On the way there it moves by whole pixels of the screen, which most of the last
+    // picture can move by too.
+    let there = (scroll - target).abs() < 0.5;
+    let scroll = if there { target.round() } else { (scroll * ui.scale).round() / ui.scale };
 
     let progress = tab.load_progress();
     let height = if tab.hibernated {
@@ -561,7 +565,8 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
             // Painting shapes text with the UI's text system: it needs the page's fonts too.
             crate::webview::register_fonts(ui.text, page);
             let worker = shell.layout_worker.as_mut();
-            let Some(list) = crate::webview::layout_for(&mut shell.layouts, worker, tab.id, tab.nav, page, frame.w, frame.h, ui.text)
+            let Some(list) =
+                crate::webview::layout_for(&mut shell.layouts, worker, tab.id, tab.nav, page, frame.w, frame.h, ui.text, ui.clock)
             else {
                 // A new page's first layout is still being computed: show its canvas.
                 ui.fill(frame, oxide_gfx::Color::WHITE, 0.0);
@@ -596,6 +601,7 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
                 selection,
                 &mut shell.failed,
             );
+            crate::webview::keep_moving(ui, &mut shell.layouts, tab.id, page, frame, &scrolled);
             let mut rects = Vec::new();
             let top = ui.layer();
             frames(ui, shell, tab.id, tab.nav, embeds, actions, &mut rects);
@@ -639,7 +645,7 @@ fn frames(
             oxide_core::frames::FrameLoad::Loaded(page) => {
                 crate::webview::register_fonts(ui.text, &page);
                 let worker = shell.layout_worker.as_mut();
-                match crate::webview::layout_for(&mut shell.layouts, worker, id, nav, &page, e.rect.w, e.rect.h, ui.text) {
+                match crate::webview::layout_for(&mut shell.layouts, worker, id, nav, &page, e.rect.w, e.rect.h, ui.text, ui.clock) {
                     None => ui.fill(e.rect, Color::WHITE, 0.0),
                     Some(list) => {
                         let (vw, vh) = (e.rect.w.round(), e.rect.h.round());
@@ -669,6 +675,7 @@ fn frames(
                             selection,
                             &mut shell.failed,
                         );
+                        crate::webview::keep_moving(ui, &mut shell.layouts, id, &page, e.rect, &scrolled);
                         shell.page_height.insert(id, h);
                         frames(ui, shell, id, nav, inner, actions, rects);
                     }
