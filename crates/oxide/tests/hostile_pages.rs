@@ -4,7 +4,7 @@
 //! scripts. A stack overflow or an abort ends the whole test run.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use oxide_core::TabId;
@@ -19,12 +19,24 @@ use url::Url;
 
 const TIMEOUT: Duration = Duration::from_secs(90);
 
+/// The tests here run side by side. Those that take gigabytes run alone: together they can
+/// need more memory than a computer has free, and then none gets to its end.
+static MEMORY: RwLock<()> = RwLock::new(());
+
+/// Held as long as a test runs. (One that failed is no reason for others to.)
+enum Turn {
+    Shared(#[allow(dead_code)] RwLockReadGuard<'static, ()>),
+    Alone(#[allow(dead_code)] RwLockWriteGuard<'static, ()>),
+}
+
 /// A browser with one tab, laid out as the window does it.
 struct Tab {
     loader: Loader,
     worker: LayoutWorker,
     layouts: HashMap<TabId, CachedLayout>,
     text: oxide_gfx::TextSystem,
+    /// Dropped last, after the loader has ended the page's process.
+    _turn: Turn,
 }
 
 /// How a page ended up.
@@ -37,9 +49,19 @@ enum End {
 
 impl Tab {
     fn new() -> Self {
+        Self::with(Turn::Shared(MEMORY.read().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    fn with(turn: Turn) -> Self {
         let mut loader = Loader::new(oxide_net::HttpsMode::HttpsOnly, Arc::new(|| {})).unwrap();
         loader.set_renderer(RendererMode::Process { exe: env!("CARGO_BIN_EXE_oxide").into() });
-        Self { loader, worker: LayoutWorker::spawn(Arc::new(|| {})), layouts: HashMap::new(), text: oxide_gfx::TextSystem::new() }
+        Self {
+            loader,
+            worker: LayoutWorker::spawn(Arc::new(|| {})),
+            layouts: HashMap::new(),
+            text: oxide_gfx::TextSystem::new(),
+            _turn: turn,
+        }
     }
 
     /// Loads `html` and lays out what it is once its title is `title` (or as loaded).
@@ -88,7 +110,10 @@ impl Tab {
 
 /// Shows each page, and an ordinary one after it. The pages of `shown` must come out.
 fn survive(pages: &[(&str, String, Option<&str>)]) {
-    let mut tab = Tab::new();
+    survive_in(Tab::new(), pages);
+}
+
+fn survive_in(mut tab: Tab, pages: &[(&str, String, Option<&str>)]) {
     for (i, (name, html, title)) in pages.iter().enumerate() {
         let started = Instant::now();
         let end = tab.show(2 * i as u64 + 1, html, *title);
@@ -234,32 +259,36 @@ fn sizes_and_counts_that_explode() {
     ]);
 }
 
-/// Pages that send more than anyone could take, or run out of memory.
+/// Pages that send more than anyone could take, or run out of memory. Alone: see [`MEMORY`].
 #[test]
 fn floods() {
     let run = |s: &str| format!("<title>x</title><p>x</p><script>{s}; document.title = 'done'</script>");
     let done = Some("done");
-    survive(&[
-        ("history", run("for (let i = 0; i < 20000; i++) history.pushState(null, '', '#' + i)"), done),
-        ("console", run("for (let i = 0; i < 300; i++) console.log('x'.repeat(1e6))"), done),
-        ("messages", run("for (let i = 0; i < 200; i++) parent.postMessage('x'.repeat(1e7), '*')"), done),
-        ("requests", run("for (let i = 0; i < 20000; i++) fetch('data:,' + i)"), done),
-        (
-            "cookies and storage",
-            run(
-                "for (let i = 0; i < 2000; i++) { try { document.cookie = i + '=1; Max-Age=9223372036854775807'; localStorage[i] = i } catch {} }",
+    let alone = Tab::with(Turn::Alone(MEMORY.write().unwrap_or_else(PoisonError::into_inner)));
+    survive_in(
+        alone,
+        &[
+            ("history", run("for (let i = 0; i < 20000; i++) history.pushState(null, '', '#' + i)"), done),
+            ("console", run("for (let i = 0; i < 300; i++) console.log('x'.repeat(1e6))"), done),
+            ("messages", run("for (let i = 0; i < 200; i++) parent.postMessage('x'.repeat(1e7), '*')"), done),
+            ("requests", run("for (let i = 0; i < 20000; i++) fetch('data:,' + i)"), done),
+            (
+                "cookies and storage",
+                run(
+                    "for (let i = 0; i < 2000; i++) { try { document.cookie = i + '=1; Max-Age=9223372036854775807'; localStorage[i] = i } catch {} }",
+                ),
+                done,
             ),
-            done,
-        ),
-        ("documents", run("for (let i = 0; i < 200; i++) document.body.append(document.createElement('iframe'))"), done),
-        ("memory in arrays", run("const all = []; for (;;) all.push(new Array(1e6).fill(1.5))"), done),
-        (
-            "memory in strings",
-            run("let s = 'abc'; const all = []; for (;;) { s = s + s.slice(0, 1e6) + all.length; all.push([...s.slice(0, 1e6)]) }"),
-            done,
-        ),
-        ("memory in buffers", run("const all = []; try { for (;;) all.push(new Uint8Array(1e8).fill(1)) } catch {}"), done),
-    ]);
+            ("documents", run("for (let i = 0; i < 200; i++) document.body.append(document.createElement('iframe'))"), done),
+            ("memory in arrays", run("const all = []; for (;;) all.push(new Array(1e6).fill(1.5))"), done),
+            (
+                "memory in strings",
+                run("let s = 'abc'; const all = []; for (;;) { s = s + s.slice(0, 1e6) + all.length; all.push([...s.slice(0, 1e6)]) }"),
+                done,
+            ),
+            ("memory in buffers", run("const all = []; try { for (;;) all.push(new Uint8Array(1e8).fill(1)) } catch {}"), done),
+        ],
+    );
 }
 
 /// As deep as elements are shown, in the layouts that take most of the stack.
