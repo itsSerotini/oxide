@@ -60,6 +60,15 @@ pub fn at(s: &Settings, place: &str) -> Vec<&'static str> {
     names.filter_map(|n| BUTTONS.iter().find(|b| b.name == n).map(|b| b.name)).collect()
 }
 
+/// Leaves out the buttons there is no room for, the one for the settings last of all.
+pub fn fit(buttons: &mut Vec<&'static str>, room: usize) {
+    let gear = buttons.iter().skip(room).find(|b| **b == "settings").copied();
+    buttons.truncate(room);
+    if let (Some(gear), Some(last)) = (gear, buttons.last_mut()) {
+        *last = gear;
+    }
+}
+
 /// Whether tabs are along the top.
 pub fn tabs_on_top(s: &Settings) -> bool {
     s.get("layout.tabs") == "top"

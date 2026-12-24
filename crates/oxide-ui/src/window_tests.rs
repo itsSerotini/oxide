@@ -375,3 +375,57 @@ fn a_page_does_not_reach_the_settings() {
     let nav = w.shell.browser.tab(tab).unwrap().nav;
     assert!(!w.shell.popups.block((tab, nav), "oxide://settings", "a.test".into(), false));
 }
+
+/// With another start than last time's tabs, none of those is loaded, and every workspace
+/// shows something.
+#[test]
+fn a_new_start_asks_for_nothing_old() {
+    for (how, more, tabs) in [("newtab", false, 1), ("pages", false, 2), ("newtab", true, 0), ("session", false, 9)] {
+        let mut old = Browser::with_demo_session();
+        old.open_tab("https://secret.test/");
+        let b = Browser::from_session(old.session(), Vec::new(), Vec::new());
+        let mut shell = Shell::with_browser(ThemeMode::Dark, b);
+        shell.settings.set("start.open", how);
+        shell.settings.set("start.pages", "https://one.test/\nhttps://two.test/");
+        shell.start(more);
+        let asked: Vec<String> = shell.browser.take_load_requests().iter().map(|r| r.url.to_string()).collect();
+        assert_eq!(asked.iter().any(|u| u.contains("secret")), how == "session", "{how}: {asked:?}");
+        if how != "session" {
+            assert_eq!(shell.browser.workspace().tabs.len(), tabs);
+        }
+        let now = shell.browser.active_workspace;
+        for (_, w) in shell.browser.workspaces.iter().enumerate().filter(|(i, _)| !more || *i != now) {
+            assert!(!w.tabs.is_empty() && w.active.is_some(), "{how}");
+        }
+    }
+}
+
+/// However many buttons are there, the address has its place, and so has the way to the
+/// settings.
+#[test]
+fn buttons_leave_room_for_the_address() {
+    let all = crate::layout::button_names().join(" ");
+    for (nav, top) in [(all.as_str(), ""), (all.as_str(), all.as_str()), ("", all.as_str())] {
+        for width in [640.0, 700.0, 1000.0] {
+            let mut w = Window::new("<p>hi");
+            for (k, v) in [("layout.address", "top"), ("layout.nav", nav), ("layout.top", top)] {
+                assert!(w.shell.settings.set(k, v), "{k}");
+            }
+            let theme = w.shell.theme();
+            let rect = |w: &mut Window, id: crate::ui::Id| {
+                (w.state.focus, w.state.focus_visible) = (Some(id), true);
+                w.state.focus_rect = None;
+                let mut ui = Ui::new(&mut w.scene, &mut w.text, theme, &w.input, &mut w.state, Instant::now());
+                crate::chrome::build(&mut ui, &mut w.shell, width, 800.0, &mut Vec::new());
+                ui.finish();
+                w.state.focus_rect
+            };
+            let field = rect(&mut w, crate::ui::id("sb.omnibox")).expect("the address");
+            assert!(field.w >= 120.0, "{width} {field:?}");
+            let end = width - 3.0 * theme.tokens.size.caption_button;
+            let gear = ["layout.nav", "layout.top"].iter().find_map(|p| rect(&mut w, crate::ui::id(("button", *p, "settings"))));
+            let gear = gear.expect("the settings");
+            assert!(gear.right() <= end && field.right() <= end, "{width} {gear:?} {field:?}");
+        }
+    }
+}

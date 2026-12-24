@@ -222,7 +222,7 @@ fn sidebar(ui: &mut Ui, shell: &mut Shell, clip: Rect, at: TabsAt, actions: &mut
             x += b + tk.space.s1;
         }
         let step = b + tk.space.s1;
-        buttons.truncate(((row.right() - x + tk.space.s1) / step).max(0.0) as usize);
+        crate::layout::fit(&mut buttons, ((row.right() - x + tk.space.s1) / step).max(0.0) as usize);
         x = row.right() + tk.space.s1 - buttons.len() as f32 * step;
         for name in buttons {
             crate::layout::draw(ui, shell, "layout.nav", name, Rect::new(x, by, b, b), bg, actions);
@@ -307,7 +307,7 @@ fn sidebar(ui: &mut Ui, shell: &mut Shell, clip: Rect, at: TabsAt, actions: &mut
     let ws_end = workspace_dots(ui, shell, foot.x, fy, bg, actions);
     let step = b + tk.space.s1;
     let mut buttons = crate::layout::at(&shell.settings, "layout.foot");
-    buttons.truncate(((foot.right() - ws_end + tk.space.s1) / step).max(0.0) as usize);
+    crate::layout::fit(&mut buttons, ((foot.right() - ws_end + tk.space.s1) / step).max(0.0) as usize);
     let x = foot.right() + tk.space.s1 - buttons.len() as f32 * step;
     for (i, name) in buttons.into_iter().enumerate() {
         crate::layout::draw(ui, shell, "layout.foot", name, Rect::new(x + i as f32 * step, fy, b, b), bg, actions);
@@ -823,9 +823,14 @@ fn top_bar(ui: &mut Ui, shell: &mut Shell, r: Rect, at: TabsAt, sb_t: f32, actio
             }
         }
     }
-    // Where there is little room the address goes first; what has none is in the palette.
-    let least = if address { 140.0 + nav.len() as f32 * step } else { 0.0 };
-    buttons.truncate(((end - x - least) / step).max(0.0) as usize);
+    // The address always has a place, and leads to the palette, which has what there is no
+    // room for. The buttons beside it share the rest.
+    let mut nav = nav;
+    let least = if address { 140.0 + tk.space.s1 + tk.space.s4 } else { 0.0 };
+    let room = ((end - x - least) / step).max(0.0) as usize;
+    let beside = room - buttons.len().min(if nav.is_empty() { room } else { room.div_ceil(2) });
+    crate::layout::fit(&mut nav, beside);
+    crate::layout::fit(&mut buttons, room - nav.len());
     let mut right = end + tk.space.s1 - buttons.len() as f32 * step;
     let first = right;
     for name in buttons {
