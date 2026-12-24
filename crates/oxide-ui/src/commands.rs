@@ -28,6 +28,14 @@ pub enum Command {
     ToggleDevTools,
     PickElement,
     SwitchWorkspace(usize),
+    /// The search field, whatever a new tab opens.
+    Palette,
+    Settings,
+    Home,
+    ToggleBookmark,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 impl Command {
@@ -53,10 +61,125 @@ impl Command {
         Command::CheckForUpdates,
         Command::ToggleDevTools,
         Command::PickElement,
+        Command::Settings,
+        Command::Home,
+        Command::ToggleBookmark,
+        Command::ZoomIn,
+        Command::ZoomOut,
+        Command::ZoomReset,
     ];
 
-    pub fn title(self) -> &'static str {
+    /// Every command that can have a shortcut, as the settings page lists them.
+    pub const ALL: &[Command] = &[
+        Command::NewTab,
+        Command::CloseTab,
+        Command::DuplicateTab,
+        Command::NextTab,
+        Command::PrevTab,
+        Command::OpenAddress,
+        Command::Palette,
+        Command::Back,
+        Command::Forward,
+        Command::Reload,
+        Command::Home,
+        Command::ToggleBookmark,
+        Command::ZoomIn,
+        Command::ZoomOut,
+        Command::ZoomReset,
+        Command::ToggleMute,
+        Command::ToggleSidebar,
+        Command::ToggleSplit,
+        Command::ToggleZen,
+        Command::SwitchWorkspace(0),
+        Command::SwitchWorkspace(1),
+        Command::SwitchWorkspace(2),
+        Command::Settings,
+        Command::Downloads,
+        Command::AdBlocker,
+        Command::ClearBrowsingData,
+        Command::ToggleTheme,
+        Command::FollowSystemTheme,
+        Command::ToggleDevTools,
+        Command::PickElement,
+        Command::OpenDesignSystem,
+        Command::About,
+        Command::CheckForUpdates,
+    ];
+
+    /// Its name in settings (empty: it can't have a shortcut).
+    pub fn id(self) -> &'static str {
         match self {
+            Command::NewTab => "new-tab",
+            Command::CloseTab => "close-tab",
+            Command::Reload => "reload",
+            Command::Back => "back",
+            Command::Forward => "forward",
+            Command::DuplicateTab => "duplicate-tab",
+            Command::NextTab => "next-tab",
+            Command::PrevTab => "previous-tab",
+            Command::ToggleMute => "mute",
+            Command::ToggleSidebar => "sidebar",
+            Command::ToggleZen => "zen",
+            Command::ToggleSplit => "split",
+            Command::ToggleTheme => "theme",
+            Command::FollowSystemTheme => "system-theme",
+            Command::OpenAddress => "address",
+            Command::OpenDesignSystem => "design-system",
+            Command::About => "about",
+            Command::ClearBrowsingData => "clear-data",
+            Command::Downloads => "downloads",
+            Command::AdBlocker => "ad-blocker",
+            Command::CheckForUpdates => "updates",
+            Command::ToggleDevTools => "devtools",
+            Command::PickElement => "inspect",
+            Command::Palette => "palette",
+            Command::Settings => "settings",
+            Command::Home => "home",
+            Command::ToggleBookmark => "bookmark",
+            Command::ZoomIn => "zoom-in",
+            Command::ZoomOut => "zoom-out",
+            Command::ZoomReset => "zoom-reset",
+            Command::SwitchWorkspace(0) => "workspace-1",
+            Command::SwitchWorkspace(1) => "workspace-2",
+            Command::SwitchWorkspace(2) => "workspace-3",
+            Command::SwitchWorkspace(_) => "",
+        }
+    }
+
+    /// The shortcuts it comes with (`settings::keys`).
+    pub fn keys(self) -> &'static str {
+        match self {
+            Command::NewTab => "Ctrl+T",
+            Command::CloseTab => "Ctrl+W",
+            Command::Reload => "Ctrl+R F5",
+            Command::Back => "Alt+Left",
+            Command::Forward => "Alt+Right",
+            Command::NextTab => "Ctrl+Tab",
+            Command::PrevTab => "Ctrl+Shift+Tab",
+            Command::ToggleSidebar => "Ctrl+B",
+            Command::ToggleZen => "F11 Ctrl+Alt+S",
+            Command::ToggleSplit => "Ctrl+Backslash",
+            Command::OpenAddress => "Ctrl+L",
+            Command::Palette => "Ctrl+K",
+            Command::Home => "Alt+Home",
+            Command::ToggleBookmark => "Ctrl+D",
+            Command::ZoomIn => "Ctrl+Plus Ctrl+Equal",
+            Command::ZoomOut => "Ctrl+Minus",
+            Command::ZoomReset => "Ctrl+0",
+            Command::Settings => "Ctrl+Comma",
+            Command::ClearBrowsingData => "Ctrl+Shift+Delete",
+            Command::Downloads => "Ctrl+J",
+            Command::ToggleDevTools => "F12 Ctrl+Shift+I",
+            Command::PickElement => "Ctrl+Shift+C",
+            Command::SwitchWorkspace(0) => "Alt+1",
+            Command::SwitchWorkspace(1) => "Alt+2",
+            Command::SwitchWorkspace(2) => "Alt+3",
+            _ => "",
+        }
+    }
+
+    pub fn title(self) -> String {
+        let title = match self {
             Command::NewTab => "New Tab",
             Command::CloseTab => "Close Tab",
             Command::Reload => "Reload Page",
@@ -80,32 +203,16 @@ impl Command {
             Command::CheckForUpdates => "Check for Updates",
             Command::ToggleDevTools => "Toggle Developer Tools",
             Command::PickElement => "Inspect Element",
-            Command::SwitchWorkspace(_) => "Switch Workspace",
-        }
-    }
-
-    pub fn shortcut(self) -> &'static str {
-        match self {
-            Command::NewTab => "Ctrl T",
-            Command::CloseTab => "Ctrl W",
-            Command::Reload => "Ctrl R",
-            Command::Back => "Alt ←",
-            Command::Forward => "Alt →",
-            Command::NextTab => "Ctrl Tab",
-            Command::PrevTab => "Ctrl Shift Tab",
-            Command::ToggleSidebar => "Ctrl B",
-            Command::ToggleZen => "Ctrl Alt S",
-            Command::ToggleSplit => "Ctrl \\",
-            Command::OpenAddress => "Ctrl L",
-            Command::ClearBrowsingData => "Ctrl Shift Del",
-            Command::Downloads => "Ctrl J",
-            Command::ToggleDevTools => "F12",
-            Command::PickElement => "Ctrl Shift C",
-            Command::SwitchWorkspace(0) => "Alt 1",
-            Command::SwitchWorkspace(1) => "Alt 2",
-            Command::SwitchWorkspace(2) => "Alt 3",
-            _ => "",
-        }
+            Command::SwitchWorkspace(i) => return format!("Workspace {}", i + 1),
+            Command::Palette => "Search Tabs and Commands",
+            Command::Settings => "Settings",
+            Command::Home => "Home Page",
+            Command::ToggleBookmark => "Bookmark Page",
+            Command::ZoomIn => "Zoom In",
+            Command::ZoomOut => "Zoom Out",
+            Command::ZoomReset => "Usual Zoom",
+        };
+        title.into()
     }
 
     pub fn icon(self) -> Icon {
@@ -134,6 +241,13 @@ impl Command {
             Command::ToggleDevTools => Icon::Code,
             Command::PickElement => Icon::Crosshair,
             Command::SwitchWorkspace(_) => Icon::Layers,
+            Command::Palette => Icon::Command,
+            Command::Settings => Icon::Settings,
+            Command::Home => Icon::Home,
+            Command::ToggleBookmark => Icon::Star,
+            Command::ZoomIn => Icon::Plus,
+            Command::ZoomOut => Icon::Minus,
+            Command::ZoomReset => Icon::Search,
         }
     }
 }
