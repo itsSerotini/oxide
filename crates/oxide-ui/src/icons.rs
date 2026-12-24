@@ -39,6 +39,9 @@ pub enum Icon {
     Trash,
     Code,
     Crosshair,
+    Home,
+    Minus,
+    ChevronUp,
     WinMinimize,
     WinMaximize,
     WinRestore,
@@ -81,6 +84,9 @@ impl Icon {
         Icon::Trash,
         Icon::Code,
         Icon::Crosshair,
+        Icon::Home,
+        Icon::Minus,
+        Icon::ChevronUp,
     ];
 
     pub fn name(self) -> &'static str {
@@ -118,6 +124,9 @@ impl Icon {
             Icon::Trash => "trash",
             Icon::Code => "code",
             Icon::Crosshair => "crosshair",
+            Icon::Home => "home",
+            Icon::Minus => "minus",
+            Icon::ChevronUp => "chevron-up",
             Icon::CornerDownLeft => "corner-down-left",
             Icon::WinMinimize => "win-minimize",
             Icon::WinMaximize => "win-maximize",
@@ -295,6 +304,13 @@ fn strokes(icon: Icon) -> Vec<(Point, Point)> {
             p.line(&[(3.0, 16.5), (12.0, 21.0), (21.0, 16.5)]);
         }
         Icon::ChevronRight => p.line(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]),
+        Icon::ChevronUp => p.line(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]),
+        Icon::Minus => p.line(&[(5.0, 12.0), (19.0, 12.0)]),
+        Icon::Home => {
+            p.line(&[(3.0, 11.5), (12.0, 3.5), (21.0, 11.5)]);
+            p.line(&[(5.5, 9.5), (5.5, 20.5), (18.5, 20.5), (18.5, 9.5)]);
+            p.line(&[(10.0, 20.5), (10.0, 14.5), (14.0, 14.5), (14.0, 20.5)]);
+        }
         Icon::ChevronDown => p.line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
         Icon::Check => p.line(&[(5.0, 12.5), (10.0, 17.5), (19.0, 7.0)]),
         Icon::Trash => {

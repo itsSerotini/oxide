@@ -100,3 +100,73 @@ pub fn segmented(ui: &mut Ui, id: Id, r: Rect, options: &[&str], selected: usize
     }
     picked
 }
+
+/// An on/off switch. Returns whether it was flipped.
+pub fn switch(ui: &mut Ui, id: Id, r: Rect, on: bool) -> bool {
+    let tk = ui.theme.tokens;
+    let p = *ui.theme.p();
+    let resp = ui.interact(id, r, true);
+    let t = ui.animate(crate::ui::id((id, "on")), if on { 1.0 } else { 0.0 }, tk.motion.fast);
+    let round = tk.radius.full.min(r.h * 0.5);
+    let off = ui.theme.interactive_fill(p.bg_surface, resp.hover_t, resp.press_t);
+    ui.panel(r, off.mix(p.accent, t), round, p.text_tertiary.mix(p.accent, t));
+    let knob = r.h - tk.space.s2;
+    let k = Rect::new(r.x + tk.space.s1 + (r.w - knob - tk.space.s2) * t, r.y + tk.space.s1, knob, knob);
+    ui.fill(k, p.text_secondary.mix(p.on_accent, t), round.min(knob * 0.5));
+    if resp.focused {
+        ui.focus_ring(r, round);
+    }
+    resp.clicked
+}
+
+/// A slider at `value` of 0 to 1; arrow keys move it by `step`. `track` paints what the
+/// knob moves on, or else it is the usual one. Returns where it goes.
+#[allow(clippy::type_complexity)]
+pub fn slider(ui: &mut Ui, id: Id, r: Rect, value: f32, step: f32, track: Option<&dyn Fn(&mut Ui, Rect)>) -> Option<f32> {
+    use crate::ui::EditKey as K;
+    let tk = ui.theme.tokens;
+    let p = *ui.theme.p();
+    let resp = ui.interact(id, r, true);
+    let value = value.clamp(0.0, 1.0);
+    let knob = tk.space.s4;
+    let (from, room) = (r.x + knob * 0.5, (r.w - knob).max(1.0));
+    let mut to = None;
+    if ui.state.active == Some(id)
+        && let Some(m) = ui.input.mouse
+    {
+        to = Some(((m.x - from) / room).clamp(0.0, 1.0));
+    }
+    if resp.focused {
+        ui.state.arrows = Some(id);
+        let mut v = value;
+        for k in std::mem::take(&mut ui.input.keys) {
+            match k {
+                K::Left { .. } | K::Down { .. } => v -= step,
+                K::Right { .. } | K::Up { .. } => v += step,
+                K::PageDown => v -= step * 10.0,
+                K::PageUp => v += step * 10.0,
+                K::Home { .. } => v = 0.0,
+                K::End { .. } => v = 1.0,
+                _ => continue,
+            }
+            to = Some(v.clamp(0.0, 1.0));
+        }
+    }
+    let shown = to.unwrap_or(value);
+    let h = if track.is_some() { tk.space.s2 } else { tk.space.s1 };
+    let line = Rect::new(r.x, r.center().y - h * 0.5, r.w, h);
+    match track {
+        Some(paint) => paint(ui, line),
+        None => {
+            ui.fill(line, p.border_strong, tk.radius.full.min(h * 0.5));
+            ui.fill(Rect::new(line.x, line.y, from - r.x + room * shown, h), p.accent, tk.radius.full.min(h * 0.5));
+        }
+    }
+    let k = Rect::new(from + room * shown - knob * 0.5, r.center().y - knob * 0.5, knob, knob);
+    let round = tk.radius.full.min(knob * 0.5);
+    ui.panel(k, ui.theme.interactive_fill(p.bg_elevated, resp.hover_t, resp.press_t), round, p.text_secondary);
+    if resp.focused {
+        ui.focus_ring(k, round);
+    }
+    to
+}

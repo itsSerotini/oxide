@@ -46,6 +46,56 @@ pub struct Input {
     pub modifier_new_tab: bool,
     /// Shift held (extends text selections).
     pub shift: bool,
+    /// Ctrl/Cmd held.
+    pub ctrl: bool,
+    /// What was typed for the control that takes keys ([`UiState::editing`], [`UiState::arrows`]).
+    pub keys: Vec<EditKey>,
+}
+
+/// A key as a text field or a slider understands it. `word`: by whole words; `select`:
+/// what it passes over is selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditKey {
+    Insert(String),
+    Backspace {
+        word: bool,
+    },
+    Delete {
+        word: bool,
+    },
+    Left {
+        word: bool,
+        select: bool,
+    },
+    Right {
+        word: bool,
+        select: bool,
+    },
+    Up {
+        select: bool,
+    },
+    Down {
+        select: bool,
+    },
+    /// `all`: of the whole text, not the line.
+    Home {
+        all: bool,
+        select: bool,
+    },
+    End {
+        all: bool,
+        select: bool,
+    },
+    PageUp,
+    PageDown,
+    SelectAll,
+    Copy,
+    Cut,
+    Undo,
+    Enter {
+        ctrl: bool,
+    },
+    Escape,
 }
 
 impl Input {
@@ -59,6 +109,7 @@ impl Input {
         self.scroll_x = 0.0;
         self.other_buttons.clear();
         self.activate = false;
+        self.keys.clear();
     }
 }
 
@@ -81,6 +132,17 @@ pub struct UiState {
     pub focus_visible: bool,
     pub focus_order: Vec<Id>,
     pub anim: Animations,
+    /// The text field that has the keyboard, as of the last frame.
+    pub editing: Option<crate::text_field::Editing>,
+    /// The control that wants arrow keys (a slider, a list), as of the last frame.
+    pub arrows: Option<Id>,
+    /// Where the control with the keyboard's focus is, whether it can be seen or not.
+    pub focus_rect: Option<Rect>,
+    pub fields: std::collections::HashMap<Id, crate::text_field::Field>,
+    /// Text for the clipboard.
+    pub copied: Option<String>,
+    /// What an input method is composing.
+    pub preedit: String,
 }
 
 impl UiState {
@@ -132,7 +194,7 @@ pub struct Ui<'a> {
     pub scene: &'a mut Scene,
     pub text: &'a mut TextSystem,
     pub theme: Theme,
-    pub input: &'a Input,
+    pub input: Input,
     pub state: &'a mut UiState,
     pub now: Instant,
     pub cursor: CursorKind,
@@ -145,6 +207,8 @@ pub struct Ui<'a> {
     /// The pointer is over something above what is being drawn: nothing reacts to it.
     pub covered: bool,
     clip: Rect,
+    /// How much larger things are painted than they say.
+    zoom: f32,
     next_hot: Option<Id>,
     focus_order: Vec<Id>,
     drag_regions: Vec<Rect>,
@@ -158,21 +222,15 @@ pub struct Ui<'a> {
 }
 
 impl<'a> Ui<'a> {
-    pub fn new(
-        scene: &'a mut Scene,
-        text: &'a mut TextSystem,
-        theme: Theme,
-        input: &'a Input,
-        state: &'a mut UiState,
-        now: Instant,
-    ) -> Self {
+    pub fn new(scene: &'a mut Scene, text: &'a mut TextSystem, theme: Theme, input: &Input, state: &'a mut UiState, now: Instant) -> Self {
         scene.clear();
+        (state.editing, state.arrows, state.focus_rect) = (None, None, None);
         let focus_order = std::mem::take(&mut state.focus_order);
         Ui {
             scene,
             text,
             theme,
-            input,
+            input: input.clone(),
             state,
             now,
             cursor: CursorKind::Default,
@@ -181,6 +239,7 @@ impl<'a> Ui<'a> {
             under: None,
             covered: false,
             clip: Rect::EVERYTHING,
+            zoom: 1.0,
             next_hot: None,
             focus_order: {
                 let mut v = focus_order;
@@ -199,6 +258,11 @@ impl<'a> Ui<'a> {
     pub fn finish(mut self) -> UiOutcome {
         let hot_changed = self.state.hot != self.next_hot;
         self.state.hot = self.next_hot;
+        // A click anywhere else leaves a text field.
+        if self.input.pressed && self.state.focus.is_some() && self.state.active != self.state.focus {
+            self.state.focus = None;
+            self.wants_redraw = true;
+        }
         if self.input.released || !self.input.down {
             self.state.active = None;
         }
@@ -231,6 +295,24 @@ impl<'a> Ui<'a> {
     }
 
     // ---- layout state -------------------------------------------------------------------
+
+    /// From here on everything is `zoom` times as large, and places are told and asked for
+    /// as if it weren't. Returns what [`Ui::end_zoom`] wants.
+    pub fn begin_zoom(&mut self, zoom: f32) -> (Rect, Option<Point>) {
+        let before = (self.clip, self.input.mouse);
+        self.zoom = zoom;
+        self.clip = self.clip.zoomed(1.0 / zoom);
+        self.input.mouse = self.input.mouse.map(|m| Point::new(m.x / zoom, m.y / zoom));
+        before
+    }
+
+    pub fn end_zoom(&mut self, (clip, mouse): (Rect, Option<Point>)) {
+        (self.zoom, self.clip, self.input.mouse) = (1.0, clip, mouse);
+    }
+
+    fn painted(&self, q: Quad) -> Quad {
+        if self.zoom == 1.0 { q.clip(self.clip) } else { q.zoomed(self.zoom).clip(self.clip.zoomed(self.zoom)) }
+    }
 
     pub fn set_layer(&mut self, layer: usize) {
         self.layer = layer;
@@ -307,6 +389,9 @@ impl<'a> Ui<'a> {
             self.focus_order.push(id);
         }
         let focused = self.state.focus == Some(id) && self.state.focus_visible;
+        if focused {
+            self.state.focus_rect = Some(rect);
+        }
         if focused && self.input.activate {
             clicked = true;
         }
@@ -320,7 +405,8 @@ impl<'a> Ui<'a> {
     pub fn scroller(&mut self, id: Id, area: Rect, at: (f32, f32)) {
         let area = area.intersect(&self.clip);
         if area.w > 0.0 && area.h > 0.0 {
-            self.scene.scrollers.push(oxide_gfx::Scroller { id, area, at });
+            let z = self.zoom;
+            self.scene.scrollers.push(oxide_gfx::Scroller { id, area: area.zoomed(z), at: (at.0 * z, at.1 * z) });
         }
     }
 
@@ -338,13 +424,14 @@ impl<'a> Ui<'a> {
         {
             self.cover(r);
         }
+        let q = self.painted(q);
         self.scene.layer(self.layer).under.push(q);
     }
 
     /// Painted after this layer's text (fade masks).
     pub fn quad_over(&mut self, q: Quad) {
-        let clip = self.clip;
-        self.scene.layer(self.layer).over.push(q.clip(clip));
+        let q = self.painted(q);
+        self.scene.layer(self.layer).over.push(q);
     }
 
     /// Queues an image after the quads drawn so far on this layer, clipped to the
@@ -355,6 +442,9 @@ impl<'a> Ui<'a> {
             return;
         }
         self.cover(d.rect.intersect(&d.clip));
+        if self.zoom != 1.0 {
+            (d.rect, d.clip, d.radius) = (d.rect.zoomed(self.zoom), d.clip.zoomed(self.zoom), d.radius * self.zoom);
+        }
         let layer = self.scene.layer(self.layer);
         let mark = layer.under.len();
         layer.images.push((mark, d));
@@ -396,7 +486,14 @@ impl<'a> Ui<'a> {
         if s.is_empty() || color.a <= 0.0 {
             return TextMetrics::default();
         }
-        let (key, m) = self.text.layout(style, s);
+        let z = self.zoom;
+        let (key, m) = if z == 1.0 {
+            self.text.layout(style, s)
+        } else {
+            let large = TextStyle { size: style.size * z, line_height: style.line_height * z, wrap: style.wrap.map(|w| w * z), ..*style };
+            let (key, m) = self.text.layout(&large, s);
+            (key, TextMetrics { width: m.width / z, height: m.height / z, baseline: m.baseline / z })
+        };
         let clip = self.clip;
         if let Some(under) = &mut self.under {
             // The glyphs, without the space between lines (neighbours' boxes reach into it).
@@ -405,7 +502,8 @@ impl<'a> Ui<'a> {
                 under.push(r);
             }
         }
-        self.scene.layer(self.layer).text.push(TextItem { key, x, y, clip, color });
+        let item = TextItem { key, x: x * z, y: y * z, clip: if z == 1.0 { clip } else { clip.zoomed(z) }, color };
+        self.scene.layer(self.layer).text.push(item);
         m
     }
 
@@ -442,8 +540,8 @@ impl<'a> Ui<'a> {
         let box_ = Rect::new((r.x + (r.w - size) * 0.5).round(), (r.y + (r.h - size) * 0.5).round(), size, size);
         let stroke = if icon.is_caption() { 1.0 } else { t.stroke * (size / t.size).max(0.75) };
         let c = if bg.a >= 0.99 { bg.over(color.fade(opacity)) } else { color.fade(opacity) };
-        let clip = self.clip;
-        icons::draw(&mut self.scene.layer(self.layer).under, icon, box_, stroke, c, clip);
+        let (clip, z) = (self.clip.zoomed(self.zoom), self.zoom);
+        icons::draw(&mut self.scene.layer(self.layer).under, icon, box_.zoomed(z), stroke * z, c, clip);
     }
 
     /// The standard square icon button: quiet at rest, +4% fill on hover, 0.98 when pressed.
