@@ -3,7 +3,7 @@
 //! placeholder for web URLs.
 
 use oxide_core::page::PageError;
-use oxide_core::{LoadState, Tab, host_of};
+use oxide_core::{LoadState, Tab};
 use oxide_gfx::{Color, Point, Quad, Rect};
 
 use crate::commands::Command;
@@ -277,11 +277,11 @@ fn placeholder(ui: &mut Ui, tab: &Tab, frame: Rect) -> f32 {
     let x = (c.x - col_w * 0.5).round();
     let mut y = (c.y - 72.0).round();
     let url_style = tk.type_.url;
-    ui.label(&url_style, tab.url(), Rect::new(x, y, col_w, 16.0), p.text_tertiary, Align::Start, Some(p.bg_canvas));
+    ui.label(&url_style, &oxide_core::shown_url(tab.url()), Rect::new(x, y, col_w, 16.0), p.text_tertiary, Align::Start, Some(p.bg_canvas));
     y += tk.space.s6;
     let heading = tk.type_.heading;
-    let host = host_of(tab.url()).trim_start_matches("www.");
-    ui.label(&heading, host, Rect::new(x, y, col_w, heading.line_height), p.text_primary, Align::Start, Some(p.bg_canvas));
+    let host = oxide_core::site_name(tab.url());
+    ui.label(&heading, &host, Rect::new(x, y, col_w, heading.line_height), p.text_primary, Align::Start, Some(p.bg_canvas));
     y += heading.line_height + tk.space.s2;
     let body = tk.type_.body.wrapped(col_w);
     let m = ui.text_at(&body, "This tab hasn't been loaded yet. Press Ctrl R to load it.", x, y, p.text_secondary);
@@ -752,7 +752,7 @@ fn error_page(ui: &mut Ui, tab: &Tab, err: &PageError, frame: Rect, actions: &mu
     }
     y += ui.text_at(&body, &msg, x, y, p.text_secondary).height + tk.space.s2;
     let url_style = tk.type_.url;
-    ui.label(&url_style, tab.url(), Rect::new(x, y, col_w, 16.0), p.text_tertiary, Align::Start, Some(p.bg_canvas));
+    ui.label(&url_style, &oxide_core::shown_url(tab.url()), Rect::new(x, y, col_w, 16.0), p.text_tertiary, Align::Start, Some(p.bg_canvas));
     y += tk.space.s8;
     // Primary action: the accent's job.
     let title = tk.type_.title;

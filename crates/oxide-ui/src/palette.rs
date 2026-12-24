@@ -162,7 +162,7 @@ impl Palette {
             let typed = engines::typed(settings, q);
             let url = typed.url();
             let (is_search, title, detail) = match &typed {
-                Typed::Go(url) => (false, format!("Open {q}"), url.clone()),
+                Typed::Go(url) => (false, format!("Open {q}"), oxide_core::shown_url(url).into_owned()),
                 Typed::Search { with, words } => (true, format!("Search for “{words}”"), with.name.clone()),
             };
             self.items.push(Item {
@@ -193,7 +193,7 @@ impl Palette {
                 Item {
                     icon: Icon::Layers,
                     title: t.title.clone(),
-                    detail: t.url().to_string(),
+                    detail: oxide_core::shown_url(t.url()).into_owned(),
                     detail_is_url: true,
                     kind: "Tab",
                     action: PaletteAction::SwitchTab(t.id),
@@ -244,7 +244,7 @@ impl Palette {
                     Item {
                         icon,
                         title: h.title.clone(),
-                        detail: h.url.clone(),
+                        detail: oxide_core::shown_url(&h.url).into_owned(),
                         detail_is_url: true,
                         kind,
                         action: PaletteAction::Open(h.url.clone()),

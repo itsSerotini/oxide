@@ -497,6 +497,17 @@ fn tab_strip(ui: &mut Ui, shell: &mut Shell, r: Rect, actions: &mut Vec<Action>)
     }
 }
 
+/// A server's name in the room there is. Its end says whose it is, so the start goes.
+fn end_of(ui: &mut Ui, style: &oxide_gfx::TextStyle, host: String, w: f32) -> String {
+    if ui.measure(style, &host).width <= w {
+        return host;
+    }
+    let from: Vec<usize> = host.char_indices().map(|(i, _)| i).collect();
+    let cut = |i: usize| format!("…{}", &host[from[i]..]);
+    let i = (0..from.len()).collect::<Vec<_>>().partition_point(|&i| ui.measure(style, &cut(i)).width > w);
+    cut(i.min(from.len() - 1))
+}
+
 fn omnibox_field(ui: &mut Ui, shell: &Shell, field: Rect, actions: &mut Vec<Action>) {
     let tk = ui.theme.tokens;
     let p = *ui.theme.p();
@@ -516,19 +527,20 @@ fn omnibox_field(ui: &mut Ui, shell: &Shell, field: Rect, actions: &mut Vec<Acti
                 SecurityState::Internal => Icon::Shield,
             };
             let text = match t.security() {
-                SecurityState::Internal => t.url(),
-                _ => oxide_core::host_of(t.url()).trim_start_matches("www."),
+                SecurityState::Internal => t.url().to_string(),
+                _ => oxide_core::site_name(t.url()),
             };
             (icon, text)
         }
-        None => (Icon::Search, "Search or enter address"),
+        None => (Icon::Search, "Search or enter address".into()),
     };
     let ir = Rect::new(field.x + tk.space.s3, field.y, tk.icon.size, field.h);
     ui.icon(icon, ir, p.text_primary, tk.icon.rest_opacity * 0.85, fill);
     let tr = Rect::new(ir.right() + tk.space.s2, field.y, field.right() - ir.right() - tk.space.s2 - tk.space.s3, field.h);
     let style = tk.type_.url;
     let color = if tab.is_some() { p.text_secondary } else { p.text_tertiary };
-    ui.label(&style, text, tr, color, Align::Start, Some(fill));
+    let text = if tab.is_some_and(|t| !t.is_internal()) { end_of(ui, &style, text, tr.w) } else { text };
+    ui.label(&style, &text, tr, color, Align::Start, Some(fill));
     if resp.clicked {
         let url = tab.map(|t| t.url().to_string());
         actions.push(Action::OpenPalette(url, Target::CurrentTab));
@@ -842,7 +854,7 @@ fn top_bar(ui: &mut Ui, shell: &mut Shell, r: Rect, at: TabsAt, sb_t: f32, actio
         let ux = tr.right() + tk.space.s3;
         let url_style = tk.type_.url;
         let ur = Rect::new(ux, r.y, (right - ux - tk.space.s4).max(0.0), r.h);
-        ui.label(&url_style, tab.url(), ur, p.text_tertiary, Align::Start, Some(bg));
+        ui.label(&url_style, &oxide_core::shown_url(tab.url()), ur, p.text_tertiary, Align::Start, Some(bg));
     }
 }
 

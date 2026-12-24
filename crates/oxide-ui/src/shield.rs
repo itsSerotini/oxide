@@ -60,7 +60,7 @@ pub fn by_server(all: impl IntoIterator<Item = (String, oxide_net::Destination, 
     let mut at: HashMap<(String, BlockedBy), usize> = HashMap::new();
     let mut out: Vec<Stopped> = Vec::new();
     for (url, _, by) in all {
-        let server = oxide_core::host_of(&url).to_string();
+        let server = oxide_core::host_of(&url);
         let i = *at.entry((server.clone(), by.clone())).or_insert(out.len());
         if i == out.len() {
             out.push(Stopped { server, by, count: 0 });

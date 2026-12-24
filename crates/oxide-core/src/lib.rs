@@ -278,13 +278,40 @@ pub fn title_for_url(url: &str) -> String {
         u if u.starts_with("oxide://settings/") => return "Settings".into(),
         _ => {}
     }
-    host_of(url).trim_start_matches("www.").to_string()
+    site_name(url)
 }
 
-/// Host portion of a URL, without parsing beyond what the UI needs.
-pub fn host_of(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+/// Whose page an address is, for the user to see: the server that is asked, with its port.
+/// Neither a name before an `@` nor what a `data:` address says is one; an address without
+/// a server is only called by its kind.
+pub fn host_of(url: &str) -> String {
+    let Ok(u) = url::Url::parse(url) else { return url.to_string() };
+    match (u.scheme(), u.host_str()) {
+        ("http" | "https" | "ws" | "wss" | "oxide", Some(host)) => match u.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.to_string(),
+        },
+        ("about", _) => format!("about:{}", u.path()),
+        (scheme, _) => format!("{scheme}:"),
+    }
+}
+
+/// [`host_of`] without a `www.` nobody needs.
+pub fn site_name(url: &str) -> String {
+    let host = host_of(url);
+    host.strip_prefix("www.").filter(|h| h.contains('.')).map(str::to_string).unwrap_or(host)
+}
+
+/// An address for the user to read: without a name and password, which could look like the
+/// server.
+pub fn shown_url(url: &str) -> std::borrow::Cow<'_, str> {
+    match url::Url::parse(url) {
+        Ok(mut u) if u.has_authority() && (!u.username().is_empty() || u.password().is_some()) => {
+            let _ = (u.set_username(""), u.set_password(None));
+            u.to_string().into()
+        }
+        _ => url.into(),
+    }
 }
 
 /// The address that omnibox input is, if it is one: explicit URLs are kept (the network
@@ -880,6 +907,30 @@ mod tests {
     fn host_and_title() {
         assert_eq!(host_of("https://www.figma.com/file/1"), "www.figma.com");
         assert_eq!(title_for_url("https://www.figma.com/file/1"), "figma.com");
+        assert_eq!(title_for_url("https://www.com/"), "www.com");
+        assert_eq!(host_of("http://127.0.0.1:8080/x"), "127.0.0.1:8080");
+        assert_eq!(host_of("oxide://settings/look"), "settings");
+    }
+
+    #[test]
+    fn an_address_shows_whose_page_it_is() {
+        for (url, host) in [
+            ("https://bank.com@evil.test/", "evil.test"),
+            ("https://bank.com:443%2f@evil.test/a", "evil.test"),
+            ("https:\\\\evil.test\\@bank.com/", "evil.test"),
+            ("https://evil.test?@bank.com/", "evil.test"),
+            ("data:text/html,x://oxide:settings/", "data:"),
+            ("data:text/html,x://bank.com/", "data:"),
+            ("blob:https://bank.com/1", "blob:"),
+            ("javascript://bank.com/", "javascript:"),
+            ("oxides://settings/", "oxides:"),
+            ("about:blank", "about:blank"),
+        ] {
+            assert_eq!(host_of(url), host, "{url}");
+            assert_eq!(title_for_url(url), host, "{url}");
+        }
+        assert_eq!(shown_url("https://bank.com:x@evil.test/a?b"), "https://evil.test/a?b");
+        assert_eq!(shown_url("https://a.test/@b"), "https://a.test/@b");
     }
 
     #[test]
