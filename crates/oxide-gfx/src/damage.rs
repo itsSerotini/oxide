@@ -306,8 +306,20 @@ impl Damage {
 /// how far.
 fn scrolled(before: &[Scroller], now: &[Scroller], size: (u32, u32), scale: f32) -> Option<(Box4, Moved)> {
     let mut best: Option<(Box4, Moved)> = None;
-    for n in now {
-        let Some(b) = before.iter().find(|b| b.id == n.id && b.area == n.area) else { continue };
+    // Mostly they are the same ones in the same order; else they are looked up. (A page has
+    // as many as it likes.)
+    let mut places: Option<HashMap<u64, &Scroller>> = None;
+    for (i, n) in now.iter().enumerate() {
+        let b = match before.get(i) {
+            Some(b) if b.id == n.id => b,
+            _ => match places.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&n.id) {
+                Some(b) => b,
+                None => continue,
+            },
+        };
+        if b.area != n.area {
+            continue;
+        }
         let by = ((b.at.0 - n.at.0) as f64 * scale as f64, (b.at.1 - n.at.1) as f64 * scale as f64);
         let whole = (by.0.round(), by.1.round());
         if whole == (0.0, 0.0) || (by.0 - whole.0).abs() > 1e-3 || (by.1 - whole.1).abs() > 1e-3 {
@@ -464,6 +476,30 @@ mod tests {
         assert_eq!(half, Damage { moved: None, areas: vec![area(8, 0, 62, 100)] });
         let far = compare((&list(&scene(0.0)), &at(0.0)), (&list(&scene(400.0)), &at(400.0)), SIZE, 1.0);
         assert_eq!((far.moved, far.areas.len()), (None, 1));
+    }
+
+    #[test]
+    fn many_scrollers_are_found_in_any_order() {
+        const N: u64 = 50_000;
+        let at = |id: u64, y: f32| Scroller { id, area: Rect::new(0.0, 0.0, 100.0, 50.0), at: (0.0, if id == N / 2 { y } else { 0.0 }) };
+        let (before, now): (Vec<_>, Vec<_>) = (0..N).map(|id| (at(id, 0.0), at(id, 3.0))).unzip();
+        let moved = scrolled(&before, &now, SIZE, 1.0).map(|(_, m)| m);
+        assert_eq!(moved, Some(Moved { to: area(0, 0, 100, 47), by: (0, -3) }));
+        // One is new in front, others changed places, one has another size.
+        let mut other = now.clone();
+        other.reverse();
+        other.insert(0, at(N, 3.0));
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            assert_eq!(scrolled(&before, &other, SIZE, 1.0).map(|(_, m)| m), moved);
+            assert_eq!(scrolled(&other, &before, SIZE, 1.0).map(|(_, m)| m.by), Some((0, 3)));
+        }
+        // Looking through all of them for each takes 30 s.
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        let i = N as usize / 2;
+        other = now;
+        other[i].area.w = 90.0;
+        assert_eq!(scrolled(&before, &other, SIZE, 1.0), None);
     }
 
     #[test]

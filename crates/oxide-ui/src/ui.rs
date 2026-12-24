@@ -318,7 +318,10 @@ impl<'a> Ui<'a> {
 
     /// The content of `area` is scrolled `at` far: most of the last picture of it can stay.
     pub fn scroller(&mut self, id: Id, area: Rect, at: (f32, f32)) {
-        self.scene.scrollers.push(oxide_gfx::Scroller { id, area: area.intersect(&self.clip), at });
+        let area = area.intersect(&self.clip);
+        if area.w > 0.0 && area.h > 0.0 {
+            self.scene.scrollers.push(oxide_gfx::Scroller { id, area, at });
+        }
     }
 
     /// Swallows pointer input over `rect` without drawing (blocks what is underneath).
