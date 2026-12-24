@@ -385,7 +385,7 @@ Closed: 12-1, 12-3, 12-4.
 
 Separate pieces of work: the Web Platform Tests runner (two of this phase's bugs, `1fr` tracks and auto margins, are plain CSS that such tests would have caught), 11-3 to 11-5, and incremental restyle, which would make forced layouts cheap too.
 
-## Phases 14–17 — the plan (registered 2026-12-23)
+## Phases 14–20 — the plan (14–17 registered 2026-12-23, 18–20 on 2026-12-24)
 
 In this order. Numbers in brackets are the gaps listed above.
 
@@ -395,6 +395,11 @@ In this order. Numbers in brackets are the gaps listed above.
 | **15 — Stronger security** | A page process that has been taken over can't read the user's files or use the network by itself | Before everyday browsing or signing in to accounts: pages run through a JIT now |
 | **16 — Everyday features** | Downloads, ad blocker, WebM video, an installer | What people miss first when they use Oxide every day |
 | **17 — Smoothness** | Only what changed is restyled, laid out and painted again | Every change to a page still restyles all of it |
+| **18 — Settings** | Everything about the browser can be changed from a settings menu, and the ad blocker has a real pop-up | Almost nothing can be changed today: two ad blocker switches are saved, the rest is fixed in code |
+| **19 — First release** | Other people can install Oxide | Better once it feels smooth and can be set up to taste |
+| **20 — More of the web** | IndexedDB, HTTP/3, picture-in-picture, tab previews | Fewer sites need these than what comes before |
+
+Linux and macOS are **not a priority** (the user, 2026-12-24) and have no phase: see 1.6 and Milestone 5.
 
 ### Phase 14 — Using websites
 
@@ -558,6 +563,43 @@ How it is built, and what was checked, is in HANDOFF §6m.
 | 17-1 | Incremental restyle and layout, with a Bloom filter for descendant selectors | A small change on YouTube costs a fraction of today's ~35 ms cascade |
 | 17-2 | Retained layers and damage tracking in the compositor | Scrolling a big page stays under 8.33 ms a frame |
 | 17-3 | CSS values animate (transitions, animations, `element.animate()`) | Values change over time, not only the events |
+
+### Phase 18 — Settings
+
+The user's request (2026-12-24): a full configuration menu, "completely customizable (in all senses)", and an ad blocker pop-up, both opened from buttons in the top bar next to the star.
+
+**Today:** the `settings` table holds only `blocker.on` and `blocker.off-sites`. The theme and the layout are forgotten on exit. Search engine, start page, HTTPS-only, filter lists, shortcuts, colours, fonts and the order of the buttons are fixed in code. There is no page zoom. The shield left of the star opens a small panel, but it is a plain icon without a number, and the user didn't find it. Pop-ups that are blocked vanish without a word.
+
+| # | Task | Done when |
+|---|---|---|
+| 18-1 | One settings store: every setting has a type, a default and a check, is saved in the profile and applies at once in every window | A setting changed in one window shows in the others and is there after a restart; a damaged value falls back to its default |
+| 18-2 | Settings page (`oxide://settings`) with search and "reset", opened by a **gear in the top bar next to the star**, by Ctrl+comma and from the palette | Every setting below can be found and changed there, with the mouse or the keyboard alone |
+| 18-3 | **Ad blocker pop-up**, from the shield in the top bar next to the star | The shield shows how many requests were blocked. The pop-up lists what was blocked and by which list, turns blocking off for the site or everywhere, picks the lists, takes the user's own rules and leads to the full settings |
+| 18-4 | Look: themes and every colour, accent, fonts and sizes, density, corners, motion; save, import and export a theme | The whole browser window follows a changed theme without a restart |
+| 18-5 | Layout: which buttons the top bar and sidebar hold and in which order, sidebar left or right, or tabs along the top; the address bar's place | Buttons can be moved, hidden and brought back, and the layout survives a restart |
+| 18-6 | Keyboard shortcuts | Any command can get another shortcut; clashes are shown; a reset brings the defaults back |
+| 18-7 | Behaviour: search engines (own ones too), start and new-tab page, what opens at start, downloads folder and "ask where to save", page zoom (also per site), fonts of pages, language | Each does what it says after a restart as well |
+| 18-8 | Privacy and sites: cookies, HTTPS-only, clearing data on exit, autoplay, pop-ups; exceptions per site | Each can be set for all sites and for one; a blocked pop-up is announced and can be let through |
+| 18-9 | Export and import all settings as one file | Another profile takes them over; the file is checked like any other untrusted input |
+
+**Limits.** Web pages can never read or change settings: `oxide://settings` is drawn by the browser itself, like the other internal pages. The sandbox and the separation of sites are not settings. A setting that weakens protection, such as HTTPS-only, says so before it is turned off.
+
+### Phase 19 — First release
+
+| # | Task | Done when |
+|---|---|---|
+| 19-1 | The gaps of Phase 16 a new user would meet: 16-C (resume, "save as"), 16-E (every window's tabs come back), 16-I (default browser) | Each is closed or written down as accepted |
+| 19-2 | The parts nobody tried by hand (16-B) | Tried on a clean Windows |
+| 19-3 | The release itself (16-A) | A package is published and an installed copy updates to it. **The user decides:** the update key and address, and whether to buy a certificate |
+
+### Phase 20 — More of the web
+
+| # | Task | Done when |
+|---|---|---|
+| 20-1 | IndexedDB, kept per site and cleared with the site's data | Its tests in web-platform-tests run, and a web app that needs it works |
+| 20-2 | HTTP/3 (`quinn`/`h3`) | A site that offers it is loaded over it, and falls back when it is blocked |
+| 20-3 | Picture-in-picture | A video plays in a small window of its own above the others |
+| 20-4 | Tab previews | Pointing at a tab shows a picture of its page |
 
 **Not in a phase, because it isn't ours to fix:** YouTube refusing the rest of a video after about 48 s (13-1) and Google's sign-in script (12-7). Oxide says what it is and doesn't work around such checks.
 
