@@ -82,7 +82,7 @@ impl Xf {
     /// What undoes it (`None`: it makes everything too small to tell apart).
     fn undone(&self) -> Option<Xf> {
         let (x, y) = (1.0 / self.sx, 1.0 / self.sy);
-        (self.sx.abs() > 1e-3 && self.sy.abs() > 1e-3).then(|| Xf { sx: x, sy: y, tx: -self.tx * x, ty: -self.ty * y })
+        (self.sx.abs() > 1e-3 && self.sy.abs() > 1e-3).then_some(Xf { sx: x, sy: y, tx: -self.tx * x, ty: -self.ty * y })
     }
 
     /// `it` transformed and faded.
