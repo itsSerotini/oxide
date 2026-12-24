@@ -37,7 +37,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
             *shell.page_scroll.entry(tab.id).or_insert(0.0) += ui.input.scroll;
         }
     }
-    crate::scrolling::settle(shell, tab.id);
+    crate::scrolling::settle(shell);
     ui.wants_redraw |= shell.scrolling.waiting();
     if (ui.input.scroll, ui.input.scroll_x) != (0.0, 0.0) {
         shell.coming_back.remove(&tab.id);

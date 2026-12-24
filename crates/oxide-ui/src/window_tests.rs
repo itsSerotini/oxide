@@ -32,18 +32,24 @@ impl Window {
     fn new(html: &str) -> Self {
         let mut shell = Shell::with_browser(ThemeMode::Dark, Browser::with_demo_session());
         shell.settings.set("layout.side-open", "0");
-        let url = oxide_net::Url::parse(&format!("data:text/html,<style>body{{margin:0}}</style>{html}")).unwrap();
-        let tab = shell.browser.open_tab(url.as_str());
-        shell.browser.activate(tab);
-        let nav = shell.browser.tab(tab).unwrap().nav;
-        let page = Arc::new(oxide_core::page::load_blocking(url, oxide_css::media::MediaContext::default()).unwrap());
-        shell.browser.apply_load_event(LoadEvent::Done { tab, nav, result: Ok(page) });
+        let tab = Self::add(&mut shell, html);
         let (scene, text) = (Scene::default(), TextSystem::new());
         let mut w =
             Self { shell, scene, text, input: Input::default(), state: UiState::default(), tab, animates: false, wake: None, acted: false };
         w.frame();
         w.frame();
         w
+    }
+
+    /// Opens a page in a tab of its own.
+    fn add(shell: &mut Shell, html: &str) -> TabId {
+        let url = oxide_net::Url::parse(&format!("data:text/html,<style>body{{margin:0}}</style>{html}")).unwrap();
+        let tab = shell.browser.open_tab(url.as_str());
+        shell.browser.activate(tab);
+        let nav = shell.browser.tab(tab).unwrap().nav;
+        let page = Arc::new(oxide_core::page::load_blocking(url, oxide_css::media::MediaContext::default()).unwrap());
+        shell.browser.apply_load_event(LoadEvent::Done { tab, nav, result: Ok(page) });
+        tab
     }
 
     /// Draws a frame and returns what the page heard.
@@ -144,6 +150,31 @@ fn the_wheel_waits_where_the_page_may_want_it() {
         assert_eq!(w.at("l"), end);
         assert!(!w.shell.scrolling.waiting());
     }
+}
+
+/// In split view a turn that waited is for the side it was over.
+#[test]
+fn the_wheel_that_waited_scrolls_its_own_side() {
+    let mut w = Window::new(LIST);
+    let (right, left) = (w.tab, Window::add(&mut w.shell, "<div style='height:3000px'></div>"));
+    w.shell.browser.activate(left);
+    w.shell.browser.workspaces[w.shell.browser.active_workspace].split = Some(right);
+    // The sides slide to their places.
+    let end = Instant::now() + std::time::Duration::from_secs(5);
+    let wide = |w: &Window, t| w.shell.views.get(&t).map_or(0.0, |v| v.0.w);
+    while Instant::now() < end && (wide(&w, right) == 0.0 || (wide(&w, right) - wide(&w, left)).abs() > 2.0) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        w.frame();
+    }
+    let v = w.view();
+    assert!(v.x > w.shell.views[&left].0.right() - 1.0, "beside each other");
+    let nav = w.shell.browser.tab(right).unwrap().nav;
+    w.shell.scrolling.ask(right, nav, PointerAsk::WheelListeners(vec![oxide_html::Document::ROOT]));
+    w.wheel(20.0, 400.0, 48.0);
+    let id = w.shell.scrolling.take_wheels()[0].id.expect("the page is asked");
+    w.shell.scrolling.ask(right, nav, PointerAsk::WheelDone { id, scroll: true });
+    w.frame();
+    assert_eq!((w.page_at(), w.shell.page_scroll.get(&left).copied().unwrap_or(0.0)), (48.0, 0.0));
 }
 
 #[test]

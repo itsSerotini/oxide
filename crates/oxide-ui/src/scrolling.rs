@@ -37,7 +37,8 @@ struct Positions {
 #[derive(Debug)]
 struct Waiting {
     id: u32,
-    /// The tab (or frame) it was over, and where.
+    /// The tab it was over, or the frame in it, and where.
+    tab: TabId,
     page: TabId,
     mouse: Point,
     delta: (f32, f32),
@@ -213,20 +214,21 @@ pub fn wheel(shell: &mut Shell, tab: TabId, m: Point, delta: (f32, f32)) {
         shell.scrolling.wheels.push(WheelEvent { page, node, delta, id });
     }
     match id {
-        Some(id) => shell.scrolling.waiting.push(Waiting { id, page, mouse: m, delta, since: Instant::now() }),
+        Some(id) => shell.scrolling.waiting.push(Waiting { id, tab, page, mouse: m, delta, since: Instant::now() }),
         None => scroll_at(shell, tab, m, delta),
     }
 }
 
 /// Scrolls for the wheel turns that needn't wait any longer.
-pub fn settle(shell: &mut Shell, tab: TabId) {
+pub fn settle(shell: &mut Shell) {
     if shell.scrolling.waiting.is_empty() {
         return;
     }
     let (due, waiting) = std::mem::take(&mut shell.scrolling.waiting).into_iter().partition(|w: &Waiting| w.since.elapsed() >= PATIENCE);
     shell.scrolling.waiting = waiting;
     for w in due {
-        scroll_at(shell, tab, w.mouse, w.delta);
+        // (In split view it is not always the side that is drawn first.)
+        scroll_at(shell, w.tab, w.mouse, w.delta);
     }
 }
 
