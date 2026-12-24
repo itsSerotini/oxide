@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-24):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Phase 14 (using websites) is done and on `main`. Phase 15 (stronger security) is done and on `main`. Phase 16 (everyday features) is done on branch `claude/phase16-e4c0ac`. Phase 17 (smoothness) is done on branch `claude/phase17-1e8ee7`. Next: Phase 18.** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-24):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Phase 14 (using websites) is done and on `main`. Phase 15 (stronger security) is done and on `main`. Phase 16 (everyday features) is done on branch `claude/phase16-e4c0ac`. Phase 17 (smoothness) is done and on `main`. Phase 18 (settings) is done on branch `claude/phase18-93ce7e`. Next: Phase 19.** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -584,21 +584,34 @@ How it is built, and what was checked, is in HANDOFF §6m.
 
 The user's request (2026-12-24): a full configuration menu, "completely customizable (in all senses)", and an ad blocker pop-up, both opened from buttons in the top bar next to the star.
 
-**Today:** the `settings` table holds only `blocker.on` and `blocker.off-sites`. The theme and the layout are forgotten on exit. Search engine, start page, HTTPS-only, filter lists, shortcuts, colours, fonts and the order of the buttons are fixed in code. There is no page zoom. The shield left of the star opens a small panel, but it is a plain icon without a number, and the user didn't find it. Pop-ups that are blocked vanish without a word.
+**Before:** the `settings` table holds only `blocker.on` and `blocker.off-sites`. The theme and the layout are forgotten on exit. Search engine, start page, HTTPS-only, filter lists, shortcuts, colours, fonts and the order of the buttons are fixed in code. There is no page zoom. The shield left of the star opens a small panel, but it is a plain icon without a number, and the user didn't find it. Pop-ups that are blocked vanish without a word.
 
 | # | Task | Done when |
 |---|---|---|
-| 18-1 | One settings store: every setting has a type, a default and a check, is saved in the profile and applies at once in every window | A setting changed in one window shows in the others and is there after a restart; a damaged value falls back to its default |
-| 18-2 | Settings page (`oxide://settings`) with search and "reset", opened by a **gear in the top bar next to the star**, by Ctrl+comma and from the palette | Every setting below can be found and changed there, with the mouse or the keyboard alone |
-| 18-3 | **Ad blocker pop-up**, from the shield in the top bar next to the star | The shield shows how many requests were blocked. The pop-up lists what was blocked and by which list, turns blocking off for the site or everywhere, picks the lists, takes the user's own rules and leads to the full settings |
-| 18-4 | Look: themes and every colour, accent, fonts and sizes, density, corners, motion; save, import and export a theme | The whole browser window follows a changed theme without a restart |
-| 18-5 | Layout: which buttons the top bar and sidebar hold and in which order, sidebar left or right, or tabs along the top; the address bar's place | Buttons can be moved, hidden and brought back, and the layout survives a restart |
-| 18-6 | Keyboard shortcuts | Any command can get another shortcut; clashes are shown; a reset brings the defaults back |
-| 18-7 | Behaviour: search engines (own ones too), start and new-tab page, what opens at start, downloads folder and "ask where to save", page zoom (also per site), fonts of pages, language | Each does what it says after a restart as well |
-| 18-8 | Privacy and sites: cookies, HTTPS-only, clearing data on exit, autoplay, pop-ups; exceptions per site | Each can be set for all sites and for one; a blocked pop-up is announced and can be let through |
-| 18-9 | Export and import all settings as one file | Another profile takes them over; the file is checked like any other untrusted input |
+| 18-1 ✅ | One settings store: every setting has a type, a default and a check, is saved in the profile and applies at once in every window | A setting changed in one window shows in the others and is there after a restart; a damaged value falls back to its default |
+| 18-2 ✅ | Settings page (`oxide://settings`) with search and "reset", opened by a **gear in the top bar next to the star**, by Ctrl+comma and from the palette | Every setting below can be found and changed there, with the mouse or the keyboard alone |
+| 18-3 ✅ | **Ad blocker pop-up**, from the shield in the top bar next to the star | The shield shows how many requests were blocked. The pop-up lists what was blocked and by which list, turns blocking off for the site or everywhere, picks the lists, takes the user's own rules and leads to the full settings |
+| 18-4 ✅ | Look: themes and every colour, accent, fonts and sizes, density, corners, motion; save, import and export a theme | The whole browser window follows a changed theme without a restart |
+| 18-5 ✅ | Layout: which buttons the top bar and sidebar hold and in which order, sidebar left or right, or tabs along the top; the address bar's place | Buttons can be moved, hidden and brought back, and the layout survives a restart |
+| 18-6 ✅ | Keyboard shortcuts | Any command can get another shortcut; clashes are shown; a reset brings the defaults back |
+| 18-7 ✅ | Behaviour: search engines (own ones too), start and new-tab page, what opens at start, downloads folder and "ask where to save", page zoom (also per site), fonts of pages, language | Each does what it says after a restart as well |
+| 18-8 ✅ | Privacy and sites: cookies, HTTPS-only, clearing data on exit, autoplay, pop-ups; exceptions per site | Each can be set for all sites and for one; a blocked pop-up is announced and can be let through |
+| 18-9 ✅ | Export and import all settings as one file | Another profile takes them over; the file is checked like any other untrusted input |
 
 **Limits.** Web pages can never read or change settings: `oxide://settings` is drawn by the browser itself, like the other internal pages. The sandbox and the separation of sites are not settings. A setting that weakens protection, such as HTTPS-only, says so before it is turned off.
+
+How it is built: HANDOFF §6o. Open:
+
+| # | What | Detail |
+|---|---|---|
+| 18-A | Not tried by hand | The file and folder windows of the system (they would have opened on the user's screen), a real IME in the new text fields, shortcuts with Ctrl, Alt or Shift in the running app (covered by unit tests), several monitors |
+| 18-B | "Block all" cookies | Blocks cookies only: `localStorage` still works on the page |
+| 18-C | Dark pages | Sites that follow `prefers-color-scheme` go dark; a page without colours of its own stays white (`color-scheme` isn't applied to the canvas) |
+| 18-D | Clearing on exit | Doesn't happen when Oxide is killed or the computer goes off. Open tabs stay, without their back lists |
+| 18-E | Zoom | The address shown for a link under the pointer grows with the page. `devicePixelRatio` has the zoom, not the screen's scale (as before) |
+| 18-F | "Only secure" | Its error page has no button to allow the site: that is under Privacy and sites |
+| 18-G | Language | Of pages only: Oxide itself speaks English |
+| 18-H | Older faults found on the way | `SameSite` cookies aren't checked again after a redirect to another site; an IP address or a trailing dot is let through in a cookie's `Domain`; a damaged date in the list of downloads stops the start; `setTimeout` with an enormous delay ends the page's process; in split view, a wheel turn that waited for the page can scroll the other side; the background of `<body>` doesn't fill the window (the sheet of the browser gives `<html>` one), and text in fields takes the page's colour, which dark pages show |
 
 ### Phase 19 — First release
 

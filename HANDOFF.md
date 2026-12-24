@@ -1,14 +1,14 @@
-# Oxide — Handoff after Phase 17
+# Oxide — Handoff after Phase 18
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17, and §6o, §1, §3.1 and §8 for Phase 18. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
 ## 1. Project snapshot & current status
 
-**What works end to end:** type a URL, or pass it on the command line. Oxide fetches it over HTTPS (HTTP/1.1 or HTTP/2), decodes the charset, parses the HTML5 into an arena DOM and fetches stylesheets and `@import`s concurrently. It then runs the cascade (parallel selector matching, `::before`/`::after`), builds the box tree and lays out block, inline, float, flex, table and positioned content. The result is a display list painted with wgpu inside the framed viewport. Images stream in after first paint and trigger a relayout. `<video>` and `<audio>` play via MSE, MP4 and WebM with hardware-isolated OS decoding, WASAPI audio output and fullscreen. Pages can start dedicated Web Workers, and CSS transitions, `@keyframes` animations and `element.animate()` run (§6n). Links show hover feedback and navigate, and files are saved. Ads and trackers are blocked. Scrolling is smooth.
+**What works end to end:** type a URL, or pass it on the command line. Oxide fetches it over HTTPS (HTTP/1.1 or HTTP/2), decodes the charset, parses the HTML5 into an arena DOM and fetches stylesheets and `@import`s concurrently. It then runs the cascade (parallel selector matching, `::before`/`::after`), builds the box tree and lays out block, inline, float, flex, table and positioned content. The result is a display list painted with wgpu inside the framed viewport. Images stream in after first paint and trigger a relayout. `<video>` and `<audio>` play via MSE, MP4 and WebM with hardware-isolated OS decoding, WASAPI audio output and fullscreen. Pages can start dedicated Web Workers, and CSS transitions, `@keyframes` animations and `element.animate()` run (§6n). Links show hover feedback and navigate, and files are saved. Ads and trackers are blocked. Scrolling is smooth. Nearly everything about the browser can be set on `oxide://settings` (§6o).
 
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
@@ -105,7 +105,7 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 
 ### 3.1 `oxide-ui` and the design system
 
-**Tokens** (`crates/oxide-ui/src/tokens.rs`): all chrome visuals come from here, and widgets must not hard-code values.
+**Tokens** (`crates/oxide-ui/src/tokens.rs`): all chrome visuals come from here, and widgets must not hard-code values. Since Phase 18 the user's settings change them (`settings/look.rs`, §6o); what follows are the defaults.
 - **Structure:** `DesignTokens` holds:
   - `palette: Palette`
   - `space: Spacing`
@@ -1544,6 +1544,52 @@ cargo run --release -p oxide-bench --example scroll -- <url> 12 [--software]  # 
 
 ---
 
+## 6o. Phase 18: settings
+
+Done on branch `claude/phase18-93ce7e`. NEXT_STEPS has the tasks (18-1 to 18-9) and what stays open (18-A to 18-H).
+
+### The store (`oxide-ui/src/settings/`)
+
+- **`defs.rs` is the one list**: each setting has a key, section, title, words to find it by, `Kind`, default and, where it weakens protection, a warning. `Kind::clean` checks every value, wherever it comes from (the page, the profile, another window, a file). What doesn't pass doesn't count, and the default does. To add a setting: a line there, and code that reads it. The settings page, search, reset, export and sync follow by themselves.
+- **`Settings`** keeps only what isn't the default, has a `revision` and the changes that aren't stored yet. `app/prefs.rs` stores them (at most every 250 ms, and again after a failure) and applies them: `apply_settings` runs at the start of each frame and before each action, and does nothing while the revision is the same.
+- **In the profile:** `settings` for all, and `site_settings` (schema 5) for single sites, by the name `cookies::site_of` gives them. `Profile::watch_settings` looks at SQLite's `data_version` once a second in a thread of its own and wakes the window when another one wrote. A window keeps its own changes that aren't stored yet.
+- **For a site:** zoom, cookies, HTTPS, autoplay and pop-ups (`defs::SITE`); `Settings::for_site` says what counts.
+
+### The page and the window
+
+- `oxide://settings` (or `/<section>`) is `settings_page/`: `mod.rs` the frame and search, `rows.rs` a control for each `Kind`, `parts.rs` what has a shape of its own (themes, buttons, shortcuts, sites, lists, files). Text counts on Enter or on leaving the field. A dangerous choice needs a second yes.
+- **Look** (`look.rs`): `look::theme(&Settings)` makes the design tokens, so everything that takes its values from them follows. Themes are values for the `look.*` keys.
+- **Layout** (`layout.rs`): the buttons' places are lists of names; `chrome.rs` draws whatever they say. Tabs along the top have a second bar for the address. A window that has lost its gear still opens settings with Ctrl+comma, the palette and the address.
+- **Shortcuts** (`keys.rs`): `Chord`s by key name, matched in `on_key` after text fields and before the page.
+- **Zoom:** a page is laid out for `frame / zoom` px and everything between `Ui::begin_zoom` and `end_zoom` is drawn, clipped and pointed at in the page's px. `Shell::drawn`, `views` and `page_scroll` are in the page's px too; `Rect::zoomed` leads back to the window. `media_for` tells pages about size, zoom, dark, motion and text size.
+- **Layers:** text is drawn over everything else of its layer, so what covers other text needs a layer of its own: notices, then panels, then the palette and dialogs.
+
+### Network and pages
+
+- `NetClient::set_policy(Policy)`: HTTPS, cookies, autoplay and languages, with exceptions per site. HTTPS: a request on a secure page is always secure; else the asked site's own setting counts, then the page's. "Secure if possible" tries HTTPS for 6 s, then goes without, and such a page gets its files the same way.
+- Autoplay and `navigator.languages` reach a page's process as `Wants`. A click or key in the page ends the block on sound.
+- **Pop-ups** (`popups.rs`): what a page opens without a click is kept (20 a page) and announced over it. The user opens it or allows the site.
+- **Ad blocker:** 15 lists to pick from, lists by address and own rules (`Filters::set_lists`). Each list is an engine of its own, so that a block says whose rule it was; exceptions of one count for all.
+- **Pages can't reach settings:** no `oxide:` address opens for a page (`Browser::open_tab_for`, `navigate_with`, `Popups::block`), and internal pages run no scripts.
+- **Clearing on exit** is done by the last window of a profile: each holds `open.lock` shared, and the one that gets it alone clears.
+
+### Files
+
+One JSON file for all settings, another kind for a theme. A file is read like any input from outside (size, version, each value checked); the page shows what it would change, and what of that weakens protection, before it counts. An export to a typed path never replaces a file.
+
+### Checked
+
+- **In the running app** (off screen, with a throwaway profile): every section of the page at 1360×860, the page and the ad blocker's panel in small windows too, light and dark, tabs left, right and along the top, the address in the top bar, themes, accent, zoom, dark pages, a blocked tab, a changed shortcut, typing in the search field. A change shows in another window within about a second and is there after a restart. A page at rest under a still pointer uses no processor time. History is cleared when the last of two windows closes.
+- **By tests:** the Tab key reaches every setting, a second yes for less safety, clashing shortcuts, export and import, sites, damaged values, pages that ask for `oxide:` addresses.
+- **Not:** the file and folder windows of the system, and the rest of NEXT_STEPS 18-A.
+
+### Lessons
+
+- **Test a setting by what it does.** All were stored and shown long before the review found two that did nothing in one case.
+- **A guard in a struct update lives to the end of the statement:** `f.set(X { a, ..lock().clone() })` waits for itself.
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -1617,16 +1663,17 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 17. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
+Updated after Phase 18. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
 
 ### 8.1 Next steps
 
-Phases 8–17 are done as far as they go (§6e–§6n). Phase 18 (settings) is next. What's next, by impact:
+Phases 8–18 are done as far as they go (§6e–§6o). Phase 19 (first release) is next. What's next, by impact:
 - **What's left of real-site compatibility:** the open gaps of Phases 12 to 14 in NEXT_STEPS. `oxide-wpt -- <folder> -v` shows such gaps without waiting for a site to break.
 - **V8 updates:** a monthly job leaves them on a branch (README, "Updating V8"). Watch the first one that finds a newer release.
 - **YouTube playback stops at about 48 s again** (2026-12-22, evening), on the Phase 12 and Phase 13 builds alike; earlier that day builds played past 60 s (§6h). Its server answers 403: the attestation of §6f and §6g. Don't work around it.
 - **A release:** the update key, the address, a certificate and the first published package are the user's to decide (§6m). Until then nobody gets updates.
 - **What's left of smoothness:** NEXT_STEPS 17-A to 17-I.
+- **What's left of settings:** NEXT_STEPS 18-A to 18-H.
 - **Workers:** fetch/XHR, IndexedDB and WebSockets inside workers, module and shared workers, detaching transferred ArrayBuffers (V8 has `ArrayBuffer.prototype.transfer`; `messaging.js` still copies).
 - **Phase 9 follow-ups (limits listed in §6f):** incremental network body streaming for `Response.body`, shared memory and GPU NV12→RGBA for high-res video, audio time-stretching for rates ≠ 1, frame fullscreen, non-Windows decoding/audio, HDR.
 

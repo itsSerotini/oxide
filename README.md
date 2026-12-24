@@ -29,13 +29,13 @@ What is implemented today, by subsystem.
 
 **Networking** (`oxide-net`)
 - HTTP/1.1 and HTTP/2 over `hyper`, negotiated with ALPN; TLS via `rustls` with the `aws-lc-rs` provider and post-quantum key exchange (X25519MLKEM768) where the server supports it.
-- HTTPS-Only mode by default: `http://` URLs and redirects are upgraded.
+- HTTPS-Only mode by default: `http://` URLs and redirects are upgraded. It can be loosened for all sites or for one.
 - Redirects (up to 20), timeouts, a 32 MiB body cap, streaming progress, and gzip/deflate/brotli decoding.
 - HTTP cache with revalidation (`ETag`, `Last-Modified`) and `Vary`: a 64 MiB in-memory LRU backed by a 256 MB on-disk tier.
 - Cookie jar partitioned by top-level site (registrable domain from the public-suffix list), with `SameSite`, `Secure`, `HttpOnly` and persistent cookies; cookies for a public suffix are refused.
 - CORS for script requests, including preflights and credentialed requests.
 - WebSocket client connections (RFC 6455) for pages, made by the browser with the page's cookies, origin and HTTPS policy.
-- Ad and tracker blocking with EasyList and EasyPrivacy, for every kind of request. The lists update themselves, and the shield in the title bar turns it off for a site or everywhere.
+- Ad and tracker blocking for every kind of request, with EasyList, EasyPrivacy, 13 more lists to pick from and your own rules. The lists update themselves. The shield next to the star counts what was blocked; its panel says what and by which list, and turns it off for a site or everywhere.
 - Charset detection: BOM, `Content-Type`, `<meta>` prescan, then UTF-8.
 
 **HTML and CSS** (`oxide-html`, `oxide-css`)
@@ -85,9 +85,17 @@ What is implemented today, by subsystem.
 
 **Browser UI** (`oxide-ui`)
 - Collapsible, resizable sidebar with navigation controls, omnibox, pinned essentials, workspaces and tree-style tab groups.
-- Floating command palette (`Ctrl+K` / `Ctrl+L`) with fuzzy search over open tabs, commands, workspaces, bookmarks and history; text that isn't a URL is searched on DuckDuckGo.
+- Floating command palette (`Ctrl+K` / `Ctrl+L`) with fuzzy search over open tabs, commands, workspaces, bookmarks and history; text that isn't a URL is searched with the engine you choose (DuckDuckGo by default), and an engine's keyword picks another for one search.
 - Split view, zen (fullscreen) mode, dark and light themes, background-tab hibernation after 10 minutes.
 - Downloads (`Ctrl+J`): progress, cancel, retry, open and show in folder. Existing files are never overwritten, and a page that saves several files at once has to ask.
+- **Settings** (`oxide://settings`, the gear next to the star, or `Ctrl+,`), with a search. They apply at once, in every window, and one file takes them all to another profile:
+  - Look: themes, every colour, fonts, sizes, corners and motion; save, export and import a theme.
+  - Layout: tabs left, right or along the top, where the address is, and which buttons are where.
+  - Shortcuts for every command.
+  - Search engines, what opens at start, the new-tab and home pages, downloads, page zoom, page fonts and languages.
+  - Cookies, HTTPS, autoplay, pop-ups and clearing on exit, with exceptions for single sites.
+- Page zoom (`Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `Ctrl` and the wheel), kept for each site.
+- Tabs that a page opens by itself are blocked and announced; you can let them through.
 - A context menu for links and images in pages.
 - Internal pages: `oxide://newtab`, `oxide://about`, and `oxide://tokens`, a live specimen of the design system.
 - Docked DevTools (`F12`): an Elements panel with the DOM tree, computed styles and an element picker; a Console that shows the page's output and runs JavaScript in it; and a Network panel with a waterfall. `oxide --devtools` opens it at startup.
@@ -201,6 +209,8 @@ target/release/oxide-pack build target/release/oxide.exe target/release/oxide-se
 
 ### Keyboard shortcuts
 
+These are the defaults; each can be changed under *Settings → Shortcuts*.
+
 | Keys | Action |
 |---|---|
 | `Ctrl+K` | Command palette; results open in a new tab |
@@ -211,6 +221,10 @@ target/release/oxide-pack build target/release/oxide.exe target/release/oxide-se
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Alt+←` / `Alt+→` | Back / forward (mouse back/forward buttons also work) |
 | `Ctrl+J` | Downloads |
+| `Ctrl+,` | Settings |
+| `Ctrl+D` | Bookmark the page |
+| `Alt+Home` | Home page |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Page zoom |
 | `Ctrl+B` | Collapse or expand the sidebar |
 | `Ctrl+\` | Toggle split view |
 | `Ctrl+Alt+S` / `F11` | Zen mode (fullscreen, chrome hidden) |
@@ -249,8 +263,9 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phase 15 — Stronger security:** page processes without network or access to your files, checks on all they say, pages that can't end the browser, and a monthly V8 update job.
 - [x] **Phase 16 — Everyday features:** downloads, an ad blocker, WebM video, and a Windows installer with signed updates (no release published yet).
 - [x] **Phase 17 — Smoothness:** only what changed is styled, laid out and painted again; CSS values animate.
+- [x] **Phase 18 — Settings:** a settings page for the look, layout, shortcuts, behaviour and privacy, and the ad blocker's panel.
 
-Next is **Phase 18: settings** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
+Next is **Phase 19: the first release** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
 
 ## Known limitations
 
