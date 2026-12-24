@@ -192,3 +192,17 @@ fn a_page_that_looks_all_the_time_is_not_held_up() {
     expect(&mut r, "css(a, 'width')", "2999px");
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
+
+#[test]
+fn extreme_times_stay_within_what_the_browser_takes() {
+    let mut r = rt("<div id=a></div>");
+    let extremes = "for (const [time, rate] of [[1e12, 1e9], [-1e12, -1e9], [1e12, 1e-9], [0, 1e9]]) {
+        const x = a.animate({ opacity: [0, 1] }, { duration: 1e12, iterations: Infinity });
+        x.currentTime = time; x.playbackRate = rate; try { x.currentTime = time } catch {}
+    }";
+    run(&mut r, extremes);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let scripts = r.motion_update(None).1.expect("the browser hears of it");
+    assert_eq!(scripts.len(), 4);
+    assert!(scripts.iter().all(|s| s.is_valid()), "{:?}", scripts.iter().map(|s| (s.time, s.rate)).collect::<Vec<_>>());
+}

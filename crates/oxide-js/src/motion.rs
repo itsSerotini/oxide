@@ -53,9 +53,7 @@ pub(crate) struct Motion {
 impl Motion {
     fn scripts_now(&self, now: f64) -> Vec<ScriptEffect> {
         let mut all = self.scripts.clone();
-        for s in all.iter_mut().filter(|s| !s.paused) {
-            s.time += (now - self.scripts_at) * s.rate;
-        }
+        all.iter_mut().for_each(|s| s.pass(now - self.scripts_at));
         all
     }
 
@@ -236,11 +234,11 @@ fn effects(_: &mut Call) -> Result<Value> {
     with(|st| {
         let m = &mut st.motion;
         m.scripts = std::mem::take(&mut m.making);
-        // More text than the browser takes.
-        let mut text = 0;
+        // More than the browser takes.
+        let mut size = 0;
         m.scripts.retain(|s| {
-            text += s.frames.iter().map(|f| f.1.len()).sum::<usize>();
-            text <= oxide_css::animate::MAX_FRAME_TEXT
+            size += s.size();
+            size <= oxide_css::animate::MAX_SCRIPT_SIZE
         });
         m.scripts_at = clock();
         m.news = (true, true);

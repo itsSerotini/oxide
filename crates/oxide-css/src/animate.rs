@@ -10,7 +10,9 @@
 //!
 //! Times are in seconds on this process's [`clock`].
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::mem::size_of;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -42,11 +44,19 @@ pub enum Val {
     Transform(Option<Transform>),
     Translate(Option<(LP, LP)>),
     Scale(Option<(f32, f32)>),
-    Shadows(Vec<Shadow>),
+    Shadows(Arc<[Shadow]>),
     Visibility(Visibility),
 }
 
+/// The most shadows a box has that a page says it has seen.
+const MAX_SHADOWS: usize = 1000;
+
 impl Val {
+    /// What it takes besides its own size, in bytes.
+    pub fn size(&self) -> usize {
+        if let Val::Shadows(s) = self { std::mem::size_of_val(&**s) } else { 0 }
+    }
+
     /// Whether a style could have it (another process may say anything).
     pub fn is_sound(&self) -> bool {
         let n = |v: f32| v.abs() <= 1e12;
@@ -61,7 +71,9 @@ impl Val {
             Val::Transform(t) => t.is_none_or(|t| n(t.sx) && n(t.sy) && l(t.tx) && l(t.ty)),
             Val::Translate(t) => t.is_none_or(|(x, y)| l(x) && l(y)),
             Val::Scale(s) => s.is_none_or(|(x, y)| n(x) && n(y)),
-            Val::Shadows(s) => s.len() <= 1000 && s.iter().all(|s| [s.x, s.y, s.blur, s.spread].into_iter().all(|v| v.abs() <= MAX_LENGTH)),
+            Val::Shadows(s) => {
+                s.len() <= MAX_SHADOWS && s.iter().all(|s| [s.x, s.y, s.blur, s.spread].into_iter().all(|v| v.abs() <= MAX_LENGTH))
+            }
         }
     }
 }
@@ -88,6 +100,7 @@ macro_rules! fields {
 fields!(
     f32 => Number, ColorValue => Color, LP => Length, LPA => Size, Option<LP> => Most, (LP, LP) => Position,
     Option<Transform> => Transform, Option<(LP, LP)> => Translate, Option<(f32, f32)> => Scale, Visibility => Visibility,
+    Arc<[Shadow]> => Shadows,
 );
 
 impl Field for Rgba {
@@ -97,16 +110,6 @@ impl Field for Rgba {
 
     fn of(v: Val) -> Option<Self> {
         if let Val::Color(ColorValue::Rgba(c)) = v { Some(c) } else { None }
-    }
-}
-
-impl Field for Arc<[Shadow]> {
-    fn val(&self) -> Val {
-        Val::Shadows(self.to_vec())
-    }
-
-    fn of(v: Val) -> Option<Self> {
-        if let Val::Shadows(s) = v { Some(s.into()) } else { None }
     }
 }
 
@@ -359,7 +362,7 @@ pub fn mix(a: &Val, b: &Val, t: f64, current: Rgba) -> Option<Val> {
                     inset: x.inset,
                 });
             }
-            Val::Shadows(out)
+            Val::Shadows(out.into())
         }
         // Seen all the way, except at the very end that isn't.
         (Val::Visibility(a), Val::Visibility(b)) if *a == Visibility::Visible || *b == Visibility::Visible => {
@@ -561,6 +564,19 @@ pub struct Effect {
 }
 
 impl Effect {
+    /// The memory it takes, about. (What copies share here is counted for each: in the
+    /// page's process they don't.)
+    fn size(&self) -> usize {
+        let name = match &self.kind {
+            Kind::Keyframes { name } => name.len(),
+            Kind::Transition { turned, .. } => turned.size(),
+            Kind::Script { .. } => 0,
+        };
+        let stop = |s: &Stop| size_of::<Stop>() + s.value.as_ref().map_or(0, Val::size) + s.easing.size();
+        let track = |t: &Track| size_of::<Track>() + t.stops.iter().map(stop).sum::<usize>();
+        size_of::<Self>() + name + self.timing.easing.size() + self.tracks.iter().map(track).sum::<usize>()
+    }
+
     fn local(&self, now: f64) -> f64 {
         self.held.unwrap_or((now - self.start) * self.rate)
     }
@@ -618,12 +634,59 @@ pub struct ScriptEffect {
     pub frames: Vec<(f64, String, Easing)>,
 }
 
-/// The most animations and stops one page has. The rest jump to their end.
+/// The most animations one page has, and the bytes they take. The rest jump to their end.
 pub const MAX_EFFECTS: usize = 10_000;
-const MAX_STOPS: usize = 400_000;
+const MAX_SIZE: usize = 64 << 20;
+/// The most that is done for them when the styles change, in component values read (some
+/// 20 to 50 ns each). A page chooses how many elements have how many animations of how many
+/// frames, and how long a value its `var()`s make: this is for all of that together.
+const MAX_WORK: usize = 16 << 20;
+/// What a frame costs before anything is read.
+const FRAME_WORK: usize = 32;
 const MAX_FRAMES: usize = 1000;
+/// The text of the events nobody has taken yet.
+const MAX_EVENT_TEXT: usize = 4 << 20;
+
+/// What is left of these limits.
+struct Room {
+    work: usize,
+    size: usize,
+    effects: usize,
+}
+
+impl Room {
+    /// Takes `effects` in, if they fit.
+    fn hold<'e>(&mut self, effects: impl Iterator<Item = &'e Effect> + Clone) -> bool {
+        let count = effects.clone().count();
+        if self.work == 0 || count > self.effects {
+            return false;
+        }
+        let size = effects.map(Effect::size).sum();
+        let Some(left) = self.size.checked_sub(size) else { return false };
+        self.size = left;
+        self.effects -= count;
+        true
+    }
+
+    fn spend(&mut self, work: usize) {
+        self.work = self.work.saturating_sub(work);
+    }
+}
 
 impl ScriptEffect {
+    /// The memory its description takes, about.
+    pub fn size(&self) -> usize {
+        let frame = |(_, css, easing): &(f64, String, Easing)| 64 + css.len() + easing.size();
+        size_of::<Self>() + self.timing.easing.size() + self.frames.iter().map(frame).sum::<usize>()
+    }
+
+    /// Lets so many seconds pass, as far as [`Self::is_valid`] allows.
+    pub fn pass(&mut self, seconds: f64) {
+        if !self.paused {
+            self.time = (self.time + seconds * self.rate).clamp(-LONGEST, LONGEST);
+        }
+    }
+
     /// Whether the numbers are any a page could mean.
     pub fn is_valid(&self) -> bool {
         let t = &self.timing;
@@ -646,8 +709,8 @@ impl ScriptEffect {
     }
 }
 
-/// The most text the keyframes of one page's scripts have.
-pub const MAX_FRAME_TEXT: usize = 4 << 20;
+/// The most that what one page's scripts animate takes ([`ScriptEffect::size`]).
+pub const MAX_SCRIPT_SIZE: usize = 16 << 20;
 
 /// Values elements had when a script last looked, for the transitions from there.
 pub type Seen = Vec<(NodeId, Vec<(Prop, Val)>)>;
@@ -817,7 +880,17 @@ impl Animations {
     /// Puts what scripts animate in place of what they did. `fresh`: they say how
     /// things are at `now`; else those that are known go on. `last` are the styles of the
     /// last time, under the same rules.
-    pub fn set_scripts(&mut self, scripts: &[ScriptEffect], fresh: bool, doc: &Document, styles: &Styles, last: Option<&Styles>, now: f64) {
+    #[allow(clippy::too_many_arguments)]
+    fn set_scripts(
+        &mut self,
+        scripts: &[ScriptEffect],
+        fresh: bool,
+        doc: &Document,
+        styles: &Styles,
+        last: Option<&Styles>,
+        now: f64,
+        room: &mut Room,
+    ) {
         let mut before: HashMap<u32, Effect> = HashMap::new();
         self.by_target.retain(|_, effects| {
             effects.retain(|e| match e.kind {
@@ -829,8 +902,7 @@ impl Animations {
             });
             !effects.is_empty()
         });
-        let (mut stops, mut frames) = (0, 0);
-        for s in scripts.iter().take(MAX_EFFECTS) {
+        for s in scripts {
             let target = Target { node: s.node, part: s.part };
             let Some(base) = target.style(styles).filter(|_| rendered(doc, styles, target)) else { continue };
             let old = before.remove(&s.id).filter(|_| !fresh);
@@ -840,18 +912,20 @@ impl Animations {
                 old => {
                     let start = old.map_or(if s.rate == 0.0 { now } else { now - s.time / s.rate }, |o| o.start);
                     let held = (s.paused || s.rate == 0.0).then_some(s.time);
-                    frames += s.frames.len();
-                    if frames > MAX_STOPS {
-                        break;
+                    let mut frames = Vec::new();
+                    for (at, css, easing) in &s.frames {
+                        if room.work == 0 {
+                            break;
+                        }
+                        room.spend(css.len());
+                        frames.push((*at, Cow::Owned(crate::parser::parse_style_attribute(css)), easing.clone()));
                     }
-                    let frames = s.frames.iter().map(|(at, css, easing)| (*at, crate::parser::parse_style_attribute(css), easing.clone()));
-                    let tracks = tracks(frames, base, styles, doc, target);
+                    let tracks = tracks(frames, base, styles, doc, target, room);
                     let kind = Kind::Script { id: s.id };
                     Effect { kind, timing: s.timing.clone(), start, held, rate: s.rate, tracks, phase: Phase::default() }
                 }
             };
-            stops += e.tracks.iter().map(|t| t.stops.len()).sum::<usize>();
-            if stops > MAX_STOPS {
+            if !room.hold(std::iter::once(&e)) {
                 break;
             }
             self.by_target.entry(target).or_default().push(e);
@@ -926,12 +1000,16 @@ fn pass_on(doc: &Document, styles: &mut Styles, node: NodeId, values: &[(Prop, V
 
 /// The most elements one update says scripts have looked at.
 pub const MAX_SEEN: usize = 5000;
+/// And what the lists among their values take.
+pub const MAX_SEEN_SIZE: usize = 16 << 20;
 
 /// A script looks at a page whose styles went from `old` to `new` since the last look, or
 /// since the browser was told. Notes the values it can see now: the browser starts
 /// transitions from them, unless one that `running` has started gets there.
 pub fn note_seen(seen: &mut HashMap<NodeId, Vec<(Prop, Val)>>, running: &Animations, doc: &Document, old: &Styles, new: &Styles) {
     let initial = ComputedStyle::initial();
+    // (Lists are few: what is known of them is only added up if there are more.)
+    let mut room: Option<usize> = None;
     for n in (0..doc.len() as u32).map(NodeId) {
         let Some(now) = new.get_arc(n) else { continue };
         let was = old.get_arc(n);
@@ -945,8 +1023,19 @@ pub fn note_seen(seen: &mut HashMap<NodeId, Vec<(Prop, Val)>>, running: &Animati
         let before = was.map_or(&initial, |w| &**w);
         let effects = running.by_target.get(&Target::element(n));
         let starts = |p: Prop| effects.is_some_and(|e| e.iter().any(|e| matches!(e.kind, Kind::Transition { .. }) && e.has(|q| q == p)));
-        let changed: Vec<_> =
-            Prop::ALL.iter().filter(|p| !starts(**p)).map(|p| (*p, p.get(now))).filter(|(p, v)| p.get(before) != *v).collect();
+        let changed = Prop::ALL.iter().filter(|p| !starts(**p)).map(|p| (*p, p.get(now))).filter(|(p, v)| p.get(before) != *v);
+        // (What the browser wouldn't take ends the page.)
+        let mut changed: Vec<_> = changed.filter(|(_, v)| v.is_sound()).collect();
+        changed.retain(|(_, v)| {
+            let size = v.size();
+            if size == 0 {
+                return true;
+            }
+            let known = || seen.values().flatten().map(|(_, v)| v.size()).sum();
+            let left = room.get_or_insert_with(|| MAX_SEEN_SIZE.saturating_sub(known())).checked_sub(size);
+            room = left.or(room);
+            left.is_some()
+        });
         if changed.is_empty() && !shown {
             continue;
         }
@@ -979,6 +1068,8 @@ pub struct Timeline {
     scripts: Vec<ScriptEffect>,
     keyframes: Option<(StylesOrigin, Keyframes)>,
     events: Vec<Event>,
+    /// What had no room, and isn't tried again until its style changes.
+    refused: HashSet<Target>,
 }
 
 /// What [`Timeline::restyled`] needs to know.
@@ -1003,6 +1094,7 @@ impl Timeline {
         let same_rules = self.keyframes.as_ref().is_some_and(|(k, _)| *k == key);
         if !same_rules {
             self.keyframes = Some((key, r.new.keyframes()));
+            self.refused.clear();
         }
         let new_scripts = r.scripts.is_some();
         if let Some(s) = r.scripts {
@@ -1012,8 +1104,14 @@ impl Timeline {
         let mut events = std::mem::take(&mut self.events);
         let keyframes = self.keyframes.as_ref().map(|(_, k)| k);
         let seen_all: HashMap<NodeId, &Vec<(Prop, Val)>> = r.seen.iter().map(|(n, v)| (*n, v)).collect();
-        let mut stops: usize = all.effects().flat_map(|e| &e.tracks).map(|t| t.stops.len()).sum();
-        let mut count = all.effects().count();
+        // What scripts animate comes at the end.
+        let mine = |e: &&Effect| !matches!(e.kind, Kind::Script { .. });
+        let mut room = Room {
+            work: MAX_WORK,
+            size: MAX_SIZE.saturating_sub(all.effects().filter(mine).map(Effect::size).sum()),
+            effects: MAX_EFFECTS.saturating_sub(all.effects().filter(mine).count()),
+        };
+        let mut event_text: usize = events.iter().map(|e| e.name.len()).sum();
         let nodes = (0..r.doc.len() as u32).map(|n| Target::element(NodeId(n)));
         let parts = r.new.generated().chain(r.old.into_iter().flat_map(|o| o.generated()));
         for target in nodes.chain(parts) {
@@ -1031,25 +1129,40 @@ impl Timeline {
                 // It may still have gone from the page, or into something that isn't shown,
                 // or come back.
                 let shown = (running || named) && new.is_some() && rendered(r.doc, r.new, target);
-                if shown == running || !running && !named {
+                if shown == running || !running && (!named || self.refused.contains(&target)) {
                     continue;
                 }
             }
+            self.refused.remove(&target);
             if !running && new.is_none_or(|s| s.motion.is_static()) {
                 continue;
             }
             let mut effects = all.by_target.remove(&target).unwrap_or_default();
-            let was = effects.len();
+            room.effects += effects.iter().filter(mine).count();
+            room.size += effects.iter().filter(mine).map(Effect::size).sum::<usize>();
             let mut tell = |kind: &'static str, name: &str, elapsed: f64| {
-                if events.len() < 4 * MAX_EFFECTS {
+                if events.len() < 4 * MAX_EFFECTS && event_text < MAX_EVENT_TEXT {
+                    event_text += name.len();
                     events.push(Event { target, kind, name: name.to_string(), elapsed });
                 }
             };
             let Some(new) = new.filter(|_| rendered(r.doc, r.new, target)) else {
                 effects.iter().for_each(|e| e.cancelled(now, &mut tell));
-                count -= was;
                 continue;
             };
+            // Enough: these are at their end at once. (What scripts animate comes later.)
+            let mut refuse = |mut effects: Vec<Effect>, all: &mut Animations| {
+                effects.retain(|e| !mine(&e));
+                if !effects.is_empty() {
+                    all.by_target.insert(target, effects);
+                }
+                self.refused.insert(target);
+            };
+            if room.work == 0 {
+                effects.iter().for_each(|e| e.cancelled(now, &mut tell));
+                refuse(effects, &mut all);
+                continue;
+            }
             // What a script has looked at was there, new or not.
             let initial;
             let old = match old {
@@ -1063,21 +1176,20 @@ impl Timeline {
                 |n: NodeId| seen_all.contains_key(&n) || r.old.and_then(|o| o.get(n)).is_some_and(|s| s.display != Display::None);
             let shown = || std::iter::successors(Some(target.node), |n| crate::style::style_parent(r.doc, *n)).all(was_shown);
             if let Some(old) = old.filter(|_| !(effects.is_empty() && new.motion.transitions_nothing()) && shown()) {
-                transitions(&mut effects, old, new, seen.map_or(&[], |v| v), now, &mut tell);
+                transitions(&mut effects, old, new, seen.map_or(&[], |v| v), now, &mut room, &mut tell);
             }
-            let made = keyframes.map_or(0, |k| start_keyframes(&mut effects, new, k, r.new, r.doc, target, now, &mut tell));
-            stops += made;
-            count = count + effects.len() - was;
-            if count > MAX_EFFECTS || stops > MAX_STOPS {
-                // Enough: these are at their end at once.
-                count -= effects.len();
-                effects.clear();
+            if let Some(k) = keyframes {
+                start_keyframes(&mut effects, new, k, r.new, r.doc, target, now, &mut room, &mut tell);
+            }
+            if !room.hold(effects.iter().filter(mine)) {
+                refuse(effects, &mut all);
+                continue;
             }
             if !effects.is_empty() {
                 all.by_target.insert(target, effects);
             }
         }
-        all.set_scripts(&self.scripts, new_scripts, r.doc, r.new, r.old.filter(|_| same_rules), now);
+        all.set_scripts(&self.scripts, new_scripts, r.doc, r.new, r.old.filter(|_| same_rules), now, &mut room);
         self.events = events;
         let changed = all != *self.animations;
         if changed {
@@ -1199,6 +1311,7 @@ fn transitions(
     new: &ComputedStyle,
     seen: &[(Prop, Val)],
     now: f64,
+    room: &mut Room,
     tell: &mut impl FnMut(&'static str, &str, f64),
 ) {
     let of = |e: &Effect, p: Prop| matches!(e.kind, Kind::Transition { .. }) && e.tracks[0].prop == p;
@@ -1206,6 +1319,7 @@ fn transitions(
         return;
     }
     let listed = new.motion.transitioned();
+    room.spend(new.motion.transition_property.len().min(crate::motion::MAX_LISTED) + listed.len());
     // Lowest first, as they are applied.
     let mut added = Vec::new();
     for &prop in Prop::ALL {
@@ -1218,6 +1332,7 @@ fn transitions(
             continue;
         };
         let to = prop.get(new);
+        room.spend((to.size() + prop.get(old).size()) / 8);
         let (mut duration, mut delay, mut share) = (t.duration, t.delay, 1.0);
         let (from, turned);
         if let Some(i) = at {
@@ -1266,8 +1381,7 @@ fn transitions(
     effects.splice(0..0, added);
 }
 
-/// Starts, updates and cancels the `@keyframes` animations a style names. How many stops
-/// it made.
+/// Starts, updates and cancels the `@keyframes` animations a style names.
 #[allow(clippy::too_many_arguments)]
 fn start_keyframes(
     effects: &mut Vec<Effect>,
@@ -1277,27 +1391,41 @@ fn start_keyframes(
     doc: &Document,
     target: Target,
     now: f64,
+    room: &mut Room,
     tell: &mut impl FnMut(&'static str, &str, f64),
-) -> usize {
+) {
     let mut before: Vec<Effect> = Vec::new();
     let mut i = 0;
     while i < effects.len() {
         if matches!(effects[i].kind, Kind::Keyframes { .. }) { before.push(effects.remove(i)) } else { i += 1 }
     }
     let scripts = effects.iter().position(|e| matches!(e.kind, Kind::Script { .. })).unwrap_or(effects.len());
-    let (mut made, mut stops) = (Vec::new(), 0);
+    let mut made = Vec::new();
     for a in style.motion.animations() {
+        room.spend(1 + a.name.len() / 8);
+        if room.work == 0 {
+            break;
+        }
         let Some(frames) = keyframes.get(&a.name) else { continue };
         let old = before.iter().position(|e| matches!(&e.kind, Kind::Keyframes { name } if *name == a.name)).map(|i| before.remove(i));
-        let frames = frames.iter().flat_map(|k| {
+        let mut all = Vec::new();
+        for k in frames.iter().filter(|k| !k.offsets.is_empty()) {
+            if room.work == 0 || all.len() >= MAX_FRAMES {
+                break;
+            }
             let block = k.block.declarations();
+            room.spend(block.len());
             let easing =
                 block.iter().rev().find(|d| d.name == "animation-timing-function" || d.name == "-webkit-animation-timing-function");
-            let easing = easing.and_then(|d| Easing::parse(crate::values::single(&d.value)?)).unwrap_or_else(|| a.easing.clone());
-            k.offsets.iter().map(move |at| (*at as f64, block.to_vec(), easing.clone()))
-        });
-        let tracks = tracks(frames.take(MAX_FRAMES), style, styles, doc, target);
-        stops += tracks.iter().map(|t| t.stops.len()).sum::<usize>();
+            let easing = easing.and_then(|d| {
+                room.spend(crate::style::weight(&d.value));
+                Easing::parse(crate::values::single(&d.value)?)
+            });
+            let easing = easing.unwrap_or_else(|| a.easing.clone());
+            let left = MAX_FRAMES - all.len();
+            all.extend(k.offsets.iter().take(left).map(|at| (*at as f64, Cow::Borrowed(block), easing.clone())));
+        }
+        let tracks = tracks(all, style, styles, doc, target, room);
         let kind = Kind::Keyframes { name: a.name.clone() };
         let timing = Timing {
             delay: a.delay,
@@ -1327,22 +1455,25 @@ fn start_keyframes(
     }
     before.iter().for_each(|e| e.cancelled(now, tell));
     effects.splice(scripts..scripts, made);
-    stops
 }
 
 /// Works out keyframes for an element: for each property, the values it goes through.
 fn tracks(
-    frames: impl Iterator<Item = (f64, Vec<Declaration>, Easing)>,
+    mut frames: Vec<(f64, Cow<[Declaration]>, Easing)>,
     base: &ComputedStyle,
     styles: &Styles,
     doc: &Document,
     target: Target,
+    room: &mut Room,
 ) -> Vec<Track> {
-    let mut frames: Vec<_> = frames.collect();
     frames.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<Track> = Vec::new();
     for (at, declarations, easing) in &frames {
-        let (style, props) = styles.with_declarations(doc, target, base, declarations);
+        room.spend(FRAME_WORK);
+        if room.work == 0 {
+            break;
+        }
+        let (style, props) = styles.with_declarations(doc, target, base, declarations, &mut room.work);
         for prop in props {
             let i = out.iter().position(|t| t.prop == prop).unwrap_or_else(|| {
                 out.push(Track { prop, stops: Vec::new() });
@@ -1350,7 +1481,7 @@ fn tracks(
             });
             let stops = &mut out[i].stops;
             // Of two frames in one place, the later has the last word.
-            stops.retain(|s| s.at != *at);
+            stops.pop_if(|s| s.at == *at);
             stops.push(Stop { at: *at, value: Some(prop.get(&style)), easing: easing.clone() });
         }
     }
@@ -1553,5 +1684,109 @@ mod tests {
         assert!(!e.is_valid());
         p.set_after(4.0, "a", "title", "", &[], Some(vec![]));
         assert!(p.timeline.animations().is_empty());
+    }
+
+    fn percents(n: usize) -> String {
+        (0..n).map(|i| format!("{}%", i as f64 * 100.0 / n as f64)).collect::<Vec<_>>().join(",")
+    }
+
+    impl Page {
+        fn size(&self) -> usize {
+            self.timeline.animations.effects().map(Effect::size).sum()
+        }
+    }
+
+    /// Custom properties that make `--c`, thousands of shadows, out of little text.
+    const SHADOWS: &str = "--a: 0 0, 0 0, 0 0, 0 0, 0 0, 0 0, 0 0, 0 0; --b: var(--a), var(--a), var(--a), var(--a), var(--a), var(--a), var(--a), var(--a);
+        --c: var(--b), var(--b), var(--b), var(--b), var(--b), var(--b), var(--b), var(--b), var(--b), var(--b), var(--b), var(--b), var(--b), var(--b);";
+
+    #[test]
+    fn past_the_limits_elements_cost_next_to_nothing() {
+        let names = vec!["k 9s"; 100].join(",");
+        // The first gives stops, the second only work.
+        for frame in ["width: 1px", "color-scheme: dark; foo: bar"] {
+            let css = format!("@keyframes k {{ {} {{ {frame} }} }} .a {{ animation: {names} }}", percents(1000));
+            let start = Instant::now();
+            let mut p = Page::new(&format!("<p id=x></p>{}<div class=a id=y></div>", "<div class=a></div>".repeat(10_000)), &css);
+            // Without a limit it's some 1000 s.
+            assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+            let count = p.timeline.animations.effects().count();
+            assert!((100..=MAX_EFFECTS).contains(&count), "{count}");
+            assert!(p.timeline.animations.by_target.keys().all(|t| t.node != p.node("y")));
+            // Those without room aren't tried again and again.
+            let refused = p.timeline.refused.len();
+            assert!(refused > 9000);
+            p.set(1.0, "x", "title", "x");
+            assert_eq!((p.timeline.animations.effects().count(), p.timeline.refused.len()), (count, refused));
+        }
+    }
+
+    #[test]
+    fn long_values_count_by_their_size() {
+        let p = Page::new("<div id=a></div>", &format!("#a {{ {SHADOWS} box-shadow: var(--c) }}"));
+        assert!(p.at(0.0, "a").box_shadow.len() > 800);
+        let divs = "<div class=a></div>".repeat(3000);
+        let points = (0..5000).map(|i| format!("{}", i % 2)).collect::<Vec<_>>().join(",");
+        for css in [
+            format!("@keyframes k {{ {} {{ box-shadow: var(--c) }} }} .a {{ {SHADOWS} animation: k 9s }}", percents(500)),
+            format!("@keyframes k {{ {} {{ width: 1px }} }} .a {{ animation: k 9s linear({points}) }}", percents(500)),
+            format!("@keyframes {0} {{ to {{ width: 1px }} }} .a {{ animation: {0} 9s }}", "k".repeat(100_000)),
+        ] {
+            let p = Page::new(&divs, &css);
+            assert!((MAX_SIZE / 2..=MAX_SIZE).contains(&p.size()), "{} for {:.60}", p.size(), css);
+        }
+        // Transitions.
+        let css = format!("html {{ {SHADOWS} }} .a {{ transition: box-shadow 9s }} .on .a {{ box-shadow: var(--c) }}");
+        let mut p = Page::new(&format!("<main id=m>{divs}</main>"), &css);
+        p.set(0.0, "m", "class", "on");
+        assert!((MAX_SIZE / 2..=MAX_SIZE).contains(&p.size()), "{}", p.size());
+        // What scripts animate, together with the rest.
+        let effect = |id: u32, node: NodeId, css: &str, n: usize| ScriptEffect {
+            id,
+            node,
+            part: Part::Element,
+            timing: Timing { duration: 100.0, ..Default::default() },
+            time: 0.0,
+            paused: false,
+            rate: 1.0,
+            frames: (0..n).map(|i| (i as f64 / (n - 1) as f64, css.replace('#', &i.to_string()), Easing::Linear)).collect(),
+        };
+        let css = format!("html {{ {SHADOWS} }} @keyframes k {{ {} {{ box-shadow: var(--c) }} }} .a {{ animation: k 9s }}", percents(500));
+        let mut p = Page::new("<div class=a></div><div id=y></div>", &css);
+        let (before, y) = (p.size(), p.node("y"));
+        let many = (0..3000).map(|i| effect(i, y, "box-shadow: var(--c)", 500)).collect();
+        p.set_after(0.0, "y", "title", "x", &[], Some(many));
+        assert!((2 * before..=MAX_SIZE).contains(&p.size()), "{before} {}", p.size());
+    }
+
+    #[test]
+    fn what_was_seen_is_what_the_browser_takes() {
+        let (divs, css) = ("<div class=a></div>".repeat(3000), format!("html {{ {SHADOWS} }} .on .a {{ box-shadow: var(--c) }}"));
+        let mut p = Page::new(&format!("<main id=m>{divs}</main><p id=x></p>"), &css);
+        let old = p.styles.clone();
+        p.set(0.0, "m", "class", "on");
+        p.set(0.0, "x", "style", &format!("width: 5px; box-shadow: {}", vec!["0 0"; MAX_SHADOWS + 1].join(",")));
+        let mut seen = HashMap::new();
+        note_seen(&mut seen, &Animations::default(), &p.doc, &old, &p.styles);
+        assert!(seen.values().flatten().all(|(_, v)| v.is_sound()));
+        assert_eq!(seen[&p.node("x")].iter().map(|v| v.0).collect::<Vec<_>>(), [Prop::Width]);
+        let size: usize = seen.values().flatten().map(|(_, v)| v.size()).sum();
+        assert!((MAX_SEEN_SIZE / 2..=MAX_SEEN_SIZE).contains(&size), "{size}");
+    }
+
+    #[test]
+    fn script_times_stay_within_what_is_valid() {
+        let frames = vec![];
+        let timing = Timing { duration: 1.0, ..Default::default() };
+        let mut e =
+            ScriptEffect { id: 0, node: NodeId(1), part: Part::Element, timing, time: LONGEST, paused: false, rate: LONGEST, frames };
+        e.pass(0.016);
+        assert!(e.is_valid() && e.time == LONGEST);
+        (e.rate, e.time) = (-LONGEST, -LONGEST);
+        e.pass(1e6);
+        assert!(e.is_valid() && e.time == -LONGEST);
+        (e.rate, e.time) = (2.0, 1.0);
+        e.pass(0.5);
+        assert_eq!(e.time, 2.0);
     }
 }

@@ -1608,8 +1608,22 @@ const MAX_SUBSTITUTED: usize = 16 << 10;
 /// from element to element or from property to property.
 const MAX_CUSTOM: usize = 4 << 20;
 
-fn substitute(v: &[CV], custom: &CustomProperties) -> Option<Vec<CV>> {
-    Substitution { custom, path: Vec::new(), left: MAX_SUBSTITUTED, depth: 0 }.run(v).ok()
+/// `work`: how many component values there is time for, less those it reads.
+fn substitute(v: &[CV], custom: &CustomProperties, work: &mut usize) -> Option<Vec<CV>> {
+    let left = MAX_SUBSTITUTED.min(*work);
+    let mut sub = Substitution { custom, path: Vec::new(), left, depth: 0 };
+    let out = sub.run(v).ok();
+    *work -= left - sub.left;
+    out
+}
+
+/// How many component values there are in `v`.
+pub(crate) fn weight(v: &[CV]) -> usize {
+    let of = |c: &CV| match c {
+        CV::Function { args: v, .. } | CV::Block { contents: v, .. } => 1 + weight(v),
+        _ => 1,
+    };
+    v.iter().map(of).sum()
 }
 
 struct Substitution<'c> {
@@ -2003,6 +2017,7 @@ impl Styles {
         t: crate::animate::Target,
         base: &ComputedStyle,
         decls: &[Declaration],
+        work: &mut usize,
     ) -> (ComputedStyle, Vec<crate::animate::Prop>) {
         use crate::animate::{Part, Prop};
         let parent = if t.part == Part::Element { style_parent(doc, t.node).and_then(|p| self.get(p)) } else { self.get(t.node) };
@@ -2015,7 +2030,7 @@ impl Styles {
         };
         let mut s = base.clone();
         let mut props: Vec<Prop> = Vec::new();
-        declare(&mut s, decls.iter().filter(|d| !d.important), parent.unwrap_or(&initial), units, |name| {
+        declare(&mut s, decls.iter().filter(|d| !d.important), parent.unwrap_or(&initial), units, Some(work), |name| {
             if let Some(p) = Prop::from_name(name)
                 && !props.contains(&p)
             {
@@ -2367,7 +2382,7 @@ fn cascade_one(
         viewport_width: ctx.media.width,
         viewport_height: ctx.media.height,
     };
-    declare(&mut s, decls.iter().map(|d| d.4), parent, units, |_| {});
+    declare(&mut s, decls.iter().map(|d| d.4), parent, units, None, |_| {});
 
     // Computed-value fixups.
     s.legacy_box &= matches!(s.display, Display::Flex | Display::InlineFlex);
@@ -2405,12 +2420,14 @@ fn cascade_one(
 }
 
 /// Applies declarations, in order. `units`: what relative units mean, except the font
-/// size; `set_name` hears of each longhand that is set.
+/// size; `work`: how many component values there is time to read; `set_name` hears of each
+/// longhand that is set.
 fn declare<'a>(
     s: &mut ComputedStyle,
     decls: impl Iterator<Item = &'a Declaration> + Clone,
     parent: &ComputedStyle,
     units: LengthContext,
+    mut work: Option<&mut usize>,
     mut set_name: impl FnMut(&str),
 ) {
     let initial = ComputedStyle::initial();
@@ -2424,8 +2441,14 @@ fn declare<'a>(
             if (pass == 0) != font_prop {
                 continue;
             }
+            if let Some(w) = &mut work {
+                **w = w.saturating_sub(1 + weight(&d.value));
+                if **w == 0 {
+                    return;
+                }
+            }
             let value: std::borrow::Cow<[CV]> = if has_var(&d.value) {
-                match substitute(&d.value, &s.custom) {
+                match substitute(&d.value, &s.custom, work.as_deref_mut().unwrap_or(&mut MAX_SUBSTITUTED.clone())) {
                     Some(v) => std::borrow::Cow::Owned(v),
                     None => std::borrow::Cow::Owned(vec![CV::Token(Token::Ident("unset".into()))]),
                 }
@@ -2459,7 +2482,12 @@ fn declare<'a>(
                 }
             };
             match expand(dname, &value, wide.as_deref()) {
-                Some(list) => list.iter().for_each(|(name, v)| set(name, v)),
+                Some(list) => {
+                    if let Some(w) = &mut work {
+                        **w = w.saturating_sub(list.len());
+                    }
+                    list.iter().for_each(|(name, v)| set(name, v));
+                }
                 None => set(dname, &value),
             }
         }

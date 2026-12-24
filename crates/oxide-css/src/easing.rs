@@ -20,6 +20,11 @@ pub enum Easing {
 }
 
 impl Easing {
+    /// What it takes besides its own size, in bytes.
+    pub fn size(&self) -> usize {
+        if let Easing::Points(p) = self { std::mem::size_of_val(&**p) } else { 0 }
+    }
+
     pub const EASE: Easing = Easing::Bezier([0.25, 0.1, 0.25, 1.0]);
 
     pub fn parse(c: &CV) -> Option<Easing> {

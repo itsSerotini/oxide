@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use oxide_css::ElementState;
-use oxide_css::animate::{Effect, MAX_EFFECTS, MAX_FRAME_TEXT, MAX_SEEN, Part, ScriptEffect, Seen, Target, Val};
+use oxide_css::animate::{Effect, MAX_EFFECTS, MAX_SCRIPT_SIZE, MAX_SEEN, MAX_SEEN_SIZE, Part, ScriptEffect, Seen, Target, Val};
 use oxide_html::{Document, FormState, NodeId};
 use oxide_js::{FetchResponse, KeyInput, LogLevel};
 use serde::{Deserialize, Serialize};
@@ -259,6 +259,11 @@ pub enum PointerAsk {
     PressTaken,
 }
 
+/// What the lists among them take.
+fn size_of_values(seen: &Seen) -> usize {
+    seen.iter().flat_map(|(_, values)| values).map(|(_, v)| v.size()).sum()
+}
+
 /// What an update says about animations.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MotionUpdate {
@@ -276,8 +281,14 @@ impl MotionUpdate {
             return;
         }
         // What was seen first is where transitions start.
+        let mut size = size_of_values(&self.seen);
         let mut seen: std::collections::HashMap<_, _> = std::mem::take(&mut self.seen).into_iter().collect();
         for (node, values) in before.seen {
+            // Of a flood of updates, some do without: see [`Self::check`].
+            size += values.iter().map(|(_, v)| v.size()).sum::<usize>();
+            if size > 4 * MAX_SEEN_SIZE || seen.len() >= 4 * MAX_SEEN {
+                break;
+            }
             let known: &mut Vec<_> = seen.entry(node).or_default();
             known.retain(|(p, _)| !values.iter().any(|v| v.0 == *p));
             known.extend(values);
@@ -291,12 +302,12 @@ impl MotionUpdate {
         let props = oxide_css::animate::Prop::ALL.len();
         let sound =
             |(n, values): &(NodeId, Vec<_>)| known(*n) && values.len() <= props && values.iter().all(|(_, v): &(_, Val)| v.is_sound());
-        if self.seen.len() > 4 * MAX_SEEN || !self.seen.iter().all(sound) {
+        if self.seen.len() > 4 * MAX_SEEN || size_of_values(&self.seen) > 4 * MAX_SEEN_SIZE || !self.seen.iter().all(sound) {
             return Err("impossible values".into());
         }
         let scripts = self.scripts.as_deref().unwrap_or(&[]);
-        let text: usize = scripts.iter().flat_map(|s| &s.frames).map(|f| f.1.len()).sum();
-        if scripts.len() > MAX_EFFECTS || text > MAX_FRAME_TEXT || !scripts.iter().all(|s| known(s.node) && s.is_valid()) {
+        let size: usize = scripts.iter().map(ScriptEffect::size).sum();
+        if scripts.len() > MAX_EFFECTS || size > MAX_SCRIPT_SIZE || !scripts.iter().all(|s| known(s.node) && s.is_valid()) {
             return Err("impossible animations".into());
         }
         Ok(())

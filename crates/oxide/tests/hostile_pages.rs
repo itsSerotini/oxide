@@ -273,6 +273,17 @@ fn sizes_and_counts_that_explode() {
 fn floods() {
     let run = |s: &str| format!("<title>x</title><p>x</p><script>{s}; document.title = 'done'</script>");
     let done = Some("done");
+    // 2000 elements like that (`NAMES`: 100 animations, `OFFSETS`: 1000 frames, `--c`:
+    // thousands of shadows).
+    let many = |css: &str| {
+        let list = |n: usize, of: &dyn Fn(usize) -> String| (0..n).map(of).collect::<Vec<_>>().join(",");
+        let css =
+            css.replace("NAMES", &list(100, &|_| "k 9s".into())).replace("OFFSETS", &list(1000, &|i| format!("{}%", i as f64 / 10.0)));
+        let (a, c) = (list(100, &|_| "0 0".into()), list(40, &|_| "var(--a)".into()));
+        let html = format!("<title>x</title><style>html {{ --a: {a}; --c: {c} }} {css}</style>{}", "<div></div>".repeat(2000));
+        // (The browser gets to that after the animations.)
+        html + "<script>onload = () => { document.title = 'done' }</script>"
+    };
     let alone = Tab::with(Turn::Alone(MEMORY.write().unwrap_or_else(PoisonError::into_inner)));
     survive_in(
         alone,
@@ -303,6 +314,15 @@ fn floods() {
                 "<title>x</title><style>* { transition: all 9s; animation: a 1ms infinite } @keyframes a { to { all: unset; width: 1e38px; transform: scale(1e38) } }</style><script>for (let i = 0; i < 20000; i++) document.body.append(document.createElement('p')); let n = 0; const go = () => { document.body.style.fontSize = n++ + 'px'; document.body.offsetWidth; if (n < 20) setTimeout(go); else document.title = 'done' }; go()</script>".to_string(),
                 done,
             ),
+            ("animations beyond the limit", many("div { animation: NAMES } @keyframes k { OFFSETS { width: 1px } }"), done),
+            ("long values in keyframes", many("div { animation: k 9s } @keyframes k { OFFSETS { box-shadow: var(--c) } }"), done),
+            (
+                "long values in script animations",
+                run("document.documentElement.style.cssText = '--a: 0 0' + ', 0 0'.repeat(99) + '; --c: var(--a)' + ', var(--a)'.repeat(39); const p = document.querySelector('p'), f = Array.from({ length: 1000 }, () => ({ boxShadow: 'var(--c)' })); for (let i = 0; i < 100; i++) p.animate(f, 1e6)"),
+                done,
+            ),
+            ("extreme times", run("const a = document.querySelector('p').animate({ opacity: [0, 1] }, { duration: 1e12 }); a.currentTime = 1e12; a.playbackRate = 1e9; try { a.currentTime = 1e12 } catch {}"), done),
+            ("scrollers", format!("<title>done</title><style>i {{ display: block; height: 9px; overflow: hidden }}</style>{}", "<i>x</i>".repeat(20_000)), done),
             ("documents", run("for (let i = 0; i < 200; i++) document.body.append(document.createElement('iframe'))"), done),
             ("memory in arrays", run("const all = []; for (;;) all.push(new Array(1e6).fill(1.5))"), done),
             (

@@ -77,6 +77,9 @@ keywords!(Direction Normal "normal", Reverse "reverse", Alternate "alternate", A
 keywords!(Fill None "none", Forwards "forwards", Backwards "backwards", Both "both");
 keywords!(Play Running "running", Paused "paused");
 
+/// Nobody means more properties than this in `transition-property`.
+pub(crate) const MAX_LISTED: usize = 1000;
+
 impl Default for Motion {
     fn default() -> Self {
         Motion {
@@ -110,7 +113,7 @@ impl Motion {
     /// How each property transitions, if it does. Of two for the same, the later counts.
     pub fn transitioned(&self) -> Vec<Transitioned> {
         let mut out = Vec::new();
-        for (i, name) in self.transition_property.iter().enumerate() {
+        for (i, name) in self.transition_property.iter().enumerate().take(MAX_LISTED) {
             let one = |prop| Transitioned {
                 prop,
                 duration: at(&self.transition_duration, i) as f64,
@@ -118,8 +121,7 @@ impl Motion {
                 easing: at(&self.transition_easing, i),
             };
             match name.as_str() {
-                // (Nobody means more than this.)
-                _ if out.len() > 1000 => break,
+                _ if out.len() > MAX_LISTED => break,
                 "all" => out.extend(Prop::ALL.iter().map(|p| one(*p))),
                 name => match longhands(name) {
                     Some(list) => out.extend(list.iter().filter_map(|n| Prop::from_name(n)).map(one)),
