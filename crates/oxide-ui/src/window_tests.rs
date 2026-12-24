@@ -31,7 +31,7 @@ struct Window {
 impl Window {
     fn new(html: &str) -> Self {
         let mut shell = Shell::with_browser(ThemeMode::Dark, Browser::with_demo_session());
-        shell.sidebar_open = false;
+        shell.settings.set("layout.side-open", "0");
         let url = oxide_net::Url::parse(&format!("data:text/html,<style>body{{margin:0}}</style>{html}")).unwrap();
         let tab = shell.browser.open_tab(url.as_str());
         shell.browser.activate(tab);
@@ -229,6 +229,7 @@ fn the_downloads_list_shows_new_ones() {
         speed: 3.0,
         finished: None,
         asked: None,
+        choose: false,
     };
     let all = vec![
         item(5, State::Asking),
@@ -304,4 +305,73 @@ fn pages_move() {
     w.frame();
     w.frame();
     assert!(!w.animates && w.wake.is_none() && !w.acted, "a page at rest takes no frames");
+}
+
+/// Larger pages are laid out for less room, and what the user points at is still that.
+#[test]
+fn a_page_can_be_larger() {
+    let mut w =
+        Window::new("<div id=l style='height:100px;overflow:auto'><div style='height:300px'></div></div><div style='height:3000px'></div>");
+    let (frame, _) = w.shell.drawn[&w.tab];
+    w.shell.settings.set("page.zoom", "200");
+    w.frame();
+    w.frame();
+    let (large, _) = w.shell.drawn[&w.tab];
+    assert_eq!((large.w, large.h), (frame.w / 2.0, frame.h / 2.0));
+    let tall = w.shell.page_height[&w.tab];
+    assert!((3100.0..3200.0).contains(&tall), "in its own px: {tall}");
+    // 150 px down in the window is 75 px down in the page, which is the list.
+    w.input.mouse = Some(Point { x: frame.x + 50.0, y: frame.y + 150.0 });
+    w.input.scroll = 48.0;
+    w.frame();
+    assert_eq!((w.at("l"), w.page_at()), (24.0, 0.0));
+}
+
+/// A field smaller than its caret, and keys that come together with the one that ends it.
+#[test]
+fn text_fields_take_anything() {
+    use crate::text_field::{Options, text_field};
+    use crate::ui::{EditKey, id};
+    let mut w = Window::new("<p>hi");
+    for lines in [false, true] {
+        for r in [Rect::new(0.0, 0.0, 8.0, 8.0), Rect::new(0.0, 0.0, 200.0, 30.0)] {
+            w.state.focus = Some(id("field"));
+            for keys in [vec![EditKey::Insert("a".into())], vec![EditKey::Escape, EditKey::Right { word: false, select: false }]] {
+                w.input.keys = keys;
+                let mut ui = Ui::new(&mut w.scene, &mut w.text, w.shell.theme(), &w.input, &mut w.state, Instant::now());
+                text_field(&mut ui, id("field"), r, "über", Options { lines, ..Default::default() });
+                ui.finish();
+                w.input.end_frame();
+            }
+        }
+    }
+}
+
+/// The gear and the shield are beside the star, and open what they say.
+#[test]
+fn settings_are_beside_the_star() {
+    let mut w = Window::new("<p>hi");
+    let top = crate::layout::at(&w.shell.settings, "layout.top");
+    let star = top.iter().position(|b| *b == "star").unwrap();
+    assert_eq!((top[star - 1], top[star + 1]), ("shield", "settings"));
+    w.shell.open_settings(crate::settings::Section::Look);
+    w.frame();
+    assert_eq!(w.shell.browser.active_tab().unwrap().url(), "oxide://settings");
+    let n = w.shell.browser.workspace().tabs.len();
+    w.shell.open_settings(crate::settings::Section::Blocker);
+    assert_eq!(w.shell.browser.workspace().tabs.len(), n, "one settings page is enough");
+}
+
+/// No link of a page leads to the settings.
+#[test]
+fn a_page_does_not_reach_the_settings() {
+    let mut w = Window::new("<a href=oxide://settings>x</a>");
+    let tab = w.tab;
+    for new_tab in [false, true] {
+        w.shell.apply(Action::Navigate { tab, url: "oxide://settings".into(), new_tab }, Instant::now());
+        w.frame();
+        assert!(w.shell.browser.workspace().tabs.iter().all(|t| !t.url().starts_with("oxide://settings")));
+    }
+    let nav = w.shell.browser.tab(tab).unwrap().nav;
+    assert!(!w.shell.popups.block((tab, nav), "oxide://settings", "a.test".into(), false));
 }

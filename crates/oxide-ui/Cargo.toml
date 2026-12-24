@@ -19,6 +19,10 @@ arboard.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 image.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[target."cfg(windows)".dependencies]
+rfd = { version = "0.17.2", default-features = false }

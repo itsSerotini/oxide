@@ -13,8 +13,8 @@ use oxide_core::page::Page;
 use oxide_css::paint::Transform;
 use oxide_css::style::{BgSize, Cursor};
 use oxide_css::values::LengthPercentage as LP;
-use oxide_gfx::ImageDraw;
 use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
+use oxide_gfx::{ImageDraw, PageFonts};
 use oxide_html::NodeId;
 use oxide_layout::display::{BgImage, Xf};
 use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, Scrolled, TextMeasurer};
@@ -94,6 +94,8 @@ pub struct CachedLayout {
     images: u64,
     /// The time its animations were at.
     at: f64,
+    /// The fonts it was measured with, where the page names only a kind.
+    fonts: Arc<PageFonts>,
     /// Which of the elements that animate were in view when it was last painted (`None`:
     /// it wasn't yet).
     in_view: Option<HashSet<NodeId>>,
@@ -104,7 +106,7 @@ pub struct CachedLayout {
 
 impl CachedLayout {
     fn new(job: &LayoutJob, (list, stats): (DisplayList, LayoutStats), time: Duration) -> Self {
-        let LayoutJob { nav, page, width, height, images, at, .. } = job;
+        let LayoutJob { nav, page, width, height, images, at, fonts, .. } = job;
         tracing::debug!(
             url = %page.url,
             width,
@@ -114,12 +116,15 @@ impl CachedLayout {
             ms = time.as_secs_f32() * 1000.0,
             "layout"
         );
-        let (page, list) = (page.clone(), Arc::new(list));
-        CachedLayout { page, nav: *nav, width: *width, height: *height, images: *images, at: *at, in_view: None, list, stats, time }
+        let (page, list, fonts) = (page.clone(), Arc::new(list), fonts.clone());
+        CachedLayout { page, nav: *nav, width: *width, height: *height, images: *images, at: *at, fonts, in_view: None, list, stats, time }
     }
 
-    fn matches(&self, page: &Arc<Page>, (width, height): (f32, f32), images: u64, now: f64) -> bool {
+    fn matches(&self, job: &LayoutJob) -> bool {
+        let LayoutJob { page, width, height, images, at: now, fonts, .. } = job;
+        let (width, height, images, now) = (*width, *height, *images, *now);
         Arc::ptr_eq(&self.page, page)
+            && self.fonts == *fonts
             && self.width == width
             && self.list.same_at_height(self.height, height)
             && self.images == images
@@ -139,14 +144,15 @@ struct LayoutJob {
     height: f32,
     images: u64,
     at: f64,
+    fonts: Arc<PageFonts>,
 }
 
-/// What makes a job another one: the page, its size and its images.
-type JobKey = (usize, f32, f32, u64);
+/// What makes a job another one: the page, its size, its images and the usual fonts.
+type JobKey = (usize, f32, f32, u64, Arc<PageFonts>);
 
 impl LayoutJob {
     fn key(&self) -> JobKey {
-        (Arc::as_ptr(&self.page) as usize, self.width, self.height, self.images)
+        (Arc::as_ptr(&self.page) as usize, self.width, self.height, self.images, self.fonts.clone())
     }
 }
 
@@ -184,6 +190,7 @@ impl LayoutWorker {
                     for job in latest {
                         let lay_out = || {
                             let t = Instant::now();
+                            layouter.text.set_page_fonts(&job.fonts);
                             let out = layouter.lay_out(job.tab, &job.page, job.width, job.height, job.at);
                             CachedLayout::new(&job, out, t.elapsed())
                         };
@@ -331,9 +338,9 @@ pub fn layout_for(
 ) -> Option<Arc<DisplayList>> {
     let width = width.floor();
     let images = resources_version(page);
-    let job = LayoutJob { tab, nav, page: page.clone(), width, height, images, at: now };
+    let job = LayoutJob { tab, nav, page: page.clone(), width, height, images, at: now, fonts: text.page_fonts().clone() };
     let Some(worker) = worker else {
-        if !cache.get(&tab).is_some_and(|c| c.matches(page, (width, height), images, now)) {
+        if !cache.get(&tab).is_some_and(|c| c.matches(&job)) {
             let t = Instant::now();
             let out = lay_out(text, page, width, height, now);
             cache.insert(tab, CachedLayout::new(&job, out, t.elapsed()));
@@ -342,7 +349,7 @@ pub fn layout_for(
     };
     worker.collect(cache);
     if let Some(c) = cache.get(&tab)
-        && c.matches(page, (width, height), images, now)
+        && c.matches(&job)
     {
         return Some(c.list.clone());
     }

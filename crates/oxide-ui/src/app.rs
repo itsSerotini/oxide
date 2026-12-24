@@ -3,6 +3,8 @@
 //! Frames are rendered on demand: input, an in-flight animation, a page load or the
 //! palette caret schedule the next one; an idle browser draws nothing.
 
+mod prefs;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,16 +18,17 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use crate::capture::Capture;
 use crate::chrome;
 use crate::commands::Command;
-use crate::palette::Target;
+use crate::settings::keys::{self, Chord};
+use crate::settings::{Settings, look};
 use crate::shell::{Action, PageEvent, Shell, WindowAction};
 use crate::tokens::{Sizes, ThemeMode};
-use crate::ui::{CursorKind, Input, Ui, UiOutcome, UiState};
+use crate::ui::{CursorKind, EditKey, Input, Ui, UiOutcome, UiState};
 
 /// Opens the browser window and runs until it closes.
 pub fn run() -> Result<()> {
@@ -97,14 +100,17 @@ struct WindowState {
     page_pointer: Option<(TabId, f32, f32)>,
     /// Whether the input method is on (a page's text field has focus), and where its
     /// window was last placed (the caret, in logical px).
-    ime: Option<(TabId, oxide_gfx::Rect)>,
+    /// (`None`: it is a field of the window itself.)
+    ime: Option<(Option<TabId>, oxide_gfx::Rect)>,
     /// Where history, bookmarks and the session are saved (`None`: memory only).
     profile: Option<Profile>,
+    prefs: prefs::Prefs,
     last_save: Instant,
     capture: Option<Capture>,
     capture_frame_at: Option<Instant>,
     /// The viewport size last sent to each tab's broker, and the latest one shown.
-    viewports: std::collections::HashMap<oxide_core::TabId, (u64, f32, f32, bool)>,
+    viewports: std::collections::HashMap<oxide_core::TabId, (u64, oxide_css::media::MediaContext)>,
+    /// (In px of the window.)
     last_viewport: Option<(f32, f32)>,
     /// The layout and scroll position last sent to each tab's page.
     geometry_sent: std::collections::HashMap<oxide_core::TabId, (u64, u64, usize, Instant)>,
@@ -161,11 +167,17 @@ impl App {
         });
         let browser = profile.as_mut().map_or_else(Browser::with_demo_session, Profile::load_browser);
         let mut shell = Shell::with_browser(theme_from(window.theme()), browser);
+        if let Some((values, sites)) = profile.as_ref().and_then(prefs::of_profile) {
+            shell.settings = Settings::of(values, sites);
+        }
         shell.maximized = window.is_maximized();
         shell.devtools.open = self.startup_devtools;
+        shell.start(!self.startup_urls.is_empty());
         for u in self.startup_urls.drain(..) {
-            shell.browser.open_tab(&oxide_core::resolve_input(&u));
+            let url = shell.typed(&u);
+            shell.browser.open_tab(&url);
         }
+        let prefs = prefs::Prefs::new(self.proxy.clone(), profile.as_ref());
         let proxy = std::sync::Mutex::new(self.proxy.clone());
         let mut loader = Loader::with_profile(
             shell.browser.https_mode,
@@ -179,10 +191,7 @@ impl App {
         if let Some(p) = &profile {
             loader.downloads().restore(p.downloads().unwrap_or_default());
             shell.downloads.items = loader.downloads().items();
-            let filters = loader.start_filters(p.dir().join("Filters"), |f| {
-                f.set_on(p.setting("blocker.on").as_deref() != Some("0"));
-                f.set_off_sites(p.setting("blocker.off-sites").unwrap_or_default().lines().map(str::to_string));
-            });
+            let filters = loader.start_filters(p.dir().join("Filters"), |f| prefs::set_filters(f, &shell.settings));
             shell.shield.filters = Some(filters);
         }
         shell.update.updates = Some(loader.start_updates());
@@ -226,6 +235,7 @@ impl App {
             page_pointer: None,
             ime: None,
             profile,
+            prefs,
             capture,
             capture_frame_at: None,
             viewports: Default::default(),
@@ -258,6 +268,7 @@ impl ApplicationHandler<Wake> for App {
             w.shell.downloads.set(w.loader.downloads().items());
             changed = true;
         }
+        changed |= w.settings_news();
         // News of its lists comes this way, and what pages log.
         changed |= w.shell.shield.open || w.shell.devtools.open;
         // So does that of a new version.
@@ -358,6 +369,7 @@ impl ApplicationHandler<Wake> for App {
             }
             changed |= w.clicks.apply(ev, &mut w.shell, &mut w.loader);
         }
+        changed |= w.blocked_now() != w.shell.shield.blocked;
         if changed {
             w.shell.palette.invalidate();
             w.window.request_redraw();
@@ -416,6 +428,7 @@ impl ApplicationHandler<Wake> for App {
                 w.modifiers = m.state();
                 w.input.modifier_new_tab = w.modifiers.control_key() || w.modifiers.super_key();
                 w.input.shift = w.modifiers.shift_key();
+                w.input.ctrl = w.input.modifier_new_tab;
             }
             WindowEvent::CursorMoved { position, .. } => w.on_cursor(position),
             // The real pointer is never in a captured window; only posted moves are.
@@ -430,6 +443,11 @@ impl ApplicationHandler<Wake> for App {
                     MouseScrollDelta::LineDelta(x, y) => (-x * 48.0, -y * 48.0),
                     MouseScrollDelta::PixelDelta(p) => (-(p.x as f32) / w.gfx.scale(), -(p.y as f32) / w.gfx.scale()),
                 };
+                // Ctrl makes the page larger or smaller.
+                if w.modifiers.control_key() && dy != 0.0 {
+                    let cmd = if dy < 0.0 { Command::ZoomIn } else { Command::ZoomOut };
+                    return w.apply_and_draw(Action::Run(cmd), event_loop);
+                }
                 // Shift turns the wheel sideways.
                 let (dx, dy) = if w.modifiers.shift_key() && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
                 w.input.scroll_x += dx;
@@ -446,7 +464,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Ime(ime) => w.on_ime(ime),
             WindowEvent::Focused(_) | WindowEvent::Occluded(false) => {
                 // (The user may come from the system's settings.)
-                w.shell.reduced_motion = oxide_core::reduced_motion();
+                w.shell.reduced_motion = look::reduced_motion(&w.shell.settings);
                 w.window.request_redraw();
             }
             _ => {}
@@ -509,6 +527,7 @@ impl WindowState {
             // What the user did before that was for what they left.
             self.clicks.forget();
         }
+        self.apply_settings();
         let now = Instant::now();
         let busy = self.shell.browser.tick(now);
         let theme = self.shell.theme();
@@ -521,12 +540,9 @@ impl WindowState {
             (true, Some(t)) => self.loader.devtools_log(t.id),
             _ => None,
         };
-        if self.shell.shield.open {
-            let tab = self.shell.browser.active_tab().map(|t| t.id);
-            let frames = self.shell.frames.all().map(|f| f.id).filter(|&f| tab.is_some_and(|t| self.shell.frames.within(f, t)));
-            let logs = tab.into_iter().chain(frames).filter_map(|t| self.loader.devtools_log(t));
-            self.shell.shield.blocked = logs.map(|l| l.lock().blocked).sum();
-        }
+        self.note_blocked();
+        self.shell.downloads.folder = self.loader.downloads().dir();
+        let revision = self.shell.settings.revision();
         let mut actions = Vec::new();
         let scale = self.gfx.scale();
         let outcome = {
@@ -536,6 +552,10 @@ impl WindowState {
             ui.finish()
         };
         self.shell.perf.build_ms = build_start.elapsed().as_secs_f32() * 1000.0;
+        self.shell.settings_page.end_frame(&mut self.shell.settings);
+        if let Some(text) = self.ui_state.copied.take() {
+            set_clipboard(&text);
+        }
 
         if let Some(c) = &self.capture {
             c.before_frame(&mut self.gfx);
@@ -562,7 +582,7 @@ impl WindowState {
         // Page pointer reports arrive every frame; they never count as "something
         // happened" for redraw purposes, as other reports don't (that would redraw forever).
         let (page_input, actions): (Vec<Action>, Vec<Action>) = actions.into_iter().partition(|a| matches!(a, Action::PageInput { .. }));
-        let acted = page_input.iter().any(|a| !matches!(a, Action::PageInput { event: PageEvent::Hover(_), .. }));
+        let acted = page_input.iter().any(|a| !matches!(a, Action::PageInput { event: PageEvent::Hover(_) | PageEvent::Pointer(..), .. }));
         self.route_page_input(page_input, pressed_this_frame);
         let had_actions = acted || !actions.iter().all(Action::is_report);
         for a in actions {
@@ -579,21 +599,28 @@ impl WindowState {
         self.route_scrolling();
         self.dispatch_loads();
         let save = self.persist(false);
+        let store = self.store_settings(false);
         self.update_cursor();
         self.update_ime();
 
         // The caret's blink, what waits in pages and what is to be saved are the only timers; everything else is
         // event- or animation-driven.
-        let blink = self.shell.palette.open.then(|| {
+        let caret = match self.shell.palette.open {
+            true => Some(self.shell.palette.opened_at),
+            false => self.ui_state.editing.map(|e| e.since),
+        };
+        // (A caret that doesn't blink has no next time.)
+        let blink = caret.filter(|_| theme.tokens.motion.caret_blink.is_finite()).map(|from| {
             let half = theme.tokens.motion.caret_blink;
-            let since = now.saturating_duration_since(self.shell.palette.opened_at).as_secs_f32();
+            let since = now.saturating_duration_since(from).as_secs_f32();
             let next = ((since / half).floor() + 1.0) * half;
-            self.shell.palette.opened_at + Duration::from_secs_f32(next)
+            from + Duration::from_secs_f32(next)
         });
-        self.next_blink = [blink, outcome.wake, self.geometry_due.take(), save].into_iter().flatten().min();
+        self.next_blink = [blink, outcome.wake, self.geometry_due.take(), save, store].into_iter().flatten().min();
         // Nobody sees pages move in a window that is put away.
         let seen = self.window.is_minimized() != Some(true);
-        if outcome.redraw || busy || had_actions || seen && (outcome.animates || !stats.presented) {
+        let settings = self.shell.settings.revision() != revision;
+        if outcome.redraw || busy || had_actions || settings || seen && (outcome.animates || !stats.presented) {
             self.window.request_redraw();
         }
     }
@@ -625,6 +652,8 @@ impl WindowState {
         s.selections.retain(|t, _| !gone(t));
         s.views.retain(|t, _| !gone(t));
         s.drawn.retain(|t, _| !gone(t));
+        let browser = &s.browser;
+        s.popups.retain(|t, nav| browser.tab_any(t).is_some_and(|t| t.nav == nav));
 
         for (tab, entry) in self.shell.browser.take_traversals() {
             self.loader.send(tab, oxide_core::script::HostMsg::Traverse(entry));
@@ -636,10 +665,12 @@ impl WindowState {
         let (w, h) = self.gfx.logical_size();
         // New loads start at the size pages were last shown at (a guess before the first frame).
         let (width, height) = self.last_viewport.unwrap_or_else(|| {
-            ((w - if self.shell.sidebar_open && !self.shell.zen { self.shell.sidebar_width } else { 0.0 }).max(320.0), h)
+            let side = self.shell.sidebar_open() && !self.shell.zen && !crate::layout::tabs_on_top(&self.shell.settings);
+            ((w - if side { self.shell.settings.number("layout.side-width") } else { 0.0 }).max(320.0), h)
         });
-        let media = oxide_css::media::MediaContext { width, height, reduced_motion: self.shell.reduced_motion, ..Default::default() };
         for r in requests {
+            let zoom = self.shell.zoom_of(r.tab);
+            let media = self.media_for(r.tab, (width / zoom).round(), (height / zoom).round());
             self.shell.come_back_to(r.tab, r.scroll);
             self.loader.start_with(r.tab, r.nav, r.url, r.post, r.asked_by, media);
         }
@@ -654,6 +685,10 @@ impl WindowState {
             return;
         }
         self.loader.downloads().cancel_all();
+        // What is still being typed counts, and what is to be forgotten goes.
+        self.shell.settings_page.end_frame(&mut self.shell.settings);
+        self.store_settings(true);
+        self.clear_on_exit();
         self.persist(true);
         event_loop.exit();
     }
@@ -664,6 +699,8 @@ impl WindowState {
         let panel = &mut self.shell.downloads;
         match a {
             D::Allow(id) => list.allow(id),
+            D::AllowAs(id, None) => return self.ask_place(id),
+            D::AllowAs(id, Some(path)) => panel.misplaced = (!list.allow_as(id, &path, false)).then_some(id),
             D::Cancel(id) => list.cancel(id),
             D::Retry(id) => list.retry(id),
             D::Forget(id) => list.forget(id),
@@ -716,30 +753,6 @@ impl WindowState {
                 bar.problem = Some(e);
             }
         }
-    }
-
-    fn shield_action(&mut self, a: crate::shield::ShieldAction, event_loop: &ActiveEventLoop) {
-        use crate::shield::ShieldAction as S;
-        let Some(filters) = self.shell.shield.filters.clone() else { return };
-        match a {
-            S::Update => return filters.update_now(),
-            S::All(on) => filters.set_on(on),
-            S::Site(on) => {
-                if let Some(u) = self.shell.browser.active_tab().and_then(|t| oxide_net::Url::parse(t.url()).ok()) {
-                    filters.set_on_for(&u, on);
-                }
-            }
-        }
-        if let Some(p) = &self.profile {
-            let saved = p
-                .set_setting("blocker.on", if filters.is_on() { "1" } else { "0" })
-                .and_then(|()| p.set_setting("blocker.off-sites", &filters.off_sites().join("\n")));
-            if let Err(e) = saved {
-                tracing::warn!(error = %e, "couldn't save the ad blocker's settings");
-            }
-        }
-        // The page shows it at once.
-        self.apply(Action::Run(Command::Reload), event_loop);
     }
 
     fn menu_action(&mut self, tab: TabId, act: crate::page_menu::MenuAction) {
@@ -813,7 +826,11 @@ impl WindowState {
             return Some(due);
         }
         self.last_save = now;
-        if let Err(e) = profile.save_session(&self.shell.browser.session()) {
+        let mut session = self.shell.browser.session();
+        if self.prefs.forget_past {
+            session.forget_past();
+        }
+        if let Err(e) = profile.save_session(&session) {
             tracing::warn!(error = %e, "couldn't save the session");
         }
         None
@@ -946,6 +963,8 @@ impl WindowState {
     }
 
     fn apply(&mut self, action: Action, event_loop: &ActiveEventLoop) {
+        // (A page that loads again has what was just set.)
+        self.apply_settings();
         // Page clicks need the loader (script threads), which the shell doesn't own.
         let action = match action {
             Action::PageGeometry { tab, nav, list: crate::shell::LayoutRef(list) } => {
@@ -979,15 +998,19 @@ impl WindowState {
             }
             Action::PageViewport { tab, nav, width, height } => {
                 // Once per page and size: the page reports its old media until restyled.
-                let reduced_motion = self.shell.reduced_motion;
-                let key = (nav, width, height, reduced_motion);
-                if self.viewports.insert(tab, key) != Some(key) {
-                    let media = oxide_css::media::MediaContext { width, height, reduced_motion, ..Default::default() };
+                let media = self.media_for(tab, width, height);
+                let has = self.shell.page_of(tab).is_some_and(|(_, p)| p.media == media);
+                if self.viewports.insert(tab, (nav, media)) != Some((nav, media)) && !has {
                     self.loader.set_viewport(tab, media);
                 }
-                self.last_viewport = Some((width, height));
+                if !oxide_core::frames::is_frame(tab) {
+                    let zoom = media.device_pixel_ratio;
+                    self.last_viewport = Some((width * zoom, height * zoom));
+                }
                 return;
             }
+            Action::Settings(a) => return self.settings_action(a),
+            Action::Popups(a) => return self.popup_action(a),
             Action::Download(a) => return self.download_action(a, event_loop),
             Action::Shield(a) => return self.shield_action(a, event_loop),
             Action::Update(a) => return self.update_action(a, event_loop),
@@ -1066,6 +1089,11 @@ impl WindowState {
         }
     }
 
+    fn apply_and_draw(&mut self, action: Action, event_loop: &ActiveEventLoop) {
+        self.apply(action, event_loop);
+        self.window.request_redraw();
+    }
+
     fn window_action(&mut self, wa: WindowAction, event_loop: &ActiveEventLoop) {
         match wa {
             WindowAction::Minimize => self.window.set_minimized(true),
@@ -1093,20 +1121,11 @@ impl WindowState {
     /// Turns the input method on while a page's text field (not a password) has the
     /// keyboard, and keeps its window at the field's caret.
     fn update_ime(&mut self) {
-        let target = self.key_target().filter(|_| !self.shell.palette.open && self.ui_state.focus.is_none()).and_then(|tab| {
-            let (_, page) = self.shell.page_of(tab)?;
-            let f = page
-                .form
-                .focus
-                .filter(|&f| oxide_html::form::is_text_field(&page.document, f) && !oxide_html::form::is_password(&page.document, f))?;
-            let (frame, scroll) = *self.shell.views.get(&tab)?;
-            let field = self.shell.layouts.get(&tab)?.list.field(f).cloned()?;
-            // (The page's process says where the caret is: any number.)
-            let caret = page.form.caret.saturating_add(page.form.preedit.as_ref().map_or(0, |p| p.chars().count()));
-            let r = field.caret_rect(caret).unwrap_or(field.rect);
-            let (dx, dy) = self.shell.with_scrolled(tab, |list, s| list.geometry.shift(field.space, s))?;
-            Some((tab, oxide_gfx::Rect::new(frame.x + r.x + dx, frame.y + r.y + dy - scroll, 1.0, r.h)))
-        });
+        if self.ui_state.editing.is_none() {
+            self.ui_state.preedit.clear();
+        }
+        let own = self.ui_state.editing.map(|e| (None, e.caret));
+        let target = own.or_else(|| self.page_ime().map(|(tab, r)| (Some(tab), r)));
         if target.map(|t| t.0) != self.ime.map(|t| t.0) {
             self.window.set_ime_allowed(target.is_some());
         }
@@ -1118,11 +1137,42 @@ impl WindowState {
         self.ime = target;
     }
 
+    /// The page whose text field has the keyboard, and where its caret is.
+    fn page_ime(&self) -> Option<(TabId, oxide_gfx::Rect)> {
+        self.key_target().filter(|_| !self.shell.palette.open && self.ui_state.focus.is_none()).and_then(|tab| {
+            let (_, page) = self.shell.page_of(tab)?;
+            let f = page
+                .form
+                .focus
+                .filter(|&f| oxide_html::form::is_text_field(&page.document, f) && !oxide_html::form::is_password(&page.document, f))?;
+            let (frame, scroll) = *self.shell.views.get(&tab)?;
+            let field = self.shell.layouts.get(&tab)?.list.field(f).cloned()?;
+            // (The page's process says where the caret is: any number.)
+            let caret = page.form.caret.saturating_add(page.form.preedit.as_ref().map_or(0, |p| p.chars().count()));
+            let r = field.caret_rect(caret).unwrap_or(field.rect);
+            let (dx, dy) = self.shell.with_scrolled(tab, |list, s| list.geometry.shift(field.space, s))?;
+            let at = oxide_gfx::Rect::new(frame.x + r.x + dx, frame.y + r.y + dy - scroll, 1.0, r.h);
+            Some((tab, at.zoomed(self.shell.zoom_of(tab))))
+        })
+    }
+
     /// Input method events go to the page that has the keyboard: the composition shows
     /// in its field, and committed text is inserted.
     fn on_ime(&mut self, ime: winit::event::Ime) {
         use oxide_core::script::HostMsg;
         let Some((tab, _)) = self.ime else { return };
+        let Some(tab) = tab else {
+            match ime {
+                winit::event::Ime::Preedit(text, _) => self.ui_state.preedit = text,
+                winit::event::Ime::Commit(text) => {
+                    self.ui_state.preedit.clear();
+                    self.input.keys.push(EditKey::Insert(text));
+                }
+                _ => self.ui_state.preedit.clear(),
+            }
+            self.window.request_redraw();
+            return;
+        };
         match ime {
             winit::event::Ime::Preedit(text, _) => {
                 self.loader.send(tab, HostMsg::Composition((!text.is_empty()).then_some(text)));
@@ -1235,11 +1285,9 @@ impl WindowState {
             Key::Character(s) => s.to_lowercase(),
             _ => String::new(),
         };
-        let physical = match event.physical_key {
-            PhysicalKey::Code(c) => Some(c),
-            PhysicalKey::Unidentified(_) => None,
-        };
         self.window.request_redraw();
+        let chords = Chord::of_press(event, self.modifiers);
+        let cmd = keys::command(&self.shell.settings, &chords);
 
         if self.shell.palette.open {
             let rows = chrome::palette_visible_rows(self.gfx.logical_size().1, &self.shell.theme().tokens);
@@ -1257,7 +1305,7 @@ impl WindowState {
                 Key::Named(NamedKey::Tab) => pal.move_selection(if shift { -1 } else { 1 }, rows),
                 Key::Named(NamedKey::Backspace) => pal.backspace(ctrl),
                 _ if ctrl && char_key == "a" => pal.select_all(),
-                _ if ctrl && (char_key == "k" || char_key == "l") => pal.hide(),
+                _ if matches!(cmd, Some(Command::Palette | Command::OpenAddress)) => pal.hide(),
                 _ if !ctrl && !alt || (ctrl && alt) => {
                     // Ctrl+Alt is AltGr on many layouts; let its characters through.
                     if let Some(text) = &event.text {
@@ -1302,8 +1350,13 @@ impl WindowState {
             return;
         }
 
-        if self.shell.shield.open && event.logical_key == Key::Named(NamedKey::Escape) {
-            self.shell.shield.open = false;
+        // The settings page listens for a new shortcut.
+        if self.shell.settings_page.is_recording() {
+            if event.logical_key == Key::Named(NamedKey::Escape) {
+                self.shell.settings_page.stop_recording();
+            } else if let Some(c) = chords.into_iter().next() {
+                self.shell.settings_page.pressed(&mut self.shell.settings, c);
+            }
             return;
         }
 
@@ -1315,6 +1368,24 @@ impl WindowState {
                 Key::Named(NamedKey::Enter | NamedKey::Space) if self.ui_state.focus_visible => self.input.activate = true,
                 _ => {}
             }
+            return;
+        }
+
+        // A text field of the window has the keyboard, or a slider that wants the arrows.
+        if self.ui_state.editing.is_some() {
+            if let Some(k) = self.edit_key(event, &char_key) {
+                self.input.keys.push(k);
+                return;
+            }
+        } else if self.ui_state.arrows.is_some()
+            && let Some(k) = self.edit_key(event, "").filter(is_way)
+        {
+            self.input.keys.push(k);
+            return;
+        }
+
+        if self.shell.shield.open && event.logical_key == Key::Named(NamedKey::Escape) {
+            self.shell.shield.open = false;
             return;
         }
 
@@ -1353,40 +1424,6 @@ impl WindowState {
             return;
         }
 
-        let cmd = match (&event.logical_key, physical) {
-            (Key::Named(NamedKey::F12), _) => Some(Command::ToggleDevTools),
-            (_, Some(KeyCode::KeyI)) if ctrl && shift && !alt => Some(Command::ToggleDevTools),
-            (_, Some(KeyCode::KeyC)) if ctrl && shift && !alt => Some(Command::PickElement),
-            (Key::Named(NamedKey::Delete), _) if ctrl && shift => Some(Command::ClearBrowsingData),
-            (Key::Named(NamedKey::F11), _) => Some(Command::ToggleZen),
-            (_, Some(KeyCode::KeyS)) if ctrl && alt => Some(Command::ToggleZen),
-            (Key::Named(NamedKey::F5), _) => Some(Command::Reload),
-            (Key::Named(NamedKey::Tab), _) if ctrl => Some(if shift { Command::PrevTab } else { Command::NextTab }),
-            (Key::Named(NamedKey::ArrowLeft), _) if alt => Some(Command::Back),
-            (Key::Named(NamedKey::ArrowRight), _) if alt => Some(Command::Forward),
-            (_, Some(KeyCode::Backslash)) if ctrl => Some(Command::ToggleSplit),
-            (_, Some(code @ (KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3))) if alt && !ctrl => {
-                Some(Command::SwitchWorkspace(match code {
-                    KeyCode::Digit1 => 0,
-                    KeyCode::Digit2 => 1,
-                    _ => 2,
-                }))
-            }
-            _ if ctrl && !alt => match char_key.as_str() {
-                "k" => {
-                    self.apply(Action::OpenPalette(None, Target::NewTab), event_loop);
-                    return;
-                }
-                "j" => Some(Command::Downloads),
-                "l" => Some(Command::OpenAddress),
-                "t" => Some(Command::NewTab),
-                "w" => Some(Command::CloseTab),
-                "r" => Some(Command::Reload),
-                "b" => Some(Command::ToggleSidebar),
-                _ => None,
-            },
-            _ => None,
-        };
         if let Some(cmd) = cmd {
             self.apply(Action::Run(cmd), event_loop);
             return;
@@ -1435,9 +1472,70 @@ impl WindowState {
                 self.ui_state.focus = None;
                 self.ui_state.focus_visible = false;
             }
+            // Oxide's own pages scroll with the keyboard too.
+            Key::Named(k) if !ctrl && !alt && self.shell.browser.active_tab().is_some_and(oxide_core::Tab::is_internal) => {
+                let page = self.gfx.logical_size().1 - 2.0 * Sizes::DEFAULT.titlebar;
+                let by = match k {
+                    NamedKey::ArrowDown => 48.0,
+                    NamedKey::ArrowUp => -48.0,
+                    NamedKey::PageDown => page,
+                    NamedKey::PageUp => -page,
+                    NamedKey::Home => f32::NEG_INFINITY,
+                    NamedKey::End => f32::INFINITY,
+                    _ => return,
+                };
+                if let Some(tab) = self.shell.browser.active_tab().map(|t| t.id) {
+                    // (The next frame keeps it on the page.)
+                    let at = self.shell.page_scroll.entry(tab).or_insert(0.0);
+                    *at = (*at + by).clamp(0.0, 1e7);
+                }
+            }
             _ => {}
         }
     }
+
+    /// What a key does in a text field of the window; `None`: nothing there.
+    fn edit_key(&self, event: &KeyEvent, char_key: &str) -> Option<EditKey> {
+        use NamedKey as N;
+        let m = self.modifiers;
+        let (ctrl, alt, select) = (m.control_key() || m.super_key(), m.alt_key(), m.shift_key());
+        // (Ctrl with Alt is AltGr on many layouts, which types.)
+        if let Some(t) = event.text.as_ref().filter(|_| types(event) && ctrl == alt) {
+            return Some(EditKey::Insert(t.to_string()));
+        }
+        if alt {
+            return None;
+        }
+        Some(match &event.logical_key {
+            Key::Named(N::Backspace) => EditKey::Backspace { word: ctrl },
+            Key::Named(N::Delete) if !(ctrl && select) => EditKey::Delete { word: ctrl },
+            Key::Named(N::ArrowLeft) => EditKey::Left { word: ctrl, select },
+            Key::Named(N::ArrowRight) => EditKey::Right { word: ctrl, select },
+            Key::Named(N::ArrowUp) => EditKey::Up { select },
+            Key::Named(N::ArrowDown) => EditKey::Down { select },
+            Key::Named(N::Home) => EditKey::Home { all: ctrl, select },
+            Key::Named(N::End) => EditKey::End { all: ctrl, select },
+            Key::Named(N::PageUp) => EditKey::PageUp,
+            Key::Named(N::PageDown) => EditKey::PageDown,
+            Key::Named(N::Enter) => EditKey::Enter { ctrl },
+            Key::Named(N::Escape) => EditKey::Escape,
+            _ if ctrl && !select => match char_key {
+                "a" => EditKey::SelectAll,
+                "c" => EditKey::Copy,
+                "x" => EditKey::Cut,
+                "z" => EditKey::Undo,
+                "v" => EditKey::Insert(clipboard_text().filter(|t| t.len() <= 1 << 20)?),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// Whether a key goes somewhere, and does nothing else.
+fn is_way(k: &EditKey) -> bool {
+    use EditKey as K;
+    matches!(k, K::Left { .. } | K::Right { .. } | K::Up { .. } | K::Down { .. } | K::Home { .. } | K::End { .. } | K::PageUp | K::PageDown)
 }
 
 /// Puts text on the system clipboard (logging, not failing, when it's unavailable).

@@ -120,7 +120,7 @@ impl SelectPopup {
 fn anchor(shell: &Shell, tab: TabId, node: NodeId) -> Option<Rect> {
     let (frame, scroll) = *shell.views.get(&tab)?;
     let r = shell.with_scrolled(tab, |list, s| list.geometry.box_of(node, s))??;
-    Some(Rect::new(frame.x + r.x, frame.y + r.y - scroll, r.w, r.h))
+    Some(Rect::new(frame.x + r.x, frame.y + r.y - scroll, r.w, r.h).zoomed(shell.zoom_of(tab)))
 }
 
 pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Action>) {

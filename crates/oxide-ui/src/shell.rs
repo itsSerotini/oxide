@@ -8,6 +8,7 @@ use oxide_core::{Browser, GroupId, TabId};
 
 use crate::commands::Command;
 use crate::palette::{Palette, PaletteAction, Target};
+use crate::settings::{Section, Settings, engines, look};
 use crate::tokens::{Spacing, Theme, ThemeMode};
 
 /// Things the window itself must do; handled by the event loop.
@@ -42,7 +43,6 @@ pub enum Action {
     Close(TabId),
     ToggleMute(TabId),
     ToggleGroup(GroupId),
-    ToggleBookmark,
     OpenPalette(Option<String>, Target),
     ClosePalette,
     Palette(PaletteAction),
@@ -117,6 +117,12 @@ pub enum Action {
         tab: TabId,
         act: crate::page_menu::MenuAction,
     },
+    /// The settings page, at a part of it.
+    OpenSettings(Section),
+    /// What the settings page needs the window for: files, folders, the keyboard.
+    Settings(crate::settings_page::SettingsAction),
+    /// What to do about tabs a page wanted to open (`app.rs`).
+    Popups(crate::popups::PopupAction),
     /// A DevTools request that needs the page's renderer or the loader (`app.rs`).
     DevTools(crate::devtools::DevToolsAction),
 }
@@ -151,10 +157,15 @@ impl Perf {
 
 pub struct Shell {
     pub browser: Browser,
-    pub theme_override: Option<ThemeMode>,
+    /// What the user has set. Changes count from the next frame on.
+    pub settings: Settings,
+    pub settings_page: crate::settings_page::SettingsPage,
     pub system_theme: ThemeMode,
-    pub sidebar_open: bool,
-    pub sidebar_width: f32,
+    theme: std::cell::Cell<Option<(u64, ThemeMode, bool, Theme)>>,
+    /// What a button that is pointed at is for, and where it is; and since when.
+    pub tip: Option<(String, Option<Command>, oxide_gfx::Rect)>,
+    pub tip_since: Option<(String, Instant)>,
+    pub popups: crate::popups::Popups,
     pub zen: bool,
     pub palette: Palette,
     pub page_scroll: HashMap<TabId, f32>,
@@ -165,6 +176,8 @@ pub struct Shell {
     pub scroll_jumps: std::collections::HashSet<TabId>,
     /// The user wants less motion.
     pub reduced_motion: bool,
+    /// When the user last changed a page's zoom: the window says how large it is for a while.
+    pub zoomed: Option<Instant>,
     /// Scroll positions of elements inside pages, and the wheel.
     pub scrolling: crate::scrolling::Scrolling,
     /// Page layouts, cached per tab and viewport width.
@@ -188,6 +201,8 @@ pub struct Shell {
     /// The same for the frame before the one being drawn: what the pointer was aimed at.
     pub drawn: HashMap<TabId, (oxide_gfx::Rect, f32)>,
     pub list_scroll: f32,
+    /// The tab that was brought into view last where they are along the top.
+    pub strip_active: Option<TabId>,
     pub sidebar_drag: Option<(f32, f32)>,
     pub maximized: bool,
     pub perf: Perf,
@@ -201,6 +216,8 @@ pub struct Shell {
     pub shield_button: oxide_gfx::Rect,
     pub page_menu: Option<crate::page_menu::PageMenu>,
     pub devtools: crate::devtools::DevTools,
+    /// Where panels are over pages: the wheel is for them there.
+    pub over: Vec<oxide_gfx::Rect>,
 }
 
 impl Shell {
@@ -212,10 +229,13 @@ impl Shell {
     pub fn with_browser(system_theme: ThemeMode, browser: Browser) -> Self {
         Shell {
             browser,
-            theme_override: None,
+            settings: Settings::default(),
+            settings_page: Default::default(),
             system_theme,
-            sidebar_open: true,
-            sidebar_width: crate::tokens::Sizes::DEFAULT.sidebar_default,
+            theme: Default::default(),
+            tip: None,
+            tip_since: None,
+            popups: Default::default(),
             zen: false,
             palette: Palette::default(),
             page_scroll: HashMap::new(),
@@ -223,6 +243,7 @@ impl Shell {
             page_height: HashMap::new(),
             scroll_jumps: Default::default(),
             reduced_motion: oxide_core::reduced_motion(),
+            zoomed: None,
             scrolling: Default::default(),
             layouts: HashMap::new(),
             layout_worker: None,
@@ -234,6 +255,7 @@ impl Shell {
             views: HashMap::new(),
             drawn: HashMap::new(),
             list_scroll: 0.0,
+            strip_active: None,
             sidebar_drag: None,
             maximized: false,
             perf: Perf::default(),
@@ -245,11 +267,114 @@ impl Shell {
             shield_button: oxide_gfx::Rect::default(),
             page_menu: None,
             devtools: Default::default(),
+            over: Vec::new(),
         }
     }
 
     pub fn theme(&self) -> Theme {
-        Theme::new(self.theme_override.unwrap_or(self.system_theme))
+        let (revision, reduced) = (self.settings.revision(), self.reduced_motion);
+        let mode = look::mode(&self.settings, self.system_theme);
+        match self.theme.get() {
+            Some((r, m, less, t)) if (r, m, less) == (revision, mode, reduced) => t,
+            _ => {
+                let t = look::theme(&self.settings, mode, reduced);
+                self.theme.set(Some((revision, mode, reduced, t)));
+                t
+            }
+        }
+    }
+
+    /// What is open as the window starts. `more`: something else will be opened too.
+    pub fn start(&mut self, more: bool) {
+        let pages: Vec<String> = match self.settings.get("start.open") {
+            "session" => return,
+            "pages" => self.settings.lines("start.pages").filter_map(oxide_core::as_address).collect(),
+            _ => Vec::new(),
+        };
+        for ws in &mut self.browser.workspaces {
+            (ws.tabs, ws.groups, ws.active, ws.split) = Default::default();
+        }
+        for url in &pages {
+            self.browser.open_tab(url);
+        }
+        match self.browser.workspace().tabs.first().map(|t| t.id) {
+            Some(first) => self.browser.activate(first),
+            None if !more => drop(self.browser.open_tab(&self.new_tab_url())),
+            None => {}
+        }
+    }
+
+    pub fn sidebar_open(&self) -> bool {
+        self.settings.bool("layout.side-open")
+    }
+
+    /// The site of a tab, or of the tab a frame is in, if it is one that can have settings
+    /// of its own.
+    pub fn site_of(&self, tab: TabId) -> Option<String> {
+        let url = oxide_net::Url::parse(self.browser.tab_any(self.frames.root_of(tab))?.url()).ok()?;
+        let site = matches!(url.scheme(), "http" | "https").then(|| oxide_net::cookies::site_of(&url))?;
+        crate::settings::is_site(&site).then_some(site)
+    }
+
+    /// How much larger than usual a tab's page is shown.
+    pub fn zoom_of(&self, tab: TabId) -> f32 {
+        if self.browser.tab_any(self.frames.root_of(tab)).is_none_or(|t| t.is_internal()) {
+            return 1.0;
+        }
+        let percent = match self.site_of(tab) {
+            Some(site) => self.settings.for_site(&site, "zoom").parse().unwrap_or(100.0),
+            None => self.settings.number("page.zoom"),
+        };
+        (percent / 100.0f32).clamp(0.3, 5.0)
+    }
+
+    /// Makes the page of the active tab larger (1) or smaller (-1), or as usual (0).
+    pub fn zoom(&mut self, by: i32) {
+        const STEPS: [f32; 16] = [30.0, 50.0, 67.0, 75.0, 80.0, 90.0, 100.0, 110.0, 125.0, 150.0, 175.0, 200.0, 250.0, 300.0, 400.0, 500.0];
+        let Some(tab) = self.browser.active_tab().filter(|t| !t.is_internal()).map(|t| t.id) else { return };
+        let now = self.zoom_of(tab) * 100.0;
+        let usual = self.settings.number("page.zoom");
+        let to = match by {
+            0 => usual,
+            1.. => STEPS.into_iter().find(|s| *s > now + 0.5).unwrap_or(500.0),
+            _ => STEPS.into_iter().rev().find(|s| *s < now - 0.5).unwrap_or(30.0),
+        };
+        match self.site_of(tab) {
+            Some(site) => {
+                let own = crate::settings::number(to);
+                self.settings.set_site(&site, "zoom", (to != usual).then_some(own.as_str()));
+            }
+            // (A page without a site, like a file: there is only one zoom for those.)
+            None if by != 0 => drop(self.settings.set("page.zoom", &crate::settings::number(to))),
+            None => self.settings.reset("page.zoom"),
+        }
+        self.zoomed = Some(Instant::now());
+    }
+
+    /// The page a new tab starts with.
+    pub fn new_tab_url(&self) -> String {
+        match self.settings.get("newtab.page") {
+            "blank" => "oxide://blank".into(),
+            "own" => oxide_core::as_address(self.settings.get("newtab.address")).unwrap_or_else(|| "oxide://newtab".into()),
+            _ => "oxide://newtab".into(),
+        }
+    }
+
+    fn home_url(&self) -> String {
+        oxide_core::as_address(self.settings.get("home.address")).unwrap_or_else(|| "oxide://newtab".into())
+    }
+
+    /// What was typed on the command line or in the address field, as an address.
+    pub fn typed(&self, input: &str) -> String {
+        engines::typed(&self.settings, input).url()
+    }
+
+    fn toggle_bookmark(&mut self) {
+        if let Some(t) = self.browser.active_tab() {
+            let (url, title) = (t.url().to_string(), t.title.clone());
+            let on = !self.is_bookmarked();
+            self.browser.set_bookmark(&url, &title, on);
+        }
     }
 
     pub fn is_bookmarked(&self) -> bool {
@@ -291,13 +416,6 @@ impl Shell {
                 }
             }
             Action::ToggleGroup(g) => self.browser.toggle_group(g),
-            Action::ToggleBookmark => {
-                if let Some(t) = self.browser.active_tab() {
-                    let (url, title) = (t.url().to_string(), t.title.clone());
-                    let on = !self.is_bookmarked();
-                    self.browser.set_bookmark(&url, &title, on);
-                }
-            }
             Action::OpenPalette(prefill, target) => {
                 self.palette.show(prefill.as_deref(), target, now);
             }
@@ -307,6 +425,12 @@ impl Shell {
                 match pa {
                     PaletteAction::SwitchTab(id) => self.browser.activate(id),
                     PaletteAction::Run(cmd) => return self.run(cmd, now),
+                    PaletteAction::Setting(key) => {
+                        if let Some(d) = crate::settings::find(key) {
+                            self.open_settings(d.section);
+                            self.settings_page.find(&d.title);
+                        }
+                    }
                     PaletteAction::Open(url) => match (self.palette.target, active) {
                         (Target::CurrentTab, Some(id)) => self.browser.navigate(id, &url),
                         _ => {
@@ -328,6 +452,8 @@ impl Shell {
             | Action::Download(_)
             | Action::Shield(_)
             | Action::Update(_)
+            | Action::Settings(_)
+            | Action::Popups(_)
             | Action::PageMenu { .. }
             | Action::DevTools(_) => {}
             Action::OpenSelect { tab, node } => {
@@ -344,9 +470,11 @@ impl Shell {
                     self.page_scroll.remove(&tab);
                 }
             }
+            Action::OpenSettings(section) => self.open_settings(section),
             Action::SidebarWidth(w) => {
                 let s = crate::tokens::Sizes::DEFAULT;
-                self.sidebar_width = Spacing::snap(w.clamp(s.sidebar_min, s.sidebar_max));
+                let w = Spacing::snap(w.clamp(s.sidebar_min, s.sidebar_max));
+                self.settings.set("layout.side-width", &crate::settings::number(w));
             }
         }
         self.palette.invalidate();
@@ -380,7 +508,23 @@ impl Shell {
     pub fn run(&mut self, cmd: Command, now: Instant) -> Option<WindowAction> {
         let active = self.browser.workspace().active;
         match cmd {
-            Command::NewTab => self.palette.show(None, Target::NewTab, now),
+            Command::NewTab if self.settings.get("newtab.how") == "page" => {
+                let url = self.new_tab_url();
+                self.browser.open_tab(&url);
+            }
+            Command::NewTab | Command::Palette => self.palette.show(None, Target::NewTab, now),
+            Command::Settings => self.open_settings(self.settings_page.section),
+            Command::Home => {
+                let url = self.home_url();
+                match active {
+                    Some(id) => self.browser.navigate(id, &url),
+                    None => drop(self.browser.open_tab(&url)),
+                }
+            }
+            Command::ToggleBookmark => self.toggle_bookmark(),
+            Command::ZoomIn => self.zoom(1),
+            Command::ZoomOut => self.zoom(-1),
+            Command::ZoomReset => self.zoom(0),
             Command::OpenAddress => {
                 let url = self.browser.active_tab().map(|t| t.url().to_string());
                 self.palette.show(url.as_deref(), Target::CurrentTab, now);
@@ -426,11 +570,11 @@ impl Shell {
                 }
             }
             Command::ToggleSidebar => {
-                if self.zen {
-                    self.zen = false;
-                    self.sidebar_open = true;
-                } else {
-                    self.sidebar_open = !self.sidebar_open;
+                let show = self.zen || !self.sidebar_open();
+                let was_zen = std::mem::take(&mut self.zen);
+                self.settings.set("layout.side-open", if show { "1" } else { "0" });
+                if was_zen {
+                    return Some(WindowAction::ToggleFullscreen);
                 }
             }
             Command::ToggleZen => {
@@ -440,9 +584,9 @@ impl Shell {
             Command::ToggleSplit => self.browser.toggle_split(),
             Command::ToggleTheme => {
                 let cur = self.theme().mode;
-                self.theme_override = Some(if cur == ThemeMode::Dark { ThemeMode::Light } else { ThemeMode::Dark });
+                self.settings.set("look.mode", if cur == ThemeMode::Dark { "light" } else { "dark" });
             }
-            Command::FollowSystemTheme => self.theme_override = None,
+            Command::FollowSystemTheme => self.settings.reset("look.mode"),
             Command::OpenDesignSystem => self.open_internal("oxide://tokens"),
             Command::About => self.open_internal("oxide://about"),
             Command::ClearBrowsingData => self.clear_data.open = true,
@@ -463,6 +607,20 @@ impl Shell {
         }
         self.palette.invalidate();
         None
+    }
+
+    /// Shows a part of the settings, in the tab that has them if there is one.
+    pub fn open_settings(&mut self, section: Section) {
+        self.settings_page.show(section);
+        self.settings_page.start = true;
+        let open = self.browser.workspace().tabs.iter().find(|t| t.url().starts_with("oxide://settings")).map(|t| t.id);
+        match open {
+            Some(id) => {
+                self.page_scroll.remove(&id);
+                self.browser.activate(id);
+            }
+            None => drop(self.browser.open_tab("oxide://settings")),
+        }
     }
 
     fn open_internal(&mut self, url: &str) {

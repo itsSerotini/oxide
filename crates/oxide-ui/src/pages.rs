@@ -18,15 +18,21 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     let p = *ui.theme.p();
 
     // Smooth, clamped page scrolling.
-    let content_h = shell.page_height.get(&tab.id).copied().unwrap_or(frame.h);
-    let max_scroll = (content_h - frame.h).max(0.0);
+    // (Of a web page everything is in its own px, which the user may have made larger.)
+    let zoom = if matches!(tab.load, LoadState::Loaded(_)) { shell.zoom_of(tab.id) } else { 1.0 };
+    let view_h = frame.h / zoom;
+    let content_h = shell.page_height.get(&tab.id).copied().unwrap_or(view_h);
+    let max_scroll = (content_h - view_h).max(0.0);
     if (ui.input.scroll, ui.input.scroll_x) != (0.0, 0.0)
         && !shell.palette.open
         && shell.select.is_none()
         && let Some(m) = ui.input.mouse.filter(|m| frame.contains(*m))
+        && !shell.over.iter().any(|r| r.contains(m))
+        && !(tab.url().starts_with("oxide://settings") && shell.settings_page.takes_wheel(m))
     {
         if shell.drawn.contains_key(&tab.id) {
-            crate::scrolling::wheel(shell, tab.id, m, (ui.input.scroll_x, ui.input.scroll));
+            let m = Point::new(m.x / zoom, m.y / zoom);
+            crate::scrolling::wheel(shell, tab.id, m, (ui.input.scroll_x / zoom, ui.input.scroll / zoom));
         } else {
             *shell.page_scroll.entry(tab.id).or_insert(0.0) += ui.input.scroll;
         }
@@ -56,18 +62,35 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     // On the way there it moves by whole pixels of the screen, which most of the last
     // picture can move by too.
     let there = (scroll - target).abs() < 0.5;
-    let scroll = if there { target.round() } else { (scroll * ui.scale).round() / ui.scale };
+    let dots = ui.scale * zoom;
+    let scroll = match there {
+        true if zoom == 1.0 => target.round(),
+        true => (target * dots).round() / dots,
+        false => (scroll * dots).round() / dots,
+    };
 
     let progress = tab.load_progress();
     let height = if tab.hibernated {
         hibernated(ui, tab, frame, actions)
     } else if progress.is_some() {
-        frame.h
+        view_h
     } else {
         match tab.url() {
             "oxide://tokens" => design_system(ui, frame, scroll),
-            "oxide://newtab" => new_tab(ui, frame),
+            "oxide://newtab" => new_tab(ui, shell, frame),
             "oxide://about" => about(ui, frame, scroll),
+            "oxide://blank" => frame.h,
+            url if url == "oxide://settings" || url.starts_with("oxide://settings/") => {
+                crate::settings_page::draw(ui, shell, (tab.id, url), frame, scroll, actions)
+            }
+            _ if matches!(tab.load, LoadState::Loaded(_)) => {
+                let before = ui.begin_zoom(zoom);
+                ui.begin_page(crate::chrome::LAYER_BASE);
+                let height = web(ui, shell, tab, frame.zoomed(1.0 / zoom), scroll, actions);
+                ui.end_page();
+                ui.end_zoom(before);
+                height
+            }
             _ => {
                 ui.begin_page(crate::chrome::LAYER_BASE);
                 let height = web(ui, shell, tab, frame, scroll, actions);
@@ -84,10 +107,10 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     }
 
     // Scrollbar: appears only when content overflows.
-    if height > frame.h + 1.0 {
+    if height > view_h + 1.0 {
         let track = frame.inset(tk.space.s1);
-        let thumb_h = (frame.h / height * track.h).max(tk.space.s8);
-        let thumb_y = track.y + (scroll / (height - frame.h)) * (track.h - thumb_h);
+        let thumb_h = (view_h / height * track.h).max(tk.space.s8);
+        let thumb_y = track.y + (scroll / (height - view_h)) * (track.h - thumb_h);
         let r = Rect::new(track.right() - tk.space.s1, thumb_y, tk.space.s1, thumb_h);
         ui.fill(r, p.text_tertiary.fade(0.35), tk.radius.full);
     }
@@ -219,7 +242,7 @@ fn keycap(ui: &mut Ui, key: &str, x: f32, cy: f32) -> f32 {
     r.w
 }
 
-fn new_tab(ui: &mut Ui, frame: Rect) -> f32 {
+fn new_tab(ui: &mut Ui, shell: &Shell, frame: Rect) -> f32 {
     let tk = ui.theme.tokens;
     let p = *ui.theme.p();
     let c = frame.center();
@@ -229,16 +252,19 @@ fn new_tab(ui: &mut Ui, frame: Rect) -> f32 {
     crate::brand::draw(ui, crate::brand::Brand::Mark, Rect::new((c.x - mark * 0.5).round(), mark_y.round(), mark, mark), 1.0);
     ui.label(&heading, "Oxide", Rect::new(frame.x, c.y - tk.space.s12, frame.w, heading.line_height), p.text_tertiary, Align::Center, None);
     // "Ctrl K  to search, open or run a command" centred as one line.
+    let Some(keys) = crate::settings::keys::of(&shell.settings, Command::Palette).into_iter().next() else { return frame.h };
+    let keys = keys.caps();
     let body = tk.type_.body;
     let rest = "to search tabs, open an address or run a command";
     let rw = ui.measure(&body, rest).width;
-    let k1 = ui.measure(&tk.type_.badge, "Ctrl").width + tk.space.s3;
-    let k2 = ui.measure(&tk.type_.badge, "K").width + tk.space.s3;
-    let total = k1 + tk.space.s1 + k2 + tk.space.s2 + rw;
+    let widths: f32 = keys.iter().map(|k| ui.measure(&tk.type_.badge, k).width + tk.space.s3 + tk.space.s1).sum();
+    let total = widths + tk.space.s1 + rw;
     let mut x = (c.x - total * 0.5).round();
     let cy = c.y;
-    x += keycap(ui, "Ctrl", x, cy) + tk.space.s1;
-    x += keycap(ui, "K", x, cy) + tk.space.s2;
+    for k in keys {
+        x += keycap(ui, k, x, cy) + tk.space.s1;
+    }
+    x += tk.space.s1;
     ui.label(&body, rest, Rect::new(x, cy - 10.0, rw + 1.0, 20.0), p.text_secondary, Align::Start, None);
     frame.h
 }
@@ -574,9 +600,7 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
             };
             // Media queries and viewport units follow the size the page is shown at.
             let (vw, vh) = (frame.w.round(), frame.h.round());
-            if (page.media.width, page.media.height) != (vw, vh) {
-                actions.push(Action::PageViewport { tab: tab.id, nav: tab.nav, width: vw, height: vh });
-            }
+            actions.push(Action::PageViewport { tab: tab.id, nav: tab.nav, width: vw, height: vh });
             // The page's geometry APIs answer from this layout and scroll position.
             actions.push(Action::PageGeometry { tab: tab.id, nav: tab.nav, list: crate::shell::LayoutRef(list.clone()) });
             actions.push(Action::PageScroll { tab: tab.id, nav: tab.nav, x: 0.0, y: scroll });
@@ -649,9 +673,7 @@ fn frames(
                     None => ui.fill(e.rect, Color::WHITE, 0.0),
                     Some(list) => {
                         let (vw, vh) = (e.rect.w.round(), e.rect.h.round());
-                        if (page.media.width, page.media.height) != (vw, vh) {
-                            actions.push(Action::PageViewport { tab: id, nav, width: vw, height: vh });
-                        }
+                        actions.push(Action::PageViewport { tab: id, nav, width: vw, height: vh });
                         let max = (list.height - e.rect.h).max(0.0);
                         let scroll = shell.page_scroll.get(&id).copied().unwrap_or(0.0).clamp(0.0, max).round();
                         actions.push(Action::PageGeometry { tab: id, nav, list: crate::shell::LayoutRef(list.clone()) });
