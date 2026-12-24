@@ -1,8 +1,8 @@
-# Oxide — Handoff after Phase 18
+# Oxide — Handoff after Phase 19, part 1
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17, and §6o, §1, §3.1 and §8 for Phase 18. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17, §6o, §1, §3.1 and §8 for Phase 18, and §6p, §1 and §8 for Phase 19's first part. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
@@ -13,10 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **633 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **741 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 14; 633 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 24,260 of the 32,988 subtests in the pages it compares pass (§6k, §6n); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 14; 741 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: 24,262 of the 32,988 subtests in the pages it compares pass (§6k, §6n); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -45,7 +45,7 @@ OXIDE_CAPTURE=shot.png …                          # off-screen window; writes 
 cargo bench -p oxide-bench                        # parse, style, restyle, layout and JavaScript benches on generated fixtures
 ```
 
-**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684` → Phase 10 on branch `claude/phase10-7bb558` (all merged, `main` at `f3e8df3`) → Phase 11 on branch `claude/phase11-5ab637` → Phase 12 on branch `claude/phase12-934850` → Phase 13 on branch `claude/phase13-a5b353` (Phases 11 to 13 not merged into `main` when this was written). Phase 16 is on branch `claude/phase16-e4c0ac`.
+**Repository state:** `main` is linear: `first commit` → Phases 2–3 → Phase 4 (`9c7e446`) → compatibility quick wins and Phase 5 persistence (`b7d4186`) → process isolation (`ca42360`) → Phases 5–6 (to `205afe2`) → Phase 7 (to `5ce1207`) → Phase 8 on branch `phase8` → Phase 9 on branch `claude/phase9-464684` → Phase 10 on branch `claude/phase10-7bb558` (all merged, `main` at `f3e8df3`) → Phase 11 on branch `claude/phase11-5ab637` → Phase 12 on branch `claude/phase12-934850` → Phase 13 on branch `claude/phase13-a5b353` (Phases 11 to 13 not merged into `main` when this was written). Phase 16 is on branch `claude/phase16-e4c0ac`, and Phase 19's first part on `claude/phase19-511c40`.
 
 ---
 
@@ -714,10 +714,10 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
 - **`oxide-core/src/profile.rs`:** `Profile::default_dir()` (`OXIDE_PROFILE`, else `%LOCALAPPDATA%\Oxide\Profile` or the XDG data dir) and `Profile::open(dir)`, which opens `browser.db`. Tables:
   - `history(url PK, title, visits, last_visit)`
   - `bookmarks(url PK, title, added)`
-  - `session_meta`, `session_workspaces`, `session_groups`, `session_tabs(ws = -1 for essentials, history = back/forward list, newline-joined)`
+  - *(since schema 7, §6p: all by window)* `windows`, `session_workspaces`, `session_groups`, `session_tabs(ws = -1 for essentials, history = back/forward list, newline-joined)`
 
   Methods:
-  - `load_browser()` restores the saved session, or seeds the demo session on first run.
+  - `begin()` (`windows.rs`, §6p) restores the saved session, or seeds the demo session on first run.
   - `apply(&[ProfileChange])` records changes.
   - `save_session(&Session)` writes the session, skipping it when unchanged.
 - **`oxide-core/src/session.rs`:**
@@ -1553,7 +1553,7 @@ Done on branch `claude/phase18-93ce7e`. NEXT_STEPS has the tasks (18-1 to 18-9) 
 
 - **`defs.rs` is the one list**: each setting has a key, section, title, words to find it by, `Kind`, default and, where it weakens protection, a warning. `Kind::clean` checks every value, wherever it comes from (the page, the profile, another window, a file). What doesn't pass doesn't count, and the default does. To add a setting: a line there, and code that reads it. The settings page, search, reset, export and sync follow by themselves.
 - **`Settings`** keeps only what isn't the default, has a `revision` and the changes that aren't stored yet. `app/prefs.rs` stores them (at most every 250 ms, and again after a failure) and applies them: `apply_settings` runs at the start of each frame and before each action, and does nothing while the revision is the same.
-- **In the profile:** `settings` for all, and `site_settings` (schema 5) for single sites, by the name `cookies::site_of` gives them. `Profile::watch_settings` looks at SQLite's `data_version` once a second in a thread of its own and wakes the window when another one wrote. A window keeps its own changes that aren't stored yet.
+- **In the profile:** `settings` for all, and `site_settings` (schema 5) for single sites, by the name `cookies::site_of` gives them. `Profile::watch` looks at SQLite's `data_version` once a second in a thread of its own and wakes the window when another one wrote. A window keeps its own changes that aren't stored yet.
 - **For a site:** zoom, cookies, HTTPS, autoplay and pop-ups (`defs::SITE`); `Settings::for_site` says what counts.
 
 ### The page and the window
@@ -1591,6 +1591,41 @@ One JSON file for all settings, another kind for a theme. A file is read like an
 
 - **Test a setting by what it does.** All were stored and shown long before the review found two that did nothing in one case.
 - **A guard in a struct update lives to the end of the statement:** `f.set(X { a, ..lock().clone() })` waits for itself.
+
+---
+
+## 6p. Phase 19, part 1: what a new user would miss
+
+### Downloads that go on (`oxide-net/src/resume.rs`, `oxide-core/src/downloads.rs`)
+
+- **When two parts are joined:** only if the first answer named its version with a strong `ETag`, or a `Last-Modified` at least a minute older than the answer, and the second is a `206` for exactly the missing bytes, to the end, of the same length, version and address (without the query, after redirects). The request says `Range` and `If-Range`. A `200` is another file: the old part goes and this one is taken from its start. Compressed answers never go on.
+- **What survives a restart:** the part file and, in the profile (schema 6), version, address and how many bytes are sure to be there. Every 5 s the part is written through to the disk before that number goes up; after a power cut anything beyond it is cut off. A part that can't go on is deleted at the start, and so is one whose entry goes. Paths from the profile are only touched if they are of a plain file that ends in `.oxide-part`.
+- **Save as:** the server is asked first, for the file's name; the system's window opens then. Closing it cancels. The mark of the web, the safe names and the question before opening a program are as before.
+
+### Windows (`oxide-core/src/windows.rs`)
+
+- **Each window has a number** (schema 7: `windows`, and a `win` column on the session tables and `downloads`) and holds a lock on `<profile>/Windows/<number>.lock` while it runs. The system lets go of it however the process ends, so a crash needs no cleaning up. What was one session before is window 1's.
+- **A start** (`Profile::begin`) decides in one `IMMEDIATE` transaction which windows come back, takes one itself and starts `oxide --window <number>` for each of the others, which takes that one or ends. With windows open, a start gets those that crashed, or a new empty window with the same pinned tabs.
+- **Which come back:** those that never closed (crash, power cut, "Close All Windows", an update), and those closed within a minute of the last one. If `start.open` isn't "session", nothing is loaded and other windows' tabs are forgotten.
+- **Closing:** the session is saved, then the window's lock goes before the process does, so a quick new start finds it all. Only the last window clears what the user wants cleared; that includes tab histories and downloads of windows that closed before it. `open.lock` is held before anything is read, so a start waits for that.
+- **Words between windows** are rows in `inbox`, `Open(address)` and `Close`, with a named event as a bell, so that they arrive at once. Whoever deletes the row has it: a link that isn't fetched within 4 s opens in a window of its own, never in two.
+
+### Default browser (`oxide-setup/src/browser.rs`, `oxide-core/src/default_browser.rs`)
+
+- **What is written**, all under `HKEY_CURRENT_USER`: `Software\Clients\StartMenuInternet\Oxide`, `Software\Classes\OxideURL` and one value in `Software\RegisteredApplications`. The setup program does it, also when it updates, and takes it away on removal. **`UserChoice` is never written:** the button in the settings opens Windows' page, and only the user chooses there. A copy that isn't installed can't be chosen. One installed with `--root` writes to `Software\Oxide (trial)`, where Windows doesn't look.
+- **An address from outside** comes as `oxide.exe --open-link "%1"`. That option counts only as the first argument and takes exactly one more, so an address that breaks out of its quotes is refused. It has to be `http` or `https` with a host (`link_from_outside`, checked again by the window that gets it). It counts as led to by an unknown site: no `SameSite=Strict` cookies, no `oxide:` pages, and a file asks before it is saved.
+
+### Checked
+
+- 741 tests, clippy, Rust 1.91, the benches once, and the web platform tests: 24,262 pass, and nothing that passed stopped.
+- **In the running app** (off screen, throwaway profile, local server): a file cut off at 400,000 of 1,000,000 bytes, Oxide killed, started again, resumed: one request for the rest, and the same bytes. Two windows with their own tabs came back after both were killed, after both were closed one after the other, and after "Close All Windows"; one closed alone stayed closed. A link went to the window used last, and with none open came with the tabs of last time. An option in place of an address was refused. With "clear history" on, two windows closed at the same moment left none. The page menu, the panel with a stopped file, the question for a file from outside and the row in the settings were looked at.
+- **Registry:** written, read and removed under a throwaway key. Nothing was registered for real, and no installer was run: see 19-A.
+- The diff was reviewed for paths, addresses, the registry and races, by its author alone.
+
+### Lessons
+
+- **Let the system say who is alive.** A lock goes with its process; a flag in a database stays after a crash.
+- **Save before you know you are last.** What a closing window writes after it has let go can undo the clearing by the one that is last.
 
 ---
 
@@ -1667,11 +1702,11 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 18. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
+Updated after Phase 19's first part. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
 
 ### 8.1 Next steps
 
-Phases 8–18 are done as far as they go (§6e–§6o). Phase 19 (first release) is next. What's next, by impact:
+Phases 8–18 are done as far as they go (§6e–§6o), and 19-1 is (§6p). Next in Phase 19 is 19-2, a try on a clean Windows: 16-B and 19-A list what to look at. What's next, by impact:
 - **What's left of real-site compatibility:** the open gaps of Phases 12 to 14 in NEXT_STEPS. `oxide-wpt -- <folder> -v` shows such gaps without waiting for a site to break.
 - **V8 updates:** a monthly job leaves them on a branch (README, "Updating V8"). Watch the first one that finds a newer release.
 - **YouTube playback stops at about 48 s again** (2026-12-22, evening), on the Phase 12 and Phase 13 builds alike; earlier that day builds played past 60 s (§6h). Its server answers 403: the attestation of §6f and §6g. Don't work around it.

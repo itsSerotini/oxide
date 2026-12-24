@@ -803,7 +803,13 @@ impl Downloads {
         let mut safe = Instant::now();
         let end = loop {
             let chunk = tokio::select! {
-                c = d.chunk() => c.map_err(|e| e.to_string()),
+                c = d.chunk() => c.map_err(|e| match e {
+                    oxide_net::NetError::Http(e) => {
+                        tracing::info!(error = %e, "a download broke off");
+                        "the connection was lost".into()
+                    }
+                    e => e.to_string(),
+                }),
                 () = cancel.closes() => Err(CLOSED.into()),
             };
             let ended = !matches!(chunk, Ok(Some(_)));

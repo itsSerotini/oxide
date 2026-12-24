@@ -78,7 +78,7 @@ What is implemented today, by subsystem.
 **Process isolation and persistence**
 - Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `postcard` frames, which the browser decodes as untrusted input. On Windows that process has no network and can't read your files. Networking, cookies, styling, layout and painting stay in the browser process.
 - On Windows, renderers drop their privileges, run at Low integrity and sit in a job object with memory and UI limits. A crashed renderer shows a recovery page without affecting other tabs; a hung one is flagged after 10 s (Wait / Stop page) and stopped after 30 s.
-- A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists), persistent cookies and each site's `localStorage` (partitioned by top-level site). The previous session is restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies with site storage.
+- A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists), persistent cookies and each site's `localStorage` (partitioned by top-level site). The tabs of every window are restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies with site storage.
 
 **Video and sound** (`oxide-media`)
 - MP4 (H.264, AAC) and WebM (VP8, VP9, AV1; Vorbis, Opus) files and Media Source Extensions, decoded by Windows in hardware where it can. VP9 and AV1 need Windows' decoder for them.
@@ -87,7 +87,8 @@ What is implemented today, by subsystem.
 - Collapsible, resizable sidebar with navigation controls, omnibox, pinned essentials, workspaces and tree-style tab groups.
 - Floating command palette (`Ctrl+K` / `Ctrl+L`) with fuzzy search over open tabs, commands, workspaces, bookmarks and history; text that isn't a URL is searched with the engine you choose (DuckDuckGo by default), and an engine's keyword picks another for one search.
 - Split view, zen (fullscreen) mode, dark and light themes, background-tab hibernation after 10 minutes.
-- Downloads (`Ctrl+J`): progress, cancel, retry, open and show in folder. Existing files are never overwritten, and a page that saves several files at once has to ask.
+- Downloads (`Ctrl+J`): progress, cancel, open and show in folder. One that broke off goes on where it stopped, also after a restart, if the server can tell that it still has the same file; otherwise it starts over. Links, images and pages can be saved under a name you choose. No existing file is overwritten unless you say so, and a page that saves several files at once has to ask.
+- Several windows (`Ctrl+N`), each with its own tabs. All that were open come back on the next start, also after a crash. "Close All Windows" closes them together.
 - **Settings** (`oxide://settings`, the gear next to the star, or `Ctrl+,`), with a search. They apply at once, in every window, and one file takes them all to another profile:
   - Look: themes, every colour, fonts, sizes, corners and motion; save, export and import a theme.
   - Layout: tabs left, right or along the top, where the address is, and which buttons are where.
@@ -96,7 +97,8 @@ What is implemented today, by subsystem.
   - Cookies, HTTPS, autoplay, pop-ups and clearing on exit, with exceptions for single sites.
 - Page zoom (`Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `Ctrl` and the wheel), kept for each site.
 - Tabs that a page opens by itself are blocked and announced; you can let them through.
-- A context menu for links and images in pages.
+- A context menu for links, images and the page itself.
+- Can be the default browser (Windows): the installer puts Oxide on the system's list, and *Settings → General* leads to the system's page where you choose it. Links from other programs open in the window you used last.
 - Internal pages: `oxide://newtab`, `oxide://about`, and `oxide://tokens`, a live specimen of the design system.
 - Docked DevTools (`F12`): an Elements panel with the DOM tree, computed styles and an element picker; a Console that shows the page's output and runs JavaScript in it; and a Network panel with a waterfall. `oxide --devtools` opens it at startup.
 
@@ -151,6 +153,7 @@ cd oxide
 cargo build --release
 cargo run --release                                   # open the browser window
 cargo run --release -- news.ycombinator.com example.com   # open URLs in tabs at startup
+cargo run --release -- --open-link https://example.com    # as another program does: in an open window if there is one
 ```
 
 Debug builds (`cargo run`) are usable: workspace crates build at `opt-level = 1` and dependencies at `opt-level = 3`.
@@ -205,7 +208,7 @@ cargo build --release -p oxide -p oxide-setup
 target/release/oxide-pack build target/release/oxide.exe target/release/oxide-setup.exe OxideSetup.exe
 ```
 
-`OxideSetup.exe` installs Oxide for the current user, without administrator rights. It is removed in Windows' settings under *Installed apps*, which asks whether to delete history, bookmarks and the rest of the profile too. No release is published yet, and the file isn't signed, so Windows warns about it. How signed updates work is in [`HANDOFF.md`](HANDOFF.md) §6m.
+`OxideSetup.exe` installs Oxide for the current user, without administrator rights. It is removed in Windows' settings under *Installed apps*, which asks whether to delete history, bookmarks and the rest of the profile too. It also adds Oxide to the browsers Windows offers for links; removing Oxide takes it off that list. No release is published yet, and the file isn't signed, so Windows warns about it. How signed updates work is in [`HANDOFF.md`](HANDOFF.md) §6m.
 
 ### Keyboard shortcuts
 
@@ -216,6 +219,7 @@ These are the defaults; each can be changed under *Settings → Shortcuts*.
 | `Ctrl+K` | Command palette; results open in a new tab |
 | `Ctrl+L` | Command palette prefilled with the current URL; navigates the current tab |
 | `Ctrl+T` | New tab (opens the palette) |
+| `Ctrl+N` | New window |
 | `Ctrl+W` | Close tab |
 | `Ctrl+R` / `F5` | Reload |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
@@ -265,7 +269,7 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phase 17 — Smoothness:** only what changed is styled, laid out and painted again; CSS values animate.
 - [x] **Phase 18 — Settings:** a settings page for the look, layout, shortcuts, behaviour and privacy, and the ad blocker's panel.
 
-Next is **Phase 19: the first release** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
+- [ ] **Phase 19 — First release:** downloads that go on, every window's tabs back after a restart, and Oxide as the default browser are done; trying it on a clean Windows and publishing it are next (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
 
 ## Known limitations
 
@@ -275,7 +279,7 @@ A non-exhaustive list; [`HANDOFF.md`](HANDOFF.md) documents the current state in
 - **Layout:** no inline SVG; scroll containers scroll vertically only.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements, popover API or WebGL; `window.open` returns nothing; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
 - **Input:** no double-click word selection or `window.getSelection()`; no `<select multiple>` list box; textarea Up/Down follow the text's own lines, not the wrapped ones.
-- **Network:** no HTTP/3; downloads can't be resumed; the HTTP cache keeps one `Vary` variant per URL.
+- **Network:** no HTTP/3; a saved page is its HTML alone, without its images and styles; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** see [Platform status](#prerequisites) above.
 
 ## Contributing

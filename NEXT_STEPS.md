@@ -2,7 +2,7 @@
 
 Written 2026-12-16 after reading `HANDOFF.md`, `README.md`, the root `Cargo.toml` and `original-prompt.md`, and spot-checking the code at `f88eba0`. It turns HANDOFF §8 into an ordered plan with a definition of done for each item. HANDOFF stays the reference for how things work; this file is the plan for what to do next.
 
-> **Status (2026-12-24):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Phase 14 (using websites) is done and on `main`. Phase 15 (stronger security) is done and on `main`. Phase 16 (everyday features) is done on branch `claude/phase16-e4c0ac`. Phase 17 (smoothness) is done and on `main`. Phase 18 (settings) is done on branch `claude/phase18-93ce7e`. Next: Phase 19.** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
+> **Status (2026-12-24):** Milestones 0–3 are done, except 1.6 (sandboxing on macOS and Linux). **Phase 8 (real sites: Google and YouTube) is done as far as it goes, on branch `phase8`. Phase 9 (video playback) is done as far as it goes on branch `claude/phase9-464684` (MSE + progressive MP4 with picture, sound, controls and fullscreen; YouTube plays from the start, blocked past ~60 s / unbuffered seeks by site attestation). Phase 10 (speed, Web Workers, paint and CSS gaps) is done as far as it goes on branch `claude/phase10-7bb558`: benches, profiler, mimalloc, hang-bar fix, dedicated Workers, YouTube byline and badges, transition/animation events. Phase 11 (V8 replaces Boa) is done on branch `claude/phase11-5ab637`: YouTube's results show in 2.9 s instead of 11.1 s. Phase 12 (real-site compatibility) and Phase 13 (YouTube's watch page, memory) are done and on `main`. Phase 14 (using websites) is done and on `main`. Phase 15 (stronger security) is done and on `main`. Phase 16 (everyday features) is done on branch `claude/phase16-e4c0ac`. Phase 17 (smoothness) is done and on `main`. Phase 18 (settings) is done and on `main`. Phase 19: 19-1 is done on branch `claude/phase19-511c40`. Next: 19-2.** The limits of Phases 6, 7, 9 and 11 are listed in HANDOFF §6c, §6d, §6f, §6h and §8.1. Entries about Boa in Phases 8 and 10 are history. Items marked ✅ were done after this plan was written; the "Where the project stands" section below describes the starting point.
 
 ## Where the project stands
 
@@ -548,13 +548,13 @@ How it is built, and what was checked, is in HANDOFF §6m.
 |---|---|---|
 | 16-A | No release | The update key, the address, a certificate and a first package are the user's decisions. Without a key and address compiled in, a build never looks for updates; without a certificate, SmartScreen warns |
 | 16-B | Tried only in parts by hand | Windows' own *Installed apps* page and the setup program's dialogs; opening a file, "show in folder" and Retry in the real window; nobody listened to the sound of WebM |
-| 16-C | Downloads | No resume after a break, no "save as", no download over plain HTTP in HTTPS-only mode, no retry of a file that a form asked for |
+| 16-C | Downloads | ✅ Resume and "save as" in 19-1 (HANDOFF §6p). **Accepted:** no download over plain HTTP in HTTPS-only mode (that is what the mode is for; it can be loosened for one site), and no retry of a file that a form asked for (it would send the form again) |
 | 16-D | Ad blocker | Nothing is hidden inside shadow trees. Scriptlets, replacement resources, `removeparam`, CSP, procedural and `:style()` rules are ignored. Some sites keep blank room for ads. On a very slow start, the first page may show ads until it is reloaded |
-| 16-E | Several windows | Each is a process of its own and saves the open tabs over the others', so an update that restarts Oxide brings back one window's tabs. Older than this phase |
+| 16-E | Several windows | ✅ 19-1: each window keeps its own tabs, and all come back (HANDOFF §6p) |
 | 16-F | WebM | Opus' first and last few milliseconds that should be cut are played |
 | 16-G | Links to a named frame | `<a target=name>` opens in the page itself instead of the frame. Older than this phase |
 | 16-H | The update between check and start | The checked file is held open until the setup program runs, but that program opens itself again by its path to read what it carries. Another program of the same user could swap it in between; such a program could change Oxide's folder anyway |
-| 16-I | Installer | Oxide can't be chosen as the default browser, updates are always whole packages, there is no switch for looking for them, an empty link stays if the user had moved Oxide's folder to another drive, and 12 libraries name their licence without its text |
+| 16-I | Installer | ✅ Oxide can be chosen as the default browser since 19-1, to be tried on a clean Windows (19-2). Still open: updates are always whole packages, there is no switch for looking for them, an empty link stays if the user had moved Oxide's folder to another drive, and 12 libraries name their licence without its text |
 
 ### Phase 17 — Smoothness
 
@@ -617,9 +617,18 @@ How it is built: HANDOFF §6o. Open:
 
 | # | Task | Done when |
 |---|---|---|
-| 19-1 | The gaps of Phase 16 a new user would meet: 16-C (resume, "save as"), 16-E (every window's tabs come back), 16-I (default browser) | Each is closed or written down as accepted |
-| 19-2 | The parts nobody tried by hand (16-B) | Tried on a clean Windows |
+| 19-1 ✅ | The gaps of Phase 16 a new user would meet: 16-C (resume, "save as"), 16-E (every window's tabs come back), 16-I (default browser) | Each is closed or written down as accepted: below |
+| 19-2 | The parts nobody tried by hand (16-B, 19-A) | Tried on a clean Windows |
 | 19-3 | The release itself (16-A) | A package is published and an installed copy updates to it. **The user decides:** the update key and address, and whether to buy a certificate |
+
+**What 19-1 leaves** (HANDOFF §6p has the design):
+
+| # | Area | Gap |
+|---|---|---|
+| 19-A | To try on a clean Windows, in 19-2 | Nothing was registered on the computer this was written on. To see there: Oxide is on the list after installing; *Choose…* in the settings opens the right page (`ms-settings:defaultapps?registeredAppUser=Oxide`), and that page sets it with one button although Oxide names only `http` and `https`, no `.htm` files; the settings say so after that; links from Mail, Word and the Run box open in the window used last, which comes to the front; with none open, one opens; an update keeps it; removing Oxide takes it off, and Windows asks for another browser. Also "Save As" in the system's own window, and closing it |
+| 19-B | Downloads | Each window has a list of its own: clearing it in one leaves the others'. The place chosen in "Save As" isn't kept over a restart: the file then finishes in that folder under its own name, or in the usual folder if the server has another file by then. If a server answers with another file, what was there is dropped before the new one has come. A signed address that has expired can't go on |
+| 19-C | Save page | Only the HTML, asked for again: a page that came from a form isn't saved, nor what scripts made of it, nor its images and styles. No Ctrl+S, as many web apps have one of their own |
+| 19-D | Windows | **Accepted:** a window closed more than a minute before the last one doesn't come back ("Close All Windows" is for that). Where windows were and how large isn't kept. An Oxide from before this change can't open the profile any more |
 
 ### Phase 20 — More of the web
 
