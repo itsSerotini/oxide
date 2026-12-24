@@ -169,7 +169,10 @@ const ALIASES: &[(&str, &str)] = &[
 
 impl TextSystem {
     pub fn new() -> Self {
-        let font_system = FontSystem::new();
+        Self::with_fonts(FontSystem::new())
+    }
+
+    fn with_fonts(font_system: FontSystem) -> Self {
         let mut installed = HashMap::new();
         for f in font_system.db().faces() {
             for (fam, _) in &f.families {
@@ -218,8 +221,10 @@ impl TextSystem {
         let name = ids.first().and_then(|id| self.font_system.db().face(*id)).and_then(|f| f.families.first().map(|(n, _)| n.clone()));
         let Some(name) = name else { return false };
         self.installed.insert(css_family.trim().to_lowercase(), name);
-        // Stacks resolved before the font arrived may pick it now.
+        // Stacks resolved before the font arrived may pick it now, and what was measured
+        // may measure otherwise.
         self.family_ids.clear();
+        self.widths.clear();
         true
     }
 
@@ -266,8 +271,13 @@ impl TextSystem {
         FontRole::Family(id)
     }
 
-    fn key(style: &TextStyle, text: &str) -> u64 {
+    fn key(&self, style: &TextStyle, text: &str) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        if matches!(style.role, FontRole::Family(_)) {
+            // Another weight of a page's font shapes the same text otherwise. (What was
+            // shaped before keeps its key: a scene may refer to it.)
+            self.web_fonts.len().hash(&mut h);
+        }
         text.hash(&mut h);
         style.size.to_bits().hash(&mut h);
         style.line_height.to_bits().hash(&mut h);
@@ -316,7 +326,7 @@ impl TextSystem {
 
     /// Shapes `text` (or reuses the cached shaping) and returns its handle and size.
     pub fn layout(&mut self, style: &TextStyle, text: &str) -> (TextKey, TextMetrics) {
-        let key = Self::key(style, text);
+        let key = self.key(style, text);
         let frame = self.frame;
         if let Some(e) = self.entries.get_mut(&key) {
             e.last_used = frame;
@@ -336,7 +346,7 @@ impl TextSystem {
     /// Measures without keeping a shaped buffer: for page layout, which measures far more
     /// words than it ever paints at once.
     pub fn measure_width(&mut self, style: &TextStyle, text: &str) -> TextMetrics {
-        let key = Self::key(style, text);
+        let key = self.key(style, text);
         if let Some(m) = self.widths.get(&key) {
             return *m;
         }
@@ -455,5 +465,32 @@ mod web_font_tests {
         let web = ts.measure_width(&style(after), "iiii").width;
         let installed = ts.measure_width(&style(FontRole::Mono), "iiii").width;
         assert!((web - installed).abs() < 0.01, "same font, same width: {web} vs {installed}");
+    }
+
+    #[test]
+    fn a_weight_that_comes_late_changes_what_was_measured_without_it() {
+        let file = |name: &str| std::fs::read(format!("C:/Windows/Fonts/{name}")).ok().map(std::sync::Arc::new);
+        let (Some(regular), Some(bold)) = (file("arial.ttf"), file("arialbd.ttf")) else { return };
+        // (No other fonts: installed ones could have the weight.)
+        let none = || TextSystem::with_fonts(FontSystem::new_with_locale_and_db("en-US".into(), glyphon::fontdb::Database::new()));
+        let stack = ["Brand".to_string()];
+        let style = |role| TextStyle { size: 40.0, line_height: 50.0, weight: 700, role, tracking: 0.0, wrap: None, italic: false };
+        let mut at_once = none();
+        at_once.add_font("Brand", regular.clone());
+        at_once.add_font("Brand", bold.clone());
+        let s = style(at_once.resolve_family(&stack));
+        let (wide, shaped) = (at_once.measure_width(&s, "million").width, at_once.layout(&s, "billion").1.width);
+
+        let mut late = none();
+        late.add_font("Brand", regular);
+        let s = style(late.resolve_family(&stack));
+        let before = (late.measure_width(&s, "million").width, late.layout(&s, "billion"));
+        assert_ne!(before.0, wide, "the two weights must differ for this test");
+        late.add_font("Brand", bold);
+        let s = style(late.resolve_family(&stack));
+        assert_eq!(late.measure_width(&s, "million").width, wide, "measured with the weight that came");
+        let after = late.layout(&s, "billion");
+        assert_eq!(after.1.width, shaped, "shaped with it, too");
+        assert!(late.entries.contains_key(&before.1.0.0), "what this frame already refers to stays");
     }
 }
