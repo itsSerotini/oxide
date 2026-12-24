@@ -204,13 +204,14 @@ impl Features {
                 | Pseudo::NthOfType(..)
                 | Pseudo::NthLastOfType(..) => self.note(Key::Place, reach, subject, has),
                 Pseudo::Empty => self.note(Key::Empty, reach, subject, has),
-                Pseudo::Hover
-                | Pseudo::Active
-                | Pseudo::Focus
-                | Pseudo::FocusVisible
-                | Pseudo::FocusWithin
-                | Pseudo::Fullscreen
-                | Pseudo::Modal => self.note(Key::State, reach, subject, has),
+                Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusWithin | Pseudo::Fullscreen | Pseudo::Modal => {
+                    self.note(Key::State, reach, subject, has)
+                }
+                // Text fields always show their focus.
+                Pseudo::FocusVisible => {
+                    attrs(&["type"], reach);
+                    self.note(Key::State, reach, subject, has);
+                }
                 Pseudo::AnyLink => attrs(&["href"], reach),
                 Pseudo::Required | Pseudo::Optional => attrs(&["required"], reach),
                 Pseudo::ReadOnly | Pseudo::ReadWrite => attrs(&["type", "readonly", "disabled", "contenteditable"], reach),
@@ -1248,6 +1249,22 @@ mod tests {
     }
 
     /// Whatever changes, restyling gives what styling everything would.
+    #[test]
+    fn a_new_input_type_can_show_its_focus_to_what_is_beside_it() {
+        let mut doc = oxide_html::parse("<!doctype html><input id=i type=checkbox><p>beside</p>");
+        let find =
+            |d: &Document, tag: &str| d.descendants(Document::ROOT).find(|&n| d.element(n).is_some_and(|e| &*e.name == tag)).unwrap();
+        let (input, p) = (find(&doc, "input"), find(&doc, "p"));
+        let sheet = crate::parse_stylesheet("input:focus-visible + p { color: rgb(255, 0, 0) }");
+        let ctx = StyleContext { state: ElementState { focus: Some(input), ..Default::default() }, ..Default::default() };
+        let mut restyler = Restyler::default();
+        let styles = restyler.style(&doc, &[&sheet], &ctx);
+        let old = doc.clone();
+        doc.set_attr(input, "type", "text");
+        let new = restyler.restyle(&old, &styles, &doc, &[&sheet], &ctx);
+        assert_eq!(new.get(p).unwrap().color, crate::values::Rgba::rgb(0xff0000));
+    }
+
     #[test]
     fn restyling_is_like_styling_everything() {
         let run = |seed: u64| {

@@ -1101,7 +1101,8 @@ impl WindowState {
                 .filter(|&f| oxide_html::form::is_text_field(&page.document, f) && !oxide_html::form::is_password(&page.document, f))?;
             let (frame, scroll) = *self.shell.views.get(&tab)?;
             let field = self.shell.layouts.get(&tab)?.list.field(f).cloned()?;
-            let caret = page.form.caret + page.form.preedit.as_ref().map_or(0, |p| p.chars().count());
+            // (The page's process says where the caret is: any number.)
+            let caret = page.form.caret.saturating_add(page.form.preedit.as_ref().map_or(0, |p| p.chars().count()));
             let r = field.caret_rect(caret).unwrap_or(field.rect);
             let (dx, dy) = self.shell.with_scrolled(tab, |list, s| list.geometry.shift(field.space, s))?;
             Some((tab, oxide_gfx::Rect::new(frame.x + r.x + dx, frame.y + r.y + dy - scroll, 1.0, r.h)))
