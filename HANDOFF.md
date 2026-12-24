@@ -1,22 +1,22 @@
-# Oxide — Handoff after Phase 16
+# Oxide — Handoff after Phase 17
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
 ## 1. Project snapshot & current status
 
-**What works end to end:** type a URL, or pass it on the command line. Oxide fetches it over HTTPS (HTTP/1.1 or HTTP/2), decodes the charset, parses the HTML5 into an arena DOM and fetches stylesheets and `@import`s concurrently. It then runs the cascade (parallel selector matching, `::before`/`::after`), builds the box tree and lays out block, inline, float, flex, table and positioned content. The result is a display list painted with wgpu inside the framed viewport. Images stream in after first paint and trigger a relayout. `<video>` and `<audio>` play via MSE, MP4 and WebM with hardware-isolated OS decoding, WASAPI audio output and fullscreen. Pages can start dedicated Web Workers, and CSS transition and animation events fire (values don't animate yet). Links show hover feedback and navigate, and files are saved. Ads and trackers are blocked. Scrolling is smooth.
+**What works end to end:** type a URL, or pass it on the command line. Oxide fetches it over HTTPS (HTTP/1.1 or HTTP/2), decodes the charset, parses the HTML5 into an arena DOM and fetches stylesheets and `@import`s concurrently. It then runs the cascade (parallel selector matching, `::before`/`::after`), builds the box tree and lays out block, inline, float, flex, table and positioned content. The result is a display list painted with wgpu inside the framed viewport. Images stream in after first paint and trigger a relayout. `<video>` and `<audio>` play via MSE, MP4 and WebM with hardware-isolated OS decoding, WASAPI audio output and fullscreen. Pages can start dedicated Web Workers, and CSS transitions, `@keyframes` animations and `element.animate()` run (§6n). Links show hover feedback and navigate, and files are saved. Ads and trackers are blocked. Scrolling is smooth.
 
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **605 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **626 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 14; 605 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 23,488 of the 32,684 subtests in the pages it compares pass (§6k); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 14; 626 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: 24,244 of the 32,988 subtests in the pages it compares pass (§6k, §6n); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -266,7 +266,7 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 - `NodeId(u32)` is an index. Each `Node` has parent, first/last child and prev/next sibling ids plus `NodeData::{Document, Doctype, Element(ElementData), Text(String), Comment}`.
 - `ElementData { name: Atom (lower-case), attrs: SmallVec<[Attr;4]>, id: Option<Atom>, classes: SmallVec<[Atom;4]> }`, where `Atom = string_cache::DefaultAtom`.
 - **Node ids are in creation order, and parents always precede children.** The cascade relies on this.
-- **The DOM is immutable after parsing.** There is no removal or reparenting API; only `create`, `append` and `append_text` exist.
+- *(Until Phase 4.)* **The DOM is immutable after parsing.** There is no removal or reparenting API; only `create`, `append` and `append_text` exist.
 
 **Tokenizer** (`tokenizer.rs`): byte-oriented.
 - Handles tags, attributes (first one wins on duplicates; unquoted values allowed), comments, doctype, CDATA as text, bogus comments.
@@ -304,7 +304,7 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 - **State pseudo-classes parse as `Pseudo::Never`** (never match): `:hover`, `:focus`, `:active`, `:visited`, `:has()`, `:lang()`, `:dir()` and others. Unknown pseudo-classes make the whole rule invalid.
 - Pseudo-elements: `::before`/`::after` (and legacy single-colon forms) are used; others parse but aren't rendered.
 - Combinators: descendant, `>`, `+`, `~`.
-- Specificity is packed `a<<20 | b<<10 | c`. Matching is right-to-left with backtracking (no Bloom filter).
+- Specificity is packed `a<<20 | b<<10 | c`. Matching is right-to-left with backtracking, after a Bloom filter for ancestors (§6n).
 
 **Media queries** (`media.rs`, `MediaList::matches(&MediaContext)`):
 - Media types all/screen/print plus `not`/`only`, `and`/`or`/`not`.
@@ -325,7 +325,7 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
   - `light-dark()` (always the light value)
   - lab/oklch/color-mix are **invalid** (the declaration is dropped)
 
-**Cascade** (`style.rs`, `compute_styles(doc, &[&Stylesheet], &StyleContext) -> Styles`):
+**Cascade** (`style.rs`, `compute_styles(doc, &[&Stylesheet], &StyleContext) -> Styles`; after a change, `style/restyle.rs` redoes only what it can affect, §6n):
 - **Rule index:** a `RuleIndex` per target (elements, `::before`, `::after`), bucketed by the subject's id/class/tag plus a universal list. Media queries are evaluated while building the index.
 - **Parallel matching:** rayon over all nodes.
 - **Sequential cascade** in node order. Levels: UA normal 0 < author normal and presentational hints 1 (hints use specificity 0, order 0) < inline 2 < author `!important` 3 < inline important 4 < UA important 5. Within a level, specificity, then source order.
@@ -459,13 +459,13 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 - `TextStyle { size, line_height, weight, role: FontRole::{Ui, Mono, Family(u16)}, tracking, wrap, italic }`.
 - `TextMetrics` include `baseline`.
 
-**Damage tracking: none.** Every frame repaints the whole window, but frames are only produced when something changes (input, animation, load progress, image arrival, caret blink).
+**Damage tracking** (`damage.rs`, Phase 17, §6n): the last picture is kept, moved while something scrolls, and painted again only where the scene differs. Frames are only produced when something changes (input, animation, load progress, image arrival, caret blink).
 
 **Scrolling** is not in `oxide-gfx`:
 - Per-tab target offsets live in `Shell::page_scroll`.
 - `pages.rs` animates them with `Animations`.
 - `webview::paint` translates and culls display-list items.
-- There's no layer or texture caching of page content: each visible item is re-emitted every frame. Text shaping is cached; glyph rasterisation is in the atlas.
+- Each visible item is put into the scene every frame; what is painted of it is up to `damage.rs`. Text shaping is cached; glyph rasterisation is in the atlas.
 
 ### 3.6 `oxide-core` and `oxide-js`
 
@@ -559,12 +559,11 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
 - **DOM:** *mutable since Phase 4* (`mutate.rs`). `NodeId`s stay append-only (detached nodes remain in the arena), and each published `Page` snapshot is immutable inside an `Arc`.
 - **HTML parser gaps** *(closed in Phase 14, §6k)*: adoption agency/formatting reconstruction, foster parenting, `<template>` contents, foreign-content rules, the full entity table, quirks/limited-quirks detection (only "has a doctype").
 - **CSS gaps:**
-  - Missing features: Grid layout (falls back to flex), transforms, transitions/animations, gradients, box-shadow, text-shadow, filters, `@font-face` (no web fonts), multiple background layers.
+  - Missing features: Grid layout (falls back to flex), transforms, transitions/animations *(added in Phases 10 and 17)*, gradients, box-shadow, text-shadow, filters, `@font-face` (no web fonts), multiple background layers.
   - Missing properties: `background-origin`/`clip`/`attachment`, `object-fit`, `aspect-ratio`, `columns`, `writing-mode`/`direction` (no RTL).
   - Partial or missing pseudo-classes: `:has()`, `:lang()`, `:nth-child(… of S)`.
   - `@supports` is always applied and `light-dark()` always takes the light value.
   - Counters in `content` aren't rendered, and nor is `attr()`.
-  - There's no Bloom filter for descendant selectors.
 - **Layout gaps:**
   - Text: no `text-align: justify`; no hyphenation or `overflow-wrap`/`word-break`.
   - Tables: no rowspan, `border-collapse` or fixed table layout.
@@ -575,9 +574,8 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
   - No inline-SVG rendering, no `<iframe>` contents, no form-control intrinsic styling (e.g. the Wikipedia search-box icon is partly clipped).
 - **Performance:**
   - Synchronous relayout on the UI thread for any width change. Wikipedia's cold layout (~90 ms) causes a visible hitch; dragging the sidebar or animating split view relayouts every frame (~14 ms warm on Wikipedia).
-  - No damage tracking and no retained page layers or tiling.
   - One draw call per image (no atlas); no mipmaps (large images shrunk on screen alias).
-  - Cascade and layout are full recomputations (no incremental restyle or relayout).
+  - *Since Phase 17* styles, layout and painting redo only what changed (§6n). The box tree and the display list are still built for the whole page, and the whole document travels between the processes.
 - **Responsiveness:** media queries and `vw`/`vh` are evaluated once per load, not on resize.
 - **Network:**
   - Missing: HTTP/3, DNS prefetch, (Compression, a content blocker (§6m), the disk cache, `Vary`, `Expires` on cookies, persistent cookies and the public-suffix list were added later.)
@@ -1023,7 +1021,7 @@ Built on branch `claude/phase10-7bb558` (cut from `claude/phase9-464684`), one c
 - A flex item's automatic minimum size uses its contents' min-content width, not its own `width`; percent-sized replaced elements (`<svg style="width: 100%">`) are compressible (min-content 0). YouTube's 24 px icon boxes in 12 px badges now fit.
 - CSS `fill` is an inherited property and colours an inline SVG's root unless it has its own `fill` attribute; YouTube's `fill: currentcolor` icons no longer paint black.
 
-**CSS transition and animation events (gap 19).** `oxide-css` parses the `transition-*` and `animation-*` longhands and shorthands into `ComputedStyle::motion` and keeps `@keyframes` names. The broker diffs each restyle (`oxide-core/src/motion.rs`) and schedules `transitionrun`/`transitionstart`/`transitionend` per changed property (37 animatable longhands, `all`, common shorthands) and `animationstart`/`animationend` for new animation names whose keyframes exist; due events go to the page as `HostMsg::Motion` and fire as trusted, bubbling `TransitionEvent`/`AnimationEvent`s. Values still jump to the end state.
+**CSS transition and animation events (gap 19).** `oxide-css` parses the `transition-*` and `animation-*` longhands and shorthands into `ComputedStyle::motion` and keeps `@keyframes` names. The broker diffs each restyle (`oxide-core/src/motion.rs`) and schedules `transitionrun`/`transitionstart`/`transitionend` per changed property (37 animatable longhands, `all`, common shorthands) and `animationstart`/`animationend` for new animation names whose keyframes exist; due events go to the page as `HostMsg::Motion` and fire as trusted, bubbling `TransitionEvent`/`AnimationEvent`s. Values still jump to the end state. *(Phase 17 animates them; `oxide-core/src/motion.rs` gave way to `oxide-css/src/animate.rs`, §6n.)*
 
 **Tooling.** `oxide --dump` prints an element's opacity and visibility when they aren't the defaults.
 
@@ -1460,6 +1458,89 @@ With a certificate, sign `oxide.exe` and `oxide-setup.exe` first, pack them, the
 
 ---
 
+## 6n. Phase 17: smoothness
+
+### Restyling only what changed (`oxide-html/src/diff.rs`, `oxide-css/src/style/restyle.rs`)
+
+- Node ids are never reused, so two snapshots of a page are compared node by node (`Document::changes_since`). `Features` say, for each class, id, attribute and state that selectors look at, where the subjects can be, seen from the element that has it. Only those are matched again, from the root down; a result that is what it was ends the change there, and children are redone only if inherited values differ.
+- **Bloom filter:** a selector whose ancestors can't be there is thrown out before it is matched.
+- `Restyler` lives in the broker, and in the page's process for scripts that ask for styles.
+
+### Laying out only what changed (`oxide-layout/src/layout/memo.rs`)
+
+- `Layouter` keeps the last box tree and each box's fragments with the conditions they were made under. A box that is the same, down to the last one in it, gets its fragment back. Floats, absolutely positioned boxes and clamped lines that it leaves to others are part of what is kept.
+- `boxes.rs` puts everything layout needs into the box tree: **layout must not look at the document**, or the memo is wrong.
+
+### Keeping the last picture (`oxide-gfx/src/damage.rs`)
+
+- The window is painted into a texture that stays. The next scene is compared with the last one, item by item, and only the areas that differ are painted. While something scrolls (`Scroller`), its part of the picture is moved first. Nobody has to report damage: sticky headers, video, canvas, frames and overlays show up as items that differ.
+- GPU memory: two pictures of the window's size, whatever the page's length. A resize or a new scale starts from nothing.
+- Smooth scrolling goes by whole pixels of the screen, so that the picture can be moved.
+
+### Values that change over time (`oxide-css/src/animate.rs`, `easing.rs`)
+
+- **The broker keeps a `Timeline` per page.** After each restyle it finds what starts and ends, sends the events, and hands out `Animations` with the page's snapshot. Whoever needs a style as it is now asks for it at that moment, on the `clock()` of the process:
+  - `transform` and `opacity` when painting (`PaintItem::PushEffect`, `Effect::placed`): no layout.
+  - Everything else in the layout worker, one layout per step, which the memo keeps small.
+  - The page's process gets a copy for `getComputedStyle` and geometry (`oxide-js/src/motion.rs`).
+- **A transition starts from the style a script last looked at**, even one the browser never had. So a script that looks has the page styled in its process, and the next update says what was seen (`MotionUpdate`). Looking has a time budget (400 ms at once, then 5%).
+- **`element.animate()`** (`oxide-js/src/animations.js`): `Animation`, `KeyframeEffect`, `finished`, `cancel`, `reverse`, `playbackRate`, …
+- **`prefers-reduced-motion`** follows Windows' setting and is read again when the window gets the focus. The page decides what it does; Oxide's own smooth scrolling stops.
+- **Untrusted:** `MotionUpdate::check` and `ScriptEffect::is_valid` check all a page sends. At most 10,000 effects, 5,000 seen styles and 4 MiB of keyframe text.
+
+### A page at rest takes no frames
+
+- `Action::is_report`: what a page on screen reports each frame isn't "something happened". Until this phase it counted as that, so a window with any web page was drawn at the screen's full rate forever.
+- Finished, paused, hidden and out-of-view animations ask for no frames, nor does a window that is put away. Steps that come later set a timer (`UiOutcome::wake`).
+- **Whatever changes the window on its own must wake it.** The permanent drawing hid that; the DevTools log and the saving of the session needed their own wake.
+
+### Measured (release; RTX 5060 Ti unless it says software)
+
+| | Before | After |
+|---|---|---|
+| Styles, small change: YouTube (20,900 nodes, 25,800 rules) | whole cascade, 12.5 ms (~35 ms noted earlier) | 0.4 ms; new element 1.8–6.5 ms; body colour 3 ms |
+| Styles, small change: Wikipedia (19,900 nodes) | whole cascade, 9.6–13.3 ms | 0.4 ms; body colour 9.3 ms |
+| Layout, small change: YouTube / Wikipedia | 2.3 / 9 ms | 1.2 / 3 ms |
+| Scrolling 1280×800, median / 99%: Wikipedia | 0.32–0.39 / 0.57–0.82 ms | 0.26–0.33 / 0.44–0.96 ms |
+| … YouTube search | 0.20 / 0.74 ms | 0.22–0.26 / 0.46–0.87 ms |
+| … 1000 generated cards | 0.27 / 0.47 ms | 0.19–0.22 / 0.29–0.40 ms |
+| … software renderer: Wikipedia | 21 / 25–27 ms | 5.5 / 6.5–9.4 ms |
+| … software renderer: YouTube search | 7.7 / 17.8 ms | 4.2 / 6.2–9.1 ms |
+| … software renderer: 1000 cards | 30.8 / 33–34 ms | 5.6 / 7.2–7.5 ms |
+| Memory, browser + page process: Wikipedia | 922 MB | 1,021 MB |
+| … YouTube search | 1,156 MB | 1,252 MB |
+
+- **A fast GPU was never the limit**, and there the differences are small. The gain is on slow ones, and the GPU's work: 10–25% of the pixels are painted while scrolling.
+- **YouTube's channel page is slower without a GPU:** 9.9 / 22 ms, as 36% of it is painted each frame (0.28 / 0.55 ms with one). No figure from before.
+- **Moving frames**, 1000 cards: three boxes by `transform` 0.17 ms, a thousand 0.9 ms (software: 4.6 and 26 ms). One box by its width: 0.85 ms and a layout of 4.9 ms off the window's thread; that layout is 5.3 ms on Wikipedia and 1.3 ms on YouTube.
+- **Idle:** YouTube 0.00% of a core. A still page 1.4% in the captured window, which draws once a second and looks for a file. Wikipedia 15%: it has a dot that pulses forever, drawn at 165 Hz.
+- **Memory grew by about 100 MB on such pages:** the kept box trees, fragments and scenes.
+
+### Checked
+
+- **Compared with doing it all again:** `OXIDE_CHECK_RESTYLE=1` and `OXIDE_CHECK_LAYOUT=1` compare each result in any program and panic at a difference. The web tests run with both without one, as do random changes (25,000 pages for styles, 80,000 for layout, 4,000 × 14 pictures); `OXIDE_SEEDS=n` runs more.
+- 626 tests, clippy, Rust 1.91; web tests: 24,244 of 32,988 subtests in the pages compared. The subset has no `css-animations`, `css-transitions` or `web-animations` folder.
+- `hostile_pages.rs` has floods of animations, keyframes and transitions.
+- In the off-screen window: transforms, fading, sizes, colours, transitions and `element.animate()`; YouTube and Wikipedia as before; an MP4 plays.
+- **Not tried:** a real screen (tearing, how it feels), a second monitor with another scale, reduced motion switched in Windows while Oxide runs, a real minimised window, macOS and Linux.
+
+### Tools
+
+```
+cargo run --release -p oxide-bench --example changes -- <url> 12              # what small changes cost
+cargo run --release -p oxide-bench --example scroll -- <url> 12 [--software]  # frame times while scrolling
+… --compare     # each tenth picture against one painted from nothing
+… --moving      # boxes that animate instead
+```
+
+### Lessons
+
+- **Compare, don't track.** Styles, layout and painting each compare the new input with the last. A cause of change that somebody forgot can't make a stale picture.
+- **Test what "nothing" costs.** Everything looked right while the window drew 165 frames a second of the same picture.
+- **Windows' software renderer** (`d3d10warp.dll`) crashes when several devices of one process paint at once: tests use one at a time.
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -1533,18 +1614,17 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 16. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
+Updated after Phase 17. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
 
 ### 8.1 Next steps
 
-Phases 8–16 are done as far as they go (§6e–§6m). Phase 17 (smoothness) is next. What's next, by impact:
+Phases 8–17 are done as far as they go (§6e–§6n). Phase 18 (settings) is next. What's next, by impact:
 - **What's left of real-site compatibility:** the open gaps of Phases 12 to 14 in NEXT_STEPS. `oxide-wpt -- <folder> -v` shows such gaps without waiting for a site to break.
 - **V8 updates:** a monthly job leaves them on a branch (README, "Updating V8"). Watch the first one that finds a newer release.
 - **YouTube playback stops at about 48 s again** (2026-12-22, evening), on the Phase 12 and Phase 13 builds alike; earlier that day builds played past 60 s (§6h). Its server answers 403: the attestation of §6f and §6g. Don't work around it.
 - **A release:** the update key, the address, a certificate and the first published package are the user's to decide (§6m). Until then nobody gets updates.
-- **Milestone 4:** incremental restyle and a Bloom filter for descendant selectors (`style/large` takes ~1 s for 12k elements × 3k rules in the benches), compositor damage tracking and retained layers.
+- **What's left of smoothness:** NEXT_STEPS 17-A to 17-I.
 - **Workers:** fetch/XHR, IndexedDB and WebSockets inside workers, module and shared workers, detaching transferred ArrayBuffers (V8 has `ArrayBuffer.prototype.transfer`; `messaging.js` still copies).
-- **Transitions:** animate values (opacity and transform first), `transitioncancel`, `animationiteration`.
 - **Phase 9 follow-ups (limits listed in §6f):** incremental network body streaming for `Response.body`, shared memory and GPU NV12→RGBA for high-res video, audio time-stretching for rates ≠ 1, frame fullscreen, non-Windows decoding/audio, HDR.
 
 **Phase 7 follow-ups (limits listed in §6d):**
@@ -1600,6 +1680,8 @@ Phases 8–16 are done as far as they go (§6e–§6m). Phase 17 (smoothness) is
 - **New renderer → browser messages** follow the same rule as before: the broker decides whose origin, storage, socket or canvas it is. Never accept an origin, URL partition or element type from the renderer (see `FromPage::Storage`, `WsOpen`, `Canvas`, `PostMessage`).
 - **The module hook (`engine::Loader`) is synchronous.** V8 asks for every import while it links a graph: `Modules` must have the sources by then (graphs load in rounds, §6d).
 - **The clipboard belongs to the UI process.** Renderers can't reach it (sandbox job), and a renderer's `Copy` is only honoured right after the user's Ctrl+C/X.
+- **Whatever changes the window on its own must wake it** (`Wake`, `request_redraw`, `UiOutcome::wake`): a page at rest takes no frames (§6n).
+- **Layout reads the box tree, never the document**, or `layout/memo.rs` hands out old fragments (§6n). Try changes with `OXIDE_CHECK_RESTYLE=1 OXIDE_CHECK_LAYOUT=1`.
 - **Canvas bitmaps don't bump `ImageStore::version`** (`insert_quiet`), so animations don't relayout. Anything that affects layout must still use `insert`.
 - **Line endings again.** `cargo fmt` and multi-line `perl` edits can leave files with LF or mixed endings; Git normalizes them, but later CRLF-anchored patterns then miss. Normalize touched files (`sed -i 's/\r$//; s/$/\r/'`) or write patterns with `\r?\n`.
 

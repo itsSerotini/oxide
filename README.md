@@ -62,7 +62,8 @@ What is implemented today, by subsystem.
 - Text shaping and rasterisation through `glyphon` / cosmic-text, with a shared glyph atlas and shaping caches.
 - Images as GPU textures: PNG, JPEG, GIF (first frame), WebP, ICO, BMP, SVG via `resvg`, and `data:` URLs; `background-image` and `mask-image` with size, position and repeat.
 - Linear, radial and repeating gradients, `box-shadow`, per-corner `border-radius`, 2D `transform` (translate and scale) and `@font-face` web fonts (WOFF2, WOFF, TrueType, OpenType).
-- On-demand rendering with FIFO (vsync) presentation; an idle window draws nothing.
+- CSS transitions, `@keyframes` animations and `element.animate()`; `transform` and `opacity` move without a layout.
+- On-demand rendering with FIFO (vsync) presentation; an idle window draws nothing, and only what changed is painted again.
 
 **JavaScript and interaction** (`oxide-js`, `oxide-core`)
 - V8 with a per-page event loop: timers, `requestAnimationFrame`, promises and microtasks, `DOMContentLoaded` and `load`.
@@ -247,14 +248,15 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 - [x] **Phase 14 — Using websites:** menus, dialogs, search boxes and lists that load more work on real sites; scripts reach frames of their own origin; web platform tests in CI.
 - [x] **Phase 15 — Stronger security:** page processes without network or access to your files, checks on all they say, pages that can't end the browser, and a monthly V8 update job.
 - [x] **Phase 16 — Everyday features:** downloads, an ad blocker, WebM video, and a Windows installer with signed updates (no release published yet).
+- [x] **Phase 17 — Smoothness:** only what changed is styled, laid out and painted again; CSS values animate.
 
-Next is **Phase 17: smoothness** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
+Next is **Phase 18: settings** (see [`NEXT_STEPS.md`](NEXT_STEPS.md)).
 
 ## Known limitations
 
 A non-exhaustive list; [`HANDOFF.md`](HANDOFF.md) documents the current state in detail.
 
-- **CSS:** no transitions, animations, rotated or skewed transforms, inset shadows or multiple background layers; Grid has no named lines or `dense` packing; `lab()`/`oklch()`/`color-mix()` are not supported.
+- **CSS:** no rotated or skewed transforms, inset shadows or multiple background layers; Grid has no named lines or `dense` packing; `lab()`/`oklch()`/`color-mix()` are not supported.
 - **Layout:** no inline SVG; scroll containers scroll vertically only.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements, popover API or WebGL; `window.open` returns nothing; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
 - **Input:** no double-click word selection or `window.getSelection()`; no `<select multiple>` list box; textarea Up/Down follow the text's own lines, not the wrapped ones.
