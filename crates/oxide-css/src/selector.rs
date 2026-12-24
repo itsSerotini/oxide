@@ -19,7 +19,7 @@ pub enum Combinator {
 }
 
 impl Combinator {
-    fn is_sibling(&self) -> bool {
+    pub(crate) fn is_sibling(&self) -> bool {
         matches!(self, Combinator::NextSibling | Combinator::SubsequentSibling)
     }
 }
@@ -127,6 +127,59 @@ pub struct Selector {
     pub combinators: SmallVec<[Combinator; 8]>,
     pub specificity: u32,
     pub pseudo_element: Option<PseudoElement>,
+    /// Names some ancestors of the subject must have, as bits of [`Ancestors`].
+    ancestors: [u16; 4],
+}
+
+/// The tag names, ids and classes of an element's ancestors as a Bloom filter: most rules
+/// that need a certain ancestor are ruled out without a walk up the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ancestors([u64; Ancestors::BITS as usize / 64]);
+
+impl Ancestors {
+    const BITS: u32 = 512;
+    /// In [`Selector::ancestors`]: nothing to look for.
+    const NO_BIT: u16 = u16::MAX;
+    /// Of an element without any.
+    pub const NONE: Self = Self([0; Self::BITS as usize / 64]);
+    /// When they aren't known: rules nothing out.
+    pub const UNKNOWN: Self = Self([!0; Self::BITS as usize / 64]);
+
+    fn bit(name: &Atom) -> u16 {
+        (name.get_hash() % Self::BITS) as u16
+    }
+
+    /// Those of the children of `e`, whose own are `self`.
+    pub fn and(mut self, e: &oxide_html::ElementData) -> Self {
+        for name in std::iter::once(&e.name).chain(&e.id).chain(&e.classes) {
+            let b = Self::bit(name) as usize;
+            self.0[b / 64] |= 1 << (b % 64);
+        }
+        self
+    }
+}
+
+/// The bits to look for: of the compounds that can only match an ancestor of the subject
+/// (a host counts as the parent of what is in its shadow tree).
+fn ancestor_bits(compounds: &[Compound], combinators: &[Combinator]) -> [u16; 4] {
+    let mut out = [Ancestors::NO_BIT; 4];
+    let mut free = out.iter_mut();
+    for (c, how) in compounds.iter().skip(1).zip(combinators) {
+        match how {
+            // What is further out is around the slot, not the element.
+            Combinator::Slotted => break,
+            // A sibling; but what is around it is around the subject too.
+            Combinator::NextSibling | Combinator::SubsequentSibling => continue,
+            Combinator::Descendant | Combinator::Child => {}
+        }
+        // A tag name says little when there's something better.
+        let named = c.id.iter().chain(&c.classes);
+        let tag = c.tag.iter().filter(|_| c.id.is_none() && c.classes.is_empty());
+        for (name, slot) in named.chain(tag).zip(&mut free) {
+            *slot = Ancestors::bit(name);
+        }
+    }
+    out
 }
 
 const A: u32 = 1 << 20;
@@ -360,7 +413,8 @@ fn parse_after(input: &[CV], anchor: Option<Compound>) -> Option<Selector> {
     if pseudo_element.is_some() || slotted {
         specificity += C;
     }
-    Some(Selector { compounds: compounds.into(), combinators: combinators.into(), specificity, pseudo_element })
+    let ancestors = ancestor_bits(&compounds, &combinators);
+    Some(Selector { compounds: compounds.into(), combinators: combinators.into(), specificity, pseudo_element, ancestors })
 }
 
 fn parse_attr(contents: &[CV]) -> Option<AttrSelector> {
@@ -640,6 +694,11 @@ impl Selector {
     /// Like [`Selector::matches`], with dynamic element state.
     pub fn matches_in(&self, doc: &Document, state: &ElementState, el: NodeId) -> bool {
         self.pseudo_element.is_none() && self.matches_originating(doc, state, el)
+    }
+
+    /// Whether an element with these ancestors could match.
+    pub fn could_match(&self, around: &Ancestors) -> bool {
+        self.ancestors.iter().take_while(|b| **b != Ancestors::NO_BIT).all(|b| around.0[*b as usize / 64] >> (b % 64) & 1 == 1)
     }
 
     /// Ignores the pseudo-element, for generating `::before`/`::after` boxes later.

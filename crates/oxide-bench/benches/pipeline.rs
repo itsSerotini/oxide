@@ -9,7 +9,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use oxide_bench::{page_css, page_html};
-use oxide_css::{ElementState, StyleContext, Styles, Stylesheet, compute_styles, parse_stylesheet, restyle_for_state, restyle_subtrees};
+use oxide_css::{ElementState, Restyler, StyleContext, Styles, Stylesheet, compute_styles, parse_stylesheet};
 use oxide_html::{Document, NodeId};
 use oxide_layout::{FixedMeasurer, layout_document};
 
@@ -110,33 +110,29 @@ fn bench_pipeline(c: &mut Criterion) {
             if f.large {
                 group.sample_size(10);
             }
-            let ctx_hover = StyleContext { state: ElementState { hover: Some(f.link_id), ..ElementState::NONE }, ..ctx };
-            group.bench_with_input(BenchmarkId::new("hover", f.label), f, |b, f| {
-                b.iter_batched(
-                    || f.styles.clone(),
-                    |mut styles| {
-                        let count = restyle_for_state(black_box(&f.doc), black_box(&[&f.sheet]), black_box(&ctx_hover), &mut styles);
-                        black_box((count, styles))
-                    },
-                    BatchSize::SmallInput,
-                );
-            });
-            group.bench_with_input(BenchmarkId::new("subtrees", f.label), f, |b, f| {
-                b.iter_batched(
-                    || f.styles.clone(),
-                    |mut styles| {
-                        let count = restyle_subtrees(
-                            black_box(&f.doc),
-                            black_box(&[&f.sheet]),
-                            black_box(&ctx),
-                            &mut styles,
-                            black_box(&[f.main_id]),
-                        );
-                        black_box((count, styles))
-                    },
-                    BatchSize::SmallInput,
-                );
-            });
+            let hover = StyleContext { state: ElementState { hover: Some(f.link_id), ..ElementState::NONE }, ..ctx };
+            let changed = |change: &dyn Fn(&mut Document)| {
+                let mut doc = f.doc.clone();
+                change(&mut doc);
+                doc
+            };
+            let card = f.doc.children(f.main_id).filter(|&n| f.doc.element(n).is_some()).nth(20).expect("cards");
+            // The small changes a page's scripts make.
+            let cases = [
+                ("hover", f.doc.clone(), hover),
+                ("class", changed(&|d| d.set_attr(card, "class", "card card-3 picked")), ctx),
+                ("style", changed(&|d| d.set_attr(card, "style", "width: 200px")), ctx),
+                ("inherited", changed(&|d| d.set_attr(card, "style", "color: red")), ctx),
+                ("text", changed(&|d| d.set_text_content(f.link_id, "x")), ctx),
+                ("insert", changed(&|d| d.set_inner_html(card, "<h2 class=title><a href=/watch>x</a></h2>")), ctx),
+            ];
+            for (name, doc, ctx) in cases {
+                let mut restyler = Restyler::default();
+                restyler.restyle(&f.doc, &f.styles, &doc, &[&f.sheet], &ctx);
+                group.bench_function(BenchmarkId::new(name, f.label), |b| {
+                    b.iter(|| restyler.restyle(black_box(&f.doc), black_box(&f.styles), black_box(&doc), &[&f.sheet], &ctx));
+                });
+            }
         }
         group.finish();
     }

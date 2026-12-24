@@ -6,6 +6,7 @@
 //! The result is an arena [`Document`] with interned names.
 
 pub mod checked;
+pub mod diff;
 pub mod dom;
 mod entities;
 pub mod form;

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use oxide_css::sheets::{SheetPart, same_sheets};
-use oxide_css::{StyleContext, Stylesheet, compute_styles, restyle_for_state};
+use oxide_css::{Restyler, StyleContext, Stylesheet};
 use oxide_html::NodeId;
 use oxide_js::{FetchResponse, LogLevel};
 pub use oxide_js::{KeyInput, Modifiers};
@@ -352,6 +352,7 @@ pub fn spawn(
         storage_key: storage_key.clone(),
         storage_id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
         sockets: Default::default(),
+        restyler: Restyler::default(),
         svgs: Default::default(),
         initial_images: crate::image::image_urls(&page_for_images).into_iter().map(String::from).collect(),
         images_requested: Default::default(),
@@ -478,6 +479,7 @@ struct Broker {
     storage_id: u64,
     /// The page's open WebSockets: what to send on each.
     sockets: std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<(oxide_net::websocket::Outgoing, Option<Ticket>)>>,
+    restyler: Restyler,
     /// What each inline <svg> was last rasterised from.
     svgs: crate::svg::SvgCache,
     /// Images the page loader fetches for the page as loaded.
@@ -693,7 +695,8 @@ impl Broker {
         let t = Instant::now();
         let hide = p.hiding.as_ref().map(|h| h.current());
         let refs: Vec<&Stylesheet> = sheets.iter().chain(hide.as_deref()).collect();
-        let styles = Arc::new(compute_styles(&p.document, &refs, &StyleContext { media: p.media, state: p.styles.state }));
+        let ctx = StyleContext { media: p.media, state: p.styles.state };
+        let styles = Arc::new(self.restyler.restyle(&p.document, &p.styles, &p.document, &refs, &ctx));
         let snapshot = Arc::new(Page { styles, sheets: Arc::new(sheets), scripts: Arc::new(Vec::new()), ..(*p).clone() });
         self.motion.restyled(Instant::now(), Some(&p.styles), &snapshot.styles, &snapshot.document, &snapshot.sheets);
         self.page = snapshot.clone();
@@ -1265,12 +1268,12 @@ impl Broker {
             || oxide_css::dependence::media_results(&refs, &p.media) != oxide_css::dependence::media_results(&refs, &media);
         if !restyle {
             // Nothing visible changes; later restyles use the new media.
-            self.page = Arc::new(Page { media, ..(*p).clone() });
+            self.page = Arc::new(Page { media, styles: Arc::new(p.styles.same_for(media)), ..(*p).clone() });
             return;
         }
         let t = Instant::now();
         let ctx = StyleContext { media, state: p.styles.state };
-        let styles = Arc::new(compute_styles(&p.document, &refs, &ctx));
+        let styles = Arc::new(self.restyler.style(&p.document, &refs, &ctx));
         let snapshot = Arc::new(Page { media, styles, scripts: Arc::new(Vec::new()), ..(*p).clone() });
         self.page = snapshot.clone();
         tracing::debug!(tab = self.tab.0, width = media.width, ms = t.elapsed().as_secs_f32() * 1000.0, "restyled for the viewport");
@@ -1303,19 +1306,11 @@ impl Broker {
         let hide = p.hiding.as_ref().map(|h| document.as_ref().map_or_else(|| h.current(), |d| h.sheet(d)));
         let refs: Vec<&Stylesheet> = sheets.iter().chain(hide.as_deref()).collect();
         let dom = document.is_some();
-        let (document, styles, restyled) = match document {
-            Some(document) => {
-                let styles = compute_styles(&document, &refs, &ctx);
-                (document, Arc::new(styles), None)
-            }
-            None => {
-                let mut styles = (*p.styles).clone();
-                let n = restyle_for_state(&p.document, &refs, &ctx, &mut styles);
-                (p.document.clone(), Arc::new(styles), Some(n))
-            }
-        };
+        let document = document.unwrap_or_else(|| p.document.clone());
+        let styles = Arc::new(self.restyler.restyle(&p.document, &p.styles, &document, &refs, &ctx));
+        let restyled = self.restyler.changed;
         // Hovering things no rule styles changes nothing on screen.
-        let visible = restyled != Some(0) || form != *p.form || url != p.url;
+        let visible = dom || restyled != 0 || form != *p.form || url != p.url;
         let snapshot = Arc::new(Page {
             url,
             principal: p.principal.clone(),
@@ -1356,7 +1351,7 @@ impl Broker {
             }
             return;
         }
-        tracing::debug!(tab = self.tab.0, dom, restyled = ?restyled, ms = t.elapsed().as_secs_f32() * 1000.0, "page snapshot");
+        tracing::debug!(tab = self.tab.0, dom, restyled, ms = t.elapsed().as_secs_f32() * 1000.0, "page snapshot");
         self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
         (self.wake)();
     }

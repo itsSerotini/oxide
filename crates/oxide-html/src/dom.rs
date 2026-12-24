@@ -145,7 +145,7 @@ pub struct Document {
     pub(crate) blank: std::collections::HashMap<NodeId, bool>,
     /// The custom elements there are.
     #[serde(default)]
-    defined: std::collections::HashSet<Atom>,
+    pub(crate) defined: std::collections::HashSet<Atom>,
 }
 
 impl Default for Document {

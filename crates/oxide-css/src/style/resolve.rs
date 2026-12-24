@@ -3,16 +3,14 @@
 
 use super::*;
 
-/// The sheets of each shadow tree, by its root.
-type ShadowSheets = Vec<(NodeId, Vec<Arc<Stylesheet>>)>;
-
 /// A document's rules, indexed once and used for many elements.
 pub struct Resolver {
     /// Borrows from the two fields below, which are never changed or handed out.
-    scopes: Scopes<'static>,
-    sheets: Arc<Vec<Stylesheet>>,
-    _shadow: Arc<ShadowSheets>,
-    media: crate::media::MediaContext,
+    pub(super) scopes: Scopes<'static>,
+    pub(super) sheets: Arc<Vec<Stylesheet>>,
+    pub(super) shadow: Arc<ShadowSheets>,
+    pub(super) media: crate::media::MediaContext,
+    pub(super) has_doctype: bool,
 }
 
 /// Computed styles of the elements asked about, and of their ancestors. Good until the
@@ -23,7 +21,10 @@ pub struct Resolved(HashMap<NodeId, Arc<ComputedStyle>>);
 impl Resolver {
     /// `sheets` are the document's own, in cascade order; shadow trees bring theirs.
     pub fn new(doc: &Document, sheets: Vec<Stylesheet>, media: crate::media::MediaContext) -> Self {
-        let (sheets, shadow) = (Arc::new(sheets), Arc::new(shadow_sheets(doc)));
+        Self::over(doc, Arc::new(sheets), Arc::new(shadow_sheets(doc)), media)
+    }
+
+    pub(super) fn over(doc: &Document, sheets: Arc<Vec<Stylesheet>>, shadow: Arc<ShadowSheets>, media: crate::media::MediaContext) -> Self {
         // SAFETY: the references point into the heap allocations of the two `Arc`s, which
         // this struct keeps, unchanged, for as long as `scopes` lives; moving the struct
         // doesn't move them. `scopes` is private, and no method returns anything that
@@ -31,7 +32,7 @@ impl Resolver {
         let (s, h): (&'static Vec<Stylesheet>, &'static ShadowSheets) = unsafe { (&*Arc::as_ptr(&sheets), &*Arc::as_ptr(&shadow)) };
         let refs: Vec<&'static Stylesheet> = s.iter().collect();
         let scopes = Scopes::new(doc, &refs, &StyleContext { media, ..Default::default() }, h);
-        Resolver { scopes, sheets, _shadow: shadow, media }
+        Resolver { scopes, sheets, shadow, media, has_doctype: doc.has_doctype }
     }
 
     /// The document's own sheets, in cascade order.
@@ -45,7 +46,10 @@ impl Resolver {
 
     /// The styles of the whole document, as [`compute_styles`](super::compute_styles) has them.
     pub fn styles(&self, doc: &Document, state: ElementState) -> Styles {
-        cascade(doc, &self.scopes, &self.ctx(state))
+        let ctx = self.ctx(state);
+        let mut styles = restyle::style_all(doc, self, &ctx);
+        style_top_layer(doc, &self.sheets.iter().collect::<Vec<_>>(), &ctx, &self.shadow, &mut styles);
+        styles
     }
 
     /// The computed style of `id` (`None`: not an element of the page).
@@ -67,12 +71,12 @@ impl Resolver {
         for n in chain.into_iter().rev() {
             let e = doc.element(n)?;
             let mut rules = SmallVec::new();
-            self.scopes.candidates(doc, &ctx.state, n, 0, &mut rules);
+            self.scopes.candidates(doc, &ctx.state, (n, &Ancestors::UNKNOWN), 0, &mut rules);
             let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
             let m = Matched { rules: rules.to_vec(), inline, hints: presentational_hints(doc, n) };
             let parent = style_parent(doc, n).and_then(|p| done.0.get(&p).cloned()).unwrap_or_else(|| initial.clone());
             let is_root = doc.node(n).parent == Some(Document::ROOT);
-            let style = cascade_one(&m, &parent, is_root, self.root_font_size(doc, done), &ctx, &mut MAX_CUSTOM.clone());
+            let style = cascade_one(&m, &parent, is_root, self.root_font_size(doc, done), &ctx, &AtomicUsize::new(MAX_CUSTOM));
             done.0.insert(n, Arc::new(style));
         }
         done.0.get(&id).cloned()
@@ -83,9 +87,9 @@ impl Resolver {
         let parent = self.style(doc, state, done, id)?;
         let ctx = self.ctx(state);
         let mut rules = SmallVec::new();
-        self.scopes.candidates(doc, &ctx.state, id, if before { 1 } else { 2 }, &mut rules);
+        self.scopes.candidates(doc, &ctx.state, (id, &Ancestors::UNKNOWN), if before { 1 } else { 2 }, &mut rules);
         let m = Matched { rules: rules.to_vec(), inline: Vec::new(), hints: Vec::new() };
-        Some(Arc::new(cascade_one(&m, &parent, false, self.root_font_size(doc, done), &ctx, &mut MAX_CUSTOM.clone())))
+        Some(Arc::new(cascade_one(&m, &parent, false, self.root_font_size(doc, done), &ctx, &AtomicUsize::new(MAX_CUSTOM))))
     }
 
     fn root_font_size(&self, doc: &Document, done: &Resolved) -> f32 {
