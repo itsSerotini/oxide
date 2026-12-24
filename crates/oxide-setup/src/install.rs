@@ -223,7 +223,7 @@ pub fn install<F: Read + Seek>(place: &Place, package: &mut Package<F>) -> Resul
     if result.is_err() && new {
         let _ = remove_files(place);
         let _ = fs::remove_file(place.dir.join(SETUP));
-        let _ = fs::remove_dir(&place.dir);
+        remove_empty(&place.dir);
         let _ = unregister(place);
     }
     result
@@ -350,6 +350,14 @@ fn own_folder(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
+/// Removes a folder that is empty. For a link to one, only the link goes; for one to a folder
+/// that still has something in it, nothing does (Windows would take the link away).
+fn remove_empty(dir: &Path) {
+    if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none()) {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
 /// The plain files in a folder of Oxide's own.
 fn files_in(dir: &Path) -> Vec<PathBuf> {
     if !own_folder(dir) {
@@ -363,7 +371,8 @@ fn name_of(p: &Path) -> &str {
     p.file_name().and_then(|n| n.to_str()).unwrap_or_default()
 }
 
-/// Every file of Oxide's but the setup program, which may be the one that runs.
+/// Every file of Oxide's but the setup program, which may be the one that runs. If Oxide's
+/// folder is a link, the user moved it elsewhere: it is Oxide's there as well.
 fn remove_files(place: &Place) -> Result<()> {
     // The browser first: if it was started just now, nothing else is gone.
     for name in FILES {
@@ -381,7 +390,7 @@ fn remove_files(place: &Place) -> Result<()> {
         gone(fs::remove_file(f))?;
     }
     if own_folder(&updates) {
-        let _ = fs::remove_dir(&updates);
+        remove_empty(&updates);
     }
     Ok(())
 }
@@ -394,7 +403,7 @@ pub fn remove(place: &Place) -> Result<bool> {
     unregister(place)?;
     let setup = place.dir.join(SETUP);
     let _ = fs::remove_file(&setup);
-    let _ = fs::remove_dir(&place.dir);
+    remove_empty(&place.dir);
     Ok(fs::read_dir(&place.dir).map_or(true, |mut d| d.all(|f| f.is_ok_and(|f| f.path() == setup))))
 }
 
@@ -409,8 +418,10 @@ pub fn vanish(place: &Place) -> Result<()> {
     let away = std::env::temp_dir().join(format!("oxide-removed-{}.exe", std::process::id()));
     let moved = fs::rename(&setup, &away).is_ok();
     if moved {
-        let _ = fs::remove_dir(&place.dir);
+        remove_empty(&place.dir);
     }
+    // `rmdir` takes a link away whatever it leads to.
+    let dir = if own_folder(&place.dir) { place.dir.as_path() } else { Path::new("") };
     let system = PathBuf::from(std::env::var_os("SystemRoot").context("no SystemRoot")?).join("System32");
     // The paths go in the environment, and are put in (`!`) after `cmd` has read the line:
     // nothing in them means anything to it.
@@ -418,7 +429,7 @@ pub fn vanish(place: &Place) -> Result<()> {
     Command::new(system.join("cmd.exe"))
         .raw_arg(script)
         .env("OXIDE_GONE", if moved { &away } else { &setup })
-        .env("OXIDE_DIR", &place.dir)
+        .env("OXIDE_DIR", dir)
         .env("OXIDE_PING", system.join("ping.exe"))
         .current_dir(&system)
         .creation_flags(CREATE_NO_WINDOW)
@@ -447,6 +458,10 @@ const LISTS: [&str; 2] = ["easylist.", "easyprivacy."];
 
 /// Deletes the user's profile: history, bookmarks, cookies and all. True if nothing is
 /// left; files that aren't Oxide's stay.
+///
+/// A profile that is a link was moved elsewhere by the user, and it is that one Oxide wrote
+/// in: Oxide's files there go too, and the folder they were in stays. Links inside a profile
+/// aren't Oxide's doing, and are left alone.
 pub fn remove_profile(place: &Place) -> Result<bool> {
     let p = &place.profile;
     let del = |f: &Path| gone(fs::remove_file(f)).with_context(|| format!("{} can't be deleted", f.display()));
@@ -464,15 +479,16 @@ pub fn remove_profile(place: &Place) -> Result<bool> {
             del(&f)?;
         }
     }
-    for dir in [&filters, &cache, p] {
+    for dir in [&filters, &cache] {
         if own_folder(dir) {
-            let _ = fs::remove_dir(dir);
+            remove_empty(dir);
         }
     }
+    remove_empty(p);
     if place.root.is_none()
         && let Some(up) = p.parent()
     {
-        let _ = fs::remove_dir(up);
+        remove_empty(up);
     }
     Ok(!p.exists())
 }
@@ -578,6 +594,28 @@ mod tests {
             assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "setup");
             fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    /// The user moved the profile, and left a link where it was.
+    #[test]
+    fn a_profile_that_was_moved_goes_too() {
+        let d = dir("moved");
+        let place = Place::within(&d).unwrap();
+        let there = d.join("there");
+        fs::create_dir_all(there.join("Filters")).unwrap();
+        fs::write(there.join("Filters").join("easylist.txt"), "x").unwrap();
+        fs::write(there.join("cookies.db"), "x").unwrap();
+        fs::write(there.join("mine.txt"), "x").unwrap();
+        let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&place.profile).arg(&there).output().unwrap();
+        assert!(made.status.success());
+        assert!(!remove_profile(&place).unwrap(), "something is left");
+        let left = || fs::read_dir(&there).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>();
+        assert_eq!(left(), ["mine.txt"]);
+        assert!(place.profile.exists(), "and can be found");
+        fs::remove_file(there.join("mine.txt")).unwrap();
+        assert!(remove_profile(&place).unwrap());
+        assert!(!place.profile.exists() && there.exists() && left().is_empty());
+        fs::remove_dir_all(d).unwrap();
     }
 
     /// A link in the profile leads to files of the user's.

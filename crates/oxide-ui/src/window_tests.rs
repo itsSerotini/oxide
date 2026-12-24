@@ -220,6 +220,7 @@ fn the_downloads_list_shows_new_ones() {
         program: true,
         speed: 3.0,
         finished: None,
+        asked: None,
     };
     let all = vec![
         item(5, State::Asking),

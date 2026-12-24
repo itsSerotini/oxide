@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **597 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **605 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 14; 597 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
+| Tests per crate (after Phase 14; 605 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
 | `cargo run --release -p oxide-wpt` | web platform tests: 23,488 of the 32,684 subtests in the pages it compares pass (§6k); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
@@ -1324,7 +1324,7 @@ A page is hostile, and may take over its own process: V8 compiles code at run ti
 | `Update` | the tree is a tree and at most 512 deep; focus, hover, fullscreen, modals and form values name nodes there are; the caret is within the text; the URL has the page's origin, or the old one stays |
 | `Navigate` | parsed; `http(s)`, `data`, `about` only; 256 KiB; the loader decides the new origin |
 | `OpenTab`, `Fullscreen` | `http(s)`; an element there is; **a click or key within 5 s in that page or a frame of it** (it was: in any tab), which is used up by it; Escape doesn't count |
-| `Download` | `http(s)`, 256 KiB, a name of at most 1,024 bytes that is made safe later (§6m); not from a sandboxed frame without `allow-downloads`; another origin's address is an ordinary `Navigate`. **A click or key within 5 s, used up by it**, or the user is asked |
+| `Download` | `http(s)`, 256 KiB, a name of at most 1,024 bytes that is made safe later (§6m); not from a sandboxed frame without `allow-downloads`; another origin's address is an ordinary `Navigate`. **A click or key within 5 s that counts for that page (§6m), used up by it**, or the user is asked |
 | `SaveData` | the same click and sandbox; name 1,024 and type 256 bytes; counts against the renderer's room |
 | `Menu` | only within 2 s of a right click in that page; a link and an image, `http(s)` |
 | `History` | the page's own origin; the parsed URL is passed on, not the text; 200 changes in 10 s |
@@ -1408,9 +1408,9 @@ From the inside out: a frame's `load`, the `<iframe>` element's, then the page's
 
 - **What becomes a file:** an answer with `Content-Disposition: attachment` or a type Oxide doesn't show (`PageError::File` hands its open connection over), `<a download>`, `blob:` and `data:` files that a script saves, and "Save" in the page's new context menu (`page_menu.rs`). The tab stays on the page it had.
 - **On disk:** the body goes to a temporary name in the Downloads folder, gets the mark of the web, and only then its own name, never over another file (`a (2).txt`). `names::safe` drops paths, device names, characters that reorder or hide, and types that Explorer acts on by itself (`.lnk`, `.url`, `.scf`, …). It cuts long names and looks again: cutting can uncover a new ending.
-- **Who may:** one click or key is good for one file, wherever it leads; others wait for the user's answer. A click belongs to one load by its number (`Clicks`). A page that goes back in the history doesn't become the user. A frame without `allow-downloads` can't, nor can a tab it opens. Opening a file is the user's own act, and programs ask first.
-- **Compressed files** are decoded in steps of 4 KiB that may give 64 MiB each, with two codings at most.
-- The list is in the profile (`downloads`, schema 2). Ctrl+J opens the panel; closing the window with files on their way asks.
+- **Who may** (`oxide-ui/src/clicks.rs`): one click or key is good for one file; others wait for the user's answer. It counts for the page it was in, for the pages around that one, and for frames in it of the same origin: not for a frame of another site, nor for the page that comes next. A load has the click that was there when it began, so a server gains nothing by holding its answer back; what a page puts in a frame has that page's click. Only the left button and keys that do something count (the middle button still opens tabs). A page that goes back in the history doesn't become the user. A frame without `allow-downloads` can't, nor can a tab it opens. Opening a file is the user's own act, and programs ask first.
+- **Compressed files** are decoded in steps of 4 KiB that may give 64 MiB each, with two codings at most, and end when all of it is more than 1 GiB and 200 times what came.
+- The list is in the profile (`downloads`, schema 2; schema 4 keeps who asked, so that Retry after a restart sends the same cookies. Without that, it sends none). Ctrl+J opens the panel; closing the window with files on their way asks.
 
 ### Ad blocker (`oxide-net/src/filter.rs`, `oxide-core/src/hiding.rs`, `oxide-ui/src/shield.rs`)
 
@@ -1428,7 +1428,7 @@ From the inside out: a frame's `load`, the `<iframe>` element's, then the page's
 
 - **One file:** `oxide-pack build` puts `oxide.exe`, the setup program and the licences behind a small program. It installs for one user in `%LOCALAPPDATA%\Programs\Oxide`, without an administrator; pages' AppContainers work from there.
 - **Replacing files:** the new ones are written and checked beside the old ones, then take their names one by one in single steps, and all go back if one fails. An attempt that was cut short is no obstacle for the next. One setup program runs at a time.
-- **Removing** takes the program, the Start menu entry and the registry entry. It asks about the profile, and deletes only files it knows.
+- **Removing** takes the program, the Start menu entry and the registry entry. It asks about the profile, and deletes only files it knows. A program or profile folder that is a link was moved by the user: Oxide's files behind it go, the folder there stays, and so does the link while something is left in it. Links *inside* the profile are left alone.
 - **Updates** (`oxide-core/src/updates.rs`): a note signed with Ed25519 names the version, the size and the SHA-256 of the package. The browser checks both, holds the file open so that nobody changes it, and starts it when the user presses Restart. Older versions are refused. The public key and the address are compiled in; **neither is set yet**, so today's builds don't look for updates.
 
 ```
@@ -1443,15 +1443,17 @@ With a certificate, sign `oxide.exe` and `oxide-setup.exe` first, pack them, the
 
 ### Checked
 
-- 597 tests, clippy, Rust 1.91, and the web platform tests: 23,488 pass, and nothing that passed stopped.
+- 605 tests, clippy, Rust 1.91, and the web platform tests: 23,488 pass, and nothing that passed stopped.
 - 12 real pages with this build and `main`'s, two loads each: the same content, and style times within what runs vary. CNN stops answering now and then in both.
 - **Installer**, in a throwaway folder with `&`, `%` and a space in its name: install; update from the window with a signed 0.1.1, which reopened sandboxed; refusal while Oxide is open, of an older version, of three damaged packages and of a folder with other files; install over what a cut-short attempt leaves; removal with and without the profile.
 - **Downloads** in the off-screen window, from a local server: an attachment, a zip, a program (asks before it opens), five files by script for one click (one was saved, the others ask), closing with a file on its way.
 - **WebM:** clips with VP8, VP9 and AV1, Vorbis and Opus, played to the end and sought; also through MSE; a 90-minute one from Wikimedia started and sought.
+- **`hostile_pages.rs`:** `floods` runs alone now, as its pages take gigabytes (a CI run on GitHub found no end to one within 90 s; that memory was the reason is likely, not proven). Six runs pass here; GitHub hasn't run it.
 - **Two reviews of the whole diff and one of the fixes** found some thirty faults, mended or listed as open. **Not tried:** see 16-B in NEXT_STEPS. Nobody listened.
 
 ### Lessons
 
+- **Ask whose click it is.** The first rule let a click count for every frame below the page, so also for an advertisement of another site.
 - **Bind permission to one thing.** "The user clicked lately" was good for two files, for another load of the tab and for a stale answer, until each click got the number of its load.
 - **Look at the end result, not the steps.** A name was made safe and then cut, and the cut made it unsafe.
 - **Ask what a power cut leaves.** The first installer refused its own leftovers.

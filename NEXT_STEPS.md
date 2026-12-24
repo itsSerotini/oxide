@@ -547,7 +547,9 @@ How it is built, and what was checked, is in HANDOFF §6m.
 | 16-D | Ad blocker | Nothing is hidden inside shadow trees. Scriptlets, replacement resources, `removeparam`, CSP, procedural and `:style()` rules are ignored. Some sites keep blank room for ads. On a very slow start, the first page may show ads until it is reloaded |
 | 16-E | Several windows | Each is a process of its own and saves the open tabs over the others', so an update that restarts Oxide brings back one window's tabs. Older than this phase |
 | 16-F | WebM | Opus' first and last few milliseconds that should be cut are played |
-| 16-G | Installer | Oxide can't be chosen as the default browser, updates are always whole packages, there is no switch for looking for them, and 12 libraries name their licence without its text |
+| 16-G | Links to a named frame | `<a target=name>` opens in the page itself instead of the frame. Older than this phase |
+| 16-H | The update between check and start | The checked file is held open until the setup program runs, but that program opens itself again by its path to read what it carries. Another program of the same user could swap it in between; such a program could change Oxide's folder anyway |
+| 16-I | Installer | Oxide can't be chosen as the default browser, updates are always whole packages, there is no switch for looking for them, an empty link stays if the user had moved Oxide's folder to another drive, and 12 libraries name their licence without its text |
 
 ### Phase 17 — Smoothness
 

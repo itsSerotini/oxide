@@ -82,14 +82,11 @@ struct WindowState {
     /// The page the user last asked to copy or cut in, and when: a page's clipboard
     /// write is only honoured right after one.
     copy_request: Option<(TabId, Instant)>,
-    /// When the user last pressed a mouse button or key in a page: pages may only go
-    /// fullscreen right after.
-    page_input_at: Option<(TabId, Instant)>,
     /// When and where the user last pressed the secondary button in a page: it may have a
     /// menu right after.
     page_menu_at: Option<(TabId, Instant, Point)>,
-    /// Which of the user's clicks led to a file already.
-    clicks: crate::downloads::Clicks,
+    /// What the user did in pages lately, and what it is good for.
+    clicks: crate::clicks::Clicks,
     /// What was last known of a new version.
     version: Option<oxide_core::updates::State>,
     /// The change of the downloads list that was saved last.
@@ -212,7 +209,6 @@ impl App {
             page_hover: None,
             page_focus: None,
             copy_request: None,
-            page_input_at: None,
             version: None,
             page_menu_at: None,
             clicks: Default::default(),
@@ -260,70 +256,14 @@ impl ApplicationHandler<Wake> for App {
         w.version = version;
         for ev in w.loader.drain() {
             use oxide_core::loader::LoadEvent;
-            use oxide_core::page::PageError;
-            // A load that turned out to be a file: it is saved, and the tab or frame goes on
-            // with what it had.
-            if let LoadEvent::Done { tab, nav, result } = &ev {
-                let led = if oxide_core::frames::is_frame(*tab) { (None, false) } else { w.clicks.arrived(*nav) };
-                if let Err(PageError::File(file)) = result {
-                    w.save_file(*tab, *nav, file, led);
-                } else if !led.1 && w.shell.browser.tab_any(*tab).is_some_and(|t| t.nav == *nav && t.place(t.cursor).asked_by.is_none()) {
-                    w.clicks.forgive(*tab);
-                }
-            }
-            // What a page starts is noted with the click it is for, once it has a number.
-            let leads = match &ev {
-                LoadEvent::Navigate { tab, nav, .. } => Some((*tab, *nav, w.click_in(*tab), false)),
-                LoadEvent::History { tab, nav, change } if change.is_go() => Some((*tab, *nav, w.click_in(*tab), true)),
-                _ => None,
-            };
-            // Frames update their own tree; messages between windows are delivered there.
-            let browser = &w.shell.browser;
-            let page_of = |t: oxide_core::TabId| match browser.tab(t).map(|t| (t.nav, &t.load)) {
-                Some((nav, oxide_core::LoadState::Loaded(p))) => Some((nav, p.clone())),
-                _ => None,
-            };
             let is_frame_event = matches!(&ev, LoadEvent::Done { tab, .. } | LoadEvent::Updated { tab, .. } | LoadEvent::ImagesUpdated { tab, .. } if oxide_core::frames::is_frame(*tab));
-            let Some(ev) = w.shell.frames.dispatch(ev, &mut w.loader, &page_of) else {
+            let Some(ev) = w.clicks.arrive(ev, &mut w.shell, &mut w.loader) else {
                 changed |= is_frame_event;
                 continue;
             };
             // New tabs only as the user acts: no page opens them by itself.
             if let LoadEvent::OpenTab { tab, nav, url, no_downloads } = &ev {
-                let gesture = {
-                    let frames = &w.shell.frames;
-                    w.page_input_at.take_if(|(t, at)| at.elapsed() < Duration::from_secs(5) && frames.within(*t, *tab))
-                };
-                if let Some((_, at)) = gesture
-                    && let Some((_, page)) = w.shell.page_of(*tab).filter(|(n, _)| n == nav)
-                {
-                    let new = w.shell.browser.open_tab_for(url, Some(page.site()));
-                    // The same click: it is good for one file, here or there.
-                    if let Some(nav) = w.nav_of(new) {
-                        w.clicks.led(nav, Some(at), false);
-                    }
-                    if *no_downloads || w.may_not_save(*tab) {
-                        w.clicks.forbid(new);
-                    }
-                    changed = true;
-                }
-                continue;
-            }
-            if let LoadEvent::Download { tab, nav, url, name } = ev {
-                if let Some((_, page)) = w.shell.page_of(tab).filter(|(n, _)| *n == nav && !w.may_not_save(tab)) {
-                    let click = w.click_in(tab);
-                    let clicked = w.clicks.allows(click);
-                    let hint = oxide_core::downloads::Hint { name, origin: page.principal.url().clone() };
-                    w.loader.downloads().get(url, Some(hint), &page.asker, oxide_core::frames::is_frame(tab), clicked);
-                }
-                continue;
-            }
-            if let LoadEvent::SaveData { tab, nav, name, mime, data } = ev {
-                if let Some((_, page)) = w.shell.page_of(tab).filter(|(n, _)| *n == nav && !w.may_not_save(tab)) {
-                    let click = w.click_in(tab);
-                    let clicked = w.clicks.allows(click);
-                    w.loader.downloads().save(data, &name, &mime, &page.site(), &page.url, clicked);
-                }
+                changed |= w.clicks.open_tab(&mut w.shell, (*tab, *nav), url, *no_downloads);
                 continue;
             }
             // A menu, right after the user asked for one there.
@@ -339,7 +279,7 @@ impl ApplicationHandler<Wake> for App {
                 continue;
             }
             if let LoadEvent::OpenSelect { tab, nav, node } = ev {
-                let gesture = w.page_input_at.is_some_and(|(t, at)| t == tab && at.elapsed() < Duration::from_secs(5));
+                let gesture = w.clicks.in_page(&w.shell, tab);
                 changed |= gesture && w.shell.open_select_for_page(tab, nav, node);
                 continue;
             }
@@ -348,14 +288,12 @@ impl ApplicationHandler<Wake> for App {
             if let LoadEvent::Fullscreen { tab, nav, on } = ev {
                 let current = w.shell.browser.active_tab().is_some_and(|t| t.id == tab && t.nav == nav);
                 // One each time: a page the user made leave fullscreen doesn't go back by itself.
-                let frames = &w.shell.frames;
-                let acted = |(t, at): &mut (TabId, Instant)| at.elapsed() < Duration::from_secs(5) && frames.within(*t, tab);
                 let allowed = on
                     && current
                     && match w.page_fullscreen == Some(tab) {
                         // For another of its elements, unless the user has just left.
                         true => w.shell.zen,
-                        false => w.page_input_at.take_if(acted).is_some(),
+                        false => w.clicks.spend(&w.shell, tab),
                     };
                 if allowed {
                     w.page_fullscreen = Some(tab);
@@ -408,29 +346,7 @@ impl ApplicationHandler<Wake> for App {
                 }
                 continue;
             }
-            // A tab's page arrived or changed: its iframes follow.
-            let synced = match &ev {
-                LoadEvent::Done { tab, .. } | LoadEvent::Updated { tab, .. } => Some(*tab),
-                _ => None,
-            };
-            let file = if let LoadEvent::Done { tab, result: Err(PageError::File(_)), .. } = &ev { Some(*tab) } else { None };
-            changed |= w.shell.browser.apply_load_event(ev);
-            if let Some((tab, before, click, back)) = leads
-                && let Some(nav) = w.nav_of(tab).filter(|n| *n != before)
-            {
-                w.clicks.led(nav, click, back);
-            }
-            if let Some(t) = file.and_then(|t| w.shell.browser.tab_any(t)) {
-                let (tab, y) = (t.id, t.place(t.cursor).scroll);
-                w.shell.come_back_to(tab, y);
-            }
-            if let Some(tab) = synced
-                && let Some(t) = w.shell.browser.tab(tab)
-                && let oxide_core::LoadState::Loaded(page) = &t.load
-            {
-                let (nav, page) = (t.nav, page.clone());
-                w.shell.frames.sync(tab, nav, &page, &mut w.loader);
-            }
+            changed |= w.clicks.apply(ev, &mut w.shell, &mut w.loader);
         }
         if changed {
             w.shell.palette.invalidate();
@@ -537,6 +453,25 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
+/// Whether a key types something.
+fn types(event: &KeyEvent) -> bool {
+    event.text.as_ref().is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control))
+}
+
+/// Whether a key does something in a page. Escape is for leaving things, keys like Shift do
+/// nothing alone, and those for the sound or the screen aren't meant for it.
+fn acts(event: &KeyEvent) -> bool {
+    use NamedKey::*;
+    match event.logical_key {
+        Key::Character(_) => true,
+        Key::Named(k) => matches!(
+            k,
+            Enter | Space | Tab | Backspace | Delete | ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Home | End | PageUp | PageDown
+        ),
+        _ => types(event),
+    }
+}
+
 impl WindowState {
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         // The user left zen mode (Esc, F11): the page's fullscreen element is done.
@@ -545,7 +480,7 @@ impl WindowState {
         {
             self.loader.send(tab, oxide_core::script::HostMsg::FullscreenExited);
             // What the user did before that was for what they left.
-            self.page_input_at = None;
+            self.clicks.forget();
         }
         let now = Instant::now();
         let busy = self.shell.browser.tick(now);
@@ -689,54 +624,6 @@ impl WindowState {
         event_loop.exit();
     }
 
-    /// The number of a tab's newest load.
-    fn nav_of(&self, tab: TabId) -> Option<u64> {
-        self.shell.browser.tab_any(tab).map(|t| t.nav)
-    }
-
-    /// Whether a page is in a tab that was opened by a frame which may not save files.
-    fn may_not_save(&self, tab: TabId) -> bool {
-        self.clicks.is_forbidden(self.shell.frames.root_of(tab))
-    }
-
-    /// When the user last did something in a page, or in one of the pages around it.
-    fn click_in(&self, tab: TabId) -> Option<Instant> {
-        self.page_input_at
-            .filter(|(t, at)| {
-                at.elapsed() < crate::downloads::Clicks::FRESH && (self.shell.frames.within(tab, *t) || self.shell.frames.within(*t, tab))
-            })
-            .map(|(_, at)| at)
-    }
-
-    /// Saves what a tab or frame loaded, a file. `led`: the click that led there.
-    fn save_file(&mut self, tab: TabId, nav: u64, file: &oxide_core::downloads::Handoff, (led, back): (Option<Instant>, bool)) {
-        let (by, click) = match self.shell.frames.get(tab) {
-            Some(f) if f.nav == nav && f.may_download() && !self.may_not_save(tab) => (Some(f.around.site.clone()), self.click_in(tab)),
-            Some(_) => {
-                // Its connection must not wait for the frame to go.
-                file.refuse();
-                return;
-            }
-            None => match self.shell.browser.tab_any(tab).filter(|t| t.nav == nav) {
-                Some(t) => {
-                    let by = t.place(t.cursor).asked_by;
-                    // The user may have chosen this place once, but it was a page that came back to it.
-                    let by = by.or_else(|| {
-                        back.then(|| oxide_net::Url::parse(t.url()).map_or(String::new(), |u| oxide_net::cookies::site_of(&u)))
-                    });
-                    if by.is_some() && self.may_not_save(tab) {
-                        file.refuse();
-                        return;
-                    }
-                    (by, led)
-                }
-                None => return,
-            },
-        };
-        let clicked = by.is_none() || self.clicks.allows(click);
-        self.loader.downloads().offer(file, by.as_deref(), clicked);
-    }
-
     fn download_action(&mut self, a: crate::downloads::DownloadAction, event_loop: &ActiveEventLoop) {
         use crate::downloads::DownloadAction as D;
         let list = self.loader.downloads().clone();
@@ -828,9 +715,7 @@ impl WindowState {
         match act {
             M::OpenInTab(url) => {
                 let new = self.shell.browser.open_tab_for(url.as_str(), Some(page.site()));
-                if let Some(nav) = self.nav_of(new) {
-                    self.clicks.led(nav, Some(Instant::now()), false);
-                }
+                self.clicks.led(&self.shell, new, Some(Instant::now()), false);
             }
             M::Save(url) => {
                 self.loader.downloads().get(url, None, &page.asker, oxide_core::frames::is_frame(tab), true);
@@ -943,7 +828,7 @@ impl WindowState {
                     if button == 0 {
                         pressed_page = Some(tab);
                     }
-                    self.page_input_at = Some((tab, Instant::now()));
+                    self.clicks.button(&self.shell, tab, button);
                     if button == 2 {
                         self.page_menu_at = self.input.mouse.map(|m| (tab, Instant::now(), m));
                     }
@@ -979,10 +864,11 @@ impl WindowState {
         if self.shell.palette.open || self.ui_state.focus.is_some() {
             return false;
         }
-        // Escape is for leaving things: it lets a page open nothing.
-        // Nor does a key that is held say it again and again.
-        if down && !event.repeat && !matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
-            self.page_input_at = Some((tab, Instant::now()));
+        // A key that is held doesn't say it again and again.
+        if down && !event.repeat && acts(event) {
+            // Shortcuts are for the browser or for what is typed, not for files.
+            let shortcut = (self.modifiers.control_key() || self.modifiers.alt_key() || self.modifiers.super_key()) && !types(event);
+            self.clicks.key(&self.shell, tab, !shortcut);
         }
         let key = oxide_core::script::KeyInput {
             key: match (&event.logical_key, event.text.as_deref()) {
@@ -1114,6 +1000,7 @@ impl WindowState {
             Action::Navigate { tab, url, new_tab: false } if oxide_core::frames::is_frame(tab) => {
                 if let Ok(u) = oxide_net::Url::parse(&url) {
                     self.shell.frames.navigate(tab, u, &mut self.loader);
+                    self.clicks.followed(&self.shell, tab, tab);
                 }
                 return;
             }
@@ -1124,11 +1011,9 @@ impl WindowState {
         if let Some(wa) = self.shell.apply(action, Instant::now()) {
             self.window_action(wa, event_loop);
         }
-        if let Some((tab, new_tab)) = followed {
-            let tab = if new_tab { self.shell.browser.workspace().active.unwrap_or(tab) } else { tab };
-            if let Some(nav) = self.nav_of(tab) {
-                self.clicks.led(nav, Some(Instant::now()), false);
-            }
+        if let Some((from, new_tab)) = followed {
+            let to = if new_tab { self.shell.browser.workspace().active.unwrap_or(from) } else { from };
+            self.clicks.followed(&self.shell, from, to);
         }
     }
 

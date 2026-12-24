@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use oxide_net::schema::{self, Migration, SchemaError};
 use rusqlite::{Connection, params};
 
-use crate::downloads::{DownloadId, Item, State};
+use crate::downloads::{Asked, DownloadId, Item, State};
 use crate::session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
 use crate::{Browser, HistoryEntry};
 
@@ -51,6 +51,12 @@ const MIGRATIONS: &[Migration] = &[
     ),
     // v3: what the user has set.
     Migration::Sql("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"),
+    // v4: who asked for a download. `who`: NULL if it isn't known, `user`, or `site` and which.
+    Migration::Sql(
+        "ALTER TABLE downloads ADD COLUMN who TEXT;
+         ALTER TABLE downloads ADD COLUMN site TEXT;
+         ALTER TABLE downloads ADD COLUMN top TEXT;",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -187,10 +193,25 @@ impl Profile {
             let finished = i.finished.map(|t| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64));
             // A path that isn't Unicode can't be kept as text: the entry stays, without its file.
             let path = i.path.as_ref().and_then(|p| p.to_str());
+            let who = i.asked.as_ref().map(|a| if a.by.is_some() { "site" } else { "user" });
+            let (site, top) = i.asked.as_ref().map_or((None, None), |a| (a.by.as_deref(), a.top.as_deref()));
             tx.execute(
-                "INSERT INTO downloads (pos, name, origin, url, path, received, total, state, finished)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![pos as i64, i.name, i.from, i.url, path, i.received as i64, i.total.map(|t| t as i64), state, finished],
+                "INSERT INTO downloads (pos, name, origin, url, path, received, total, state, finished, who, site, top)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    pos as i64,
+                    i.name,
+                    i.from,
+                    i.url,
+                    path,
+                    i.received as i64,
+                    i.total.map(|t| t as i64),
+                    state,
+                    finished,
+                    who,
+                    site,
+                    top
+                ],
             )?;
         }
         tx.commit()?;
@@ -199,7 +220,9 @@ impl Profile {
 
     /// The list of downloads, newest first.
     pub fn downloads(&self) -> Result<Vec<Item>, ProfileError> {
-        let mut stmt = self.conn.prepare("SELECT name, origin, url, path, received, total, state, finished FROM downloads ORDER BY pos")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, origin, url, path, received, total, state, finished, who, site, top FROM downloads ORDER BY pos")?;
         let rows = stmt.query_map([], |r| {
             let name: String = r.get(0)?;
             Ok(Item {
@@ -219,6 +242,11 @@ impl Profile {
                 },
                 speed: 0.0,
                 finished: r.get::<_, Option<i64>>(7)?.map(|t| SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(t.max(0) as u64)),
+                asked: match (r.get::<_, Option<String>>(8)?.as_deref(), r.get::<_, Option<String>>(9)?) {
+                    (Some("user"), _) => Some(Asked { by: None, top: r.get(10)? }),
+                    (Some("site"), Some(site)) => Some(Asked { by: Some(site), top: r.get(10)? }),
+                    _ => None,
+                },
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

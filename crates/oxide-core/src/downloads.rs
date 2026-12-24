@@ -68,6 +68,17 @@ pub struct Item {
     /// Bytes per second lately.
     pub speed: f64,
     pub finished: Option<SystemTime>,
+    /// Who asked for it, to ask the same way again. `None`: it isn't known.
+    pub asked: Option<Asked>,
+}
+
+/// Whose request a download was: it decides which cookies go with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    /// The site that did; `None` if it was the user.
+    pub by: Option<String>,
+    /// The origin of the page around it, for one from a frame.
+    pub top: Option<String>,
 }
 
 impl Item {
@@ -285,8 +296,12 @@ impl Downloads {
             let from = url.host_str().map_or_else(|| by.clone(), str::to_string);
             // Of what can't be had again, the address is of no use.
             let url = if again.is_some() { shown(url) } else { String::new() };
+            let asked = again
+                .as_ref()
+                .map(|r| Asked { by: r.asked_by.clone(), top: r.top_level.as_ref().map(|u| u.origin().ascii_serialization()) });
             let item = Item {
                 id,
+                asked,
                 program: names::is_program(&name),
                 name,
                 from,
@@ -448,7 +463,7 @@ impl Downloads {
             let again = Url::parse(&item.url)
                 .ok()
                 .filter(|u| matches!(u.scheme(), "http" | "https"))
-                .map(|u| Box::new(Request { destination: Destination::Download, ..Request::document(u) }));
+                .map(|u| Box::new(ask_again(u, item.asked.as_ref())));
             l.entries.push(Entry { item, what: None, again, hint: None, by: String::new(), cancel: Arc::default() });
         }
     }
@@ -578,6 +593,18 @@ impl Downloads {
         }
         Ok((part, name))
     }
+}
+
+/// The request for an address that was asked for in an earlier run.
+fn ask_again(url: Url, asked: Option<&Asked>) -> Request {
+    let mut req = Request { destination: Destination::Download, ..Request::document(url) };
+    match asked.map(|a| (&a.by, a.top.as_deref().map(Url::parse))) {
+        Some((by, None)) => req.asked_by = by.clone(),
+        Some((by, Some(Ok(top)))) => (req.asked_by, req.top_level) = (by.clone(), Some(top)),
+        // Not known: then it is nobody's, and goes without cookies.
+        _ => (req.asked_by, req.credentials) = (Some(String::new()), false),
+    }
+    req
 }
 
 impl List {

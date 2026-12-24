@@ -18,6 +18,11 @@ const STALL: Duration = Duration::from_secs(60);
 /// much: a few bytes can stand for gigabytes, which must not come at once.
 const STEP: usize = 4 << 10;
 const MAX_STEP: usize = 64 << 20;
+/// What all of a file may become: so much, and beyond that so many times what came. Files
+/// worth compressing shrink to a tenth or a fiftieth; one that stands for a thousand times
+/// itself is there to fill the disk.
+const FREE: u64 = 1 << 30;
+const MOST_TIMES: u64 = 200;
 /// A file compressed more often than this is saved as it comes.
 const MAX_CODINGS: usize = 2;
 
@@ -55,6 +60,8 @@ pub struct Download {
     /// Bytes the server says it sends, and those that came.
     announced: Option<u64>,
     got: u64,
+    /// Bytes that came of them.
+    made: u64,
 }
 
 enum Source {
@@ -136,6 +143,10 @@ impl Coding {
     }
 }
 
+fn is_bomb(got: u64, made: u64) -> bool {
+    made > FREE.saturating_add(got.saturating_mul(MOST_TIMES))
+}
+
 impl Download {
     pub(crate) fn live(mut head: Response, body: Incoming) -> Self {
         let get = |h: &header::HeaderName| head.headers.get(h).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
@@ -152,17 +163,34 @@ impl Download {
         if !codings.is_empty() {
             head.headers.remove(header::CONTENT_LENGTH);
         }
-        Self { head, source: Source::Net(Box::new(body)), waiting: Bytes::new(), codings, announced, got: 0 }
+        Self { head, source: Source::Net(Box::new(body)), waiting: Bytes::new(), codings, announced, got: 0, made: 0 }
     }
 
     pub(crate) fn whole(mut head: Response) -> Self {
         let body = std::mem::take(&mut head.body);
-        Self { head, announced: Some(body.len() as u64), source: Source::Whole(body), waiting: Bytes::new(), codings: Vec::new(), got: 0 }
+        Self {
+            head,
+            announced: Some(body.len() as u64),
+            source: Source::Whole(body),
+            waiting: Bytes::new(),
+            codings: Vec::new(),
+            got: 0,
+            made: 0,
+        }
     }
 
     /// The file's length, if it is known before all of it is there.
     pub fn total(&self) -> Option<u64> {
         self.announced.filter(|_| self.codings.is_empty())
+    }
+
+    /// Counts what came out of the decoders.
+    fn count(&mut self, made: usize) -> Result<(), NetError> {
+        self.made += made as u64;
+        if is_bomb(self.got, self.made) {
+            return Err(NetError::Http("the file is compressed beyond reason".into()));
+        }
+        Ok(())
     }
 
     /// The next bytes of the file; `None` at its end, which is an error if it came early.
@@ -175,6 +203,7 @@ impl Download {
                     data = c.push(&data).map_err(bad)?;
                 }
                 if !data.is_empty() {
+                    self.count(data.len())?;
                     return Ok(Some(data.into()));
                 }
                 continue;
@@ -206,6 +235,7 @@ impl Download {
                             out.extend(c.finish().map_err(bad)?);
                             rest = out;
                         }
+                        self.count(rest.len())?;
                         return Ok((!rest.is_empty()).then(|| rest.into()));
                     }
                 },
@@ -234,6 +264,9 @@ mod tests {
         let (mut a, mut b) = (Coding::of("gzip").unwrap(), Coding::of("gzip").unwrap());
         let r = twice.chunks(STEP).try_for_each(|c| b.push(&a.push(c)?).map(|out| assert!(out.len() <= MAX_STEP)));
         assert!(r.is_err());
+        // Compressed once, each step passes: 10 MB for 10 GB. All of it together doesn't.
+        assert!(is_bomb(10 << 20, 10 << 30));
+        assert!(!is_bomb(1 << 20, 1 << 30) && !is_bomb(100 << 20, 5 << 30) && !is_bomb(u64::MAX, u64::MAX));
     }
 
     #[test]

@@ -252,8 +252,10 @@ impl Shell {
         if let Some(f) = self.frames.get(id) {
             return f.page().map(|p| (f.nav, p.clone()));
         }
-        match &self.browser.tab(id)?.load {
-            oxide_core::LoadState::Loaded(p) => Some((self.browser.tab(id)?.nav, p.clone())),
+        // In any workspace: a page goes on while the user looks at another one.
+        let tab = self.browser.tab_any(id)?;
+        match &tab.load {
+            oxide_core::LoadState::Loaded(p) => Some((tab.nav, p.clone())),
             _ => None,
         }
     }

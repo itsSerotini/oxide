@@ -118,6 +118,8 @@ pub struct FrameTree {
     none: bool,
     next_id: u64,
     next_nav: u64,
+    /// Frames whose load a page around them began, and that page.
+    started: Vec<(TabId, TabId)>,
 }
 
 /// What an `<iframe>` element asks to show.
@@ -178,6 +180,12 @@ impl FrameTree {
         false
     }
 
+    /// The frames that [`Self::sync`] began to load since the last call, each with the page
+    /// that wanted it.
+    pub fn take_started(&mut self) -> Vec<(TabId, TabId)> {
+        std::mem::take(&mut self.started)
+    }
+
     /// The tab a frame is in; a tab is its own.
     pub fn root_of(&self, id: TabId) -> TabId {
         self.frames.get(&id).map_or(id, |f| f.root)
@@ -236,6 +244,7 @@ impl FrameTree {
                         let load = load(node, &src);
                         f.sandbox = load.sandbox;
                         loader.start_frame(id, f.nav, src.url, load, (parent, node), media(node));
+                        self.note_started(id, parent);
                     }
                 }
                 None => {
@@ -271,9 +280,16 @@ impl FrameTree {
                         },
                     );
                     self.by_element.insert((parent, parent_nav, node), id);
+                    self.note_started(id, parent);
                 }
             }
         }
+    }
+
+    fn note_started(&mut self, id: TabId, by: TabId) {
+        // Not everyone asks: there is one for each frame at most.
+        self.started.retain(|s| s.0 != id);
+        self.started.push((id, by));
     }
 
     /// Leaves an element as it is, and tells its page, whose `load` waits for its frames.
@@ -291,6 +307,7 @@ impl FrameTree {
         }
         if let Some(f) = self.frames.remove(&id) {
             self.by_element.remove(&(f.parent, f.parent_nav, f.node));
+            self.started.retain(|s| s.0 != id);
             loader.cancel(id);
             self.refused.retain(|&(p, ..)| p != id);
         }

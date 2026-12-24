@@ -319,6 +319,11 @@ impl Loader {
         filters
     }
 
+    /// Where files are saved, instead of the user's folder for downloads. Before the first.
+    pub fn save_downloads_in(&mut self, dir: std::path::PathBuf) {
+        self.downloads = crate::downloads::Downloads::new(Some(dir), self.net.clone(), self.rt.handle().clone(), self.wake.clone());
+    }
+
     /// The files the user saves.
     pub fn downloads(&self) -> &crate::downloads::Downloads {
         &self.downloads

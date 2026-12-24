@@ -2,10 +2,8 @@
 //! starts or a page asks for one, and goes at a click elsewhere. Opening, cancelling and
 //! the rest are [`DownloadAction`]s that `app.rs` carries out.
 
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::collections::HashSet;
 
-use oxide_core::TabId;
 use oxide_core::downloads::{DownloadId, Item, State};
 use oxide_gfx::{Quad, Rect, TextStyle};
 
@@ -67,63 +65,6 @@ impl DownloadsPanel {
             all += i.total?;
         }
         (all > 0).then(|| (got as f32 / all as f32).min(1.0))
-    }
-}
-
-/// What the user did in pages lately: a page may save one file for each click or key,
-/// others wait for an answer.
-#[derive(Debug, Default)]
-pub struct Clicks {
-    /// Loads by their number: the click that started each, and whether a page took its tab
-    /// there through the history.
-    led: HashMap<u64, (Option<Instant>, bool)>,
-    /// Tabs that frames opened which may not save files.
-    never: HashSet<TabId>,
-    used: Option<Instant>,
-}
-
-impl Clicks {
-    pub const FRESH: Duration = Duration::from_secs(5);
-    /// Loads that never end would add up.
-    const MAX: usize = 1000;
-
-    /// The load `nav` starts. `click`: when the user last did something in the page that
-    /// leads there. `back`: a page goes back or forth in its tab's history, which isn't the
-    /// user, though the place it comes to may once have been their choice.
-    pub fn led(&mut self, nav: u64, click: Option<Instant>, back: bool) {
-        if self.led.len() >= Self::MAX {
-            self.led.retain(|&n, _| n + Self::MAX as u64 / 2 > nav);
-        }
-        self.led.insert(nav, (click.filter(|c| c.elapsed() < Self::FRESH), back));
-    }
-
-    /// A tab that a frame opened which may not save files: nor may the tab.
-    pub fn forbid(&mut self, tab: TabId) {
-        self.never.insert(tab);
-    }
-
-    /// The user themselves took the tab elsewhere.
-    pub fn forgive(&mut self, tab: TabId) {
-        self.never.remove(&tab);
-    }
-
-    pub fn is_forbidden(&self, tab: TabId) -> bool {
-        self.never.contains(&tab)
-    }
-
-    /// A load ended: the click it may have been for, and whether a page took its tab there
-    /// through the history.
-    pub fn arrived(&mut self, nav: u64) -> (Option<Instant>, bool) {
-        self.led.remove(&nav).unwrap_or_default()
-    }
-
-    /// Whether `click` allows a file. It does so once, and none before it does any more.
-    pub fn allows(&mut self, click: Option<Instant>) -> bool {
-        let ok = click.is_some() && click > self.used;
-        if ok {
-            self.used = click;
-        }
-        ok
     }
 }
 
@@ -380,25 +321,5 @@ mod tests {
         }
         assert!(size(u64::MAX).ends_with("TB"));
         assert_eq!((left(0.2), left(61.0), left(f64::INFINITY)), ("1 s left".into(), "2 min left".into(), "278 h left".into()));
-    }
-
-    #[test]
-    fn a_click_allows_one_file() {
-        let mut c = Clicks::default();
-        let now = Instant::now();
-        assert!(!c.allows(None));
-        c.led(1, Some(now), false);
-        c.led(2, None, false);
-        let (one, two) = (c.arrived(1).0, c.arrived(2).0);
-        assert!(c.allows(one) && !c.allows(two));
-        assert!(!c.allows(Some(now)), "the same click");
-        assert!(c.allows(Some(now + Duration::from_millis(1))));
-        assert!(!c.allows(Some(now)), "one before that");
-        if let Some(old) = now.checked_sub(Duration::from_secs(9)) {
-            c.led(3, Some(old), true);
-            assert_eq!(c.arrived(2), (None, false));
-            assert_eq!(c.arrived(3), (None, true));
-            assert_eq!(c.arrived(3), (None, false));
-        }
     }
 }

@@ -10,6 +10,7 @@ pub mod brand;
 pub mod capture;
 pub mod chrome;
 pub mod clear_data;
+mod clicks;
 pub mod commands;
 pub mod devtools;
 pub mod downloads;

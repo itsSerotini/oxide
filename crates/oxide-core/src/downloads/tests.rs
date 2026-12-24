@@ -214,8 +214,14 @@ fn a_list_comes_back_without_what_was_not_finished() {
         program: false,
         speed: 0.0,
         finished: None,
+        asked: None,
     };
-    let saved = [item(State::Running, &part), item(State::Running, &other), item(State::Done, &other)];
+    let by = |by: Option<&str>, top: Option<&str>| Some(Asked { by: by.map(Into::into), top: top.map(Into::into) });
+    let saved = [
+        item(State::Running, &part),
+        Item { asked: by(None, None), ..item(State::Running, &other) },
+        Item { asked: by(Some("other.example"), Some("https://top.example/")), ..item(State::Done, &other) },
+    ];
     let mut p = crate::profile::Profile::in_memory().unwrap();
     p.save_downloads(&saved).unwrap();
     assert_eq!(p.downloads().unwrap(), saved);
@@ -224,6 +230,15 @@ fn a_list_comes_back_without_what_was_not_finished() {
     let items = b.list.items();
     assert!(matches!(items[0].state, State::Failed(_)) && items[0].can_retry());
     assert_eq!(b.list.file_of(items[2].id).as_deref(), Some(other.as_path()));
+    // They are asked for again as they were, or without cookies if nobody knows how.
+    let l = b.list.0.list.lock();
+    let asked = |i: usize| {
+        let r = l.entries[i].again.as_ref().unwrap();
+        (r.asked_by.as_deref(), r.top_level.as_ref().map(Url::as_str), r.credentials)
+    };
+    assert_eq!(asked(0), (Some(""), None, false));
+    assert_eq!(asked(1), (None, None, true));
+    assert_eq!(asked(2), (Some("other.example"), Some("https://top.example/"), true));
 }
 
 fn load(b: &Bench, url: &str) -> Result<Arc<crate::page::Page>, PageError> {
