@@ -2293,3 +2293,24 @@ mod hostile_tests {
         assert!(seen.len() == 1 && seen[0].starts_with("options") && !seen[0].contains("x-secret: 1"), "{seen:?}");
     }
 }
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// What a resize looks at is kept for as long as the document is the same, and has the
+    /// sheet of a component once.
+    #[test]
+    fn sheets_of_components_are_read_once() {
+        let one = "<x-a><template shadowrootmode=open><style>p{width:5vw}</style><p>a</template></x-a>";
+        let load = |html: &str| {
+            let url = Url::parse(&format!("data:text/html,{html}")).unwrap();
+            crate::page::load_blocking(url, Default::default()).unwrap()
+        };
+        let (p, other) = (load(&one.repeat(20)), load("<p>x"));
+        let s = Sized::of(&p, &[]);
+        assert_eq!((s.shadow.len(), s.units), (1, true));
+        assert!(s.is_of(&p) && s.is_of(&p.clone()) && !s.is_of(&other));
+        assert!(!Sized::of(&other, &[]).units);
+    }
+}
