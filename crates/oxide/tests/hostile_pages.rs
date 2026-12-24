@@ -20,7 +20,7 @@ use url::Url;
 const TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The tests here run side by side. Those that take gigabytes run alone: together they can
-/// need more memory than a computer has free, and then none gets to its end.
+/// need more memory than a computer has free.
 static MEMORY: RwLock<()> = RwLock::new(());
 
 /// Held as long as a test runs. (One that failed is no reason for others to.)
@@ -127,6 +127,10 @@ fn survive_in(mut tab: Tab, pages: &[(&str, String, Option<&str>)]) {
     }
 }
 
+/// Says that the page got past its scripts. A script of its own: one that takes longer than
+/// `oxide_js::SCRIPT_BUDGET`, as they can on a busy computer, is stopped where it is.
+const DONE: &str = "<script>document.title = 'done'</script>";
+
 fn style(css: String) -> String {
     format!("<style>{css}</style><p class=a>text</p>")
 }
@@ -188,9 +192,7 @@ fn deep_styles() {
 
 #[test]
 fn deep_trees_from_scripts() {
-    let script = |s: &str| {
-        format!("<title>x</title><div id=r></div><script>const r = document.getElementById('r'); {s}; document.title = 'done'</script>")
-    };
+    let script = |s: &str| format!("<title>x</title><div id=r></div><script>const r = document.getElementById('r'); {s}</script>{DONE}");
     let append = |n: usize| {
         script(&format!(
             "let at = document.createElement('div'); const top = at; for (let i = 0; i < {n}; i++) {{ const d = document.createElement('div'); at.appendChild(d); at = d }} at.textContent = 'deep'; r.appendChild(top)"
@@ -262,7 +264,7 @@ fn sizes_and_counts_that_explode() {
 /// Pages that send more than anyone could take, or run out of memory. Alone: see [`MEMORY`].
 #[test]
 fn floods() {
-    let run = |s: &str| format!("<title>x</title><p>x</p><script>{s}; document.title = 'done'</script>");
+    let run = |s: &str| format!("<title>x</title><p>x</p><script>{s}</script>{DONE}");
     let done = Some("done");
     let alone = Tab::with(Turn::Alone(MEMORY.write().unwrap_or_else(PoisonError::into_inner)));
     survive_in(
