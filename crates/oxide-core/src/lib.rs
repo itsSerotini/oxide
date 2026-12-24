@@ -257,6 +257,14 @@ pub struct Browser {
     changes: Vec<session::ProfileChange>,
     /// Tabs whose renderer stopped answering, with the navigation it was running.
     unresponsive: HashMap<TabId, u64>,
+    /// How long a tab in the background keeps its page (`None`: always).
+    pub sleep_after: Option<std::time::Duration>,
+}
+
+/// Whether an address is one of Oxide's own pages, which only the user can open: no page
+/// can lead to them, nor show one that looks as if it were at their address.
+pub fn is_internal_url(url: &str) -> bool {
+    url.trim_start().get(..6).is_some_and(|s| s.eq_ignore_ascii_case("oxide:"))
 }
 
 /// A title for a URL until the page itself provides one.
@@ -265,6 +273,9 @@ pub fn title_for_url(url: &str) -> String {
         "oxide://newtab" => return "New Tab".into(),
         "oxide://tokens" => return "Design System".into(),
         "oxide://about" => return "About Oxide".into(),
+        "oxide://blank" => return "Empty Page".into(),
+        "oxide://settings" => return "Settings".into(),
+        u if u.starts_with("oxide://settings/") => return "Settings".into(),
         _ => {}
     }
     host_of(url).trim_start_matches("www.").to_string()
@@ -276,21 +287,21 @@ pub fn host_of(url: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
-/// Turns omnibox input into a URL: keeps explicit URLs (the network layer applies the
-/// HTTPS policy), assumes https for bare hosts, and sends anything else to search.
-pub fn resolve_input(input: &str) -> String {
+/// The address that omnibox input is, if it is one: explicit URLs are kept (the network
+/// layer applies the HTTPS policy), and bare hosts get https.
+pub fn as_address(input: &str) -> Option<String> {
     let s = input.trim();
     // `data:` URLs have no `//`, so they'd otherwise be taken for a host name.
     if s.contains("://") || s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
-        return s.to_string();
+        return Some(s.to_string());
     }
     let looks_like_host = !s.contains(' ') && s.contains('.') && !s.starts_with('.') && !s.ends_with('.');
-    if looks_like_host {
-        format!("https://{s}")
-    } else {
-        let q: String = s.chars().map(|c| if c == ' ' { '+' } else { c }).collect();
-        format!("https://duckduckgo.com/?q={q}")
-    }
+    looks_like_host.then(|| format!("https://{s}"))
+}
+
+/// [`as_address`], or a search for it (without a profile that says with what).
+pub fn resolve_input(input: &str) -> String {
+    as_address(input).unwrap_or_else(|| format!("https://duckduckgo.com/?q={}", oxide_net::form_encode(input.trim())))
 }
 
 impl Browser {
@@ -309,6 +320,7 @@ impl Browser {
             traversals: Vec::new(),
             changes: Vec::new(),
             unresponsive: HashMap::new(),
+            sleep_after: Some(HIBERNATE_AFTER),
         };
         for url in ["https://github.com", "https://mail.proton.me", "https://calendar.google.com", "https://open.spotify.com"] {
             let t = b.make_tab(url);
@@ -408,6 +420,9 @@ impl Browser {
         if t.is_internal() {
             t.load = LoadState::Unloaded;
             t.before = None;
+            // Nothing the page before still says is about this one.
+            t.nav = nav;
+            self.next_nav += 1;
             return;
         }
         match url::Url::parse(t.url()) {
@@ -491,7 +506,7 @@ impl Browser {
                 true
             }
             LoadEvent::Navigate { tab, nav, url, post, replace, .. } => {
-                let Some(t) = self.tab_mut_any(tab).filter(|t| t.nav == nav) else { return false };
+                let Some(t) = self.tab_mut_any(tab).filter(|t| t.nav == nav && !is_internal_url(&url)) else { return false };
                 let by = t.page().map(|p| p.site()).unwrap_or_default();
                 if replace {
                     t.note_before();
@@ -692,6 +707,7 @@ impl Browser {
 
     /// Like [`Browser::open_tab`], for a page of the site `asked_by`.
     pub fn open_tab_for(&mut self, url: &str, asked_by: Option<String>) -> TabId {
+        let url = if asked_by.is_some() && is_internal_url(url) { "about:blank" } else { url };
         let mut tab = self.make_tab(url);
         tab.place_mut().asked_by = asked_by;
         let id = tab.id;
@@ -747,6 +763,9 @@ impl Browser {
     /// only: going back to it reloads it with GET. `asked_by`: the site whose page wants
     /// it (`None`: the user).
     pub fn navigate_with(&mut self, id: TabId, url: &str, post: Option<PostBody>, asked_by: Option<String>) {
+        if asked_by.is_some() && is_internal_url(url) {
+            return;
+        }
         if let Some(t) = self.tab_mut(id) {
             t.note_before();
             t.push_entry(url, Place { asked_by, ..Place::default() });
@@ -833,7 +852,8 @@ impl Browser {
             if !visible.contains(&Some(t.id))
                 && !t.audible
                 && !t.hibernated
-                && now.saturating_duration_since(t.last_active) > HIBERNATE_AFTER
+                && !t.is_internal()
+                && self.sleep_after.is_some_and(|after| now.saturating_duration_since(t.last_active) > after)
             {
                 t.hibernated = true;
                 t.load = LoadState::Unloaded;
@@ -860,6 +880,38 @@ mod tests {
     fn host_and_title() {
         assert_eq!(host_of("https://www.figma.com/file/1"), "www.figma.com");
         assert_eq!(title_for_url("https://www.figma.com/file/1"), "figma.com");
+    }
+
+    #[test]
+    fn no_page_opens_a_page_of_the_browser() {
+        let mut b = Browser::with_demo_session();
+        let tab = b.open_tab("https://a.test/");
+        for url in ["oxide://settings", " OXIDE://settings/privacy", "oxide:settings"] {
+            b.navigate_with(tab, url, None, Some("a.test".into()));
+            assert_eq!(b.tab(tab).unwrap().url(), "https://a.test/");
+            let new = b.open_tab_for(url, Some("a.test".into()));
+            assert_eq!(b.tab(new).unwrap().url(), "about:blank");
+            let nav = b.tab(tab).unwrap().nav;
+            for replace in [false, true] {
+                b.activate(tab);
+                let ev = LoadEvent::Navigate { tab, nav, url: url.into(), post: None, replace, sandbox: None };
+                assert!(!b.apply_load_event(ev) && b.tab(tab).unwrap().url() == "https://a.test/");
+            }
+        }
+        b.navigate(tab, "oxide://settings");
+        assert_eq!(b.tab(tab).unwrap().title, "Settings", "the user can");
+    }
+
+    #[test]
+    fn background_tabs_sleep_when_the_user_wants() {
+        let mut b = Browser::with_demo_session();
+        let later = Instant::now() + std::time::Duration::from_secs(3600);
+        b.sleep_after = None;
+        b.tick(later);
+        assert!(!b.workspace().tabs[1].hibernated);
+        b.sleep_after = Some(std::time::Duration::from_secs(1800));
+        b.tick(later);
+        assert!(b.workspace().tabs[1].hibernated);
     }
 
     #[test]

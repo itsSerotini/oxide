@@ -118,6 +118,17 @@ impl Documents {
     }
 }
 
+/// What the user wants of documents on the page `top`.
+fn wants(net: &NetClient, top: &Url) -> oxide_js::Wants {
+    let p = net.policy();
+    let autoplay = match p.autoplay_for(top) {
+        oxide_net::Autoplay::Allow => oxide_js::Autoplay::Allow,
+        oxide_net::Autoplay::Muted => oxide_js::Autoplay::Muted,
+        oxide_net::Autoplay::Block => oxide_js::Autoplay::Block,
+    };
+    oxide_js::Wants { languages: p.languages.clone(), autoplay }
+}
+
 /// Owned by the loader; dropping it closes the page's renderer (or, for a frame that
 /// shares its parent's, its document).
 pub struct ScriptHandle {
@@ -130,6 +141,8 @@ pub struct ScriptHandle {
     closing: Arc<AtomicBool>,
     documents: Arc<Documents>,
     principal: Principal,
+    /// The page the user is on.
+    top: Url,
 }
 
 impl ScriptHandle {
@@ -151,8 +164,13 @@ impl ScriptHandle {
     /// query or viewport unit now resolves differently. The renderer hears of it from here,
     /// so that it does before it gets a layout of that size.
     pub fn set_viewport(&self, media: oxide_css::media::MediaContext) {
-        self.send(HostMsg::Resize(media.width, media.height, media.reduced_motion));
+        self.send(HostMsg::Resize(media));
         let _ = self.broker.send(BrokerMsg::Viewport(media));
+    }
+
+    /// The user may want something else of pages now.
+    pub fn policy_changed(&self, net: &NetClient) {
+        self.send(HostMsg::Wants(wants(net, &self.top)));
     }
 
     /// The navigation whose page this renderer runs.
@@ -282,8 +300,8 @@ pub fn spawn(
         framed: crate::frames::is_frame(tab),
         local_storage: storage_key.as_ref().map(|k| storage.items(k)),
         document: page.document.clone(),
-        viewport: (page.media.width, page.media.height),
-        reduced_motion: page.media.reduced_motion,
+        media: page.media,
+        wants: wants(&net, &page.asker.top),
         scripts: page.scripts.clone(),
     };
     let (broker_tx, broker_rx) = channel::<BrokerMsg>();
@@ -327,7 +345,7 @@ pub fn spawn(
             (sender, Some(child))
         }
     };
-    let principal = page.principal.clone();
+    let (principal, top) = (page.principal.clone(), page.asker.top.clone());
     let page_for_images = page.clone();
     let broker = Broker {
         me: broker_tx.clone(),
@@ -389,7 +407,7 @@ pub fn spawn(
             }
         })
         .ok()?;
-    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing, documents, principal })
+    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing, documents, principal, top })
 }
 
 /// Starts `exe --renderer`, sends it the page and pumps its messages to the broker.
@@ -1280,7 +1298,9 @@ impl Broker {
                 v
             }
         };
+        let text = |m: &oxide_css::media::MediaContext| (m.font_size, m.min_font_size);
         let restyle = (size_changed && vp_units)
+            || text(&p.media) != text(&media)
             || oxide_css::dependence::media_results(&all, &p.media) != oxide_css::dependence::media_results(&all, &media);
         if !restyle {
             // Nothing visible changes; later restyles use the new media.

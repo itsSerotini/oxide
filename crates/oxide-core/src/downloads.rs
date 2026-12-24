@@ -70,6 +70,8 @@ pub struct Item {
     pub finished: Option<SystemTime>,
     /// Who asked for it, to ask the same way again. `None`: it isn't known.
     pub asked: Option<Asked>,
+    /// It waits for the user to say where it goes ([`Downloads::allow_as`]).
+    pub choose: bool,
 }
 
 /// Whose request a download was: it decides which cookies go with it.
@@ -112,6 +114,10 @@ struct Entry {
     hint: Option<Hint>,
     /// The page that wants it.
     by: String,
+    /// The file the user wants it to be.
+    to: Option<PathBuf>,
+    /// In place of one that is there: the user was asked.
+    over: bool,
     cancel: Arc<Cancel>,
 }
 
@@ -172,7 +178,9 @@ struct Shared {
     list: Mutex<List>,
     /// Something changed since the window last asked.
     news: AtomicBool,
-    dir: Option<PathBuf>,
+    dir: Mutex<Option<PathBuf>>,
+    /// The user says for each file where it goes.
+    choose: AtomicBool,
     wake: Waker,
     net: NetClient,
     rt: tokio::runtime::Handle,
@@ -204,12 +212,24 @@ impl Downloads {
         Self(Arc::new(Shared {
             list: Mutex::default(),
             news: AtomicBool::new(false),
-            dir,
+            dir: Mutex::new(dir),
+            choose: AtomicBool::new(false),
             wake,
             net,
             rt,
             turns: Arc::new(tokio::sync::Semaphore::new(AT_A_TIME)),
         }))
+    }
+
+    /// Where files go from now on, and whether the user is asked each time.
+    pub fn set_place(&self, dir: Option<PathBuf>, choose: bool) {
+        *self.0.dir.lock() = dir;
+        self.0.choose.store(choose, Ordering::SeqCst);
+    }
+
+    /// Where files go.
+    pub fn dir(&self) -> Option<PathBuf> {
+        self.0.dir.lock().clone()
     }
 
     /// Something changed: the window should show it.
@@ -275,11 +295,13 @@ impl Downloads {
         clicked: bool,
         total: Option<u64>,
     ) -> bool {
-        let ask = by.is_some() && !clicked;
+        let unasked = by.is_some() && !clicked;
+        let choose = self.0.choose.load(Ordering::SeqCst);
+        let ask = unasked || choose;
         let by = by.unwrap_or_default().to_string();
         let id = {
             let mut l = self.0.list.lock();
-            if ask {
+            if unasked {
                 let asking = || l.entries.iter().filter(|e| e.item.state == State::Asking);
                 let bytes = |e: &Entry| if let Some(What::Data(d)) = &e.what { d.len() } else { 0 };
                 let new = if let What::Data(d) = &what { d.len() } else { 0 };
@@ -312,8 +334,9 @@ impl Downloads {
                 state: if ask { State::Asking } else { State::Running },
                 speed: 0.0,
                 finished: None,
+                choose,
             };
-            l.entries.insert(0, Entry { item, what: Some(what), again, hint, by, cancel: Arc::default() });
+            l.entries.insert(0, Entry { item, what: Some(what), again, hint, by, to: None, over: false, cancel: Arc::default() });
             l.trim();
             l.changes += 1;
             id
@@ -325,12 +348,32 @@ impl Downloads {
         true
     }
 
+    /// The user's yes to a file a page wants to save, and where it goes, with its name.
+    /// False if that can't be.
+    /// `over`: a file that is there goes.
+    pub fn allow_as(&self, id: DownloadId, to: &Path, over: bool) -> bool {
+        if !to.is_absolute() || to.file_name().is_none() || to.is_dir() {
+            return false;
+        }
+        let waits = self.with(id, |e| {
+            let waits = e.item.state == State::Asking;
+            if waits {
+                (e.to, e.over) = (Some(to.to_path_buf()), over);
+            }
+            waits
+        });
+        if waits == Some(true) {
+            self.allow(id);
+        }
+        true
+    }
+
     /// The user's yes to a file a page wants to save.
     pub fn allow(&self, id: DownloadId) {
         {
             let mut l = self.0.list.lock();
             let Some(e) = l.entries.iter_mut().find(|e| e.item.id == id && e.item.state == State::Asking) else { return };
-            e.item.state = State::Running;
+            (e.item.state, e.item.choose) = (State::Running, false);
         }
         self.start(id);
     }
@@ -464,7 +507,7 @@ impl Downloads {
                 .ok()
                 .filter(|u| matches!(u.scheme(), "http" | "https"))
                 .map(|u| Box::new(ask_again(u, item.asked.as_ref())));
-            l.entries.push(Entry { item, what: None, again, hint: None, by: String::new(), cancel: Arc::default() });
+            l.entries.push(Entry { item, what: None, again, hint: None, by: String::new(), to: None, over: false, cancel: Arc::default() });
         }
     }
 
@@ -484,7 +527,10 @@ impl Downloads {
                 () = cancel.stopped() => return,
             };
             let result = match result {
-                Ok((part, name)) => blocking(move || part.finish(&name)).await,
+                Ok((part, name)) => {
+                    let over = me.with(id, |e| e.over).unwrap_or(false);
+                    blocking(move || part.finish(&name, over)).await
+                }
                 Err(e) => Err(e),
             };
             let mut l = me.0.list.lock();
@@ -528,10 +574,13 @@ impl Downloads {
 
     /// Gets all of a file. What is left to do is to give it its name.
     async fn run(&self, id: DownloadId, what: What, hint: Option<Hint>) -> Result<(Part, String), String> {
-        let dir = self.0.dir.clone().ok_or("there is no downloads folder")?;
+        let to = self.with(id, |e| e.to.clone()).flatten();
+        let usual = self.dir();
+        let dir = to.as_ref().and_then(|t| Some(t.parent()?.to_path_buf())).or(usual).ok_or("there is no downloads folder")?;
+        let own = to.and_then(|t| Some(t.file_name()?.to_string_lossy().into_owned()));
         let mut d = match what {
             What::Data(data) => {
-                let name = self.with(id, |e| e.item.name.clone()).unwrap_or_default();
+                let name = own.or_else(|| self.with(id, |e| e.item.name.clone())).unwrap_or_default();
                 let mut part = Part::create(&dir, None)?;
                 self.with(id, |e| e.item.path = Some(part.path.clone()));
                 let n = data.len() as u64;
@@ -552,7 +601,7 @@ impl Downloads {
                 d
             }
         };
-        let name = name_for(&d.head, hint.as_ref());
+        let name = own.unwrap_or_else(|| name_for(&d.head, hint.as_ref()));
         let mut part = Part::create(&dir, Some(&d.head.url))?;
         let total = d.total();
         self.with(id, |e| {
@@ -684,14 +733,16 @@ impl Part {
         })
     }
 
-    /// Gives it its name, or the next free one like it.
-    fn finish(mut self, name: &str) -> Result<PathBuf, String> {
+    /// Gives it its name, or the next free one like it (`over`: that one).
+    fn finish(mut self, name: &str, over: bool) -> Result<PathBuf, String> {
         // Windows moves no open file.
         self.file = None;
         let dir = self.path.parent().ok_or("no folder")?.to_path_buf();
         for n in 0..10_000 {
             let to = dir.join(if n == 0 { name.to_string() } else { names::numbered(name, n) });
-            match system::move_new(&self.path, &to) {
+            let moved = if over { std::fs::rename(&self.path, &to) } else { system::move_new(&self.path, &to) };
+            match moved {
+                Err(e) if over => return Err(format!("the file there couldn't be replaced ({e})")),
                 Ok(()) => {
                     self.path = PathBuf::new();
                     return Ok(to);

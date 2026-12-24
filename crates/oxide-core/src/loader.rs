@@ -270,6 +270,16 @@ impl Loader {
         host.send(HostMsg::Eval(source.to_string()))
     }
 
+    /// What the user wants of requests and pages from now on.
+    pub fn set_policy(&self, policy: oxide_net::Policy) {
+        if *self.net.policy() != policy {
+            self.net.set_policy(policy);
+            for h in self.hosts.values() {
+                h.policy_changed(&self.net);
+            }
+        }
+    }
+
     /// The size the tab's page is shown at; media queries and viewport units follow it.
     pub fn set_viewport(&self, tab: TabId, media: MediaContext) {
         if let Some(h) = self.hosts.get(&tab) {

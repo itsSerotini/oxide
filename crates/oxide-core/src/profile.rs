@@ -57,6 +57,8 @@ const MIGRATIONS: &[Migration] = &[
          ALTER TABLE downloads ADD COLUMN site TEXT;
          ALTER TABLE downloads ADD COLUMN top TEXT;",
     ),
+    // v5: what the user has set for a site alone.
+    Migration::Sql("CREATE TABLE site_settings (site TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (site, key));"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +74,22 @@ pub struct Profile {
     conn: Connection,
     /// The session as last saved, to skip identical writes.
     saved: Option<Session>,
+}
+
+/// How often a window looks for settings that another one changed.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(700);
+
+fn settings_in(conn: &Connection) -> Result<Vec<(String, String)>, ProfileError> {
+    let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
+    // (What isn't text was damaged, and is left out.)
+    let rows = stmt.query_map([], |r| Ok(r.get(0).ok().zip(r.get(1).ok())))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
+}
+
+fn site_settings_in(conn: &Connection) -> Result<Vec<(String, String, String)>, ProfileError> {
+    let mut stmt = conn.prepare("SELECT site, key, value FROM site_settings ORDER BY site, key")?;
+    let rows = stmt.query_map([], |r| Ok(r.get(0).ok().zip(r.get(1).ok()).zip(r.get(2).ok()).map(|((s, k), v)| (s, k, v))))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
 }
 
 fn now_ms() -> i64 {
@@ -165,17 +183,73 @@ impl Profile {
         Ok(())
     }
 
-    /// What the user has set `key` to.
-    pub fn setting(&self, key: &str) -> Option<String> {
-        self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
+    /// What the user has set: every key and value.
+    pub fn settings(&self) -> Result<Vec<(String, String)>, ProfileError> {
+        settings_in(&self.conn)
     }
 
-    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), ProfileError> {
-        self.conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [key, value],
-        )?;
+    /// What the user has set for sites: site, key and value.
+    pub fn site_settings(&self) -> Result<Vec<(String, String, String)>, ProfileError> {
+        site_settings_in(&self.conn)
+    }
+
+    /// Writes settings, all of them or none (`None`: it is no longer set). `site`: for that
+    /// site alone.
+    pub fn save_settings<'a>(
+        &mut self,
+        changes: impl IntoIterator<Item = (Option<&'a str>, &'a str, Option<&'a str>)>,
+    ) -> Result<(), ProfileError> {
+        let tx = self.conn.transaction()?;
+        for (site, key, value) in changes {
+            match (site, value) {
+                (None, Some(v)) => tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", [key, v])?,
+                (None, None) => tx.execute("DELETE FROM settings WHERE key = ?1", [key])?,
+                (Some(s), Some(v)) => {
+                    tx.execute("INSERT OR REPLACE INTO site_settings (site, key, value) VALUES (?1, ?2, ?3)", [s, key, v])?
+                }
+                (Some(s), None) => tx.execute("DELETE FROM site_settings WHERE site = ?1 AND key = ?2", [s, key])?,
+            };
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Calls `changed` whenever another window with this profile changes a setting (this one
+    /// does as well, now and then). Ends when `changed` returns false.
+    pub fn watch_settings(&self, changed: impl Fn() -> bool + Send + 'static) {
+        if self.dir.as_os_str().is_empty() {
+            return;
+        }
+        let Ok(conn) = Connection::open_with_flags(self.dir.join("browser.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return };
+        let watch = move || {
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(1));
+            // (It changes when another connection writes anything, and costs next to nothing.)
+            let version = || conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).ok();
+            let all = || Some((settings_in(&conn).ok()?, site_settings_in(&conn).ok()?));
+            let (mut seen, mut known) = (version(), all());
+            loop {
+                std::thread::sleep(WATCH_EVERY);
+                let now = version();
+                if now.is_none() || now == seen {
+                    continue;
+                }
+                // (If it can't be read now, then the next time.)
+                let new = all();
+                if new.is_none() {
+                    continue;
+                }
+                seen = now;
+                if new != known {
+                    known = new;
+                    if !changed() {
+                        return;
+                    }
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("oxide-settings".into()).spawn(watch) {
+            tracing::warn!(error = %e, "other windows' settings won't be seen");
+        }
     }
 
     /// Saves the list of downloads in place of the one there was.
@@ -241,6 +315,7 @@ impl Profile {
                     why => State::Failed(why.to_string()),
                 },
                 speed: 0.0,
+                choose: false,
                 finished: r.get::<_, Option<i64>>(7)?.map(|t| SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(t.max(0) as u64)),
                 asked: match (r.get::<_, Option<String>>(8)?.as_deref(), r.get::<_, Option<String>>(9)?) {
                     (Some("user"), _) => Some(Asked { by: None, top: r.get(10)? }),
@@ -395,6 +470,30 @@ mod tests {
         assert_eq!(b.history[0].url, url, "most recent visit first");
         assert_eq!(b.active_tab().unwrap().url(), url, "the active tab is restored");
         drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_survive_and_other_windows_hear_of_them() {
+        let dir = fixture_dir("settings");
+        let mut here = Profile::open(&dir).unwrap();
+        let mut there = Profile::open(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        there.watch_settings(move || tx.send(()).is_ok());
+        std::thread::sleep(WATCH_EVERY / 2);
+        // What isn't a setting wakes nobody.
+        here.apply(&[ProfileChange::Visit(HistoryEntry { url: "https://a.test/".into(), title: "A".into() })]).unwrap();
+        assert!(rx.recv_timeout(WATCH_EVERY * 2).is_err());
+        here.save_settings([(None, "page.zoom", Some("120")), (Some("a.test"), "zoom", Some("150")), (None, "gone", None)]).unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the other window hears of it");
+        assert_eq!(there.settings().unwrap(), [("page.zoom".to_string(), "120".to_string())]);
+        assert_eq!(there.site_settings().unwrap(), [("a.test".to_string(), "zoom".to_string(), "150".to_string())]);
+        there.save_settings([(None, "page.zoom", None), (Some("a.test"), "zoom", None)]).unwrap();
+        assert!(here.settings().unwrap().is_empty() && here.site_settings().unwrap().is_empty());
+        // One row that isn't text doesn't take the others with it.
+        here.conn.execute("INSERT INTO settings (key, value) VALUES ('a', x'ff00'), ('b', 'good')", []).unwrap();
+        assert_eq!(here.settings().unwrap(), [("b".to_string(), "good".to_string())]);
+        drop((here, there, rx));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

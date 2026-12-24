@@ -17,6 +17,8 @@ use parking_lot::Mutex;
 
 /// Entries kept per list; the oldest go first.
 pub const LOG_CAPACITY: usize = 1000;
+/// Requests the ad blocker stopped that are kept.
+pub const STOPPED_CAPACITY: usize = 300;
 /// Longest console message kept (characters).
 pub const MESSAGE_LIMIT: usize = 2000;
 
@@ -45,6 +47,8 @@ pub struct TabLog {
     pub network: VecDeque<NetRecord>,
     /// Requests the ad blocker stopped.
     pub blocked: usize,
+    /// The last of them: the address, what it was for, and which list stopped it.
+    pub stopped: VecDeque<(String, oxide_net::Destination, oxide_net::filter::BlockedBy)>,
     /// When the navigation started (the network waterfall's origin).
     pub started: Instant,
     /// Bumped on every change, so the UI can tell when to redraw.
@@ -55,7 +59,14 @@ pub type SharedLog = Arc<Mutex<TabLog>>;
 
 impl Default for TabLog {
     fn default() -> Self {
-        Self { console: VecDeque::new(), network: VecDeque::new(), blocked: 0, started: Instant::now(), version: 0 }
+        Self {
+            console: VecDeque::new(),
+            network: VecDeque::new(),
+            blocked: 0,
+            stopped: VecDeque::new(),
+            started: Instant::now(),
+            version: 0,
+        }
     }
 }
 
@@ -77,7 +88,14 @@ impl TabLog {
         if self.network.len() == LOG_CAPACITY {
             self.network.pop_front();
         }
-        self.blocked += usize::from(record.blocked);
+        if let Some(by) = &record.blocked {
+            self.blocked += 1;
+            if self.stopped.len() == STOPPED_CAPACITY {
+                self.stopped.pop_front();
+            }
+            let url = record.url.chars().take(MESSAGE_LIMIT).collect();
+            self.stopped.push_back((url, record.destination, by.clone()));
+        }
         self.network.push_back(record);
         self.version += 1;
     }

@@ -51,6 +51,16 @@ pub struct Session {
     pub active_workspace: usize,
 }
 
+impl Session {
+    /// Leaves each tab only the page it is on.
+    pub fn forget_past(&mut self) {
+        for t in self.essentials.iter_mut().chain(self.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut())) {
+            t.history = t.history.get(t.cursor).cloned().into_iter().collect();
+            t.cursor = 0;
+        }
+    }
+}
+
 fn snapshot_tab(t: &Tab, groups: &[TabGroup]) -> SessionTab {
     SessionTab {
         title: t.title.clone(),
@@ -91,6 +101,7 @@ impl Browser {
             history,
             bookmarks,
             https_mode: HttpsMode::HttpsOnly,
+            sleep_after: Some(crate::HIBERNATE_AFTER),
             next_id: 1,
             next_nav: 1,
             pending: Vec::new(),

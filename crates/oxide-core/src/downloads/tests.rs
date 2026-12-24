@@ -215,6 +215,7 @@ fn a_list_comes_back_without_what_was_not_finished() {
         speed: 0.0,
         finished: None,
         asked: None,
+        choose: false,
     };
     let by = |by: Option<&str>, top: Option<&str>| Some(Asked { by: by.map(Into::into), top: top.map(Into::into) });
     let saved = [
@@ -289,4 +290,41 @@ fn a_tab_that_meets_a_file_stays_where_it_is() {
     assert_eq!(browser.active_tab().map(|t| t.id), Some(tab), "back where it came from");
     b.settled();
     assert_eq!(b.folder.files(), ["a.zip", "attached.html"]);
+}
+
+/// “Ask where to save”: nothing is written until the user has said where, and what is
+/// there already stays.
+#[test]
+fn the_user_says_where_a_file_goes() {
+    let b = bench("where");
+    b.list.set_place(Some(b.folder.0.clone()), true);
+    let page = Url::parse("https://site.example/a").unwrap();
+    let save = || {
+        assert!(b.list.save(vec![7; 9], "a.txt", "", "site.example", &page, true));
+        let asks = b.until("asks", |i| i.iter().any(|i| i.state == State::Asking));
+        let item = asks.into_iter().find(|i| i.state == State::Asking).unwrap();
+        assert!(item.choose);
+        item.id
+    };
+    let id = save();
+    std::fs::create_dir_all(&b.folder.0).unwrap();
+    assert!(b.folder.files().is_empty());
+    for bad in [PathBuf::from("b.txt"), b.folder.0.clone(), PathBuf::new()] {
+        assert!(!b.list.allow_as(id, &bad, false), "{bad:?}");
+    }
+    let to = b.folder.0.join("mine.txt");
+    assert!(b.list.allow_as(id, &to, false));
+    b.settled();
+    assert_eq!(std::fs::read(&to).unwrap(), [7; 9]);
+    std::fs::write(&to, "kept").unwrap();
+    assert!(b.list.allow_as(save(), &to, false));
+    b.settled();
+    assert_eq!((std::fs::read_to_string(&to).unwrap().as_str(), b.folder.files().len()), ("kept", 2));
+    assert!(b.list.allow_as(save(), &to, true));
+    b.settled();
+    assert_eq!((std::fs::read(&to).unwrap(), b.folder.files().len()), (vec![7; 9], 2), "the user said that it goes");
+    b.list.set_place(Some(b.folder.0.join("other")), false);
+    assert!(b.list.save(vec![1], "c.txt", "", "site.example", &page, true));
+    b.settled();
+    assert!(b.folder.0.join("other").join("c.txt").exists(), "another folder counts at once");
 }

@@ -246,10 +246,11 @@ pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>
         let (progress, link) = (progress.clone(), link.clone());
         let _ = std::thread::Builder::new().name("oxide-page-inbox".into()).spawn(move || answer_and_forward(rx, tx, &progress, &*link));
     }
-    let mut rt = Runtime::new((*init.document).clone(), init.url.clone(), init.viewport);
+    let mut rt = Runtime::new((*init.document).clone(), init.url.clone(), (init.media.width, init.media.height));
     rt.set_progress(progress.clone());
     rt.set_identity(init.principal.clone(), init.base.clone(), !init.no_scripts);
-    rt.set_reduced_motion(init.reduced_motion);
+    rt.set_media(init.media);
+    rt.set_wants(init.wants.clone());
     rt.shown_as(init.document.clone());
     {
         let engine = Mailbox::new(0, &inbox_tx);
@@ -495,8 +496,8 @@ impl Renderer {
             principal: init.principal.clone(),
             base: init.base.clone(),
             scripts: !init.no_scripts,
-            viewport: init.viewport,
-            reduced_motion: init.reduced_motion,
+            media: init.media,
+            wants: init.wants.clone(),
         };
         // A document scripts already filled is loaded, as far as they are concerned.
         let Some((realm, loaded)) = self.rt.open_frame(self.docs[p].realm, node, doc) else { return };
@@ -599,10 +600,19 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
     match msg {
         HostMsg::PointerMove(n) => rt.pointer_move(n),
         HostMsg::PointerPos(x, y) => rt.pointer_pos(x, y),
-        HostMsg::PointerDown(n, b) => rt.pointer_down(n, b),
+        HostMsg::PointerDown(n, b) => {
+            rt.activate();
+            rt.pointer_down(n, b);
+        }
         HostMsg::PointerUp(n, b) => rt.pointer_up(n, b),
         HostMsg::Click(node) => rt.click(node),
-        HostMsg::Key { down: true, key } => rt.key_down(&key),
+        HostMsg::Key { down: true, key } => {
+            // (Escape is for leaving things.)
+            if key.key != "Escape" {
+                rt.activate();
+            }
+            rt.key_down(&key);
+        }
         HostMsg::Key { down: false, key } => rt.key_up(&key),
         HostMsg::Text(t) => rt.commit_text(&t),
         HostMsg::Composition(t) => rt.set_composition(t),
@@ -621,10 +631,11 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
                 rt.set_caret(node, caret, extend);
             }
         }
-        HostMsg::Resize(w, h, reduced_motion) => {
-            rt.set_reduced_motion(reduced_motion);
-            rt.set_viewport(w, h);
+        HostMsg::Resize(media) => {
+            rt.set_media(media);
+            rt.set_viewport(media.width, media.height);
         }
+        HostMsg::Wants(w) => rt.set_wants(w),
         HostMsg::Animations { after, effects } => rt.motion_came(after, effects),
         HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),

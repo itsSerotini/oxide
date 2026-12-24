@@ -78,8 +78,9 @@ pub enum HostMsg {
         caret: usize,
         extend: bool,
     },
-    /// Its last part: whether the user wants less motion.
-    Resize(f32, f32, bool),
+    /// The size it is shown at, and what the user wants of pages.
+    Resize(oxide_css::media::MediaContext),
+    Wants(oxide_js::Wants),
     FetchDone(u32, Result<FetchResponse, String>),
     ScriptLoaded(NodeId, String, Result<String, String>),
     /// The answer to [`FromPage::LoadModule`]: a module's URL and source.
@@ -185,9 +186,8 @@ pub struct PageInit {
     /// The origin's `localStorage` items (`None`: an opaque origin, which gets none).
     pub local_storage: Option<Vec<(String, String)>>,
     pub document: Arc<Document>,
-    pub viewport: (f32, f32),
-    /// The user wants less motion.
-    pub reduced_motion: bool,
+    pub media: oxide_css::media::MediaContext,
+    pub wants: oxide_js::Wants,
     pub scripts: Arc<Vec<PageScript>>,
 }
 
