@@ -316,7 +316,10 @@ impl Profile {
                 },
                 speed: 0.0,
                 choose: false,
-                finished: r.get::<_, Option<i64>>(7)?.map(|t| SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(t.max(0) as u64)),
+                // (A time that no clock has is damage.)
+                finished: r
+                    .get::<_, Option<i64>>(7)?
+                    .and_then(|t| SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(t.max(0) as u64))),
                 asked: match (r.get::<_, Option<String>>(8)?.as_deref(), r.get::<_, Option<String>>(9)?) {
                     (Some("user"), _) => Some(Asked { by: None, top: r.get(10)? }),
                     (Some("site"), Some(site)) => Some(Asked { by: Some(site), top: r.get(10)? }),

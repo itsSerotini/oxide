@@ -242,6 +242,26 @@ fn a_list_comes_back_without_what_was_not_finished() {
     assert_eq!(asked(2), (Some("other.example"), Some("https://top.example/"), true));
 }
 
+/// A time that no clock has, as damage may leave one, takes only itself.
+#[test]
+fn a_damaged_time_is_no_time() {
+    let dir = std::env::temp_dir().join(format!("oxide-damaged-time-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = crate::profile::Profile::open(&dir).unwrap();
+    let c = rusqlite::Connection::open(dir.join("browser.db")).unwrap();
+    for (pos, t) in [i64::MAX, i64::MIN, 1_700_000_000_000].into_iter().enumerate() {
+        c.execute(
+            "INSERT INTO downloads (pos, name, origin, url, received, state, finished) VALUES (?1, 'a.txt', '', '', 1, 'done', ?2)",
+            [pos as i64, t],
+        )
+        .unwrap();
+    }
+    let finished: Vec<bool> = p.downloads().unwrap().iter().map(|i| i.finished.is_some()).collect();
+    assert_eq!(finished, [false, true, true]);
+    drop((c, p));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn load(b: &Bench, url: &str) -> Result<Arc<crate::page::Page>, PageError> {
     let url = Url::parse(url).unwrap();
     let load = crate::page::load_page_with(&b.net, url, None, None, None, Default::default(), Arc::new(|_| {}));
