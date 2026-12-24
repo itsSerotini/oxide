@@ -160,7 +160,10 @@ impl Browser {
             b.workspaces.push(Workspace { name: w.name.clone(), tabs, groups, active, split: split.filter(|s| Some(*s) != active) });
         }
         if b.workspaces.is_empty() {
-            b.workspaces.push(Workspace { name: "Personal".into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None });
+            // (There is no way yet to make one.)
+            for name in ["Personal", "Work", "Research"] {
+                b.workspaces.push(Workspace { name: name.into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None });
+            }
         }
         b.active_workspace = session.active_workspace.min(b.workspaces.len() - 1);
         for i in 0..b.workspaces.len() {

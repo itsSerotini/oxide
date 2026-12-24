@@ -381,7 +381,9 @@ fn an_older_profile_keeps_its_tabs_and_downloads() {
 fn a_first_start_is_one_and_the_next_is_none() {
     let d = Dir::new("first");
     let (mut p, b) = d.start();
-    assert!(!b.new && !b.browser.history.is_empty());
+    assert!(!b.new && b.browser.history.is_empty() && b.browser.bookmarks.is_empty() && b.browser.essentials.is_empty());
+    let urls: Vec<_> = b.browser.workspaces.iter().map(|w| w.tabs.iter().map(|t| t.url()).collect::<Vec<_>>()).collect();
+    assert_eq!(urls, [["oxide://newtab"]; 3], "nothing the user didn't open");
     p.apply(&[ProfileChange::ClearHistory { since: None }]).unwrap();
     // Another window beside it is an empty one, though nothing was saved yet.
     let (_q, b) = d.start();

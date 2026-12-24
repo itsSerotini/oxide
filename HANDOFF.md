@@ -478,7 +478,7 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 - Tabs load lazily on first activation.
 - `apply_load_event` drops stale events by comparing `nav`.
 - `tick()` hibernates background tabs after `HIBERNATE_AFTER` (10 min): it drops the `Page` and keeps the history.
-- `Browser::with_demo_session()` seeds the demo tabs on first run. Since Phase 5 the session, history and bookmarks persist in SQLite (§6b).
+- `Browser::with_demo_session()` is for tests and benches; the first start is an empty tab in each workspace (since Phase 19). Since Phase 5 the session, history and bookmarks persist in SQLite (§6b).
 - Helpers: `resolve_input` (URLs as typed; bare hosts get https; everything else goes to DuckDuckGo search), `host_of`, `title_for_url`.
 
 **Load pipeline** (`page.rs`):
@@ -717,7 +717,7 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
   - *(since schema 7, §6p: all by window)* `windows`, `session_workspaces`, `session_groups`, `session_tabs(ws = -1 for essentials, history = back/forward list, newline-joined)`
 
   Methods:
-  - `begin()` (`windows.rs`, §6p) restores the saved session, or seeds the demo session on first run.
+  - `begin()` (`windows.rs`, §6p) restores the saved session, or an empty one at the first start.
   - `apply(&[ProfileChange])` records changes.
   - `save_session(&Session)` writes the session, skipping it when unchanged.
 - **`oxide-core/src/session.rs`:**
@@ -1428,7 +1428,7 @@ From the inside out: a frame's `load`, the `<iframe>` element's, then the page's
 - **One file:** `oxide-pack build` puts `oxide.exe`, the setup program and the licences behind a small program. It installs for one user in `%LOCALAPPDATA%\Programs\Oxide`, without an administrator; pages' AppContainers work from there.
 - **Replacing files:** the new ones are written and checked beside the old ones, then take their names one by one in single steps, and all go back if one fails. An attempt that was cut short is no obstacle for the next. One setup program runs at a time.
 - **Removing** takes the program, the Start menu entry and the registry entry. It asks about the profile, and deletes only files it knows. A program or profile folder that is a link was moved by the user: Oxide's files behind it go, the folder there stays, and so does the link while something is left in it. Links *inside* the profile are left alone.
-- **Updates** (`oxide-core/src/updates.rs`): a note signed with Ed25519 names the version, the size and the SHA-256 of the package. The browser checks both, holds the file open so that nobody changes it, and starts it when the user presses Restart. Older versions are refused. The public key and the address are compiled in; **neither is set yet**, so today's builds don't look for updates.
+- **Updates** (`oxide-core/src/updates.rs`): a note signed with Ed25519 names the version, the size and the SHA-256 of the package. The browser checks both, holds the file open so that nobody changes it, and starts it when the user presses Restart. Older versions are refused. The public key and the address are compiled in; a release sets both (`release/release.ps1`, §19-3 in NEXT_STEPS), other builds don't look for updates.
 
 ```
 cargo build --release -p oxide -p oxide-setup

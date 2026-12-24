@@ -240,7 +240,10 @@ impl App {
             fit::onto_screen(&window);
         }
         let gfx = pollster::block_on(Gfx::new(window.clone()))?;
-        let (browser, new, more) = begun.map_or_else(|| (Browser::with_demo_session(), false, Vec::new()), |b| (b.browser, b.new, b.more));
+        let (browser, new, more) = begun.map_or_else(
+            || (Browser::from_session(Default::default(), Vec::new(), Vec::new()), false, Vec::new()),
+            |b| (b.browser, b.new, b.more),
+        );
         let mut shell = Shell::with_browser(theme_from(window.theme()), browser);
         shell.settings = settings;
         shell.maximized = window.is_maximized();

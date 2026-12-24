@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! oxide-pack build <oxide.exe> <oxide-setup.exe> <out.exe>   one program that installs Oxide
-//! oxide-pack keygen <key file>                               a new key; prints its public half
+//! oxide-pack keygen <key file> [<public file>]               a new key, and its public half
 //! oxide-pack sign <key file> <package.exe> <url> <note>      the note that announces it
 //! oxide-pack check <public key> <package.exe> <note>         what the browser would say to it
 //! ```
@@ -22,7 +22,8 @@ fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["build", oxide, setup, out] => build(oxide, setup, out),
-        ["keygen", file] => keygen(file),
+        ["keygen", file] => keygen(file, None),
+        ["keygen", file, public] => keygen(file, Some(public)),
         ["sign", key, package, url, note] => sign(key, package, url, note),
         ["check", key, package, note] => {
             let r = Release::read(&std::fs::read(note)?, &unhex(key).context("no public key")?)?;
@@ -31,7 +32,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "usage: oxide-pack build <oxide.exe> <oxide-setup.exe> <out.exe> | keygen <key file> | sign <key file> <package.exe> <url> <note> | check <public key> <package.exe> <note>"
+            "usage: oxide-pack build <oxide.exe> <oxide-setup.exe> <out.exe> | keygen <key file> [<public file>] | sign <key file> <package.exe> <url> <note> | check <public key> <package.exe> <note>"
         ),
     }
 }
@@ -95,12 +96,18 @@ fn notices() -> Result<String> {
     Ok(out)
 }
 
-fn keygen(file: &str) -> Result<()> {
+fn keygen(file: &str, public: Option<&str>) -> Result<()> {
     let k = Ed25519KeyPair::generate().ok().context("no key")?;
     let secret = k.to_pkcs8().ok().context("no key")?;
     // Never over a key there is.
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(file).with_context(|| file.to_string())?;
+    let new = |file: &str| std::fs::OpenOptions::new().write(true).create_new(true).open(file).with_context(|| file.to_string());
+    if let Some(public) = public {
+        // First: if there is one, there is a key that browsers know already.
+        writeln!(new(public)?, "{}", hex(k.public_key().as_ref()))?;
+    }
+    let mut f = new(file).inspect_err(|_| drop(public.map(std::fs::remove_file)))?;
     f.write_all(secret.as_ref())?;
+    f.sync_all()?;
     println!("The key is in {file}. Keep it to yourself, and keep a copy: without it, no browser takes an update.");
     println!("Build Oxide with OXIDE_UPDATE_KEY={}", hex(k.public_key().as_ref()));
     Ok(())

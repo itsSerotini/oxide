@@ -23,6 +23,10 @@ The browser chrome is a custom immediate-mode UI drawn by the same `wgpu` render
 
 Oxide is a pre-alpha project. Real pages such as Hacker News and Wikipedia load, run their scripts and respond to input, but large parts of the web platform are still missing (see [Known limitations](#known-limitations)). Development and testing happen on Windows 11; other platforms have not been verified.
 
+## Download
+
+Releases for Windows 11 (64 bit) are on the [releases page](https://github.com/itsSerotini/oxide/releases): get `OxideSetup.exe` and open it. It installs for you alone, without an administrator. Windows warns that it doesn't know the program, as the package has no certificate. How a release is made: [release/README.md](release/README.md).
+
 ## Features
 
 What is implemented today, by subsystem.

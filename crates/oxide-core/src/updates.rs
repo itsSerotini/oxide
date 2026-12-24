@@ -291,7 +291,8 @@ mod tests {
 
     use super::*;
 
-    /// Serves `note` at `/note` and `package` elsewhere.
+    /// Serves `note` at `/note` and `package` elsewhere, both after a redirect, as where
+    /// releases are kept does.
     async fn serve(note: Arc<Mutex<Vec<u8>>>, package: Vec<u8>) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
@@ -299,7 +300,13 @@ mod tests {
             while let Ok((mut c, _)) = l.accept().await {
                 let mut b = [0; 4096];
                 let n = c.read(&mut b).await.unwrap_or(0);
-                let body = if b[..n].starts_with(b"GET /note") { note.lock().clone() } else { package.clone() };
+                if !b[..n].starts_with(b"GET /kept/") {
+                    let path = String::from_utf8_lossy(&b[..n]).split(' ').nth(1).unwrap_or_default().to_string();
+                    let to = format!("HTTP/1.1 302 Found\r\nLocation: /kept{path}?sig=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ = c.write_all(to.as_bytes()).await;
+                    continue;
+                }
+                let body = if b[..n].starts_with(b"GET /kept/note") { note.lock().clone() } else { package.clone() };
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nCache-Control: max-age=9999\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()

@@ -503,7 +503,7 @@ impl Profile {
     }
 
     /// The browser to start with: the session of window `win` with stored history and
-    /// bookmarks, or the first-run demo session.
+    /// bookmarks, or an empty one at the first start.
     pub(crate) fn load_browser(&mut self, win: i64) -> Browser {
         let history = self.history().unwrap_or_default();
         let bookmarks = self.bookmarks().unwrap_or_default();
@@ -512,27 +512,11 @@ impl Profile {
                 self.saved = Some(s.clone());
                 Browser::from_session(s, history, bookmarks)
             }
-            Ok(None) => {
-                // First run: the demo session, with its seed history and bookmarks stored.
-                let mut b = Browser::with_demo_session();
-                let seed: Vec<ProfileChange> = b
-                    .history
-                    .iter()
-                    .rev()
-                    .map(|e| ProfileChange::Visit(e.clone()))
-                    .chain(b.bookmarks.iter().rev().map(|e| ProfileChange::Bookmark(e.clone(), true)))
-                    .collect();
-                if history.is_empty() && bookmarks.is_empty() {
-                    let _ = self.apply(&seed);
-                } else {
-                    b.history = history;
-                    b.bookmarks = bookmarks;
-                }
-                b
-            }
+            // The first start: an empty tab.
+            Ok(None) => Browser::from_session(Session::default(), history, bookmarks),
             Err(e) => {
                 tracing::warn!(error = %e, "couldn't read the saved session; starting fresh");
-                Browser::with_demo_session()
+                Browser::from_session(Session::default(), history, bookmarks)
             }
         }
     }
@@ -549,7 +533,7 @@ mod tests {
         let (session, url) = {
             let mut p = Profile::open(&dir).unwrap();
             let mut b = p.begin(crate::windows::Start::User { restore: true }).unwrap().unwrap().browser;
-            assert!(!b.history.is_empty(), "first run seeds the demo history");
+            assert!(b.history.is_empty(), "nothing is invented at the first start");
             let id = b.open_tab("https://example.com/page");
             b.set_bookmark("https://example.com/page", "Example page", true);
             let visit = HistoryEntry { url: "https://example.com/page".into(), title: "Example page".into() };

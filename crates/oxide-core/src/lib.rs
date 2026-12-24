@@ -334,7 +334,7 @@ pub fn resolve_input(input: &str) -> String {
 }
 
 impl Browser {
-    /// A believable first-run session so the UI has something to show.
+    /// A browser with all kinds of things in it, for tests and benches. Users never get it.
     pub fn with_demo_session() -> Self {
         let mut b = Browser {
             essentials: Vec::new(),
