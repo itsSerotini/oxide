@@ -114,6 +114,20 @@ pub(super) fn of_profile(p: &Profile) -> Option<(Vec<(String, String)>, Vec<(Str
     Some((p.settings().inspect_err(told).ok()?, p.site_settings().inspect_err(told).ok()?))
 }
 
+/// What goes as the last window closes. Asked of the profile: another window may have
+/// changed it a moment ago.
+fn to_clear(s: &mut Settings, p: Option<&Profile>) -> ClearData {
+    if let Some((values, sites)) = p.and_then(of_profile) {
+        s.replace(values, sites);
+    }
+    ClearData {
+        history: s.bool("exit.history"),
+        cookies: s.bool("exit.cookies"),
+        cache: s.bool("exit.cache"),
+        range: crate::clear_data::TimeRange::AllTime,
+    }
+}
+
 fn https(v: &str) -> HttpsMode {
     match v {
         "first" => HttpsMode::HttpsFirst,
@@ -261,8 +275,16 @@ impl WindowState {
         {
             match of_profile(p) {
                 Some((values, sites)) => changed |= self.shell.settings.replace(values, sites),
-                // What is known stays, and the next event tries again.
-                None => self.prefs.news.store(true, Ordering::SeqCst),
+                // What is known stays, and it tries again soon.
+                None => {
+                    self.prefs.news.store(true, Ordering::SeqCst);
+                    let proxy = self.prefs.proxy.clone();
+                    let wait = move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let _ = proxy.send_event(Wake);
+                    };
+                    let _ = std::thread::Builder::new().name("oxide-settings".into()).spawn(wait);
+                }
             }
         }
         while let Ok(done) = self.prefs.done.1.try_recv() {
@@ -440,15 +462,12 @@ impl WindowState {
 
     /// Forgets what the user wants forgotten each time.
     pub(super) fn clear_on_exit(&mut self) {
-        let s = &self.shell.settings;
-        let choice = ClearData {
-            history: s.bool("exit.history"),
-            cookies: s.bool("exit.cookies"),
-            cache: s.bool("exit.cache"),
-            range: crate::clear_data::TimeRange::AllTime,
-        };
         // Another window may be using it all: the last one does this.
-        if (choice.history || choice.cookies || choice.cache) && self.prefs.is_last() {
+        if !self.prefs.is_last() {
+            return;
+        }
+        let choice = to_clear(&mut self.shell.settings, self.profile.as_ref());
+        if choice.history || choice.cookies || choice.cache {
             self.prefs.forget_past = choice.history;
             // No page writes anything any more.
             self.loader.retain(|_| false);
@@ -494,5 +513,22 @@ mod tests {
         assert!(read_text(&path).is_err() && read_text(&dir.join("none")).is_err());
         assert!(write_new(&dir.join("no/such.json"), "x", false).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The other window's choice counts, though this one hasn't heard of it yet.
+    #[test]
+    fn what_goes_at_the_end_is_what_the_profile_says() {
+        let dir = std::env::temp_dir().join(format!("oxide-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut other, mine) = (Profile::open(&dir).unwrap(), Profile::open(&dir).unwrap());
+        let mut s = Settings::default();
+        other.save_settings([(None, "exit.history", Some("1"))]).unwrap();
+        let c = to_clear(&mut s, Some(&mine));
+        assert!(c.history && !c.cookies);
+        other.save_settings([(None, "exit.history", None)]).unwrap();
+        assert!(!to_clear(&mut s, Some(&mine)).history);
+        assert!(!to_clear(&mut s, None).history);
+        drop((other, mine));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
