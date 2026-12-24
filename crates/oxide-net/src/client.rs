@@ -1,6 +1,7 @@
 //! The HTTP client: connection pooling and HTTP/2 via hyper, TLS via rustls with the
 //! Mozilla root store, HTTPS-Only upgrades, redirects, cache and cookies.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ use crate::{HttpsMode, NetError};
 const MAX_REDIRECTS: usize = 20;
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a site may take to answer over HTTPS where HTTP is the other way.
+const HTTPS_FIRST_WAIT: Duration = Duration::from_secs(6);
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
 const DISK_CACHE_BUDGET: u64 = 256 * 1024 * 1024;
 pub const USER_AGENT: &str =
@@ -241,7 +244,7 @@ pub struct NetRecord {
     pub from_cache: bool,
     pub error: Option<String>,
     /// The ad blocker stopped it.
-    pub blocked: bool,
+    pub blocked: Option<crate::filter::BlockedBy>,
 }
 
 /// Receives a [`NetRecord`] for every request made through a client that has it.
@@ -260,7 +263,81 @@ struct Inner {
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     cache: Mutex<HttpCache>,
     cookies: Mutex<CookieJar>,
-    mode: HttpsMode,
+    policy: parking_lot::RwLock<Arc<Policy>>,
+}
+
+/// Which cookies are taken and sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CookiePolicy {
+    /// All. Those of other sites are kept apart, page by page.
+    #[default]
+    All,
+    /// None of sites other than the page's.
+    NoThirdParty,
+    None,
+}
+
+/// What the user wants of every request, and may change at any time.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Policy {
+    pub https: HttpsMode,
+    pub cookies: CookiePolicy,
+    pub autoplay: Autoplay,
+    /// Those the user reads, the best first (none: Oxide's own).
+    pub languages: Vec<String>,
+    /// Sites whose pages are treated otherwise ([`crate::cookies::site_of`]).
+    pub sites: HashMap<String, SitePolicy>,
+}
+
+/// What differs for a site's pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SitePolicy {
+    pub https: Option<HttpsMode>,
+    pub cookies: Option<CookiePolicy>,
+    pub autoplay: Option<Autoplay>,
+}
+
+/// What sound and video a page may start before the user does something in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Autoplay {
+    #[default]
+    Allow,
+    /// Without its sound.
+    Muted,
+    Block,
+}
+
+impl Policy {
+    fn https_for(&self, page: &Url) -> HttpsMode {
+        self.sites.get(&crate::cookies::site_of(page)).and_then(|s| s.https).unwrap_or(self.https)
+    }
+
+    pub fn autoplay_for(&self, page: &Url) -> Autoplay {
+        self.sites.get(&crate::cookies::site_of(page)).and_then(|s| s.autoplay).unwrap_or(self.autoplay)
+    }
+
+    /// Whether what `url` is asked for on the page `top` may go with cookies, and set some.
+    fn takes_cookies(&self, url: &Url, top: &Url) -> bool {
+        let page = crate::cookies::site_of(top);
+        match self.sites.get(&page).and_then(|s| s.cookies).unwrap_or(self.cookies) {
+            CookiePolicy::All => true,
+            CookiePolicy::NoThirdParty => crate::cookies::site_of(url) == page,
+            CookiePolicy::None => false,
+        }
+    }
+}
+
+/// `en-US,en;q=0.9,pt;q=0.8` for languages, the best first.
+pub fn accept_language<'a>(languages: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for (i, l) in languages.into_iter().take(9).enumerate() {
+        if i == 0 {
+            out.push_str(l);
+        } else {
+            out.push_str(&format!(",{l};q=0.{}", 10 - i));
+        }
+    }
+    out
 }
 
 impl NetClient {
@@ -293,7 +370,7 @@ impl NetClient {
                     None => HttpCache::new(CACHE_BUDGET),
                 }),
                 cookies: Mutex::new(profile.map_or_else(CookieJar::default, |dir| CookieJar::open(&dir.join("cookies.db")))),
-                mode,
+                policy: parking_lot::RwLock::new(Arc::new(Policy { https: mode, ..Policy::default() })),
             }),
             observer: None,
             filters: None,
@@ -318,7 +395,7 @@ impl NetClient {
     }
 
     /// Tells the observer of a WebSocket that wasn't opened.
-    pub(crate) fn report_blocked(&self, url: &Url) {
+    pub(crate) fn report_blocked(&self, url: &Url, by: crate::filter::BlockedBy) {
         if let Some(observer) = &self.observer {
             observer(NetRecord {
                 method: "GET".into(),
@@ -330,7 +407,7 @@ impl NetClient {
                 elapsed: Duration::ZERO,
                 from_cache: false,
                 error: Some(NetError::Blocked.to_string()),
-                blocked: true,
+                blocked: Some(by),
             });
         }
     }
@@ -339,7 +416,7 @@ impl NetClient {
         self.filters.as_ref()
     }
 
-    /// Whether the ad blocker stops a request. `top` is the page the user is on: without
+    /// What of the ad blocker stops a request, if anything. `top` is the page the user is on: without
     /// one, the request is for the page itself, or the browser's own. `document` asks.
     pub(crate) async fn is_blocked(
         &self,
@@ -347,15 +424,24 @@ impl NetClient {
         destination: Destination,
         (top, document): (Option<&Url>, Option<&Url>),
         method: &Method,
-    ) -> bool {
+    ) -> Option<crate::filter::BlockedBy> {
         match (&self.filters, top) {
             (Some(f), Some(top)) => f.blocks(url, destination, top, document.unwrap_or(top), method.as_str()).await,
-            _ => false,
+            _ => None,
         }
     }
 
     pub fn https_mode(&self) -> HttpsMode {
-        self.inner.mode
+        self.inner.policy.read().https
+    }
+
+    pub fn policy(&self) -> Arc<Policy> {
+        self.inner.policy.read().clone()
+    }
+
+    /// What every request from now on is made by, of all clones of this client.
+    pub fn set_policy(&self, policy: Policy) {
+        *self.inner.policy.write() = Arc::new(policy);
     }
 
     pub fn cookie_count(&self) -> usize {
@@ -379,29 +465,56 @@ impl NetClient {
 
     /// `document.cookie` for the document `by` at `url`.
     pub fn document_cookie(&self, url: &Url, by: &Asker) -> String {
+        if !self.policy().takes_cookies(url, &by.top) {
+            return String::new();
+        }
         self.inner.cookies.lock().script_cookies(url, by)
     }
 
     /// `document.cookie = value` on the document `by` at `url`.
     pub fn set_document_cookie(&self, url: &Url, by: &Asker, value: &str) {
-        self.inner.cookies.lock().set_from_script(url, by, value);
+        if self.policy().takes_cookies(url, &by.top) {
+            self.inner.cookies.lock().set_from_script(url, by, value);
+        }
     }
 
     /// The `Cookie` header for a request of `by` to `url`.
     pub(crate) fn cookie_header(&self, url: &Url, by: &Asker) -> Option<String> {
+        if !self.policy().takes_cookies(url, &by.top) {
+            return None;
+        }
         self.inner.cookies.lock().header_for(url, &by.top, by.ask(url))
     }
 
     /// Stores a `Set-Cookie` header of the response to one.
     pub(crate) fn store_cookie(&self, url: &Url, by: &Asker, header: &str) {
-        self.inner.cookies.lock().set_from_header(url, &by.top, by.ask(url), header);
+        if self.policy().takes_cookies(url, &by.top) {
+            self.inner.cookies.lock().set_from_header(url, &by.top, by.ask(url), header);
+        }
+    }
+
+    /// Whether requests to `url` on the page `top` (`None`: it is the page) are made over
+    /// HTTPS whatever they say. All those of a secure page are.
+    pub fn is_upgraded(&self, url: &Url, top: Option<&Url>) -> bool {
+        let policy = self.policy();
+        let Some(top) = top else { return policy.https_for(url) != HttpsMode::Permissive };
+        // What the user wants for that very site goes first.
+        let own = policy.sites.get(&crate::cookies::site_of(url)).and_then(|s| s.https);
+        top.scheme() == "https"
+            || match own.unwrap_or_else(|| policy.https_for(top)) {
+                HttpsMode::HttpsOnly => true,
+                HttpsMode::Permissive => false,
+                // The page itself had to do without.
+                HttpsMode::HttpsFirst => top.scheme() != "http",
+            }
     }
 
     /// Applies the HTTPS policy to a URL before it hits the network.
-    pub fn upgrade(&self, mut url: Url) -> Result<Url, NetError> {
+    pub fn upgrade(&self, mut url: Url, top: Option<&Url>) -> Result<Url, NetError> {
+        let mode = if self.is_upgraded(&url, top) { HttpsMode::HttpsOnly } else { HttpsMode::Permissive };
         match url.scheme() {
             "https" => Ok(url),
-            "http" => match self.inner.mode {
+            "http" => match mode {
                 HttpsMode::Permissive => Ok(url),
                 HttpsMode::HttpsOnly | HttpsMode::HttpsFirst => {
                     url.set_scheme("https").map_err(|_| NetError::InvalidUrl(url.to_string()))?;
@@ -441,7 +554,8 @@ impl NetClient {
         is_file: &(dyn Fn(&Response) -> bool + Send + Sync),
     ) -> Result<Fetched, NetError> {
         let asked = self.observer.as_ref().map(|_| (req.method.to_string(), req.url.to_string(), req.destination, Instant::now()));
-        let result = match tokio::time::timeout(self.timeout, self.fetch_inner(req, progress, is_file)).await {
+        let blocked = Mutex::new(None);
+        let result = match tokio::time::timeout(self.timeout, self.fetch_inner(req, progress, is_file, &blocked)).await {
             Ok(r) => r,
             Err(_) => Err(NetError::Timeout),
         };
@@ -460,7 +574,7 @@ impl NetClient {
                 elapsed: started.elapsed(),
                 from_cache: ok.is_some_and(|r| r.from_cache),
                 error: result.as_ref().err().map(ToString::to_string),
-                blocked: matches!(result, Err(NetError::Blocked)),
+                blocked: blocked.into_inner(),
             });
         }
         result
@@ -471,20 +585,29 @@ impl NetClient {
         req: Request,
         progress: Progress<'_>,
         is_file: &(dyn Fn(&Response) -> bool + Send + Sync),
+        blocked: &Mutex<Option<crate::filter::BlockedBy>>,
     ) -> Result<Fetched, NetError> {
         let whole = |r: Response| if is_file(&r) { Fetched::File(Download::whole(r)) } else { Fetched::Page(r) };
         let start = Instant::now();
-        let mut url = self.upgrade(req.url.clone())?;
+        let mut url = self.upgrade(req.url.clone(), req.top_level.as_ref())?;
         // Requests we upgraded ourselves: a failure means the site lacks HTTPS.
         let mut upgraded = url.scheme() != req.url.scheme();
         let mut redirects = 0;
         let mut method = req.method.clone();
         let mut body_bytes = req.body.clone();
         let mut extra = req.headers.clone();
+        // A page of a site without HTTPS, where the user wants it only if there is one: the
+        // address to ask again without. (Once: it may answer by leading back.)
+        let mut plain: Option<Url> = None;
+        let mut fell_back = false;
+        if upgraded {
+            plain = Some(req.url.clone());
+        }
         loop {
             // Each address on the way, or a redirect would lead past it.
-            if self.is_blocked(&url, req.destination, (req.top_level.as_ref(), req.document.as_ref()), &method).await {
-                tracing::debug!(%url, "blocked");
+            if let Some(by) = self.is_blocked(&url, req.destination, (req.top_level.as_ref(), req.document.as_ref()), &method).await {
+                tracing::debug!(%url, list = %by.list, "blocked");
+                *blocked.lock() = Some(by);
                 return Err(NetError::Blocked);
             }
             let by = req.asked_by.clone();
@@ -500,7 +623,11 @@ impl NetClient {
             let mut outgoing = http::HeaderMap::new();
             outgoing.insert(header::USER_AGENT, http::HeaderValue::from_static(USER_AGENT));
             outgoing.insert(header::ACCEPT, http::HeaderValue::from_static(req.destination.accept()));
-            outgoing.insert(header::ACCEPT_LANGUAGE, http::HeaderValue::from_static("en-US,en;q=0.9"));
+            let policy = self.policy();
+            let languages =
+                http::HeaderValue::from_str(&accept_language(policy.languages.iter().map(String::as_str))).ok().filter(|v| !v.is_empty());
+            outgoing.insert(header::ACCEPT_LANGUAGE, languages.unwrap_or(http::HeaderValue::from_static("en-US,en;q=0.9")));
+            let cookies = req.credentials && policy.takes_cookies(&url, &top);
             outgoing.insert(header::ACCEPT_ENCODING, http::HeaderValue::from_static("gzip, deflate, br"));
             for (k, v) in &extra {
                 let Ok(value) = http::HeaderValue::from_str(v) else { continue };
@@ -523,7 +650,7 @@ impl NetClient {
                 // Byte ranges must match uncompressed file offsets, and aren't keyed in the cache.
                 outgoing.insert(header::ACCEPT_ENCODING, http::HeaderValue::from_static("identity"));
             }
-            if req.credentials
+            if cookies
                 && let Some(c) = self.inner.cookies.lock().header_for(&url, &top, ask)
                 && let Ok(value) = http::HeaderValue::from_str(&c)
             {
@@ -563,15 +690,37 @@ impl NetClient {
             }
             let http_req =
                 builder.body(Full::new(body_bytes.clone().unwrap_or_default())).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
-            let resp = self.inner.client.request(http_req).await.map_err(|e| match classify(&url, e) {
-                NetError::Connect(_) | NetError::Tls(_) | NetError::Http(_) if upgraded => {
-                    NetError::HttpsOnly(url.host_str().unwrap_or_default().to_string())
+            let asked = self.inner.client.request(http_req);
+            // A site without HTTPS may not even say so: it has less time where there is another way.
+            let first = plain.is_some()
+                && !fell_back
+                && req.top_level.is_none()
+                && method.is_safe()
+                && policy.https_for(&url) == HttpsMode::HttpsFirst;
+            let answer = if first {
+                match tokio::time::timeout(HTTPS_FIRST_WAIT, asked).await {
+                    Ok(a) => a.map_err(|e| classify(&url, e)),
+                    Err(_) => Err(NetError::Timeout),
                 }
-                e => e,
-            })?;
+            } else {
+                asked.await.map_err(|e| classify(&url, e))
+            };
+            let resp = match answer {
+                Ok(r) => r,
+                Err(NetError::Connect(_) | NetError::Tls(_) | NetError::Http(_) | NetError::Timeout) if upgraded && first => {
+                    tracing::info!(%url, "no HTTPS: asking without");
+                    (fell_back, upgraded) = (true, false);
+                    url = plain.take().unwrap_or(url);
+                    continue;
+                }
+                Err(NetError::Connect(_) | NetError::Tls(_) | NetError::Http(_)) if upgraded => {
+                    return Err(NetError::HttpsOnly(url.host_str().unwrap_or_default().to_string()));
+                }
+                Err(e) => return Err(e),
+            };
             let (parts, mut body) = resp.into_parts();
 
-            for v in parts.headers.get_all(header::SET_COOKIE).iter().filter(|_| req.credentials) {
+            for v in parts.headers.get_all(header::SET_COOKIE).iter().filter(|_| cookies) {
                 if let Ok(s) = v.to_str() {
                     self.inner.cookies.lock().set_from_header(&url, &top, ask, s);
                 }
@@ -595,8 +744,13 @@ impl NetClient {
                         body_bytes = None;
                         extra.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("content-"));
                     }
-                    upgraded = next.scheme() == "http" && self.inner.mode != HttpsMode::Permissive;
-                    url = self.upgrade(next)?;
+                    // (A site that has just shown that it has no HTTPS isn't asked for it again.)
+                    let same = fell_back && next.host_str() == url.host_str() && next.scheme() == "http";
+                    upgraded = next.scheme() == "http" && !same && self.is_upgraded(&next, req.top_level.as_ref());
+                    plain = upgraded.then(|| next.clone());
+                    // Another site may have it, or may not.
+                    fell_back = same;
+                    url = if same { next } else { self.upgrade(next, req.top_level.as_ref())? };
                     continue;
                 }
             }
@@ -739,6 +893,55 @@ mod tests {
         let br: &[u8] = &[0x0b, 0x02, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x03];
         assert_eq!(&decode_body("br", Bytes::from_static(br)).unwrap()[..], b"hello");
         assert!(decode_body("gzip", Bytes::from_static(b"not gzip")).is_err());
+    }
+
+    /// All, a page and a site of their own: which of them counts.
+    #[tokio::test]
+    async fn https_goes_by_the_page_and_by_the_site() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let of = |https, site: &str, own| Policy {
+            https,
+            sites: [(site.to_string(), SitePolicy { https: Some(own), ..Default::default() })].into(),
+            ..Default::default()
+        };
+        let net = NetClient::new(HttpsMode::HttpsOnly);
+        let (old, bank) = (u("http://old.test/"), u("http://www.bank.test/a"));
+        assert!(net.is_upgraded(&bank, None) && net.is_upgraded(&bank, Some(&old)));
+        net.set_policy(of(HttpsMode::HttpsOnly, "old.test", HttpsMode::Permissive));
+        assert!(!net.is_upgraded(&old, None) && !net.is_upgraded(&bank, Some(&old)) && net.is_upgraded(&bank, None));
+        assert!(net.is_upgraded(&old, Some(&u("https://a.test/"))), "never on a secure page");
+        net.set_policy(of(HttpsMode::Permissive, "bank.test", HttpsMode::HttpsOnly));
+        assert!(net.is_upgraded(&bank, Some(&old)) && !net.is_upgraded(&u("http://x.test/"), Some(&old)));
+        net.set_policy(of(HttpsMode::HttpsFirst, "bank.test", HttpsMode::HttpsOnly));
+        assert!(!net.is_upgraded(&u("http://old.test/a.css"), Some(&old)), "a page without HTTPS has its files");
+        assert!(net.is_upgraded(&bank, Some(&old)) && net.is_upgraded(&old, None));
+    }
+
+    /// Without HTTPS a page comes all the same, also from the next server it leads to.
+    #[tokio::test]
+    async fn https_first_does_without() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0; 2048];
+                    let n = c.read(&mut buf).await.unwrap_or(0);
+                    let at = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let answer = if at.starts_with("GET /go") {
+                        format!("HTTP/1.1 302 x\r\nLocation: http://localhost:{port}/end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()
+                    };
+                    let _ = c.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        let net = NetClient::new(HttpsMode::HttpsFirst);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/go")).unwrap();
+        let r = net.fetch(Request::document(url), &|_, _| {}).await.unwrap();
+        assert_eq!((r.url.scheme(), r.url.path(), &r.body[..]), ("http", "/end", &b"ok"[..]));
     }
 
     #[test]

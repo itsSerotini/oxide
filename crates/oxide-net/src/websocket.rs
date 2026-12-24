@@ -156,13 +156,15 @@ impl NetClient {
     /// Opens a WebSocket to `url` for a page of `origin` (its serialized origin), the
     /// document `by`, offering `protocols`.
     pub async fn websocket(&self, url: &Url, protocols: &[String], origin: &str, by: &Asker) -> Result<Connection, NetError> {
-        let http = self.upgrade(http_equivalent(url)?)?;
+        let http = self.upgrade(http_equivalent(url)?, Some(&by.top))?;
         let secure = http.scheme() == "https";
         let mut ws_url = http.clone();
         ws_url.set_scheme(if secure { "wss" } else { "ws" }).map_err(|_| NetError::InvalidUrl(url.to_string()))?;
         ws_url.set_fragment(None);
-        if self.is_blocked(&ws_url, crate::Destination::Socket, (Some(&by.top), Some(&by.document)), &http::Method::GET).await {
-            self.report_blocked(&ws_url);
+        if let Some(why) =
+            self.is_blocked(&ws_url, crate::Destination::Socket, (Some(&by.top), Some(&by.document)), &http::Method::GET).await
+        {
+            self.report_blocked(&ws_url, why);
             return Err(NetError::Blocked);
         }
         let host = http.host_str().ok_or_else(|| NetError::InvalidUrl(url.to_string()))?.to_string();
@@ -275,6 +277,9 @@ mod tests {
         let top = Asker::page(&Url::parse("https://a.test/").unwrap());
         let bad = net.websocket(&Url::parse("ftp://a.test/").unwrap(), &[], "https://a.test", &top).await;
         assert!(matches!(bad, Err(NetError::UnsupportedScheme(_))));
-        assert_eq!(net.upgrade(http_equivalent(&Url::parse("ws://a.test:80/x").unwrap()).unwrap()).unwrap().as_str(), "https://a.test/x");
+        assert_eq!(
+            net.upgrade(http_equivalent(&Url::parse("ws://a.test:80/x").unwrap()).unwrap(), None).unwrap().as_str(),
+            "https://a.test/x"
+        );
     }
 }

@@ -17,7 +17,10 @@ pub mod filter;
 pub mod schema;
 pub mod websocket;
 
-pub use client::{Destination, NetClient, NetObserver, NetRecord, Progress, Request, Response, USER_AGENT};
+pub use client::{
+    Autoplay, CookiePolicy, Destination, NetClient, NetObserver, NetRecord, Policy, Progress, Request, Response, SitePolicy, USER_AGENT,
+    accept_language,
+};
 pub use cookies::Asker;
 pub use download::{Download, Fetched};
 pub use http::{HeaderName, Method};
@@ -29,10 +32,15 @@ pub enum HttpsMode {
     /// Upgrade every request to HTTPS and refuse to fall back. The Oxide default.
     #[default]
     HttpsOnly,
-    /// Try HTTPS first (fallback UI arrives with interstitials).
+    /// Try HTTPS first; a page of a site that has none is loaded without.
     HttpsFirst,
     /// Load what the page asks for.
     Permissive,
+}
+
+/// Words as they stand in the query of an address.
+pub fn form_encode(words: &str) -> String {
+    url::form_urlencoded::byte_serialize(words.as_bytes()).collect()
 }
 
 /// Security state of a loaded document, as shown in the omnibox.
@@ -113,9 +121,9 @@ mod tests {
     #[tokio::test]
     async fn https_only_upgrades_http() {
         let c = NetClient::new(HttpsMode::HttpsOnly);
-        let u = c.upgrade(Url::parse("http://example.com:80/a").unwrap()).unwrap();
+        let u = c.upgrade(Url::parse("http://example.com:80/a").unwrap(), None).unwrap();
         assert_eq!(u.as_str(), "https://example.com/a");
-        assert!(matches!(c.upgrade(Url::parse("ftp://x.org").unwrap()), Err(NetError::UnsupportedScheme(_))));
+        assert!(matches!(c.upgrade(Url::parse("ftp://x.org").unwrap(), None), Err(NetError::UnsupportedScheme(_))));
     }
 
     /// Hits the real network; run with `cargo test -p oxide-net -- --ignored`.

@@ -27,17 +27,169 @@ use crate::cookies::site_of;
 
 /// A list and where it is kept up to date.
 struct Source {
-    /// Its file's name, without the ending.
+    /// Its name in the settings, and its file's, without the ending.
     file: &'static str,
+    title: &'static str,
+    about: &'static str,
     url: &'static str,
 }
 
-/// Both by the EasyList authors (<https://easylist.to/>), under GPL 3 or CC BY-SA 3.0. Oxide
-/// doesn't contain them; it gets them for the user.
-const SOURCES: [Source; 2] = [
-    Source { file: "easylist", url: "https://easylist.to/easylist/easylist.txt" },
-    Source { file: "easyprivacy", url: "https://easylist.to/easylist/easyprivacy.txt" },
+/// By the EasyList authors (<https://easylist.to/>) and those who write its companions,
+/// under GPL 3 or CC BY-SA 3.0. Oxide doesn't contain them; it gets them for the user.
+const SOURCES: [Source; 15] = [
+    Source {
+        file: "easylist",
+        title: "EasyList",
+        about: "Ads, on sites in English and most others",
+        url: "https://easylist.to/easylist/easylist.txt",
+    },
+    Source { file: "easyprivacy", title: "EasyPrivacy", about: "Trackers", url: "https://easylist.to/easylist/easyprivacy.txt" },
+    Source {
+        file: "annoyances",
+        title: "Fanboy's Annoyances",
+        about: "Cookie notices, boxes over pages, social buttons",
+        url: "https://easylist.to/easylist/fanboy-annoyance.txt",
+    },
+    Source {
+        file: "social",
+        title: "Fanboy's Social",
+        about: "Buttons and boxes of social networks",
+        url: "https://easylist.to/easylist/fanboy-social.txt",
+    },
+    Source {
+        file: "antiadblock",
+        title: "Adblock Warning Removal",
+        about: "Notes that ask to turn the blocker off",
+        url: "https://easylist-downloads.adblockplus.org/antiadblockfilters.txt",
+    },
+    Source {
+        file: "portuguese",
+        title: "EasyList Portuguese",
+        about: "Ads on sites in Portuguese",
+        url: "https://easylist-downloads.adblockplus.org/easylistportuguese.txt",
+    },
+    Source {
+        file: "spanish",
+        title: "EasyList Spanish",
+        about: "Ads on sites in Spanish",
+        url: "https://easylist-downloads.adblockplus.org/easylistspanish.txt",
+    },
+    Source {
+        file: "german",
+        title: "EasyList Germany",
+        about: "Ads on sites in German",
+        url: "https://easylist.to/easylistgermany/easylistgermany.txt",
+    },
+    Source {
+        file: "french",
+        title: "Liste FR",
+        about: "Ads on sites in French",
+        url: "https://easylist-downloads.adblockplus.org/liste_fr.txt",
+    },
+    Source {
+        file: "italian",
+        title: "EasyList Italy",
+        about: "Ads on sites in Italian",
+        url: "https://easylist-downloads.adblockplus.org/easylistitaly.txt",
+    },
+    Source {
+        file: "dutch",
+        title: "EasyList Dutch",
+        about: "Ads on sites in Dutch",
+        url: "https://easylist-downloads.adblockplus.org/easylistdutch.txt",
+    },
+    Source {
+        file: "polish",
+        title: "EasyList Polish",
+        about: "Ads on sites in Polish",
+        url: "https://easylist-downloads.adblockplus.org/easylistpolish.txt",
+    },
+    Source {
+        file: "chinese",
+        title: "EasyList China",
+        about: "Ads on sites in Chinese",
+        url: "https://easylist-downloads.adblockplus.org/easylistchina.txt",
+    },
+    Source {
+        file: "russian",
+        title: "RU AdList",
+        about: "Ads on sites in Russian and Ukrainian",
+        url: "https://easylist-downloads.adblockplus.org/advblock.txt",
+    },
+    Source {
+        file: "arabic",
+        title: "Liste AR",
+        about: "Ads on sites in Arabic",
+        url: "https://easylist-downloads.adblockplus.org/Liste_AR.txt",
+    },
 ];
+
+/// The names of the lists Oxide knows.
+pub fn list_names() -> &'static [&'static str] {
+    static NAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| SOURCES.iter().map(|s| s.file).collect());
+    &NAMES
+}
+
+/// What a list Oxide knows is called, and what it is for.
+pub fn about(name: &str) -> Option<(&'static str, &'static str)> {
+    SOURCES.iter().find(|s| s.file == name).map(|s| (s.title, s.about))
+}
+
+/// What requests are matched with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lists {
+    /// Names of lists Oxide knows.
+    pub known: Vec<String>,
+    /// `https:` addresses of others.
+    pub own: Vec<String>,
+    /// The user's rules.
+    pub rules: Vec<String>,
+}
+
+impl Default for Lists {
+    fn default() -> Self {
+        Self { known: vec!["easylist".into(), "easyprivacy".into()], own: Vec::new(), rules: Vec::new() }
+    }
+}
+
+/// A list in use, on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept {
+    file: String,
+    title: String,
+    url: String,
+    /// Anyone's: it may be short, and need not say what it is.
+    own: bool,
+}
+
+impl Lists {
+    fn kept(&self) -> Vec<Kept> {
+        let known = SOURCES.iter().filter(|s| self.known.iter().any(|n| n == s.file));
+        let mut all: Vec<Kept> =
+            known.map(|s| Kept { file: s.file.into(), title: s.title.into(), url: s.url.into(), own: false }).collect();
+        for url in &self.own {
+            let k = Kept { file: format!("{OWN}{:016x}", name_of(url)), title: short_title(url), url: url.clone(), own: true };
+            if !all.contains(&k) {
+                all.push(k);
+            }
+        }
+        all
+    }
+}
+
+/// How files of the user's own lists begin.
+const OWN: &str = "own-";
+
+/// A name for an address that stays the same (FNV-1a).
+fn name_of(url: &str) -> u64 {
+    url.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+fn short_title(url: &str) -> String {
+    let Ok(u) = Url::parse(url) else { return url.into() };
+    let file = u.path_segments().and_then(|mut s| s.next_back()).unwrap_or_default();
+    format!("{file} ({})", u.host_str().unwrap_or_default()).trim_start().to_string()
+}
 
 /// The most a list may be.
 const MAX_LIST: usize = 24 << 20;
@@ -49,6 +201,8 @@ const START_WAIT: Duration = Duration::from_secs(2);
 const GET_WAIT: Duration = Duration::from_secs(180);
 /// How much of a request's address is matched.
 const MAX_ADDRESS: usize = 8 << 10;
+/// How long the lists may still change before they are read: the user may be writing rules.
+const CHANGE_WAIT: Duration = Duration::from_millis(500);
 /// How often a list is asked for, whatever it says, and how often if it says nothing.
 const OFTEN: Duration = Duration::from_secs(12 * 3600);
 const SELDOM: Duration = Duration::from_secs(14 * 86400);
@@ -67,7 +221,30 @@ pub struct Status {
     pub updating: bool,
     /// Why the last update didn't work.
     pub problem: Option<String>,
+    /// Each list in use.
+    pub lists: Vec<ListStatus>,
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListStatus {
+    /// Its name in the settings, or its address.
+    pub name: String,
+    /// `None`: it isn't here yet.
+    pub rules: Option<usize>,
+    pub problem: Option<String>,
+}
+
+/// Why a request wasn't made.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BlockedBy {
+    /// What the list is called.
+    pub list: Arc<str>,
+    /// The rule, if it is the user's own.
+    pub rule: Option<String>,
+}
+
+/// What the user's own rules are called where lists are named.
+pub const MY_RULES: &str = "My rules";
 
 /// What to hide on a page.
 #[derive(Debug, Default)]
@@ -82,9 +259,25 @@ pub struct Hide {
 #[derive(Clone)]
 pub struct Filters(Arc<Shared>);
 
+/// A list that is ready for use.
+struct Compiled {
+    title: Arc<str>,
+    engine: Engine,
+    rules: usize,
+    /// What it was made from: its file and that one's time, or the user's rules.
+    from: (String, Option<SystemTime>),
+    /// What it hides wherever it isn't told not to.
+    everywhere: HashSet<String>,
+}
+
+type Engines = Arc<Vec<Arc<Compiled>>>;
+
 struct Shared {
     dir: Option<PathBuf>,
-    engine: RwLock<Option<Arc<Engine>>>,
+    lists: Mutex<Lists>,
+    /// `lists` isn't what is in use.
+    changed: AtomicBool,
+    engines: RwLock<Engines>,
     /// The copies on disk are still being read.
     reading: tokio::sync::watch::Sender<bool>,
     off: AtomicBool,
@@ -106,21 +299,23 @@ impl std::fmt::Debug for Filters {
 impl Filters {
     /// Keeps its lists in `dir`. They are read, and kept up to date, from [`Filters::start`] on.
     pub fn new(dir: PathBuf) -> Self {
-        let some = SOURCES.iter().any(|s| path(&dir, s).exists());
+        let some = Lists::default().kept().iter().any(|s| path(&dir, s).exists());
         Self::with(Some(dir), some)
     }
 
     /// With these rules, for good.
     pub fn of_rules(rules: &str) -> Self {
         let me = Self::with(None, false);
-        me.put(build(&[rules.to_string()]).unwrap_or_default());
+        me.put(build("test".into(), rules, (String::new(), None), false).into_iter().map(Arc::new).collect());
         me
     }
 
     fn with(dir: Option<PathBuf>, reading: bool) -> Self {
         Self(Arc::new(Shared {
             dir,
-            engine: RwLock::default(),
+            lists: Mutex::default(),
+            changed: AtomicBool::new(false),
+            engines: RwLock::default(),
             reading: tokio::sync::watch::Sender::new(reading),
             off: AtomicBool::new(false),
             off_sites: RwLock::default(),
@@ -147,6 +342,13 @@ impl Filters {
                     () = me.0.now.notified() => {}
                     () = tokio::time::sleep(wait) => {}
                 }
+                if me.0.changed.swap(false, Ordering::Relaxed) {
+                    while tokio::time::timeout(CHANGE_WAIT, me.0.now.notified()).await.is_ok() {}
+                    me.0.changed.store(false, Ordering::Relaxed);
+                    me.reload(&dir).await;
+                    me.0.reading.send_replace(false);
+                    changed();
+                }
                 let failed = me.0.status.lock().problem.is_some();
                 let asked = me.0.asked.swap(false, Ordering::Relaxed);
                 // While it is off, nothing is asked of anyone.
@@ -172,6 +374,23 @@ impl Filters {
                 };
             }
         });
+    }
+
+    /// The lists to use from now on. They are read, and got, soon ([`Filters::start`]).
+    pub fn set_lists(&self, lists: Lists) {
+        let mut now = self.0.lists.lock();
+        if *now == lists {
+            return;
+        }
+        // Requests that come before they are read wait for them.
+        if let Some(dir) = &self.0.dir
+            && (!lists.rules.is_empty() || lists.kept().iter().any(|k| path(dir, k).exists()))
+        {
+            self.0.reading.send_replace(true);
+        }
+        *now = lists;
+        self.0.changed.store(true, Ordering::Relaxed);
+        self.0.now.notify_one();
     }
 
     /// Asks for new lists now.
@@ -222,31 +441,31 @@ impl Filters {
     }
 
     /// The lists, once they are read. Requests wait for that, though not long.
-    async fn engine(&self) -> Option<Arc<Engine>> {
+    async fn engines(&self) -> Engines {
         let mut reading = self.0.reading.subscribe();
         if *reading.borrow() {
             let _ = tokio::time::timeout(START_WAIT, reading.wait_for(|r| !r)).await;
         }
-        self.0.engine.read().clone()
+        self.0.engines.read().clone()
     }
 
-    /// Whether a request of a page isn't to be made. `top`: the page the user is on, whose
-    /// site may be left alone. `document`: what asks, which rules go by.
-    pub(crate) async fn blocks(&self, url: &Url, destination: Destination, top: &Url, document: &Url, method: &str) -> bool {
-        let Some(kind) = kind(destination) else { return false };
+    /// Which list keeps a request of a page from being made, if one does. `top`: the page
+    /// the user is on, whose site may be left alone. `document`: what asks, which rules go by.
+    pub(crate) async fn blocks(&self, url: &Url, destination: Destination, top: &Url, document: &Url, method: &str) -> Option<BlockedBy> {
+        let kind = kind(destination)?;
         if !self.is_on_for(top) {
-            return false;
+            return None;
         }
-        let Some(engine) = self.engine().await else { return false };
+        let engines = self.engines().await;
         // Rules look at the start of an address; a page may make it megabytes long.
         let address = &url.as_str()[..url.as_str().len().min(MAX_ADDRESS)];
         // Lists and addresses are both from strangers: a fault in matching blocks nothing.
         let matched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            AdRequest::new(address, document.as_str(), kind, method).is_ok_and(|r| engine.check_network_request(&r).should_block())
+            matching(&engines, &AdRequest::new(address, document.as_str(), kind, method).ok()?)
         }));
         matched.unwrap_or_else(|_| {
             tracing::warn!(%url, "the ad blocker failed");
-            false
+            None
         })
     }
 
@@ -255,12 +474,23 @@ impl Filters {
         if !self.is_on_for(top) || !matches!(document.scheme(), "http" | "https") {
             return None;
         }
-        let engine = self.engine().await?;
+        let engines = self.engines().await;
+        if engines.is_empty() {
+            return None;
+        }
         let document = document.to_string();
         // Off the threads that serve the network. A panic there only fails the task.
         let find = move || {
-            let r = engine.url_cosmetic_resources(&document);
-            Hide { selectors: r.hide_selectors.into_iter().collect(), exceptions: r.exceptions, only_named: r.generichide }
+            let all: Vec<_> = engines.iter().map(|c| (c, c.engine.url_cosmetic_resources(&document))).collect();
+            // What one list says not to hide, the others don't either.
+            let only_named = all.iter().any(|(_, r)| r.generichide);
+            let exceptions: HashSet<String> = all.iter().flat_map(|(_, r)| r.exceptions.iter().cloned()).collect();
+            let mut selectors: Vec<String> = Vec::new();
+            for (c, r) in all {
+                let mine = r.hide_selectors.into_iter();
+                selectors.extend(mine.filter(|s| !(exceptions.contains(s) || only_named && c.everywhere.contains(s))));
+            }
+            Hide { selectors, exceptions, only_named }
         };
         tokio::task::spawn_blocking(find).await.ok()
     }
@@ -275,87 +505,162 @@ impl Filters {
         if hide.only_named {
             return Vec::new();
         }
-        let Some(engine) = self.0.engine.read().clone() else { return Vec::new() };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.hidden_class_id_selectors(classes, ids, &hide.exceptions)))
-            .unwrap_or_default()
+        let engines = self.0.engines.read().clone();
+        let (classes, ids): (Vec<&str>, Vec<&str>) = (classes.into_iter().collect(), ids.into_iter().collect());
+        let find = || engines.iter().flat_map(|c| c.engine.hidden_class_id_selectors(&classes, &ids, &hide.exceptions)).collect();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(find)).unwrap_or_default()
     }
 
-    fn put(&self, (engine, rules): (Option<Engine>, usize)) {
-        *self.0.engine.write() = engine.map(Arc::new);
-        self.0.status.lock().rules = rules;
+    fn put(&self, engines: Vec<Arc<Compiled>>) {
+        self.0.status.lock().rules = engines.iter().map(|c| c.rules).sum();
+        *self.0.engines.write() = Arc::new(engines);
     }
 
-    /// Uses the lists on disk.
+    /// Uses the lists on disk, and the user's rules. What hasn't changed isn't compiled again.
     async fn reload(&self, dir: &Path) {
         let t = std::time::Instant::now();
-        let from = dir.to_path_buf();
+        // (One lock after the other: `set_lists` has both, the other way round.)
+        let lists = self.0.lists.lock().clone();
+        let (from, old) = (dir.to_path_buf(), self.0.engines.read().clone());
+        let kept = lists.kept();
+        let of = kept.clone();
         let read = tokio::task::spawn_blocking(move || {
-            let lists: Vec<String> = SOURCES
-                .iter()
-                .filter_map(|s| {
-                    let p = path(&from, s);
-                    let text = read_list(&p)?;
-                    match check(&text, 0) {
-                        Ok(_) => Some(text),
-                        Err(why) => {
-                            // It is asked for again as if there were none.
-                            tracing::warn!(list = s.file, why, "a filter list on disk is damaged");
-                            let _ = std::fs::remove_file(p);
-                            None
-                        }
-                    }
-                })
-                .collect();
-            if lists.is_empty() { None } else { build(&lists) }
+            // Files of lists the user no longer has.
+            for f in std::fs::read_dir(&from).into_iter().flatten().flatten() {
+                let name = f.file_name().to_string_lossy().into_owned();
+                if name.starts_with(OWN) && !of.iter().any(|k| name.starts_with(&k.file)) {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+            let mut all: Vec<Option<Arc<Compiled>>> = Vec::new();
+            std::thread::scope(|s| {
+                let each: Vec<_> = of
+                    .iter()
+                    .map(|k| {
+                        let (from, old) = (&from, &old);
+                        s.spawn(move || {
+                            let made_from = (k.file.clone(), Some(checked(from, k)?));
+                            if let Some(c) = old.iter().find(|c| c.from == made_from) {
+                                return Some(c.clone());
+                            }
+                            let p = path(from, k);
+                            let text = read_list(&p)?;
+                            let built = match check(&text, 0, k.own) {
+                                Ok(_) => build(k.title.as_str().into(), &text, made_from, false),
+                                Err(why) => {
+                                    tracing::warn!(list = k.file, why, "a filter list on disk is damaged");
+                                    None
+                                }
+                            };
+                            if built.is_none() {
+                                // It is asked for again as if there were none.
+                                let _ = std::fs::remove_file(p);
+                            }
+                            built.map(Arc::new)
+                        })
+                    })
+                    .collect();
+                all.extend(each.into_iter().map(|h| h.join().ok().flatten()));
+            });
+            if !lists.rules.is_empty() {
+                let text = lists.rules.join("\n");
+                let made_from = (text.clone(), None);
+                all.push(match old.iter().find(|c| c.from == made_from) {
+                    Some(c) => Some(c.clone()),
+                    None => build(MY_RULES.into(), &text, made_from, true).map(Arc::new),
+                });
+            }
+            all
         })
         .await;
-        if let Ok(Some(built)) = read {
-            self.put(built);
-            let mut s = self.0.status.lock();
-            s.updated = SOURCES.iter().map(|l| checked(dir, l)).min().flatten();
-            tracing::info!(rules = s.rules, ms = t.elapsed().as_millis() as u64, "filter lists ready");
-        }
+        let Ok(built) = read else { return };
+        let rules: Vec<Option<usize>> = built.iter().map(|c| c.as_ref().map(|c| c.rules)).collect();
+        self.put(built.into_iter().flatten().collect());
+        let mut s = self.0.status.lock();
+        let was = std::mem::take(&mut s.lists);
+        let all = kept.iter().zip(rules).map(|(k, rules)| {
+            let name = if k.own { k.url.clone() } else { k.file.clone() };
+            let problem = was.iter().find(|l| l.name == name).and_then(|l| l.problem.clone());
+            ListStatus { name, rules, problem }
+        });
+        s.lists = all.collect();
+        s.updated = kept.iter().map(|l| checked(dir, l)).min().flatten();
+        tracing::info!(rules = s.rules, ms = t.elapsed().as_millis() as u64, "filter lists ready");
     }
 
     /// How long until a list is to be asked for again.
     fn due_in(&self, dir: &Path) -> Duration {
-        let of = |s: &Source| {
+        let of = |s: &Kept| {
             let age = checked(dir, s)?.elapsed().unwrap_or(Duration::MAX);
             Some(expires(&path(dir, s)).saturating_sub(age))
         };
-        SOURCES.iter().map(|s| of(s).unwrap_or_default()).min().unwrap_or_default()
+        self.0.lists.lock().kept().iter().map(|s| of(s).unwrap_or_default()).min().unwrap_or(SELDOM)
     }
 
     /// Gets the lists that are due (`all`: every one), and uses them.
     async fn update(&self, net: &NetClient, dir: &Path, all: bool) -> Result<(), String> {
         let mut problem = Ok(());
         let mut new = false;
-        for s in &SOURCES {
+        let kept = self.0.lists.lock().kept();
+        for s in &kept {
             let p = path(dir, s);
             let due = checked(dir, s).is_none_or(|t| t.elapsed().unwrap_or(Duration::MAX) >= expires(&p));
             if !due && !all {
                 continue;
             }
-            match get(net, s, &p).await {
+            let got = get(net, s, &p).await;
+            let name = if s.own { &s.url } else { &s.file };
+            if let Some(l) = self.0.status.lock().lists.iter_mut().find(|l| l.name == *name) {
+                l.problem = got.as_ref().err().cloned();
+            }
+            match got {
                 Ok(changed) => new |= changed,
-                Err(why) => problem = Err(why),
+                Err(why) => problem = Err(format!("{}: {why}", s.title)),
             }
         }
         if new {
             self.reload(dir).await;
         } else {
-            self.0.status.lock().updated = SOURCES.iter().map(|l| checked(dir, l)).min().flatten();
+            self.0.status.lock().updated = kept.iter().map(|l| checked(dir, l)).min().flatten();
         }
         problem
     }
 }
 
-fn path(dir: &Path, s: &Source) -> PathBuf {
+/// The list that blocks a request. An exception in any of them lets it pass, but for rules
+/// that are marked as important.
+fn matching(engines: &[Arc<Compiled>], r: &AdRequest) -> Option<BlockedBy> {
+    let mut by = None;
+    for (i, c) in engines.iter().enumerate() {
+        let m = c.engine.check_network_request_subset(r, by.is_some(), false);
+        if m.important || by.is_none() && m.filter.is_some() {
+            let rule = m.filter.as_ref().and_then(|f| f.raw_line.clone()).filter(|_| c.from.1.is_none());
+            let found = BlockedBy { list: c.title.clone(), rule: rule.map(|r| r.to_string()) };
+            if m.important {
+                return Some(found);
+            }
+            by = Some((i, found));
+        }
+        if m.exception.is_some() {
+            // (An important rule of a later list would still count.)
+            let rest = &engines[i + 1..];
+            return rest.iter().find_map(|c| {
+                let m = c.engine.check_network_request_subset(r, true, false);
+                m.important.then(|| BlockedBy { list: c.title.clone(), rule: None })
+            });
+        }
+    }
+    let (i, found) = by?;
+    let excepted = engines[..i].iter().any(|c| c.engine.check_network_request_subset(r, true, false).exception.is_some());
+    (!excepted).then_some(found)
+}
+
+fn path(dir: &Path, s: &Kept) -> PathBuf {
     dir.join(format!("{}.txt", s.file))
 }
 
 /// When a list was last known to be current: its file's time.
-fn checked(dir: &Path, s: &Source) -> Option<SystemTime> {
+fn checked(dir: &Path, s: &Kept) -> Option<SystemTime> {
     std::fs::metadata(path(dir, s)).ok()?.modified().ok()
 }
 
@@ -380,61 +685,65 @@ fn expires(p: &Path) -> Duration {
 }
 
 /// Whether `text` is a filter list, and how many rules it has. `before`: how many it had.
-fn check(text: &str, before: usize) -> Result<usize, String> {
+/// `own`: one the user chose, which may be short and may not say what it is.
+fn check(text: &str, before: usize, own: bool) -> Result<usize, String> {
     if text.len() > MAX_LIST {
         return Err("it is too large".into());
     }
     let head = text.trim_start_matches('\u{feff}').lines().next().unwrap_or_default();
-    if !head.starts_with("[Adblock") {
+    if !head.starts_with("[Adblock") && (!own || head.trim_start().starts_with(['<', '{']) || text.contains('\0')) {
         return Err("it isn't a filter list".into());
     }
-    let rules = text.lines().skip(1).filter(|l| !l.trim().is_empty() && !l.starts_with('!')).count();
-    if rules < MIN_RULES || rules < before / 2 {
+    let rules = count(text);
+    if rules < if own { 1 } else { MIN_RULES } || !own && rules < before / 2 {
         return Err(format!("it has only {rules} rules"));
     }
     Ok(rules)
 }
 
-/// Compiles lists, which takes a moment. `None` if it can't be done.
-fn build(lists: &[String]) -> Option<(Option<Engine>, usize)> {
-    let rules = lists.iter().flat_map(|l| l.lines()).filter(|l| !l.is_empty() && !l.starts_with(['!', '['])).count();
+fn count(text: &str) -> usize {
+    text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with(['!', '['])).count()
+}
+
+/// Compiles a list, which takes a moment. `None` if it can't be done. `keep`: with its
+/// rules as they are written.
+fn build(title: Arc<str>, text: &str, from: (String, Option<SystemTime>), keep: bool) -> Option<Compiled> {
     std::panic::catch_unwind(|| {
-        let mut set = FilterSet::new(false);
-        for l in lists {
-            set.add_filter_list(l.clone(), ParseOptions::default());
-        }
-        (Some(Engine::new_with_filter_set(set)), rules)
+        let mut set = FilterSet::new(keep);
+        set.add_filter_list(text.to_string(), ParseOptions::default());
+        let engine = Engine::new_with_filter_set(set);
+        let everywhere = engine.url_cosmetic_resources("https://nowhere.invalid/").hide_selectors;
+        Compiled { title, engine, rules: count(text), from, everywhere }
     })
     .ok()
 }
 
 /// Gets one list. True if it differs from the copy there was, which it replaces.
-async fn get(net: &NetClient, s: &Source, to: &Path) -> Result<bool, String> {
-    let url = Url::parse(s.url).map_err(|e| e.to_string())?;
+async fn get(net: &NetClient, s: &Kept, to: &Path) -> Result<bool, String> {
+    let url = Url::parse(&s.url).map_err(|e| e.to_string())?;
     // It says nothing about the user, and takes nothing from the answer but the list.
     // The cache may know that the list is still the same, but not decide that by itself.
     let headers = vec![("cache-control".into(), "no-cache".into())];
     let req = Request { credentials: false, destination: Destination::Fetch, headers, ..Request::document(url) };
-    let r = net.with_timeout(GET_WAIT).fetch(req, &|_, _| {}).await.map_err(|e| format!("{}: {e}", s.file))?;
+    let r = net.with_timeout(GET_WAIT).fetch(req, &|_, _| {}).await.map_err(|e| e.to_string())?;
     if !r.status.is_success() || r.url.scheme() != "https" {
-        return Err(format!("{}: the server answered with {}", s.file, r.status.as_u16()));
+        return Err(format!("the server answered with {}", r.status.as_u16()));
     }
-    let (name, to) = (s.file, to.to_path_buf());
+    let (own, to) = (s.own, to.to_path_buf());
     tokio::task::spawn_blocking(move || {
         let text = std::str::from_utf8(&r.body).map_err(|_| "it isn't text".to_string());
-        save(&to, text?)
+        save(&to, text?, own)
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| format!("{name}: {e}"))
 }
 
 /// Puts a list that is in order in the place of the last one. True if it is another.
-fn save(to: &Path, text: &str) -> Result<bool, String> {
+fn save(to: &Path, text: &str, own: bool) -> Result<bool, String> {
     let old = read_list(to).unwrap_or_default();
-    check(text, check(&old, 0).unwrap_or(0))?;
+    check(text, check(&old, 0, own).unwrap_or(0), own)?;
     // One that can't be compiled mustn't replace one that can.
-    if text != old && build(&[text.to_string()]).is_none() {
+    if text != old && build("".into(), text, (String::new(), None), false).is_none() {
         return Err("it can't be used".into());
     }
     let io = |e: std::io::Error| format!("it can't be saved ({e})");
@@ -475,7 +784,7 @@ mod tests {
     }
 
     async fn blocked(f: &Filters, u: &str, d: Destination, top: &str) -> bool {
-        f.blocks(&url(u), d, &url(top), &url(top), "GET").await
+        f.blocks(&url(u), d, &url(top), &url(top), "GET").await.is_some()
     }
 
     #[tokio::test]
@@ -511,7 +820,7 @@ mod tests {
     async fn rules_go_by_the_document_that_asks() {
         let f = Filters::of_rules("||player.example^$third-party\n||ads.example^\n@@||ads.example^$domain=player.example\n");
         let (page, frame) = (url("https://news.example/"), url("https://embed.player.example/"));
-        let ask = async |u: &str, by: &Url| f.blocks(&url(u), Destination::Script, &page, by, "GET").await;
+        let ask = async |u: &str, by: &Url| f.blocks(&url(u), Destination::Script, &page, by, "GET").await.is_some();
         assert!(!ask("https://cdn.player.example/v.js", &frame).await && ask("https://cdn.player.example/v.js", &page).await);
         assert!(!ask("https://ads.example/a.js", &frame).await && ask("https://ads.example/a.js", &page).await);
         f.set_on_for(&page, false);
@@ -550,6 +859,62 @@ mod tests {
         assert_eq!((plain.selectors.as_slice(), f.hide_more(&plain, ["ad-box"], []).len()), (&[".own".to_string()][..], 0));
     }
 
+    /// Lists and rules can be changed while pages load; each says what it blocked.
+    #[tokio::test]
+    async fn the_user_chooses_lists_and_writes_rules() {
+        let dir = std::env::temp_dir().join(format!("oxide-own-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let own = "https://lists.example/mine.txt".to_string();
+        let lists = Lists {
+            known: vec!["easylist".into(), "nonsense".into()],
+            own: vec![own.clone(), own.clone()],
+            rules: vec!["||mine.example^".into(), "@@||ads7.example^".into(), "##.own".into(), "||ads8.example^$important".into()],
+        };
+        let kept = lists.kept();
+        assert_eq!(kept.len(), 2);
+        save(&path(&dir, &kept[0]), &list(2000, "##a[target=ad]\n"), false).unwrap();
+        for bad in ["<html>", "", "{}"] {
+            assert!(save(&path(&dir, &kept[1]), bad, true).is_err());
+        }
+        save(&path(&dir, &kept[1]), "! Title: short\n||short.example^\n@@||ads8.example^\n@@||quiet.example^$generichide\n", true).unwrap();
+        std::fs::write(dir.join("own-0123.txt"), "||old^").unwrap();
+        let f = Filters::new(dir.clone());
+        f.set_lists(lists);
+        assert!(f.0.changed.load(Ordering::Relaxed) && *f.0.reading.subscribe().borrow());
+        f.reload(&dir).await;
+        f.0.reading.send_replace(false);
+        assert!(!dir.join("own-0123.txt").exists());
+        let page = url("https://news.example/");
+        let by = async |u: &str| f.blocks(&url(u), Destination::Script, &page, &page, "GET").await.map(|b| (b.list.to_string(), b.rule));
+        assert_eq!(by("https://ads9.example/").await, Some(("EasyList".into(), None)));
+        assert_eq!(by("https://short.example/").await, Some(("mine.txt (lists.example)".into(), None)));
+        assert_eq!(by("https://mine.example/").await, Some((MY_RULES.into(), Some("||mine.example^".into()))));
+        assert_eq!(by("https://ads7.example/").await, None, "one list's exception counts for all");
+        assert_eq!(by("https://ads8.example/").await.unwrap().0, MY_RULES, "but not against what is important");
+        let hidden = |h: Hide| {
+            let mut v = h.selectors;
+            v.sort();
+            (v, h.only_named)
+        };
+        let quiet = url("https://quiet.example/");
+        assert_eq!(hidden(f.hide(&page, &page).await.unwrap()).0, ["a[target=ad]"]);
+        assert_eq!(hidden(f.hide(&quiet, &quiet).await.unwrap()), (vec![], true));
+        let all = f.hide(&page, &page).await.unwrap();
+        assert_eq!(f.hide_more(&all, ["own"], []), [".own"]);
+        // Another rule: the lists aren't compiled again.
+        let before = f.0.engines.read().clone();
+        let now = f.0.lists.lock().clone();
+        f.set_lists(Lists { rules: vec!["||other.example^".into()], ..now });
+        f.reload(&dir).await;
+        let after = f.0.engines.read().clone();
+        assert!(Arc::ptr_eq(&before[0], &after[0]) && Arc::ptr_eq(&before[1], &after[1]) && !Arc::ptr_eq(&before[2], &after[2]));
+        assert_eq!(f.status().lists.iter().map(|l| l.rules).collect::<Vec<_>>(), [Some(2001), Some(3)]);
+        f.set_lists(Lists { known: vec![], own: vec![], rules: vec![] });
+        f.reload(&dir).await;
+        assert!(f.0.engines.read().is_empty() && f.due_in(&dir) == SELDOM);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn list(n: usize, extra: &str) -> String {
         let mut s = String::from("[Adblock Plus 2.0]\n! Expires: 2 days (update frequency)\n");
         (0..n).for_each(|i| s += &format!("||ads{i}.example^\n"));
@@ -560,13 +925,13 @@ mod tests {
     async fn only_good_lists_replace_good_ones() {
         let dir = std::env::temp_dir().join(format!("oxide-filters-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let to = path(&dir, &SOURCES[0]);
-        assert_eq!(save(&to, &list(3000, "")), Ok(true));
-        assert_eq!(save(&to, &list(3000, "")), Ok(false), "the same");
+        let to = path(&dir, &Lists::default().kept()[0]);
+        assert_eq!(save(&to, &list(3000, ""), false), Ok(true));
+        assert_eq!(save(&to, &list(3000, ""), false), Ok(false), "the same");
         for bad in ["", "<!doctype html><title>Sign in</title>", &list(10, ""), &list(1200, "")] {
-            assert!(save(&to, bad).is_err());
+            assert!(save(&to, bad, false).is_err());
         }
-        assert_eq!(save(&to, &list(3100, "")), Ok(true));
+        assert_eq!(save(&to, &list(3100, ""), false), Ok(true));
         assert_eq!(expires(&to), Duration::from_secs(2 * 86400));
 
         // A browser that starts has them before its first request; nothing asks the network.
@@ -586,7 +951,7 @@ mod tests {
         std::fs::write(&to, "[Adblock Plus 2.0]\n||x^\n").unwrap();
         let f = Filters::new(dir.clone());
         f.reload(&dir).await;
-        assert!(f.0.engine.read().is_none() && !to.exists());
+        assert!(f.0.engines.read().is_empty() && !to.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -615,7 +980,7 @@ mod tests {
         let seen = records.clone();
         let net = NetClient::new(HttpsMode::Permissive)
             .with_filters(Filters::of_rules("/ads/*\n"))
-            .with_observer(Arc::new(move |r| seen.lock().push(r.blocked)));
+            .with_observer(Arc::new(move |r| seen.lock().push(r.blocked.is_some())));
         let page = Asker::page(&url("http://page.example/"));
         let to = |p: &str| url(&format!("http://{at}{p}"));
         let kinds = [
