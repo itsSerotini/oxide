@@ -158,7 +158,7 @@ impl Page<'_, '_> {
         let widths = labels.map(|l| widgets::button_width(self.ui, l));
         let buttons = widths[0] + widths[1] + 2.0 * tk.space.s2;
         let r = self.row("By its path", "", ((220.0 + buttons).min(self.room()), tk.space.s8), None);
-        let field = Rect::new(r.x, r.y, r.w - buttons, r.h);
+        let field = Rect::new(r.x, r.y, (r.w - buttons).max(24.0), r.h);
         let path = &self.st.paths[what as usize].clone();
         let hint = if cfg!(windows) { "C:\\Users\\me\\oxide.json" } else { "/home/me/oxide.json" };
         let out = text_field(self.ui, id(("settings.path", &key)), field, path, Options { hint, ..Options::default() });
@@ -200,8 +200,11 @@ impl Page<'_, '_> {
                 text +=
                     &format!(" {} will be left out: this Oxide doesn't have it, or it can't be so.", plural(i.ignored, "entry", "entries"));
             }
+            if !i.warnings.is_empty() {
+                text += "\n\nCareful. With this file:";
+            }
             for w in &i.warnings {
-                text += &format!("\n\nCareful: {w}");
+                text += &format!("\n•  {w}");
             }
             match self.notice("import", &text, !i.warnings.is_empty(), &["Leave mine as they are", "Use the file"]) {
                 Some(0) => self.st.import = None,

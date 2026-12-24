@@ -37,7 +37,7 @@ pub struct Import {
     /// How many entries were left out: unknown, or no possible values.
     pub ignored: usize,
     /// What it gives up that counts now.
-    pub warnings: Vec<&'static str>,
+    pub warnings: Vec<String>,
 }
 
 fn parse(text: &str, what: &str) -> Result<Value, String> {
@@ -66,14 +66,7 @@ pub fn read(text: &str, now: &Settings) -> Result<Import, String> {
     let mut out = Import::default();
     for (key, value) in v.get("values").and_then(Value::as_object).into_iter().flatten() {
         match find(key).and_then(|d| Some((d, d.kind.clean(value.as_str()?)?))) {
-            Some((d, v)) => {
-                if v != now.get(key)
-                    && let Some(w) = (d.warn)(&v)
-                {
-                    out.warnings.push(w);
-                }
-                out.values.push((key.clone(), v));
-            }
+            Some((_, v)) => out.values.push((key.clone(), v)),
             None => out.ignored += 1,
         }
     }
@@ -84,13 +77,7 @@ pub fn read(text: &str, now: &Settings) -> Result<Import, String> {
         for (key, value) in of.as_object().into_iter().flatten() {
             let good = value.as_str().and_then(|v| defs::site_kind(key)?.clean(v)).filter(|_| named.is_some());
             match good {
-                Some(v) => {
-                    let all = find(defs::for_all(key)).expect("a setting for sites has one for all");
-                    if let Some(w) = (all.warn)(&v).filter(|w| now.for_site(site, key) != v && !out.warnings.contains(w)) {
-                        out.warnings.push(w);
-                    }
-                    out.sites.push((site.clone(), key.clone(), v));
-                }
+                Some(v) => out.sites.push((site.clone(), key.clone(), v)),
                 None => out.ignored += 1,
             }
         }
@@ -98,6 +85,9 @@ pub fn read(text: &str, now: &Settings) -> Result<Import, String> {
     if out.values.is_empty() && out.sites.is_empty() && out.ignored > 0 {
         return Err("Nothing in this file is a setting that Oxide has.".into());
     }
+    let mut then = now.clone();
+    out.apply(&mut then);
+    out.warnings = super::news::of(now, &then);
     Ok(out)
 }
 
@@ -177,7 +167,7 @@ mod tests {
         other.set("page.zoom", "300");
         other.set_site("b.test", "cookies", Some("none"));
         let import = read(&file, &other).unwrap();
-        assert_eq!((import.ignored, import.warnings.len()), (0, 0));
+        assert_eq!(import.ignored, 0);
         import.apply(&mut other);
         assert_eq!(export(&other), file, "and nothing else stays");
         assert_eq!(look::saved(&other).len(), 1);

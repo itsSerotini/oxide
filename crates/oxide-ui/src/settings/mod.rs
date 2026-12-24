@@ -16,6 +16,7 @@ pub mod engines;
 pub mod file;
 pub mod keys;
 pub mod look;
+mod news;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -167,7 +168,7 @@ pub enum Change {
     Site { site: String, key: String, value: Option<String> },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Settings {
     /// Checked values that aren't the default.
     values: HashMap<String, String>,
