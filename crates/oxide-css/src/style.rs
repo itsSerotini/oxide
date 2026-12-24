@@ -1832,7 +1832,7 @@ th { font-weight: bold; text-align: -webkit-center; }
 col { display: table-column; }
 colgroup { display: table-column-group; }
 img, input, button, select, textarea, video, canvas, iframe, embed, object, svg, meter, progress { display: inline-block; }
-html { color: canvastext; background-color: canvas; font-family: serif; line-height: normal; }
+html { color: canvastext; font-family: serif; line-height: normal; }
 body { margin: 8px; }
 p, dl, multicol, blockquote, figure, listing, plaintext, pre, xmp { margin-top: 1em; margin-bottom: 1em; }
 blockquote, figure { margin-left: 40px; margin-right: 40px; }
@@ -1868,7 +1868,7 @@ input[type=hidden i] { display: none; }
 nobr { white-space: nowrap; }
 fieldset { margin-left: 2px; margin-right: 2px; border: 2px groove gray; padding: 0.35em 0.75em 0.625em; }
 legend { padding-left: 2px; padding-right: 2px; }
-button, input, select, textarea { font-size: 13.333px; font-family: sans-serif; }
+button, input, select, textarea { color: fieldtext; font-size: 13.333px; font-family: sans-serif; }
 input, textarea, select { border: 2px inset #767676; padding: 1px 2px; background-color: field; }
 button { border: 2px outset buttonface; padding: 1px 6px; background-color: buttonface; box-sizing: border-box; text-align: center; }
 img { border-style: none; }

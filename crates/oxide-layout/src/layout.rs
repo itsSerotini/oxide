@@ -2681,6 +2681,19 @@ mod tests {
     use oxide_css::{StyleContext, compute_styles, parse_stylesheet};
     use oxide_html::NodeId;
 
+    /// The page's background is that of `<html>`, or of `<body>` if that has none.
+    #[test]
+    fn the_background_of_the_body_fills_the_page() {
+        let of = |html: &str| {
+            let doc = oxide_html::parse(html);
+            let styles = compute_styles(&doc, &[], &StyleContext::default());
+            layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| None).0.background.map(|c| (c.r, c.g, c.b))
+        };
+        assert_eq!(of("<body style='background:#010203'>x"), Some((1, 2, 3)));
+        assert_eq!(of("<html style='background:#040506'><body style='background:#010203'>x"), Some((4, 5, 6)));
+        assert_eq!(of("<body>x"), None);
+    }
+
     #[test]
     fn transforms_shadows_gradients_and_corner_radii_reach_the_display_list() {
         let doc = oxide_html::parse(
