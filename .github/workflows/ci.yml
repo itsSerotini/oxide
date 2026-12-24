@@ -29,6 +29,11 @@ jobs:
           components: clippy, rustfmt
       - uses: ./.github/actions/v8-library
       - uses: Swatinem/rust-cache@v2
+      # The cache leaves out the folder the v8 crate unpacks its library into (gn_out), yet
+      # keeps cargo's note that this was done. Without the note it is unpacked again.
+      - name: Forget the cached v8 crate
+        shell: bash
+        run: rm -rf target/*/build/v8 target/*/build/v8-* target/*/.fingerprint/v8-*
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
