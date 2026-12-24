@@ -21,6 +21,11 @@ struct Window {
     input: Input,
     state: UiState,
     tab: TabId,
+    /// Whether the last frame had something moving, and when something will.
+    animates: bool,
+    wake: Option<Instant>,
+    /// Whether the last frame did something that takes another one.
+    acted: bool,
 }
 
 impl Window {
@@ -34,7 +39,8 @@ impl Window {
         let page = Arc::new(oxide_core::page::load_blocking(url, oxide_css::media::MediaContext::default()).unwrap());
         shell.browser.apply_load_event(LoadEvent::Done { tab, nav, result: Ok(page) });
         let (scene, text) = (Scene::default(), TextSystem::new());
-        let mut w = Self { shell, scene, text, input: Input::default(), state: UiState::default(), tab };
+        let mut w =
+            Self { shell, scene, text, input: Input::default(), state: UiState::default(), tab, animates: false, wake: None, acted: false };
         w.frame();
         w.frame();
         w
@@ -46,8 +52,10 @@ impl Window {
         let theme = self.shell.theme();
         let mut ui = Ui::new(&mut self.scene, &mut self.text, theme, &self.input, &mut self.state, Instant::now());
         crate::chrome::build(&mut ui, &mut self.shell, 1000.0, 800.0, &mut actions);
-        ui.finish();
+        let outcome = ui.finish();
+        (self.animates, self.wake) = (outcome.animates, outcome.wake);
         self.input.end_frame();
+        self.acted = outcome.redraw || !actions.iter().all(Action::is_report);
         actions.into_iter().filter_map(|a| if let Action::PageInput { event, .. } = a { Some(event) } else { None }).collect()
     }
 
@@ -244,4 +252,56 @@ fn the_downloads_list_shows_new_ones() {
     assert!(!w.shell.downloads.open && w.shell.downloads.confirm.is_some());
     w.shell.downloads.set(Vec::new());
     assert!(w.shell.downloads.confirm.is_none());
+}
+
+/// `transform` and `opacity` move without a layout; what needs one gets it, and only what
+/// is on screen has frames painted.
+#[test]
+fn pages_move() {
+    let css = "<style>@keyframes m { from { transform: translateX(0px); opacity: 1 } to { transform: translateX(400px); opacity: 0.5 } }\
+        @keyframes w { from { width: 0px } to { width: 400px } } div { height: 20px; background: rgb(255,0,0) }</style>";
+    let mut w = Window::new(&format!("{css}<div id=a style='width:40px;animation:m 100s linear -50s infinite'></div>"));
+    let red = |w: &Window| {
+        let quads = w.scene.layers().iter().flat_map(|l| &l.under).map(|q| q.looks());
+        let mut red = quads.filter(|(r, [red, g, b, _])| r.h == 20.0 && *red > 0.3 && *g < 0.05 && *b < 0.05);
+        red.next().map(|(r, c)| (r.x - w.view().x, r.w, c[3]))
+    };
+    let page = w.shell.page_of(w.tab).unwrap().1.clone();
+    // Its page is as loaded, without a broker: the browser's part starts here.
+    let animate = |w: &mut Window, page: &Arc<oxide_core::page::Page>| {
+        let mut t = oxide_css::animate::Timeline::default();
+        let now = oxide_css::animate::clock();
+        t.restyled(now, oxide_css::animate::Restyled { old: None, new: &page.styles, doc: &page.document, seen: &[], scripts: None });
+        let page = Arc::new(oxide_core::page::Page { animations: t.animations().clone(), ..(**page).clone() });
+        let nav = w.shell.browser.tab(w.tab).unwrap().nav;
+        w.shell.browser.apply_load_event(LoadEvent::Updated { tab: w.tab, nav, page });
+    };
+    animate(&mut w, &page);
+    w.frame();
+    let before = w.shell.layouts[&w.tab].list.clone();
+    let (x, width, alpha) = red(&w).unwrap();
+    assert!((200.0..202.0).contains(&x) && width == 40.0 && (0.74..=0.75).contains(&alpha), "{x} {width} {alpha}");
+    assert!(w.animates, "the next frame is due");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    w.frame();
+    assert!(red(&w).unwrap().0 > x + 1.0);
+    assert!(Arc::ptr_eq(&before, &w.shell.layouts[&w.tab].list), "no layout was needed");
+
+    let mut w = Window::new(&format!("{css}<div id=a style='animation:w 100s linear -50s infinite'></div><p style='height:5000px'></p>"));
+    let page = w.shell.page_of(w.tab).unwrap().1.clone();
+    animate(&mut w, &page);
+    w.frame();
+    let width = red(&w).unwrap().1;
+    assert!((200.0..202.0).contains(&width), "{width}");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    w.frame();
+    assert!(red(&w).unwrap().1 > width + 1.0 && w.animates);
+
+    // Out of view, what only moves costs nothing.
+    let mut w = Window::new(&format!("{css}<p style='height:3000px'></p><div style='animation:m 100s linear infinite'></div>"));
+    let page = w.shell.page_of(w.tab).unwrap().1.clone();
+    animate(&mut w, &page);
+    w.frame();
+    w.frame();
+    assert!(!w.animates && w.wake.is_none() && !w.acted, "a page at rest takes no frames");
 }

@@ -106,7 +106,7 @@ impl Display {
 
 macro_rules! keyword_enum {
     ($name:ident { $($variant:ident = $kw:literal),+ $(,)? } default $default:ident) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         pub enum $name { $($variant),+ }
         impl Default for $name { fn default() -> Self { $name::$default } }
         impl $name {
@@ -315,6 +315,8 @@ pub struct ComputedStyle {
     pub(crate) inherits_more: bool,
     /// How deep the element is in the tree ([`MAX_DEPTH`]).
     pub depth: u16,
+    /// The painter moves or fades it (set by [`crate::animate`], not by the cascade).
+    pub composited: Option<crate::animate::Composited>,
     pub display: Display,
     pub position: Position,
     pub float: Float,
@@ -459,6 +461,7 @@ impl ComputedStyle {
         ComputedStyle {
             inherits_more: false,
             depth: 0,
+            composited: None,
             display: Display::Inline,
             position: Position::Static,
             float: Float::None,
@@ -1757,7 +1760,7 @@ impl<'a> RuleIndex<'a> {
                         self.add_rules(rules, origin, ctx, order);
                     }
                 }
-                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => {}
+                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => {}
             }
         }
     }
@@ -1937,8 +1940,103 @@ impl Styles {
         Self { media, ..self.clone() }
     }
 
+    /// What the styles come from: the same as long as this is.
+    pub(crate) fn origin(&self) -> StylesOrigin {
+        StylesOrigin(self.sheets.clone(), self.shadow.clone(), self.media)
+    }
+
+    /// The `@keyframes` that apply. Of two with one name, the later counts.
+    pub(crate) fn keyframes(&self) -> HashMap<String, Arc<[crate::parser::Keyframe]>> {
+        fn walk(rules: &[Rule], media: &crate::media::MediaContext, out: &mut HashMap<String, Arc<[crate::parser::Keyframe]>>) {
+            for r in rules {
+                match r {
+                    Rule::Keyframes(name, frames) => {
+                        out.insert(name.clone(), frames.clone());
+                    }
+                    Rule::Media { media: m, rules } if m.matches(media) => walk(rules, media, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        // (Shadow trees' are for all: names that clash there are rare.)
+        for s in self.shadow.iter().flat_map(|(_, l)| l.iter().map(|s| &**s)).chain(self.sheets.iter()) {
+            if s.applies(&self.media) {
+                walk(&s.rules, &self.media, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The pseudo-elements there are.
+    pub(crate) fn generated(&self) -> impl Iterator<Item = crate::animate::Target> + '_ {
+        use crate::animate::{Part, Target};
+        let before = self.before.keys().map(|n| Target { node: *n, part: Part::Before });
+        before.chain(self.after.keys().map(|n| Target { node: *n, part: Part::After }))
+    }
+
+    /// Has the painter move or fade the box of `n`.
+    pub fn composite(&mut self, n: NodeId, how: Option<crate::animate::Composited>) {
+        if let Some(Some(s)) = self.styles.get_mut(n.index()) {
+            Arc::make_mut(s).composited = how;
+        }
+    }
+
+    pub(crate) fn put(&mut self, t: crate::animate::Target, style: Arc<ComputedStyle>) {
+        use crate::animate::Part;
+        match t.part {
+            Part::Element => {
+                if let Some(s) = self.styles.get_mut(t.node.index()) {
+                    *s = Some(style);
+                }
+            }
+            Part::Before => drop(self.before.insert(t.node, style)),
+            Part::After => drop(self.after.insert(t.node, style)),
+        }
+    }
+
+    /// `base`, the style of `t`, with what a keyframe declares; and which of the
+    /// properties that animate it sets.
+    pub(crate) fn with_declarations(
+        &self,
+        doc: &Document,
+        t: crate::animate::Target,
+        base: &ComputedStyle,
+        decls: &[Declaration],
+    ) -> (ComputedStyle, Vec<crate::animate::Prop>) {
+        use crate::animate::{Part, Prop};
+        let parent = if t.part == Part::Element { style_parent(doc, t.node).and_then(|p| self.get(p)) } else { self.get(t.node) };
+        let initial = ComputedStyle::initial();
+        let units = LengthContext {
+            font_size: 0.0,
+            root_font_size: doc.document_element().and_then(|r| self.get(r)).map_or(16.0, |s| s.font_size),
+            viewport_width: self.media.width,
+            viewport_height: self.media.height,
+        };
+        let mut s = base.clone();
+        let mut props: Vec<Prop> = Vec::new();
+        declare(&mut s, decls.iter().filter(|d| !d.important), parent.unwrap_or(&initial), units, |name| {
+            if let Some(p) = Prop::from_name(name)
+                && !props.contains(&p)
+            {
+                props.push(p);
+            }
+        });
+        (s, props)
+    }
+
     pub fn element_count(&self) -> usize {
         self.styles.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+/// The sheets and the screen styles were computed for.
+#[derive(Clone)]
+pub(crate) struct StylesOrigin(Arc<Vec<Stylesheet>>, Arc<ShadowSheets>, crate::media::MediaContext);
+
+impl PartialEq for StylesOrigin {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &o.0) && Arc::ptr_eq(&self.1, &o.1) && self.2 == o.2
     }
 }
 
@@ -2078,13 +2176,13 @@ impl<'a> Scopes<'a> {
 }
 
 /// The element a node inherits from (its flat-tree parent).
-fn style_parent(doc: &Document, id: NodeId) -> Option<NodeId> {
+pub(crate) fn style_parent(doc: &Document, id: NodeId) -> Option<NodeId> {
     if doc.has_shadow_roots() { doc.flat_parent(id).filter(|&p| doc.element(p).is_some()) } else { doc.parent_element(id) }
 }
 
 /// The elements that inherit from `id`: its children in the flat tree when there are
 /// shadow roots (so inheritance follows what's rendered), the document's otherwise.
-fn style_children(doc: &Document, id: NodeId, mut each: impl FnMut(NodeId)) {
+pub(crate) fn style_children(doc: &Document, id: NodeId, mut each: impl FnMut(NodeId)) {
     if doc.has_shadow_roots() {
         doc.flat_children(id).into_iter().filter(|&c| doc.element(c).is_some()).for_each(each);
     } else {
@@ -2263,63 +2361,13 @@ fn cascade_one(
         s.custom = Arc::new(map);
     }
 
-    let initial = ComputedStyle::initial();
-    let base_ctx = |font_size: f32| LengthContext {
-        font_size,
+    let units = LengthContext {
+        font_size: 0.0,
         root_font_size: if is_root { 16.0 } else { root_font_size },
         viewport_width: ctx.media.width,
         viewport_height: ctx.media.height,
     };
-
-    // Two passes: font properties first, so em units elsewhere see the final font-size.
-    for pass in 0..2 {
-        for (_, _, _, _, d) in &decls {
-            if d.name.starts_with("--") {
-                continue;
-            }
-            let font_prop = matches!(d.name.as_str(), "font-size" | "font");
-            if (pass == 0) != font_prop {
-                continue;
-            }
-            let value: std::borrow::Cow<[CV]> = if has_var(&d.value) {
-                match substitute(&d.value, &s.custom) {
-                    Some(v) => std::borrow::Cow::Owned(v),
-                    None => std::borrow::Cow::Owned(vec![CV::Token(Token::Ident("unset".into()))]),
-                }
-            } else {
-                std::borrow::Cow::Borrowed(&d.value)
-            };
-            let lctx = base_ctx(s.font_size);
-            let wide = keyword(&value).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
-            let dname = unprefix(&d.name);
-            let mut set = |name: &str, v: &[CV]| {
-                if pass == 1 && name == "font-size" {
-                    return; // already applied in pass 0 via the `font` shorthand
-                }
-                match keyword(v).as_deref() {
-                    Some("inherit") => {
-                        copy_longhand(name, &mut s, parent);
-                        s.inherits_more |= !is_inherited(name);
-                    }
-                    Some("initial") => {
-                        copy_longhand(name, &mut s, &initial);
-                    }
-                    Some("unset" | "revert" | "revert-layer") => {
-                        let src = if is_inherited(name) { parent } else { &initial };
-                        copy_longhand(name, &mut s, src);
-                    }
-                    _ => {
-                        let lctx = if name == "font-size" { lctx } else { base_ctx(s.font_size) };
-                        apply(name, v, &mut s, parent, &lctx);
-                    }
-                }
-            };
-            match expand(dname, &value, wide.as_deref()) {
-                Some(list) => list.iter().for_each(|(name, v)| set(name, v)),
-                None => set(dname, &value),
-            }
-        }
-    }
+    declare(&mut s, decls.iter().map(|d| d.4), parent, units, |_| {});
 
     // Computed-value fixups.
     s.legacy_box &= matches!(s.display, Display::Flex | Display::InlineFlex);
@@ -2354,6 +2402,68 @@ fn cascade_one(
         }
     }
     s
+}
+
+/// Applies declarations, in order. `units`: what relative units mean, except the font
+/// size; `set_name` hears of each longhand that is set.
+fn declare<'a>(
+    s: &mut ComputedStyle,
+    decls: impl Iterator<Item = &'a Declaration> + Clone,
+    parent: &ComputedStyle,
+    units: LengthContext,
+    mut set_name: impl FnMut(&str),
+) {
+    let initial = ComputedStyle::initial();
+    // Two passes: font properties first, so em units elsewhere see the final font-size.
+    for pass in 0..2 {
+        for d in decls.clone() {
+            if d.name.starts_with("--") {
+                continue;
+            }
+            let font_prop = matches!(d.name.as_str(), "font-size" | "font");
+            if (pass == 0) != font_prop {
+                continue;
+            }
+            let value: std::borrow::Cow<[CV]> = if has_var(&d.value) {
+                match substitute(&d.value, &s.custom) {
+                    Some(v) => std::borrow::Cow::Owned(v),
+                    None => std::borrow::Cow::Owned(vec![CV::Token(Token::Ident("unset".into()))]),
+                }
+            } else {
+                std::borrow::Cow::Borrowed(&d.value)
+            };
+            let lctx = LengthContext { font_size: s.font_size, ..units };
+            let wide = keyword(&value).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
+            let dname = unprefix(&d.name);
+            let mut set = |name: &str, v: &[CV]| {
+                set_name(name);
+                if pass == 1 && name == "font-size" {
+                    return; // already applied in pass 0 via the `font` shorthand
+                }
+                match keyword(v).as_deref() {
+                    Some("inherit") => {
+                        copy_longhand(name, s, parent);
+                        s.inherits_more |= !is_inherited(name);
+                    }
+                    Some("initial") => {
+                        copy_longhand(name, s, &initial);
+                    }
+                    Some("unset" | "revert" | "revert-layer") => {
+                        let src = if is_inherited(name) { parent } else { &initial };
+                        copy_longhand(name, s, src);
+                    }
+                    _ => {
+                        let lctx = if name == "font-size" { lctx } else { LengthContext { font_size: s.font_size, ..units } };
+                        apply(name, v, s, parent, &lctx);
+                    }
+                }
+            };
+            match expand(dname, &value, wide.as_deref()) {
+                Some(list) => list.iter().for_each(|(name, v)| set(name, v)),
+                None => set(dname, &value),
+            }
+        }
+    }
 }
 
 /// HTML's "presentational hints": legacy attributes mapped to CSS (HTML §15.3).

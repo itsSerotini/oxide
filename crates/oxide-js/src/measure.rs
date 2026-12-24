@@ -88,6 +88,15 @@ impl Measuring {
         BURST + self.since.elapsed().mul_f64(SHARE)
     }
 
+    /// Whether the page may still use up to `share` of its time.
+    pub fn has_time(&self, share: f64) -> bool {
+        self.spent < self.allowed().mul_f64(share)
+    }
+
+    pub fn spend(&mut self, time: Duration) {
+        self.spent += time;
+    }
+
     /// The layout a script forced, while it is the newest.
     pub fn forced(&self) -> Option<&Laid> {
         self.forced.as_ref().map(|f| &f.laid)
@@ -112,6 +121,7 @@ impl State {
         if old == value {
             return;
         }
+        self.motion.note_attribute(attr, value);
         // Players set custom properties on themselves for what is inside and measure
         // themselves all the time, so those don't count for the element's own box.
         let plain = |s: &str| s.split(';').map(str::trim).filter(|d| !d.is_empty() && !d.starts_with("--")).collect::<Vec<_>>().join(";");
@@ -176,10 +186,14 @@ impl State {
     /// Lays the page out if `id`'s box is known to be out of date, or (`content`) what it
     /// scrolls to.
     pub fn bring_up_to_date(&mut self, id: NodeId, content: bool) {
-        let m = &self.measuring;
         if self.viewport.0 < 1.0 {
             return;
         }
+        if !self.measuring.restyled.is_empty() || !self.measuring.grown.is_empty() {
+            // Transitions start from here (`el.offsetWidth` is how scripts ask for that).
+            self.look();
+        }
+        let m = &self.measuring;
         let up = |n: NodeId| std::iter::successors(Some(n), |&n| self.doc.node(n).parent.or_else(|| self.doc.shadow_host(n)));
         if id != Document::ROOT && self.box_now(id).is_none() {
             // Hidden elements have none either, but they were there for the last layout.
@@ -211,11 +225,13 @@ impl State {
 
     /// Lays the page out, unless more than `share` of the time for that is spent.
     fn force_layout(&mut self, share: f64) {
-        if self.measuring.spent >= self.measuring.allowed().mul_f64(share) {
+        if !self.measuring.has_time(share) {
             return;
         }
+        let styles = self.look();
         let t = Instant::now();
-        let styles = self.all_styles();
+        let styles = styles.unwrap_or_else(|| self.all_styles());
+        let styles = self.animated(&styles);
         let mut layouter = std::mem::take(&mut self.measuring.layouter);
         // Pictures keep the size they had: only the browser knows them.
         let sizes = |n: NodeId| self.box_now(n).map(|b| (b.w, b.h)).filter(|s| s.0 > 0.0 && s.1 > 0.0);
@@ -228,7 +244,7 @@ impl State {
         self.measuring.grown.clear();
         self.measuring.sheets = None;
         self.measuring.resized = false;
-        self.measuring.spent += t.elapsed();
+        self.measuring.spend(t.elapsed());
         tracing::debug!(ms = t.elapsed().as_secs_f32() * 1000.0, "layout forced by a script");
     }
 }

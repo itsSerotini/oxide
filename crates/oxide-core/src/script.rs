@@ -22,8 +22,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use oxide_css::animate::{Restyled, Timeline, clock};
 use oxide_css::sheets::{SheetPart, same_sheets};
-use oxide_css::{Restyler, StyleContext, Stylesheet};
+use oxide_css::{Restyler, StyleContext, Styles, Stylesheet};
 use oxide_html::NodeId;
 use oxide_js::{FetchResponse, LogLevel};
 pub use oxide_js::{KeyInput, Modifiers};
@@ -34,7 +35,7 @@ use crate::TabId;
 use crate::devtools::{ConsoleSource, SharedLog};
 pub use crate::guard::Queued;
 use crate::guard::{Budget, Events, INBOUND, MAX_URL, Outbox, REQUESTS, Rate, Ticket};
-use crate::ipc::{FetchRequest, FromPage, MAX_FROM_PAGE, PageInit, ToPage, frame, read_sized, write_frame};
+use crate::ipc::{FetchRequest, FromPage, MAX_FROM_PAGE, MotionUpdate, PageInit, ToPage, frame, read_sized, write_frame};
 pub use crate::ipc::{HostMsg, PointerAsk};
 use crate::loader::{LoadEvent, Waker};
 use crate::origin::Principal;
@@ -280,6 +281,7 @@ pub fn spawn(
         local_storage: storage_key.as_ref().map(|k| storage.items(k)),
         document: page.document.clone(),
         viewport: (page.media.width, page.media.height),
+        reduced_motion: page.media.reduced_motion,
         scripts: page.scripts.clone(),
     };
     let (broker_tx, broker_rx) = channel::<BrokerMsg>();
@@ -358,7 +360,8 @@ pub fn spawn(
         images_requested: Default::default(),
         images_awaited: Default::default(),
         media_fetches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        motion: crate::motion::Scheduler::default(),
+        motion: Timeline::default(),
+        updates: 0,
         watches: attach.is_none(),
     };
     if let Some(key) = storage_key {
@@ -490,8 +493,10 @@ struct Broker {
     images_awaited: std::collections::HashSet<String>,
     /// In-flight progressive media range fetches for this page (capped).
     media_fetches: Arc<std::sync::atomic::AtomicUsize>,
-    /// Transition and animation events waiting to be sent to the page.
-    motion: crate::motion::Scheduler,
+    /// The page's transitions and animations.
+    motion: Timeline,
+    /// How many updates the page has sent.
+    updates: u64,
     /// Whether this broker watches the renderer: the page's own does, a frame's has nothing to.
     watches: bool,
 }
@@ -522,7 +527,9 @@ impl Broker {
         // Inline SVGs of the page as loaded (later snapshots draw theirs as they publish).
         let p = self.page.clone();
         // Animations the page as loaded runs.
-        self.motion.restyled(Instant::now(), None, &p.styles, &p.document, &p.sheets);
+        if self.move_on(None, &p.styles, &p.document, MotionUpdate::default()) {
+            self.publish_motion();
+        }
         if crate::svg::rasterize_inline(&p.document, &p.styles, &p.images, &mut self.svgs) {
             self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
             (self.wake)();
@@ -535,8 +542,8 @@ impl Broker {
             } else {
                 self.watchdog.poll_interval().min(Duration::from_millis(50))
             };
-            let wait = match self.motion.next_due() {
-                Some(due) => wait.min(due.saturating_duration_since(Instant::now())),
+            let wait = match self.motion.next_event() {
+                Some(due) => wait.min(Duration::from_secs_f64((due - clock()).clamp(0.0, 3600.0))),
                 None => wait,
             };
             let first = match rx.recv_timeout(wait) {
@@ -553,9 +560,7 @@ impl Broker {
                 return;
             }
             self.settle_awaited_images();
-            for m in self.motion.take_due(Instant::now()) {
-                self.to_page.send(ToPage::Host(m));
-            }
+            self.send_motion_events();
             for (player, epoch, time, playing) in self.page.players.due_reports() {
                 self.to_page.send(ToPage::Host(HostMsg::MediaClock { player, epoch, time, playing }));
             }
@@ -697,8 +702,9 @@ impl Broker {
         let refs: Vec<&Stylesheet> = sheets.iter().chain(hide.as_deref()).collect();
         let ctx = StyleContext { media: p.media, state: p.styles.state };
         let styles = Arc::new(self.restyler.restyle(&p.document, &p.styles, &p.document, &refs, &ctx));
-        let snapshot = Arc::new(Page { styles, sheets: Arc::new(sheets), scripts: Arc::new(Vec::new()), ..(*p).clone() });
-        self.motion.restyled(Instant::now(), Some(&p.styles), &snapshot.styles, &snapshot.document, &snapshot.sheets);
+        self.move_on(Some(&p.styles), &styles, &p.document, MotionUpdate::default());
+        let animations = self.motion.animations().clone();
+        let snapshot = Arc::new(Page { styles, animations, sheets: Arc::new(sheets), scripts: Arc::new(Vec::new()), ..(*p).clone() });
         self.page = snapshot.clone();
         crate::svg::rasterize_inline(&snapshot.document, &snapshot.styles, &snapshot.images, &mut self.svgs);
         self.fetch_new_images(&snapshot);
@@ -745,24 +751,30 @@ impl Broker {
         // Coalesce: of a burst of updates only the last DOM and state matter.
         let mut batch = vec![first];
         batch.extend(rx.try_iter());
-        let mut pending: Option<(Option<Arc<oxide_html::Document>>, Url, oxide_css::ElementState, oxide_html::FormState)> = None;
+        type Update = (Option<Arc<oxide_html::Document>>, Url, oxide_css::ElementState, oxide_html::FormState, MotionUpdate);
+        let mut pending: Option<Update> = None;
         let mut viewport = None;
         let mut sheet_loaded = false;
         for m in batch {
             match m {
-                BrokerMsg::Page(FromPage::Update { document, url, state, form }, _) => {
-                    let doc = document.or_else(|| pending.take().and_then(|p| p.0));
+                BrokerMsg::Page(FromPage::Update { document, url, state, form, mut motion }, _) => {
+                    self.updates += 1;
+                    let mut doc = document;
+                    if let Some((d, .., m)) = pending.take() {
+                        doc = doc.or(d);
+                        motion.follow(m);
+                    }
                     // Untrusted input: a renderer that sends a broken page is stopped
                     // before anything walks it.
                     let against = doc.as_deref().unwrap_or(&self.page.document);
-                    if let Err(e) = check_update(doc.as_deref(), against, &state, &form) {
+                    if let Err(e) = check_update(doc.as_deref(), against, &state, &form, &motion) {
                         tracing::warn!(tab = self.tab.0, url = %self.page.url, "renderer sent an invalid page: {e}");
                         let reason = format!("the renderer sent an invalid page ({e})");
                         self.events.send(LoadEvent::Crashed { tab: self.tab, nav: self.nav, reason });
                         (self.wake)();
                         return false;
                     }
-                    pending = Some((doc, url, state, form));
+                    pending = Some((doc, url, state, form, motion));
                 }
                 BrokerMsg::Page(FromPage::Pong(seq), _) => {
                     if self.watchdog.pong(seq) {
@@ -778,8 +790,8 @@ impl Broker {
                     return false;
                 }
                 BrokerMsg::Page(other, held) => {
-                    if let Some((d, u, s, f)) = pending.take() {
-                        self.publish(d, u, s, f);
+                    if let Some((d, u, s, f, m)) = pending.take() {
+                        self.publish(d, u, s, f, m);
                     }
                     self.handle(other, held);
                 }
@@ -809,8 +821,8 @@ impl Broker {
                 }
             }
         }
-        if let Some((d, u, s, f)) = pending.take() {
-            self.publish(d, u, s, f);
+        if let Some((d, u, s, f, m)) = pending.take() {
+            self.publish(d, u, s, f, m);
         }
         if sheet_loaded {
             self.sheets_changed();
@@ -1251,7 +1263,7 @@ impl Broker {
         if p.media == media {
             return;
         }
-        self.to_page.send(ToPage::Host(HostMsg::Resize(media.width, media.height)));
+        self.to_page.send(ToPage::Host(HostMsg::Resize(media.width, media.height, media.reduced_motion)));
         let hide = p.hiding.as_ref().map(|h| h.current());
         let refs: Vec<&Stylesheet> = p.sheets.iter().chain(hide.as_deref()).collect();
         let size_changed = (p.media.width, p.media.height) != (media.width, media.height);
@@ -1274,10 +1286,57 @@ impl Broker {
         let t = Instant::now();
         let ctx = StyleContext { media, state: p.styles.state };
         let styles = Arc::new(self.restyler.style(&p.document, &refs, &ctx));
-        let snapshot = Arc::new(Page { media, styles, scripts: Arc::new(Vec::new()), ..(*p).clone() });
+        self.move_on(Some(&p.styles), &styles, &p.document, MotionUpdate::default());
+        let animations = self.motion.animations().clone();
+        let snapshot = Arc::new(Page { media, styles, animations, scripts: Arc::new(Vec::new()), ..(*p).clone() });
         self.page = snapshot.clone();
         tracing::debug!(tab = self.tab.0, width = media.width, ms = t.elapsed().as_secs_f32() * 1000.0, "restyled for the viewport");
         self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
+        (self.wake)();
+    }
+
+    /// Starts and stops the animations a restyle does, and tells the page's process. True if
+    /// the page looks different for it.
+    fn move_on(&mut self, old: Option<&Styles>, new: &Styles, doc: &oxide_html::Document, motion: MotionUpdate) -> bool {
+        let now = clock();
+        let moved = self.motion.restyled(now, Restyled { old, new, doc, seen: &motion.seen, scripts: motion.scripts });
+        if moved {
+            self.tell_motion(now);
+        }
+        moved
+    }
+
+    fn tell_motion(&self, now: f64) {
+        let effects = self.motion.animations().to_send(now);
+        self.to_page.send(ToPage::Host(HostMsg::Animations { after: self.updates, effects }));
+    }
+
+    /// Tells the page what its animations have come to.
+    fn send_motion_events(&mut self) {
+        let now = clock();
+        if self.motion.next_event().is_none_or(|t| t > now) {
+            return;
+        }
+        let (events, over) = self.motion.events(now);
+        if over {
+            // Before the events: scripts look at once.
+            self.tell_motion(now);
+        }
+        for e in events {
+            let (node, part) = (e.target.node, e.target.part);
+            let (event, elapsed) = (e.kind.to_string(), e.elapsed as f32);
+            self.to_page.send(ToPage::Host(HostMsg::Motion { node, part, event, name: e.name, elapsed }));
+        }
+        if over {
+            self.publish_motion();
+        }
+    }
+
+    /// Shows the page with the animations it has now.
+    fn publish_motion(&mut self) {
+        let animations = self.motion.animations().clone();
+        self.page = Arc::new(Page { animations, scripts: Arc::new(Vec::new()), ..(*self.page).clone() });
+        self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: self.page.clone() });
         (self.wake)();
     }
 
@@ -1288,6 +1347,7 @@ impl Broker {
         url: Url,
         state: oxide_css::ElementState,
         form: oxide_html::FormState,
+        motion: MotionUpdate,
     ) {
         let t = Instant::now();
         let p = self.page.clone();
@@ -1309,8 +1369,9 @@ impl Broker {
         let document = document.unwrap_or_else(|| p.document.clone());
         let styles = Arc::new(self.restyler.restyle(&p.document, &p.styles, &document, &refs, &ctx));
         let restyled = self.restyler.changed;
+        let moved = self.move_on(Some(&p.styles), &styles, &document, motion);
         // Hovering things no rule styles changes nothing on screen.
-        let visible = dom || restyled != 0 || form != *p.form || url != p.url;
+        let visible = dom || moved || restyled != 0 || form != *p.form || url != p.url;
         let snapshot = Arc::new(Page {
             url,
             principal: p.principal.clone(),
@@ -1324,6 +1385,7 @@ impl Broker {
             title: if dom { document.title() } else { p.title.clone() },
             document,
             styles,
+            animations: self.motion.animations().clone(),
             form: if form == *p.form { p.form.clone() } else { Arc::new(form) },
             stats: p.stats.clone(),
             images: p.images.clone(),
@@ -1337,7 +1399,6 @@ impl Broker {
             // Already executed: snapshots never rerun scripts.
             scripts: Arc::new(Vec::new()),
         });
-        self.motion.restyled(Instant::now(), Some(&p.styles), &snapshot.styles, &snapshot.document, &snapshot.sheets);
         self.page = snapshot.clone();
         let svgs = crate::svg::rasterize_inline(&snapshot.document, &snapshot.styles, &snapshot.images, &mut self.svgs);
         self.fetch_new_images(&snapshot);
@@ -1365,6 +1426,7 @@ fn check_update(
     against: &oxide_html::Document,
     state: &oxide_css::ElementState,
     form: &oxide_html::FormState,
+    motion: &MotionUpdate,
 ) -> Result<(), String> {
     if let Some(d) = document {
         d.validate()?;
@@ -1377,7 +1439,7 @@ fn check_update(
             return Err(format!("state names node {} of {n}", id.0));
         }
     }
-    Ok(())
+    motion.check(n)
 }
 
 /// The fields `js_fetch` needs (the renderer sends them as an IPC `FetchRequest`).
@@ -1692,13 +1754,13 @@ mod tests {
     fn renderer_updates_are_checked() {
         let doc = oxide_html::parse("<p>a</p>");
         let (state, form) = (oxide_css::ElementState::default(), oxide_html::FormState::default());
-        assert_eq!(check_update(Some(&doc), &doc, &state, &form), Ok(()));
+        assert_eq!(check_update(Some(&doc), &doc, &state, &form, &MotionUpdate::default()), Ok(()));
         let far = oxide_html::NodeId(doc.len() as u32 + 5);
         let hover = oxide_css::ElementState { hover: Some(far), ..Default::default() };
-        assert!(check_update(None, &doc, &hover, &form).is_err(), "hover names a node that doesn't exist");
+        assert!(check_update(None, &doc, &hover, &form, &MotionUpdate::default()).is_err(), "hover names a node that doesn't exist");
         let mut typed = oxide_html::FormState::default();
         typed.values.insert(far, "x".into());
-        assert!(check_update(None, &doc, &state, &typed).is_err());
+        assert!(check_update(None, &doc, &state, &typed, &MotionUpdate::default()).is_err());
     }
 
     fn resp(headers: &[(&str, &str)]) -> oxide_net::Response {
@@ -1870,6 +1932,35 @@ mod hostile_tests {
             .to_string()
         }
 
+        fn motion(&mut self) -> MotionUpdate {
+            use oxide_css::animate::{Part, Prop, ScriptEffect, Timing, Val};
+            use oxide_css::motion::{Direction, Fill};
+            // (What is refused ends the page: rare, too.)
+            let seen = (self.next().is_multiple_of(30)).then(|| (NodeId(3), vec![(self.of(Prop::ALL), Val::Number(self.float()))]));
+            let time = |r: &mut Self| r.of(&[0.0, 0.0, 1e-300, 0.01, -5.0, 1e8, f64::MAX, f64::NAN]);
+            let frame = |r: &mut Self, at| {
+                let css = r.of(&[
+                    "opacity:0",
+                    "width:1e38px",
+                    "transform:scale(0) translate(1e30%)",
+                    "all:unset;color:red",
+                    ";;:",
+                    "font-size:1e9em",
+                ]);
+                (at, css.to_string(), Default::default())
+            };
+            let scripts = (self.next().is_multiple_of(12)).then(|| {
+                let easing = Default::default();
+                let (delay, duration, iterations) = (time(self), time(self).abs(), self.of(&[1.0, 0.0, 1e300, f64::INFINITY]));
+                let direction = self.of(&[Direction::Normal, Direction::AlternateReverse]);
+                let timing = Timing { delay, duration, iterations, iteration_start: 0.5, direction, fill: Fill::Both, easing };
+                let (time, rate) = (time(self), self.of(&[1.0, -1.0, 0.0, 1e-300, 1e300]));
+                let frames = vec![frame(self, 0.0), frame(self, 1.0)];
+                vec![ScriptEffect { id: 1, node: NodeId(3), part: Part::Element, timing, time, paused: false, rate, frames }]
+            });
+            MotionUpdate { seen: seen.into_iter().collect(), scripts }
+        }
+
         fn message(&mut self) -> FromPage {
             let (node, id) = (self.node(), self.of(&[0u32, 1, 2, u32::MAX]));
             match self.next() % 35 {
@@ -1888,6 +1979,7 @@ mod hostile_tests {
                         url: Url::parse("data:text/html,x#frag").unwrap(),
                         state: ElementState { hover: Some(NodeId(3)), modals, ..Default::default() },
                         form: FormState { focus: Some(NodeId(4)), caret: usize::MAX, anchor: Some(usize::MAX), ..Default::default() },
+                        motion: self.motion(),
                     }
                 }
                 2 => FromPage::Navigate { url: self.url(), post: None, replace: false, sandbox: Some(self.text()) },
@@ -2062,7 +2154,10 @@ mod hostile_tests {
         let full = ElementState { fullscreen: far, ..Default::default() };
         let mut modal = ElementState::default();
         modal.modals[2] = far;
-        assert!(check_update(None, &doc, &full, &form).is_err() && check_update(None, &doc, &modal, &form).is_err());
+        assert!(
+            check_update(None, &doc, &full, &form, &MotionUpdate::default()).is_err()
+                && check_update(None, &doc, &modal, &form, &MotionUpdate::default()).is_err()
+        );
     }
 
     /// A server that answers each request with what `answer` says for its first line and head.

@@ -16,6 +16,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use oxide_css::ElementState;
+use oxide_css::animate::{Effect, MAX_EFFECTS, MAX_FRAME_TEXT, MAX_SEEN, Part, ScriptEffect, Seen, Target, Val};
 use oxide_html::{Document, FormState, NodeId};
 use oxide_js::{FetchResponse, KeyInput, LogLevel};
 use serde::{Deserialize, Serialize};
@@ -77,7 +78,8 @@ pub enum HostMsg {
         caret: usize,
         extend: bool,
     },
-    Resize(f32, f32),
+    /// Its last part: whether the user wants less motion.
+    Resize(f32, f32, bool),
     FetchDone(u32, Result<FetchResponse, String>),
     ScriptLoaded(NodeId, String, Result<String, String>),
     /// The answer to [`FromPage::LoadModule`]: a module's URL and source.
@@ -156,9 +158,16 @@ pub enum HostMsg {
     /// property or animation name, `elapsed` its `elapsedTime` in seconds).
     Motion {
         node: NodeId,
+        part: Part,
         event: String,
         name: String,
         elapsed: f32,
+    },
+    /// The transitions and animations that run in the page, after this many of its updates
+    /// (starting times are how long ago).
+    Animations {
+        after: u64,
+        effects: Vec<(Target, Vec<Effect>)>,
     },
 }
 
@@ -177,6 +186,8 @@ pub struct PageInit {
     pub local_storage: Option<Vec<(String, String)>>,
     pub document: Arc<Document>,
     pub viewport: (f32, f32),
+    /// The user wants less motion.
+    pub reduced_motion: bool,
     pub scripts: Arc<Vec<PageScript>>,
 }
 
@@ -248,6 +259,50 @@ pub enum PointerAsk {
     PressTaken,
 }
 
+/// What an update says about animations.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MotionUpdate {
+    /// Values scripts have seen since the last update: transitions start from there.
+    pub seen: Seen,
+    /// Everything `element.animate()` runs, if that changed.
+    pub scripts: Option<Vec<ScriptEffect>>,
+}
+
+impl MotionUpdate {
+    /// Adds what an update before this one said, which nobody has acted on.
+    pub fn follow(&mut self, before: MotionUpdate) {
+        self.scripts = self.scripts.take().or(before.scripts);
+        if before.seen.is_empty() {
+            return;
+        }
+        // What was seen first is where transitions start.
+        let mut seen: std::collections::HashMap<_, _> = std::mem::take(&mut self.seen).into_iter().collect();
+        for (node, values) in before.seen {
+            let known: &mut Vec<_> = seen.entry(node).or_default();
+            known.retain(|(p, _)| !values.iter().any(|v| v.0 == *p));
+            known.extend(values);
+        }
+        self.seen = seen.into_iter().collect();
+    }
+
+    /// Whether a page of `nodes` nodes can mean it (another process says so).
+    pub fn check(&self, nodes: usize) -> Result<(), String> {
+        let known = |n: NodeId| n.index() < nodes;
+        let props = oxide_css::animate::Prop::ALL.len();
+        let sound =
+            |(n, values): &(NodeId, Vec<_>)| known(*n) && values.len() <= props && values.iter().all(|(_, v): &(_, Val)| v.is_sound());
+        if self.seen.len() > 4 * MAX_SEEN || !self.seen.iter().all(sound) {
+            return Err("impossible values".into());
+        }
+        let scripts = self.scripts.as_deref().unwrap_or(&[]);
+        let text: usize = scripts.iter().flat_map(|s| &s.frames).map(|f| f.1.len()).sum();
+        if scripts.len() > MAX_EFFECTS || text > MAX_FRAME_TEXT || !scripts.iter().all(|s| known(s.node) && s.is_valid()) {
+            return Err("impossible animations".into());
+        }
+        Ok(())
+    }
+}
+
 /// Renderer → browser.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FromPage {
@@ -260,6 +315,7 @@ pub enum FromPage {
         url: Url,
         state: ElementState,
         form: FormState,
+        motion: MotionUpdate,
     },
     Navigate {
         url: String,
@@ -474,6 +530,7 @@ mod tests {
             url: Url::parse("https://example.test/").unwrap(),
             state: ElementState { hover: Some(NodeId(3)), ..Default::default() },
             form: FormState::default(),
+            motion: MotionUpdate::default(),
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).unwrap();
@@ -517,6 +574,7 @@ mod tests {
         let samples = [
             FromPage::Update {
                 document: Some(doc),
+                motion: MotionUpdate::default(),
                 url: Url::parse("https://example.test/a?b#c").unwrap(),
                 state: ElementState { hover: Some(NodeId(4)), ..Default::default() },
                 form: FormState::default(),

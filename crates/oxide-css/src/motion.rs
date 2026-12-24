@@ -1,31 +1,81 @@
-//! CSS transitions and animations, as far as Oxide implements them: their timing, so the
-//! browser can fire `transitionrun`/`transitionstart`/`transitionend` and
-//! `animationstart`/`animationend` when a restyle changes something. Values don't
-//! animate yet (they jump to the end state at once); pages that wait for the end events
-//! (YouTube's guide, menus, dialogs) carry on instead of waiting forever.
+//! The `transition-*` and `animation-*` properties: what an element says about how its
+//! values change. [`crate::animate`] does what they say.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::parser::{ComponentValue as CV, Rule, Stylesheet};
-use crate::style::ComputedStyle;
+use serde::{Deserialize, Serialize};
+
+use crate::animate::Prop;
+use crate::easing::Easing;
+use crate::parser::ComponentValue as CV;
 use crate::tokenizer::Token;
 
 /// The `transition-*` and `animation-*` longhands of an element (lists, matched by
-/// index and repeated as the CSS spec says).
+/// index and repeated as the CSS spec says; none but the names' are ever empty).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Motion {
     pub transition_property: Arc<[String]>,
     /// Seconds.
     pub transition_duration: Arc<[f32]>,
     pub transition_delay: Arc<[f32]>,
+    pub transition_easing: Arc<[Easing]>,
     /// Empty: `animation-name: none`.
     pub animation_name: Arc<[String]>,
     pub animation_duration: Arc<[f32]>,
     pub animation_delay: Arc<[f32]>,
     /// `f32::INFINITY` for `infinite`.
     pub animation_iteration_count: Arc<[f32]>,
+    pub animation_easing: Arc<[Easing]>,
+    pub animation_direction: Arc<[Direction]>,
+    pub animation_fill: Arc<[Fill]>,
+    pub animation_play: Arc<[Play]>,
 }
+
+/// `animation-direction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Direction {
+    #[default]
+    Normal,
+    Reverse,
+    Alternate,
+    AlternateReverse,
+}
+
+/// `animation-fill-mode`: whether it also shows before and after it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Fill {
+    #[default]
+    None,
+    Forwards,
+    Backwards,
+    Both,
+}
+
+/// `animation-play-state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Play {
+    #[default]
+    Running,
+    Paused,
+}
+
+macro_rules! keywords {
+    ($t:ident $($v:ident $k:literal),*) => {
+        impl $t {
+            pub fn parse(k: &str) -> Option<Self> {
+                match k { $($k => Some($t::$v),)* _ => None }
+            }
+
+            pub fn as_str(self) -> &'static str {
+                match self { $($t::$v => $k),* }
+            }
+        }
+    };
+}
+
+keywords!(Direction Normal "normal", Reverse "reverse", Alternate "alternate", AlternateReverse "alternate-reverse");
+keywords!(Fill None "none", Forwards "forwards", Backwards "backwards", Both "both");
+keywords!(Play Running "running", Paused "paused");
 
 impl Default for Motion {
     fn default() -> Self {
@@ -33,10 +83,15 @@ impl Default for Motion {
             transition_property: Arc::from(vec!["all".to_string()]),
             transition_duration: Arc::from(vec![0.0]),
             transition_delay: Arc::from(vec![0.0]),
+            transition_easing: Arc::from(vec![Easing::EASE]),
             animation_name: Arc::from(Vec::new()),
             animation_duration: Arc::from(vec![0.0]),
             animation_delay: Arc::from(vec![0.0]),
             animation_iteration_count: Arc::from(vec![1.0]),
+            animation_easing: Arc::from(vec![Easing::EASE]),
+            animation_direction: Arc::from(vec![Direction::Normal]),
+            animation_fill: Arc::from(vec![Fill::None]),
+            animation_play: Arc::from(vec![Play::Running]),
         }
     }
 }
@@ -44,13 +99,78 @@ impl Default for Motion {
 impl Motion {
     /// Nothing can transition or animate (the common case: callers skip the diff).
     pub fn is_static(&self) -> bool {
-        self.animation_name.is_empty()
-            && self.transition_duration.iter().zip(cycle(&self.transition_delay)).all(|(d, l)| d + l.max(0.0) <= 0.0)
+        self.animation_name.is_empty() && self.transitions_nothing()
+    }
+
+    pub fn transitions_nothing(&self) -> bool {
+        self.transition_property.is_empty()
+            || self.transition_duration.iter().all(|d| *d <= 0.0) && self.transition_delay.iter().all(|d| *d <= 0.0)
+    }
+
+    /// How each property transitions, if it does. Of two for the same, the later counts.
+    pub fn transitioned(&self) -> Vec<Transitioned> {
+        let mut out = Vec::new();
+        for (i, name) in self.transition_property.iter().enumerate() {
+            let one = |prop| Transitioned {
+                prop,
+                duration: at(&self.transition_duration, i) as f64,
+                delay: at(&self.transition_delay, i) as f64,
+                easing: at(&self.transition_easing, i),
+            };
+            match name.as_str() {
+                // (Nobody means more than this.)
+                _ if out.len() > 1000 => break,
+                "all" => out.extend(Prop::ALL.iter().map(|p| one(*p))),
+                name => match longhands(name) {
+                    Some(list) => out.extend(list.iter().filter_map(|n| Prop::from_name(n)).map(one)),
+                    None => out.extend(Prop::from_name(name).map(one)),
+                },
+            }
+        }
+        out
+    }
+
+    /// The animations it names, `none` left out.
+    pub fn animations(&self) -> impl Iterator<Item = Animation> + '_ {
+        // (Nobody means more than this.)
+        self.animation_name.iter().enumerate().take(100).filter(|(_, n)| *n != "none").map(|(i, name)| Animation {
+            name: name.clone(),
+            duration: at(&self.animation_duration, i) as f64,
+            delay: at(&self.animation_delay, i) as f64,
+            iterations: at(&self.animation_iteration_count, i) as f64,
+            direction: at(&self.animation_direction, i),
+            fill: at(&self.animation_fill, i),
+            easing: at(&self.animation_easing, i),
+            paused: at(&self.animation_play, i) == Play::Paused,
+        })
     }
 }
 
-fn cycle<T: Copy>(list: &[T]) -> impl Iterator<Item = T> + '_ {
-    list.iter().copied().cycle()
+/// How a property gets to a new value (times in seconds).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transitioned {
+    pub prop: Prop,
+    pub duration: f64,
+    pub delay: f64,
+    pub easing: Easing,
+}
+
+/// One entry of `animation-name`, with what the other properties say about it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Animation {
+    pub name: String,
+    pub duration: f64,
+    pub delay: f64,
+    pub iterations: f64,
+    pub direction: Direction,
+    pub fill: Fill,
+    pub easing: Easing,
+    pub paused: bool,
+}
+
+/// The `i`th of a list that starts over at its end.
+fn at<T: Clone>(list: &[T], i: usize) -> T {
+    list[i % list.len()].clone()
 }
 
 fn comma_lists(v: &[CV]) -> Vec<Vec<&CV>> {
@@ -65,60 +185,56 @@ fn comma_lists(v: &[CV]) -> Vec<Vec<&CV>> {
     out
 }
 
+/// A comma-separated list of what `one` reads.
+fn list<T>(v: &[CV], one: impl Fn(&CV) -> Option<T>) -> Option<Arc<[T]>> {
+    let items = comma_lists(v).into_iter().map(|item| if let [c] = item[..] { one(c) } else { None });
+    items.collect::<Option<Vec<T>>>().map(Arc::from)
+}
+
+fn keyword<T>(parse: impl Fn(&str) -> Option<T>) -> impl Fn(&CV) -> Option<T> {
+    move |c| parse(&c.ident()?.to_ascii_lowercase())
+}
+
+/// Longer than any page is open: sums of times stay in range.
+const LONGEST: f32 = 1e9;
+
 fn time(c: &CV) -> Option<f32> {
-    match c {
-        CV::Token(Token::Dimension(n, u)) if u == "s" => Some(*n),
-        CV::Token(Token::Dimension(n, u)) if u == "ms" => Some(*n / 1000.0),
+    let seconds = match c {
+        CV::Token(Token::Dimension(n, u)) if u.eq_ignore_ascii_case("s") => *n,
+        CV::Token(Token::Dimension(n, u)) if u.eq_ignore_ascii_case("ms") => *n / 1000.0,
         // Unitless zero is accepted by browsers for compatibility.
-        CV::Token(Token::Number(n)) if *n == 0.0 => Some(0.0),
-        _ => None,
-    }
+        CV::Token(Token::Number(n)) if *n == 0.0 => 0.0,
+        _ => return None,
+    };
+    (!seconds.is_nan()).then(|| seconds.clamp(-LONGEST, LONGEST))
 }
 
-fn times(v: &[CV]) -> Option<Arc<[f32]>> {
-    let list: Option<Vec<f32>> = comma_lists(v)
-        .iter()
-        .map(|item| match item[..] {
-            [c] => time(c),
-            _ => None,
-        })
-        .collect();
-    list.filter(|l| !l.is_empty()).map(Arc::from)
+fn duration(c: &CV) -> Option<f32> {
+    time(c).filter(|t| *t >= 0.0)
 }
 
-fn idents(v: &[CV]) -> Option<Arc<[String]>> {
-    let list: Option<Vec<String>> = comma_lists(v)
-        .iter()
-        .map(|item| match item[..] {
-            [c] => c.ident().map(str::to_ascii_lowercase),
-            _ => None,
-        })
-        .collect();
-    list.filter(|l| !l.is_empty()).map(Arc::from)
-}
-
-fn iteration_counts(v: &[CV]) -> Option<Arc<[f32]>> {
-    let list: Option<Vec<f32>> = comma_lists(v)
-        .iter()
-        .map(|item| match item[..] {
-            [CV::Token(Token::Number(n))] if *n >= 0.0 => Some(*n),
-            [c] if c.ident().is_some_and(|i| i.eq_ignore_ascii_case("infinite")) => Some(f32::INFINITY),
-            _ => None,
-        })
-        .collect();
-    list.filter(|l| !l.is_empty()).map(Arc::from)
-}
-
-fn is_timing_function(c: &CV) -> bool {
+/// The name of `@keyframes`: its case counts.
+fn animation_name(c: &CV) -> Option<String> {
     match c {
-        CV::Function { name, .. } => matches!(name.to_ascii_lowercase().as_str(), "cubic-bezier" | "steps" | "linear"),
-        c => c.ident().is_some_and(|i| {
-            matches!(
-                i.to_ascii_lowercase().as_str(),
-                "ease" | "linear" | "ease-in" | "ease-out" | "ease-in-out" | "step-start" | "step-end"
-            )
-        }),
+        CV::Token(Token::String(s)) => Some(s.clone()),
+        c => c.ident().map(|i| if i.eq_ignore_ascii_case("none") { "none".to_string() } else { i.to_string() }),
     }
+}
+
+fn iterations(c: &CV) -> Option<f32> {
+    match c {
+        CV::Token(Token::Number(n)) if *n >= 0.0 => Some(*n),
+        c => c.ident().filter(|i| i.eq_ignore_ascii_case("infinite")).map(|_| f32::INFINITY),
+    }
+}
+
+/// Sets a field if the value parses.
+fn set<T>(field: &mut T, value: Option<T>) -> bool {
+    let parsed = value.is_some();
+    if let Some(v) = value {
+        *field = v;
+    }
+    parsed
 }
 
 /// Applies one `transition*` or `animation*` declaration. False if the name isn't one or
@@ -126,58 +242,42 @@ fn is_timing_function(c: &CV) -> bool {
 pub fn apply(name: &str, v: &[CV], m: &mut Motion) -> bool {
     match name {
         "transition-property" => {
-            let Some(list) = idents(v) else { return false };
-            m.transition_property = if list.len() == 1 && list[0] == "none" { Arc::from(Vec::new()) } else { list };
+            let list = list(v, |c| c.ident().map(str::to_ascii_lowercase));
+            set(&mut m.transition_property, list.map(|l| if l.len() == 1 && l[0] == "none" { Arc::from(Vec::new()) } else { l }))
         }
-        "transition-duration" => match times(v) {
-            Some(t) if t.iter().all(|d| *d >= 0.0) => m.transition_duration = t,
-            _ => return false,
-        },
-        "transition-delay" => match times(v) {
-            Some(t) => m.transition_delay = t,
-            None => return false,
-        },
-        "transition-timing-function"
-        | "transition-behavior"
-        | "animation-timing-function"
-        | "animation-direction"
-        | "animation-fill-mode"
-        | "animation-play-state"
-        | "animation-composition"
-        | "animation-timeline" => {}
-        "animation-name" => {
-            let Some(list) = idents(v) else { return false };
-            m.animation_name = if list.iter().all(|n| n == "none") { Arc::from(Vec::new()) } else { list };
-        }
-        "animation-duration" => match times(v) {
-            Some(t) if t.iter().all(|d| *d >= 0.0) => m.animation_duration = t,
-            _ => return false,
-        },
-        "animation-delay" => match times(v) {
-            Some(t) => m.animation_delay = t,
-            None => return false,
-        },
-        "animation-iteration-count" => match iteration_counts(v) {
-            Some(c) => m.animation_iteration_count = c,
-            None => return false,
-        },
-        "transition" => return transition_shorthand(v, m),
-        "animation" => return animation_shorthand(v, m),
-        _ => return false,
+        "transition-duration" => set(&mut m.transition_duration, list(v, duration)),
+        "transition-delay" => set(&mut m.transition_delay, list(v, time)),
+        "transition-timing-function" => set(&mut m.transition_easing, list(v, Easing::parse)),
+        "animation-name" => set(&mut m.animation_name, list(v, animation_name).map(names)),
+        "animation-duration" => set(&mut m.animation_duration, list(v, duration)),
+        "animation-delay" => set(&mut m.animation_delay, list(v, time)),
+        "animation-iteration-count" => set(&mut m.animation_iteration_count, list(v, iterations)),
+        "animation-timing-function" => set(&mut m.animation_easing, list(v, Easing::parse)),
+        "animation-direction" => set(&mut m.animation_direction, list(v, keyword(Direction::parse))),
+        "animation-fill-mode" => set(&mut m.animation_fill, list(v, keyword(Fill::parse))),
+        "animation-play-state" => set(&mut m.animation_play, list(v, keyword(Play::parse))),
+        "transition-behavior" | "animation-composition" | "animation-timeline" => true,
+        "transition" => transition_shorthand(v, m),
+        "animation" => animation_shorthand(v, m),
+        _ => false,
     }
-    true
+}
+
+fn names(list: Arc<[String]>) -> Arc<[String]> {
+    if list.iter().all(|n| n == "none") { Arc::from(Vec::new()) } else { list }
 }
 
 /// `transition: [property] [duration] [timing] [delay], …` (the first time is the
 /// duration, the second the delay).
 fn transition_shorthand(v: &[CV], m: &mut Motion) -> bool {
-    let (mut props, mut durs, mut delays) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut props, mut durations, mut delays, mut easings) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for item in comma_lists(v) {
-        let (mut prop, mut times) = (None, Vec::new());
+        let (mut prop, mut times, mut easing) = (None, Vec::new(), None);
         for c in item {
             if let Some(t) = time(c) {
                 times.push(t);
-            } else if is_timing_function(c) {
+            } else if let Some(e) = Easing::parse(c).filter(|_| easing.is_none()) {
+                easing = Some(e);
             } else if let Some(i) = c.ident() {
                 if prop.is_some() {
                     return false;
@@ -191,149 +291,66 @@ fn transition_shorthand(v: &[CV], m: &mut Motion) -> bool {
             return false;
         }
         props.push(prop.unwrap_or_else(|| "all".to_string()));
-        durs.push(times.first().copied().unwrap_or(0.0).max(0.0));
+        durations.push(times.first().copied().unwrap_or(0.0).max(0.0));
         delays.push(times.get(1).copied().unwrap_or(0.0));
+        easings.push(easing.unwrap_or(Easing::EASE));
     }
     m.transition_property = if props.len() == 1 && props[0] == "none" { Arc::from(Vec::new()) } else { Arc::from(props) };
-    m.transition_duration = Arc::from(durs);
+    m.transition_duration = Arc::from(durations);
     m.transition_delay = Arc::from(delays);
+    m.transition_easing = Arc::from(easings);
     true
 }
 
 /// `animation: [duration] [timing] [delay] [count] [direction] [fill] [state] [name], …`.
 fn animation_shorthand(v: &[CV], m: &mut Motion) -> bool {
-    const KEYWORDS: &[&str] =
-        &["normal", "reverse", "alternate", "alternate-reverse", "forwards", "backwards", "both", "running", "paused", "infinite"];
-    let (mut names, mut durs, mut delays, mut counts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut all, mut durations, mut delays, mut counts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut easings, mut directions, mut fills, mut plays) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for item in comma_lists(v) {
         let (mut name, mut times, mut count) = (None, Vec::new(), None);
+        let (mut easing, mut direction, mut fill, mut play) = (None, None, None, None);
         for c in item {
+            // What isn't a keyword, or is one of a kind that was there, is the name.
+            let k = c.ident().map(str::to_ascii_lowercase).unwrap_or_default();
             if let Some(t) = time(c) {
                 times.push(t);
-            } else if is_timing_function(c) {
-            } else if let CV::Token(Token::Number(n)) = c {
-                count = Some(*n);
-            } else if let Some(i) = c.ident() {
-                let i = i.to_ascii_lowercase();
-                if i == "infinite" {
-                    count = Some(f32::INFINITY);
-                } else if KEYWORDS.contains(&i.as_str()) && name.is_none() {
-                    // A keyword (a name can't be one of these in the shorthand).
-                } else {
-                    name = Some(i);
-                }
-            } else if let CV::Token(Token::String(s)) = c {
-                name = Some(s.clone());
+            } else if let Some(e) = Easing::parse(c).filter(|_| easing.is_none()) {
+                easing = Some(e);
+            } else if let Some(n) = iterations(c).filter(|_| count.is_none()) {
+                count = Some(n);
+            } else if let Some(d) = Direction::parse(&k).filter(|_| direction.is_none()) {
+                direction = Some(d);
+            } else if let Some(f) = Fill::parse(&k).filter(|_| fill.is_none()) {
+                fill = Some(f);
+            } else if let Some(p) = Play::parse(&k).filter(|_| play.is_none()) {
+                play = Some(p);
+            } else if let Some(n) = animation_name(c).filter(|_| name.is_none()) {
+                name = Some(n);
             } else {
                 return false;
             }
         }
-        names.push(name.unwrap_or_else(|| "none".to_string()));
-        durs.push(times.first().copied().unwrap_or(0.0).max(0.0));
+        if times.len() > 2 {
+            return false;
+        }
+        all.push(name.unwrap_or_else(|| "none".to_string()));
+        durations.push(times.first().copied().unwrap_or(0.0).max(0.0));
         delays.push(times.get(1).copied().unwrap_or(0.0));
         counts.push(count.unwrap_or(1.0));
+        easings.push(easing.unwrap_or(Easing::EASE));
+        directions.push(direction.unwrap_or_default());
+        fills.push(fill.unwrap_or_default());
+        plays.push(play.unwrap_or_default());
     }
-    m.animation_name = if names.iter().all(|n| n == "none") { Arc::from(Vec::new()) } else { Arc::from(names) };
-    m.animation_duration = Arc::from(durs);
+    m.animation_name = names(Arc::from(all));
+    m.animation_duration = Arc::from(durations);
     m.animation_delay = Arc::from(delays);
     m.animation_iteration_count = Arc::from(counts);
+    m.animation_easing = Arc::from(easings);
+    m.animation_direction = Arc::from(directions);
+    m.animation_fill = Arc::from(fills);
+    m.animation_play = Arc::from(plays);
     true
-}
-
-/// A transition a restyle starts: `property` went from the old to the new value.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Transition {
-    pub property: String,
-    pub duration: f32,
-    pub delay: f32,
-}
-
-/// The properties Oxide detects changes of (the animatable ones its cascade computes).
-const WATCHED: &[&str] = &[
-    "opacity",
-    "transform",
-    "translate",
-    "scale",
-    "color",
-    "background-color",
-    "width",
-    "height",
-    "min-width",
-    "min-height",
-    "max-width",
-    "max-height",
-    "top",
-    "right",
-    "bottom",
-    "left",
-    "margin-top",
-    "margin-right",
-    "margin-bottom",
-    "margin-left",
-    "padding-top",
-    "padding-right",
-    "padding-bottom",
-    "padding-left",
-    "border-top-color",
-    "border-right-color",
-    "border-bottom-color",
-    "border-left-color",
-    "border-top-width",
-    "border-right-width",
-    "border-bottom-width",
-    "border-left-width",
-    "visibility",
-    "font-size",
-    "letter-spacing",
-    "box-shadow",
-    "flex-grow",
-    "flex-shrink",
-    "flex-basis",
-];
-
-fn changed(name: &str, a: &ComputedStyle, b: &ComputedStyle) -> bool {
-    match name {
-        "opacity" => a.opacity != b.opacity,
-        "transform" => a.transform != b.transform,
-        "translate" => a.translate != b.translate,
-        "scale" => a.scale != b.scale,
-        "color" => a.color != b.color,
-        "background-color" => a.background_color != b.background_color,
-        "width" => a.width != b.width,
-        "height" => a.height != b.height,
-        "min-width" => a.min_width != b.min_width,
-        "min-height" => a.min_height != b.min_height,
-        "max-width" => a.max_width != b.max_width,
-        "max-height" => a.max_height != b.max_height,
-        "top" => a.inset.top != b.inset.top,
-        "right" => a.inset.right != b.inset.right,
-        "bottom" => a.inset.bottom != b.inset.bottom,
-        "left" => a.inset.left != b.inset.left,
-        "margin-top" => a.margin.top != b.margin.top,
-        "margin-right" => a.margin.right != b.margin.right,
-        "margin-bottom" => a.margin.bottom != b.margin.bottom,
-        "margin-left" => a.margin.left != b.margin.left,
-        "padding-top" => a.padding.top != b.padding.top,
-        "padding-right" => a.padding.right != b.padding.right,
-        "padding-bottom" => a.padding.bottom != b.padding.bottom,
-        "padding-left" => a.padding.left != b.padding.left,
-        "border-top-color" => a.border_color.top != b.border_color.top,
-        "border-right-color" => a.border_color.right != b.border_color.right,
-        "border-bottom-color" => a.border_color.bottom != b.border_color.bottom,
-        "border-left-color" => a.border_color.left != b.border_color.left,
-        "border-top-width" => a.border_width.top != b.border_width.top,
-        "border-right-width" => a.border_width.right != b.border_width.right,
-        "border-bottom-width" => a.border_width.bottom != b.border_width.bottom,
-        "border-left-width" => a.border_width.left != b.border_width.left,
-        "visibility" => a.visibility != b.visibility,
-        "font-size" => a.font_size != b.font_size,
-        "letter-spacing" => a.letter_spacing != b.letter_spacing,
-        "box-shadow" => a.box_shadow != b.box_shadow,
-        "flex-grow" => a.flex_grow != b.flex_grow,
-        "flex-shrink" => a.flex_shrink != b.flex_shrink,
-        "flex-basis" => a.flex_basis != b.flex_basis,
-        _ => false,
-    }
 }
 
 /// Shorthands a page may name in `transition-property`, and the longhands they cover.
@@ -344,84 +361,28 @@ fn longhands(name: &str) -> Option<&'static [&'static str]> {
         "inset" => &["top", "right", "bottom", "left"],
         "border-color" => &["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
         "border-width" => &["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"],
-        "background" => &["background-color"],
+        "border" => &[
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+            "border-top-width",
+            "border-right-width",
+            "border-bottom-width",
+            "border-left-width",
+        ],
+        "border-radius" => {
+            &["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]
+        }
+        "outline" => &["outline-color", "outline-width"],
+        "background" => &["background-color", "background-position"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
+        "gap" => &["row-gap", "column-gap"],
+        "font" => &["font-size"],
+        "text-decoration" => &["text-decoration-color"],
+        "-webkit-transform" => &["transform"],
         _ => return None,
     })
-}
-
-/// The transitions that start when an element's style goes from `old` to `new`, one per
-/// changed property with a positive duration (CSS Transitions §3: the new style's
-/// `transition-*` values apply).
-pub fn transitions(old: &ComputedStyle, new: &ComputedStyle) -> Vec<Transition> {
-    let m = &new.motion;
-    let mut out: Vec<Transition> = Vec::new();
-    let durations = cycle(&m.transition_duration);
-    let delays = cycle(&m.transition_delay);
-    for ((prop, duration), delay) in m.transition_property.iter().zip(durations).zip(delays) {
-        if duration <= 0.0 {
-            continue;
-        }
-        let names: Vec<&str> = if prop == "all" {
-            WATCHED.to_vec()
-        } else if let Some(list) = longhands(prop) {
-            list.to_vec()
-        } else {
-            vec![prop.as_str()]
-        };
-        for name in names {
-            if changed(name, old, new) {
-                // A later list entry for the same property wins.
-                out.retain(|t| t.property != name);
-                out.push(Transition { property: name.to_string(), duration, delay });
-            }
-        }
-    }
-    out
-}
-
-/// An animation that starts when an element's `animation-name` list gains it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Animation {
-    pub name: String,
-    pub duration: f32,
-    pub delay: f32,
-    pub iterations: f32,
-}
-
-/// The animations `new` runs that `old` didn't (by name), for `@keyframes` that exist.
-pub fn started_animations(old: Option<&ComputedStyle>, new: &ComputedStyle, keyframes: &HashSet<String>) -> Vec<Animation> {
-    let m = &new.motion;
-    let before: &[String] = old.map_or(&[], |o| &o.motion.animation_name);
-    let mut out = Vec::new();
-    let params = cycle(&m.animation_duration).zip(cycle(&m.animation_delay)).zip(cycle(&m.animation_iteration_count));
-    for (name, ((duration, delay), iterations)) in m.animation_name.iter().zip(params) {
-        if name == "none" || before.contains(name) || !keyframes.contains(name) {
-            continue;
-        }
-        out.push(Animation { name: name.clone(), duration, delay, iterations });
-    }
-    out
-}
-
-/// The names of the `@keyframes` rules in `sheets` (including inside `@media`).
-pub fn keyframe_names(sheets: &[&Stylesheet]) -> HashSet<String> {
-    fn walk(rules: &[Rule], out: &mut HashSet<String>) {
-        for r in rules {
-            match r {
-                Rule::Keyframes(name) => {
-                    out.insert(name.clone());
-                }
-                Rule::Media { rules, .. } => walk(rules, out),
-                _ => {}
-            }
-        }
-    }
-    let mut out = HashSet::new();
-    for s in sheets {
-        walk(&s.rules, &mut out);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -430,58 +391,41 @@ mod tests {
     use crate::parse_stylesheet;
     use crate::style::{StyleContext, compute_styles};
 
-    fn style(css: &str, class: &str) -> (ComputedStyle, HashSet<String>) {
-        let doc = oxide_html::parse(&format!("<div class='{class}'></div>"));
-        let sheet = parse_stylesheet(css);
-        let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
-        let div = doc.find_element("div").unwrap();
-        (styles.get(div).unwrap().clone(), keyframe_names(&[&sheet]))
+    fn motion(css: &str) -> Arc<Motion> {
+        let doc = oxide_html::parse("<div></div>");
+        let styles = compute_styles(&doc, &[&parse_stylesheet(&format!("div {{ {css} }}"))], &StyleContext::default());
+        styles.get(doc.find_element("div").unwrap()).unwrap().motion.clone()
     }
 
     #[test]
     fn shorthands_and_longhands_parse() {
-        let (s, _) = style(".a { transition: opacity 200ms ease-in 0.1s, transform 1s }", "a");
-        assert_eq!(&*s.motion.transition_property, ["opacity", "transform"]);
-        assert_eq!(&*s.motion.transition_duration, [0.2, 1.0]);
-        assert_eq!(&*s.motion.transition_delay, [0.1, 0.0]);
-        let (s, _) = style(".a { animation: spin 2s linear infinite; }", "a");
-        assert_eq!(&*s.motion.animation_name, ["spin"]);
-        assert_eq!((s.motion.animation_duration[0], s.motion.animation_iteration_count[0]), (2.0, f32::INFINITY));
-        let (s, _) = style(".a { transition-duration: 300ms; transition-property: none }", "a");
-        assert!(s.motion.transition_property.is_empty());
+        let m = motion("transition: opacity 200ms ease-in 0.1s, transform 1s");
+        assert_eq!(&*m.transition_property, ["opacity", "transform"]);
+        assert_eq!((&*m.transition_duration, &*m.transition_delay), (&[0.2, 1.0][..], &[0.1, 0.0][..]));
+        assert_eq!(&*m.transition_easing, [Easing::Bezier([0.42, 0.0, 1.0, 1.0]), Easing::EASE]);
+        let m = motion("animation: 2s linear 1s infinite alternate both paused fadeIn, 1s steps(2) none");
+        let all: Vec<Animation> = m.animations().collect();
+        let want = Animation {
+            name: "fadeIn".into(),
+            duration: 2.0,
+            delay: 1.0,
+            iterations: f64::INFINITY,
+            direction: Direction::Alternate,
+            fill: Fill::Both,
+            easing: Easing::Linear,
+            paused: true,
+        };
+        assert_eq!(all, [want]);
+        let m = motion("transition-duration: 300ms; transition-property: none");
+        assert!(m.transition_property.is_empty() && m.is_static());
         assert!(Motion::default().is_static());
     }
 
     #[test]
-    fn transitions_start_for_changed_properties_only() {
-        let css = ".a { transition: opacity .25s, margin 1s 0.5s } .b { opacity: 0.5; margin-left: 4px; color: red }";
-        let (old, _) = style(css, "a");
-        let (new, _) = style(css, "a b");
-        let t = transitions(&old, &new);
-        assert_eq!(
-            t,
-            vec![
-                Transition { property: "opacity".into(), duration: 0.25, delay: 0.0 },
-                Transition { property: "margin-left".into(), duration: 1.0, delay: 0.5 },
-            ]
-        );
-        assert!(transitions(&old, &old).is_empty());
-        // `all`, and zero durations start nothing.
-        let (all_old, _) = style(".a { transition: all 1s } .b { color: red }", "a");
-        let (all_new, _) = style(".a { transition: all 1s } .b { color: red }", "a b");
-        assert_eq!(transitions(&all_old, &all_new).len(), 1);
-        let (z_old, _) = style(".a { opacity: 1 } .b { opacity: 0 }", "a");
-        let (z_new, _) = style(".a { opacity: 1 } .b { opacity: 0 }", "a b");
-        assert!(transitions(&z_old, &z_new).is_empty());
-    }
-
-    #[test]
-    fn animations_start_when_named_keyframes_exist() {
-        let css = "@keyframes spin { to { opacity: 0 } } .a { animation: spin 1s 2 } .b { animation: missing 1s }";
-        let (s, kf) = style(css, "a");
-        assert_eq!(started_animations(None, &s, &kf), vec![Animation { name: "spin".into(), duration: 1.0, delay: 0.0, iterations: 2.0 }]);
-        assert!(started_animations(Some(&s), &s, &kf).is_empty(), "already running");
-        let (missing, kf) = style(css, "b");
-        assert!(started_animations(None, &missing, &kf).is_empty());
+    fn lists_start_over_and_later_entries_win() {
+        let m = motion("transition-property: all, margin, width; transition-duration: 1s, 2s");
+        let t = m.transitioned();
+        let last = |p: Prop| t.iter().rev().find(|t| t.prop == p).unwrap().duration;
+        assert_eq!((last(Prop::Opacity), last(Prop::MarginLeft), last(Prop::Width)), (1.0, 2.0, 1.0));
     }
 }

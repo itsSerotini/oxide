@@ -127,16 +127,16 @@ mod tests {
         let text = old.children(id("b")).next().unwrap();
         assert_eq!(changes(&|d| d.set_data(text, "x")), Changes { texts: vec![text], ..Default::default() });
         // Another order: only the parent.
-        let c = changes(&|d| drop(d.insert_before(id("a"), id("d"), Some(id("c")))));
+        let c = changes(&|d| _ = d.insert_before(id("a"), id("d"), Some(id("c"))));
         assert_eq!(c, Changes { children: vec![id("a")], ..Default::default() });
-        let c = changes(&|d| drop(d.insert_before(id("e"), id("c"), None)));
+        let c = changes(&|d| _ = d.insert_before(id("e"), id("c"), None));
         assert_eq!(c, Changes { moved: vec![id("c")], children: vec![id("a"), id("e")], ..Default::default() });
         let c = changes(&|d| d.detach(id("c")));
         assert_eq!(c, Changes { moved: vec![id("c")], children: vec![id("a")], ..Default::default() });
         // New nodes: only the topmost.
         let c = changes(&|d| d.set_inner_html(id("e"), "<b><i>x</i></b>"));
         assert_eq!((c.moved.len(), c.children), (1, vec![id("e")]));
-        let c = changes(&|d| drop(d.attach_shadow(id("e"))));
+        let c = changes(&|d| _ = d.attach_shadow(id("e")));
         assert_eq!(c.hosts, [id("e")]);
         let c = changes(&|d| d.set_checked(id("e"), Some(true)));
         assert_eq!(c.checked, [id("e")]);

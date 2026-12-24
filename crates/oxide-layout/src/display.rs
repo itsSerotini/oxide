@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
+use oxide_css::animate::Composited;
+use oxide_css::paint::Transform;
 use oxide_css::style::BgSize;
 use oxide_css::values::{LengthPercentage as LP, Rgba};
 use oxide_html::NodeId;
@@ -64,6 +66,35 @@ pub struct Xf {
 }
 
 impl Xf {
+    pub const IDENTITY: Xf = Xf { sx: 1.0, sy: 1.0, tx: 0.0, ty: 0.0 };
+
+    /// `t` of a box about its origin.
+    fn of(t: &Transform, (ox, oy): (LP, LP), r: Rect) -> Xf {
+        let (px, py) = (r.x + ox.resolve(r.w), r.y + oy.resolve(r.h));
+        Xf { sx: t.sx, sy: t.sy, tx: px * (1.0 - t.sx) + t.tx.resolve(r.w), ty: py * (1.0 - t.sy) + t.ty.resolve(r.h) }
+    }
+
+    /// Does `inner` first, then this.
+    pub fn after(&self, inner: &Xf) -> Xf {
+        Xf { sx: self.sx * inner.sx, sy: self.sy * inner.sy, tx: inner.tx * self.sx + self.tx, ty: inner.ty * self.sy + self.ty }
+    }
+
+    /// What undoes it (`None`: it makes everything too small to tell apart).
+    fn undone(&self) -> Option<Xf> {
+        let (x, y) = (1.0 / self.sx, 1.0 / self.sy);
+        (self.sx.abs() > 1e-3 && self.sy.abs() > 1e-3).then(|| Xf { sx: x, sy: y, tx: -self.tx * x, ty: -self.ty * y })
+    }
+
+    /// `it` transformed and faded.
+    pub fn shown(&self, it: &PaintItem, opacity: f32) -> PaintItem {
+        let mut it = it.clone();
+        self.item(&mut it);
+        if opacity < 1.0 {
+            it.fade(opacity);
+        }
+        it
+    }
+
     pub fn rect(&self, r: Rect) -> Rect {
         let (x0, y0) = (r.x * self.sx + self.tx, r.y * self.sy + self.ty);
         let (x1, y1) = (r.right() * self.sx + self.tx, r.bottom() * self.sy + self.ty);
@@ -107,7 +138,35 @@ impl Xf {
             PaintItem::Gradient { rect, .. } => *rect = self.rect(*rect),
             // The space itself is transformed (`Flattener::transform_since`).
             PaintItem::PushSpace { .. } | PaintItem::PopSpace => {}
+            PaintItem::PushEffect(_) | PaintItem::PopEffect => {}
         }
+    }
+}
+
+/// A box the painter moves or fades at each frame, with all that is in it
+/// ([`oxide_css::animate::Composited`]).
+#[derive(Debug, Clone)]
+pub struct Effect {
+    pub of: Composited,
+    /// Its border box, before any transform.
+    rect: Rect,
+    /// Its transform in the display list.
+    base: Xf,
+    /// What the transforms around it do.
+    place: Xf,
+    /// The space it moves with.
+    pub space: Option<usize>,
+    /// The first of the spaces that can be in it.
+    pub first_space: usize,
+    /// How far what is in it reaches, as in the display list.
+    pub bounds: Rect,
+}
+
+impl Effect {
+    /// Where to put the contents, as they are in the display list, for this transform.
+    pub fn placed(&self, t: &Transform, origin: (LP, LP)) -> Xf {
+        let (Some(base), Some(place)) = (self.base.undone(), self.place.undone()) else { return Xf::IDENTITY };
+        self.place.after(&Xf::of(t, origin, self.rect)).after(&base).after(&place)
     }
 }
 
@@ -258,7 +317,9 @@ pub struct Fragment {
     pub gradient: Option<Arc<GradientPaint>>,
     pub shadows: Vec<ShadowPaint>,
     /// `transform` and its origin, resolved against the border box when painting.
-    pub transform: Option<(oxide_css::paint::Transform, (LP, LP))>,
+    pub transform: Option<(Transform, (LP, LP))>,
+    /// The painter moves or fades it.
+    pub effect: Option<Composited>,
     /// Clip descendants to the padding box (`overflow` other than visible).
     pub clip: Option<Rect>,
     /// The clip can scroll its content (`overflow` other than `clip`): whether the user
@@ -433,16 +494,19 @@ pub enum PaintItem {
     Image {
         rect: Rect,
         node: NodeId,
+        opacity: f32,
     },
     /// A background (or mask) image painted over `rect`, the box's border box.
     BackgroundImage {
         rect: Rect,
         image: BgImage,
+        opacity: f32,
     },
     /// A gradient background over `rect` (the border box).
     Gradient {
         rect: Rect,
         paint: Arc<GradientPaint>,
+        opacity: f32,
     },
     /// A blurred outer box shadow (drawn under the box).
     Shadow {
@@ -461,9 +525,38 @@ pub enum PaintItem {
         own: Option<f32>,
     },
     PopSpace,
+    /// What follows is in `effects[…]` until the matching `PopEffect`.
+    PushEffect(usize),
+    PopEffect,
 }
 
 impl PaintItem {
+    fn fade(&mut self, by: f32) {
+        match self {
+            PaintItem::Rect { color, .. } | PaintItem::Text { color, .. } | PaintItem::Shadow { color, .. } => *color = fade(*color, by),
+            PaintItem::Border { paint, .. } => paint.colors = paint.colors.map(|c| fade(c, by)),
+            PaintItem::Image { opacity, .. } | PaintItem::BackgroundImage { opacity, .. } | PaintItem::Gradient { opacity, .. } => {
+                *opacity *= by
+            }
+            _ => {}
+        }
+    }
+
+    /// About where it is.
+    fn area(&self) -> Option<Rect> {
+        match self {
+            PaintItem::Text { x, y, width, font, .. } => Some(Rect::new(*x, *y, *width, font.line_height.max(font.size * 1.3))),
+            PaintItem::Shadow { rect, blur, .. } => Some(Rect::new(rect.x - blur, rect.y - blur, rect.w + 2.0 * blur, rect.h + 2.0 * blur)),
+            PaintItem::Rect { rect, .. }
+            | PaintItem::Border { rect, .. }
+            | PaintItem::Placeholder { rect }
+            | PaintItem::Image { rect, .. }
+            | PaintItem::BackgroundImage { rect, .. }
+            | PaintItem::Gradient { rect, .. } => Some(*rect),
+            _ => None,
+        }
+    }
+
     /// Vertical extent, for culling (clips are never culled).
     pub fn y_range(&self) -> Option<(f32, f32)> {
         match self {
@@ -494,6 +587,8 @@ pub struct DisplayList {
     pub background: Option<Rgba>,
     /// Text fields' character geometry.
     pub fields: Vec<TextField>,
+    /// What the painter moves or fades.
+    pub effects: Vec<Effect>,
 }
 
 impl DisplayList {
@@ -522,6 +617,7 @@ impl DisplayList {
             .or_else(|| list("item", &self.items, &other.items))
             .or_else(|| list("link", &self.links, &other.links))
             .or_else(|| list("field", &self.fields, &other.fields))
+            .or_else(|| list("effect", &self.effects, &other.effects))
             .or_else(|| list("hit region", &g.hits, &h.hits))
             .or_else(|| list("box", &g.boxes, &h.boxes))
             .or_else(|| list("inline box", &g.inlines, &h.inlines))
@@ -588,6 +684,7 @@ struct Mark {
     boxes: usize,
     spaces: usize,
     fields: usize,
+    effects: usize,
 }
 
 /// Where a fragment is painted: its parent's border box (page coordinates), the opacity
@@ -634,6 +731,7 @@ impl Flattener {
             boxes: self.geo.boxes.len(),
             spaces: self.geo.spaces.len(),
             fields: self.out.fields.len(),
+            effects: self.out.effects.len(),
         }
     }
 
@@ -657,6 +755,28 @@ impl Flattener {
         for f in &mut self.out.fields[from.fields..] {
             f.transform(xf);
         }
+        for e in &mut self.out.effects[from.effects..] {
+            e.place = xf.after(&e.place);
+        }
+    }
+
+    /// Starts painting `f`'s effect, if it has one: `paint(f)` is to follow at once.
+    fn begin_effect(&mut self, f: &Fragment, space: Option<usize>) -> Option<(usize, usize)> {
+        let of = f.effect?;
+        let i = self.out.effects.len();
+        let (rect, first_space) = (Rect::default(), self.geo.spaces.len());
+        self.out.effects.push(Effect { of, rect, base: Xf::IDENTITY, place: Xf::IDENTITY, space, first_space, bounds: rect });
+        self.out.items.push(PaintItem::PushEffect(i));
+        Some((i, self.out.items.len()))
+    }
+
+    fn end_effect(&mut self, effect: Option<(usize, usize)>) {
+        let Some((i, from)) = effect else { return };
+        let inside = &self.out.items[from..];
+        self.work += inside.len();
+        let bounds = inside.iter().filter_map(PaintItem::area).reduce(|a, b| a.union(&b));
+        self.out.effects[i].bounds = bounds.unwrap_or_default();
+        self.out.items.push(PaintItem::PopEffect);
     }
 
     /// Paints `f` in its place. Positioned descendants are collected into `deferred`.
@@ -679,10 +799,14 @@ impl Flattener {
         let r = Rect::new(x, y, f.rect.w, f.rect.h);
         let start = self.mark();
         // This box's transform, about its origin, applied to everything it paints.
-        let xf = f.transform.map(|(t, (ox, oy))| {
-            let (px, py) = (x + ox.resolve(r.w), y + oy.resolve(r.h));
-            Xf { sx: t.sx, sy: t.sy, tx: px * (1.0 - t.sx) + t.tx.resolve(r.w), ty: py * (1.0 - t.sy) + t.ty.resolve(r.h) }
-        });
+        let mut xf = f.transform.map(|(t, origin)| Xf::of(&t, origin, r));
+        if f.effect.is_some()
+            && let Some(e) = self.out.effects.last_mut()
+        {
+            // What is scaled to nothing couldn't be brought back.
+            xf = xf.filter(|xf| xf.undone().is_some());
+            (e.rect, e.base) = (r, xf.unwrap_or(Xf::IDENTITY));
+        }
         let child_chain: Vec<Xf> = chain.iter().copied().chain(xf).collect();
         // Fixed and sticky boxes move on their own when things scroll.
         let mut space = at.space;
@@ -691,6 +815,11 @@ impl Flattener {
         let moving = moves.is_some();
         if let Some(kind) = moves {
             space = Some(self.open(Space { node: f.node, kind, clip: r, max: (0.0, 0.0), scale: (1.0, 1.0), parent: at.space }, 0.0));
+            if f.effect.is_some()
+                && let Some(e) = self.out.effects.last_mut()
+            {
+                e.space = space;
+            }
         }
         if painted {
             // The first shadow is on top.
@@ -704,10 +833,10 @@ impl Flattener {
                 self.out.items.push(PaintItem::Rect { rect: r, color: fade(bg.color, opacity), radius: bg.radius });
             }
             if let Some(g) = &f.gradient {
-                self.out.items.push(PaintItem::Gradient { rect: r, paint: g.clone() });
+                self.out.items.push(PaintItem::Gradient { rect: r, paint: g.clone(), opacity });
             }
             if let Some(img) = &f.background_image {
-                self.out.items.push(PaintItem::BackgroundImage { rect: r, image: img.clone() });
+                self.out.items.push(PaintItem::BackgroundImage { rect: r, image: img.clone(), opacity });
             }
             if let Some(b) = &f.border {
                 let mut paint = b.clone();
@@ -855,7 +984,7 @@ impl Flattener {
             }
             Item::Border { rect, paint } => self.out.items.push(PaintItem::Border { rect: rect.translate(x, y), paint: paint.clone() }),
             Item::Placeholder { rect } => self.out.items.push(PaintItem::Placeholder { rect: rect.translate(x, y) }),
-            Item::Image { rect, node } => self.out.items.push(PaintItem::Image { rect: rect.translate(x, y), node: *node }),
+            Item::Image { rect, node } => self.out.items.push(PaintItem::Image { rect: rect.translate(x, y), node: *node, opacity }),
             Item::Field(f) => {
                 let mut f = (**f).clone();
                 f.translate(x, y);
@@ -915,8 +1044,21 @@ impl Flattener {
         for &space in around.iter().rev() {
             self.out.items.push(PaintItem::PushSpace { space, own: None });
         }
+        let effect = self.begin_effect(f, at.space);
         let mut content = self.mark();
         self.paint(f, at, &chain, &mut nested, Some(&mut content));
+        if effect.is_some() {
+            // All that is in it goes with it.
+            for xf in chain.iter().rev() {
+                self.transform_since(start, xf);
+            }
+            self.paint_positioned(nested, content);
+            self.end_effect(effect);
+            for _ in &around {
+                self.out.items.push(PaintItem::PopSpace);
+            }
+            return Vec::new();
+        }
         for _ in &around {
             self.out.items.push(PaintItem::PopSpace);
         }
@@ -957,8 +1099,10 @@ pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba
     let mut deferred = Vec::new();
     let mut content = Mark::default();
     let all = Place { parent: Rect::default(), reach: Rect::default(), opacity: 1.0, space: None, shift: 0 };
+    let effect = fl.begin_effect(root, None);
     fl.paint(root, all, &[], &mut deferred, Some(&mut content));
     fl.paint_positioned(deferred, content);
+    fl.end_effect(effect);
     fl.out.geometry = Arc::new(fl.geo);
     fl.out
 }

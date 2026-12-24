@@ -104,6 +104,7 @@ impl<'t> Ctx<'t, '_> {
     }
 
     /// Keeps the fragment `b` just got.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn keep(
         &mut self,
         b: &'t LayoutBox,
@@ -418,7 +419,7 @@ mod tests {
                     }
                     let ctx = StyleContext { media: MediaContext { width, height: 200.0, ..Default::default() }, ..Default::default() };
                     let styles = compute_styles(&doc, &[&sheet], &ctx);
-                    let sizes = |n: NodeId| (n.index() % 2 == 0).then_some((40.0, 30.0));
+                    let sizes = |n: NodeId| n.index().is_multiple_of(2).then_some((40.0, 30.0));
                     let again = known.layout(&doc, &styles, &form, width, 200.0, &mut FixedMeasurer, &sizes).0;
                     let whole = Layouter::default().layout(&doc, &styles, &form, width, 200.0, &mut FixedMeasurer, &sizes).0;
                     if let Some(d) = again.difference(&whole) {

@@ -141,7 +141,7 @@ impl Features {
             match r {
                 Rule::Style(s) => s.selectors.iter().for_each(|s| self.add(s, Reach::Itself, &Subject::of(s.subject()), None)),
                 Rule::Media { rules, .. } => self.add_rules(rules),
-                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => {}
+                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => {}
             }
         }
     }
@@ -1251,7 +1251,7 @@ mod tests {
     #[test]
     fn restyling_is_like_styling_everything() {
         let run = |seed: u64| {
-            let mut r = Rng(seed * 0x9E37_79B9_7F4A_7C15 + 1);
+            let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
             let body: String = (0..6).map(|_| html(&mut r, 0)).collect();
             let mut doc = oxide_html::parse(&format!("<!doctype html><html><body>{body}</body></html>"));
             let mut sheets: Vec<_> = (0..3).map(|_| sheet(&mut r)).collect();

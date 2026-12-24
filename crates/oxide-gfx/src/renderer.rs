@@ -614,11 +614,9 @@ mod tests {
     #[test]
     fn kept_pictures_are_like_new_ones() {
         let seeds = std::env::var("OXIDE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
-        std::thread::scope(|s| {
-            for part in 0..4 {
-                s.spawn(move || compare_pictures(&(part..seeds).step_by(4).collect::<Vec<u64>>()));
-            }
-        });
+        // On one thread: Windows' software renderer (`d3d10warp.dll`) crashes when several
+        // devices of one process paint at the same time.
+        compare_pictures(&(0..seeds).collect::<Vec<u64>>());
     }
 
     fn compare_pictures(seeds: &[u64]) {

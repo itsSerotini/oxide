@@ -20,7 +20,7 @@ use oxide_js::{HostRequest, Runtime};
 use oxide_media::engine::{Engine, Event as MediaEvent};
 use url::Url;
 
-use crate::ipc::{FetchRequest, FromPage, HostMsg, PageInit, PointerAsk, ToPage, read_frame, write_frame};
+use crate::ipc::{FetchRequest, FromPage, HostMsg, MotionUpdate, PageInit, PointerAsk, ToPage, read_frame, write_frame};
 
 /// The renderer's connection to the browser.
 pub trait Link: Send + Sync {
@@ -249,6 +249,8 @@ pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>
     let mut rt = Runtime::new((*init.document).clone(), init.url.clone(), init.viewport);
     rt.set_progress(progress.clone());
     rt.set_identity(init.principal.clone(), init.base.clone(), !init.no_scripts);
+    rt.set_reduced_motion(init.reduced_motion);
+    rt.shown_as(init.document.clone());
     {
         let engine = Mailbox::new(0, &inbox_tx);
         rt.wake_with(Arc::new(move || engine.send(Inbox::Engine)));
@@ -494,9 +496,14 @@ impl Renderer {
             base: init.base.clone(),
             scripts: !init.no_scripts,
             viewport: init.viewport,
+            reduced_motion: init.reduced_motion,
         };
         // A document scripts already filled is loaded, as far as they are concerned.
         let Some((realm, loaded)) = self.rt.open_frame(self.docs[p].realm, node, doc) else { return };
+        if !loaded {
+            self.rt.select(realm);
+            self.rt.shown_as(init.document.clone());
+        }
         let rt = &self.rt;
         self.docs.retain(|d| rt.is_open(d.realm));
         let doc = Doc {
@@ -561,7 +568,9 @@ impl Renderer {
         let interaction = rt.take_interaction_dirty();
         if dom || interaction {
             let document = dom.then(|| Arc::new(rt.with_document(|d| d.clone())));
-            link.send(FromPage::Update { document, url: rt.url(), state: rt.element_state(), form: rt.form_state() });
+            let (seen, scripts) = rt.motion_update(document.clone());
+            let motion = MotionUpdate { seen, scripts };
+            link.send(FromPage::Update { document, url: rt.url(), state: rt.element_state(), form: rt.form_state(), motion });
         }
         // After the DOM: the browser only accepts frames for canvases its copy has.
         for (node, width, height, pixels) in rt.take_canvas_frames() {
@@ -612,7 +621,11 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
                 rt.set_caret(node, caret, extend);
             }
         }
-        HostMsg::Resize(w, h) => rt.set_viewport(w, h),
+        HostMsg::Resize(w, h, reduced_motion) => {
+            rt.set_reduced_motion(reduced_motion);
+            rt.set_viewport(w, h);
+        }
+        HostMsg::Animations { after, effects } => rt.motion_came(after, effects),
         HostMsg::FetchDone(id, r) => rt.complete_fetch(id, r),
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
         HostMsg::ModuleLoaded(url, r) => rt.module_loaded(&url, r),
@@ -634,7 +647,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
         }
         HostMsg::FullscreenExited => rt.fullscreen_exited(),
         HostMsg::Traverse(entry) => rt.traverse_history(entry),
-        HostMsg::Motion { node, event, name, elapsed } => rt.motion_event(node, &event, &name, elapsed),
+        HostMsg::Motion { node, part, event, name, elapsed } => rt.motion_event(node, part, &event, &name, elapsed),
         // `Renderer::receive` has these.
         HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } | HostMsg::MediaData { .. } | HostMsg::FrameLoaded { .. } => {}
     }

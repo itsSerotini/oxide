@@ -7,7 +7,7 @@ use std::hint::black_box;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use oxide_bench::{page_css, page_html};
 use oxide_css::{ElementState, Restyler, StyleContext, Styles, Stylesheet, compute_styles, parse_stylesheet};
 use oxide_html::{Document, NodeId};

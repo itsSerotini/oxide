@@ -69,6 +69,12 @@ impl Quad {
         self.params
     }
 
+    /// Its rectangle and (first) colour.
+    pub fn looks(&self) -> (Rect, [f32; 4]) {
+        let [x, y, w, h] = self.rect;
+        (Rect::new(x, y, w, h), self.color)
+    }
+
     /// What it covers, unless it is invisible.
     pub fn covers(&self) -> Option<Rect> {
         // A shadow keeps what it leaves out in the other colours.

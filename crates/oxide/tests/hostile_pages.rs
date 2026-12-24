@@ -89,8 +89,17 @@ impl Tab {
                     return End::Lost("layout".into());
                 }
                 let revision = p.document.revision;
-                if let Some(list) = layout_for(&mut self.layouts, Some(&mut self.worker), tab, nav, p, 800.0, 600.0, &mut self.text)
-                    && list.revision == revision
+                if let Some(list) = layout_for(
+                    &mut self.layouts,
+                    Some(&mut self.worker),
+                    tab,
+                    nav,
+                    p,
+                    800.0,
+                    600.0,
+                    &mut self.text,
+                    oxide_css::animate::clock(),
+                ) && list.revision == revision
                 {
                     return End::Shown(p.clone(), list);
                 }
@@ -277,6 +286,21 @@ fn floods() {
                 run(
                     "for (let i = 0; i < 2000; i++) { try { document.cookie = i + '=1; Max-Age=9223372036854775807'; localStorage[i] = i } catch {} }",
                 ),
+                done,
+            ),
+            (
+                "animations",
+                run("const all = []; for (let i = 0; i < 20000; i++) { const p = document.createElement('p'); document.body.append(p); all.push(p.animate({ width: ['0px', '1e38px'], opacity: [0, 1e300] }, { duration: 1e300, iterations: 1e300, delay: -1e300 * (i % 2) })) } for (const a of all) { try { a.reverse() } catch {} a.playbackRate = 1e-300 }"),
+                done,
+            ),
+            (
+                "keyframes",
+                run("const p = document.querySelector('p'), f = Array.from({ length: 5000 }, (_, i) => ({ width: i + 'px', color: 'x'.repeat(5000) })); for (let i = 0; i < 100; i++) p.animate(f, { duration: 0.001, iterations: Infinity })"),
+                done,
+            ),
+            (
+                "transitions",
+                "<title>x</title><style>* { transition: all 9s; animation: a 1ms infinite } @keyframes a { to { all: unset; width: 1e38px; transform: scale(1e38) } }</style><script>for (let i = 0; i < 20000; i++) document.body.append(document.createElement('p')); let n = 0; const go = () => { document.body.style.fontSize = n++ + 'px'; document.body.offsetWidth; if (n < 20) setTimeout(go); else document.title = 'done' }; go()</script>".to_string(),
                 done,
             ),
             ("documents", run("for (let i = 0; i < 200; i++) document.body.append(document.createElement('iframe'))"), done),

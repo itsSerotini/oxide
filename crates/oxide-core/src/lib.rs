@@ -15,7 +15,6 @@ pub mod image;
 pub mod ipc;
 pub mod loader;
 pub mod media;
-pub(crate) mod motion;
 pub mod origin;
 pub mod page;
 pub mod profile;
@@ -1045,4 +1044,18 @@ mod load_tests {
         b.reload(id);
         assert!(!b.is_unresponsive(id));
     }
+}
+
+/// Whether the user has asked the system for less motion ("Animation effects" on Windows).
+pub fn reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+        let mut on: windows_sys::core::BOOL = 1;
+        // SAFETY: this setting is one BOOL, which `on` has room for.
+        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+        ok != 0 && on == 0
+    }
+    #[cfg(not(windows))]
+    false
 }

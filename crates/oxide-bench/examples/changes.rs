@@ -57,7 +57,7 @@ fn load(url: &str, seconds: f64) -> Arc<Page> {
             }
         }
         if let Some(p) = newest {
-            let (list, _) = oxide_ui::webview::lay_out(&mut text, &p, media.width, media.height);
+            let (list, _) = oxide_ui::webview::lay_out(&mut text, &p, media.width, media.height, 0.0);
             loader.send(
                 tab,
                 HostMsg::Layout { revision: list.revision, geometry: list.geometry.clone(), width: list.width, height: list.height },

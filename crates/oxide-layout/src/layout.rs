@@ -526,7 +526,9 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
     f.visible = s.visibility == Visibility::Visible;
     f.no_hit = s.pointer_events == oxide_css::style::PointerEvents::None;
     f.backdrop_of = s.backdrop_of;
-    f.opacity = s.opacity;
+    // What the painter fades is opaque here.
+    f.opacity = if s.composited.is_some_and(|c| c.fades) { 1.0 } else { s.opacity };
+    f.effect = s.composited;
     use oxide_css::paint::ImageSource;
     // Outer shadows (inset ones aren't painted).
     f.shadows = s
@@ -863,7 +865,9 @@ impl<'t> Ctx<'t, '_> {
             None => definite(s.height, cb_h).map(content_of),
         };
 
-        let positioned = s.position != Position::Static;
+        // What is transformed, or moved by the painter, is a containing block too.
+        let transformed = s.transform.is_some() || s.translate.is_some() || s.scale.is_some() || s.composited.is_some_and(|c| c.moves);
+        let positioned = s.position != Position::Static || transformed;
         if positioned {
             self.abs.push(AbsFrame::default());
             frag.contains_absolute = true;
@@ -1015,13 +1019,19 @@ impl<'t> Ctx<'t, '_> {
         if s.display == Display::ListItem {
             self.marker(b, &mut frag, off);
         }
+        if s.composited.is_some() {
+            (frag.positioned, frag.stacks) = (true, true);
+        }
         if positioned {
             let frame = self.abs.pop().expect("pushed above");
             let cb = Rect::new(bd.l, bd.t, bb_w - bd.h(), frag.rect.h - bd.v());
             self.absolutes(frame.pending, cb, &mut frag);
             frag.positioned = true;
-            frag.z = s.z_index.unwrap_or(0);
-            frag.stacks = s.z_index.is_some() || s.position == Position::Sticky;
+            if s.position != Position::Static {
+                frag.z = s.z_index.unwrap_or(0);
+                frag.stacks |= s.z_index.is_some();
+            }
+            frag.stacks |= transformed || s.position == Position::Sticky;
             if s.position == Position::Sticky {
                 let px = |l: LPA| definite(l, None);
                 let inset = [px(s.inset.top), px(s.inset.right), px(s.inset.bottom), px(s.inset.left)];
@@ -2680,7 +2690,7 @@ mod tests {
         });
         assert_eq!(shadow.map(|(r, b)| (r.y, r.h, b)), Some((28.0, 100.0, 16.0)), "offset, size and blur scale too");
         let grad = d.items.iter().find_map(|i| match i {
-            PaintItem::Gradient { rect, paint } => Some((*rect, paint.radius)),
+            PaintItem::Gradient { rect, paint, .. } => Some((*rect, paint.radius)),
             _ => None,
         });
         assert_eq!(grad.map(|(r, rad)| (r.w, rad)), Some((200.0, [1.0, 2.0, 3.0, 4.0])));
@@ -3212,6 +3222,40 @@ mod tests {
         assert_eq!(place(5), (40.0, h / 2.0, 20.0));
         assert_eq!((r[&6].x, r[&6].w), (20.0, 60.0));
         assert_eq!((r[&7].x, r[&7].w), (80.0, 20.0));
+    }
+
+    #[test]
+    fn what_the_painter_moves_is_wrapped_with_all_that_is_in_it() {
+        use oxide_css::animate::{Composited, Target};
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><div style='transform:scale(2);transform-origin:0 0;width:100px'>\
+             <div id=a style='width:50px;height:20px;background:red;transform:translateX(10px)'>\
+             <p style='position:absolute;margin:0;left:5px;top:3px;width:4px;height:4px;background:blue'></p></div></div></body>",
+        );
+        let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
+        let a =
+            doc.descendants(oxide_html::Document::ROOT).find(|n| doc.element(*n).is_some_and(|e| e.id.as_deref() == Some("a"))).unwrap();
+        let list = |composited| {
+            let mut styles = styles.clone();
+            styles.composite(a, composited);
+            layout_document(&doc, &styles, 400.0, 300.0, &mut FixedMeasurer, &|_| None).0
+        };
+        let rects = |l: &DisplayList| -> Vec<Rect> {
+            l.items.iter().filter_map(|i| if let PaintItem::Rect { rect, .. } = i { Some(*rect) } else { None }).collect()
+        };
+        let plain = list(None);
+        let l = list(Some(Composited { target: Target::element(a), moves: true, fades: false }));
+        let want = [Rect::new(20.0, 0.0, 100.0, 40.0), Rect::new(30.0, 6.0, 8.0, 8.0)];
+        assert_eq!((rects(&plain), rects(&l)), (want.to_vec(), want.to_vec()));
+        assert!(matches!(l.items.first(), Some(PaintItem::PushEffect(0))) && matches!(l.items.last(), Some(PaintItem::PopEffect)));
+        let s = styles.get(a).unwrap();
+        // As laid out, nothing moves; 30px instead of 10 is 40 more on the page.
+        let same = l.effects[0].placed(&s.transform.unwrap(), s.transform_origin).rect(want[1]);
+        assert!((same.x - 30.0).abs() < 1e-3 && (same.w - 8.0).abs() < 1e-3);
+        let mut t = s.transform.unwrap();
+        t.tx.px = 30.0;
+        assert!((l.effects[0].placed(&t, s.transform_origin).rect(want[1]).x - 70.0).abs() < 1e-3);
+        assert_eq!(l.effects[0].bounds, want[0]);
     }
 
     #[test]

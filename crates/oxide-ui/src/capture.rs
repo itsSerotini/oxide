@@ -26,9 +26,13 @@ impl Capture {
         attrs.with_active(false).with_position(PhysicalPosition::new(-8000, 0))
     }
 
-    /// Before a frame: has its picture been asked for?
+    /// Has a picture been asked for?
+    pub fn is_wanted(&self) -> bool {
+        self.want.exists()
+    }
+
     pub fn before_frame(&self, gfx: &mut Gfx) {
-        if self.want.exists() {
+        if self.is_wanted() {
             gfx.capture_next_frame();
         }
     }

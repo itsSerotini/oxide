@@ -112,10 +112,10 @@ impl Browser {
         if (page.media.width, page.media.height) != (media.width, media.height) {
             loader.set_viewport(tab, media);
         }
-        let (list, _) = self.layouter.lay_out(tab, page, media.width, media.height);
+        let (list, _) = self.layouter.lay_out(tab, page, media.width, media.height, oxide_css::animate::clock());
         self.embeds.retain(|(t, _), _| *t != tab);
         for item in &list.items {
-            if let oxide_layout::PaintItem::Image { rect, node } = item
+            if let oxide_layout::PaintItem::Image { rect, node, .. } = item
                 && page.document.element(*node).is_some_and(|e| &*e.name == "iframe")
             {
                 self.embeds.insert((tab, *node), (rect.w.round(), rect.h.round()));
