@@ -2736,7 +2736,9 @@ dependencies = [
  "anyhow",
  "aws-lc-rs",
  "flate2",
+ "image",
  "postcard",
+ "resvg",
  "serde",
  "serde_json",
  "windows",
@@ -2760,6 +2762,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "tracing",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

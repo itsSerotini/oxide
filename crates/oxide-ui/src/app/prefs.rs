@@ -192,6 +192,14 @@ pub(super) fn set_filters(f: &oxide_net::filter::Filters, s: &Settings) {
     });
 }
 
+/// The ending of a file's name, if it is a plain one: it goes into a list where `*` and `;`
+/// have a meaning.
+#[cfg(any(windows, test))]
+fn ending(name: &str) -> Option<&str> {
+    let (start, end) = name.rsplit_once('.')?;
+    (!start.is_empty() && (1..=10).contains(&end.len()) && end.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(end)
+}
+
 fn write_new(path: &Path, text: &str, replace: bool) -> Result<(), String> {
     // Whole or not at all: what is there goes only once the new one is written.
     let file = if replace { path.with_extension("json.part") } else { path.to_path_buf() };
@@ -388,9 +396,15 @@ impl WindowState {
             let Some(name) = list.items().into_iter().find(|i| i.id == id).map(|i| i.name) else { return };
             let dir = list.dir();
             self.ask_path(
-                |d| match dir {
-                    Some(dir) => d.set_directory(dir).set_file_name(name),
-                    None => d.set_file_name(name),
+                |mut d| {
+                    // Windows may not show the ending. It then adds it to a name without one.
+                    if let Some(ending) = ending(&name) {
+                        d = d.add_filter(format!("{} file", ending.to_uppercase()), &[ending]).add_filter("All files", &["*"]);
+                    }
+                    if let Some(dir) = dir {
+                        d = d.set_directory(dir);
+                    }
+                    d.set_file_name(name)
                 },
                 |d| d.save_file(),
                 move |path| Done::Place(id, Some(path)),
@@ -525,6 +539,15 @@ mod tests {
         assert_eq!(p.languages, ["pt-BR", "en"]);
         assert_eq!(p.sites.len(), 1, "zoom is no matter of the network's");
         assert_eq!(p.sites["a.test"], SitePolicy { https: Some(HttpsMode::Permissive), ..Default::default() });
+    }
+
+    #[test]
+    fn endings_are_plain() {
+        assert_eq!(ending("My page.v2.html"), Some("html"));
+        assert_eq!(ending("a.tar.gz"), Some("gz"));
+        for none in ["README", ".profile", "a.", "a.b c", "a.*;x", "a.averyverylongone", "a.é"] {
+            assert_eq!(ending(none), None, "{none}");
+        }
     }
 
     #[test]

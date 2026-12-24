@@ -3,6 +3,7 @@
 //! Frames are rendered on demand: input, an in-flight animation, a page load or the
 //! palette caret schedule the next one; an idle browser draws nothing.
 
+mod fit;
 mod prefs;
 
 use std::sync::Arc;
@@ -146,6 +147,9 @@ struct WindowState {
     profile: Option<Profile>,
     prefs: prefs::Prefs,
     last_save: Instant,
+    /// The user has just started it, so it is what they want to see. (Windows leaves it behind
+    /// others if the setup program did that for them, or if starting took a moment.)
+    comes_forward: bool,
     /// It closes with all others, to come back with them.
     quitting: bool,
     capture: Option<Capture>,
@@ -223,6 +227,8 @@ impl App {
             attrs = attrs.with_decorations(true).with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
         }
         let capture = Capture::from_env();
+        // (Of last time's windows, the user is in the one that opened the others.)
+        let comes_forward = capture.is_none() && self.opening.again.is_none();
         if capture.is_some() {
             attrs = Capture::place(attrs);
         } else if self.opening.again.is_some() {
@@ -230,6 +236,9 @@ impl App {
             attrs = attrs.with_active(false);
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
+        if capture.is_none() {
+            fit::onto_screen(&window);
+        }
         let gfx = pollster::block_on(Gfx::new(window.clone()))?;
         let (browser, new, more) = begun.map_or_else(|| (Browser::with_demo_session(), false, Vec::new()), |b| (b.browser, b.new, b.more));
         let mut shell = Shell::with_browser(theme_from(window.theme()), browser);
@@ -313,6 +322,7 @@ impl App {
             geometry_due: None,
             scroll_sent: Default::default(),
             last_save: Instant::now(),
+            comes_forward,
             quitting: false,
             next_blink: None,
             loader,
@@ -659,6 +669,9 @@ impl WindowState {
             // Some swapchains will not present to a hidden window; reveal and paint again.
             self.window.set_visible(true);
             self.shown = true;
+            if self.comes_forward {
+                self.window.focus_window();
+            }
             self.window.request_redraw();
         }
         self.input.end_frame();
