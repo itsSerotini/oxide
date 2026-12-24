@@ -2307,11 +2307,10 @@
     }
   };
   // The user's languages, or what may play by itself, are others now.
-  global.__oxide_wants = () => {
+  global.__oxide_wants = (languages) => {
     for (const el of mediaPlayers.values()) { const s = mediaState(el); if (s.player) mediaVolume(el, s); }
-    if (languagesTold !== navigator.languages.join()) { languagesTold = navigator.languages.join(); dispatch(global, new Event('languagechange')); }
+    if (languages) dispatch(global, new Event('languagechange'));
   };
-  let languagesTold = '';
   // Elements the parser created with a source (or `autoplay`) load once scripts run.
   global.__oxide_mediaParsed = () => {
     for (const el of document.querySelectorAll('video, audio')) {
@@ -4855,10 +4854,10 @@
   };
   global.CSS = CSS;
 
-  let languageList = Object.freeze(['en-US', 'en']);
+  let languageList = Object.freeze([]);
   const userLanguages = () => {
     const l = O.wants().slice(1);
-    if (l.length && l.join() !== languageList.join()) languageList = Object.freeze(l);
+    if (l.join() !== languageList.join()) languageList = Object.freeze(l);
     return languageList;
   };
   const viewportPx = (i) => Math.floor(O.viewport()[i]);

@@ -1425,7 +1425,7 @@ fn wants(_: &mut Call) -> Result<Value> {
             crate::Autoplay::Muted => "muted",
             crate::Autoplay::Block => "block",
         };
-        Ok(Value::list([Value::from(play)].into_iter().chain(st.wants.languages.iter().map(|l| Value::from(l.as_str())))))
+        Ok(Value::list([Value::from(play)].into_iter().chain(st.wants.read().into_iter().map(Value::from))))
     })
 }
 

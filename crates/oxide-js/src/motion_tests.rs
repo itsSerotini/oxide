@@ -206,3 +206,24 @@ fn extreme_times_stay_within_what_the_browser_takes() {
     assert_eq!(scripts.len(), 4);
     assert!(scripts.iter().all(|s| s.is_valid()), "{:?}", scripts.iter().map(|s| (s.time, s.rate)).collect::<Vec<_>>());
 }
+
+/// Pages hear of other languages when there are others, and of Oxide's own when the user's go.
+#[test]
+fn languages_come_and_go() {
+    let mut r = rt("<p>x");
+    run(&mut r, "window.heard = 0; onlanguagechange = () => heard++; addEventListener('languagechange', () => heard++)");
+    let own = "navigator.language + '|' + navigator.languages + '|' + (navigator.languages === navigator.languages)";
+    expect(&mut r, own, "en-US|en-US,en|true");
+    let wants = |l: &[&str], autoplay| crate::Wants { languages: l.iter().map(|l| l.to_string()).collect(), autoplay };
+    r.set_wants(wants(&[], crate::Autoplay::Muted));
+    r.set_wants(wants(&["en-US", "en"], crate::Autoplay::Muted));
+    r.activate();
+    expect(&mut r, "String(heard)", "0");
+    r.set_wants(wants(&["pt-BR", "en"], crate::Autoplay::Allow));
+    let before: u32 = r.eval("String(heard)").unwrap().parse().unwrap();
+    assert!(before > 0);
+    expect(&mut r, own, "pt-BR|pt-BR,en|true");
+    r.set_wants(wants(&[], crate::Autoplay::Allow));
+    expect(&mut r, own, "en-US|en-US,en|true");
+    expect(&mut r, "String(heard)", &(2 * before).to_string());
+}

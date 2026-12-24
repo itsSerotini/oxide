@@ -484,16 +484,17 @@ impl Runtime {
     }
 
     pub fn set_wants(&mut self, wants: Wants) {
-        let changed = natives::with(|st| std::mem::replace(&mut st.wants, wants.clone()) != wants);
-        if changed {
-            self.call_global("__oxide_wants", &[]);
+        let new = wants.clone();
+        let old = natives::with(|st| std::mem::replace(&mut st.wants, new));
+        if old != wants {
+            self.call_global("__oxide_wants", &[Value::from(old.read() != wants.read())]);
         }
     }
 
     /// The user did something in the page: from now on it may play what it wants.
     pub fn activate(&mut self) {
         if natives::with(|st| !std::mem::replace(&mut st.activated, true) && st.wants.autoplay != Autoplay::Allow) {
-            self.call_global("__oxide_wants", &[]);
+            self.call_global("__oxide_wants", &[Value::from(false)]);
         }
     }
 
@@ -816,6 +817,13 @@ pub struct Wants {
     /// The languages they read, the best first (none: Oxide's own).
     pub languages: Vec<String>,
     pub autoplay: Autoplay,
+}
+
+impl Wants {
+    /// The languages pages hear of.
+    pub(crate) fn read(&self) -> Vec<&str> {
+        if self.languages.is_empty() { vec!["en-US", "en"] } else { self.languages.iter().map(String::as_str).collect() }
+    }
 }
 
 /// A document for a frame of the page's own origin.
