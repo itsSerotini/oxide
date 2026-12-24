@@ -36,7 +36,7 @@ pub mod updates;
 pub mod webview;
 pub mod widgets;
 
-pub use app::{run, run_with, run_with_options};
+pub use app::{Opening, run, run_with, run_with_options};
 pub use tokens::{DesignTokens, Theme, ThemeMode};
 
 #[cfg(test)]

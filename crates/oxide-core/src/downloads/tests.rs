@@ -225,6 +225,7 @@ fn a_list_comes_back_without_what_was_not_finished() {
         Item { asked: by(Some("other.example"), Some("https://top.example/")), ..item(State::Done, &other) },
     ];
     let mut p = crate::profile::Profile::in_memory().unwrap();
+    p.begin(crate::windows::Start::User { restore: true }).unwrap();
     p.save_downloads(&saved).unwrap();
     assert_eq!(p.downloads().unwrap(), saved);
     b.list.restore(p.downloads().unwrap());
@@ -248,7 +249,8 @@ fn a_list_comes_back_without_what_was_not_finished() {
 fn a_damaged_time_is_no_time() {
     let dir = std::env::temp_dir().join(format!("oxide-damaged-time-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let p = crate::profile::Profile::open(&dir).unwrap();
+    let mut p = crate::profile::Profile::open(&dir).unwrap();
+    p.begin(crate::windows::Start::User { restore: true }).unwrap();
     let c = rusqlite::Connection::open(dir.join("browser.db")).unwrap();
     for (pos, t) in [i64::MAX, i64::MIN, 1_700_000_000_000].into_iter().enumerate() {
         c.execute(
@@ -500,6 +502,7 @@ fn a_file_goes_on_after_a_restart() {
     let items = b.list.items();
     assert_eq!((&items[0].state, items[0].part.as_ref().map(|p| p.have as usize)), (&State::Failed(CLOSED.into()), Some(BREAK)));
     let mut p = crate::profile::Profile::in_memory().unwrap();
+    p.begin(crate::windows::Start::User { restore: true }).unwrap();
     p.save_downloads(&items).unwrap();
     // A power cut can leave more in the file than is sure to be right.
     let path = items[0].path.clone().unwrap();
@@ -521,10 +524,9 @@ fn a_file_goes_on_after_a_restart() {
 
     // One cancelled while it goes on is gone.
     let port = server(|head| match head_of(head, "range") {
-        Some(_) => vec![
-            format!("HTTP/1.1 206 P\r\ncontent-length: 50\r\netag: \"v1\"\r\ncontent-range: bytes 50-99/100\r\n\r\n12").into_bytes(),
-            Vec::new(),
-        ],
+        Some(_) => {
+            vec![b"HTTP/1.1 206 P\r\ncontent-length: 50\r\netag: \"v1\"\r\ncontent-range: bytes 50-99/100\r\n\r\n12".to_vec(), Vec::new()]
+        }
         None => vec![b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\netag: \"v1\"\r\n\r\n".to_vec(), vec![1; 50]],
     });
     b.get(port, "/c.bin");

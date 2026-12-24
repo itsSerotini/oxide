@@ -1232,14 +1232,13 @@ fn pages_ask_to_save_files() {
         assert_eq!((got.0.as_str(), got.1.as_str(), got.2), (name, mime, text.as_bytes().to_vec()), "{id}");
     }
 
-    // The menu of a link and a picture; none on text, nor where the page has its own.
+    // The menu of a page, a link and a picture; none where the page has its own.
     let right = |l: &Loader, id: &str| {
         l.send(tab, HostMsg::PointerDown(Some(node(id)), 2));
         l.send(tab, HostMsg::PointerUp(Some(node(id)), 2));
     };
-    right(&loader, "p");
     right(&loader, "held");
-    for (id, link, image) in [("own", Some("/data?x=1"), None), ("pic", None, Some("/pic.png"))] {
+    for (id, link, image) in [("p", None, None), ("own", Some("/data?x=1"), None), ("pic", None, Some("/pic.png"))] {
         right(&loader, id);
         let got = wait(&mut loader, |e| match e {
             LoadEvent::Menu { link, image, .. } => Some((link.clone(), image.clone())),

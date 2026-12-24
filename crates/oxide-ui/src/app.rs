@@ -13,6 +13,7 @@ use oxide_core::Browser;
 use oxide_core::TabId;
 use oxide_core::loader::Loader;
 use oxide_core::profile::Profile;
+use oxide_core::windows::{Start, Word};
 use oxide_gfx::{Gfx, Point, Scene};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -37,13 +38,36 @@ pub fn run() -> Result<()> {
 
 /// Like [`run`], opening each of `urls` (omnibox input is accepted) in a new tab.
 pub fn run_with(urls: Vec<String>) -> Result<()> {
-    run_with_options(urls, false)
+    run_with_options(Opening { typed: urls, ..Opening::default() })
 }
 
-/// Like [`run_with`]; `devtools` opens DevTools at startup (`oxide --devtools`).
-pub fn run_with_options(urls: Vec<String>, devtools: bool) -> Result<()> {
+/// What a window starts with.
+#[derive(Debug, Default)]
+pub struct Opening {
+    /// What the user typed on the command line.
+    pub typed: Vec<String>,
+    /// An address that another program opens ([`oxide_core::windows::link_from_outside`]).
+    pub link: Option<oxide_net::Url>,
+    /// The window of last time that this one is again.
+    pub again: Option<i64>,
+    /// DevTools are open (`oxide --devtools`).
+    pub devtools: bool,
+}
+
+/// Like [`run_with`], with all there is to choose. A link of another program goes to a window
+/// that is open, if there is one.
+pub fn run_with_options(opening: Opening) -> Result<()> {
+    if let Some(url) = &opening.link
+        && let Some(dir) = Profile::default_dir()
+    {
+        match Profile::open(&dir).and_then(|mut p| p.hand_over(url)) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "couldn't look for an open window"),
+        }
+    }
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
-    let mut app = App { win: None, error: None, proxy: event_loop.create_proxy(), startup_urls: urls, startup_devtools: devtools };
+    let mut app = App { win: None, error: None, proxy: event_loop.create_proxy(), opening };
     event_loop.run_app(&mut app)?;
     match app.error.take() {
         Some(e) => Err(e),
@@ -59,8 +83,24 @@ struct App {
     win: Option<WindowState>,
     error: Option<anyhow::Error>,
     proxy: EventLoopProxy<Wake>,
-    startup_urls: Vec<String>,
-    startup_devtools: bool,
+    opening: Opening,
+}
+
+/// Starts another window: a new one, or one of last time.
+fn open_window(again: Option<i64>) {
+    let run = || {
+        let mut c = std::process::Command::new(std::env::current_exe()?);
+        if let Some(id) = again {
+            c.args(["--window", &id.to_string()]);
+        }
+        if let Some(file) = Capture::of_window(again.unwrap_or(0)) {
+            c.env("OXIDE_CAPTURE", file);
+        }
+        c.spawn().map(drop)
+    };
+    if let Err(e) = run() {
+        tracing::warn!(error = %e, "couldn't open another window");
+    }
 }
 
 struct WindowState {
@@ -106,6 +146,8 @@ struct WindowState {
     profile: Option<Profile>,
     prefs: prefs::Prefs,
     last_save: Instant,
+    /// It closes with all others, to come back with them.
+    quitting: bool,
     capture: Option<Capture>,
     capture_frame_at: Option<Instant>,
     /// The viewport size last sent to each tab's broker, and the latest one shown.
@@ -128,6 +170,39 @@ fn theme_from(t: Option<winit::window::Theme>) -> ThemeMode {
 
 impl App {
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        // The profile restores the last session, history and bookmarks; without one
+        // (no writable folder) everything lives in memory for this run.
+        let mut profile = Profile::default_dir().and_then(|dir| match Profile::open(&dir) {
+            Ok(p) => {
+                tracing::info!(dir = %dir.display(), "profile opened");
+                Some(p)
+            }
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "profile unavailable; nothing will be saved");
+                None
+            }
+        });
+        // Before anything is read: the last window that closes may still be clearing it.
+        let open = profile.as_ref().and_then(|p| prefs::held(p.dir()));
+        let settings = profile.as_ref().and_then(prefs::of_profile).map(|(values, sites)| Settings::of(values, sites)).unwrap_or_default();
+        let how = match self.opening.again {
+            Some(id) => Start::Again(id),
+            None => Start::User { restore: settings.get("start.open") == "session" },
+        };
+        let begun = match profile.as_mut().map(|p| p.begin(how)) {
+            Some(Ok(Some(b))) => Some(b),
+            // Another window has those tabs by now.
+            Some(Ok(None)) => {
+                event_loop.exit();
+                return Ok(());
+            }
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "the profile can't be used; nothing will be saved");
+                profile = None;
+                None
+            }
+            None => None,
+        };
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title("Oxide")
@@ -150,34 +225,28 @@ impl App {
         let capture = Capture::from_env();
         if capture.is_some() {
             attrs = Capture::place(attrs);
+        } else if self.opening.again.is_some() {
+            // The user is in the window that opened this one.
+            attrs = attrs.with_active(false);
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
         let gfx = pollster::block_on(Gfx::new(window.clone()))?;
-        // The profile restores the last session, history and bookmarks; without one
-        // (no writable folder) everything lives in memory for this run.
-        let mut profile = Profile::default_dir().and_then(|dir| match Profile::open(&dir) {
-            Ok(p) => {
-                tracing::info!(dir = %dir.display(), "profile opened");
-                Some(p)
-            }
-            Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = %e, "profile unavailable; nothing will be saved");
-                None
-            }
-        });
-        let browser = profile.as_mut().map_or_else(Browser::with_demo_session, Profile::load_browser);
+        let (browser, new, more) = begun.map_or_else(|| (Browser::with_demo_session(), false, Vec::new()), |b| (b.browser, b.new, b.more));
         let mut shell = Shell::with_browser(theme_from(window.theme()), browser);
-        if let Some((values, sites)) = profile.as_ref().and_then(prefs::of_profile) {
-            shell.settings = Settings::of(values, sites);
-        }
+        shell.settings = settings;
         shell.maximized = window.is_maximized();
-        shell.devtools.open = self.startup_devtools;
-        shell.start(!self.startup_urls.is_empty());
-        for u in self.startup_urls.drain(..) {
+        shell.devtools.open = self.opening.devtools;
+        if self.opening.again.is_none() {
+            shell.start(!self.opening.typed.is_empty() || self.opening.link.is_some(), new);
+        }
+        for u in self.opening.typed.drain(..) {
             let url = shell.typed(&u);
             shell.browser.open_tab(&url);
         }
-        let prefs = prefs::Prefs::new(self.proxy.clone(), profile.as_ref());
+        if let Some(url) = self.opening.link.take() {
+            shell.open_link(&url);
+        }
+        let prefs = prefs::Prefs::new(self.proxy.clone(), profile.as_ref(), open);
         let proxy = std::sync::Mutex::new(self.proxy.clone());
         let mut loader = Loader::with_profile(
             shell.browser.https_mode,
@@ -244,9 +313,12 @@ impl App {
             geometry_due: None,
             scroll_sent: Default::default(),
             last_save: Instant::now(),
+            quitting: false,
             next_blink: None,
             loader,
         });
+        // The other windows of last time.
+        more.into_iter().for_each(|id| open_window(Some(id)));
         Ok(())
     }
 }
@@ -272,6 +344,9 @@ impl ApplicationHandler<Wake> for App {
             changed = true;
         }
         changed |= w.settings_news();
+        // The user keeps the window for its downloads.
+        w.quitting &= w.shell.downloads.quitting;
+        changed |= w.hear(event_loop);
         // News of its lists comes this way, and what pages log.
         changed |= w.shell.shield.open || w.shell.devtools.open;
         // So does that of a new version.
@@ -466,6 +541,9 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::Ime(ime) => w.on_ime(ime),
             WindowEvent::Focused(_) | WindowEvent::Occluded(false) => {
+                if let (WindowEvent::Focused(true), Some(p)) = (&event, &w.profile) {
+                    p.used();
+                }
                 // (The user may come from the system's settings.)
                 w.shell.reduced_motion = look::reduced_motion(&w.shell.settings);
                 w.window.request_redraw();
@@ -691,9 +769,63 @@ impl WindowState {
         // What is still being typed counts, and what is to be forgotten goes.
         self.shell.settings_page.end_frame(&mut self.shell.settings);
         self.store_settings(true);
-        self.clear_on_exit();
+        // Before it is known whether this is the last window: that one clears what is there.
         self.persist(true);
+        self.clear_on_exit();
+        if self.prefs.forget_past {
+            self.persist(true);
+        }
+        if let Some(p) = self.profile.as_ref().filter(|_| !self.quitting) {
+            p.closed();
+        }
+        // Whoever starts Oxide from here on gets these tabs back, even if this process still
+        // needs a moment to end.
+        self.profile = None;
         event_loop.exit();
+    }
+
+    /// Closes all windows of this profile, which then all come back next time.
+    fn close_all(&mut self, event_loop: &ActiveEventLoop, sure: bool, wait: Duration) {
+        self.quitting = true;
+        if let Some(p) = &mut self.profile {
+            p.close_others(wait);
+        }
+        self.close(event_loop, sure);
+    }
+
+    /// What other windows and programs say. True if there was anything.
+    fn hear(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if !self.prefs.words.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        let words = match self.profile.as_mut().map(Profile::words) {
+            Some(Ok(words)) => words,
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "couldn't hear what another window says");
+                return false;
+            }
+            None => return false,
+        };
+        for word in &words {
+            match word {
+                Word::Open(url) => {
+                    self.shell.open_link(url);
+                    if self.capture.is_none() {
+                        if self.window.is_minimized() == Some(true) {
+                            self.window.set_minimized(false);
+                        }
+                        self.window.focus_window();
+                    }
+                }
+                Word::Close => {
+                    self.quitting = true;
+                    self.close(event_loop, false);
+                }
+            }
+        }
+        // (A window that is put away may not get to paint, and the page loads all the same.)
+        self.dispatch_loads();
+        !words.is_empty()
     }
 
     fn download_action(&mut self, a: crate::downloads::DownloadAction, event_loop: &ActiveEventLoop) {
@@ -750,7 +882,8 @@ impl WindowState {
             return;
         }
         match updates.install() {
-            Ok(()) => self.close(event_loop, true),
+            // (The new version can't be put in place before they have closed.)
+            Ok(()) => self.close_all(event_loop, true, Duration::from_secs(3)),
             Err(e) => {
                 tracing::warn!(error = %e, "the new version can't be started");
                 bar.problem = Some(e);
@@ -802,6 +935,10 @@ impl WindowState {
                         tracing::warn!(error = %e, "couldn't clear history");
                     }
                     self.shell.browser.history = profile.history().unwrap_or_default();
+                    // Windows that aren't open have some of it, too.
+                    if let Err(e) = profile.forget_others(since, self.prefs.forget_past) {
+                        tracing::warn!(error = %e, "couldn't clear what other windows left");
+                    }
                 }
                 // Without a profile there are no visit times: clear it all.
                 None => self.shell.browser.clear_history(),
@@ -1120,7 +1257,8 @@ impl WindowState {
                     self.save_page(tab);
                 }
             }
-            WindowAction::New | WindowAction::CloseAll => {}
+            WindowAction::New => open_window(None),
+            WindowAction::CloseAll => self.close_all(event_loop, false, Duration::ZERO),
             WindowAction::ToggleFullscreen => {
                 let fs = self.shell.zen.then_some(Fullscreen::Borderless(None));
                 if self.capture.is_some() {

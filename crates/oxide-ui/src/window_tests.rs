@@ -413,17 +413,19 @@ fn a_page_does_not_reach_the_settings() {
 /// shows something.
 #[test]
 fn a_new_start_asks_for_nothing_old() {
-    for (how, more, tabs) in [("newtab", false, 1), ("pages", false, 2), ("newtab", true, 0), ("session", false, 9)] {
+    for (how, more, tabs) in [("newtab", false, 1), ("pages", false, 2), ("newtab", true, 0), ("session", false, 9), ("session", true, 0)] {
+        // (The last one is a window beside others, which starts with a link.)
+        let beside = how == "session" && more;
         let mut old = Browser::with_demo_session();
         old.open_tab("https://secret.test/");
         let b = Browser::from_session(old.session(), Vec::new(), Vec::new());
         let mut shell = Shell::with_browser(ThemeMode::Dark, b);
         shell.settings.set("start.open", how);
         shell.settings.set("start.pages", "https://one.test/\nhttps://two.test/");
-        shell.start(more);
+        shell.start(more, beside);
         let asked: Vec<String> = shell.browser.take_load_requests().iter().map(|r| r.url.to_string()).collect();
-        assert_eq!(asked.iter().any(|u| u.contains("secret")), how == "session", "{how}: {asked:?}");
-        if how != "session" {
+        assert_eq!(asked.iter().any(|u| u.contains("secret")), how == "session" && !beside, "{how}: {asked:?}");
+        if how != "session" || beside {
             assert_eq!(shell.browser.workspace().tabs.len(), tabs);
         }
         let now = shell.browser.active_workspace;
@@ -461,4 +463,20 @@ fn buttons_leave_room_for_the_address() {
             assert!(gear.right() <= end && field.right() <= end, "{width} {gear:?} {field:?}");
         }
     }
+}
+
+/// What another program opens is nobody's: no cookies that are for the site's own links only,
+/// and the user is asked before it saves a file.
+#[test]
+fn a_link_of_another_program_is_from_nobody() {
+    let mut w = Window::new("<p>x</p>");
+    let n = w.shell.browser.workspace().tabs.len();
+    w.shell.browser.take_load_requests();
+    w.shell.open_link(&oxide_net::Url::parse("https://bank.test/pay?to=1").unwrap());
+    let tabs = &w.shell.browser.workspace().tabs;
+    assert_eq!(tabs.len(), n + 1);
+    assert_eq!(w.shell.browser.active_tab().unwrap().url(), "https://bank.test/pay?to=1");
+    let asked = w.shell.browser.take_load_requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].asked_by.as_deref(), Some(""));
 }

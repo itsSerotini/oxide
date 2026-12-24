@@ -290,10 +290,11 @@ impl Shell {
         }
     }
 
-    /// What is open as the window starts. `more`: something else will be opened too.
-    pub fn start(&mut self, more: bool) {
+    /// What is open as the window starts. `more`: something else will be opened too. `new`: the
+    /// window has no tabs of last time, as others that are open have theirs.
+    pub fn start(&mut self, more: bool, new: bool) {
         let pages: Vec<String> = match self.settings.get("start.open") {
-            "session" => return,
+            "session" if !new => return,
             "pages" => self.settings.lines("start.pages").filter_map(oxide_core::as_address).collect(),
             _ => Vec::new(),
         };
@@ -311,6 +312,14 @@ impl Shell {
             None if !more => drop(self.browser.open_tab(&new_tab)),
             None => {}
         }
+    }
+
+    /// Opens an address from another program. Nobody knows who wrote it: it is as if a page of
+    /// an unknown site led there, which can't act in the user's name, reach Oxide's own pages
+    /// or save a file without asking.
+    pub fn open_link(&mut self, url: &oxide_net::Url) {
+        self.browser.open_tab_for(url.as_str(), Some(String::new()));
+        self.palette.hide();
     }
 
     pub fn sidebar_open(&self) -> bool {

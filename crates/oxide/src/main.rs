@@ -8,7 +8,7 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--type <text>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>] [--filters <dir>]";
+const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --open-link <url> | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--type <text>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>] [--filters <dir>]";
 /// Marks a `--wait` among the evals (they run in order).
 const WAIT: &str = "\u{0}wait ";
 const RESIZE: &str = "\u{0}resize ";
@@ -31,11 +31,26 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
 
+    // Windows starts it so for a link in another program. What follows is from anywhere: it is
+    // one address of the web or nothing, and never an option.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--open-link") {
+        return match link_of(std::env::args_os().skip(2)) {
+            Some(link) => oxide_ui::run_with_options(oxide_ui::Opening { link: Some(link), ..Default::default() }),
+            None => anyhow::bail!("only an address of the web can be opened"),
+        };
+    }
+
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // A window of last time, which another one opens.
+    if let [option, id] = &args[..]
+        && option == "--window"
+    {
+        return oxide_ui::run_with_options(oxide_ui::Opening { again: Some(id.parse()?), ..Default::default() });
+    }
     let devtools = args.iter().any(|a| a == "--devtools");
     args.retain(|a| a != "--devtools");
     if !args.iter().any(|a| a.starts_with("--") || a == "-h") {
-        return oxide_ui::run_with_options(args, devtools);
+        return oxide_ui::run_with_options(oxide_ui::Opening { typed: args, devtools, ..Default::default() });
     }
     let mut url = None;
     let mut opts = DumpOptions::default();
@@ -84,6 +99,13 @@ fn main() -> anyhow::Result<()> {
     let run = move || dump(&url, &opts);
     let thread = std::thread::Builder::new().name("oxide-dump".into()).stack_size(oxide_css::style::STACK_SIZE).spawn(run)?;
     thread.join().map_err(|_| anyhow::anyhow!("Oxide couldn't process this page"))?
+}
+
+/// The one address another program gave. More than one argument means that the address broke
+/// out of its quotes.
+fn link_of(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<url::Url> {
+    let link = args.next()?.into_string().ok()?;
+    args.next().is_none().then(|| oxide_core::windows::link_from_outside(&link)).flatten()
 }
 
 /// `--dump` settings.
@@ -416,4 +438,26 @@ fn tell_geometry(
         height: list.height,
     };
     loader.send(tab, msg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_brings_no_options() {
+        let of = |args: &[&str]| link_of(args.iter().map(Into::into)).map(String::from);
+        assert_eq!(of(&["https://example.com/a?b"]).as_deref(), Some("https://example.com/a?b"));
+        for bad in [
+            &[][..],
+            &["--renderer"],
+            &["--dump", "https://example.com/"],
+            &["https://example.com/", "--renderer"],
+            &["https://example.com/", "https://example.org/"],
+            &["oxide://settings"],
+            &["file:///C:/Windows/win.ini"],
+        ] {
+            assert_eq!(of(bad), None, "{bad:?}");
+        }
+    }
 }

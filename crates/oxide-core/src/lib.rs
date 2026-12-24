@@ -27,6 +27,7 @@ pub mod storage;
 pub mod svg;
 pub mod updates;
 pub mod watchdog;
+pub mod windows;
 
 pub use session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
 

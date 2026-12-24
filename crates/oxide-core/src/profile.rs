@@ -14,13 +14,15 @@ use rusqlite::{Connection, params};
 
 use crate::downloads::{Asked, DownloadId, Item, State};
 use crate::session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
+use crate::windows::nudge::{self, Bell};
+use crate::windows::{self, Held};
 use crate::{Browser, HistoryEntry};
 
 /// How many history entries are kept in memory for the palette (all stay on disk).
 const HISTORY_IN_MEMORY: usize = 5000;
 
 /// `browser.db` schema history; see [`oxide_net::schema`]. Append only.
-const MIGRATIONS: &[Migration] = &[
+pub(crate) const MIGRATIONS: &[Migration] = &[
     // v1: the schema before versioning.
     Migration::Sql(
         "CREATE TABLE IF NOT EXISTS history (
@@ -67,6 +69,53 @@ const MIGRATIONS: &[Migration] = &[
          ALTER TABLE downloads ADD COLUMN place TEXT;
          ALTER TABLE downloads ADD COLUMN have INTEGER;",
     ),
+    // v7: every window has tabs and downloads of its own ([`crate::windows`]). Those there were
+    // are window 1's. `inbox`: what windows tell each other.
+    Migration::Sql(
+        "CREATE TABLE windows (
+             id INTEGER PRIMARY KEY AUTOINCREMENT, active_workspace INTEGER NOT NULL DEFAULT 0,
+             saved INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0, closed INTEGER, pid INTEGER
+         );
+         INSERT INTO windows (id, active_workspace)
+             SELECT 1, COALESCE((SELECT value FROM session_meta WHERE key = 'active_workspace'), 0)
+             WHERE EXISTS (SELECT 1 FROM session_workspaces);
+         DROP TABLE session_meta;
+         CREATE TABLE inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, win INTEGER NOT NULL, what TEXT NOT NULL, url TEXT);
+
+         ALTER TABLE session_workspaces RENAME TO old_workspaces;
+         CREATE TABLE session_workspaces (
+             win INTEGER NOT NULL, pos INTEGER NOT NULL, name TEXT NOT NULL, active INTEGER, split INTEGER, PRIMARY KEY (win, pos)
+         );
+         INSERT INTO session_workspaces SELECT 1, pos, name, active, split FROM old_workspaces;
+         DROP TABLE old_workspaces;
+
+         ALTER TABLE session_groups RENAME TO old_groups;
+         CREATE TABLE session_groups (
+             win INTEGER NOT NULL, ws INTEGER NOT NULL, pos INTEGER NOT NULL, name TEXT NOT NULL, collapsed INTEGER NOT NULL,
+             PRIMARY KEY (win, ws, pos)
+         );
+         INSERT INTO session_groups SELECT 1, ws, pos, name, collapsed FROM old_groups;
+         DROP TABLE old_groups;
+
+         ALTER TABLE session_tabs RENAME TO old_tabs;
+         CREATE TABLE session_tabs (
+             win INTEGER NOT NULL, ws INTEGER NOT NULL, pos INTEGER NOT NULL, title TEXT NOT NULL, history TEXT NOT NULL,
+             cursor INTEGER NOT NULL, grp INTEGER, muted INTEGER NOT NULL, PRIMARY KEY (win, ws, pos)
+         );
+         INSERT INTO session_tabs SELECT 1, ws, pos, title, history, cursor, grp, muted FROM old_tabs;
+         DROP TABLE old_tabs;
+
+         ALTER TABLE downloads RENAME TO old_downloads;
+         CREATE TABLE downloads (
+             win INTEGER NOT NULL DEFAULT 1, pos INTEGER NOT NULL, name TEXT NOT NULL, origin TEXT NOT NULL, url TEXT NOT NULL,
+             path TEXT, received INTEGER NOT NULL, total INTEGER, state TEXT NOT NULL, finished INTEGER, who TEXT, site TEXT,
+             top TEXT, validator TEXT, place TEXT, have INTEGER, PRIMARY KEY (win, pos)
+         );
+         INSERT INTO downloads
+             SELECT 1, pos, name, origin, url, path, received, total, state, finished, who, site, top, validator, place, have
+             FROM old_downloads;
+         DROP TABLE old_downloads;",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -75,11 +124,17 @@ pub enum ProfileError {
     Sqlite(#[from] rusqlite::Error),
     #[error("profile store: {0}")]
     Schema(#[from] SchemaError),
+    #[error("profile folder: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("this profile has no window yet")]
+    NoWindow,
 }
 
 pub struct Profile {
-    dir: PathBuf,
-    conn: Connection,
+    pub(crate) dir: PathBuf,
+    pub(crate) conn: Connection,
+    /// Which window this is: [`Profile::begin`].
+    pub(crate) window: Option<Held>,
     /// The session as last saved, to skip identical writes.
     saved: Option<Session>,
 }
@@ -100,7 +155,7 @@ fn site_settings_in(conn: &Connection) -> Result<Vec<(String, String, String)>, 
     Ok(rows.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -134,7 +189,7 @@ impl Profile {
     fn init(dir: &Path, mut conn: Connection) -> Result<Self, ProfileError> {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         schema::migrate(&mut conn, "browser.db", MIGRATIONS)?;
-        Ok(Self { dir: dir.to_path_buf(), conn, saved: None })
+        Ok(Self { dir: dir.to_path_buf(), conn, window: None, saved: None })
     }
 
     pub fn dir(&self) -> &Path {
@@ -223,20 +278,28 @@ impl Profile {
     }
 
     /// Calls `changed` whenever another window with this profile changes a setting (this one
-    /// does as well, now and then). Ends when `changed` returns false.
-    pub fn watch_settings(&self, changed: impl Fn() -> bool + Send + 'static) {
+    /// does as well, now and then), with true, or has a word for this one ([`Profile::words`]),
+    /// with false. Ends when `changed` returns false.
+    pub fn watch(&self, changed: impl Fn(bool) -> bool + Send + 'static) {
         if self.dir.as_os_str().is_empty() {
             return;
         }
         let Ok(conn) = Connection::open_with_flags(self.dir.join("browser.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return };
+        let me = self.window.as_ref().map(|w| w.id);
+        let bell = me.and_then(|id| Bell::new(&self.dir, id));
         let watch = move || {
+            let has_words = || me.is_some_and(|id| windows::has_words(&conn, id));
             let _ = conn.busy_timeout(std::time::Duration::from_secs(1));
             // (It changes when another connection writes anything, and costs next to nothing.)
             let version = || conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).ok();
             let all = || Some((settings_in(&conn).ok()?, site_settings_in(&conn).ok()?));
             let (mut seen, mut known) = (version(), all());
+            // (It may have been told something before this began.)
+            if has_words() && !changed(false) {
+                return;
+            }
             loop {
-                std::thread::sleep(WATCH_EVERY);
+                nudge::pause(bell.as_ref(), WATCH_EVERY);
                 let now = version();
                 if now.is_none() || now == seen {
                     continue;
@@ -249,9 +312,12 @@ impl Profile {
                 seen = now;
                 if new != known {
                     known = new;
-                    if !changed() {
+                    if !changed(true) {
                         return;
                     }
+                }
+                if has_words() && !changed(false) {
+                    return;
                 }
             }
         };
@@ -260,10 +326,15 @@ impl Profile {
         }
     }
 
-    /// Saves the list of downloads in place of the one there was.
+    fn own(&self) -> Result<i64, ProfileError> {
+        self.window.as_ref().map(|w| w.id).ok_or(ProfileError::NoWindow)
+    }
+
+    /// Saves this window's list of downloads in place of the one there was.
     pub fn save_downloads(&mut self, items: &[Item]) -> Result<(), ProfileError> {
+        let win = self.own()?;
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM downloads", [])?;
+        tx.execute("DELETE FROM downloads WHERE win = ?1", [win])?;
         for (pos, i) in items.iter().enumerate() {
             let state = match &i.state {
                 State::Asking => continue,
@@ -279,8 +350,8 @@ impl Profile {
             let (site, top) = i.asked.as_ref().map_or((None, None), |a| (a.by.as_deref(), a.top.as_deref()));
             tx.execute(
                 "INSERT INTO downloads (pos, name, origin, url, path, received, total, state, finished, who, site, top,
-                                        validator, place, have)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                        validator, place, have, win)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     pos as i64,
                     i.name,
@@ -297,6 +368,7 @@ impl Profile {
                     i.part.as_ref().map(|p| p.validator.as_str()),
                     i.part.as_ref().map(|p| p.place.as_str()),
                     i.part.as_ref().map(|p| p.have as i64),
+                    win,
                 ],
             )?;
         }
@@ -304,12 +376,12 @@ impl Profile {
         Ok(())
     }
 
-    /// The list of downloads, newest first.
+    /// This window's list of downloads, newest first.
     pub fn downloads(&self) -> Result<Vec<Item>, ProfileError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, origin, url, path, received, total, state, finished, who, site, top, validator, place, have FROM downloads ORDER BY pos")?;
-        let rows = stmt.query_map([], |r| {
+            .prepare("SELECT name, origin, url, path, received, total, state, finished, who, site, top, validator, place, have FROM downloads WHERE win = ?1 ORDER BY pos")?;
+        let rows = stmt.query_map([self.own()?], |r| {
             let name: String = r.get(0)?;
             let total = r.get::<_, Option<i64>>(5)?.map(|t| t.max(0) as u64);
             // (What was damaged can't go on, and starts over.)
@@ -349,20 +421,21 @@ impl Profile {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Saves the open session (skipped when nothing changed since the last save).
+    /// Saves the open session of this window (skipped when nothing changed since the last save).
     pub fn save_session(&mut self, session: &Session) -> Result<bool, ProfileError> {
         if self.saved.as_ref() == Some(session) {
             return Ok(false);
         }
+        let win = self.own()?;
         let tx = self.conn.transaction()?;
-        tx.execute_batch(
-            "DELETE FROM session_meta; DELETE FROM session_workspaces; DELETE FROM session_groups; DELETE FROM session_tabs;",
-        )?;
-        tx.execute("INSERT INTO session_meta (key, value) VALUES ('active_workspace', ?1)", [session.active_workspace as i64])?;
+        tx.execute("UPDATE windows SET active_workspace = ?2, saved = ?3 WHERE id = ?1", [win, session.active_workspace as i64, now_ms()])?;
+        for table in ["session_workspaces", "session_groups", "session_tabs"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE win = ?1"), [win])?;
+        }
         let put_tab = |ws: i64, pos: usize, t: &SessionTab| {
             tx.execute(
-                "INSERT INTO session_tabs (ws, pos, title, history, cursor, grp, muted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![ws, pos as i64, t.title, t.history.join("\n"), t.cursor as i64, t.group.map(|g| g as i64), t.muted],
+                "INSERT INTO session_tabs (win, ws, pos, title, history, cursor, grp, muted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![win, ws, pos as i64, t.title, t.history.join("\n"), t.cursor as i64, t.group.map(|g| g as i64), t.muted],
             )
         };
         for (i, t) in session.essentials.iter().enumerate() {
@@ -370,13 +443,13 @@ impl Profile {
         }
         for (w, ws) in session.workspaces.iter().enumerate() {
             tx.execute(
-                "INSERT INTO session_workspaces (pos, name, active, split) VALUES (?1, ?2, ?3, ?4)",
-                params![w as i64, ws.name, ws.active.map(|a| a as i64), ws.split.map(|a| a as i64)],
+                "INSERT INTO session_workspaces (win, pos, name, active, split) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![win, w as i64, ws.name, ws.active.map(|a| a as i64), ws.split.map(|a| a as i64)],
             )?;
             for (g, grp) in ws.groups.iter().enumerate() {
                 tx.execute(
-                    "INSERT INTO session_groups (ws, pos, name, collapsed) VALUES (?1, ?2, ?3, ?4)",
-                    params![w as i64, g as i64, grp.name, grp.collapsed],
+                    "INSERT INTO session_groups (win, ws, pos, name, collapsed) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![win, w as i64, g as i64, grp.name, grp.collapsed],
                 )?;
             }
             for (i, t) in ws.tabs.iter().enumerate() {
@@ -388,15 +461,16 @@ impl Profile {
         Ok(true)
     }
 
-    /// The last saved session, if there is one.
-    pub fn session(&self) -> Result<Option<Session>, ProfileError> {
-        let workspaces_n: i64 = self.conn.query_row("SELECT COUNT(*) FROM session_workspaces", [], |r| r.get(0))?;
+    /// What a window saved last, if it did.
+    pub(crate) fn session_of(&self, win: i64) -> Result<Option<Session>, ProfileError> {
+        let workspaces_n: i64 = self.conn.query_row("SELECT COUNT(*) FROM session_workspaces WHERE win = ?1", [win], |r| r.get(0))?;
         if workspaces_n == 0 {
             return Ok(None);
         }
         let tabs = |ws: i64| -> Result<Vec<SessionTab>, ProfileError> {
-            let mut stmt = self.conn.prepare("SELECT title, history, cursor, grp, muted FROM session_tabs WHERE ws = ?1 ORDER BY pos")?;
-            let rows = stmt.query_map([ws], |r| {
+            let mut stmt =
+                self.conn.prepare("SELECT title, history, cursor, grp, muted FROM session_tabs WHERE win = ?1 AND ws = ?2 ORDER BY pos")?;
+            let rows = stmt.query_map([win, ws], |r| {
                 Ok(SessionTab {
                     title: r.get(0)?,
                     history: r.get::<_, String>(1)?.split('\n').filter(|s| !s.is_empty()).map(str::to_string).collect(),
@@ -408,12 +482,13 @@ impl Profile {
             Ok(rows.collect::<Result<_, _>>()?)
         };
         let mut workspaces = Vec::new();
-        let mut stmt = self.conn.prepare("SELECT pos, name, active, split FROM session_workspaces ORDER BY pos")?;
+        let mut stmt = self.conn.prepare("SELECT pos, name, active, split FROM session_workspaces WHERE win = ?1 ORDER BY pos")?;
         let rows: Vec<(i64, String, Option<i64>, Option<i64>)> =
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+            stmt.query_map([win], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
         for (pos, name, active, split) in rows {
-            let mut gs = self.conn.prepare("SELECT name, collapsed FROM session_groups WHERE ws = ?1 ORDER BY pos")?;
-            let groups = gs.query_map([pos], |r| Ok(SessionGroup { name: r.get(0)?, collapsed: r.get(1)? }))?.collect::<Result<_, _>>()?;
+            let mut gs = self.conn.prepare("SELECT name, collapsed FROM session_groups WHERE win = ?1 AND ws = ?2 ORDER BY pos")?;
+            let groups =
+                gs.query_map([win, pos], |r| Ok(SessionGroup { name: r.get(0)?, collapsed: r.get(1)? }))?.collect::<Result<_, _>>()?;
             workspaces.push(SessionWorkspace {
                 name,
                 groups,
@@ -423,16 +498,16 @@ impl Profile {
             });
         }
         let active_workspace: i64 =
-            self.conn.query_row("SELECT value FROM session_meta WHERE key = 'active_workspace'", [], |r| r.get(0)).unwrap_or(0);
+            self.conn.query_row("SELECT active_workspace FROM windows WHERE id = ?1", [win], |r| r.get(0)).unwrap_or(0);
         Ok(Some(Session { essentials: tabs(-1)?, workspaces, active_workspace: active_workspace.max(0) as usize }))
     }
 
-    /// The browser to start with: the saved session with stored history and bookmarks,
-    /// or the first-run demo session.
-    pub fn load_browser(&mut self) -> Browser {
+    /// The browser to start with: the session of window `win` with stored history and
+    /// bookmarks, or the first-run demo session.
+    pub(crate) fn load_browser(&mut self, win: i64) -> Browser {
         let history = self.history().unwrap_or_default();
         let bookmarks = self.bookmarks().unwrap_or_default();
-        match self.session() {
+        match self.session_of(win) {
             Ok(Some(s)) => {
                 self.saved = Some(s.clone());
                 Browser::from_session(s, history, bookmarks)
@@ -473,7 +548,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (session, url) = {
             let mut p = Profile::open(&dir).unwrap();
-            let mut b = p.load_browser();
+            let mut b = p.begin(crate::windows::Start::User { restore: true }).unwrap().unwrap().browser;
             assert!(!b.history.is_empty(), "first run seeds the demo history");
             let id = b.open_tab("https://example.com/page");
             b.set_bookmark("https://example.com/page", "Example page", true);
@@ -486,7 +561,7 @@ mod tests {
         };
         let mut p = Profile::open(&dir).unwrap();
         assert_eq!(p.visit_count(&url), 2);
-        let b = p.load_browser();
+        let b = p.begin(crate::windows::Start::User { restore: true }).unwrap().unwrap().browser;
         assert_eq!(b.session(), session);
         assert_eq!(b.bookmarks[0].url, url);
         assert_eq!(b.history[0].url, url, "most recent visit first");
@@ -501,7 +576,7 @@ mod tests {
         let mut here = Profile::open(&dir).unwrap();
         let mut there = Profile::open(&dir).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        there.watch_settings(move || tx.send(()).is_ok());
+        there.watch(move |_| tx.send(()).is_ok());
         std::thread::sleep(WATCH_EVERY / 2);
         // What isn't a setting wakes nobody.
         here.apply(&[ProfileChange::Visit(HistoryEntry { url: "https://a.test/".into(), title: "A".into() })]).unwrap();

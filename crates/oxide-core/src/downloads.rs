@@ -565,9 +565,12 @@ impl Downloads {
 
     /// Puts back the list of an earlier run, newest first. What was still running then has
     /// failed; what is there of it stays only if it can go on.
-    pub fn restore(&self, items: Vec<Item>) {
+    pub fn restore(&self, mut items: Vec<Item>) {
+        for item in items.drain(KEPT.min(items.len())..).filter(|i| i.state != State::Done) {
+            item.path.iter().for_each(|p| remove_part(p));
+        }
         let mut l = self.0.list.lock();
-        for mut item in items.into_iter().take(KEPT) {
+        for mut item in items {
             if item.state == State::Running {
                 item.state = State::Failed(CLOSED.into());
                 item.finished.get_or_insert_with(SystemTime::now);
@@ -951,6 +954,13 @@ const PAGE: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=
 /// Whether a path is of an unfinished file of ours.
 fn is_part(p: &Path) -> bool {
     p.is_absolute() && p.extension().is_some_and(|e| e == PART)
+}
+
+/// Deletes an unfinished file, if it is one of ours.
+pub(crate) fn remove_part(p: &Path) {
+    if is_part(p) {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 /// The length of a plain file (a link to one is none).

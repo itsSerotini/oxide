@@ -22,6 +22,14 @@ impl Capture {
         Some(Self { file, want: want.into() })
     }
 
+    /// Where the pictures of another window go that this one opens.
+    pub fn of_window(n: i64) -> Option<PathBuf> {
+        let file = PathBuf::from(std::env::var_os("OXIDE_CAPTURE")?);
+        let mut name = file.file_stem()?.to_owned();
+        name.push(format!("-{n}.png"));
+        Some(file.with_file_name(name))
+    }
+
     pub fn place(attrs: WindowAttributes) -> WindowAttributes {
         attrs.with_active(false).with_position(PhysicalPosition::new(-8000, 0))
     }

@@ -1,0 +1,474 @@
+//! Windows that share a profile. Each is a process of its own and keeps its own open tabs and
+//! downloads in `browser.db`, under a number.
+//!
+//! - **Whose is what:** a window holds a lock on `Windows/<number>.lock` for as long as it
+//!   runs; the system lets go of it however the process ends. Tabs whose window isn't running
+//!   belong to nobody, and the next start may take them. Taking happens in one transaction
+//!   that keeps others from writing, so no two windows take the same.
+//! - **What comes back:** all windows that were open to the end, whether they were closed or
+//!   killed. Closing the last one takes a moment for each, so those closed shortly before it
+//!   ([`TOGETHER`]) count as well. One the user closed while others went on is done with.
+//! - **Words between them** ([`Word`]) are rows for the window they are for. Only programs of
+//!   the user can write there, but what is in them is checked like anything from outside.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use rusqlite::{Transaction, TransactionBehavior, params};
+use url::Url;
+
+use crate::Browser;
+use crate::profile::{Profile, ProfileError, now_ms};
+use crate::session::Session;
+
+/// Windows that were closed within so long of the last one were closed with it.
+const TOGETHER: i64 = 60_000;
+/// How long a window has to take a link from another program.
+const ANSWER: Duration = Duration::from_secs(4);
+/// The longest address that is taken from another program.
+const MAX_LINK: usize = 32 << 10;
+
+/// How a window comes to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// The user started Oxide. `restore`: the tabs of last time come back.
+    User { restore: bool },
+    /// Another one starts it for the tabs it once had.
+    Again(i64),
+}
+
+/// A window's beginning.
+pub struct Begun {
+    pub browser: Browser,
+    /// It has nothing from before: other windows are open and have theirs.
+    pub new: bool,
+    /// Windows that should come back too, each in a process of its own.
+    pub more: Vec<i64>,
+}
+
+/// What one window tells another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Word {
+    /// Another program opens this.
+    Open(Url),
+    /// All windows close.
+    Close,
+}
+
+/// The number of a window, for as long as it runs.
+pub(crate) struct Held {
+    pub(crate) id: i64,
+    _lock: Option<std::fs::File>,
+}
+
+/// A window in the profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Row {
+    id: i64,
+    /// When its tabs were saved last, when the user was last in it, and when they closed it.
+    saved: i64,
+    used: i64,
+    closed: Option<i64>,
+    live: bool,
+}
+
+/// An address from another program, if it is one that a browser is given: of the web, and
+/// nothing of Oxide's own.
+pub fn link_from_outside(s: &str) -> Option<Url> {
+    let s = s.trim();
+    let url = (s.len() <= MAX_LINK).then(|| Url::parse(s).ok()).flatten()?;
+    (matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|h| !h.is_empty())).then_some(url)
+}
+
+fn lock_path(dir: &Path, id: i64) -> PathBuf {
+    dir.join("Windows").join(format!("{id}.lock"))
+}
+
+/// Whether a window runs. Only within a transaction that writes: a look holds its lock for
+/// an instant, and another look would take that for the window.
+fn is_live(dir: &Path, me: Option<i64>, id: i64) -> bool {
+    if me == Some(id) {
+        return true;
+    }
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    match std::fs::OpenOptions::new().read(true).write(true).open(lock_path(dir, id)) {
+        Ok(f) => matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        // (Nothing else keeps anyone from its file.)
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn hold(dir: &Path, id: i64) -> Result<Held, ProfileError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(Held { id, _lock: None });
+    }
+    let path = lock_path(dir, id);
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    file.try_lock().map_err(std::io::Error::from)?;
+    Ok(Held { id, _lock: Some(file) })
+}
+
+/// What is to become of windows that don't run, as the user starts Oxide.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    /// These come back, the one used last first.
+    back: Vec<i64>,
+    gone: Vec<i64>,
+}
+
+fn plan(rows: &[Row], restore: bool, now: i64) -> Plan {
+    let any_live = rows.iter().any(|r| r.live);
+    let mut dead: Vec<Row> = rows.iter().filter(|r| !r.live).copied().collect();
+    dead.sort_by_key(|r| std::cmp::Reverse((r.used, r.saved, r.id)));
+    let end = dead.iter().map(|r| r.closed.unwrap_or(r.saved)).max().unwrap_or(0);
+    let mut plan = Plan::default();
+    for r in dead {
+        let with_last = r.closed.is_none_or(|c| c >= end - TOGETHER);
+        let back = match (restore, any_live) {
+            (true, false) => with_last,
+            // Something ended it. (One the user has just closed may be the first of all.)
+            (true, true) => r.closed.is_none(),
+            // Of the last one come what isn't tabs, like the names of its workspaces.
+            (false, false) => plan.back.is_empty(),
+            (false, true) => false,
+        };
+        if back {
+            plan.back.push(r.id);
+        } else if !(restore && any_live && r.closed.is_some_and(|c| c >= now - TOGETHER)) {
+            plan.gone.push(r.id);
+        }
+    }
+    plan
+}
+
+fn rows(tx: &Transaction, dir: &Path, me: Option<i64>) -> Result<Vec<Row>, ProfileError> {
+    let mut stmt = tx.prepare("SELECT id, saved, used, closed FROM windows")?;
+    let all = stmt.query_map([], |r| Ok(Row { id: r.get(0)?, saved: r.get(1)?, used: r.get(2)?, closed: r.get(3)?, live: false }))?;
+    let mut all = all.collect::<Result<Vec<_>, _>>()?;
+    all.iter_mut().for_each(|r| r.live = is_live(dir, me, r.id));
+    Ok(all)
+}
+
+/// Forgets a window that doesn't run. Its downloads stay, for another one to take, and so do
+/// links on their way to it: who sent them sees that nobody took them.
+fn forget(tx: &Transaction, dir: &Path, id: i64) -> Result<(), ProfileError> {
+    tx.execute("DELETE FROM windows WHERE id = ?1", [id])?;
+    for table in ["session_workspaces", "session_groups", "session_tabs"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE win = ?1"), [id])?;
+    }
+    if !dir.as_os_str().is_empty() {
+        let _ = std::fs::remove_file(lock_path(dir, id));
+    }
+    Ok(())
+}
+
+impl Profile {
+    fn writing(&mut self) -> Result<Transaction<'_>, ProfileError> {
+        Ok(self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
+    fn me(&self) -> Option<i64> {
+        self.window.as_ref().map(|w| w.id)
+    }
+
+    /// Makes this process a window of the profile, with what was open before if it is its
+    /// turn to have that. `None`: the tabs it is started for are gone, or another has them.
+    pub fn begin(&mut self, how: Start) -> Result<Option<Begun>, ProfileError> {
+        let dir = self.dir.clone();
+        let now = now_ms();
+        let tx = self.writing()?;
+        let rows = rows(&tx, &dir, None)?;
+        let first = rows.is_empty();
+        let mut plan = match how {
+            Start::Again(id) if rows.iter().any(|r| r.id == id && !r.live) => Plan { back: vec![id], gone: Vec::new() },
+            Start::Again(_) => return Ok(None),
+            Start::User { restore } => plan(&rows, restore, now),
+        };
+        for &id in &plan.gone {
+            forget(&tx, &dir, id)?;
+        }
+        // From now on they aren't closed: another start doesn't take them for old ones.
+        for id in &plan.back {
+            tx.execute("UPDATE windows SET closed = NULL WHERE id = ?1", [id])?;
+        }
+        let new = plan.back.is_empty();
+        let id = if new {
+            tx.execute("INSERT INTO windows DEFAULT VALUES", [])?;
+            tx.last_insert_rowid()
+        } else {
+            plan.back.remove(0)
+        };
+        let held = hold(&dir, id)?;
+        tx.execute("UPDATE windows SET pid = ?2, used = ?3, saved = MAX(saved, ?3) WHERE id = ?1", params![id, std::process::id(), now])?;
+        tx.execute("DELETE FROM inbox WHERE win = ?1 AND what = 'close'", [id])?;
+        // Downloads of windows that are gone go on in this one's list.
+        tx.execute("UPDATE downloads SET win = ?1, pos = pos + (win + 1) * 1000000 WHERE win NOT IN (SELECT id FROM windows)", [id])?;
+        tx.commit()?;
+        self.window = Some(held);
+        let browser = if new && !first { self.new_window(&rows) } else { self.load_browser(id) };
+        Ok(Some(Begun { browser, new: new && !first, more: plan.back }))
+    }
+
+    /// A window beside others: with their pinned tabs, and an empty one.
+    fn new_window(&self, rows: &[Row]) -> Browser {
+        let last = rows.iter().filter(|r| r.live).max_by_key(|r| r.used);
+        let essentials = last.and_then(|r| self.session_of(r.id).ok().flatten()).map(|s| s.essentials).unwrap_or_default();
+        let session = Session { essentials, ..Session::default() };
+        Browser::from_session(session, self.history().unwrap_or_default(), self.bookmarks().unwrap_or_default())
+    }
+
+    /// The user is in this window now.
+    pub fn used(&self) {
+        if let Some(id) = self.me()
+            && let Err(e) = self.conn.execute("UPDATE windows SET used = ?2 WHERE id = ?1", [id, now_ms()])
+        {
+            tracing::debug!(error = %e, "couldn't note which window is used");
+        }
+    }
+
+    /// The user has closed this window, alone.
+    pub fn closed(&self) {
+        if let Some(id) = self.me()
+            && let Err(e) = self.conn.execute("UPDATE windows SET closed = ?2 WHERE id = ?1", [id, now_ms()])
+        {
+            tracing::warn!(error = %e, "couldn't note that the window was closed");
+        }
+    }
+
+    /// The history is cleared: what windows that don't run have of it goes too, and their
+    /// downloads since `since`. `ending`: this is the last window, and they come back next
+    /// time, so their tabs stay, without the pages before.
+    pub fn forget_others(&mut self, since: Option<SystemTime>, ending: bool) -> Result<(), ProfileError> {
+        let (dir, me) = (self.dir.clone(), self.me());
+        let since = since.map_or(i64::MIN, |t| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64));
+        let mut parts: Vec<String> = Vec::new();
+        let tx = self.writing()?;
+        // (At the very end the others are done, even if their processes haven't gone yet.)
+        for r in rows(&tx, &dir, me)?.into_iter().filter(|r| if ending { Some(r.id) != me } else { !r.live }) {
+            {
+                let which = "FROM downloads WHERE win = ?1 AND COALESCE(finished, ?2) >= ?2";
+                let mut stmt = tx.prepare(&format!("SELECT path {which} AND state <> 'done' AND path IS NOT NULL"))?;
+                parts.extend(stmt.query_map([r.id, since], |r| r.get::<_, String>(0))?.flatten());
+                tx.execute(&format!("DELETE {which}"), [r.id, since])?;
+            }
+            if !ending {
+                if r.closed.is_some() {
+                    forget(&tx, &dir, r.id)?;
+                }
+                continue;
+            }
+            let mut stmt = tx.prepare("SELECT ws, pos, history, cursor FROM session_tabs WHERE win = ?1")?;
+            let tabs = stmt.query_map([r.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            for (ws, pos, history, cursor) in tabs.collect::<Result<Vec<(i64, i64, String, i64)>, _>>()? {
+                let now = history.split('\n').nth(cursor.max(0) as usize).unwrap_or_default();
+                tx.execute(
+                    "UPDATE session_tabs SET history = ?4, cursor = 0 WHERE win = ?1 AND ws = ?2 AND pos = ?3",
+                    params![r.id, ws, pos, now],
+                )?;
+            }
+        }
+        tx.execute("DELETE FROM inbox WHERE win NOT IN (SELECT id FROM windows)", [])?;
+        tx.commit()?;
+        parts.into_iter().map(PathBuf::from).for_each(|p| crate::downloads::remove_part(&p));
+        Ok(())
+    }
+
+    /// Windows of this profile that run, but this one: the one used last first.
+    fn others(&mut self) -> Result<Vec<Row>, ProfileError> {
+        let (dir, me) = (self.dir.clone(), self.me());
+        let tx = self.writing()?;
+        let mut all = rows(&tx, &dir, me)?;
+        all.retain(|r| r.live && Some(r.id) != me);
+        all.sort_by_key(|r| std::cmp::Reverse((r.used, r.id)));
+        Ok(all)
+    }
+
+    fn say(&self, to: i64, word: &Word) -> Result<i64, ProfileError> {
+        let (what, url) = match word {
+            Word::Open(u) => ("open", Some(u.as_str())),
+            Word::Close => ("close", None),
+        };
+        self.conn.execute("INSERT INTO inbox (win, what, url) VALUES (?1, ?2, ?3)", params![to, what, url])?;
+        let id = self.conn.last_insert_rowid();
+        nudge::wake(&self.dir, to);
+        Ok(id)
+    }
+
+    /// Asks all other windows to close, and waits up to `wait` until they have.
+    pub fn close_others(&mut self, wait: Duration) {
+        let until = Instant::now() + wait;
+        let tell = |e: &ProfileError| tracing::warn!(error = %e, "couldn't ask the other windows to close");
+        let others = self.others().inspect_err(tell).unwrap_or_default();
+        for r in &others {
+            let _ = self.say(r.id, &Word::Close).inspect_err(tell);
+        }
+        while Instant::now() < until && self.others().is_ok_and(|o| !o.is_empty()) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// What other windows and programs have told this one since it was last asked.
+    pub fn words(&mut self) -> Result<Vec<Word>, ProfileError> {
+        let Some(id) = self.me() else { return Ok(Vec::new()) };
+        // (Most looks find nothing: they shouldn't keep others from writing.)
+        if !has_words(&self.conn, id) {
+            return Ok(Vec::new());
+        }
+        let tx = self.writing()?;
+        let words = {
+            let mut stmt = tx.prepare("SELECT what, url FROM inbox WHERE win = ?1 ORDER BY id")?;
+            let all = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+            // (A row that is damaged says nothing.)
+            all.flatten()
+                .filter_map(|(what, url)| match what.as_str() {
+                    "open" => link_from_outside(&url?).map(Word::Open),
+                    "close" => Some(Word::Close),
+                    _ => None,
+                })
+                .collect()
+        };
+        tx.execute("DELETE FROM inbox WHERE win = ?1", [id])?;
+        tx.commit()?;
+        Ok(words)
+    }
+
+    /// Gives a link from another program to the window the user was in last. False if none is
+    /// open, or if it doesn't answer: then the link needs a window of its own.
+    pub fn hand_over(&mut self, url: &Url) -> Result<bool, ProfileError> {
+        self.hand_over_within(url, ANSWER)
+    }
+
+    fn hand_over_within(&mut self, url: &Url, wait: Duration) -> Result<bool, ProfileError> {
+        let Some(to) = self.others()?.first().copied() else { return Ok(false) };
+        let pid: Option<u32> = self.conn.query_row("SELECT pid FROM windows WHERE id = ?1", [to.id], |r| r.get(0)).unwrap_or(None);
+        nudge::let_come_forward(pid);
+        let id = self.say(to.id, &Word::Open(url.clone()))?;
+        let until = Instant::now() + wait;
+        loop {
+            let waits: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM inbox WHERE id = ?1)", [id], |r| r.get(0))?;
+            if !waits {
+                return Ok(true);
+            }
+            if Instant::now() >= until {
+                // Whoever deletes it has it: this one now, or that window a moment ago.
+                return Ok(self.conn.execute("DELETE FROM inbox WHERE id = ?1", [id])? == 0);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+pub(crate) fn has_words(conn: &rusqlite::Connection, id: i64) -> bool {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM inbox WHERE win = ?1)", [id], |r| r.get(0)).unwrap_or(false)
+}
+
+/// Wakes a window that watches the profile, so that it needn't look all the time. Without it
+/// everything still arrives, up to a second later.
+pub(crate) mod nudge {
+    use std::path::Path;
+    use std::time::Duration;
+
+    #[cfg(windows)]
+    mod system {
+        use super::*;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject};
+
+        /// One name for one window: the folder may be written in several ways.
+        fn name(dir: &Path, id: i64) -> Option<Vec<u16>> {
+            let real = std::fs::canonicalize(dir).ok()?;
+            let hash =
+                real.as_os_str().encode_wide().fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3));
+            Some(format!("Local\\oxide-window-{hash:016x}-{id}").encode_utf16().chain([0]).collect())
+        }
+
+        pub struct Bell(HANDLE);
+
+        // SAFETY: an event may be used on any thread, and is closed once.
+        unsafe impl Send for Bell {}
+
+        impl Bell {
+            pub fn new(dir: &Path, id: i64) -> Option<Self> {
+                let name = name(dir, id)?;
+                // SAFETY: the name ends with a zero; the handle is this one's.
+                let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+                (!h.is_null()).then_some(Self(h))
+            }
+
+            /// Waits until it rings, or so long. False if it can't.
+            pub fn wait(&self, most: Duration) -> bool {
+                // SAFETY: the handle is open.
+                let r = unsafe { WaitForSingleObject(self.0, most.as_millis() as u32) };
+                if r == WAIT_OBJECT_0 {
+                    // However often it rings, there is a pause between two looks.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                r != u32::MAX
+            }
+        }
+
+        impl Drop for Bell {
+            fn drop(&mut self) {
+                // SAFETY: see above.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+
+        pub fn wake(dir: &Path, id: i64) {
+            let Some(name) = name(dir, id) else { return };
+            // SAFETY: the name ends with a zero, and the handle is closed once.
+            unsafe {
+                let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+                if !h.is_null() {
+                    SetEvent(h);
+                    CloseHandle(h);
+                }
+            }
+        }
+
+        pub fn let_come_forward(pid: Option<u32>) {
+            if let Some(pid) = pid {
+                // SAFETY: a plain call. It fails if this process isn't in front itself.
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    mod system {
+        use super::*;
+
+        pub struct Bell;
+
+        impl Bell {
+            pub fn new(_: &Path, _: i64) -> Option<Self> {
+                None
+            }
+
+            pub fn wait(&self, _: Duration) -> bool {
+                false
+            }
+        }
+
+        pub fn wake(_: &Path, _: i64) {}
+        pub fn let_come_forward(_: Option<u32>) {}
+    }
+
+    pub use system::{Bell, let_come_forward, wake};
+
+    /// Waits for the bell, or just so long without one.
+    pub fn pause(bell: Option<&Bell>, most: Duration) {
+        if !bell.is_some_and(|b| b.wait(most)) {
+            std::thread::sleep(most);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

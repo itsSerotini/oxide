@@ -46,6 +46,8 @@ pub(super) struct Prefs {
     stored: Instant,
     /// Another window changed something.
     news: Arc<AtomicBool>,
+    /// Another window or program has told this one something.
+    pub(super) words: Arc<AtomicBool>,
     done: (Sender<Done>, Receiver<Done>),
     /// A window of the system is open.
     asking: bool,
@@ -57,7 +59,7 @@ pub(super) struct Prefs {
 }
 
 /// A file that every window of a profile holds, to know whether it is the last.
-fn held(dir: &Path) -> Option<std::fs::File> {
+pub(super) fn held(dir: &Path) -> Option<std::fs::File> {
     if dir.as_os_str().is_empty() {
         return None;
     }
@@ -73,12 +75,12 @@ impl Prefs {
         f.unlock().is_ok() && f.try_lock().is_ok()
     }
 
-    pub(super) fn new(proxy: EventLoopProxy<Wake>, profile: Option<&Profile>) -> Self {
-        let news = Arc::new(AtomicBool::new(false));
+    pub(super) fn new(proxy: EventLoopProxy<Wake>, profile: Option<&Profile>, open: Option<std::fs::File>) -> Self {
+        let (news, words) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         if let Some(p) = profile {
-            let (news, proxy) = (news.clone(), proxy.clone());
-            p.watch_settings(move || {
-                news.store(true, Ordering::SeqCst);
+            let (news, words, proxy) = (news.clone(), words.clone(), proxy.clone());
+            p.watch(move |settings| {
+                if settings { &news } else { &words }.store(true, Ordering::SeqCst);
                 proxy.send_event(Wake).is_ok()
             });
         }
@@ -86,9 +88,10 @@ impl Prefs {
             applied: None,
             stored: Instant::now(),
             news,
+            words,
             done: std::sync::mpsc::channel(),
             asking: false,
-            open: profile.and_then(|p| held(p.dir())),
+            open,
             forget_past: false,
             proxy,
         }
