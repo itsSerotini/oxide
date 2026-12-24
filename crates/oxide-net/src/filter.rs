@@ -390,15 +390,10 @@ impl Filters {
                 }
                 me.0.status.lock().updating = false;
                 changed();
-                wait = if me.0.status.lock().problem.is_some() {
-                    // The others may be due before.
-                    let left = again.saturating_duration_since(std::time::Instant::now());
-                    left.min(me.due_in(&dir)).max(Duration::from_secs(1))
-                } else {
+                if me.0.status.lock().problem.is_none() {
                     retry = RETRY;
-                    // A computer that slept hours past the time hears of it soon.
-                    me.due_in(&dir).clamp(Duration::from_secs(60), Duration::from_secs(3600))
-                };
+                }
+                wait = me.rest(&dir, again);
             }
         });
     }
@@ -632,6 +627,21 @@ impl Filters {
     /// Whether a list is to be asked for now. One that failed waits until it is `late`.
     fn wants(&self, dir: &Path, k: &Kept, late: bool) -> bool {
         if self.failed(k) { late } else { due(dir, k).is_zero() }
+    }
+
+    /// How long there is nothing to do. What failed is asked for `again` then.
+    fn rest(&self, dir: &Path, again: std::time::Instant) -> Duration {
+        if !self.is_on() {
+            // Turning it on says so.
+            return SELDOM;
+        }
+        if self.0.status.lock().problem.is_some() {
+            // The others may be due before.
+            let left = again.saturating_duration_since(std::time::Instant::now());
+            return left.min(self.due_in(dir)).max(Duration::from_secs(1));
+        }
+        // A computer that slept hours past the time hears of it soon.
+        self.due_in(dir).clamp(Duration::from_secs(60), Duration::from_secs(3600))
     }
 
     /// How long until a list is to be asked for again, but for those that failed.
@@ -895,6 +905,19 @@ mod tests {
         assert!(!f.hide_more(&h("https://quiet.example/").await, ["ad-box"], []).contains(&".ad-box".to_string()));
         let plain = h("https://plain.example/").await;
         assert_eq!((plain.selectors.as_slice(), f.hide_more(&plain, ["ad-box"], []).len()), (&[".own".to_string()][..], 0));
+    }
+
+    /// While it is off nothing is asked for, so there is nothing to wake up for either.
+    #[test]
+    fn it_rests_while_it_is_off() {
+        let f = Filters::of_rules("||ads.example^\n");
+        let (dir, past) = (std::env::temp_dir(), std::time::Instant::now());
+        f.0.status.lock().problem = Some("no server".into());
+        assert_eq!(f.rest(&dir, past), Duration::from_secs(1));
+        f.set_on(false);
+        assert_eq!(f.rest(&dir, past), SELDOM);
+        f.0.status.lock().problem = None;
+        assert_eq!(f.rest(&dir, past), SELDOM);
     }
 
     /// Lists and rules can be changed while pages load; each says what it blocked.

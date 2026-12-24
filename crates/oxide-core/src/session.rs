@@ -91,8 +91,6 @@ impl Browser {
         }
     }
 
-    /// Rebuilds a browser from a saved session. Tabs come back unloaded and load when
-    /// first shown (the active one immediately). An empty session yields one new tab.
     /// Forgets the tabs of all workspaces, and what was to be loaded for them. The pinned
     /// ones stay, and load once they are shown.
     pub fn forget_tabs(&mut self) {
@@ -115,6 +113,8 @@ impl Browser {
         }
     }
 
+    /// Rebuilds a browser from a saved session. Tabs come back unloaded and load when
+    /// first shown (the active one immediately). An empty session yields one new tab.
     pub fn from_session(session: Session, history: Vec<HistoryEntry>, bookmarks: Vec<HistoryEntry>) -> Self {
         let mut b = Browser {
             essentials: Vec::new(),
