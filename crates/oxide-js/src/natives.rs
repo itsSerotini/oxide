@@ -719,11 +719,12 @@ fn replace_children(st: &mut State, id: NodeId, f: impl FnOnce(&mut State)) {
     let old: Vec<NodeId> = if connected { st.doc.children(id).collect() } else { Vec::new() };
     f(st);
     for c in old {
-        track_connection(st, c, true);
+        let now = st.doc.is_connected(c);
+        track_connection(st, c, true, now);
     }
     if connected {
         for c in st.doc.children(id).collect::<Vec<_>>() {
-            track_connection(st, c, false);
+            track_connection(st, c, false, true);
         }
     }
     if st.observing {
@@ -827,7 +828,8 @@ fn set_inner_html(c: &mut Call) -> Result<Value> {
         st.sheet_node_changed(id);
         st.touch();
         st.mark_grown(id);
-        queue_scripts(st, id, true);
+        let connected = st.doc.is_connected(id);
+        queue_scripts(st, id, true, connected);
     });
     Ok(Value::Undefined)
 }
@@ -858,19 +860,21 @@ fn insert_before(c: &mut Call) -> Result<Value> {
         if !valid(&st.doc, parent) || !valid(&st.doc, child) || reference.is_some_and(|r| !valid(&st.doc, r)) {
             return false;
         }
-        if st.doc.is_connected(child) {
+        // Each of these walks up the tree, which scripts can make very deep: once will do.
+        let was_connected = st.doc.is_connected(child);
+        if was_connected {
             trace(st, "move", child);
         }
-        let was_connected = st.doc.is_connected(child);
         let old_parent = st.doc.node(child).parent;
         let old_siblings = (st.doc.node(child).prev_sibling, st.doc.node(child).next_sibling);
         let ok = st.doc.insert_before(parent, child, reference);
+        let connected = ok && st.doc.is_connected(child);
         if ok {
             // A move is a removal and an insertion to the custom elements in it.
-            if was_connected && st.doc.is_connected(child) {
+            if was_connected && connected {
                 track_move(st, child);
             }
-            track_connection(st, child, was_connected);
+            track_connection(st, child, was_connected, connected);
         }
         if ok {
             st.sheet_node_changed(parent);
@@ -883,7 +887,7 @@ fn insert_before(c: &mut Call) -> Result<Value> {
             }
             let (prev, next) = (st.doc.node(child).prev_sibling, st.doc.node(child).next_sibling);
             record_children(st, parent, vec![child], Vec::new(), prev, next);
-            queue_scripts(st, child, false);
+            queue_scripts(st, child, false, connected);
         }
         ok
     });
@@ -904,7 +908,7 @@ pub(crate) enum InsertedScript {
 /// Starts scripts once they're connected: `<script src>` loads through the host, and
 /// inline classic and all module scripts are queued for the runtime. Scripts created
 /// by `innerHTML` (`by_parser`) don't run inline, as in browsers.
-fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool) {
+fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool, connected: bool) {
     if by_parser {
         // Parsed inline scripts never run, even if moved into the page later (this
         // also covers `DOMParser` documents, which are parsed detached).
@@ -915,7 +919,7 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool) {
             .collect();
         st.started_scripts.extend(parsed);
     }
-    if !st.doc.is_connected(root) || st.no_scripts || st.closed {
+    if !connected || st.no_scripts || st.closed {
         return;
     }
     let candidates: Vec<NodeId> = std::iter::once(root).chain(st.doc.descendants(root)).collect();
@@ -957,7 +961,8 @@ impl State {
     /// `root` came from [`crate::write`]: what any insertion brings about, except running
     /// its classic scripts, which is up to the writer.
     pub fn added_by_parser(&mut self, root: NodeId) {
-        track_connection(self, root, false);
+        let connected = self.doc.is_connected(root);
+        track_connection(self, root, false, connected);
         if let Some(p) = self.doc.node(root).parent {
             self.sheet_node_changed(p);
             self.mark_grown(p);
@@ -972,7 +977,8 @@ impl State {
         let e = self.doc.element(n)?;
         let ty = e.attr("type").map(|t| t.trim().to_ascii_lowercase());
         if ty.as_deref() == Some("module") {
-            queue_scripts(self, n, false);
+            let connected = self.doc.is_connected(n);
+            queue_scripts(self, n, false, connected);
             return None;
         }
         if self.no_scripts || !crate::is_classic_script(ty.as_deref()) || e.attr("nomodule").is_some() {
@@ -1005,7 +1011,8 @@ fn remove(c: &mut Call) -> Result<Value> {
             st.mark_grown(p);
         }
         st.doc.detach(id);
-        track_connection(st, id, was_connected);
+        // Without a parent (a shadow root) it stayed where it was.
+        track_connection(st, id, was_connected, was_connected && parent.is_none());
         if let Some(p) = parent {
             record_children(st, p, Vec::new(), vec![id], prev, next);
         }
@@ -1015,9 +1022,8 @@ fn remove(c: &mut Call) -> Result<Value> {
 }
 
 /// Records custom-element-named elements in `root`'s shadow-including subtree whose
-/// connection changed (it was `was_connected` before the mutation).
-fn track_connection(st: &mut State, root: NodeId, was_connected: bool) {
-    let now = st.doc.is_connected(root);
+/// connection changed (it was `was_connected` before the mutation and is `now`).
+fn track_connection(st: &mut State, root: NodeId, was_connected: bool, now: bool) {
     if now == was_connected {
         return;
     }

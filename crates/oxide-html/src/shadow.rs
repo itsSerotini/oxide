@@ -99,6 +99,14 @@ impl Document {
     /// Whether `ancestor` is `node` or an ancestor of it, counting a shadow root's host
     /// as its parent ("host-including inclusive ancestor").
     pub fn is_host_including_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+        // Scripts build deep trees one new element at a time: a node with nothing in it is
+        // above no other, and that needs no walk up the tree.
+        if self.node(ancestor).first_child.is_none() && self.shadow_root(ancestor).is_none() {
+            return ancestor == node;
+        }
+        if !self.has_shadow_roots() {
+            return self.is_inclusive_ancestor(ancestor, node);
+        }
         let mut cur = node;
         for _ in 0..=self.shadows.len() {
             if self.is_inclusive_ancestor(ancestor, cur) {
@@ -262,6 +270,13 @@ mod tests {
         // A host can't go into its own shadow tree, and a shadow root can't be inserted.
         assert!(!d.insert_before(inner, host, None));
         assert!(!d.insert_before(host, root, None));
+        // Without children of its own, a host is still above what its shadow tree holds.
+        let bare = d.create_element("div");
+        let shadow = d.attach_shadow(bare);
+        let leaf = d.create_element("p");
+        assert!(d.insert_before(shadow, leaf, None));
+        assert!(!d.insert_before(leaf, bare, None));
+        assert!(!d.insert_before(leaf, leaf, None));
         // A renderer could still send such a document: it's refused.
         let mut bad = d.clone();
         bad.detach(host);
