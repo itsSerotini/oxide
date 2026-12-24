@@ -461,9 +461,8 @@ fn time_origin(_: &mut Call) -> Result<Value> {
 
 fn set_timer(c: &mut Call) -> Result<Value> {
     let id = num_arg(c, 0) as u32;
-    let ms = num_arg(c, 1).max(0.0);
     let repeat = c.truthy(2);
-    let d = Duration::from_secs_f64(ms / 1000.0);
+    let d = crate::natives::timer_delay(num_arg(c, 1));
     // Intervals below 4 ms are clamped, as browsers do, so loops can't spin.
     let interval = repeat.then(|| d.max(Duration::from_millis(4)));
     with(|st| {

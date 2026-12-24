@@ -1585,15 +1585,21 @@ fn now(_: &mut Call) -> Result<Value> {
     Ok(Value::from(with(|st| st.start.elapsed().as_secs_f64() * 1000.0)))
 }
 
+/// How long a timer waits. No clock counts to the largest numbers of a script, and nobody
+/// waits for more than some years.
+pub(crate) fn timer_delay(ms: f64) -> Duration {
+    const MOST: f64 = 1e12;
+    if ms.is_finite() { Duration::from_secs_f64(ms.clamp(0.0, MOST) / 1000.0) } else { Duration::ZERO }
+}
+
 /// `setTimer(ms, repeat)` → id.
 fn set_timer(c: &mut Call) -> Result<Value> {
-    let ms = c.num(0).filter(|n| n.is_finite()).unwrap_or(0.0).max(0.0);
+    let d = timer_delay(c.num(0).unwrap_or(0.0));
     let repeat = c.truthy(1);
     let id = with(|st| {
         let id = st.next_timer;
         st.next_timer += 1;
         // Intervals below 4 ms are clamped, as browsers do, so loops can't spin.
-        let d = Duration::from_secs_f64(ms / 1000.0);
         let interval = repeat.then(|| d.max(Duration::from_millis(4)));
         if st.closed {
             return id;

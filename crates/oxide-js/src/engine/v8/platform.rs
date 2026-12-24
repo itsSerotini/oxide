@@ -86,7 +86,9 @@ impl Queue {
         if delay.is_zero() {
             q.ready.push_back(task);
         } else {
-            q.delayed.push((Instant::now() + delay, task));
+            // (V8 names its own delays, but no clock counts to all of them.)
+            let now = Instant::now();
+            q.delayed.push((now.checked_add(delay).unwrap_or(now + Duration::from_secs(86400)), task));
         }
         let waker = q.waker.clone().filter(|_| q.owner != Some(std::thread::current().id()));
         drop(q);

@@ -192,7 +192,7 @@ fn blob_workers_timers_and_close() {
     p.run(
         r#"
         window.got = [];
-        const src = "let n = 0; const t = setInterval(() => { postMessage(++n); if (n === 3) { clearInterval(t); setTimeout(() => { postMessage('done'); close(); postMessage('after close is still sent'); }, 5); } }, 1);";
+        const src = "setTimeout(() => {}, 1e30); setTimeout(() => {}, 2 ** 31 - 1); let n = 0; const t = setInterval(() => { postMessage(++n); if (n === 3) { clearInterval(t); setTimeout(() => { postMessage('done'); close(); postMessage('after close is still sent'); }, 5); } }, 1);";
         const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
         w.onmessage = (e) => got.push(e.data);
     "#,

@@ -280,8 +280,8 @@
     return id;
   }
 
-  function setTimeout(fn, ms, ...args) { return addTimer(fn, ms, false, args); }
-  function setInterval(fn, ms, ...args) { return addTimer(fn, ms, true, args); }
+  function setTimeout(fn, ms, ...args) { return addTimer(fn, ms | 0, false, args); }
+  function setInterval(fn, ms, ...args) { return addTimer(fn, ms | 0, true, args); }
   function clearTimer(id) {
     const numId = Number(id);
     if (timers.delete(numId)) O.clearTimer(numId);

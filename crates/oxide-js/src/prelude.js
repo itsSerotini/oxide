@@ -2974,8 +2974,9 @@
     timers.set(id, { fn, args, repeat, raf });
     return id;
   }
-  global.setTimeout = (fn, ms, ...args) => addTimer(fn, ms, false, args, false);
-  global.setInterval = (fn, ms, ...args) => addTimer(fn, ms, true, args, false);
+  // (Their delay is a `long`: what is too large for one is another number, often 0.)
+  global.setTimeout = (fn, ms, ...args) => addTimer(fn, ms | 0, false, args, false);
+  global.setInterval = (fn, ms, ...args) => addTimer(fn, ms | 0, true, args, false);
   global.clearTimeout = global.clearInterval = (id) => { if (timers.delete(id)) O.clearTimer(id); };
   global.requestAnimationFrame = (fn) => addTimer(fn, 16, false, [], true);
   global.cancelAnimationFrame = global.clearTimeout;
@@ -3579,7 +3580,7 @@
     constructor() { super(); this.aborted = false; this.reason = undefined; }
     throwIfAborted() { if (this.aborted) throw this.reason; }
     static abort(reason) { const c = new AbortController(); c.abort(reason); return c.signal; }
-    static timeout(ms) { const c = new AbortController(); setTimeout(() => c.abort(new DOMException('The operation timed out.', 'TimeoutError')), ms); return c.signal; }
+    static timeout(ms) { const c = new AbortController(); addTimer(() => c.abort(new DOMException('The operation timed out.', 'TimeoutError')), ms, false, [], false); return c.signal; }
     static any(signals) { const c = new AbortController(); for (const s of signals) { if (s.aborted) { c.abort(s.reason); break; } s.addEventListener('abort', () => c.abort(s.reason)); } return c.signal; }
   }
   Object.defineProperty(AbortSignal.prototype, 'onabort', {
@@ -3609,7 +3610,7 @@
     send(body) {
       this._ctl = new AbortController();
       const init = { method: this._method, headers: this._req, body, credentials: this.withCredentials ? 'include' : 'same-origin', signal: this._ctl.signal };
-      if (this.timeout > 0) setTimeout(() => { if (this.readyState !== 4) { this._ctl.abort(); this._set(4); this.dispatchEvent(new ProgressEvent('timeout')); this.dispatchEvent(new ProgressEvent('loadend')); } }, this.timeout);
+      if (this.timeout > 0) addTimer(() => { if (this.readyState !== 4) { this._ctl.abort(); this._set(4); this.dispatchEvent(new ProgressEvent('timeout')); this.dispatchEvent(new ProgressEvent('loadend')); } }, this.timeout, false, [], false);
       this.dispatchEvent(new ProgressEvent('loadstart'));
       startFetch(this._url, init).then((r) => {
         if (this._aborted) return;

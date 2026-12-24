@@ -87,6 +87,27 @@ fn events_bubble_and_inline_handlers_cancel_navigation() {
     assert!(r.take_requests().is_empty());
 }
 
+/// No delay is too much for the clock. (Those of `setTimeout` are 32-bit numbers.)
+#[test]
+fn timers_take_any_delay() {
+    let mut r = rt("<body></body>");
+    r.run_script(
+        None,
+        "window.out = [];
+         for (const d of [1e30, Number.MAX_VALUE, Infinity, NaN, -5, 2 ** 32, 'x', undefined]) setTimeout(() => out.push('now'), d);
+         setTimeout(() => out.push('late'), 2 ** 31 - 1);
+         const iv = setInterval(() => { clearInterval(iv); out.push('again'); }, 1e300);
+         AbortSignal.timeout(Number.MAX_SAFE_INTEGER).onabort = () => out.push('aborted');",
+        "t",
+    );
+    r.run_timers(Instant::now() + Duration::from_millis(50));
+    r.run_timers(Instant::now() + Duration::from_millis(60));
+    assert_eq!(r.eval("out.sort().join()").unwrap(), format!("again{}", ",now".repeat(8)));
+    for ms in [f64::MAX, 1e22, 1e16, f64::INFINITY, f64::NAN, -1.0] {
+        assert!(Instant::now().checked_add(crate::natives::timer_delay(ms)).is_some(), "{ms}");
+    }
+}
+
 #[test]
 fn timers_run_in_order_and_can_be_cleared() {
     let mut r = rt("<body></body>");
