@@ -8,12 +8,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use oxide_css::ElementState;
 use oxide_css::media::{MediaContext, MediaList};
 use oxide_css::parser::{Rule, parse_values, to_css};
 use oxide_css::serialize::{PROPERTIES, Used, property};
 use oxide_css::sheets::{SheetPart, SheetStore, base_url};
 use oxide_css::style::resolve::{Resolved, Resolver};
+use oxide_css::{ElementState, Restyler, StyleContext};
 use oxide_html::{Document, NodeData, NodeId};
 use url::Url;
 
@@ -48,6 +48,9 @@ pub(crate) struct Styles {
     /// Styles worked out since the document or its state last changed.
     done: Resolved,
     done_for: Option<(u64, ElementState)>,
+    /// The last styles of the whole document, and the document as it was.
+    all: Option<(Document, Arc<oxide_css::Styles>)>,
+    restyler: Restyler,
     /// The first `<base href>`, with the generation it was looked up in.
     base: Option<(u64, Option<String>)>,
 }
@@ -185,10 +188,17 @@ impl State {
     }
 
     /// Every element's style in the document as it is now.
-    pub fn all_styles(&mut self) -> oxide_css::Styles {
+    pub fn all_styles(&mut self) -> Arc<oxide_css::Styles> {
         self.resolver();
-        let r = &self.styles.resolver.as_ref().expect("just made").2;
-        r.styles(&self.doc, self.estate)
+        let ctx = StyleContext { media: self.media(), state: self.estate };
+        let Styles { resolver, all, restyler, .. } = &mut self.styles;
+        let sheets: Vec<_> = resolver.as_ref().expect("just made").2.sheets().iter().collect();
+        let styles = Arc::new(match all.take() {
+            Some((doc, styles)) => restyler.restyle(&doc, &styles, &self.doc, &sheets, &ctx),
+            None => restyler.style(&self.doc, &sheets, &ctx),
+        });
+        *all = Some((self.doc.clone(), styles.clone()));
+        styles
     }
 
     pub fn computed(&mut self, id: NodeId, pseudo: &str, name: &str) -> Option<String> {

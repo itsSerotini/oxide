@@ -164,6 +164,11 @@ impl TextSystem {
         true
     }
 
+    /// Changes whenever a web font is added.
+    pub fn fonts_version(&self) -> usize {
+        self.web_fonts.len()
+    }
+
     /// Resolves a CSS `font-family` stack to the first family that is installed.
     pub fn resolve_family(&mut self, stack: &[String]) -> FontRole {
         let key = stack.join(",");

@@ -60,6 +60,7 @@ enum Reach {
 enum Subject {
     Id(Atom),
     Class(Atom),
+    Attr(Atom),
     Tag(Atom),
     Any,
 }
@@ -70,10 +71,28 @@ impl Subject {
             Subject::Id(id.clone())
         } else if let Some(class) = c.classes.first() {
             Subject::Class(class.clone())
+        } else if let Some(a) = c.attrs.first() {
+            Subject::Attr(a.name.clone())
         } else if let Some(tag) = &c.tag {
             Subject::Tag(tag.clone())
         } else {
             Subject::Any
+        }
+    }
+
+    /// All that an element needs to have to match `c`, as far as this can say it.
+    fn all_of(c: &Compound) -> Vec<Self> {
+        let named = c.id.iter().cloned().map(Subject::Id).chain(c.tag.iter().cloned().map(Subject::Tag));
+        named.chain(c.classes.iter().cloned().map(Subject::Class)).chain(c.attrs.iter().map(|a| Subject::Attr(a.name.clone()))).collect()
+    }
+
+    fn is(&self, e: &oxide_html::ElementData) -> bool {
+        match self {
+            Subject::Id(id) => e.id.as_ref() == Some(id),
+            Subject::Class(c) => e.classes.contains(c),
+            Subject::Attr(a) => e.attr(a).is_some(),
+            Subject::Tag(t) => e.name == *t,
+            Subject::Any => true,
         }
     }
 }
@@ -82,7 +101,33 @@ impl Subject {
 /// element whose own classes or attributes changed is restyled anyway, so that alone isn't
 /// listed.
 #[derive(Debug, Default)]
-struct Features(HashMap<Key, HashSet<(Reach, Subject)>>);
+struct Features(HashMap<Key, HashSet<Affected>>);
+
+/// Whom a change can affect: subjects within `reach` of the changed element, or (`has`) of
+/// an element whose `:has()` it is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Affected {
+    has: Option<Holder>,
+    reach: Reach,
+    subject: Subject,
+}
+
+/// An element with a `:has()`, seen from what that looks at: around it, or (`beside`)
+/// among the siblings of one around it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Holder {
+    is: Vec<Subject>,
+    beside: bool,
+}
+
+/// Whether an argument of `:has()` looks at siblings.
+fn looks_beside(s: &Selector) -> bool {
+    let nested = |p: &Pseudo| match p {
+        Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) | Pseudo::Host(Some(l)) => l.iter().any(looks_beside),
+        _ => false,
+    };
+    s.combinators.iter().any(Combinator::is_sibling) || s.compounds.iter().any(|c| c.pseudos.iter().any(nested))
+}
 
 impl Features {
     fn of(rules: &[Rule]) -> Self {
@@ -94,25 +139,31 @@ impl Features {
     fn add_rules(&mut self, rules: &[Rule]) {
         for r in rules {
             match r {
-                Rule::Style(s) => s.selectors.iter().for_each(|s| self.add(s, Reach::Itself, &Subject::of(s.subject()))),
+                Rule::Style(s) => s.selectors.iter().for_each(|s| self.add(s, Reach::Itself, &Subject::of(s.subject()), None)),
                 Rule::Media { rules, .. } => self.add_rules(rules),
                 Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(_) => {}
             }
         }
     }
 
-    fn note(&mut self, key: Key, reach: Reach, subject: &Subject) {
+    fn note(&mut self, key: Key, reach: Reach, subject: &Subject, has: Option<&Holder>) {
         let always = matches!(key, Key::Class(_) | Key::Id(_) | Key::Attr(_));
-        if reach > Reach::Itself || !always {
-            self.0.entry(key).or_default().insert((reach, subject.clone()));
+        // (Nobody says which elements these are about.)
+        let nowhere = matches!(key, Key::Checked | Key::Defined);
+        if has.is_some() || reach > Reach::Itself || !always {
+            let reach = if nowhere { Reach::Anywhere } else { reach };
+            let has = has.filter(|_| reach < Reach::Anywhere).cloned();
+            self.0.entry(key).or_default().insert(Affected { has, reach, subject: subject.clone() });
         }
     }
 
     /// `reach`: from the subject of `s` (which may be an argument of `:is()`) to that of
-    /// the whole selector.
-    fn add(&mut self, s: &Selector, mut reach: Reach, subject: &Subject) {
+    /// the whole selector. Within a `:has()`: from the element that `has` it.
+    fn add(&mut self, s: &Selector, mut reach: Reach, subject: &Subject, has: Option<&Holder>) {
         for (i, c) in s.compounds.iter().enumerate() {
-            if let Some(how) = i.checked_sub(1).map(|j| s.combinators[j]) {
+            if has.is_none()
+                && let Some(how) = i.checked_sub(1).map(|j| s.combinators[j])
+            {
                 reach = reach.max(match how {
                     Combinator::Descendant | Combinator::Child => Reach::Inside,
                     Combinator::NextSibling | Combinator::SubsequentSibling => Reach::Siblings,
@@ -121,25 +172,26 @@ impl Features {
             }
             // The one on the right of a `+` or `~`: another place can give it a match.
             if s.combinators.get(i).is_some_and(Combinator::is_sibling) {
-                self.note(Key::Place, reach, subject);
+                self.note(Key::Place, reach, subject, has);
             }
-            self.add_compound(c, reach, subject);
+            self.add_compound(c, reach, subject, has);
         }
     }
 
-    fn add_compound(&mut self, c: &Compound, reach: Reach, subject: &Subject) {
+    fn add_compound(&mut self, c: &Compound, reach: Reach, subject: &Subject, has: Option<&Holder>) {
         for class in &c.classes {
-            self.note(Key::Class(class.clone()), reach, subject);
+            self.note(Key::Class(class.clone()), reach, subject, has);
         }
         if let Some(id) = &c.id {
-            self.note(Key::Id(id.clone()), reach, subject);
+            self.note(Key::Id(id.clone()), reach, subject, has);
         }
         for a in &c.attrs {
-            self.note(Key::Attr(a.name.clone()), reach, subject);
+            self.note(Key::Attr(a.name.clone()), reach, subject, has);
         }
-        let inside = reach.max(Reach::Inside);
+        // In a `:has()`, what is around the element that has it.
+        let inside = if has.is_some() { Reach::Anywhere } else { reach.max(Reach::Inside) };
         for p in &c.pseudos {
-            let mut attrs = |names: &[&str], reach| names.iter().for_each(|n| self.note(Key::Attr(Atom::from(*n)), reach, subject));
+            let mut attrs = |names: &[&str], reach| names.iter().for_each(|n| self.note(Key::Attr(Atom::from(*n)), reach, subject, has));
             match p {
                 Pseudo::FirstChild
                 | Pseudo::LastChild
@@ -150,15 +202,15 @@ impl Features {
                 | Pseudo::NthChild(..)
                 | Pseudo::NthLastChild(..)
                 | Pseudo::NthOfType(..)
-                | Pseudo::NthLastOfType(..) => self.note(Key::Place, reach, subject),
-                Pseudo::Empty => self.note(Key::Empty, reach, subject),
+                | Pseudo::NthLastOfType(..) => self.note(Key::Place, reach, subject, has),
+                Pseudo::Empty => self.note(Key::Empty, reach, subject, has),
                 Pseudo::Hover
                 | Pseudo::Active
                 | Pseudo::Focus
                 | Pseudo::FocusVisible
                 | Pseudo::FocusWithin
                 | Pseudo::Fullscreen
-                | Pseudo::Modal => self.note(Key::State, reach, subject),
+                | Pseudo::Modal => self.note(Key::State, reach, subject, has),
                 Pseudo::AnyLink => attrs(&["href"], reach),
                 Pseudo::Required | Pseudo::Optional => attrs(&["required"], reach),
                 Pseudo::ReadOnly | Pseudo::ReadWrite => attrs(&["type", "readonly", "disabled", "contenteditable"], reach),
@@ -169,14 +221,20 @@ impl Features {
                 Pseudo::Open => attrs(&["open"], reach),
                 Pseudo::PlaceholderShown => attrs(&["placeholder", "value", "type"], reach),
                 // Which option a drop-down shows depends on all of them.
-                Pseudo::Checked => self.note(Key::Checked, Reach::Anywhere, subject),
-                Pseudo::Defined => self.note(Key::Defined, Reach::Anywhere, subject),
+                Pseudo::Checked => self.note(Key::Checked, reach, subject, has),
+                Pseudo::Defined => self.note(Key::Defined, reach, subject, has),
                 Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(Some(l)) => {
-                    l.iter().for_each(|s| self.add(s, reach, subject));
+                    for s in l {
+                        // In a `:has()`, this can look at what is around the element that has it.
+                        let around = has.is_some() && !s.combinators.is_empty();
+                        self.add(s, if around { Reach::Anywhere } else { reach }, subject, has);
+                    }
                 }
                 Pseudo::Has(l) => {
-                    self.note(Key::Tree, Reach::Anywhere, subject);
-                    l.iter().for_each(|s| self.add(s, Reach::Anywhere, subject));
+                    let holder = Holder { is: Subject::all_of(c), beside: l.iter().any(looks_beside) };
+                    let has = has.unwrap_or(&holder);
+                    self.note(Key::Tree, reach, subject, Some(has));
+                    l.iter().for_each(|s| self.add(s, reach, subject, Some(has)));
                 }
                 // These never change for an element that stays where it is.
                 Pseudo::Root | Pseudo::Host(None) | Pseudo::Anchor | Pseudo::Scope | Pseudo::Never => {}
@@ -257,23 +315,59 @@ impl Marker<'_> {
     /// Marks the elements that `keys`, which changed about each of `elements`, can affect.
     fn affected(&mut self, elements: &[NodeId], keys: &[Key]) {
         let mut wanted: [HashSet<&Subject>; 4] = Default::default();
+        let mut holders: HashMap<&Holder, [HashSet<&Subject>; 4]> = HashMap::new();
         let features = self.features;
-        for (reach, subject) in features.iter().flat_map(|f| keys.iter().filter_map(|k| f.0.get(k)).flatten()) {
-            wanted[*reach as usize].insert(subject);
+        for a in features.iter().flat_map(|f| keys.iter().filter_map(|k| f.0.get(k)).flatten()) {
+            let wanted = match &a.has {
+                Some(h) => holders.entry(h).or_default(),
+                None => &mut wanted,
+            };
+            wanted[a.reach as usize].insert(&a.subject);
         }
+        self.mark_wanted(elements, &wanted);
+        if holders.is_empty() {
+            return;
+        }
+        let doc = self.doc;
+        let up = |n: NodeId| doc.node(n).parent.or_else(|| doc.shadow_host(n));
+        // What is around the elements, from the outside in.
+        let (mut seen, mut around) = (HashSet::new(), Vec::new());
+        for &e in elements {
+            let start = around.len();
+            around.extend(std::iter::successors(Some(e), |n| up(*n)).take_while(|n| seen.insert(*n)));
+            around[start..].reverse();
+        }
+        if holders.keys().any(|h| h.beside) {
+            let beside: Vec<NodeId> = around.iter().flat_map(|&n| doc.children(n)).filter(|n| !seen.contains(n)).collect();
+            around.extend(beside);
+        }
+        self.work += around.len();
+        // The subjects looked for in each of them, and so in what is inside.
+        let mut looked: HashMap<NodeId, HashSet<&Subject>> = HashMap::new();
+        for n in around {
+            let mut wanted: [HashSet<&Subject>; 4] = Default::default();
+            if let Some(e) = doc.element(n) {
+                let holds = |h: &Holder| (h.beside || seen.contains(&n)) && h.is.iter().all(|s| s.is(e));
+                for (_, all) in holders.iter().filter(|(h, _)| holds(h)) {
+                    wanted.iter_mut().zip(all).for_each(|(to, from)| to.extend(from));
+                }
+            }
+            let mut inside = up(n).and_then(|p| looked.get(&p)).cloned().unwrap_or_default();
+            wanted[Reach::Inside as usize].retain(|s| !inside.contains(s));
+            inside.extend(&wanted[Reach::Inside as usize]);
+            looked.insert(n, inside);
+            self.mark_wanted(&[n], &wanted);
+        }
+    }
+
+    /// Marks the subjects `wanted` (by [`Reach`]) from `elements`.
+    fn mark_wanted(&mut self, elements: &[NodeId], wanted: &[HashSet<&Subject>; 4]) {
         if wanted.iter().all(HashSet::is_empty) {
             return;
         }
         let doc = self.doc;
-        let is = |n: NodeId, who: &HashSet<&Subject>| {
-            doc.element(n).is_some_and(|e| {
-                who.contains(&Subject::Any)
-                    || who.contains(&Subject::Tag(e.name.clone()))
-                    || e.id.as_ref().is_some_and(|id| who.contains(&Subject::Id(id.clone())))
-                    || e.classes.iter().any(|c| who.contains(&Subject::Class(c.clone())))
-            })
-        };
-        let [itself, inside, siblings, anywhere] = &wanted;
+        let is = |n: NodeId, who: &HashSet<&Subject>| is_one_of(doc, n, who);
+        let [itself, inside, siblings, anywhere] = wanted;
         let mut found = Vec::new();
         let mut work = elements.len();
         let mut look = |top: NodeId, who: &HashSet<&Subject>| {
@@ -299,6 +393,16 @@ impl Marker<'_> {
         self.work += work;
         found.into_iter().for_each(|n| self.mark(n, SELF));
     }
+}
+
+fn is_one_of(doc: &Document, n: NodeId, who: &HashSet<&Subject>) -> bool {
+    doc.element(n).is_some_and(|e| {
+        who.contains(&Subject::Any)
+            || who.contains(&Subject::Tag(e.name.clone()))
+            || e.id.as_ref().is_some_and(|id| who.contains(&Subject::Id(id.clone())))
+            || e.classes.iter().any(|c| who.contains(&Subject::Class(c.clone())))
+            || e.attrs.iter().any(|a| who.contains(&Subject::Attr(a.name.clone())))
+    })
 }
 
 /// Attributes of a table that style its cells (see [`presentational_hints`]).
@@ -482,7 +586,8 @@ impl Restyler {
         styles.state = ctx.state;
         let features = self.features(index);
         let mut m = Marker { doc, features: &features, marks: vec![0; doc.len()], marked: 0, work: 0, slots_on_path: HashSet::new() };
-        let limit = doc.len() * 4 + 1000;
+        // (Looking at a node takes far less than styling it.)
+        let limit = doc.len() * 6 + 1000;
         mark_document_changes(&mut m, &changes, old_doc, &mut styles, limit)?;
         // State. (Modal dialogs are styled further after the cascade, so always redone.)
         for n in old.state.modals.iter().chain(&ctx.state.modals).flatten().filter(|n| n.index() < doc.len()) {
@@ -634,7 +739,7 @@ fn mark_document_changes(m: &mut Marker<'_>, changes: &Changes, old_doc: &Docume
         m.affected(&[p], if is_textarea { &keys } else { &keys[..1] });
     }
     if !changes.children.is_empty() {
-        m.affected(&[], &[Key::Tree]);
+        m.affected(&changes.children, &[Key::Tree]);
     }
     if !changes.checked.is_empty() {
         m.affected(&[], &[Key::Checked]);

@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use oxide_html::{Document, NodeId};
-use oxide_layout::{FontSpec, TextMeasurer};
+use oxide_layout::{FontSpec, Layouter, TextMeasurer};
 
 use crate::geometry::Laid;
 use crate::natives::State;
@@ -62,6 +62,7 @@ pub(crate) struct Measuring {
     /// Observers don't see it: they report finished layouts, and a script can measure
     /// halfway through its changes.
     forced: Option<Forced>,
+    layouter: Layouter,
     spent: Duration,
     since: Instant,
 }
@@ -75,6 +76,7 @@ impl Default for Measuring {
             published: VecDeque::new(),
             resized: false,
             forced: None,
+            layouter: Layouter::default(),
             spent: Duration::ZERO,
             since: Instant::now(),
         }
@@ -214,11 +216,13 @@ impl State {
         }
         let t = Instant::now();
         let styles = self.all_styles();
+        let mut layouter = std::mem::take(&mut self.measuring.layouter);
         // Pictures keep the size they had: only the browser knows them.
         let sizes = |n: NodeId| self.box_now(n).map(|b| (b.w, b.h)).filter(|s| s.0 > 0.0 && s.1 > 0.0);
         let (w, h) = self.viewport;
-        let (list, _) = oxide_layout::layout_document_with(&self.doc, &styles, &self.form, w, h, &mut Approximate, &sizes);
+        let (list, _) = layouter.layout(&self.doc, &styles, &self.form, w, h, &mut Approximate, &sizes);
         let laid = Laid::new(list.geometry, (list.width, list.height), self.doc.len());
+        self.measuring.layouter = layouter;
         self.measuring.forced = Some(Forced { revision: self.revision_now(), laid });
         self.measuring.restyled.clear();
         self.measuring.grown.clear();

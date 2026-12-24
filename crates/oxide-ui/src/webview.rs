@@ -94,6 +94,19 @@ pub struct CachedLayout {
 }
 
 impl CachedLayout {
+    fn new(page: &Arc<Page>, nav: u64, width: f32, images: u64, (list, stats): (DisplayList, LayoutStats), time: Duration) -> Self {
+        tracing::info!(
+            url = %page.url,
+            width,
+            boxes = stats.boxes,
+            items = stats.paint_items,
+            height = list.height,
+            ms = time.as_secs_f32() * 1000.0,
+            "layout"
+        );
+        CachedLayout { page: page.clone(), nav, width, images, list: Arc::new(list), stats, time }
+    }
+
     fn matches(&self, page: &Arc<Page>, width: f32, images: u64) -> bool {
         Arc::ptr_eq(&self.page, page) && self.width == width && self.images == images
     }
@@ -131,7 +144,7 @@ impl LayoutWorker {
             .name("oxide-layout".into())
             .stack_size(oxide_css::style::STACK_SIZE)
             .spawn(move || {
-                let mut text = TextSystem::new();
+                let mut layouter = PageLayouter::default();
                 while let Ok(first) = job_rx.recv() {
                     // Only the newest job per tab matters.
                     let mut latest: Vec<LayoutJob> = Vec::new();
@@ -140,11 +153,15 @@ impl LayoutWorker {
                         latest.push(job);
                     }
                     for job in latest {
-                        let lay_out = || run_layout(&mut text, &job.page, job.nav, job.width, job.height, job.images);
+                        let lay_out = || {
+                            let t = Instant::now();
+                            let out = layouter.lay_out(job.tab, &job.page, job.width, job.height);
+                            CachedLayout::new(&job.page, job.nav, job.width, job.images, out, t.elapsed())
+                        };
                         let cached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(lay_out)).ok();
                         if cached.is_none() {
                             // Nothing says what state the panic left it in.
-                            text = TextSystem::new();
+                            layouter = PageLayouter::default();
                         }
                         if done_tx.send((job, cached)).is_err() {
                             return;
@@ -193,32 +210,59 @@ impl LayoutWorker {
     }
 }
 
+/// How many pages a [`PageLayouter`] remembers.
+const PAGES_KNOWN: usize = 6;
+
+/// Lays pages out as they change, reusing what is still true.
+#[derive(Default)]
+pub struct PageLayouter {
+    text: TextSystem,
+    /// The pages laid out last, the newest at the end, and the fonts they were measured with.
+    known: Vec<(TabId, oxide_layout::Layouter)>,
+    fonts: usize,
+}
+
+impl PageLayouter {
+    /// Lays the page of `tab` out in a viewport.
+    pub fn lay_out(&mut self, tab: TabId, page: &Page, width: f32, height: f32) -> (DisplayList, LayoutStats) {
+        register_fonts(&mut self.text, page);
+        if self.fonts != self.text.fonts_version() {
+            self.fonts = self.text.fonts_version();
+            self.known.clear();
+        }
+        let mut layouter = match self.known.iter().position(|k| k.0 == tab) {
+            Some(i) => self.known.remove(i).1,
+            None => Default::default(),
+        };
+        let out = lay_out_with(&mut layouter, &mut self.text, page, width, height);
+        if self.known.len() == PAGES_KNOWN {
+            self.known.remove(0);
+        }
+        self.known.push((tab, layouter));
+        out
+    }
+}
+
 /// Lays a page out in a viewport.
-pub fn lay_out(text: &mut TextSystem, page: &Page, width: f32, height: f32) -> (DisplayList, oxide_layout::LayoutStats) {
+pub fn lay_out(text: &mut TextSystem, page: &Page, width: f32, height: f32) -> (DisplayList, LayoutStats) {
     register_fonts(text, page);
+    lay_out_with(&mut Default::default(), text, page, width, height)
+}
+
+fn lay_out_with(
+    layouter: &mut oxide_layout::Layouter,
+    text: &mut TextSystem,
+    page: &Page,
+    width: f32,
+    height: f32,
+) -> (DisplayList, LayoutStats) {
     let mut m = PageMeasurer::new(text);
     let sizes = |n: NodeId| match page.document.element(n).is_some_and(|e| &*e.name == "video") {
         // Not `node_image`: that advances the video to the current picture.
         true => page.players.size_of(n),
         false => node_image(page, n).map(|i| (i.width, i.height)),
     };
-    oxide_layout::layout_document_with(&page.document, &page.styles, &page.form, width, height, &mut m, &sizes)
-}
-
-fn run_layout(text: &mut TextSystem, page: &Arc<Page>, nav: u64, width: f32, height: f32, images: u64) -> CachedLayout {
-    let t = Instant::now();
-    let (list, stats) = lay_out(text, page, width, height);
-    let time = t.elapsed();
-    tracing::info!(
-        url = %page.url,
-        width,
-        boxes = stats.boxes,
-        items = stats.paint_items,
-        height = list.height,
-        ms = time.as_secs_f32() * 1000.0,
-        "layout"
-    );
-    CachedLayout { page: page.clone(), nav, width, images, list: Arc::new(list), stats, time }
+    layouter.layout(&page.document, &page.styles, &page.form, width, height, &mut m, &sizes)
 }
 
 /// Adds `page`'s web fonts to `text` (once each).
@@ -254,7 +298,9 @@ pub fn layout_for(
     let images = resources_version(page);
     let Some(worker) = worker else {
         if !cache.get(&tab).is_some_and(|c| c.matches(page, width, images)) {
-            cache.insert(tab, run_layout(text, page, nav, width, height, images));
+            let t = Instant::now();
+            let out = lay_out(text, page, width, height);
+            cache.insert(tab, CachedLayout::new(page, nav, width, images, out, t.elapsed()));
         }
         return cache.get(&tab).map(|c| c.list.clone());
     };

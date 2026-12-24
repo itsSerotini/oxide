@@ -2587,6 +2587,7 @@ dependencies = [
  "oxide-layout",
  "oxide-net",
  "oxide-ui",
+ "postcard",
  "url",
  "windows-sys 0.61.2",
 ]

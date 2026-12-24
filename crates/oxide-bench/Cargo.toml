@@ -23,6 +23,7 @@ oxide-core.workspace = true
 oxide-gfx.workspace = true
 oxide-net.workspace = true
 oxide-ui.workspace = true
+postcard.workspace = true
 url.workspace = true
 criterion.workspace = true
 mimalloc.workspace = true

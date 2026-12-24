@@ -149,6 +149,22 @@ fn bench_pipeline(c: &mut Criterion) {
             });
         }
         group.finish();
+        // Again after a word changed in the middle.
+        let mut group = c.benchmark_group("relayout");
+        for f in &fixtures {
+            let texts: Vec<_> = f.doc.descendants(oxide_html::Document::ROOT).filter(|n| f.doc.node(*n).text().is_some()).collect();
+            let mut doc = f.doc.clone();
+            let form = oxide_html::FormState::default();
+            let (mut known, mut n) = (oxide_layout::Layouter::default(), 0);
+            group.bench_function(BenchmarkId::from_parameter(f.label), |b| {
+                b.iter(|| {
+                    n += 1;
+                    doc.set_data(texts[texts.len() / 2], &format!("word {n}"));
+                    known.layout(&doc, &f.styles, &form, 1280.0, 800.0, &mut FixedMeasurer, &|_| None)
+                });
+            });
+        }
+        group.finish();
     }
 }
 

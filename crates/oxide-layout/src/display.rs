@@ -3,7 +3,7 @@
 //! clips, opacity, and link hit-regions.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use oxide_css::style::BgSize;
 use oxide_css::values::{LengthPercentage as LP, Rgba};
@@ -234,14 +234,22 @@ impl TextField {
     }
 }
 
+/// What a fragment holds. Shared between the copies of a fragment.
+#[derive(Debug, Clone, Default)]
+pub struct Inside {
+    pub items: Vec<Item>,
+    pub children: Vec<Fragment>,
+    /// How far it all reaches ([`Fragment::reach`]), once that was needed.
+    reach: OnceLock<(f32, f32)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Fragment {
     /// Border box, relative to the parent fragment's border box.
     pub rect: Rect,
     /// `position: relative` offset, applied when painting.
     pub rel: (f32, f32),
-    pub items: Vec<Item>,
-    pub children: Vec<Fragment>,
+    pub(crate) inside: Arc<Inside>,
     pub background: Option<Background>,
     pub border: Option<BorderPaint>,
     /// `outline`, drawn outside the border box (offset by `.1`) after the content.
@@ -259,10 +267,13 @@ pub struct Fragment {
     /// Border and padding widths: top, right, bottom, left.
     pub border_widths: [f32; 4],
     pub padding: [f32; 4],
-    /// The size of what the padding box could scroll to ([`measure`]).
+    /// How far a text control's text reaches.
     pub(crate) content: (f32, f32),
     /// The box's place in tree order: which of two with the same `z-index` is on top.
+    /// The `shift`s of the fragments around it and its own come on top.
     pub order: u32,
+    /// How many boxes came before it since it was laid out (it may wrap around).
+    pub(crate) shift: u32,
     /// `position: fixed`: stays in place when the page scrolls.
     pub fixed: bool,
     /// `position: sticky`: how far from each edge of what scrolls it stays (top, right,
@@ -298,8 +309,8 @@ pub struct Fragment {
 /// `align` (0: start, 1: end) on each axis. Empty in block layout: just a point.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StaticPosition {
-    /// Address of the box, which identifies it.
-    pub of: usize,
+    /// The box's number in tree order.
+    pub of: u32,
     pub rect: Rect,
     pub align: (f32, f32),
 }
@@ -309,16 +320,81 @@ impl Fragment {
         Self { opacity: 1.0, visible: true, ..Default::default() }
     }
 
+    pub fn items(&self) -> &[Item] {
+        &self.inside.items
+    }
+
+    pub fn children(&self) -> &[Fragment] {
+        &self.inside.children
+    }
+
+    /// What is in the fragment, to change it.
+    pub fn inside(&mut self) -> &mut Inside {
+        let inside = Arc::make_mut(&mut self.inside);
+        inside.reach.take();
+        inside
+    }
+
+    /// How far the contents reach, right and down from the border box's corner.
+    fn reach(&self) -> (f32, f32) {
+        *self.inside.reach.get_or_init(|| {
+            let mut reach = (0.0f32, 0.0f32);
+            let mut add = |r: Rect| reach = (reach.0.max(r.right()), reach.1.max(r.bottom()));
+            for it in self.items() {
+                match it {
+                    Item::Text { x, y, width, font, .. } => add(Rect::new(*x, *y, *width, font.line_height)),
+                    Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Placeholder { rect } | Item::Image { rect, .. } => {
+                        add(*rect)
+                    }
+                    // A text field scrolls by itself.
+                    Item::Field(_) => {}
+                }
+            }
+            let [_, pr, pb, _] = self.padding;
+            // A text control has said how far its text reaches.
+            add(Rect::new(0.0, 0.0, self.content.0 + pr, self.content.1 + pb));
+            for c in self.children().iter().filter(|c| !c.fixed) {
+                let mut r = c.extent();
+                if let Some((t, (ox, oy))) = c.transform {
+                    let (px, py) = (ox.resolve(c.rect.w), oy.resolve(c.rect.h));
+                    let (tx, ty) = (t.tx.resolve(c.rect.w), t.ty.resolve(c.rect.h));
+                    r = Xf { sx: t.sx, sy: t.sy, tx: px * (1.0 - t.sx) + tx, ty: py * (1.0 - t.sy) + ty }.rect(r);
+                }
+                let mut r = r.translate(c.rect.x + c.rel.0, c.rect.y + c.rel.1);
+                // A scroll container's padding comes after its content.
+                if self.scrolls.is_some() && !c.absolute {
+                    r.w += pr;
+                    r.h += pb;
+                }
+                add(r);
+            }
+            reach
+        })
+    }
+
+    /// The size of what the padding box could scroll to.
+    fn scroll_size(&self) -> (f32, f32) {
+        let ([bt, br, bb, bl], reach) = (self.border_widths, self.reach());
+        ((self.rect.w - br).max(reach.0) - bl, (self.rect.h - bb).max(reach.1) - bt)
+    }
+
+    /// The area it adds to what its parent could scroll to, relative to its border box.
+    fn extent(&self) -> Rect {
+        let reach = if self.clip.is_some() { (0.0, 0.0) } else { self.reach() };
+        Rect::new(0.0, 0.0, self.rect.w.max(reach.0), self.rect.h.max(reach.1))
+    }
+
     /// Moves everything inside the fragment down (table-cell vertical alignment,
     /// buttons).
     pub fn shift_content(&mut self, dy: f32) {
         if dy == 0.0 {
             return;
         }
-        for it in &mut self.items {
+        let inside = self.inside();
+        for it in &mut inside.items {
             it.translate(0.0, dy);
         }
-        for c in &mut self.children {
+        for c in &mut inside.children {
             c.rect.y += dy;
         }
         for s in &mut self.statics {
@@ -421,6 +497,39 @@ pub struct DisplayList {
 }
 
 impl DisplayList {
+    /// The first thing that is not the same in `other`, apart from rounding.
+    pub fn difference(&self, other: &DisplayList) -> Option<String> {
+        /// Compares two descriptions, numbers by their value.
+        fn same(a: &str, b: &str) -> bool {
+            let number = |c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | 'e');
+            let part = |s: &str| s.split(|c| !number(c)).map(str::to_owned).collect::<Vec<_>>();
+            let words = |s: &str| s.replace(number, "");
+            let close = |(a, b): (&String, &String)| {
+                a == b || a.parse().ok().zip(b.parse().ok()).is_some_and(|(a, b): (f32, f32)| (a - b).abs() < 0.05)
+            };
+            a == b || words(a) == words(b) && part(a).iter().zip(&part(b)).all(close)
+        }
+        fn list<T: std::fmt::Debug>(what: &str, a: &[T], b: &[T]) -> Option<String> {
+            let text = |v: &[T], i: usize| v.get(i).map_or_else(|| "nothing".to_owned(), |x| format!("{x:?}"));
+            (0..a.len().max(b.len()))
+                .map(|i| (i, text(a, i), text(b, i)))
+                .find(|(_, a, b)| !same(a, b))
+                .map(|(i, a, b)| format!("{what} {i} is {a}, not {b}"))
+        }
+        let (g, h) = (&self.geometry, &other.geometry);
+        list("size", &[self.width, self.height], &[other.width, other.height])
+            .or_else(|| list("background", &[self.background], &[other.background]))
+            .or_else(|| list("item", &self.items, &other.items))
+            .or_else(|| list("link", &self.links, &other.links))
+            .or_else(|| list("field", &self.fields, &other.fields))
+            .or_else(|| list("hit region", &g.hits, &h.hits))
+            .or_else(|| list("box", &g.boxes, &h.boxes))
+            .or_else(|| list("inline box", &g.inlines, &h.inlines))
+            .or_else(|| list("space", &g.spaces, &h.spaces))
+            .or_else(|| list("metrics", &g.metrics, &h.metrics))
+            .or_else(|| list("lock", &[g.locked], &[h.locked]))
+    }
+
     /// The link under page point (x, y), topmost first.
     pub fn link_at_scrolled(&self, x: f32, y: f32, s: &Scrolled<'_>) -> Option<NodeId> {
         topmost(&self.links, &self.geometry.place(s), x, y).next()
@@ -490,6 +599,8 @@ struct Place {
     reach: Rect,
     opacity: f32,
     space: Option<usize>,
+    /// What to add to a fragment's `order`.
+    shift: u32,
 }
 
 /// A positioned box painted later with its stacking context: where, and the transforms
@@ -559,6 +670,7 @@ impl Flattener {
             return;
         }
         self.work += 1 + chain.len();
+        let (content_size, shift) = (f.scroll_size(), at.shift.wrapping_add(f.shift));
         let x = at.parent.x + f.rect.x + f.rel.0;
         let y = at.parent.y + f.rect.y + f.rel.1;
         let opacity = at.opacity * f.opacity;
@@ -624,12 +736,13 @@ impl Flattener {
             } else {
                 self.geo.boxes.push(Self::region(r, n, space, RegionKind::Box));
             }
-            if f.border_widths != [0.0; 4] || f.positioned || f.content.0 > r.w || f.content.1 > r.h || f.contains_absolute || f.fixed {
+            if f.border_widths != [0.0; 4] || f.positioned || content_size.0 > r.w || content_size.1 > r.h || f.contains_absolute || f.fixed
+            {
                 self.geo.metrics.push((
                     n,
                     Metrics {
                         border: f.border_widths,
-                        content: f.content,
+                        content: content_size,
                         positioned: f.positioned || f.contains_absolute,
                         fixed: f.fixed,
                     },
@@ -638,7 +751,7 @@ impl Flattener {
         }
         if let Some(c) = f.clip {
             let kind = f.scrolls.map_or(SpaceKind::Clip, |user| SpaceKind::Scroll { user });
-            let max = ((f.content.0 - c.w).max(0.0), (f.content.1 - c.h).max(0.0));
+            let max = ((content_size.0 - c.w).max(0.0), (content_size.1 - c.h).max(0.0));
             space = Some(self.open(
                 Space { node: f.node, kind, clip: c.translate(x, y), max, scale: (1.0, 1.0), parent: space },
                 if f.visible { opacity } else { 0.0 },
@@ -648,16 +761,16 @@ impl Flattener {
             *c = self.mark();
         }
         if f.visible {
-            for it in &f.items {
+            for it in f.items() {
                 self.item(it, x, y, opacity, space);
             }
         }
         let mut reach = r;
         if f.scrolls.is_some() {
-            reach = r.union(&Rect::new(r.x, r.y, f.content.0, f.content.1).translate(f.border_widths[3], f.border_widths[0]));
+            reach = r.union(&Rect::new(r.x, r.y, content_size.0, content_size.1).translate(f.border_widths[3], f.border_widths[0]));
         }
-        let inside = Place { parent: r, reach, opacity, space };
-        for c in &f.children {
+        let inside = Place { parent: r, reach, opacity, space, shift };
+        for c in f.children() {
             if c.positioned {
                 // A fixed box is only in the viewport.
                 let space = if c.fixed { None } else { space };
@@ -767,7 +880,8 @@ impl Flattener {
         let mut count = 0usize;
         let mut add = |queue: &mut BTreeMap<_, _>, d: Deferred<'f>| {
             count += 1;
-            queue.insert((d.0.z, d.0.order, count), d);
+            let order = d.0.order.wrapping_add(d.0.shift).wrapping_add(d.1.shift);
+            queue.insert((d.0.z, order, count), d);
         };
         for d in list {
             add(&mut queue, d);
@@ -836,55 +950,13 @@ impl Flattener {
     }
 }
 
-/// Works out what every box could scroll to (`Fragment::content`). Returns the area `f`
-/// adds to its parent's, relative to `f`'s border box.
-fn measure(f: &mut Fragment) -> Rect {
-    let own = Rect::new(0.0, 0.0, f.rect.w, f.rect.h);
-    let [bt, br, bb, bl] = f.border_widths;
-    let mut reach = (f.rect.w - br, f.rect.h - bb);
-    let mut add = |r: Rect| reach = (reach.0.max(r.right()), reach.1.max(r.bottom()));
-    for it in &f.items {
-        match it {
-            Item::Text { x, y, width, font, .. } => add(Rect::new(*x, *y, *width, font.line_height)),
-            Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Placeholder { rect } | Item::Image { rect, .. } => add(*rect),
-            // A text field scrolls by itself.
-            Item::Field(_) => {}
-        }
-    }
-    let scrolls = f.scrolls.is_some();
-    let [_, pr, pb, _] = f.padding;
-    // A text control has said how far its text reaches.
-    add(Rect::new(0.0, 0.0, f.content.0 + pr, f.content.1 + pb));
-    for c in &mut f.children {
-        let mut r = measure(c);
-        if c.fixed {
-            continue;
-        }
-        if let Some((t, (ox, oy))) = c.transform {
-            let (px, py) = (ox.resolve(c.rect.w), oy.resolve(c.rect.h));
-            let xf =
-                Xf { sx: t.sx, sy: t.sy, tx: px * (1.0 - t.sx) + t.tx.resolve(c.rect.w), ty: py * (1.0 - t.sy) + t.ty.resolve(c.rect.h) };
-            r = xf.rect(r);
-        }
-        let mut r = r.translate(c.rect.x + c.rel.0, c.rect.y + c.rel.1);
-        // A scroll container's padding comes after its content.
-        if scrolls && !c.absolute {
-            r.w += pr;
-            r.h += pb;
-        }
-        add(r);
-    }
-    f.content = (reach.0 - bl, reach.1 - bt);
-    if f.clip.is_some() { own } else { Rect::new(0.0, 0.0, own.w.max(reach.0), own.h.max(reach.1)) }
-}
-
-pub fn flatten(root: &mut Fragment, width: f32, height: f32, background: Option<Rgba>) -> DisplayList {
+pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba>) -> DisplayList {
     // The page scrolls to whatever overflows (e.g. `html { height: 100% }`).
-    let height = height.max(measure(root).bottom() + root.rect.y);
+    let height = height.max(root.extent().bottom() + root.rect.y);
     let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() }, geo: Geometry::default(), work: 0 };
     let mut deferred = Vec::new();
     let mut content = Mark::default();
-    let all = Place { parent: Rect::default(), reach: Rect::default(), opacity: 1.0, space: None };
+    let all = Place { parent: Rect::default(), reach: Rect::default(), opacity: 1.0, space: None, shift: 0 };
     fl.paint(root, all, &[], &mut deferred, Some(&mut content));
     fl.paint_positioned(deferred, content);
     fl.out.geometry = Arc::new(fl.geo);
