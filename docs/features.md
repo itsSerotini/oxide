@@ -113,10 +113,12 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 
 Not everything, but what is most often noticed.
 
-- **CSS:** no rotated or skewed transforms, inset shadows or multiple background layers; Grid has no named lines or `dense` packing; `lab()`/`oklch()`/`color-mix()` are not supported.
+- **CSS:** no rotated or skewed transforms, inset shadows or multiple background layers; Grid has no named lines or `dense` packing; `lab()`/`oklch()`/`color-mix()` are not supported; `@supports` and `@container` rules always apply.
 - **Layout:** scroll containers scroll vertically only.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements, popover API or WebGL; `window.open` returns nothing; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
-- **Browser:** no finding of text in a page, printing, private windows, extensions, password manager or sync.
+- **Pictures:** GIF, WebP and APNG don't move; no AVIF; no `<picture>`, and only the first address of a `srcset` is used; no `object-fit` or `aspect-ratio`.
+- **Forms:** no choosing of files, sliders or colour fields; dates are typed, not picked.
+- **Browser:** tabs can't be pinned, grouped or moved, nor workspaces added; no finding of text in a page, printing, private windows, extensions, password manager or sync.
 - **Input:** no double-click word selection in pages; no `<select multiple>` list box; textarea Up/Down follow the text's own lines, not the wrapped ones.
 - **Network:** no HTTP/3; a saved page is its HTML alone, without its images and styles; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** only Windows 11 is tested; see [development.md](development.md#prerequisites).

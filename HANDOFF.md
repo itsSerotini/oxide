@@ -92,7 +92,7 @@ oxide/
 | `oxide-layout` | box tree, layout algorithms, display list | — | html, css |
 | `oxide-js` | V8 behind an engine interface (`engine.rs`), event loop primitives, DOM bindings (`natives.rs` + `prelude.js`), ES modules, workers, input, canvas 2D | v8 158.1.0 (V8 15.8, prebuilt), tiny-skia 0.12, fontdb 0.23, ttf-parser 0.25 | html, css |
 
-Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is commented with the NEXT_STEPS milestone that will use it; they cost nothing until used):
+Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is commented with the milestone that will use it; they cost nothing until used):
 - `quinn 0.11`, `h3 0.0.9` and `h3-quinn` (HTTP/3)
 - `adblock 0.13` (content blocker)
 - `bumpalo`, `indexmap`, `lru`, `unicode-segmentation`
@@ -789,7 +789,7 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
 
 ## 6c. Phase 6: layout fidelity and responsiveness
 
-Done on top of Phase 5, in NEXT_STEPS Milestone 2 order. Each item has unit tests, and the end-to-end ones are in `crates/oxide-core/tests/script_host.rs` and `crates/oxide-layout/src/layout.rs`.
+Done on top of Phase 5, in `docs/history.md` Milestone 2 order. Each item has unit tests, and the end-to-end ones are in `crates/oxide-core/tests/script_host.rs` and `crates/oxide-layout/src/layout.rs`.
 
 - **Renderer input checks (first, before Phase 6).** `Document::validate` checks ids, parent/child/sibling agreement and cycles. The broker runs it on every document a renderer sends, and also checks that the hover, active, focus and form ids exist (`script.rs::check_update`). A renderer that fails is stopped and the tab shows the crash page. Renderers also ignore node ids their own document doesn't have.
 - **6.1 Media queries and viewport units follow the viewport.**
@@ -827,7 +827,7 @@ Done on top of Phase 5, in NEXT_STEPS Milestone 2 order. Each item has unit test
 
 ## 6d. Phase 7: platform and input
 
-Done on branch `phase7` in NEXT_STEPS Milestone 3 order, one commit per item (the input sub-items each have their own, except caret placement and selection, which share code). Unit tests sit next to the code; end-to-end ones are in `crates/oxide-core/tests/script_host.rs` (thread mode) and `crates/oxide/tests/renderer_process.rs` (real processes).
+Done on branch `phase7` in `docs/history.md` Milestone 3 order, one commit per item (the input sub-items each have their own, except caret placement and selection, which share code). Unit tests sit next to the code; end-to-end ones are in `crates/oxide-core/tests/script_host.rs` (thread mode) and `crates/oxide/tests/renderer_process.rs` (real processes).
 
 - **7.1 ES modules** (`oxide-js/src/modules.rs`).
   - The engine's module hook must answer at once, and the renderer never blocks on the network. So a `<script type=module>` graph loads **in rounds**: the hook finds a module missing, requests it (`HostRequest::LoadModule` → `FromPage::LoadModule` → `HostMsg::ModuleLoaded`) and fails the load; each answer retries every waiting root. Siblings are fetched in parallel; each round discovers one level.
@@ -862,7 +862,7 @@ Done on branch `phase7` in NEXT_STEPS Milestone 3 order, one commit per item (th
   - **WebSockets** (`oxide-net/src/websocket.rs`): the browser connects over our own TCP/rustls streams (tungstenite only for framing), with the page's cookies, Origin and the HTTPS policy. The broker runs each socket as a task (`Connection::pump`) and relays by the page's socket id. Limits: 255 sockets per page, 64 MiB per message.
   - **Canvas 2D** (`oxide-js/src/canvas.rs`): bitmaps live in the renderer (tiny-skia), so `getImageData` is synchronous. The prelude's `CanvasRenderingContext2D` keeps state and device-space paths; text comes from system font outlines (fontdb + ttf-parser, loaded on first use inside the sandbox). Changed bitmaps go to the browser (`FromPage::Canvas`, validated: a canvas of the page, ≤ 4096², exact byte count) and are stored with `ImageStore::insert_quiet` under `image::canvas_key(node)`, so the page repaints without relayout.
 
-**Phase 7 limits** (also in NEXT_STEPS "Follow-ups found in Phase 7"):
+**Phase 7 limits** (also in `docs/history.md` "Follow-ups found in Phase 7"):
 - `import()` of an unloaded module blocks the page while it loads.
 - `target=_top`/`_blank` links in frames load in the frame. (Iframes in paint order and srcdoc origins: fixed in Phase 14.)
 - No `adoptedStyleSheets`, `:defined`, `slotchange`, customized built-ins, or shadow trees in DevTools.
@@ -874,7 +874,7 @@ Done on branch `phase7` in NEXT_STEPS Milestone 3 order, one commit per item (th
 
 ## 6e. Phase 8: real sites (Google and YouTube)
 
-Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the order the sites hit them. NEXT_STEPS "Phase 8" has the gap analysis with how each was found, what still blocks, and the order to tackle it. Reduction tests for Web APIs are in `crates/oxide-js/src/compat_tests.rs`; the others sit next to their code.
+Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the order the sites hit them. `docs/history.md` "Phase 8" has the gap analysis with how each was found, what still blocks, and the order to tackle it. Reduction tests for Web APIs are in `crates/oxide-js/src/compat_tests.rs`; the others sit next to their code.
 
 **Where the sites stand.** Screenshots of each are in the session notes folder.
 - **Google homepage:** renders fully. Google serves Oxide its basic-HTML variant.
@@ -920,7 +920,7 @@ Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the 
 - `--height`, and `--resize WxH` sends a new viewport after load, as the window does.
 - `--settle <ms>` and `--timeout <s>` set how long it waits.
 
-**Phase 8 limits** (NEXT_STEPS has the full list and the order):
+**Phase 8 limits** (`docs/history.md` has the full list and the order):
 - YouTube search results: the channel name and view-count lines don't paint.
 - Mini-guide entries don't paint.
 - No Web Workers.
@@ -931,7 +931,7 @@ Done on branch `phase8` (off `main` at 5ce1207), one commit per blocker, in the 
 
 ## 6f. Phase 9: video playback
 
-Built on branch `claude/phase9-464684` (cut from `phase8`). NEXT_STEPS "Phase 9" has the gap analysis and how each gap was found.
+Built on branch `claude/phase9-464684` (cut from `phase8`). `docs/history.md` "Phase 9" has the gap analysis and how each gap was found.
 
 ### Architecture decision
 
@@ -994,7 +994,7 @@ Built on branch `claude/phase9-464684` (cut from `phase8`). NEXT_STEPS "Phase 9"
 
 ## 6g. Phase 10: speed, Web Workers, paint and CSS gaps
 
-Built on branch `claude/phase10-7bb558` (cut from `claude/phase9-464684`), one commit per change; speed commits record bench and profile numbers. NEXT_STEPS "Phase 10" has the gap table.
+Built on branch `claude/phase10-7bb558` (cut from `claude/phase9-464684`), one commit per change; speed commits record bench and profile numbers. `docs/history.md` "Phase 10" has the gap table.
 
 **Benchmarks (`crates/oxide-bench`).** Criterion benches on generated fixtures (no saved pages, offline, deterministic): `pipeline` (HTML parse, CSS parse, `compute_styles`, hover and subtree restyle, layout with `FixedMeasurer`; a 50-card page with 200 rules and a 1,000-card page with 3,000 rules) and `js` (Boa parse, compile, run and eval of a 2,000-function bundle in one IIFE; call, `apply`, method/property, for-of and closure loops). Both use the browser's allocator. CI runs `cargo bench -p oxide-bench -- --test` (each bench once). Compare with `cargo bench -p oxide-bench -- --save-baseline x` / `--baseline x`.
 
@@ -1029,7 +1029,7 @@ Built on branch `claude/phase10-7bb558` (cut from `claude/phase9-464684`), one c
 - **Google search:** still answers 429 with its `/sorry` reCAPTCHA page (Oxide doesn't disguise itself). The reCAPTCHA anchor frame now creates its worker at load (`webworker.js` → `importScripts` of the gstatic bundle) with no errors. Solving the challenge is the user's job in the app; it wasn't attempted.
 - **YouTube attestation:** playback still stops after ~45–60 s. The bundles show the PO-token path doesn't use Workers, IndexedDB or `crypto.subtle`: it runs Google's BotGuard VM on the main thread (Oxide loads it: `/js/th/….js`, then posts `/youtubei/v1/att/log`) and would then call the WAA `Create`/`GenerateIT` endpoints over XHR, which Oxide never reaches. The likely cause is the BotGuard VM failing or never calling back in Boa; its error strings (`va`, `MDA:Timeout`, `BSO:Unknown`) didn't show up in `yt.logging.errors.log` within 70 s. Nothing here tries to get around it.
 
-**Phase 10 limits** (NEXT_STEPS has the full list):
+**Phase 10 limits** (`docs/history.md` has the full list):
 - YouTube is still slow: ~17 s of page-thread work per load, nearly all in Boa's interpreter and GC.
 - YouTube results show a duplicate byline above the channel row. YouTube's `isBylineHidden(data, radioMeta)` binding reads `noByline` without depending on it, so it sees a different property order in Oxide than in Chrome.
 - The watch page's control bar still doesn't show. With YouTube's own CSS and the same classes it lays out correctly in a reduction, but in the live page it gets no box; this needs a hover check in the app.
@@ -1120,7 +1120,7 @@ No load had a console error, a crash or a "not responding" bar. Repeat it with `
 
 ## 6i. Phase 12: real-site compatibility
 
-Survey, fix by the number of sites affected, survey again. The before/after table is in [`NEXT_STEPS.md`](NEXT_STEPS.md) (Phase 12). Every fix has a reduction test, in `crates/oxide-js/src/compat_tests.rs` for Web APIs and beside the code otherwise.
+Survey, fix by the number of sites affected, survey again. The before/after table is in [`docs/history.md`](docs/history.md) (Phase 12). Every fix has a reduction test, in `crates/oxide-js/src/compat_tests.rs` for Web APIs and beside the code otherwise.
 
 ### What broke sites, and what changed
 
@@ -1161,7 +1161,7 @@ Survey, fix by the number of sites affected, survey again. The before/after tabl
 
 ## 6j. Phase 13: YouTube's watch page, and memory
 
-The results are in [`NEXT_STEPS.md`](NEXT_STEPS.md) (Phase 13). Every fix has a reduction test beside the code or in `compat_tests.rs`.
+The results are in [`docs/history.md`](docs/history.md) (Phase 13). Every fix has a reduction test beside the code or in `compat_tests.rs`.
 
 ### Why the watch page looked wrong
 
@@ -1271,7 +1271,7 @@ The cost: +14% page thread CPU on YouTube, no visible delay. Forced layouts keep
 
 ### Checked in the release app
 
-NEXT_STEPS has the table of sites and the numbers. The window was off-screen (`OXIDE_CAPTURE`) and got its input as posted messages. For video, a throwaway build with the output volume set to 0 was used, because the app's "Mute tab" doesn't mute (14-B).
+`docs/history.md` has the table of sites and the numbers. The window was off-screen (`OXIDE_CAPTURE`) and got its input as posted messages. For video, a throwaway build with the output volume set to 0 was used, because the app's "Mute tab" doesn't mute (14-B).
 
 Typing fast into IMDb's search box dropped letters in the app, in the old build too, but not with `--dump --type`. The likely cause is the way the test posted keys while the window was busy; that isn't proven.
 
@@ -1390,7 +1390,7 @@ From the inside out: a frame's `load`, the `<iframe>` element's, then the page's
 ### Checked
 
 - Hostile pages in the release app, off screen: twelve of them, each beside an ordinary tab; the window lived and painted. The same pages with `--dump`: seven overflowed the stack of the build before, none do now.
-- 17 pages with both builds, YouTube results by turns: numbers in NEXT_STEPS. The watch page plays in both.
+- 17 pages with both builds, YouTube results by turns: numbers in `docs/history.md`. The watch page plays in both.
 - "Mute tab" (14-B) sets the volume of the tab's sound streams to zero. Tested up to the volume that is set; nobody listened.
 
 ### Lessons
@@ -1428,7 +1428,7 @@ From the inside out: a frame's `load`, the `<iframe>` element's, then the page's
 - **One file:** `oxide-pack build` puts `oxide.exe`, the setup program and the licences behind a small program. It installs for one user in `%LOCALAPPDATA%\Programs\Oxide`, without an administrator; pages' AppContainers work from there.
 - **Replacing files:** the new ones are written and checked beside the old ones, then take their names one by one in single steps, and all go back if one fails. An attempt that was cut short is no obstacle for the next. One setup program runs at a time.
 - **Removing** takes the program, the Start menu entry and the registry entry. It asks about the profile, and deletes only files it knows. A program or profile folder that is a link was moved by the user: Oxide's files behind it go, the folder there stays, and so does the link while something is left in it. Links *inside* the profile are left alone.
-- **Updates** (`oxide-core/src/updates.rs`): a note signed with Ed25519 names the version, the size and the SHA-256 of the package. The browser checks both, holds the file open so that nobody changes it, and starts it when the user presses Restart. Older versions are refused. The public key and the address are compiled in; a release sets both (`release/release.ps1`, §19-3 in NEXT_STEPS), other builds don't look for updates.
+- **Updates** (`oxide-core/src/updates.rs`): a note signed with Ed25519 names the version, the size and the SHA-256 of the package. The browser checks both, holds the file open so that nobody changes it, and starts it when the user presses Restart. Older versions are refused. The public key and the address are compiled in; a release sets both (`release/release.ps1`, §19-3 in `docs/history.md`), other builds don't look for updates.
 
 ```
 cargo build --release -p oxide -p oxide-setup
@@ -1448,7 +1448,7 @@ With a certificate, sign `oxide.exe` and `oxide-setup.exe` first, pack them, the
 - **Downloads** in the off-screen window, from a local server: an attachment, a zip, a program (asks before it opens), five files by script for one click (one was saved, the others ask), closing with a file on its way.
 - **WebM:** clips with VP8, VP9 and AV1, Vorbis and Opus, played to the end and sought; also through MSE; a 90-minute one from Wikimedia started and sought.
 - **`hostile_pages.rs`:** `floods` runs alone now, as its pages take gigabytes (a CI run on GitHub found no end to one within 90 s; that memory was the reason is likely, not proven). Six runs pass here; GitHub hasn't run it.
-- **Two reviews of the whole diff and one of the fixes** found some thirty faults, mended or listed as open. **Not tried:** see 16-B in NEXT_STEPS. Nobody listened.
+- **Two reviews of the whole diff and one of the fixes** found some thirty faults, mended or listed as open. **Not tried:** see 16-B in `docs/history.md`. Nobody listened.
 
 ### Lessons
 
@@ -1547,7 +1547,7 @@ cargo run --release -p oxide-bench --example scroll -- <url> 12 [--software]  # 
 
 ## 6o. Phase 18: settings
 
-Done on branch `claude/phase18-93ce7e`. NEXT_STEPS has the tasks (18-1 to 18-9) and what stays open (18-A to 18-H).
+Done on branch `claude/phase18-93ce7e`. `docs/history.md` has the tasks (18-1 to 18-9) and what stays open (18-A to 18-H).
 
 ### The store (`oxide-ui/src/settings/`)
 
@@ -1585,7 +1585,7 @@ One JSON file for all settings, another kind for a theme. A file is read like an
 
 - **In the running app** (off screen, with a throwaway profile): every section of the page at 1360×860, the page and the ad blocker's panel in small windows too, light and dark, tabs left, right and along the top, the address in the top bar, themes, accent, zoom, dark pages, a blocked tab, a changed shortcut, typing in the search field. A change shows in another window within about a second and is there after a restart. A page at rest under a still pointer uses no processor time. History is cleared when the last of two windows closes.
 - **By tests:** the Tab key reaches every setting, a second yes for connections that aren't secure, what an imported file gives up, clashing shortcuts, export and import, sites, damaged values, pages that ask for `oxide:` addresses.
-- **Not:** the file and folder windows of the system, and the rest of NEXT_STEPS 18-A.
+- **Not:** the file and folder windows of the system, and the rest of `docs/history.md` 18-A.
 
 ### Lessons
 
@@ -1619,7 +1619,7 @@ One JSON file for all settings, another kind for a theme. A file is read like an
 
 - 741 tests, clippy, Rust 1.91, the benches once, and the web platform tests: 24,262 pass, and nothing that passed stopped.
 - **In the running app** (off screen, throwaway profile, local server): a file cut off at 400,000 of 1,000,000 bytes, Oxide killed, started again, resumed: one request for the rest, and the same bytes. Two windows with their own tabs came back after both were killed, after both were closed one after the other, and after "Close All Windows"; one closed alone stayed closed. A link went to the window used last, and with none open came with the tabs of last time. An option in place of an address was refused. With "clear history" on, two windows closed at the same moment left none. The page menu, the panel with a stopped file, the question for a file from outside and the row in the settings were looked at.
-- **Registry:** written, read and removed under a throwaway key in the tests. For real only in Windows Sandbox, where the whole way of a new user was tried: 19-A in NEXT_STEPS has what was done and what was mended.
+- **Registry:** written, read and removed under a throwaway key in the tests. For real only in Windows Sandbox, where the whole way of a new user was tried: 19-A in `docs/history.md` has what was done and what was mended.
 - The diff was reviewed for paths, addresses, the registry and races, by its author alone.
 
 ### A new window (`oxide-ui/src/app/fit.rs`)
@@ -1707,41 +1707,9 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ## 8. Next steps & attention points
 
-Updated after Phase 19's first part. [`NEXT_STEPS.md`](NEXT_STEPS.md) has the full plan with a definition of done for each item.
-
 ### 8.1 Next steps
 
-Phases 8–18 are done as far as they go (§6e–§6o), and 19-1 is (§6p). Next in Phase 19 is 19-2, a try on a clean Windows: 16-B and 19-A list what to look at. What's next, by impact:
-- **What's left of real-site compatibility:** the open gaps of Phases 12 to 14 in NEXT_STEPS. `oxide-wpt -- <folder> -v` shows such gaps without waiting for a site to break.
-- **V8 updates:** a monthly job leaves them on a branch (README, "Updating V8"). Watch the first one that finds a newer release.
-- **YouTube playback stops at about 48 s again** (2026-12-22, evening), on the Phase 12 and Phase 13 builds alike; earlier that day builds played past 60 s (§6h). Its server answers 403: the attestation of §6f and §6g. Don't work around it.
-- **A release:** the update key, the address, a certificate and the first published package are the user's to decide (§6m). Until then nobody gets updates.
-- **What's left of smoothness:** NEXT_STEPS 17-A to 17-I.
-- **What's left of settings:** NEXT_STEPS 18-A to 18-G.
-- **Workers:** fetch/XHR, IndexedDB and WebSockets inside workers, module and shared workers, detaching transferred ArrayBuffers (V8 has `ArrayBuffer.prototype.transfer`; `messaging.js` still copies).
-- **Phase 9 follow-ups (limits listed in §6f):** incremental network body streaming for `Response.body`, shared memory and GPU NV12→RGBA for high-res video, audio time-stretching for rates ≠ 1, frame fullscreen, non-Windows decoding/audio, HDR.
-
-**Phase 7 follow-ups (limits listed in §6d):**
-- canvas `drawImage` of `<img>`/`<video>`, shadows, patterns, text shaping and font fallback
-- `target=_top`/`_blank` links in frames
-- non-blocking dynamic `import()`
-- `adoptedStyleSheets`, `:defined`, `slotchange`, shadow trees in DevTools
-- double/triple-click selection, `window.getSelection()`, `<select multiple>`
-- WebSocket back-pressure (`bufferedAmount`)
-- a manual pass with a real IME, the clipboard and mouse selection
-
-**Phase 6 follow-ups (limits listed in §6c):**
-- rotation and skew transforms (rotated quads and text)
-- inset shadows and opacity groups (both need offscreen layers)
-- scrolling the page horizontally
-- per-corner radii for gradients and images
-- per-page font scoping
-- named grid lines and `dense` packing
-
-**Small items still open:**
-- a CORS preflight cache
-- cookie creation times (so "Clear browsing data" can honour the range for cookies)
-- more frequent session saves (today: at most every 2 s)
+[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 20 on: one big thing and several small fixes per phase. The limits listed in §6c–§6p have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
 
 ### 8.2 Attention points (gotchas)
 
