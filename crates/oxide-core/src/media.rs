@@ -26,6 +26,10 @@ const MAX_QUEUED_FRAMES: usize = 90;
 const MAX_QUEUED_BYTES: usize = 1536 << 20;
 /// Largest picture accepted from a renderer.
 const MAX_SIDE: u32 = 4096;
+/// How long a player counts as playing sound after the last of it: music has rests.
+const REST: Micros = 2_000_000;
+/// Samples below this are silence (−80 dB).
+const SILENCE: f32 = 1e-4;
 /// How often the renderer hears the clock while it runs.
 const CLOCK_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -78,6 +82,8 @@ struct Sink {
     audio: Option<oxide_media::audio::AudioOut>,
     /// Opening a stream failed: don't retry for this element.
     audio_failed: bool,
+    /// The media time of the last sound received that isn't silence.
+    sound: Option<Micros>,
     /// When the renderer last heard the clock, and what it heard.
     reported: Option<(Instant, Micros, bool)>,
 }
@@ -143,6 +149,7 @@ impl MediaHub {
                         volume: 1.0,
                         audio: None,
                         audio_failed: false,
+                        sound: None,
                         reported: None,
                     },
                 );
@@ -164,6 +171,7 @@ impl MediaHub {
                 s.clock.base = time;
                 s.clock.since = now;
                 s.clock.end = None;
+                s.sound = None;
                 s.reported = None;
                 if let Some(a) = &s.audio {
                     a.flush();
@@ -284,9 +292,19 @@ impl MediaHub {
                 }
             }
         }
-        if let Some(a) = sinks.get(&player).and_then(|s| s.audio.as_ref()) {
-            a.push(chunk.pts, &chunk.samples);
+        if let Some(s) = sinks.get_mut(&player) {
+            s.note_sound(&chunk);
+            if let Some(a) = &s.audio {
+                a.push(chunk.pts, &chunk.samples);
+            }
         }
+    }
+
+    /// Whether the page plays sound now, whether or not the user muted it.
+    pub fn is_audible(&self) -> bool {
+        let now = Instant::now();
+        let heard = |s: &Sink| s.audio.as_ref().is_some_and(|a| !a.failed()) && s.sounds(now);
+        self.sinks.lock().values().any(heard)
     }
 
     /// The picture element `node` shows now, converting the newest due frame if it changed.
@@ -378,6 +396,25 @@ impl Sink {
         self.clock.now(at)
     }
 
+    /// Remembers when `chunk` was last more than silence.
+    fn note_sound(&mut self, chunk: &AudioChunk) {
+        if let Some(i) = chunk.samples.iter().rposition(|v| v.abs() > SILENCE) {
+            let frames = i as i64 / i64::from(chunk.channels.max(1));
+            let at = chunk.pts.saturating_add(frames * 1_000_000 / i64::from(chunk.rate.max(1)));
+            self.sound = self.sound.max(Some(at));
+        }
+    }
+
+    /// Whether what plays at `at` is to be heard, going by the page's own volume.
+    fn sounds(&self, at: Instant) -> bool {
+        let t = self.time(at);
+        self.clock.running()
+            && self.clock.rate == 1.0
+            && self.volume > 0.0
+            && self.clock.end.is_none_or(|e| t < e)
+            && self.sound.is_some_and(|s| t < s.saturating_add(REST))
+    }
+
     /// Rebases the wall clock on the current time (before its rate or state changes).
     fn sync(&mut self, at: Instant) {
         self.clock.base = self.time(at);
@@ -446,6 +483,48 @@ mod tests {
         assert_eq!(hub.loudness(0.7), 0.0);
         hub.set_muted(false);
         assert_eq!(hub.loudness(0.7), 0.7);
+    }
+
+    #[test]
+    fn a_page_plays_sound_while_there_is_some_to_hear() {
+        let hub = MediaHub::default();
+        // (Nobody is to hear the test.)
+        hub.set_muted(true);
+        let media = |_: NodeId| true;
+        let send = |cmd| hub.command(1, cmd, media);
+        let note = |pts, v: f32| AudioChunk { pts, rate: 48_000, channels: 2, samples: vec![v; 9600] };
+        let sounds = || hub.sinks.lock()[&1].sounds(Instant::now());
+        let hear = |c: AudioChunk| hub.sinks.lock().get_mut(&1).unwrap().note_sound(&c);
+        send(SinkCmd::Open { node: 7 });
+        send(SinkCmd::Start { epoch: 1, time: 0, has_audio: true });
+        send(SinkCmd::Play);
+        assert!(!sounds(), "nothing came yet");
+        hear(note(0, 0.0));
+        hear(note(100_000, f32::NAN));
+        assert!(!sounds(), "a silent track");
+        hear(note(200_000, 0.5));
+        assert!(sounds());
+        for (off, on) in [
+            (SinkCmd::Pause, SinkCmd::Play),
+            (SinkCmd::Stall(true), SinkCmd::Stall(false)),
+            (SinkCmd::Volume(0.0), SinkCmd::Volume(0.3)),
+            (SinkCmd::Rate(2.0), SinkCmd::Rate(1.0)),
+            (SinkCmd::End(0), SinkCmd::End(9_000_000)),
+        ] {
+            send(off.clone());
+            assert!(!sounds(), "{off:?}");
+            send(on.clone());
+            assert!(sounds(), "{on:?}");
+        }
+        // Long after the last sound.
+        send(SinkCmd::Start { epoch: 2, time: 60_000_000, has_audio: true });
+        hear(note(0, 0.5));
+        assert!(!sounds());
+        // The user's muting changes nothing; without a sound device there is no sound.
+        send(SinkCmd::Start { epoch: 3, time: 0, has_audio: true });
+        hub.audio(1, 3, note(0, 0.5));
+        let device = hub.sinks.lock()[&1].audio.is_some();
+        assert_eq!(hub.is_audible(), device);
     }
 
     #[test]

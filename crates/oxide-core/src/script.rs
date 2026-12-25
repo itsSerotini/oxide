@@ -406,6 +406,7 @@ pub fn spawn(
         motion: Timeline::default(),
         updates: 0,
         watches: attach.is_none(),
+        audible: false,
     };
     if let Some(key) = storage_key {
         let tx = broker.to_page.clone();
@@ -542,6 +543,8 @@ struct Broker {
     updates: u64,
     /// Whether this broker watches the renderer: the page's own does, a frame's has nothing to.
     watches: bool,
+    /// Whether the page played sound when the window last heard of it.
+    audible: bool,
 }
 
 /// Longest console message kept.
@@ -606,6 +609,12 @@ impl Broker {
             self.send_motion_events();
             for (player, epoch, time, playing) in self.page.players.due_reports() {
                 self.to_page.send(ToPage::Host(HostMsg::MediaClock { player, epoch, time, playing }));
+            }
+            // The window shows which tabs play sound, those behind as well.
+            let audible = self.page.players.is_audible();
+            if std::mem::replace(&mut self.audible, audible) != audible {
+                self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+                (self.wake)();
             }
             let action = if self.watches { self.watchdog.tick(Instant::now()) } else { WatchAction::None };
             match action {
