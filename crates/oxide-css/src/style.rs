@@ -3051,7 +3051,7 @@ mod tests {
         // As Next.js's documentation lays itself out.
         of(
             "grid-template: \"a b\" [x] \"a c\" 1fr / minmax(5px, 1fr) 2px",
-            "grid-auto-rows:9px;grid-template-areas:\"a b\" \"a c\";grid-template-rows:auto 1fr;grid-template-columns:minmax(5px, 1fr) 2px",
+            "grid-auto-rows:9px;grid-template-areas:\"a b\" \"a c\";grid-template-rows:auto [x] 1fr;grid-template-columns:minmax(5px, 1fr) 2px",
         );
         of("grid-template: 1px 2px / 3px", "grid-auto-rows:9px;grid-template-rows:1px 2px;grid-template-columns:3px");
         of("grid-template: 1px", "grid-auto-rows:9px");

@@ -213,6 +213,7 @@ fn line(l: &GridLine) -> String {
         GridLine::Line(n) => n.to_string(),
         GridLine::Span(n) => format!("span {n}"),
         GridLine::Name(n) => n.clone(),
+        GridLine::Nth(i, n) => format!("{i} {n}"),
     }
 }
 

@@ -2858,6 +2858,28 @@ mod tests {
         assert_eq!(r("f"), (0.0, 100.0, 410.0, 20.0));
     }
 
+    /// MDN's page for a wrong address: a middle column between margins, all by line names.
+    #[test]
+    fn grid_items_go_between_named_lines() {
+        let doc = oxide_html::parse(
+            "<body style='margin:0'><main><h1 id=a style='margin:0'>Page not found</h1><p id=b style='margin:0'>x</p><p id=c style='margin:0;grid-column:full'>x</p></main>\
+             <div style='display:grid;grid-template:[top] \"side main\" 20px [mid] \"side main\" 30px / 40px 1fr'>\
+             <i id=d style='grid-area:mid / main'></i></div></body>",
+        );
+        let sheet = parse_stylesheet(
+            "main { display:grid; --w:[full-start] 16px [content-start] minmax(0, 300px) [content-end] 1fr [full-end];\
+             grid-template-columns:var(--w) } main > * { grid-column: content; height:10px }",
+        );
+        let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 500.0, 600.0, &mut FixedMeasurer, &|_| None).0;
+        let b = boxes_by_id(&doc, &d);
+        let r = |id: &str| (b[id].x, b[id].y, b[id].w, b[id].h);
+        assert_eq!(r("a"), (16.0, 0.0, 300.0, 10.0));
+        assert_eq!(r("b"), (16.0, 10.0, 300.0, 10.0), "under it, not beside");
+        assert_eq!(r("c"), (0.0, 20.0, 500.0, 10.0));
+        assert_eq!(r("d"), (40.0, 50.0, 460.0, 30.0));
+    }
+
     /// An `auto` minimum is the content's, except for items that scroll or say otherwise
     /// (LinkedIn's page is a shell of such grids: nothing in it could be scrolled).
     #[test]

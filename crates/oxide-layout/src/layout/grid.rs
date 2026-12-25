@@ -12,8 +12,8 @@
 //!    container height.
 //! 5. Align items in their areas (stretch by default) and the tracks in the container.
 //!
-//! Not covered: named lines (other than `area-start` / `-end`), `dense` packing,
-//! baseline alignment, and spanning items' contributions to column sizes.
+//! Not covered: spans up to a named line, `subgrid`, `dense` packing, baseline alignment,
+//! and spanning items' contributions to column sizes.
 
 use oxide_css::grid::{Breadth, GridLine, Repeat, Track, TrackEntry};
 use oxide_css::style::{Alignment, Display, Overflow};
@@ -37,23 +37,64 @@ struct Area {
     cols: std::ops::Range<usize>,
 }
 
+/// The lines that have a name, by it, from the first on.
+#[derive(Debug, Default)]
+struct Names<'a>(std::collections::HashMap<std::borrow::Cow<'a, str>, Vec<usize>>);
+
+impl<'a> Names<'a> {
+    fn add(&mut self, line: usize, names: impl IntoIterator<Item = impl Into<std::borrow::Cow<'a, str>>>) {
+        for n in names {
+            let lines = self.0.entry(n.into()).or_default();
+            if lines.last() != Some(&line) {
+                lines.push(line);
+            }
+        }
+    }
+
+    /// The line a placement names, of a grid whose last explicit line is `last`. Every
+    /// implicit line has every name (CSS Grid §8.3).
+    fn line(&self, name: &str, nth: i32, last: usize) -> usize {
+        let lines = self.0.get(name).map_or(&[][..], Vec::as_slice);
+        let i = nth.unsigned_abs() as usize;
+        match (nth > 0, i <= lines.len()) {
+            (true, true) => lines[i - 1],
+            (true, false) => last.saturating_add(i - lines.len()),
+            (false, true) => lines[lines.len() - i],
+            (false, false) => 0,
+        }
+    }
+
+    /// The first line called `name-start` or `name-end`.
+    fn side(&self, name: &str, is_end: bool) -> Option<usize> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(format!("{name}{}", if is_end { "-end" } else { "-start" }).as_str()).map(|l| l[0])
+    }
+}
+
 /// Expands a track list for `available` px (for `auto-fill` / `auto-fit` counts).
-fn expand(list: &[TrackEntry], available: Option<f32>, gap: f32) -> Vec<Track> {
+fn expand<'a>(list: &'a [TrackEntry], available: Option<f32>, gap: f32) -> (Vec<Track>, Names<'a>) {
     let fixed_size = |t: &Track, avail: f32| match (t.min, t.max) {
         (_, Breadth::Fixed(l)) => Some(l.resolve(avail)),
         (Breadth::Fixed(l), _) => Some(l.resolve(avail)),
         _ => None,
     };
-    let mut out = Vec::new();
+    let (mut out, mut names) = (Vec::new(), Names::default());
+    let repeat = |out: &mut Vec<Track>, names: &mut Names<'a>, n: usize, ts: &[Track], of: &'a [Vec<String>]| {
+        for _ in 0..n.min(MAX_TRACKS / ts.len().max(1) + 1) {
+            for (i, of) in of.iter().enumerate() {
+                names.add(out.len() + i, of);
+            }
+            out.extend(ts.iter().copied());
+        }
+    };
     for e in list {
         match e {
             TrackEntry::Track(t) => out.push(*t),
-            TrackEntry::Repeat(Repeat::Count(n), ts) => {
-                for _ in 0..(*n as usize).min(MAX_TRACKS / ts.len().max(1) + 1) {
-                    out.extend(ts.iter().copied());
-                }
-            }
-            TrackEntry::Repeat(_, ts) => {
+            TrackEntry::Names(of) => names.add(out.len(), of),
+            TrackEntry::Repeat(Repeat::Count(n), ts, of) => repeat(&mut out, &mut names, *n as usize, ts, of),
+            TrackEntry::Repeat(_, ts, of) => {
                 // As many repetitions as fit (at least one).
                 let others: f32 = list
                     .iter()
@@ -67,30 +108,24 @@ fn expand(list: &[TrackEntry], available: Option<f32>, gap: f32) -> Vec<Track> {
                     Some(a) if one > 0.0 => (((a - others + gap) / one).floor() as usize).max(1),
                     _ => 1,
                 };
-                for _ in 0..n.min(1000) {
-                    out.extend(ts.iter().copied());
-                }
+                repeat(&mut out, &mut names, n.min(1000), ts, of);
             }
         }
         out.truncate(MAX_TRACKS);
     }
-    out
+    (out, names)
 }
 
 /// Resolves one axis of an item's placement against the explicit grid. Returns the
 /// start (if definite) and the span.
-fn resolve_axis(
-    start: &GridLine,
-    end: &GridLine,
-    explicit: usize,
-    line_of: impl Fn(&str, bool) -> Option<usize>,
-) -> (Option<usize>, usize) {
+fn resolve_axis(start: &GridLine, end: &GridLine, explicit: usize, names: &Names<'_>) -> (Option<usize>, usize) {
     let lines = explicit as i32 + 1;
     let line = |l: &GridLine, is_end: bool| -> Option<usize> {
         match l {
             GridLine::Line(n) if *n > 0 => Some((*n - 1) as usize),
             GridLine::Line(n) => Some(lines.saturating_add(*n).max(0) as usize),
-            GridLine::Name(name) => line_of(name, is_end),
+            GridLine::Name(name) => Some(names.side(name, is_end).unwrap_or_else(|| names.line(name, 1, explicit))),
+            GridLine::Nth(n, name) => Some(names.line(name, *n, explicit)),
             _ => None,
         }
     };
@@ -353,9 +388,20 @@ fn place<'t>(b: &'t LayoutBox, content_w: Option<f32>, spec_h: Option<f32>) -> P
     let areas = s.grid_template_areas.clone();
 
     // 1. Explicit tracks (template areas can widen the explicit grid).
-    let mut cols = expand(&s.grid_template_columns, content_w, col_gap);
-    let mut rows = expand(&s.grid_template_rows, spec_h, row_gap);
+    let (mut cols, mut col_names) = expand(&s.grid_template_columns, content_w, col_gap);
+    let (mut rows, mut row_names) = expand(&s.grid_template_rows, spec_h, row_gap);
     if let Some(a) = &areas {
+        // An area names the lines around it.
+        for (name, r, c) in &a.areas {
+            for (names, side) in [(&mut row_names, r), (&mut col_names, c)] {
+                names.add(side.start, [format!("{name}-start")]);
+                names.add(side.end, [format!("{name}-end")]);
+            }
+        }
+        for lines in col_names.0.values_mut().chain(row_names.0.values_mut()) {
+            lines.sort_unstable();
+            lines.dedup();
+        }
         while cols.len() < a.cols {
             cols.push(track_at(&[], &s.grid_auto_columns, cols.len()));
         }
@@ -366,26 +412,14 @@ fn place<'t>(b: &'t LayoutBox, content_w: Option<f32>, spec_h: Option<f32>) -> P
     let (explicit_cols, explicit_rows) = (cols.len(), rows.len());
 
     // 2. Placement.
-    let named = |name: &str, is_end: bool, rows_axis: bool| -> Option<usize> {
-        let a = areas.as_ref()?;
-        let (base, suffix_end) = if let Some(n) = name.strip_suffix("-start") {
-            (n, false)
-        } else if let Some(n) = name.strip_suffix("-end") {
-            (n, true)
-        } else {
-            (name, is_end)
-        };
-        let (r, c) = a.get(base)?;
-        let range = if rows_axis { r } else { c };
-        Some(if suffix_end { range.end } else { range.start })
-    };
+
     let mut occ = Occupancy::default();
     let mut placed: Vec<Option<Area>> = vec![None; items.len()];
     let mut partial: Vec<Partial> = Vec::new();
     for (k, it) in items.iter().enumerate() {
         let st = &it.style;
-        let (rs, rspan) = resolve_axis(&st.grid_row_start, &st.grid_row_end, explicit_rows, |n, e| named(n, e, true));
-        let (cs, cspan) = resolve_axis(&st.grid_column_start, &st.grid_column_end, explicit_cols, |n, e| named(n, e, false));
+        let (rs, rspan) = resolve_axis(&st.grid_row_start, &st.grid_row_end, explicit_rows, &row_names);
+        let (cs, cspan) = resolve_axis(&st.grid_column_start, &st.grid_column_end, explicit_cols, &col_names);
         if let (Some(r), Some(c)) = (rs, cs) {
             let a = Area { rows: r..r + rspan, cols: c..c + cspan };
             occ.take(&a);
@@ -660,17 +694,37 @@ mod tests {
 
     #[test]
     fn auto_fill_counts_what_fits() {
-        let list = [TrackEntry::Repeat(Repeat::AutoFill, vec![Track { min: Breadth::Fixed(LP::px(100.0)), max: Breadth::Fr(1.0) }])];
-        assert_eq!(expand(&list, Some(350.0), 10.0).len(), 3, "3 x 100 + 2 x 10 fits in 350");
-        assert_eq!(expand(&list, Some(50.0), 10.0).len(), 1, "at least one");
+        let track = Track { min: Breadth::Fixed(LP::px(100.0)), max: Breadth::Fr(1.0) };
+        let list = [TrackEntry::Repeat(Repeat::AutoFill, vec![track], vec![vec!["a".into()], vec!["b".into()]])];
+        let (tracks, names) = expand(&list, Some(350.0), 10.0);
+        assert_eq!(tracks.len(), 3, "3 x 100 + 2 x 10 fits in 350");
+        assert_eq!((&names.0["a"][..], &names.0["b"][..]), (&[0, 1, 2][..], &[1, 2, 3][..]));
+        assert_eq!(expand(&list, Some(50.0), 10.0).0.len(), 1, "at least one");
+    }
+
+    #[test]
+    fn lines_go_by_their_names() {
+        let mut n = Names::default();
+        n.add(0, ["a", "main-start"]);
+        n.add(2, ["a", "main-end"]);
+        n.add(3, ["a"]);
+        let name = |s: &str| GridLine::Name(s.into());
+        let nth = |i, s: &str| GridLine::Nth(i, s.into());
+        let at = |s, e| resolve_axis(&s, &e, 3, &n);
+        assert_eq!(at(name("main"), name("main")), (Some(0), 2), "from its start to its end");
+        assert_eq!(at(name("main-end"), GridLine::Auto), (Some(2), 1));
+        assert_eq!(at(nth(2, "a"), nth(-1, "a")), (Some(2), 1));
+        assert_eq!(at(name("nobody"), name("nobody")), (Some(4), 1), "the first line past the grid has every name");
+        assert_eq!(at(nth(-9, "a"), GridLine::Auto), (Some(0), 1));
+        assert_eq!(at(nth(i32::MIN, "a"), nth(i32::MAX, "a")).0, Some(0));
     }
 
     #[test]
     fn negative_lines_and_spans_resolve() {
-        let none = |_: &str, _: bool| None;
-        assert_eq!(resolve_axis(&GridLine::Line(1), &GridLine::Line(-1), 3, none), (Some(0), 3));
-        assert_eq!(resolve_axis(&GridLine::Line(2), &GridLine::Span(2), 3, none), (Some(1), 2));
-        assert_eq!(resolve_axis(&GridLine::Span(2), &GridLine::Line(3), 3, none), (Some(0), 2));
-        assert_eq!(resolve_axis(&GridLine::Auto, &GridLine::Span(3), 3, none), (None, 3));
+        let none = Names::default();
+        assert_eq!(resolve_axis(&GridLine::Line(1), &GridLine::Line(-1), 3, &none), (Some(0), 3));
+        assert_eq!(resolve_axis(&GridLine::Line(2), &GridLine::Span(2), 3, &none), (Some(1), 2));
+        assert_eq!(resolve_axis(&GridLine::Span(2), &GridLine::Line(3), 3, &none), (Some(0), 2));
+        assert_eq!(resolve_axis(&GridLine::Auto, &GridLine::Span(3), 3, &none), (None, 3));
     }
 }
