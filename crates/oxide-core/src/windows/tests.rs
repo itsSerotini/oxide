@@ -55,7 +55,7 @@ fn session(name: &str) -> Session {
     };
     let ws = |w: &str| SessionWorkspace {
         name: format!("{name} {w}"),
-        groups: vec![SessionGroup { name: format!("{name} group"), collapsed: true }],
+        groups: vec![SessionGroup { name: format!("{name} group"), color: crate::GroupColor::Teal, collapsed: true }],
         tabs: vec![tab(0, None), tab(1, Some(0)), tab(2, Some(0))],
         active: Some(1),
         split: Some(2),
@@ -344,6 +344,56 @@ fn only_addresses_of_the_web_come_from_outside() {
     assert_eq!(p.words().unwrap(), [Word::Open(Url::parse("https://b.test/").unwrap())]);
 }
 
+/// A profile of Phase 19, with two windows. What the user arranges in it from then on is there
+/// at the next start.
+#[test]
+fn what_the_user_arranges_is_there_again() {
+    let d = Dir::new("arranged");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let c = rusqlite::Connection::open(d.0.join("browser.db")).unwrap();
+    for m in &crate::profile::MIGRATIONS[..7] {
+        m.apply(&c).unwrap();
+    }
+    c.execute_batch(
+        "PRAGMA user_version = 7;
+         INSERT INTO windows (id, saved, used) VALUES (1, 1, 1), (2, 2, 2);
+         INSERT INTO session_workspaces VALUES (1, 0, 'One', 0, NULL), (2, 0, 'Two', 0, NULL);
+         INSERT INTO session_groups VALUES (2, 0, 0, 'Docs', 0);
+         INSERT INTO session_tabs VALUES (1, 0, 0, 'A', 'https://a.test/', 0, NULL, 0),
+             (2, 0, 0, 'B', 'https://b.test/', 0, 0, 0), (2, 0, 1, 'C', 'https://c.test/', 0, NULL, 0);",
+    )
+    .unwrap();
+    drop(c);
+    let mut all = d.all();
+    let docs = SessionGroup { name: "Docs".into(), color: crate::GroupColor::Grey, collapsed: false };
+    let two = all.iter().position(|w| w.1.browser.workspaces[0].groups.len() == 1).unwrap();
+    assert_eq!((all.len(), &all[two].1.browser.session().workspaces[0].groups), (2, &vec![docs]));
+    let mut want = Vec::new();
+    for (i, (p, w)) in all.iter_mut().enumerate() {
+        let b = &mut w.browser;
+        let tab = b.workspace().tabs[0].id;
+        let g = b.new_group(tab).unwrap();
+        b.rename_group(g, &format!("Group {i}"));
+        b.group_mut(g).unwrap().color = crate::GroupColor::ALL[i + 3];
+        b.toggle_group(g);
+        let pin = b.open_tab("https://pin.test/");
+        b.set_pinned(pin, true);
+        let n = b.add_workspace().unwrap();
+        b.rename_workspace(n, &format!("Added {i}"));
+        b.move_workspace(n, 0);
+        b.show_something(0, "https://there.test/");
+        p.save_session(&b.session()).unwrap();
+        want.push(b.session());
+    }
+    drop(all);
+    let got = sessions(&d.all());
+    assert_eq!(got.len(), 2);
+    assert!(want.iter().all(|w| got.contains(w)), "{got:#?}");
+    let g = &want[1].workspaces[1].groups;
+    assert_eq!((want[1].essentials.len(), want[1].workspaces[0].name.as_str()), (1, "Added 1"));
+    assert_eq!((g[g.len() - 1].name.as_str(), g[g.len() - 1].color, g[g.len() - 1].collapsed), ("Group 1", crate::GroupColor::Clay, true));
+}
+
 /// A profile of Phase 18 has one session, whose downloads are there too.
 #[test]
 fn an_older_profile_keeps_its_tabs_and_downloads() {
@@ -371,6 +421,7 @@ fn an_older_profile_keeps_its_tabs_and_downloads() {
     assert_eq!((s.active_workspace, s.essentials.len(), s.workspaces.len(), b.more.len(), b.new), (1, 1, 2, 0, false));
     let w = &s.workspaces[1];
     assert_eq!((w.name.as_str(), w.active, w.split, w.groups[0].collapsed), ("Work", Some(1), Some(0), true));
+    assert_eq!(w.groups[0].color, crate::GroupColor::Grey);
     assert_eq!((w.tabs[0].group, w.tabs[0].muted, w.tabs[1].history.len(), w.tabs[1].cursor), (Some(0), true, 2, 1));
     let items = p.downloads().unwrap();
     assert_eq!((items.len(), items[0].name.as_str(), items[0].received), (1, "a.zip", 7));

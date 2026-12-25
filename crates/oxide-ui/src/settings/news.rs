@@ -82,6 +82,9 @@ pub fn of(now: &Settings, then: &Settings) -> Vec<String> {
     if now.bool("blocker.on") && !then.bool("blocker.on") {
         tell("Turned off", Some("the ad blocker".into()));
     }
+    if now.bool("updates.auto") && !then.bool("updates.auto") {
+        tell("Turned off", Some("looking for new versions of Oxide, which close security holes".into()));
+    }
     let off = |s: &Settings| s.lines("blocker.off-sites").filter_map(site_named).collect::<BTreeSet<_>>();
     tell("The ad blocker is off on", some(off(then).difference(&off(now))));
     let lists = |s: &Settings| s.get("blocker.lists").split_whitespace().map(str::to_string).collect::<BTreeSet<_>>();
@@ -162,6 +165,7 @@ mod tests {
             ("privacy.https", "off", "passwords"),
             ("privacy.popups", "allow", "by themselves"),
             ("blocker.on", "0", "off"),
+            ("updates.auto", "0", "new versions"),
             ("blocker.off-sites", "ads.test", "ads.test"),
             ("blocker.lists", "easylist", "EasyPrivacy"),
             ("blocker.own-lists", "https://lists.test/x", "lists.test"),

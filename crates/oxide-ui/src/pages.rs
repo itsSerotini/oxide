@@ -25,6 +25,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     let max_scroll = (content_h - view_h).max(0.0);
     if (ui.input.scroll, ui.input.scroll_x) != (0.0, 0.0)
         && !shell.palette.open
+        && !shell.arrange.is_open()
         && shell.select.is_none()
         && let Some(m) = ui.input.mouse.filter(|m| frame.contains(*m))
         && !shell.over.iter().any(|r| r.contains(m))

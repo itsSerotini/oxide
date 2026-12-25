@@ -5,7 +5,7 @@
 //! in a frame (the command palette) shadow everything beneath them.
 
 use std::hash::{Hash, Hasher};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use oxide_gfx::{Color, Point, Quad, Rect, Scene, TextItem, TextMetrics, TextStyle, TextSystem};
 
@@ -42,6 +42,8 @@ pub struct Input {
     pub other_buttons: Vec<(u16, bool)>,
     /// Enter/Space on the keyboard-focused control.
     pub activate: bool,
+    /// The keyboard's key for menus, on the focused control.
+    pub menu: bool,
     /// Ctrl/Cmd held: links open in a new tab.
     pub modifier_new_tab: bool,
     /// Shift held (extends text selections).
@@ -50,6 +52,25 @@ pub struct Input {
     pub ctrl: bool,
     /// What was typed for the control that takes keys ([`UiState::editing`], [`UiState::arrows`]).
     pub keys: Vec<EditKey>,
+}
+
+/// Tells the second press of a double click from others.
+#[derive(Debug, Default)]
+pub struct DoubleClick(Option<(Instant, Point)>);
+
+impl DoubleClick {
+    /// The left button went down at `at`: whether that makes a double click.
+    pub fn press(&mut self, now: Instant, at: Option<Point>) -> bool {
+        let Some(at) = at else {
+            self.0 = None;
+            return false;
+        };
+        let near = |p: Point| (p.x - at.x).abs() <= 4.0 && (p.y - at.y).abs() <= 4.0;
+        let double = self.0.is_some_and(|(t, p)| now.saturating_duration_since(t) < Duration::from_millis(400) && near(p));
+        // A third press begins anew.
+        self.0 = (!double).then_some((now, at));
+        double
+    }
 }
 
 /// A key as a text field or a slider understands it. `word`: by whole words; `select`:
@@ -105,6 +126,7 @@ impl Input {
         self.pressed = false;
         self.released = false;
         self.double_click = false;
+        self.menu = false;
         self.scroll = 0.0;
         self.scroll_x = 0.0;
         self.other_buttons.clear();
@@ -121,6 +143,7 @@ pub enum CursorKind {
     ResizeEw,
     ResizeNs,
     Pointer,
+    Grabbing,
 }
 
 /// Interaction state that survives between frames.
@@ -356,6 +379,11 @@ impl<'a> Ui<'a> {
 
     pub fn restore_clip(&mut self, prev: Rect) {
         self.clip = prev;
+    }
+
+    /// The keyboard goes only through what is drawn from here on.
+    pub fn forget_focus_order(&mut self) {
+        self.focus_order.clear();
     }
 
     /// Marks empty chrome that should move the window when dragged.

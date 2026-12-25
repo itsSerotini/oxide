@@ -244,6 +244,9 @@ impl WindowState {
         if let Some(f) = &self.shell.shield.filters {
             set_filters(f, s);
         }
+        if let Some(u) = &self.shell.update.updates {
+            u.set_automatic(s.bool("updates.auto"));
+        }
         let folder = Some(s.get("downloads.folder")).filter(|f| !f.is_empty()).map(PathBuf::from);
         self.loader.downloads().set_place(folder.or_else(oxide_core::downloads::default_dir), s.bool("downloads.ask"));
         self.gfx.text.set_ui_fonts(s.get("look.font"), s.get("look.mono-font"));

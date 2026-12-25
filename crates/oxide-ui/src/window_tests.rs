@@ -480,3 +480,431 @@ fn a_link_of_another_program_is_from_nobody() {
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].asked_by.as_deref(), Some(""));
 }
+
+// ---------------------------------------------------------------------------------------
+// Arranging tabs
+
+mod arranging {
+    use oxide_core::{GroupColor, GroupId, Spot, Tab};
+
+    use super::*;
+    use crate::arrange::{Do, Item, Of, Target};
+    use crate::ui::EditKey;
+
+    impl Window {
+        /// A window whose tabs are at `side`, with a page in front.
+        fn arranged(side: &str) -> Self {
+            let mut w = Window::new("<div style='height:3000px'></div>");
+            w.shell.reduced_motion = true;
+            w.shell.settings.set("layout.tabs", side);
+            w.shell.settings.set("layout.side-open", "1");
+            for _ in 0..3 {
+                w.act();
+            }
+            w
+        }
+
+        /// Draws a frame, and does what the user asked for in it.
+        fn act(&mut self) {
+            let mut actions = Vec::new();
+            let mut ui = Ui::new(&mut self.scene, &mut self.text, self.shell.theme(), &self.input, &mut self.state, Instant::now());
+            crate::chrome::build(&mut ui, &mut self.shell, 1600.0, 800.0, &mut actions);
+            ui.finish();
+            self.input.end_frame();
+            for a in actions {
+                assert!(!matches!(a, Action::PageInput { event: PageEvent::Down(..) | PageEvent::Up(..), .. }), "a page hears it");
+                self.shell.apply(a, Instant::now());
+            }
+        }
+
+        fn hover(&mut self, at: Point) {
+            (self.input.mouse, self.input.mouse_moved) = (Some(at), true);
+            self.act();
+            self.act();
+        }
+
+        fn click(&mut self, at: Point) {
+            self.hover(at);
+            (self.input.down, self.input.pressed) = (true, true);
+            self.act();
+            (self.input.down, self.input.released) = (false, true);
+            self.act();
+            self.act();
+        }
+
+        fn right_click(&mut self, at: Point) {
+            self.hover(at);
+            self.input.other_buttons = vec![(2, true)];
+            self.act();
+            self.input.other_buttons = vec![(2, false)];
+            self.act();
+        }
+
+        fn drag(&mut self, from: Point, to: Point) {
+            self.hover(from);
+            (self.input.down, self.input.pressed) = (true, true);
+            self.act();
+            self.hover(Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5));
+            self.hover(to);
+            assert!(self.shell.arrange.drag.is_some_and(|d| d.moving));
+            (self.input.down, self.input.released) = (false, true);
+            self.act();
+            self.act();
+            assert!(self.shell.arrange.drag.is_none());
+        }
+
+        #[track_caller]
+        fn place(&self, what: impl Fn(Item) -> bool) -> Rect {
+            self.shell.arrange.places.items.iter().find(|(_, i)| what(*i)).expect("it is drawn").0
+        }
+
+        #[track_caller]
+        fn tab_at(&self, t: TabId) -> Rect {
+            self.place(|i| matches!(i, Item::Tab(o, _) | Item::Pin(o) if o == t))
+        }
+
+        fn choose(&mut self, label: &str) {
+            let menu = self.shell.arrange.menu.clone().expect("a menu is open");
+            let rows = menu.rows(&self.shell);
+            let i = rows.iter().position(|r| r.label == label).unwrap_or_else(|| panic!("{label} isn't in {rows:?}"));
+            // Where the pointer finds the row.
+            let (mut found, id) = (None, crate::ui::id(("tabmenu.row", i)));
+            for y in 0..200 {
+                for x in [menu.at.map_or(self.shell.arrange.places.header.x, |a| a.x) + 20.0, 1560.0] {
+                    self.input.mouse = Some(Point::new(x, y as f32 * 4.0));
+                    self.act();
+                    if self.state.hot == Some(id) {
+                        found = self.input.mouse;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            self.click(found.expect("the row is on screen"));
+        }
+    }
+
+    fn middle(r: Rect) -> Point {
+        r.center()
+    }
+
+    fn list(w: &Window) -> Vec<(TabId, Option<GroupId>)> {
+        w.shell.browser.workspace().tabs.iter().map(|t: &Tab| (t.id, t.group)).collect()
+    }
+
+    fn pins(w: &Window) -> Vec<TabId> {
+        w.shell.browser.essentials.iter().map(|t| t.id).collect()
+    }
+
+    /// The demo's tabs: three, the three of a group, and one more; the test's own is second
+    /// (so the group's are 4 to 6).
+    #[test]
+    fn tabs_are_dragged() {
+        for side in ["left", "right", "top"] {
+            let mut w = Window::arranged(side);
+            let across = side == "top";
+            let t: Vec<TabId> = list(&w).iter().map(|t| t.0).collect();
+            let g = w.shell.browser.workspace().groups[0].id;
+            let front = w.shell.browser.workspace().active;
+            // A bit into something, from where it starts or before its end.
+            let near = |r: Rect, by: f32| {
+                let (x, y) = if by > 0.0 { (r.x + by, r.y + by) } else { (r.right() + by, r.bottom() + by) };
+                if across { Point::new(x, r.center().y) } else { Point::new(r.center().x, y) }
+            };
+            // Within the list.
+            w.drag(middle(w.tab_at(t[2])), near(w.tab_at(t[0]), 5.0));
+            assert_eq!(list(&w)[..3].iter().map(|t| t.0).collect::<Vec<_>>(), [t[2], t[0], t[1]], "{side}");
+            assert_eq!(w.shell.browser.workspace().active, Some(t[2]), "the one that is pressed comes to the front");
+            assert_ne!(front, Some(t[2]));
+            // Into a group: onto its name, and between its tabs.
+            let name = w.place(|i| i == Item::Group(g));
+            w.drag(middle(w.tab_at(t[2])), middle(name));
+            assert_eq!(list(&w)[3], (t[2], Some(g)), "{side}");
+            w.drag(middle(w.tab_at(t[0])), near(w.tab_at(t[5]), 5.0));
+            assert_eq!(list(&w)[4..6], [(t[0], Some(g)), (t[5], Some(g))], "{side}");
+            // To its end, and out of it.
+            let last = list(&w).iter().rev().find(|t| t.1 == Some(g)).unwrap().0;
+            w.drag(middle(w.tab_at(t[2])), near(w.tab_at(last), -5.0));
+            assert_eq!(list(&w).iter().rev().find(|t| t.1 == Some(g)).unwrap().0, t[2], "{side}");
+            w.drag(middle(w.tab_at(t[2])), near(w.place(|i| i == Item::Group(g)), 3.0));
+            assert_eq!(list(&w).iter().find(|o| o.0 == t[2]).unwrap().1, None, "{side}");
+            // The first tab of a group leaves it too, as does the only one.
+            let first = list(&w).iter().find(|t| t.1 == Some(g)).unwrap().0;
+            w.drag(middle(w.tab_at(first)), near(w.place(|i| i == Item::Group(g)), 3.0));
+            assert_eq!(list(&w).iter().find(|o| o.0 == first).unwrap().1, None, "{side}");
+            w.drag(middle(w.tab_at(first)), middle(w.place(|i| i == Item::Group(g))));
+            // Onto the pinned ones, among them, and back.
+            let had = pins(&w);
+            let left = |r: Rect| Point::new(r.x + 4.0, r.center().y);
+            w.drag(middle(w.tab_at(t[1])), left(w.tab_at(had[2])));
+            assert_eq!((pins(&w).len(), pins(&w)[2]), (had.len() + 1, t[1]), "{side}");
+            w.drag(middle(w.tab_at(t[1])), left(w.tab_at(had[0])));
+            assert_eq!(pins(&w)[0], t[1], "{side}");
+            w.drag(middle(w.tab_at(t[1])), middle(w.place(|i| i == Item::Group(g))));
+            assert_eq!((pins(&w), list(&w).iter().find(|o| o.0 == t[1]).unwrap().1), (had, Some(g)), "{side}");
+            // Over a page it goes nowhere, and to another workspace over its dot.
+            let before = list(&w);
+            w.drag(middle(w.tab_at(t[1])), Point::new(500.0, 500.0));
+            assert_eq!(list(&w), before, "{side}");
+            w.drag(middle(w.tab_at(t[1])), middle(w.place(|i| i == Item::Dot(1))));
+            assert!(w.shell.browser.workspaces[1].tabs.iter().any(|o| o.id == t[1]), "{side}");
+        }
+    }
+
+    /// Without pinned tabs there is a place for the first one.
+    #[test]
+    fn the_first_tab_is_pinned_above_the_list() {
+        for side in ["left", "right", "top"] {
+            let mut w = Window::arranged(side);
+            for p in pins(&w) {
+                w.shell.browser.set_pinned(p, false);
+            }
+            w.act();
+            let t = list(&w)[4].0;
+            let to = w.shell.arrange.places.pins;
+            w.drag(middle(w.tab_at(t)), Point::new(to.x + 4.0, to.center().y));
+            assert_eq!(pins(&w), [t], "{side}");
+        }
+    }
+
+    #[test]
+    fn a_press_alone_drags_nothing() {
+        let mut w = Window::arranged("left");
+        let (all, t) = (list(&w), list(&w)[4].0);
+        let at = middle(w.tab_at(t));
+        w.hover(at);
+        (w.input.down, w.input.pressed) = (true, true);
+        w.act();
+        w.hover(Point::new(at.x + 3.0, at.y + 3.0));
+        assert!(!w.shell.arrange.is_open());
+        (w.input.down, w.input.released) = (false, true);
+        w.act();
+        w.act();
+        assert!(w.shell.arrange.drag.is_none() && list(&w) == all);
+        assert_eq!(w.shell.browser.workspace().active, Some(t));
+    }
+
+    #[test]
+    fn a_tab_has_a_menu() {
+        for side in ["left", "right", "top"] {
+            let mut w = Window::arranged(side);
+            let t = list(&w)[4].0;
+            let open = |w: &mut Window| {
+                // (Where there are many along the top, the one in front is in sight.)
+                w.shell.browser.activate(t);
+                w.act();
+                w.act();
+                w.right_click(middle(w.tab_at(t)));
+                assert_eq!(w.shell.arrange.menu.as_ref().map(|m| m.of), Some(Of::Tab(t)));
+            };
+            open(&mut w);
+            w.choose("Pin Tab");
+            assert!(w.shell.browser.is_essential(t) && w.shell.arrange.menu.is_none(), "{side}");
+            open(&mut w);
+            w.choose("Unpin Tab");
+            assert_eq!(list(&w)[0].0, t, "{side}");
+            open(&mut w);
+            w.choose("Mute Tab");
+            assert!(w.shell.browser.tab(t).unwrap().muted);
+            open(&mut w);
+            w.choose("Move to Group");
+            w.choose("Rust docs");
+            assert!(list(&w).iter().any(|o| o.0 == t && o.1.is_some()), "{side}");
+            open(&mut w);
+            w.choose("Move to Group");
+            w.choose("Back");
+            w.choose("Take Out of Group");
+            assert!(list(&w).iter().any(|o| o.0 == t && o.1.is_none()), "{side}");
+            let n = list(&w).len();
+            open(&mut w);
+            w.choose("Duplicate Tab");
+            assert_eq!(list(&w).len(), n + 1);
+            open(&mut w);
+            w.choose("Close Other Tabs");
+            assert_eq!(list(&w), [(t, None)], "{side}");
+            open(&mut w);
+            w.choose("Move to Workspace");
+            w.choose("Work");
+            assert!(w.shell.browser.workspaces[1].tabs.iter().any(|o| o.id == t));
+            // A press beside a menu closes it, and does nothing else.
+            w.shell.browser.switch_workspace(1);
+            w.act();
+            open(&mut w);
+            w.click(Point::new(500.0, 700.0));
+            assert!(w.shell.arrange.menu.is_none());
+            // The keyboard's key for menus, on what it is at.
+            for (at, of) in [(crate::ui::id(("tab", t)), Of::Tab(t)), (crate::ui::id(("ws", 1usize)), Of::Workspace(1))] {
+                (w.state.focus, w.state.focus_visible, w.input.menu) = (Some(at), true, true);
+                w.act();
+                assert_eq!(w.shell.arrange.menu.take().map(|m| m.of), Some(of), "{side}");
+            }
+        }
+    }
+
+    /// A pinned tab can do the same, and a page hears no wheel under a menu.
+    #[test]
+    fn a_pinned_tab_groups_and_closes_others() {
+        let mut w = Window::arranged("left");
+        let pin = pins(&w)[1];
+        w.shell.apply(Action::Arrange(Do::Menu(Of::Tab(pin), None)), Instant::now());
+        w.act();
+        let page = w.shell.browser.workspace().active.unwrap();
+        w.input.mouse = Some(Point::new(900.0, 600.0));
+        w.input.scroll = 200.0;
+        w.act();
+        assert_eq!(w.shell.page_scroll.get(&page).copied().unwrap_or(0.0), 0.0);
+        w.shell.apply(Action::Arrange(Do::NewGroup(pin)), Instant::now());
+        assert!(list(&w).iter().any(|t| t.0 == pin && t.1.is_some()) && w.shell.arrange.naming.is_some());
+        crate::arrange::cancel(&mut w.shell);
+        let pin = pins(&w)[0];
+        w.shell.apply(Action::Arrange(Do::CloseOthers(pin)), Instant::now());
+        assert!(list(&w).is_empty() && w.shell.browser.workspace().active == Some(pin));
+        w.act();
+    }
+
+    #[test]
+    fn a_new_group_is_named_and_coloured() {
+        let mut w = Window::arranged("left");
+        let t = list(&w)[0].0;
+        w.shell.apply(Action::Arrange(Do::NewGroup(t)), Instant::now());
+        w.act();
+        let g = list(&w)[0].1.unwrap();
+        w.input.keys = vec![EditKey::Insert("Trip".into())];
+        w.act();
+        let group = |w: &Window| w.shell.browser.workspace().group(g).cloned().unwrap();
+        assert_eq!(group(&w).name, "Trip", "what is typed takes the place of the name");
+        // The colours come next for the keyboard.
+        for _ in 0..3 {
+            w.state.cycle_focus(false);
+            w.act();
+        }
+        w.input.activate = true;
+        w.act();
+        assert_eq!(group(&w).color, GroupColor::Green);
+        // It goes round in the panel, not to what is under it.
+        for _ in 0..12 {
+            w.state.cycle_focus(true);
+            w.act();
+            assert!(w.state.focus.is_some() && w.shell.arrange.naming.is_some());
+            let panel = w.state.focus_rect.unwrap();
+            assert!(w.state.focus_order.len() == 9 && panel.w > 0.0, "{:?}", w.state.focus_order.len());
+        }
+        w.click(Point::new(700.0, 700.0));
+        assert!(w.shell.arrange.naming.is_none());
+        // Escape takes a new name back.
+        w.shell.apply(Action::Arrange(Do::Name(Of::Group(g))), Instant::now());
+        w.act();
+        w.input.keys = vec![EditKey::Insert("Other".into())];
+        w.act();
+        w.shell.browser.group_mut(g).unwrap().color = GroupColor::Clay;
+        w.input.keys = vec![EditKey::Escape];
+        w.act();
+        assert!(group(&w).name == "Trip" && group(&w).color == GroupColor::Green && w.shell.arrange.naming.is_none());
+        // Folding, and undoing it.
+        w.right_click(middle(w.place(|i| i == Item::Group(g))));
+        w.choose("Fold");
+        assert!(group(&w).collapsed);
+        w.right_click(middle(w.place(|i| i == Item::Group(g))));
+        w.choose("Ungroup");
+        assert_eq!(list(&w)[0], (t, None));
+    }
+
+    #[test]
+    fn workspaces_are_made_and_go() {
+        let mut w = Window::arranged("left");
+        w.right_click(middle(w.place(|i| i == Item::Dot(0))));
+        w.choose("New Workspace");
+        assert_eq!((w.shell.browser.workspaces.len(), w.shell.browser.active_workspace), (4, 3));
+        w.act();
+        w.input.keys = vec![EditKey::Insert("Trips".into()), EditKey::Enter { ctrl: false }];
+        w.act();
+        assert!(w.shell.browser.workspace().name == "Trips" && w.shell.arrange.naming.is_none());
+        assert_eq!(list(&w).len(), 1);
+        // Asked about its tab, the user keeps it.
+        w.shell.run(crate::commands::Command::RemoveWorkspace, Instant::now());
+        w.act();
+        assert_eq!(w.shell.browser.workspaces.len(), 4, "nothing is gone before the answer");
+        w.input.activate = true;
+        w.act();
+        assert_eq!((w.shell.browser.workspaces.len(), list(&w).len(), w.shell.arrange.removing), (3, 2, None));
+        // Its own menu, from its name.
+        w.click(middle(w.shell.arrange.places.header));
+        w.choose("Move Left");
+        assert_eq!((w.shell.browser.active_workspace, w.shell.browser.workspace().name.as_str()), (1, "Research"));
+        for i in [8, 1] {
+            w.shell.run(crate::commands::Command::SwitchWorkspace(i), Instant::now());
+            assert_eq!(w.shell.browser.active_workspace, 1);
+        }
+    }
+
+    /// What a tab, a group or a workspace is called is in the way of nothing.
+    #[test]
+    fn many_of_everything_fit() {
+        for side in ["left", "right", "top"] {
+            let mut w = Window::arranged(side);
+            for i in 0..40 {
+                let t = w.shell.browser.open_tab("oxide://about");
+                match i % 4 {
+                    0 => w.shell.browser.set_pinned(t, true),
+                    1 => {
+                        let g = w.shell.browser.new_group(t).unwrap();
+                        w.shell.browser.rename_group(g, &"wide ".repeat(12));
+                    }
+                    _ => {
+                        w.shell.browser.add_workspace();
+                    }
+                }
+                w.act();
+            }
+            // Tabs keep their room, and so do the dots.
+            let shown = |w: &Window, f: fn(&Item) -> bool| w.shell.arrange.places.items.iter().filter(|(_, i)| f(i)).count();
+            assert!(w.shell.browser.workspaces.len() > 20);
+            assert!(shown(&w, |i| matches!(i, Item::Tab(..) | Item::Group(_) | Item::Pin(_))) > 3, "{side}");
+            assert!((3..12).contains(&shown(&w, |i| matches!(i, Item::Dot(_)))), "{side}");
+            // The list's menu has all of them, and the wheel moves it.
+            while w.shell.browser.add_workspace().is_some() {}
+            w.shell.apply(Action::Arrange(Do::Menu(Of::Workspace(0), None)), Instant::now());
+            w.shell.apply(Action::Arrange(Do::Part(crate::arrange::Part::Workspaces)), Instant::now());
+            w.act();
+            w.input.scroll = 48.0;
+            w.act();
+            assert!(w.shell.arrange.menu.is_some(), "{side}");
+            w.shell.arrange.menu = None;
+            // Let go on the last one in sight, a tab goes after that one, not to the end.
+            if side != "top" {
+                for _ in 0..30 {
+                    w.shell.browser.open_tab("oxide://about");
+                }
+                w.act();
+                let first = list(&w).iter().find(|t| t.1.is_none()).unwrap().0;
+                w.shell.browser.activate(first);
+                w.act();
+                w.act();
+                let seen: Vec<TabId> = w
+                    .shell
+                    .arrange
+                    .places
+                    .items
+                    .iter()
+                    .filter_map(|(_, i)| if let Item::Tab(t, None) = i { Some(*t) } else { None })
+                    .collect();
+                let last = *seen.last().unwrap();
+                let r = w.tab_at(last);
+                w.drag(middle(w.tab_at(first)), Point::new(r.center().x, (r.center().y + 2.0).min(w.shell.arrange.places.ends.1 - 1.0)));
+                let at = |t: TabId| list(&w).iter().position(|o| o.0 == t).unwrap();
+                assert!(at(first).abs_diff(at(last)) <= 2 && at(first) + 5 < list(&w).len(), "{side}: {} {}", at(first), at(last));
+            }
+            let t = list(&w)[1].0;
+            for part in [crate::arrange::Part::Main, crate::arrange::Part::Workspaces, crate::arrange::Part::Groups] {
+                w.shell.apply(Action::Arrange(Do::Menu(Of::Tab(t), None)), Instant::now());
+                w.shell.apply(Action::Arrange(Do::Part(part)), Instant::now());
+                w.act();
+                assert!(w.shell.arrange.menu.is_some());
+            }
+            w.shell.apply(Action::Arrange(Do::Drop(t, Target::Spot(Spot::Pinned { before: None }))), Instant::now());
+            w.act();
+            assert_eq!(pins(&w).last(), Some(&t));
+        }
+    }
+}

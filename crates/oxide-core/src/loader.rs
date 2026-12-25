@@ -312,9 +312,11 @@ impl Loader {
         self.storage.clear_all();
     }
 
-    /// Looks for new versions of Oxide from now on, if this one does that.
-    pub fn start_updates(&self) -> crate::updates::Updates {
+    /// Looks for new versions of Oxide from now on, if this one does that; by itself only
+    /// if `automatic`.
+    pub fn start_updates(&self, automatic: bool) -> crate::updates::Updates {
         let updates = crate::updates::Updates::new();
+        updates.set_automatic(automatic);
         updates.start(self.rt.handle(), self.net.clone(), self.wake.clone());
         updates
     }

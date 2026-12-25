@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use crate::{Browser, GroupId, HistoryEntry, HttpsMode, LoadState, Tab, TabGroup, TabId, Workspace, title_for_url};
+use crate::{Browser, GroupColor, GroupId, HistoryEntry, HttpsMode, LoadState, Tab, TabGroup, TabId, Workspace, title_for_url};
 
 /// A change for the profile store, queued by [`Browser`] and drained by the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +31,7 @@ pub struct SessionTab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionGroup {
     pub name: String,
+    pub color: GroupColor,
     pub collapsed: bool,
 }
 
@@ -39,7 +40,7 @@ pub struct SessionWorkspace {
     pub name: String,
     pub groups: Vec<SessionGroup>,
     pub tabs: Vec<SessionTab>,
-    /// Indexes into `tabs`.
+    /// Indexes into `tabs`, and on from there into the pinned ones.
     pub active: Option<usize>,
     pub split: Option<usize>,
 }
@@ -74,6 +75,7 @@ fn snapshot_tab(t: &Tab, groups: &[TabGroup]) -> SessionTab {
 impl Browser {
     /// The open session, for saving.
     pub fn session(&self) -> Session {
+        let place = |w: &Workspace, id| w.tabs.iter().chain(&self.essentials).position(|t| t.id == id);
         Session {
             essentials: self.essentials.iter().map(|t| snapshot_tab(t, &[])).collect(),
             workspaces: self
@@ -81,10 +83,14 @@ impl Browser {
                 .iter()
                 .map(|w| SessionWorkspace {
                     name: w.name.clone(),
-                    groups: w.groups.iter().map(|g| SessionGroup { name: g.name.clone(), collapsed: g.collapsed }).collect(),
+                    groups: w
+                        .groups
+                        .iter()
+                        .map(|g| SessionGroup { name: g.name.clone(), color: g.color, collapsed: g.collapsed })
+                        .collect(),
                     tabs: w.tabs.iter().map(|t| snapshot_tab(t, &w.groups)).collect(),
-                    active: w.active.and_then(|a| w.tabs.iter().position(|t| t.id == a)),
-                    split: w.split.and_then(|a| w.tabs.iter().position(|t| t.id == a)),
+                    active: w.active.and_then(|a| place(w, a)),
+                    split: w.split.and_then(|a| place(w, a)),
                 })
                 .collect(),
             active_workspace: self.active_workspace,
@@ -151,19 +157,21 @@ impl Browser {
             }
         }
         for w in &session.workspaces {
-            let groups: Vec<TabGroup> =
-                w.groups.iter().map(|g| TabGroup { id: GroupId(b.bump()), name: g.name.clone(), collapsed: g.collapsed }).collect();
+            let groups: Vec<TabGroup> = w
+                .groups
+                .iter()
+                .map(|g| TabGroup { id: GroupId(b.bump()), name: g.name.clone(), color: g.color, collapsed: g.collapsed })
+                .collect();
             let ids: Vec<GroupId> = groups.iter().map(|g| g.id).collect();
             let tabs: Vec<Tab> = w.tabs.iter().filter_map(|s| restore(&mut b, s, &ids)).collect();
-            let pick = |i: Option<usize>| i.and_then(|i| tabs.get(i)).map(|t| t.id);
+            let pick = |i: Option<usize>| i.and_then(|i| tabs.iter().chain(&b.essentials).nth(i)).map(|t| t.id);
             let (active, split) = (pick(w.active).or(tabs.first().map(|t| t.id)), pick(w.split));
-            b.workspaces.push(Workspace { name: w.name.clone(), tabs, groups, active, split: split.filter(|s| Some(*s) != active) });
+            let mut ws = Workspace { name: w.name.clone(), tabs, groups, active, split: split.filter(|s| Some(*s) != active) };
+            ws.tidy();
+            b.workspaces.push(ws);
         }
         if b.workspaces.is_empty() {
-            // (There is no way yet to make one.)
-            for name in ["Personal", "Work", "Research"] {
-                b.workspaces.push(Workspace { name: name.into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None });
-            }
+            b.workspaces.extend(["Personal", "Work", "Research"].map(Workspace::named));
         }
         b.active_workspace = session.active_workspace.min(b.workspaces.len() - 1);
         for i in 0..b.workspaces.len() {

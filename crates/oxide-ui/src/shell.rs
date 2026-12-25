@@ -49,6 +49,8 @@ pub enum Action {
     Close(TabId),
     ToggleMute(TabId),
     ToggleGroup(GroupId),
+    /// What the user does with tabs, groups and workspaces.
+    Arrange(crate::arrange::Do),
     OpenPalette(Option<String>, Target),
     ClosePalette,
     Palette(PaletteAction),
@@ -207,8 +209,8 @@ pub struct Shell {
     /// The same for the frame before the one being drawn: what the pointer was aimed at.
     pub drawn: HashMap<TabId, (oxide_gfx::Rect, f32)>,
     pub list_scroll: f32,
-    /// The tab that was brought into view last where they are along the top.
-    pub strip_active: Option<TabId>,
+    /// The tab that was brought into view last in the list, and which one it was there.
+    pub in_view: Option<(TabId, usize)>,
     pub sidebar_drag: Option<(f32, f32)>,
     pub maximized: bool,
     pub perf: Perf,
@@ -221,6 +223,7 @@ pub struct Shell {
     /// Where the ad blocker's button is.
     pub shield_button: oxide_gfx::Rect,
     pub page_menu: Option<crate::page_menu::PageMenu>,
+    pub arrange: crate::arrange::Arrange,
     pub devtools: crate::devtools::DevTools,
     /// Where panels are over pages: the wheel is for them there.
     pub over: Vec<oxide_gfx::Rect>,
@@ -261,7 +264,7 @@ impl Shell {
             views: HashMap::new(),
             drawn: HashMap::new(),
             list_scroll: 0.0,
-            strip_active: None,
+            in_view: None,
             sidebar_drag: None,
             maximized: false,
             perf: Perf::default(),
@@ -272,6 +275,7 @@ impl Shell {
             update: Default::default(),
             shield_button: oxide_gfx::Rect::default(),
             page_menu: None,
+            arrange: Default::default(),
             devtools: Default::default(),
             over: Vec::new(),
         }
@@ -434,6 +438,7 @@ impl Shell {
                 }
             }
             Action::ToggleGroup(g) => self.browser.toggle_group(g),
+            Action::Arrange(what) => crate::arrange::apply(self, what),
             Action::OpenPalette(prefill, target) => {
                 self.palette.show(prefill.as_deref(), target, now);
             }
@@ -577,13 +582,37 @@ impl Shell {
             }
             Command::NextTab | Command::PrevTab => {
                 let ws = self.browser.workspace();
-                let n = ws.tabs.len();
+                // (Not into folded groups.)
+                let tabs: Vec<TabId> = ws.tabs.iter().filter(|t| ws.is_shown(t)).map(|t| t.id).collect();
+                let n = tabs.len();
                 if n > 0 {
-                    let i = active.and_then(|a| ws.tabs.iter().position(|t| t.id == a)).unwrap_or(0);
-                    let j = if cmd == Command::NextTab { (i + 1) % n } else { (i + n - 1) % n };
-                    let id = ws.tabs[j].id;
-                    self.browser.activate(id);
+                    let i = active.and_then(|a| tabs.iter().position(|t| *t == a)).unwrap_or(0);
+                    self.browser.activate(tabs[if cmd == Command::NextTab { (i + 1) % n } else { (i + n - 1) % n }]);
                 }
+            }
+            Command::TabMenu
+            | Command::PinTab
+            | Command::GroupTab
+            | Command::CloseOtherTabs
+            | Command::MoveTabUp
+            | Command::MoveTabDown
+            | Command::NewWorkspace
+            | Command::RenameWorkspace
+            | Command::RemoveWorkspace => {
+                use crate::arrange::{Do, Of};
+                let here = self.browser.active_workspace;
+                let what = match (cmd, active) {
+                    (Command::NewWorkspace, _) => Do::AddWorkspace,
+                    (Command::RenameWorkspace, _) => Do::Name(Of::Workspace(here)),
+                    (Command::RemoveWorkspace, _) => Do::AskRemove(here),
+                    (Command::TabMenu, Some(t)) => Do::Menu(Of::Tab(t), None),
+                    (Command::PinTab, Some(t)) => Do::Pin(t, !self.browser.is_essential(t)),
+                    (Command::GroupTab, Some(t)) => Do::NewGroup(t),
+                    (Command::CloseOtherTabs, Some(t)) => Do::CloseOthers(t),
+                    (_, Some(t)) => Do::Nudge(t, cmd == Command::MoveTabDown),
+                    (_, None) => return None,
+                };
+                crate::arrange::apply(self, what);
             }
             Command::ToggleMute => {
                 if let Some(t) = active.and_then(|id| self.browser.tab_mut(id)) {

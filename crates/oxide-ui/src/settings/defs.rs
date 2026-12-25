@@ -190,6 +190,15 @@ fn rows() -> Vec<(Section, Vec<Row>)> {
                     number(0.0, 1440.0, 5.0, "min"),
                     "10",
                 ),
+                (
+                    "updates.auto",
+                    "New versions",
+                    "Look for new versions of Oxide",
+                    "An installed Oxide gets them by itself and asks before it uses them. Off: only when you choose “Check for Updates”.",
+                    "update upgrade automatic version",
+                    Bool,
+                    "1",
+                ),
             ],
         ),
         (

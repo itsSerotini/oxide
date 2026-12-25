@@ -42,6 +42,7 @@ pub enum Icon {
     Home,
     Minus,
     ChevronUp,
+    Pin,
     WinMinimize,
     WinMaximize,
     WinRestore,
@@ -87,6 +88,7 @@ impl Icon {
         Icon::Home,
         Icon::Minus,
         Icon::ChevronUp,
+        Icon::Pin,
     ];
 
     pub fn name(self) -> &'static str {
@@ -127,6 +129,7 @@ impl Icon {
             Icon::Home => "home",
             Icon::Minus => "minus",
             Icon::ChevronUp => "chevron-up",
+            Icon::Pin => "pin",
             Icon::CornerDownLeft => "corner-down-left",
             Icon::WinMinimize => "win-minimize",
             Icon::WinMaximize => "win-maximize",
@@ -306,6 +309,11 @@ fn strokes(icon: Icon) -> Vec<(Point, Point)> {
         Icon::ChevronRight => p.line(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]),
         Icon::ChevronUp => p.line(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]),
         Icon::Minus => p.line(&[(5.0, 12.0), (19.0, 12.0)]),
+        Icon::Pin => {
+            p.line(&[(8.0, 3.5), (16.0, 3.5)]);
+            p.line(&[(9.5, 3.5), (9.5, 10.0), (6.0, 14.5), (18.0, 14.5), (14.5, 10.0), (14.5, 3.5)]);
+            p.line(&[(12.0, 14.5), (12.0, 21.0)]);
+        }
         Icon::Home => {
             p.line(&[(3.0, 11.5), (12.0, 3.5), (21.0, 11.5)]);
             p.line(&[(5.5, 9.5), (5.5, 20.5), (18.5, 20.5), (18.5, 9.5)]);

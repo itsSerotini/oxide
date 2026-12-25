@@ -1172,6 +1172,11 @@ fn clicks_and_muting_count_for_a_tab_and_its_frames() {
             assert_eq!([&page, &child, &other].map(|p| p.players.is_muted()), [muted, muted, false]);
         }
     }
+    // Which tabs play sound is found out from their pages.
+    browser.switch_workspace(0);
+    browser.tab_mut(one).unwrap().audible = true;
+    assert!(browser.hear(&frames) && !browser.tab_any(one).unwrap().audible, "nothing plays");
+    assert!(!browser.hear(&frames), "and nothing is new");
 }
 
 /// Links with `download`, and what a page makes itself; a sandboxed frame saves nothing.

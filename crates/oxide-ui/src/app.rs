@@ -116,7 +116,7 @@ struct WindowState {
     edge: Option<ResizeDirection>,
     cursor: CursorIcon,
     shown: bool,
-    last_drag_click: Option<Instant>,
+    clicks_near: crate::ui::DoubleClick,
     next_blink: Option<Instant>,
     loader: Loader,
     /// Last element reported under the pointer, per tab (for `:hover` and mouseover).
@@ -275,7 +275,7 @@ impl App {
             let filters = loader.start_filters(p.dir().join("Filters"), |f| prefs::set_filters(f, &shell.settings));
             shell.shield.filters = Some(filters);
         }
-        shell.update.updates = Some(loader.start_updates());
+        shell.update.updates = Some(loader.start_updates(shell.settings.bool("updates.auto")));
         loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
         // Page layout runs on its own thread; it wakes the event loop when one is ready.
         let layout_proxy = std::sync::Mutex::new(self.proxy.clone());
@@ -304,7 +304,7 @@ impl App {
             edge: None,
             cursor: CursorIcon::Default,
             shown: false,
-            last_drag_click: None,
+            clicks_near: Default::default(),
             page_hover: None,
             page_focus: None,
             copy_request: None,
@@ -360,6 +360,7 @@ impl ApplicationHandler<Wake> for App {
         // The user keeps the window for its downloads.
         w.quitting &= w.shell.downloads.quitting;
         changed |= w.hear(event_loop);
+        changed |= w.shell.browser.hear(&w.shell.frames);
         // News of its lists comes this way, and what pages log.
         changed |= w.shell.shield.open || w.shell.devtools.open;
         // So does that of a new version.
@@ -557,6 +558,10 @@ impl ApplicationHandler<Wake> for App {
                 if let (WindowEvent::Focused(true), Some(p)) = (&event, &w.profile) {
                     p.used();
                 }
+                if event == WindowEvent::Focused(false) {
+                    // What the pointer does in another program isn't heard here.
+                    w.shell.arrange.drag = None;
+                }
                 if event == WindowEvent::Focused(true) {
                     // They may come from Windows' settings.
                     w.shell.settings_page.looked = false;
@@ -627,6 +632,7 @@ impl WindowState {
         }
         self.apply_settings();
         let now = Instant::now();
+        self.shell.browser.hear(&self.shell.frames);
         let busy = self.shell.browser.tick(now);
         let theme = self.shell.theme();
         let (w, h) = self.gfx.logical_size();
@@ -1090,7 +1096,7 @@ impl WindowState {
 
     fn page_key(&mut self, event: &KeyEvent, down: bool) -> bool {
         let Some(tab) = self.key_target() else { return false };
-        if self.shell.palette.open || self.ui_state.focus.is_some() {
+        if self.shell.palette.open || self.ui_state.focus.is_some() || self.shell.arrange.is_open() {
             return false;
         }
         // A key that is held doesn't say it again and again.
@@ -1319,21 +1325,23 @@ impl WindowState {
 
     /// The page whose text field has the keyboard, and where its caret is.
     fn page_ime(&self) -> Option<(TabId, oxide_gfx::Rect)> {
-        self.key_target().filter(|_| !self.shell.palette.open && self.ui_state.focus.is_none()).and_then(|tab| {
-            let (_, page) = self.shell.page_of(tab)?;
-            let f = page
-                .form
-                .focus
-                .filter(|&f| oxide_html::form::is_text_field(&page.document, f) && !oxide_html::form::is_password(&page.document, f))?;
-            let (frame, scroll) = *self.shell.views.get(&tab)?;
-            let field = self.shell.layouts.get(&tab)?.list.field(f).cloned()?;
-            // (The page's process says where the caret is: any number.)
-            let caret = page.form.caret.saturating_add(page.form.preedit.as_ref().map_or(0, |p| p.chars().count()));
-            let r = field.caret_rect(caret).unwrap_or(field.rect);
-            let (dx, dy) = self.shell.with_scrolled(tab, |list, s| list.geometry.shift(field.space, s))?;
-            let at = oxide_gfx::Rect::new(frame.x + r.x + dx, frame.y + r.y + dy - scroll, 1.0, r.h);
-            Some((tab, at.zoomed(self.shell.zoom_of(tab))))
-        })
+        self.key_target().filter(|_| !self.shell.palette.open && !self.shell.arrange.is_open() && self.ui_state.focus.is_none()).and_then(
+            |tab| {
+                let (_, page) = self.shell.page_of(tab)?;
+                let f = page
+                    .form
+                    .focus
+                    .filter(|&f| oxide_html::form::is_text_field(&page.document, f) && !oxide_html::form::is_password(&page.document, f))?;
+                let (frame, scroll) = *self.shell.views.get(&tab)?;
+                let field = self.shell.layouts.get(&tab)?.list.field(f).cloned()?;
+                // (The page's process says where the caret is: any number.)
+                let caret = page.form.caret.saturating_add(page.form.preedit.as_ref().map_or(0, |p| p.chars().count()));
+                let r = field.caret_rect(caret).unwrap_or(field.rect);
+                let (dx, dy) = self.shell.with_scrolled(tab, |list, s| list.geometry.shift(field.space, s))?;
+                let at = oxide_gfx::Rect::new(frame.x + r.x + dx, frame.y + r.y + dy - scroll, 1.0, r.h);
+                Some((tab, at.zoomed(self.shell.zoom_of(tab))))
+            },
+        )
     }
 
     /// Input method events go to the page that has the keyboard: the composition shows
@@ -1411,6 +1419,7 @@ impl WindowState {
                 CursorKind::ResizeEw => CursorIcon::EwResize,
                 CursorKind::ResizeNs => CursorIcon::NsResize,
                 CursorKind::Pointer => CursorIcon::Pointer,
+                CursorKind::Grabbing => CursorIcon::Grabbing,
             },
         };
         if icon != self.cursor {
@@ -1437,10 +1446,8 @@ impl WindowState {
                 let _ = self.window.drag_resize_window(dir);
                 return;
             }
+            let double = self.clicks_near.press(Instant::now(), self.input.mouse);
             if self.outcome.in_drag_region && !self.shell.palette.open {
-                let now = Instant::now();
-                let double = self.last_drag_click.is_some_and(|t| now - t < Duration::from_millis(400));
-                self.last_drag_click = Some(now);
                 if double {
                     self.window_action(WindowAction::ToggleMaximize, event_loop);
                 } else {
@@ -1450,6 +1457,7 @@ impl WindowState {
             }
             self.input.down = true;
             self.input.pressed = true;
+            self.input.double_click = double;
         } else {
             self.input.down = false;
             self.input.released = true;
@@ -1530,6 +1538,10 @@ impl WindowState {
             return;
         }
 
+        if self.arrange_key(event, shift, &char_key, event_loop) {
+            return;
+        }
+
         // The settings page listens for a new shortcut.
         if self.shell.settings_page.is_recording() {
             if event.logical_key == Key::Named(NamedKey::Escape) {
@@ -1604,6 +1616,13 @@ impl WindowState {
             return;
         }
 
+        // The menu of what the keyboard is at.
+        let menu = event.logical_key == Key::Named(NamedKey::ContextMenu) || shift && event.logical_key == Key::Named(NamedKey::F10);
+        if menu && self.ui_state.focus.is_some() && self.ui_state.focus_visible {
+            self.input.menu = true;
+            return;
+        }
+
         if let Some(cmd) = cmd {
             self.apply(Action::Run(cmd), event_loop);
             return;
@@ -1672,6 +1691,70 @@ impl WindowState {
             }
             _ => {}
         }
+    }
+
+    /// Gives a key to what is open of [`crate::arrange`], which then gets all of them: no page
+    /// hears any. Returns whether something is.
+    fn arrange_key(&mut self, event: &KeyEvent, shift: bool, char_key: &str, event_loop: &ActiveEventLoop) -> bool {
+        use crate::arrange::{Do, Part};
+        if !self.shell.arrange.is_open() {
+            return false;
+        }
+        let Key::Named(key) = &event.logical_key else {
+            if self.shell.arrange.naming.is_some()
+                && let Some(k) = self.edit_key(event, char_key)
+            {
+                self.input.keys.push(k);
+            }
+            return true;
+        };
+        if self.shell.arrange.drag.is_some_and(|d| d.moving) {
+            if *key == NamedKey::Escape {
+                self.shell.arrange.drag = None;
+            }
+            return true;
+        }
+        if let Some(mut menu) = self.shell.arrange.menu.clone() {
+            let rows = menu.rows(&self.shell);
+            let act = menu.hover.and_then(|h| rows.get(h)).map(|r| r.act);
+            let back = (menu.part != Part::Main).then_some(Do::Part(Part::Main));
+            let act = match key {
+                NamedKey::ArrowDown | NamedKey::ArrowUp => {
+                    menu.step(if *key == NamedKey::ArrowDown { 1 } else { -1 }, rows.len());
+                    self.shell.arrange.menu = Some(menu);
+                    return true;
+                }
+                NamedKey::Enter | NamedKey::Space => act,
+                NamedKey::ArrowRight => act.filter(|a| matches!(a, Do::Part(p) if *p != Part::Main)),
+                NamedKey::ArrowLeft => back,
+                NamedKey::Shift | NamedKey::Control | NamedKey::Alt => return true,
+                _ => {
+                    self.shell.arrange.menu = back.and(self.shell.arrange.menu.take());
+                    back
+                }
+            };
+            if let Some(act) = act {
+                self.apply(Action::Arrange(act), event_loop);
+            }
+            return true;
+        }
+        if self.shell.arrange.naming.is_some()
+            && self.ui_state.editing.is_some()
+            && let Some(k) = self.edit_key(event, char_key)
+        {
+            self.input.keys.push(k);
+            return true;
+        }
+        match key {
+            NamedKey::Tab => self.ui_state.cycle_focus(shift),
+            NamedKey::Enter | NamedKey::Space if self.ui_state.focus_visible => self.input.activate = true,
+            NamedKey::Escape => {
+                crate::arrange::cancel(&mut self.shell);
+                (self.ui_state.focus, self.ui_state.focus_visible) = (None, false);
+            }
+            _ => {}
+        }
+        true
     }
 
     /// What a key does in a text field of the window; `None`: nothing there.

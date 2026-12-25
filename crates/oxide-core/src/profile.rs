@@ -16,7 +16,7 @@ use crate::downloads::{Asked, DownloadId, Item, State};
 use crate::session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
 use crate::windows::nudge::{self, Bell};
 use crate::windows::{self, Held};
-use crate::{Browser, HistoryEntry};
+use crate::{Browser, GroupColor, HistoryEntry};
 
 /// How many history entries are kept in memory for the palette (all stay on disk).
 const HISTORY_IN_MEMORY: usize = 5000;
@@ -116,6 +116,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
              FROM old_downloads;
          DROP TABLE old_downloads;",
     ),
+    // v8: groups have a colour.
+    Migration::Sql("ALTER TABLE session_groups ADD COLUMN color INTEGER NOT NULL DEFAULT 0;"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -448,8 +450,8 @@ impl Profile {
             )?;
             for (g, grp) in ws.groups.iter().enumerate() {
                 tx.execute(
-                    "INSERT INTO session_groups (win, ws, pos, name, collapsed) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![win, w as i64, g as i64, grp.name, grp.collapsed],
+                    "INSERT INTO session_groups (win, ws, pos, name, collapsed, color) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![win, w as i64, g as i64, grp.name, grp.collapsed, grp.color.number() as i64],
                 )?;
             }
             for (i, t) in ws.tabs.iter().enumerate() {
@@ -486,9 +488,12 @@ impl Profile {
         let rows: Vec<(i64, String, Option<i64>, Option<i64>)> =
             stmt.query_map([win], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
         for (pos, name, active, split) in rows {
-            let mut gs = self.conn.prepare("SELECT name, collapsed FROM session_groups WHERE win = ?1 AND ws = ?2 ORDER BY pos")?;
-            let groups =
-                gs.query_map([win, pos], |r| Ok(SessionGroup { name: r.get(0)?, collapsed: r.get(1)? }))?.collect::<Result<_, _>>()?;
+            let mut gs = self.conn.prepare("SELECT name, collapsed, color FROM session_groups WHERE win = ?1 AND ws = ?2 ORDER BY pos")?;
+            let group = |r: &rusqlite::Row| {
+                let color = GroupColor::of(usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0));
+                Ok(SessionGroup { name: r.get(0)?, color, collapsed: r.get(1)? })
+            };
+            let groups = gs.query_map([win, pos], group)?.collect::<Result<_, _>>()?;
             workspaces.push(SessionWorkspace {
                 name,
                 groups,

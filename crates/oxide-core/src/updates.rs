@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aws_lc_rs::digest;
@@ -58,6 +59,10 @@ struct Shared {
     state: Mutex<State>,
     ready: Mutex<Option<(PathBuf, Release)>>,
     now: tokio::sync::Notify,
+    /// Whether it looks by itself.
+    automatic: AtomicBool,
+    /// `automatic` is another.
+    turned: tokio::sync::Notify,
 }
 
 /// Where new versions are announced, by whom, and where Oxide is.
@@ -91,7 +96,33 @@ impl Updates {
     }
 
     fn with(config: Option<Config>, state: State) -> Self {
-        Self(Arc::new(Shared { config, state: Mutex::new(state), ready: Mutex::default(), now: tokio::sync::Notify::new() }))
+        Self(Arc::new(Shared {
+            config,
+            state: Mutex::new(state),
+            ready: Mutex::default(),
+            now: tokio::sync::Notify::new(),
+            automatic: AtomicBool::new(true),
+            turned: tokio::sync::Notify::new(),
+        }))
+    }
+
+    /// Whether it looks for new versions by itself. [`Updates::look`] works either way.
+    pub fn set_automatic(&self, on: bool) {
+        if self.0.automatic.swap(on, Ordering::SeqCst) != on {
+            self.0.turned.notify_one();
+        }
+    }
+
+    /// Returns when it is time to look: after `wait` by itself, or when it is asked to.
+    async fn due(&self, mut wait: Duration) {
+        loop {
+            let automatic = self.0.automatic.load(Ordering::SeqCst);
+            tokio::select! {
+                () = self.0.now.notified() => return,
+                () = self.0.turned.notified() => wait = wait.min(FIRST),
+                () = tokio::time::sleep(wait), if automatic => return,
+            }
+        }
     }
 
     pub fn state(&self) -> State {
@@ -112,10 +143,7 @@ impl Updates {
         rt.spawn(async move {
             let mut wait = FIRST;
             loop {
-                tokio::select! {
-                    () = me.0.now.notified() => {}
-                    () = tokio::time::sleep(wait) => {}
-                }
+                me.due(wait).await;
                 let set = |s: State| {
                     *me.0.state.lock() = s;
                     changed();
@@ -316,6 +344,20 @@ mod tests {
             }
         });
         at
+    }
+
+    #[tokio::test]
+    async fn it_looks_by_itself_only_if_the_user_wants() {
+        let up = Updates::with(None, State::Idle);
+        let soon = async |wait| tokio::time::timeout(Duration::from_millis(60), up.due(wait)).await.is_ok();
+        assert!(soon(Duration::ZERO).await);
+        up.set_automatic(false);
+        assert!(!soon(Duration::ZERO).await);
+        up.look();
+        assert!(soon(OFTEN).await, "asked by hand");
+        assert!(!soon(Duration::ZERO).await);
+        up.set_automatic(true);
+        assert!(soon(Duration::ZERO).await);
     }
 
     #[tokio::test]

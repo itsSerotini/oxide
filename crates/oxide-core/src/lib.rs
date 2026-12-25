@@ -5,6 +5,7 @@
 //! [`loader::LoadEvent`]s come back through [`Browser::apply_load_event`]. In Phase 5 the
 //! loader moves into sandboxed renderer processes behind IPC.
 
+pub mod arrange;
 pub mod default_browser;
 pub mod devtools;
 pub mod downloads;
@@ -30,6 +31,7 @@ pub mod updates;
 pub mod watchdog;
 pub mod windows;
 
+pub use arrange::{GroupColor, Spot};
 pub use session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
 
 use std::collections::HashMap;
@@ -222,6 +224,7 @@ impl Tab {
 pub struct TabGroup {
     pub id: GroupId,
     pub name: String,
+    pub color: GroupColor,
     pub collapsed: bool,
 }
 
@@ -357,9 +360,9 @@ impl Browser {
         }
         b.essentials[3].audible = true;
 
-        let mut personal = Workspace { name: "Personal".into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None };
+        let mut personal = Workspace::named("Personal");
         let docs = GroupId(b.bump());
-        personal.groups.push(TabGroup { id: docs, name: "Rust docs".into(), collapsed: false });
+        personal.groups.push(TabGroup { id: docs, name: "Rust docs".into(), color: GroupColor::Blue, collapsed: false });
         for (url, group) in [
             ("oxide://tokens", None),
             ("https://news.ycombinator.com", None),
@@ -376,14 +379,14 @@ impl Browser {
         personal.tabs[6].hibernated = true;
         personal.active = Some(personal.tabs[0].id);
 
-        let mut work = Workspace { name: "Work".into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None };
+        let mut work = Workspace::named("Work");
         for url in ["https://linear.app", "https://www.figma.com", "https://vercel.com/dashboard"] {
             let t = b.make_tab(url);
             work.tabs.push(t);
         }
         work.active = Some(work.tabs[0].id);
 
-        let mut research = Workspace { name: "Research".into(), tabs: Vec::new(), groups: Vec::new(), active: None, split: None };
+        let mut research = Workspace::named("Research");
         let t = b.make_tab("https://arxiv.org/list/cs.PL/recent");
         research.active = Some(t.id);
         research.tabs.push(t);
@@ -444,7 +447,8 @@ impl Browser {
 
     fn request_load_with(&mut self, id: TabId, post: Option<PostBody>) {
         let nav = self.next_nav;
-        let Some(t) = self.tab_mut(id) else { return };
+        // (A page goes on in a workspace that isn't shown.)
+        let Some(t) = self.tab_mut_any(id) else { return };
         t.hibernated = false;
         if t.is_internal() {
             t.load = LoadState::Unloaded;
@@ -702,6 +706,18 @@ impl Browser {
         }
     }
 
+    /// Finds out which tabs play sound, frames included.
+    pub fn hear(&mut self, frames: &frames::FrameTree) -> bool {
+        let in_frames: std::collections::HashSet<TabId> =
+            frames.all().filter(|f| f.page().is_some_and(|p| p.players.is_audible())).map(|f| f.root).collect();
+        let mut changed = false;
+        for t in self.essentials.iter_mut().chain(self.workspaces.iter_mut().flat_map(|w| &mut w.tabs)) {
+            let audible = t.page().is_some_and(|p| p.players.is_audible()) || in_frames.contains(&t.id);
+            changed |= std::mem::replace(&mut t.audible, audible) != audible;
+        }
+        changed
+    }
+
     /// A tab of any workspace.
     pub fn tab_any(&self, id: TabId) -> Option<&Tab> {
         self.essentials.iter().chain(self.workspaces.iter().flat_map(|w| &w.tabs)).find(|t| t.id == id)
@@ -742,13 +758,20 @@ impl Browser {
         let id = tab.id;
         let ws = self.workspace_mut();
         tab.opener = ws.active;
-        let at = ws.active.and_then(|a| ws.tabs.iter().position(|t| t.id == a)).map_or(ws.tabs.len(), |i| i + 1);
-        // Inherit the group so tree-style ordering stays intact.
-        tab.group = ws.tabs.get(at.wrapping_sub(1)).and_then(|t| t.group);
-        ws.tabs.insert(at.min(ws.tabs.len()), tab);
+        let after = ws.active;
+        self.put_after(tab, after);
+        id
+    }
+
+    /// Puts a new tab after another, in its group, and in front.
+    fn put_after(&mut self, mut tab: Tab, after: Option<TabId>) {
+        let id = tab.id;
+        let ws = self.workspace_mut();
+        let i = after.and_then(|a| ws.tabs.iter().position(|t| t.id == a));
+        tab.group = i.and_then(|i| ws.tabs[i].group);
+        ws.tabs.insert(i.map_or(ws.tabs.len(), |i| i + 1), tab);
         ws.active = Some(id);
         self.request_load(id);
-        id
     }
 
     /// Closes a tab of any workspace.
@@ -769,19 +792,15 @@ impl Browser {
             // Essentials never close; closing just deselects them.
             let ws = self.workspace_mut();
             if ws.active == Some(id) {
-                ws.active = ws.tabs.first().map(|t| t.id);
+                ws.active = None;
+                self.settle(None);
             }
             return;
         }
+        let near = self.near(id);
         let ws = self.workspace_mut();
-        let Some(i) = ws.tabs.iter().position(|t| t.id == id) else { return };
-        ws.tabs.remove(i);
-        if ws.split == Some(id) {
-            ws.split = None;
-        }
-        if ws.active == Some(id) {
-            ws.active = ws.split.take().or_else(|| ws.tabs.get(i).or_else(|| ws.tabs.get(i.wrapping_sub(1))).map(|t| t.id));
-        }
+        ws.tabs.retain(|t| t.id != id);
+        self.settle(near);
     }
 
     pub fn navigate(&mut self, id: TabId, url: &str) {
@@ -795,7 +814,7 @@ impl Browser {
         if asked_by.is_some() && is_internal_url(url) {
             return;
         }
-        if let Some(t) = self.tab_mut(id) {
+        if let Some(t) = self.tab_mut_any(id) {
             t.note_before();
             t.push_entry(url, Place { asked_by, ..Place::default() });
             t.title = title_for_url(url);
@@ -810,7 +829,7 @@ impl Browser {
     /// Goes `by` entries forward (back if negative), if there are that many. An entry of the
     /// document that is showing isn't loaded: the page goes there itself.
     fn go(&mut self, id: TabId, by: i32) {
-        let Some(t) = self.tab_mut(id) else { return };
+        let Some(t) = self.tab_mut_any(id) else { return };
         let Some(to) = t.cursor.checked_add_signed(by as isize).filter(|&i| i < t.history.len()) else { return };
         let place = t.place(to);
         if place.nav != t.nav || t.nav == 0 {
@@ -837,9 +856,10 @@ impl Browser {
     }
 
     pub fn duplicate(&mut self, id: TabId) {
-        if let Some((url, by)) = self.tab(id).map(|t| (t.url().to_string(), t.place(t.cursor).asked_by)) {
-            self.open_tab_for(&url, by);
-        }
+        let Some((url, by)) = self.tab(id).map(|t| (t.url().to_string(), t.place(t.cursor).asked_by)) else { return };
+        let mut tab = self.make_tab(&url);
+        tab.place_mut().asked_by = by;
+        self.put_after(tab, Some(id));
     }
 
     pub fn toggle_split(&mut self) {
@@ -866,8 +886,9 @@ impl Browser {
     pub fn switch_workspace(&mut self, index: usize) {
         if index < self.workspaces.len() {
             self.active_workspace = index;
-            if let Some(a) = self.workspace().active {
-                self.ensure_loaded(a);
+            // (The second one of a split may have gone to sleep.)
+            for t in [self.workspace().active, self.workspace().split].into_iter().flatten() {
+                self.ensure_loaded(t);
             }
         }
     }
@@ -877,9 +898,10 @@ impl Browser {
     pub fn tick(&mut self, now: Instant) -> bool {
         let ws = self.active_workspace;
         let visible = [self.workspaces[ws].active, self.workspaces[ws].split];
-        for t in self.essentials.iter_mut().chain(self.workspaces[ws].tabs.iter_mut()) {
-            if !visible.contains(&Some(t.id))
-                && !t.audible
+        for t in self.essentials.iter_mut().chain(self.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut())) {
+            if visible.contains(&Some(t.id)) {
+                t.last_active = now;
+            } else if !t.audible
                 && !t.hibernated
                 && !t.is_internal()
                 && self.sleep_after.is_some_and(|after| now.saturating_duration_since(t.last_active) > after)
@@ -963,8 +985,33 @@ mod tests {
         b.tick(later);
         assert!(!b.workspace().tabs[1].hibernated);
         b.sleep_after = Some(std::time::Duration::from_secs(1800));
+        // One that plays music goes on, wherever it is.
+        b.workspaces[1].tabs[1].audible = true;
         b.tick(later);
-        assert!(b.workspace().tabs[1].hibernated);
+        assert!(b.workspace().tabs[1].hibernated && b.workspaces[1].tabs[2].hibernated);
+        assert!(!b.workspaces[1].tabs[1].hibernated);
+        // The one in front was looked at until now.
+        let (front, other) = (b.workspace().tabs[0].id, b.workspace().tabs[2].id);
+        b.navigate(front, "https://front.test/");
+        b.activate(front);
+        b.tick(later);
+        b.activate(other);
+        b.tick(later);
+        assert!(!b.tab(front).unwrap().hibernated);
+    }
+
+    #[test]
+    fn a_duplicate_is_beside_its_tab() {
+        let mut b = Browser::with_demo_session();
+        let tabs = &b.workspace().tabs;
+        let (one, docs) = (tabs[3].id, tabs[3].group);
+        b.duplicate(one);
+        let copy = &b.workspace().tabs[4];
+        assert_eq!((copy.url(), copy.group, b.workspace().active), ("https://doc.rust-lang.org/std/index.html", docs, Some(copy.id)));
+        let pinned = b.essentials[0].id;
+        b.duplicate(pinned);
+        let last = b.workspace().tabs.last().unwrap();
+        assert_eq!((last.url(), last.group), ("https://github.com", None));
     }
 
     #[test]

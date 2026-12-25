@@ -21,6 +21,8 @@ pub struct Field {
     /// How far it is scrolled, and whether the caret is to be brought into view.
     scroll: (f32, f32),
     follow: bool,
+    /// A double click chose a word: the pointer that is still down doesn't change that.
+    word: bool,
     /// What it was, with the caret: before each run of typing.
     undo: Vec<(String, usize)>,
     /// What kind of keys came last: those of a kind are undone together (0: each alone).
@@ -117,6 +119,13 @@ impl Field {
         self.anchor = self.caret;
         self.text.replace_range(range, with);
         true
+    }
+
+    /// Where the word at `i` starts and ends, without the space after it.
+    fn word_at(&self, i: usize) -> (usize, usize) {
+        let s = &self.text;
+        let start = word_before(s, after(s, i));
+        (start, s[start..].find(|c| !is_word(c)).map_or(s.len(), |n| (start + n).max(i)))
     }
 
     fn go(&mut self, to: usize, select: bool) {
@@ -330,13 +339,14 @@ pub fn text_field(ui: &mut Ui, key: Id, r: Rect, value: &str, o: Options<'_>) ->
         scroll = f.scroll;
         // The pointer puts the caret, and selects.
         let held = ui.state.active == Some(key) && ui.input.down;
-        if (resp.press_started || held && ui.input.mouse_moved)
+        if (resp.press_started || held && ui.input.mouse_moved && !f.word)
             && let Some(m) = ui.input.mouse
         {
             let at = f.place(ui, &style, m.x - inner.x + scroll.0, m.y - inner.y + scroll.1);
             f.go(at, !resp.press_started || ui.input.shift);
-            if resp.press_started && ui.input.double_click {
-                (f.anchor, f.caret) = (word_before(&f.text, after(&f.text, at)), word_after(&f.text, at));
+            f.word = resp.press_started && ui.input.double_click;
+            if f.word {
+                (f.anchor, f.caret) = f.word_at(at);
             }
             f.since = Some(ui.now);
             // (A drag past the edge scrolls.)
@@ -398,7 +408,10 @@ pub fn text_field(ui: &mut Ui, key: Id, r: Rect, value: &str, o: Options<'_>) ->
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::ui::Input;
 
     fn press(f: &mut Field, keys: &[EditKey]) -> Option<String> {
         let mut copied = None;
@@ -406,6 +419,37 @@ mod tests {
             f.key(k, true, &mut copied);
         }
         copied
+    }
+
+    #[test]
+    fn a_double_click_selects_the_word() {
+        let (key, r) = (crate::ui::id("field"), Rect::new(0.0, 0.0, 300.0, 32.0));
+        let mut state = crate::ui::UiState::default();
+        let (mut text, mut clicks) = (oxide_gfx::TextSystem::new(), crate::ui::DoubleClick::default());
+        let start = Instant::now();
+        let mut frame = |x: f32, input: Input| {
+            let input = Input { mouse: Some(oxide_gfx::Point { x, y: 16.0 }), mouse_moved: true, ..input };
+            let mut scene = oxide_gfx::Scene::default();
+            let theme = crate::tokens::Theme::new(crate::tokens::ThemeMode::Dark);
+            let mut ui = Ui::new(&mut scene, &mut text, theme, &input, &mut state, start);
+            text_field(&mut ui, key, r, "one two three", Options::default());
+            ui.finish();
+            state.editing.is_some().then(|| state.fields.get(&key).map(|f| f.text[f.selected()].to_string())).flatten()
+        };
+        frame(50.0, Input::default());
+        let mut press = |ms: u64, x: f32| {
+            let double = clicks.press(start + Duration::from_millis(ms), Some(oxide_gfx::Point { x, y: 16.0 }));
+            frame(x, Input { down: true, pressed: true, double_click: double, ..Input::default() });
+            // The hand trembles.
+            let is = frame(x + 1.0, Input { down: true, ..Input::default() });
+            frame(x + 1.0, Input { released: true, ..Input::default() });
+            is.unwrap_or_default()
+        };
+        assert_ne!(press(0, 50.0), "two");
+        assert_eq!(press(200, 51.0), "two");
+        assert_ne!(press(300, 51.0), "two", "a third press begins anew");
+        assert_ne!(press(900, 51.0), "two", "too late");
+        assert_ne!(press(1000, 60.0), "two", "too far");
     }
 
     #[test]
