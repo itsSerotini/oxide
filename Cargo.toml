@@ -67,11 +67,8 @@ thiserror = "2.0"
 
 # --- memory & data structures (hot paths) ---
 smallvec = { version = "1.15", features = ["union", "const_generics", "serde"] }
-bumpalo = { version = "3.20", features = ["collections"] }   # planned: arena layout tree (NEXT_STEPS Milestone 4)
 string_cache = "0.8"
-indexmap = "2.15"                                             # planned: ordered style maps (Milestone 4)
 parking_lot = "0.12"
-lru = "0.16"                                                  # planned: shared cache eviction (Milestone 4)
 
 # --- Phase 2: networking & security ---
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "fs", "sync"] }
@@ -119,7 +116,6 @@ simplecss = "0.2.2"         # the style sheet parser usvg uses: SVGs are measure
 base64 = "0.22"
 percent-encoding = "2.3"
 rayon = "1.12"
-unicode-segmentation = "1.14"   # planned: UAX #29 word/grapheme breaks for selection and justify (Milestone 3)
 
 # --- Phase 4/5: JS, persistence, IPC ---
 # JavaScript and WebAssembly. Pinned exactly: its build script downloads the prebuilt V8
