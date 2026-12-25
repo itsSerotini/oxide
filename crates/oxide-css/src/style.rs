@@ -412,6 +412,8 @@ pub struct ComputedStyle {
     /// For a `::backdrop`: whose it is.
     pub backdrop_of: Option<NodeId>,
     pub border_collapse: bool,
+    /// `caption-side: bottom`: a table's caption is below its rows.
+    pub caption_bottom: bool,
     /// `table-layout: fixed`: the first row alone decides the columns.
     pub table_layout_fixed: bool,
 
@@ -534,6 +536,7 @@ impl ComputedStyle {
             top_layer: 0,
             backdrop_of: None,
             border_collapse: false,
+            caption_bottom: false,
             table_layout_fixed: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Nowrap,
@@ -589,6 +592,7 @@ impl ComputedStyle {
             list_style_position: parent.list_style_position,
             border_spacing: parent.border_spacing,
             border_collapse: parent.border_collapse,
+            caption_bottom: parent.caption_bottom,
             custom: parent.custom.clone(),
             ..Self::initial()
         }
@@ -647,7 +651,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
         "white-space" => white_space, "overflow-wrap" => overflow_wrap, "word-wrap" => overflow_wrap, "word-break" => word_break_all, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
         "vertical-align" => vertical_align, "list-style-type" => list_style_type, "list-style-position" => list_style_position,
-        "border-spacing" => border_spacing, "border-collapse" => border_collapse, "table-layout" => table_layout_fixed, "outline-width" => outline_width, "outline-style" => outline_style,
+        "border-spacing" => border_spacing, "border-collapse" => border_collapse, "caption-side" => caption_bottom, "table-layout" => table_layout_fixed, "outline-width" => outline_width, "outline-style" => outline_style,
         "outline-color" => outline_color, "outline-offset" => outline_offset, "cursor" => cursor,
         "flex-direction" => flex_direction, "flex-wrap" => flex_wrap, "flex-grow" => flex_grow, "flex-shrink" => flex_shrink,
         "flex-basis" => flex_basis, "order" => order, "text-overflow" => text_ellipsis, "-webkit-line-clamp" => line_clamp, "-webkit-box-orient" => legacy_box_vertical, "justify-content" => justify_content, "align-items" => align_items,
@@ -683,6 +687,7 @@ fn is_inherited(name: &str) -> bool {
             | "list-style-position"
             | "border-spacing"
             | "border-collapse"
+            | "caption-side"
             | "cursor"
     )
 }
@@ -1424,6 +1429,14 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                 _ => None,
             }
         ),
+        "caption-side" => set!(
+            s.caption_bottom,
+            match keyword(v).as_deref() {
+                Some("bottom") => Some(true),
+                Some("top") => Some(false),
+                _ => None,
+            }
+        ),
         "table-layout" => set!(
             s.table_layout_fixed,
             match keyword(v).as_deref() {
@@ -1827,6 +1840,7 @@ thead { display: table-header-group; vertical-align: middle; }
 tbody { display: table-row-group; vertical-align: middle; }
 tfoot { display: table-footer-group; vertical-align: middle; }
 tr { display: table-row; vertical-align: inherit; }
+:is(table, thead, tbody, tfoot, tr) > form { display: none !important; }
 td, th { display: table-cell; padding: 1px; vertical-align: inherit; }
 th { font-weight: bold; text-align: -webkit-center; }
 col { display: table-column; }

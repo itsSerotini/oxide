@@ -373,28 +373,32 @@ fn collect_statics(frag: &Fragment, at: (f32, f32), shift: u32, all: bool, out: 
     }
 }
 
-/// Whether anything inside `b` is laid out differently when its height changes.
-fn uses_height(b: &LayoutBox) -> bool {
+/// The boxes directly in `b`, those in its lines included.
+fn boxes_in(b: &LayoutBox) -> impl Iterator<Item = &LayoutBox> {
+    let inline = if let BoxKind::Inline(items) = &b.kind { items.as_slice() } else { &[] };
+    let atomics = inline.iter().filter_map(|i| if let InlineItem::Atomic { lbox, .. } = i { Some(&**lbox) } else { None });
+    b.children.iter().chain(atomics)
+}
+
+/// Whether a child of `b` is as high as a share of it.
+fn shares_height(b: &LayoutBox) -> bool {
     fn percent(s: &ComputedStyle) -> bool {
         let p = |l: LPA| l.lp().is_some_and(|l| l.percent != 0.0);
         p(s.height) || p(s.min_height) || s.max_height.is_some_and(|l| l.percent != 0.0)
     }
-    fn children(b: &LayoutBox) -> impl Iterator<Item = &LayoutBox> {
-        let inline = if let BoxKind::Inline(items) = &b.kind { items.as_slice() } else { &[] };
-        let atomics = inline.iter().filter_map(|i| if let InlineItem::Atomic { lbox, .. } = i { Some(&**lbox) } else { None });
-        b.children.iter().chain(atomics)
-    }
-    fn flows(b: &LayoutBox) -> bool {
-        children(b).any(|c| percent(&c.style) || (c.node.is_none() && flows(c)))
-    }
+    boxes_in(b).any(|c| percent(&c.style) || (c.node.is_none() && shares_height(c)))
+}
+
+/// Whether anything inside `b` is laid out differently when its height changes.
+fn uses_height(b: &LayoutBox) -> bool {
     fn positions(b: &LayoutBox) -> bool {
-        children(b).any(|c| c.is_out_of_flow() || (c.style.position == Position::Static && positions(c)))
+        boxes_in(b).any(|c| c.is_out_of_flow() || (c.style.position == Position::Static && positions(c)))
     }
     let s = &b.style;
     matches!(b.kind, BoxKind::Flex)
         || s.overflow_x != Overflow::Visible
         || s.overflow_y != Overflow::Visible
-        || flows(b)
+        || shares_height(b)
         || (s.position != Position::Static && positions(b))
 }
 
@@ -476,7 +480,8 @@ fn collapse(a: f32, b: f32) -> f32 {
 
 fn establishes_bfc(b: &LayoutBox) -> bool {
     let s = &b.style;
-    b.is_float()
+    b.attrs.item
+        || b.is_float()
         || b.is_out_of_flow()
         || s.overflow_x != Overflow::Visible
         || s.overflow_y != Overflow::Visible
@@ -1110,6 +1115,11 @@ impl<'t> Ctx<'t, '_> {
     /// container settled on, laying it out again if anything inside depends on it.
     fn set_height(&mut self, b: &'t LayoutBox, cb: (f32, Option<f32>), w: Option<f32>, f: &mut Fragment, h: f32) {
         if (f.rect.h - h).abs() < 0.5 {
+            // A height that only came from the contents was unknown to them until now.
+            let unknown = b.style.height.lp().is_none_or(|l| l.percent != 0.0);
+            if unknown && takes_height(b) && shares_height(b) && self.may_redo() {
+                *f = self.redo(|c| c.block_at_height(b, cb, w, h));
+            }
             return;
         }
         if !takes_height(b) {
@@ -2082,6 +2092,8 @@ impl<'t> Ctx<'t, '_> {
                     let cy = match align {
                         Alignment::Center => (cross - item_cross) / 2.0,
                         Alignment::FlexEnd | Alignment::End | Alignment::SelfEnd => cross - item_cross,
+                        // Laid out at this height already.
+                        _ if single_line && spec_h.is_some() && takes_height(it.b) && stretches(it.b, &it.mg) => 0.0,
                         _ if stretches(it.b, &it.mg) => {
                             let h = clamp_height(&it.b.style, cross - it.mg.t - it.mg.b, content_w, spec_h);
                             self.set_height(it.b, (content_w, spec_h), Some(it.target.max(0.0)), f, h);
@@ -2205,6 +2217,11 @@ impl<'t> Ctx<'t, '_> {
         let mut rows: Vec<(&LayoutBox, Vec<&LayoutBox>)> = Vec::new();
         let mut captions = Vec::new();
         let mut implicit: Vec<&LayoutBox> = Vec::new();
+        fn end_row<'a>(rows: &mut Vec<(&'a LayoutBox, Vec<&'a LayoutBox>)>, cells: &mut Vec<&'a LayoutBox>, table: &'a LayoutBox) {
+            if !cells.is_empty() {
+                rows.push((table, std::mem::take(cells)));
+            }
+        }
         fn collect<'a>(
             bx: &'a LayoutBox,
             rows: &mut Vec<(&'a LayoutBox, Vec<&'a LayoutBox>)>,
@@ -2215,25 +2232,24 @@ impl<'t> Ctx<'t, '_> {
             for c in &bx.children {
                 match (&c.kind, c.style.display) {
                     (BoxKind::TableRow, _) => {
-                        if !implicit.is_empty() {
-                            rows.push((table, std::mem::take(implicit)));
-                        }
+                        end_row(rows, implicit, table);
                         let cells = c.children.iter().filter(|x| matches!(x.kind, BoxKind::TableCell)).collect();
                         rows.push((c, cells));
                     }
                     (BoxKind::TableCell, _) => implicit.push(c),
                     (_, Display::TableCaption) => captions.push(c),
                     (_, Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup) => {
-                        collect(c, rows, captions, implicit, table)
+                        // Cells on both sides of its edges don't share a row.
+                        end_row(rows, implicit, table);
+                        collect(c, rows, captions, implicit, table);
+                        end_row(rows, implicit, table);
                     }
                     _ => {}
                 }
             }
         }
         collect(b, &mut rows, &mut captions, &mut implicit, b);
-        if !implicit.is_empty() {
-            rows.push((b, implicit));
-        }
+        end_row(&mut rows, &mut implicit, b);
         (rows, captions)
     }
 
@@ -2369,7 +2385,7 @@ impl<'t> Ctx<'t, '_> {
         let bdpd = border(s).h() + padding(s, cb_w).h();
         let avail = if width_fixed { avail_w } else { (cb_w - bdpd - margins(s, cb_w).l - margins(s, cb_w).r).max(0.0) };
         let target = (avail - spacing_total).max(0.0);
-        let cols: Vec<f32> = if ncols == 0 {
+        let mut cols: Vec<f32> = if ncols == 0 {
             Vec::new()
         } else if s.table_layout_fixed && s.width.lp().is_some() {
             self.fixed_columns(b, &slots, ncols, target)
@@ -2387,16 +2403,29 @@ impl<'t> Ctx<'t, '_> {
         } else {
             mins.clone()
         };
-        let table_w = cols.iter().sum::<f32>() + if ncols > 0 { spacing_total } else { 0.0 };
+        let mut table_w = cols.iter().sum::<f32>() + if ncols > 0 { spacing_total } else { 0.0 };
+        let caption_w = self.captions_width(&captions) - bdpd;
+        if !width_fixed && table_w < caption_w {
+            for c in &mut cols {
+                *c += (caption_w - table_w) / ncols as f32;
+            }
+            table_w = caption_w;
+        }
         let content_w = if width_fixed { avail_w.max(table_w) } else { table_w };
 
         let mut y = 0.0f32;
-        for cap in &captions {
-            let mut f = self.block(cap, content_w, None, &mut Bfc::default(), (0.0, 0.0), Some(content_w), false);
-            f.rect.x = off.0;
-            f.rect.y = off.1 + y;
-            y += f.rect.h;
+        // Captions are as wide as the table with its border.
+        let caption = |me: &mut Self, frag: &mut Fragment, cap: &'t LayoutBox, y: &mut f32| {
+            let w = content_w + bdpd;
+            let mut f = me.block(cap, w, None, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
+            f.rect.x = 0.0;
+            f.rect.y = off.1 + *y;
+            *y += f.rect.h;
             frag.inside().children.push(f);
+        };
+        let (below, above): (Vec<&LayoutBox>, Vec<&LayoutBox>) = captions.iter().partition(|c| c.style.caption_bottom);
+        for cap in above {
+            caption(self, frag, cap, &mut y);
         }
         y += if ncols > 0 { spacing } else { 0.0 };
         let mut col_x = Vec::with_capacity(ncols + 1);
@@ -2468,6 +2497,11 @@ impl<'t> Ctx<'t, '_> {
             };
             f.shift_content(dy);
             f.rect.h = h;
+            // What the cell hides is what sticks out of all of it.
+            let edges = f.border_widths[0] + f.border_widths[2];
+            if let Some(clip) = &mut f.clip {
+                clip.h = h - edges;
+            }
             f.rect.x = off.0 + col_x[sl.col];
             f.rect.y = off.1 + row_y[sl.row];
             if frag.baseline.is_none() {
@@ -2475,7 +2509,15 @@ impl<'t> Ctx<'t, '_> {
             }
             frag.inside().children.push(f);
         }
+        for cap in below {
+            caption(self, frag, cap, &mut y);
+        }
         (content_w, y)
+    }
+
+    /// What the captions of a table need at least: it is never narrower.
+    fn captions_width(&mut self, captions: &[&'t LayoutBox]) -> f32 {
+        captions.iter().map(|c| self.intrinsic(c).0).fold(0.0, f32::max)
     }
 
     // ---- intrinsic sizes ---------------------------------------------------------------
@@ -2575,12 +2617,13 @@ impl<'t> Ctx<'t, '_> {
                     (mn, mx)
                 }
                 BoxKind::Table => {
-                    let (rows, _) = Self::table_rows(b);
+                    let (rows, captions) = Self::table_rows(b);
                     let (slots, ncols) = self.table_slots(&rows);
                     let (mins, maxs) = self.table_columns(&slots, ncols);
                     let spacing = if s.border_collapse { 0.0 } else { s.border_spacing };
                     let sp = spacing * (mins.len() as f32 + 1.0);
-                    (mins.iter().sum::<f32>() + sp, maxs.iter().sum::<f32>() + sp)
+                    let least = self.captions_width(&captions) - edges;
+                    ((mins.iter().sum::<f32>() + sp).max(least), (maxs.iter().sum::<f32>() + sp).max(least))
                 }
             };
             (mn + edges, mx + edges)
@@ -3191,6 +3234,54 @@ mod tests {
     }
 
     #[test]
+    fn a_stretched_cell_cuts_off_only_what_sticks_out_of_it() {
+        // Hacker News: the tails of the letters were cut off.
+        let d = lay(
+            "<!doctype html><table><tr><td style='height:40px'><td style='overflow:hidden;border:1px solid'>x</table>",
+            &format!("{RESET}table{{border-spacing:0}}td{{padding:0;vertical-align:middle}}"),
+            400.0,
+        );
+        let clips: Vec<_> = d.geometry.spaces.iter().map(|s| (s.clip.y, s.clip.h)).collect();
+        assert_eq!(clips, [(1.0, 38.0)]);
+        assert_eq!(texts(&d)[0].2, 10.0, "a line of 20px in the middle");
+    }
+
+    #[test]
+    fn what_is_no_cell_gets_one() {
+        // Wikipedia's pictures: a table of a link and a caption below it.
+        let css = "figure{display:table;border:1px solid;margin:0;float:right}figure a{display:block}\
+                   figcaption{display:table-caption;caption-side:bottom;background:#030000}\
+                   img{width:50px;height:30px;max-width:calc(100% - 6px);margin:3px;background:#010000}";
+        let html =
+            "<!doctype html><figure><b style='position:absolute'></b> <a><img></a> <figcaption>aa aa aa aa aa aa</figcaption></figure>";
+        let r = by_red(&lay(html, &format!("{RESET}{css}"), 400.0));
+        assert_eq!((r[&1].x, r[&1].w, r[&1].h), (400.0 - 58.0 + 4.0, 50.0, 30.0));
+        assert_eq!((r[&3].x, r[&3].w), (400.0 - 58.0, 58.0), "as wide as the picture's box, not as its own words");
+        assert!(r[&3].y >= r[&1].bottom() + 3.0, "below the picture");
+        // The same on top; and a long word makes the table wider.
+        let r = by_red(&lay(&html.replace("aa aa", "aaaaaaaaaaaaaaaaaaaa"), &format!("{RESET}{css}figcaption{{caption-side:top}}"), 400.0));
+        assert!(r[&3].bottom() <= r[&1].y && r[&3].w == 100.0, "{r:?}");
+        // Neighbours share a cell, whatever is between two rows makes a row, and a row
+        // group and a row do it too. A form or blanks between them are nothing.
+        let css = "u{display:table;border-spacing:0}s{display:table-row}q{display:table-cell;width:10px;height:10px}p{display:table-row-group}\
+                   i{display:block;width:20px;height:5px}";
+        let c = |n: u8| format!("<i style='background:#{n:02x}0000'></i>");
+        let html = format!(
+            "<!doctype html><u>{}{}<s><q></q> {}</s> {}<p>{}</p></u><table><form></form><tr><td style='background:#090000;padding:0;height:7px'>",
+            c(1),
+            c(2),
+            c(3),
+            c(4),
+            c(5)
+        );
+        let r = by_red(&lay(&html, &format!("{RESET}{css}table{{border-spacing:0}}"), 400.0));
+        let at = |n: u8| (r[&n].x, r[&n].y);
+        assert_eq!([at(1), at(2), at(3), at(4)], [(0.0, 0.0), (0.0, 5.0), (20.0, 10.0), (0.0, 20.0)]);
+        assert_eq!(at(5), (0.0, 25.0));
+        assert_eq!(at(9).0, 0.0);
+    }
+
+    #[test]
     fn fixed_tables_take_their_columns_from_the_first_row() {
         // GitHub's list of files: long commit messages must not widen it.
         let css = "table{table-layout:fixed;width:100%;border-spacing:0}td{padding:0;height:10px}";
@@ -3706,6 +3797,32 @@ mod tests {
             &["a", "b", "c", "d"],
         );
         assert_eq!(h, [(100.0, 0.0), (40.0, 100.0), (30.0, 180.0), (30.0, 270.0)]);
+    }
+
+    #[test]
+    fn items_keep_their_floats_and_share_the_height_these_give() {
+        // DuckDuckGo's squares: a float as high as the item is wide, before a picture
+        // that takes all of the item's height.
+        let square = |id: &str| {
+            format!(
+                "<div id={id} style='width:100px'><div style='float:left;padding-top:100%'></div><div id={id}i style='height:100%'></div></div>"
+            )
+        };
+        let h = heights(
+            &format!(
+                "<div style='display:flex;flex-wrap:wrap'>{}</div><div style='display:grid;grid-template-columns:100px'>{}</div>\
+                 <div style='display:flex;align-items:flex-start'>{}</div>",
+                square("a"),
+                square("b"),
+                square("c")
+            ),
+            &["a", "ai", "b", "bi", "c", "ci"],
+        );
+        // An item that isn't stretched has no height to share.
+        assert_eq!(h, [(100.0, 0.0), (100.0, 0.0), (100.0, 100.0), (100.0, 100.0), (100.0, 200.0), (0.0, 200.0)]);
+        // Nor do an item's margins collapse with those inside it.
+        let h = heights("<div style='display:flex'><div id=a><p id=b style='margin:10px 0;height:5px'></p></div></div>", &["a", "b"]);
+        assert_eq!(h, [(25.0, 0.0), (5.0, 10.0)]);
     }
 
     #[test]

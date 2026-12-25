@@ -849,6 +849,7 @@ fn inherited_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.list_style_position != b.list_style_position
         || a.border_spacing != b.border_spacing
         || a.border_collapse != b.border_collapse
+        || a.caption_bottom != b.caption_bottom
         || a.custom != b.custom
 }
 

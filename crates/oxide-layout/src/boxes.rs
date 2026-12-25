@@ -114,11 +114,13 @@ pub struct Attrs {
     pub span: usize,
     /// A list item's number.
     pub ordinal: i64,
+    /// An item of a flex container or grid: it keeps its floats and margins to itself.
+    pub item: bool,
 }
 
 impl Attrs {
     /// Those of a box without an element.
-    const NONE: Self = Self { button: false, colspan: 1, rowspan: 1, span: 1, ordinal: 1 };
+    const NONE: Self = Self { button: false, colspan: 1, rowspan: 1, span: 1, ordinal: 1, item: false };
 
     fn of(doc: &Document, n: NodeId, style: &ComputedStyle) -> Self {
         let Some(e) = doc.element(n) else { return Self::NONE };
@@ -132,6 +134,7 @@ impl Attrs {
             rowspan: number("rowspan").min(65534),
             span: number("span").clamp(1, 1000),
             ordinal: if numbered { ordinal(doc, n) } else { 1 },
+            item: false,
         }
     }
 }
@@ -295,7 +298,8 @@ impl<'a> Builder<'a> {
         Some(match kind_hint {
             Some(BoxKind::Flex) => {
                 // Every in-flow child of a flex container is a flex item (anonymous for text).
-                let kids = self.block_level_children(children, &style, true);
+                let mut kids = self.block_level_children(children, &style, true);
+                kids.iter_mut().for_each(|k| k.attrs.item = true);
                 LayoutBox {
                     node: Some(n),
                     attrs: Attrs::of(self.doc, n, &style),
@@ -307,8 +311,20 @@ impl<'a> Builder<'a> {
                 }
             }
             Some(kind @ (BoxKind::Table | BoxKind::TableRow)) => {
-                let kids = self.block_level_children(children, &style, false);
+                let kids = in_cells(self.block_level_children(children, &style, false), &style);
                 LayoutBox { node: Some(n), attrs: Attrs::of(self.doc, n, &style), style, kind, children: kids, link, order: 0 }
+            }
+            None if is_row_group(style.display) => {
+                let kids = in_cells(self.block_level_children(children, &style, false), &style);
+                LayoutBox {
+                    node: Some(n),
+                    attrs: Attrs::of(self.doc, n, &style),
+                    style,
+                    kind: BoxKind::Block,
+                    children: kids,
+                    link,
+                    order: 0,
+                }
             }
             Some(BoxKind::TableCell) | None => {
                 let mut b = self.container(n, style, children, link);
@@ -625,6 +641,51 @@ impl<'a> Builder<'a> {
         out.append(&mut absolute);
         out
     }
+}
+
+fn is_row_group(d: Display) -> bool {
+    matches!(d, Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup)
+}
+
+/// The children of a table, row group or row (`parent`), with what has no place there in
+/// cells of its own: `<figure style="display: table"><img>` (CSS Tables 3 §2.2). Cells
+/// outside a row make one by themselves in layout.
+fn in_cells(kids: Vec<LayoutBox>, parent: &ComputedStyle) -> Vec<LayoutBox> {
+    let in_row = parent.display == Display::TableRow;
+    let belongs = |b: &LayoutBox| match (&b.kind, b.style.display) {
+        (BoxKind::Replaced(_), _) => false,
+        (BoxKind::TableCell, _) => true,
+        (BoxKind::TableRow, _) | (_, Display::TableCaption | Display::TableColumn | Display::TableColumnGroup) => !in_row,
+        (_, d) => !in_row && is_row_group(d),
+    };
+    if kids.iter().all(|b| belongs(b) || b.is_out_of_flow()) {
+        return kids;
+    }
+    let cell = |children: Vec<LayoutBox>| {
+        let mut style = ComputedStyle::inherit(parent);
+        style.display = Display::TableCell;
+        LayoutBox { node: None, attrs: Attrs::NONE, style: Arc::new(style), kind: BoxKind::TableCell, children, link: None, order: 0 }
+    };
+    let (mut out, mut run) = (Vec::new(), Vec::new());
+    for b in kids {
+        if belongs(&b) {
+            // What is out of flow makes no cell.
+            if run.iter().all(LayoutBox::is_out_of_flow) {
+                out.append(&mut run);
+            } else {
+                out.push(cell(std::mem::take(&mut run)));
+            }
+            out.push(b);
+        } else {
+            run.push(b);
+        }
+    }
+    if run.iter().all(LayoutBox::is_out_of_flow) {
+        out.append(&mut run);
+    } else {
+        out.push(cell(run));
+    }
+    out
 }
 
 /// Whether inline content would produce anything visible (not just collapsible spaces).
