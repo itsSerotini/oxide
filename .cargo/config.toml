@@ -5,6 +5,6 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [env]
 # SHA-256 of the archive the `v8` crate downloads for x86-64 Windows, as published on
-# https://github.com/denoland/rusty_v8/releases. Changes with every V8 update (README,
+# https://github.com/denoland/rusty_v8/releases. Changes with every V8 update (docs/development.md,
 # "Updating V8"). Other platforms use another file: set this variable to its hash there.
 RUSTY_V8_ARCHIVE_SHA256 = "6eda664328789d105601de0388a136ab603c291a1ae2b77e6be99faae0b71745"

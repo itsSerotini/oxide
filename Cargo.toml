@@ -123,7 +123,7 @@ unicode-segmentation = "1.14"   # planned: UAX #29 word/grapheme breaks for sele
 
 # --- Phase 4/5: JS, persistence, IPC ---
 # JavaScript and WebAssembly. Pinned exactly: its build script downloads the prebuilt V8
-# of this version (README, "Updating V8"), and .cargo/config.toml holds that file's hash.
+# of this version (docs/development.md, "Updating V8"), and .cargo/config.toml holds that file's hash.
 v8 = "=158.1.0"
 rusqlite = { version = "0.44", features = ["bundled"] }
 # crypto.getRandomValues: the OS CSPRNG (BCryptGenRandom on Windows).

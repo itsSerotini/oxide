@@ -1,0 +1,122 @@
+# What Oxide can do
+
+The details, part by part. The short version is in the [README](../README.md), and the state of the code in [HANDOFF.md](../HANDOFF.md).
+
+**Networking** (`oxide-net`)
+- HTTP/1.1 and HTTP/2 over `hyper`, negotiated with ALPN; TLS via `rustls` with the `aws-lc-rs` provider and post-quantum key exchange (X25519MLKEM768) where the server supports it.
+- HTTPS-Only mode by default: `http://` URLs and redirects are upgraded. It can be loosened for all sites or for one.
+- Redirects (up to 20), timeouts, a 32 MiB body cap, streaming progress, and gzip/deflate/brotli decoding.
+- HTTP cache with revalidation (`ETag`, `Last-Modified`) and `Vary`: a 64 MiB in-memory LRU backed by a 256 MB on-disk tier.
+- Cookie jar partitioned by top-level site (registrable domain from the public-suffix list), with `SameSite`, `Secure`, `HttpOnly` and persistent cookies; cookies for a public suffix are refused.
+- CORS for script requests, including preflights and credentialed requests.
+- WebSocket client connections (RFC 6455) for pages, made by the browser with the page's cookies, origin and HTTPS policy.
+- Ad and tracker blocking for every kind of request, with EasyList, EasyPrivacy, 13 more lists to pick from and your own rules. The lists update themselves. The shield next to the star counts what was blocked; its panel says what and by which list, and turns it off for a site or everywhere.
+- Charset detection: BOM, `Content-Type`, `<meta>` prescan, then UTF-8.
+
+**HTML and CSS** (`oxide-html`, `oxide-css`)
+- Byte-oriented HTML5 tokenizer and an error-tolerant tree builder producing an arena DOM, with a mutation API for scripts.
+- CSS Syntax Level 3 tokenizer and parser; `@media` and `@import` (fetched concurrently).
+- Selectors: type, class, id, attribute (all operators), combinators, structural pseudo-classes, `:not()`/`:is()`/`:where()`, `::before`/`::after`, and live `:hover`, `:active`, `:focus` and `:focus-visible`.
+- Media Queries Level 4, including range syntax and `prefers-color-scheme`.
+- `calc()`/`min()`/`max()`/`clamp()`, custom properties with `var()`, modern and legacy colour syntax.
+- Cascade with origins, `!important`, presentational hints and quirks-mode table rules; selector matching runs in parallel with `rayon`. Hover and focus changes restyle incrementally.
+- Shadow DOM style scoping: each shadow tree's `<style>` sheets apply inside it only, with `:host`, `:host()` and `::slotted()`.
+
+**Layout** (`oxide-layout`)
+- Block flow with margin collapsing, floats and block formatting contexts.
+- Inline layout: `white-space` modes, line breaking, baseline alignment, inline backgrounds and borders.
+- Flexbox (row/column, wrap, grow/shrink, gaps, alignment) including `align-content`, CSS Grid (tracks with `fr`, `minmax()` and `repeat(auto-fill)`, named areas, auto-placement), automatic table layout with `colspan`, `rowspan` and `border-collapse`, and relative, absolute and fixed positioning with `z-index`.
+- `text-align: justify`, `overflow-wrap` and `word-break`; scroll containers (`overflow: auto`) that scroll with the wheel.
+- Layout runs on its own thread; media queries and viewport units follow the window size.
+- Overflow clipping, list markers, replaced elements (images, form controls) and a flat display list with hit-testing regions.
+- Iframes laid out and painted inside their box, in the page's paint order; modal dialogs on top of everything; shadow hosts render their flat tree (slots, fallback content).
+- Multi-line `<textarea>` with wrapping, scrolling to the caret, selections and IME composition.
+
+**Rendering** (`oxide-gfx`)
+- A single instanced SDF pipeline for rounded rectangles, borders, gradients, soft shadows and stroked icons.
+- Text shaping and rasterisation through `glyphon` / cosmic-text, with a shared glyph atlas and shaping caches.
+- Images as GPU textures: PNG, JPEG, GIF (first frame), WebP, ICO, BMP, SVG via `resvg`, and `data:` URLs; `background-image` and `mask-image` with size, position and repeat.
+- Linear, radial and repeating gradients, `box-shadow`, per-corner `border-radius`, 2D `transform` (translate and scale) and `@font-face` web fonts (WOFF2, WOFF, TrueType, OpenType).
+- CSS transitions, `@keyframes` animations and `element.animate()`; `transform` and `opacity` move without a layout.
+- On-demand rendering with FIFO (vsync) presentation; an idle window draws nothing, and only what changed is painted again.
+
+**JavaScript and interaction** (`oxide-js`, `oxide-core`)
+- V8 with a per-page event loop: timers, `requestAnimationFrame`, promises and microtasks, `DOMContentLoaded` and `load`.
+- WebAssembly (including streaming compilation), `Intl`, and dedicated Web Workers.
+- A time limit per script task and a memory limit per page: a runaway page fails alone.
+- ES modules (`<script type=module>`, `import`, dynamic `import()`, import maps), custom elements and Shadow DOM.
+- DOM bindings for nodes, events (capture and bubble), `classList`, `dataset`, `style`, `innerHTML`, `MutationObserver`, `fetch`/`XMLHttpRequest` with byte-exact bodies, `URL`, `FormData`, `Blob`, `TextEncoder`/`TextDecoder`, `localStorage` (persisted per origin), `WebSocket`, canvas 2D and more.
+- Iframes: frames of the page's own origin share its renderer and can be reached by scripts; other origins and sandboxed frames run in their own process, and `postMessage` to them goes through the browser, which checks origins.
+- `document.write`, `<dialog>`, the session history (`pushState`, `popstate`, Back and Forward within a page), and typing in date and time fields.
+- Pointer, focus and keyboard events routed to the page; editable text fields with click-to-place caret, selection, copy/cut/paste and IME; a `<select>` popup; keyboard scrolling; checkboxes, radios, labels and GET/POST form submission.
+
+**Process isolation and persistence**
+- Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `postcard` frames, which the browser decodes as untrusted input. On Windows that process has no network and can't read your files. Networking, cookies, styling, layout and painting stay in the browser process.
+- On Windows, renderers drop their privileges, run at Low integrity and sit in a job object with memory and UI limits. A crashed renderer shows a recovery page without affecting other tabs; a hung one is flagged after 10 s (Wait / Stop page) and stopped after 30 s.
+- A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists), persistent cookies and each site's `localStorage` (partitioned by top-level site). The tabs of every window are restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies with site storage.
+
+**Video and sound** (`oxide-media`)
+- MP4 (H.264, AAC) and WebM (VP8, VP9, AV1; Vorbis, Opus) files and Media Source Extensions, decoded by Windows in hardware where it can. VP9 and AV1 need Windows' decoder for them.
+
+**Browser UI** (`oxide-ui`)
+- Collapsible, resizable sidebar with navigation controls, omnibox and workspaces. (Pinned sites and tab groups are drawn and saved, but there is no way yet to make one, nor to add or rename a workspace.)
+- Floating command palette (`Ctrl+K` / `Ctrl+L`) with fuzzy search over open tabs, commands, workspaces, bookmarks and history; text that isn't a URL is searched with the engine you choose (DuckDuckGo by default), and an engine's keyword picks another for one search.
+- Split view, zen (fullscreen) mode, dark and light themes, background-tab hibernation after 10 minutes.
+- Downloads (`Ctrl+J`): progress, cancel, open and show in folder. One that broke off goes on where it stopped, also after a restart, if the server can tell that it still has the same file; otherwise it starts over. Links, images and pages can be saved under a name you choose. No existing file is overwritten unless you say so, and a page that saves several files at once has to ask.
+- Several windows (`Ctrl+N`), each with its own tabs. All that were open come back on the next start, also after a crash. "Close All Windows" closes them together.
+- **Settings** (`oxide://settings`, the gear next to the star, or `Ctrl+,`), with a search. They apply at once, in every window, and one file takes them all to another profile:
+  - Look: themes, every colour, fonts, sizes, corners and motion; save, export and import a theme.
+  - Layout: tabs left, right or along the top, where the address is, and which buttons are where.
+  - Shortcuts for every command.
+  - Search engines, what opens at start, the new-tab and home pages, downloads, page zoom, page fonts and languages.
+  - Cookies, HTTPS, autoplay, pop-ups and clearing on exit, with exceptions for single sites.
+- Page zoom (`Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `Ctrl` and the wheel), kept for each site.
+- Tabs that a page opens by itself are blocked and announced; you can let them through.
+- A context menu for links, images and the page itself.
+- Can be the default browser (Windows): the installer puts Oxide on the system's list, and *Settings → General* leads to the system's page where you choose it. Links from other programs open in the window you used last.
+- Internal pages: `oxide://newtab`, `oxide://about`, and `oxide://tokens`, a live specimen of the design system.
+- Docked DevTools (`F12`): an Elements panel with the DOM tree, computed styles and an element picker; a Console that shows the page's output and runs JavaScript in it; and a Network panel with a waterfall. `oxide --devtools` opens it at startup.
+
+## Keyboard shortcuts
+
+These are the defaults; each can be changed under *Settings → Shortcuts*.
+
+| Keys | Action |
+|---|---|
+| `Ctrl+K` | Command palette; results open in a new tab |
+| `Ctrl+L` | Command palette prefilled with the current URL; navigates the current tab |
+| `Ctrl+T` | New tab (opens the palette) |
+| `Ctrl+N` | New window |
+| `Ctrl+W` | Close tab |
+| `Ctrl+R` / `F5` | Reload |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Alt+←` / `Alt+→` | Back / forward (mouse back/forward buttons also work) |
+| `Ctrl+J` | Downloads |
+| `Ctrl+,` | Settings |
+| `Ctrl+D` | Bookmark the page |
+| `Alt+Home` | Home page |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Page zoom |
+| `Ctrl+B` | Collapse or expand the sidebar |
+| `Ctrl+\` | Toggle split view |
+| `Ctrl+Alt+S` / `F11` | Zen mode (fullscreen, chrome hidden) |
+| `Alt+1` – `Alt+3` | Switch workspace |
+| `Tab` / `Shift+Tab`, `Enter` / `Space` | Move keyboard focus through the chrome, activate |
+| `F12` / `Ctrl+Shift+I` | Toggle DevTools |
+| `Ctrl+Shift+C` | Inspect an element (DevTools picker) |
+| `Ctrl+Shift+Del` | Clear browsing data |
+| `Esc` | Leave zen mode, clear focus |
+| `Ctrl+click` on a link | Open in a new tab |
+
+Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` opens it and `Esc` closes the palette. Keys not claimed by a browser shortcut go to the page that was clicked last (or the active tab): `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy, cut and paste, arrows, `Page Up`/`Page Down`, `Space` and `Home`/`End` scroll, and an open `<select>` popup takes `↑`/`↓`, `Enter` and `Esc`.
+
+## What is missing
+
+Not everything, but what is most often noticed.
+
+- **CSS:** no rotated or skewed transforms, inset shadows or multiple background layers; Grid has no named lines or `dense` packing; `lab()`/`oklch()`/`color-mix()` are not supported.
+- **Layout:** scroll containers scroll vertically only.
+- **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements, popover API or WebGL; `window.open` returns nothing; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
+- **Browser:** no finding of text in a page, printing, private windows, extensions, password manager or sync.
+- **Input:** no double-click word selection in pages; no `<select multiple>` list box; textarea Up/Down follow the text's own lines, not the wrapped ones.
+- **Network:** no HTTP/3; a saved page is its HTML alone, without its images and styles; the HTTP cache keeps one `Vary` variant per URL.
+- **Platforms:** only Windows 11 is tested; see [development.md](development.md#prerequisites).

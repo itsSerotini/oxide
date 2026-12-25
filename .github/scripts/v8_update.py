@@ -1,4 +1,4 @@
-"""The mechanical half of README's "Updating V8", for .github/workflows/v8-update.yml.
+"""The mechanical half of "Updating V8" in docs/development.md, for .github/workflows/v8-update.yml.
 
     v8_update.py find             the newest release and its hashes, if there is a newer one
     v8_update.py apply V WIN LIN  writes version V and those hashes into the files

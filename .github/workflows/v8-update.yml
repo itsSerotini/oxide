@@ -174,7 +174,7 @@ jobs:
             echo "- Web platform tests: ${WPT:-not run}"
             echo "- Declared Rust version: ${MSRV:-not run}"
             echo
-            echo "Still to do by hand before merging (README, \"Updating V8\", steps 4 to 6):"
+            echo "Still to do by hand before merging (docs/development.md, \"Updating V8\", steps 4 to 6):"
             echo "the loop-unrolling flag, licenses/V8.txt, and a few real sites and a video."
           } > "$RUNNER_TEMP/message"
           git config user.name "github-actions[bot]"
