@@ -240,7 +240,6 @@ mod tests {
         assert_eq!(r.workspaces[0].tabs.iter().filter(|t| t.group == Some(docs.id)).count(), 3);
     }
 
-    /// What was open isn't asked of anyone if the user starts with something else.
     /// Pinned tabs that are alone in front, one of them beside the other.
     #[test]
     fn pinned_tabs_in_front_of_nothing_come_back() {
@@ -255,6 +254,7 @@ mod tests {
         assert!(!matches!(r.essentials[1].load, crate::LoadState::Unloaded), "both are seen");
     }
 
+    /// What was open isn't asked of anyone if the user starts with something else.
     #[test]
     fn forgotten_tabs_are_not_loaded() {
         let mut b = Browser::with_demo_session();

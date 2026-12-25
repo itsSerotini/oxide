@@ -357,6 +357,8 @@ impl ApplicationHandler<Wake> for App {
             changed = true;
         }
         changed |= w.settings_news();
+        // (A minimized window paints no frame that would.)
+        w.apply_settings();
         // The user keeps the window for its downloads.
         w.quitting &= w.shell.downloads.quitting;
         changed |= w.hear(event_loop);

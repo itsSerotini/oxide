@@ -30,6 +30,10 @@ const MAX_TRACKS: usize = 10_000;
 /// Cells looked at to place a grid's items; past that, items may overlap.
 const MAX_CELLS: usize = 5_000_000;
 
+/// Names a grid's lines can have on each axis, as a short rule can repeat many; the rest
+/// have none.
+const MAX_NAMES: usize = 100_000;
+
 /// An item's placement: half-open ranges of track indices.
 #[derive(Debug, Clone)]
 struct Area {
@@ -81,9 +85,12 @@ fn expand<'a>(list: &'a [TrackEntry], available: Option<f32>, gap: f32) -> (Vec<
         _ => None,
     };
     let (mut out, mut names) = (Vec::new(), Names::default());
-    let repeat = |out: &mut Vec<Track>, names: &mut Names<'a>, n: usize, ts: &[Track], of: &'a [Vec<String>]| {
+    let mut left = MAX_NAMES;
+    let mut repeat = |out: &mut Vec<Track>, names: &mut Names<'a>, n: usize, ts: &[Track], of: &'a [Vec<String>]| {
         for _ in 0..n.min(MAX_TRACKS / ts.len().max(1) + 1) {
             for (i, of) in of.iter().enumerate() {
+                let of = &of[..of.len().min(left)];
+                left -= of.len();
                 names.add(out.len() + i, of);
             }
             out.extend(ts.iter().copied());
@@ -111,7 +118,10 @@ fn expand<'a>(list: &'a [TrackEntry], available: Option<f32>, gap: f32) -> (Vec<
                 repeat(&mut out, &mut names, n.min(1000), ts, of);
             }
         }
-        out.truncate(MAX_TRACKS);
+        if out.len() >= MAX_TRACKS {
+            out.truncate(MAX_TRACKS);
+            break;
+        }
     }
     (out, names)
 }
@@ -678,6 +688,18 @@ mod tests {
     fn size_tracks(tracks: &[Track], contrib: &[(f32, f32)], available: Option<f32>, basis: f32) -> Vec<f32> {
         let contrib: Vec<_> = contrib.iter().map(|&(min, max)| Contribution { least: min, min, max }).collect();
         super::size_tracks(tracks, &contrib, available, basis, true)
+    }
+
+    /// A short rule can ask for millions of names, and for tracks past the last.
+    #[test]
+    fn repeated_names_have_an_end() {
+        let one = Track { min: Breadth::Auto, max: Breadth::Auto };
+        let many: Vec<String> = (0..5000).map(|i| format!("n{i}")).collect();
+        let list = vec![TrackEntry::Repeat(Repeat::Count(1000), vec![one], vec![many, Vec::new()]); 50];
+        let (tracks, names) = expand(&list, None, 0.0);
+        assert_eq!(tracks.len(), MAX_TRACKS);
+        assert_eq!(names.0.values().map(Vec::len).sum::<usize>(), MAX_NAMES);
+        assert_eq!(names.line("n0", 2, MAX_TRACKS), 1);
     }
 
     #[test]
