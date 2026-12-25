@@ -306,7 +306,7 @@ fn sidebar(ui: &mut Ui, shell: &mut Shell, clip: Rect, at: TabsAt, actions: &mut
         places.pins = pins;
     }
     let max_scroll = (content_h - list.h).max(0.0);
-    if ui.input.mouse.is_some_and(|m| list.contains(m)) && ui.input.scroll != 0.0 {
+    if ui.input.mouse.is_some_and(|m| list.contains(m)) && ui.input.scroll != 0.0 && !shell.arrange.is_open() {
         shell.list_scroll = (shell.list_scroll + ui.input.scroll).clamp(0.0, max_scroll);
     }
     shell.list_scroll = shell.list_scroll.min(max_scroll);
@@ -504,7 +504,7 @@ fn tab_strip(ui: &mut Ui, shell: &mut Shell, r: Rect, actions: &mut Vec<Action>)
     // More than fit are scrolled, by the wheel and so that the active one is in sight.
     let list = Rect::new(x, r.y, room.min(total), r.h);
     let max_scroll = (total - gap - list.w).max(0.0);
-    if ui.input.mouse.is_some_and(|m| list.contains(m)) {
+    if ui.input.mouse.is_some_and(|m| list.contains(m)) && !shell.arrange.is_open() {
         shell.list_scroll += ui.input.scroll + ui.input.scroll_x;
     }
     let mut at = 0.0;

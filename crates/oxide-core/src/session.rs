@@ -175,10 +175,16 @@ impl Browser {
         }
         b.active_workspace = session.active_workspace.min(b.workspaces.len() - 1);
         for i in 0..b.workspaces.len() {
-            b.show_something(i, "oxide://newtab");
+            // (A pinned tab may be all that it showed.)
+            if b.workspaces[i].active.is_none() {
+                b.show_something(i, "oxide://newtab");
+            }
         }
         if let Some(a) = b.workspace().active {
             b.activate(a);
+        }
+        if let Some(s) = b.workspace().split {
+            b.ensure_loaded(s);
         }
         b
     }
@@ -235,6 +241,20 @@ mod tests {
     }
 
     /// What was open isn't asked of anyone if the user starts with something else.
+    /// Pinned tabs that are alone in front, one of them beside the other.
+    #[test]
+    fn pinned_tabs_in_front_of_nothing_come_back() {
+        let mut b = Browser::with_demo_session();
+        let (one, two) = (b.essentials[0].id, b.essentials[1].id);
+        b.close_others(one);
+        b.workspace_mut().split = Some(two);
+        let r = Browser::from_session(b.session(), Vec::new(), Vec::new());
+        let ws = r.workspace();
+        assert!(ws.tabs.is_empty());
+        assert_eq!((ws.active, ws.split), (Some(r.essentials[0].id), Some(r.essentials[1].id)));
+        assert!(!matches!(r.essentials[1].load, crate::LoadState::Unloaded), "both are seen");
+    }
+
     #[test]
     fn forgotten_tabs_are_not_loaded() {
         let mut b = Browser::with_demo_session();

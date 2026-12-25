@@ -1655,10 +1655,10 @@ One JSON file for all settings, another kind for a theme. A file is read like an
 
 ### Checked
 
-- 771 tests, clippy, Rust 1.91, the benches once, and the web platform tests: WPTLINE
+- 772 tests, clippy, Rust 1.91, the benches once, and the web platform tests: 24,303 pass, and nothing that passed stopped.
 - **In the running app** (off screen, throwaway profiles, dark and light, tabs left, right and along the top): menus by mouse and keys, naming with colours, dragging into a group, onto the pins, folding, a new workspace, removing one and keeping its tabs, all of it after a restart, and two windows with groups and pins of their own after "Close All Windows". MDN's page was looked at.
 - Not tried by hand: shortcuts with Ctrl, Alt or Shift (posted keys have none; tests cover them), a tab that really plays sound, a real update.
-- The diff was reviewed by another model. It found 15 things, all mended; among them: dragging the first tab of a group out did nothing, `Tab` left the panels, many workspaces left no room for tabs, and a tab let go under the last one in sight went to the end of the list.
+- The diff was reviewed by another model. It found 15 things, and 6 more in a second look, all mended; among them: dragging the first tab of a group out did nothing, `Tab` left the panels, many workspaces left no room for tabs, and a tab let go under the last one in sight went to the end of the list.
 
 ---
 

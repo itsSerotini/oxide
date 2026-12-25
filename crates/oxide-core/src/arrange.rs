@@ -153,13 +153,13 @@ impl Browser {
         let was = near.filter(|n| n.0 == self.active_workspace).map(|n| n.1);
         match &mut to {
             Spot::Pinned { before } if *before == Some(id) => return,
+            Spot::List { group: Some(g), .. } if self.workspace().group(*g).is_none() => return,
             Spot::List { before, group } if *before == Some(id) => {
                 let w = self.workspace();
                 let Some(i) = w.position(id).filter(|i| w.tabs[*i].group != *group) else { return };
                 // It stays where it is, but not in its group: before what comes next.
                 *before = w.tabs.get(i + 1).map(|t| t.id);
             }
-            Spot::List { group: Some(g), .. } if self.workspace().group(*g).is_none() => return,
             _ => {}
         }
         let Some(mut tab) = self.take(id) else { return };

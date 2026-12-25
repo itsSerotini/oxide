@@ -328,10 +328,7 @@ fn menu(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Action
     let anchor = place_of(shell, menu.of, w);
     let at = menu.at.unwrap_or(Point::new(anchor.x, anchor.bottom()));
     let r = Rect::new(at.x.min(w - mw).max(0.0).round(), at.y.min(h - mh).max(0.0).round(), mw, mh);
-    if float(ui, "tabmenu", r, Rect::new(0.0, 0.0, w, h)) {
-        shell.arrange.menu = None;
-        return;
-    }
+    let gone = float(ui, "tabmenu", r, Rect::new(0.0, 0.0, w, h));
     let mut hover = menu.hover;
     for (n, (i, row)) in rows.iter().enumerate().skip(first).take(most).enumerate() {
         let rr = Rect::new(r.x + pad, r.y + pad + n as f32 * row_h, r.w - 2.0 * pad, row_h);
@@ -362,6 +359,10 @@ fn menu(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Action
     }
     if let Some(m) = &mut shell.arrange.menu {
         (m.hover, m.top, m.keys) = (hover, first, false);
+    }
+    if gone {
+        shell.arrange.menu = None;
+        ui.wants_redraw = true;
     }
 }
 
@@ -553,7 +554,9 @@ fn aim(places: &Places, ws: &Workspace, shown: usize, m: Point) -> Option<(Targe
         let pins: Vec<(Rect, TabId)> =
             places.items.iter().filter_map(|(r, i)| if let Item::Pin(t) = i { Some((*r, *t)) } else { None }).collect();
         let line = |x: f32, r: Rect| Mark::Line(Rect::new(x - 1.0, r.y, 2.0, r.h));
-        if let Some((r, t)) = pins.iter().find(|(r, _)| m.y < r.bottom() && m.x < r.center().x || m.y < r.y) {
+        // (Above the first row counts as in it, and below the last one too.)
+        let y = pins.first().zip(pins.last()).map_or(m.y, |(a, z)| m.y.max(a.0.y).min(z.0.bottom() - 1.0));
+        if let Some((r, t)) = pins.iter().find(|(r, _)| y < r.bottom() && m.x < r.center().x || y < r.y) {
             return to(Spot::Pinned { before: Some(*t) }, line(r.x - 3.0, *r));
         }
         let mark = pins.last().map_or(Mark::Around(places.pins.inset(2.0)), |(r, _)| line(r.right() + 3.0, *r));

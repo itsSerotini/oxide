@@ -641,6 +641,10 @@ mod arranging {
             assert_eq!((pins(&w).len(), pins(&w)[2]), (had.len() + 1, t[1]), "{side}");
             w.drag(middle(w.tab_at(t[1])), left(w.tab_at(had[0])));
             assert_eq!(pins(&w)[0], t[1], "{side}");
+            // Under the row it is where the pointer is, too.
+            let (r, zone) = (w.tab_at(had[1]), w.shell.arrange.places.pins);
+            w.drag(middle(w.tab_at(t[1])), Point::new(r.x + 4.0, zone.bottom() - 1.0));
+            assert_eq!(pins(&w)[1], t[1], "{side}");
             w.drag(middle(w.tab_at(t[1])), middle(w.place(|i| i == Item::Group(g))));
             assert_eq!((pins(&w), list(&w).iter().find(|o| o.0 == t[1]).unwrap().1), (had, Some(g)), "{side}");
             // Over a page it goes nowhere, and to another workspace over its dot.
