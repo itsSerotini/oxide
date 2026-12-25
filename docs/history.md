@@ -646,6 +646,28 @@ How it is built: HANDOFF §6o. Open:
 | 20-3 | Picture-in-picture | A video plays in a small window of its own above the others |
 | 20-4 | Tab previews | Pointing at a tab shows a picture of its page |
 
+(This list was sorted anew on 2026-12-25: `NEXT_STEPS.md` has Phases 20 to 29 as they are now.)
+
+### Phase 20 as it was done (2026-12-25) — tabs you can arrange
+
+How it is built and what was checked: HANDOFF §6q.
+
+| # | Part | Result |
+|---|---|---|
+| 20-1 ✅ | A menu on every tab | Pin, mute, duplicate, move to a group or workspace, close, close others. Right button, the menu key, `Shift+F10`, or `Ctrl+Shift+M` for the tab in front. Groups and workspaces have menus too |
+| 20-2 ✅ | Pinned sites | From the menu or by dragging; kept over a restart |
+| 20-3 ✅ | Groups | Made, named, seven colours, folded, undone, closed. A folded group still shows the tab in front |
+| 20-4 ✅ | Workspaces | Up to 50: added, named, moved, removed with a question about the tabs. `Alt+1` to `Alt+9`; the menu has all of them |
+| 20-5 ✅ | Dragging | In the list, into and out of groups, onto the pins and onto a workspace's dot, in the sidebar on both sides and along the top |
+| 20-a ✅ (19-F) | Ask once more when a kept connection just ended | Only for requests that change nothing |
+| 20-b ✅ | Tabs know that they play sound | The icon shows, and they aren't put to sleep |
+| 20-c ✅ | Double-click selects a word in Oxide's own fields | |
+| 20-d ✅ | No more `image/avif` in `Accept` | |
+| 20-e ✅ (16-I) | A switch for looking for updates | *Settings → General*; "Check for Updates" works without it |
+| 20-f ✅ (19-I) | MDN's page for a wrong address | Named grid lines were ignored |
+| 20-g ✅ | Four unused crates dropped | |
+
+
 **Not in a phase, because it isn't ours to fix:** YouTube refusing the rest of a video after about 48 s (13-1) and Google's sign-in script (12-7). Oxide says what it is and doesn't work around such checks.
 
 ## Milestone 4 — Performance (interleave with 2–3)

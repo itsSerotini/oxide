@@ -28,11 +28,11 @@ You need Windows 11, 64 bit.
 2. Open it. Windows warns that it doesn't know the program, because Oxide has no paid certificate: choose *More info*, then *Run anyway*.
 3. That's all. It installs for you alone and needs no administrator.
 
-Oxide looks for new versions itself and accepts only those signed with its own key. To remove it, use *Installed apps* in Windows' settings.
+Oxide looks for new versions itself (you can turn that off in the settings) and accepts only those signed with its own key. To remove it, use *Installed apps* in Windows' settings.
 
 ## What you get
 
-- **Tabs where you want them.** In a sidebar, or along the top. Workspaces keep things apart, and split view shows two pages side by side.
+- **Tabs where you want them.** In a sidebar, or along the top. Pin the ones you always need, group others by name and colour, and drag them where they belong. Workspaces keep things apart, and split view shows two pages side by side.
 - **One box for everything.** `Ctrl+K` finds open tabs, history, bookmarks and commands, opens addresses and searches the web.
 - **An ad and tracker blocker, built in.** It's on from the start. The shield shows what was blocked, and turns it off for a site.
 - **Your look.** Themes, colours, fonts, sizes, corners and a shortcut for every command, all in the settings and without a restart.

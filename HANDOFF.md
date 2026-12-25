@@ -1632,6 +1632,34 @@ One JSON file for all settings, another kind for a theme. A file is read like an
 - **Try it on a computer that isn't yours.** Half an hour on a clean Windows with a smaller screen found what 741 tests and a large monitor hadn't.
 - **Save before you know you are last.** What a closing window writes after it has let go can undo the clearing by the one that is last.
 
+## 6q. Phase 20: tabs you can arrange
+
+### The model (`oxide-core/src/arrange.rs`)
+
+- **Everything goes through `move_tab(id, Spot)`** (`Pinned { before }`, `List { before, group }`) or a small function beside it, and ends in `settle()`: tabs of a group are together, empty groups go, and `active` and `split` of every workspace are tabs that exist. Code that takes a tab away has to call it.
+- **Pinned tabs belong to the window**, not to a workspace, as before. Where one is in front, the saved `active` counts on past the workspace's own tabs into the pinned ones.
+- **Schema 8:** `session_groups.color`. The colours are the muted tints that tabs without a picture have, so the accent is still the only strong one.
+- `Browser::tick` looks after the tabs of all workspaces, not only those of the one that is shown.
+
+### The window (`oxide-ui/src/arrange.rs`)
+
+- `chrome.rs` notes in each frame where tabs, groups, pins and dots were drawn (`Places`). Menus open there, and `aim()` finds from it where a dragged tab would go. What is out of sight isn't in it: the end of what is seen isn't the end of the list.
+- **Pages hear nothing** while something of it is open: they are drawn as `covered`, a full-size `block` is over them, `arrange_key` takes every key, and the wheel and input methods ask `is_open()`. No message of a page leads to a `Do`.
+- `Ui::forget_focus_order()` keeps `Tab` within a panel. (The sheet for clearing data doesn't have it yet.)
+
+### Small fixes
+
+- **Asking again** (`oxide-net/src/client.rs`): once, on a new connection, only for methods that change nothing, and only if the connection had answered before and then ended (not for a bad answer or a timeout). HTTP/2 shares the next connection; HTTP/1 gets one that is surely new.
+- **Sound** (`MediaHub::is_audible`): what really went to the speakers in the last 2 s, before the user's mute. Without a sound device nothing counts as sound.
+- **Grid** (`oxide-css/src/grid.rs`): names of lines were thrown away, so items meant to lie between two of them went into the first free cell. That was MDN's page. Names in `repeat()`, `-start`/`-end` of areas and `2 name` work.
+
+### Checked
+
+- 771 tests, clippy, Rust 1.91, the benches once, and the web platform tests: WPTLINE
+- **In the running app** (off screen, throwaway profiles, dark and light, tabs left, right and along the top): menus by mouse and keys, naming with colours, dragging into a group, onto the pins, folding, a new workspace, removing one and keeping its tabs, all of it after a restart, and two windows with groups and pins of their own after "Close All Windows". MDN's page was looked at.
+- Not tried by hand: shortcuts with Ctrl, Alt or Shift (posted keys have none; tests cover them), a tab that really plays sound, a real update.
+- The diff was reviewed by another model. It found 15 things, all mended; among them: dragging the first tab of a group out did nothing, `Tab` left the panels, many workspaces left no room for tabs, and a tab let go under the last one in sight went to the end of the list.
+
 ---
 
 ## 7. Icon assets & icon rendering

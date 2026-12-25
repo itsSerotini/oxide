@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-25):** Phases 1–19 are done, except for macOS and Linux (see the end). Oxide 0.1.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.1.0) for Windows. The fixes made since then (pictures on Wikipedia, text on Hacker News) are on `main` and wait for 0.1.1.
+**Where it stands (2026-12-25):** Phases 1–20 are done, except for macOS and Linux (see the end). Oxide 0.1.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.1.0) for Windows. What was made since then (pictures on Wikipedia, text on Hacker News, and Phase 20) waits for 0.1.1.
 
 ## How the plan works
 
@@ -14,7 +14,7 @@ What comes next, and in which order. What is done, with the numbers and the reas
 
 | Phase | The big thing | Small fixes | |
 |---|---|---|---|
-| **20** | Tabs you can arrange: pins, groups, workspaces | 7 | 📦 0.1.1 |
+| **20** ✅ | Tabs you can arrange: pins, groups, workspaces | 7 | 📦 0.1.1 |
 | **21** | Forms that work: choosing files, sliders, colours, dates | 7 | |
 | **22** | Pictures as they should be: moving, sharp, right shape | 7 | 📦 0.2.0 |
 | **23** | Find in page, history and bookmarks | 7 | |
@@ -27,31 +27,17 @@ What comes next, and in which order. What is done, with the numbers and the reas
 
 ---
 
-## Phase 20: Tabs you can arrange 📦
+## Phase 20: Tabs you can arrange ✅ 📦
 
-**Big: pins, groups and workspaces.** The data, the saving and the drawing exist; there is no way to make any of them (19-E).
+Done on 2026-12-25, with all seven small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6q how it works. What is left:
 
-| # | Part | Done when |
-|---|---|---|
-| 20-1 | A menu on every tab: pin, mute, duplicate, move to a group or workspace, close, close others | It opens with the right button and from the keyboard, and each entry works |
-| 20-2 | Pinned sites | A tab can be pinned and unpinned; pins are there after a restart |
-| 20-3 | Groups | They can be made, named, coloured, folded and undone |
-| 20-4 | Workspaces | They can be added, named, moved and removed; removing one asks what to do with its tabs. Shortcuts for more than three |
-| 20-5 | Dragging | Tabs move within the list, into groups and onto the pins, in the sidebar and along the top |
-
-**Small:**
-
-| # | Fix | Why |
-|---|---|---|
-| 20-a | Ask once more when a kept connection just ended, for requests that change nothing (19-F) | A page fails now and then for no reason the user can see |
-| 20-b | Tabs know that they play sound | New: nothing sets it, so the sound icon never shows, and a tab playing music in the background can be put to sleep |
-| 20-c | Double-click selects a word in Oxide's own text fields | New: the click is never passed on |
-| 20-d | Stop telling servers that Oxide reads AVIF, until it does (22-3) | New: a server that listens sends pictures Oxide can't show |
-| 20-e | A switch for looking for updates (16-I) | It always looks, and can't be turned off |
-| 20-f | MDN's page for a wrong address (19-I) | Other pages may break the same way |
-| 20-g | Drop the unused `bumpalo`, `indexmap`, `lru` and `unicode-segmentation` from `Cargo.toml` | New: nothing uses them |
-
-**Then 0.1.1**, which is also the first real update from GitHub: an installed 0.1.0 has to find it, check it and become it.
+| # | What |
+|---|---|
+| 20-A | **0.1.1**, if the user wants it. It is also the first real update from GitHub: an installed 0.1.0 has to find it, check it and become it |
+| 20-B | Not tried by hand: the shortcuts with Ctrl, Alt or Shift, and the icon of a tab that really plays (both have tests) |
+| 20-C | A tab can't be dragged to another window, and a group can't be dragged as a whole |
+| 20-D | `Tab` leaves the sheet for clearing data; `Ui::forget_focus_order` is the way to keep it there |
+| 20-E | MDN's page for a wrong address has its columns now, but words for screen readers ("(external)") show in its footer, one letter wide: hidden text isn't cut off there |
 
 ## Phase 21: Forms that work
 

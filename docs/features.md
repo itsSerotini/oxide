@@ -53,13 +53,14 @@ The details, part by part. The short version is in the [README](../README.md), a
 **Process isolation and persistence**
 - Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `postcard` frames, which the browser decodes as untrusted input. On Windows that process has no network and can't read your files. Networking, cookies, styling, layout and painting stay in the browser process.
 - On Windows, renderers drop their privileges, run at Low integrity and sit in a job object with memory and UI limits. A crashed renderer shows a recovery page without affecting other tabs; a hung one is flagged after 10 s (Wait / Stop page) and stopped after 30 s.
-- A SQLite profile stores history, bookmarks, the open session (workspaces, tab groups, back/forward lists), persistent cookies and each site's `localStorage` (partitioned by top-level site). The tabs of every window are restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies with site storage.
+- A SQLite profile stores history, bookmarks, the open session (workspaces, pinned tabs, tab groups with their colours, back/forward lists), persistent cookies and each site's `localStorage` (partitioned by top-level site). The tabs of every window are restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies with site storage.
 
 **Video and sound** (`oxide-media`)
 - MP4 (H.264, AAC) and WebM (VP8, VP9, AV1; Vorbis, Opus) files and Media Source Extensions, decoded by Windows in hardware where it can. VP9 and AV1 need Windows' decoder for them.
 
 **Browser UI** (`oxide-ui`)
-- Collapsible, resizable sidebar with navigation controls, omnibox and workspaces. (Pinned sites and tab groups are drawn and saved, but there is no way yet to make one, nor to add or rename a workspace.)
+- Collapsible, resizable sidebar with navigation controls, omnibox and workspaces.
+- Tabs you can arrange: pin them, put them in groups with a name and a colour that fold, and in as many as 50 workspaces, which can be added, renamed, moved and removed (you are asked what happens to the tabs). By dragging, in the sidebar and along the top, or from the menu of a tab, a group or a workspace (right button, or the keyboard's menu key).
 - Floating command palette (`Ctrl+K` / `Ctrl+L`) with fuzzy search over open tabs, commands, workspaces, bookmarks and history; text that isn't a URL is searched with the engine you choose (DuckDuckGo by default), and an engine's keyword picks another for one search.
 - Split view, zen (fullscreen) mode, dark and light themes, background-tab hibernation after 10 minutes.
 - Downloads (`Ctrl+J`): progress, cancel, open and show in folder. One that broke off goes on where it stopped, also after a restart, if the server can tell that it still has the same file; otherwise it starts over. Links, images and pages can be saved under a name you choose. No existing file is overwritten unless you say so, and a page that saves several files at once has to ask.
@@ -99,8 +100,11 @@ These are the defaults; each can be changed under *Settings → Shortcuts*.
 | `Ctrl+B` | Collapse or expand the sidebar |
 | `Ctrl+\` | Toggle split view |
 | `Ctrl+Alt+S` / `F11` | Zen mode (fullscreen, chrome hidden) |
-| `Alt+1` – `Alt+3` | Switch workspace |
+| `Ctrl+Shift+M` | Menu of the tab: pin, mute, group, move, close others |
+| `Ctrl+Shift+Page Up` / `Page Down` | Move the tab, also into and out of groups |
+| `Alt+1` – `Alt+9` | Switch workspace |
 | `Tab` / `Shift+Tab`, `Enter` / `Space` | Move keyboard focus through the chrome, activate |
+| Menu key, `Shift+F10` | Menu of the tab, group or workspace that has the focus |
 | `F12` / `Ctrl+Shift+I` | Toggle DevTools |
 | `Ctrl+Shift+C` | Inspect an element (DevTools picker) |
 | `Ctrl+Shift+Del` | Clear browsing data |
@@ -113,12 +117,12 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 
 Not everything, but what is most often noticed.
 
-- **CSS:** no rotated or skewed transforms, inset shadows or multiple background layers; Grid has no named lines or `dense` packing; `lab()`/`oklch()`/`color-mix()` are not supported; `@supports` and `@container` rules always apply.
+- **CSS:** no rotated or skewed transforms, inset shadows or multiple background layers; Grid has no `dense` packing or subgrid; `lab()`/`oklch()`/`color-mix()` are not supported; `@supports` and `@container` rules always apply.
 - **Layout:** scroll containers scroll vertically only.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements, popover API or WebGL; `window.open` returns nothing; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
 - **Pictures:** GIF, WebP and APNG don't move; no AVIF; no `<picture>`, and only the first address of a `srcset` is used; no `object-fit` or `aspect-ratio`.
 - **Forms:** no choosing of files, sliders or colour fields; dates are typed, not picked.
-- **Browser:** tabs can't be pinned, grouped or moved, nor workspaces added; no finding of text in a page, printing, private windows, extensions, password manager or sync.
+- **Browser:** tabs can't be dragged to another window; no finding of text in a page, printing, private windows, extensions, password manager or sync.
 - **Input:** no double-click word selection in pages; no `<select multiple>` list box; textarea Up/Down follow the text's own lines, not the wrapped ones.
 - **Network:** no HTTP/3; a saved page is its HTML alone, without its images and styles; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** only Windows 11 is tested; see [development.md](development.md#prerequisites).
