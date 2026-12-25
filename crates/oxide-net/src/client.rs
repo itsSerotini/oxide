@@ -1,7 +1,8 @@
 //! The HTTP client: connection pooling and HTTP/2 via hyper, TLS via rustls with the
 //! Mozilla root store, HTTPS-Only upgrades, redirects, cache and cookies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use http::{HeaderMap, Method, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::{HttpConnector, HttpInfo};
 use hyper_util::rt::TokioExecutor;
 use parking_lot::Mutex;
 use url::Url;
@@ -25,6 +26,8 @@ const MAX_BODY: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a site may take to answer over HTTPS where HTTP is the other way.
 const HTTPS_FIRST_WAIT: Duration = Duration::from_secs(6);
+/// More than are ever open at once.
+const KNOWN_CONNECTIONS: usize = 1024;
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
 const DISK_CACHE_BUDGET: u64 = 256 * 1024 * 1024;
 pub const USER_AGENT: &str =
@@ -52,7 +55,7 @@ impl Destination {
         match self {
             Destination::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             Destination::Style => "text/css,*/*;q=0.1",
-            Destination::Image => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+            Destination::Image => "image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
             _ => "*/*",
         }
     }
@@ -267,6 +270,10 @@ pub struct NetClient {
 
 struct Inner {
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    /// Keeps no connection, so each request has a new one.
+    fresh: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    /// Both ends of the connections that answered last.
+    answered: Mutex<VecDeque<(SocketAddr, SocketAddr)>>,
     cache: Mutex<HttpCache>,
     cookies: Mutex<CookieJar>,
     policy: parking_lot::RwLock<Arc<Policy>>,
@@ -371,10 +378,13 @@ impl NetClient {
             .enable_http2()
             .wrap_connector(http);
         let client =
-            Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(90)).pool_max_idle_per_host(8).build(https);
+            Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(90)).pool_max_idle_per_host(8).build(https.clone());
+        let fresh = Client::builder(TokioExecutor::new()).pool_max_idle_per_host(0).build(https);
         Self {
             inner: Arc::new(Inner {
                 client,
+                fresh,
+                answered: Mutex::default(),
                 cache: Mutex::new(match profile {
                     Some(dir) => HttpCache::with_disk(CACHE_BUDGET, &dir.join("Cache").join("http.db"), DISK_CACHE_BUDGET),
                     None => HttpCache::new(CACHE_BUDGET),
@@ -547,6 +557,42 @@ impl NetClient {
         }
     }
 
+    /// Sends a request. A server may end a connection it has kept just as it is used again:
+    /// what changes nothing is then asked for once more, on another one.
+    async fn send(
+        &self,
+        req: http::Request<Full<Bytes>>,
+    ) -> Result<http::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+        let ends = |e: &http::Extensions| e.get::<HttpInfo>().map(|i| (i.local_addr(), i.remote_addr()));
+        let again = req.method().is_safe().then(|| req.clone());
+        let e = match self.inner.client.request(req).await {
+            Ok(r) => {
+                if let Some(c) = ends(r.extensions()) {
+                    let mut known = self.inner.answered.lock();
+                    if !known.contains(&c) {
+                        known.push_back(c);
+                    }
+                    if known.len() > KNOWN_CONNECTIONS {
+                        known.pop_front();
+                    }
+                }
+                return Ok(r);
+            }
+            Err(e) => e,
+        };
+        let (Some(again), Some(c)) = (again.filter(|_| has_ended(&e)), e.connect_info()) else { return Err(e) };
+        let mut about = http::Extensions::new();
+        c.get_extras(&mut about);
+        if !ends(&about).is_some_and(|c| self.inner.answered.lock().contains(&c)) {
+            return Err(e);
+        }
+        tracing::debug!(url = %again.uri(), error = %e, "a kept connection had ended: asking again");
+        // (All requests of an HTTP/2 connection end with it, and share the next one. Others may
+        // find more connections that have ended.)
+        let client = if c.is_negotiated_h2() { &self.inner.client } else { &self.inner.fresh };
+        client.request(again).await
+    }
+
     /// A request with redirects, cache (GET only), cookies, decompression and an
     /// overall timeout.
     pub async fn fetch(&self, req: Request, progress: Progress<'_>) -> Result<Response, NetError> {
@@ -712,7 +758,7 @@ impl NetClient {
             }
             let http_req =
                 builder.body(Full::new(body_bytes.clone().unwrap_or_default())).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
-            let asked = self.inner.client.request(http_req);
+            let asked = self.send(http_req);
             // A site without HTTPS may not even say so: it has less time where there is another way.
             let first = plain.is_some()
                 && !self.secure
@@ -869,6 +915,12 @@ fn cache_key(url: &Url) -> String {
     let mut u = url.clone();
     u.set_fragment(None);
     u.into()
+}
+
+/// Whether a request failed because its connection ended, not for what was said on it.
+fn has_ended(e: &hyper_util::client::legacy::Error) -> bool {
+    let e = std::error::Error::source(e).and_then(|s| s.downcast_ref::<hyper::Error>());
+    e.is_some_and(|e| !e.is_parse() && !e.is_user() && !e.is_timeout())
 }
 
 /// Turns a hyper error into something a user-facing error page can explain.
@@ -1041,6 +1093,56 @@ mod tests {
             let net = NetClient::new(mode).always_secure();
             assert!(net.is_upgraded(&url, None) && net.fetch(Request::document(url.clone()), &|_, _| {}).await.is_err());
         }
+    }
+
+    /// A server that ends the connections it kept as they are used again.
+    #[tokio::test]
+    async fn a_kept_connection_that_ended_is_no_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = server.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    for n in 0.. {
+                        let mut buf = [0; 2048];
+                        let got = c.read(&mut buf).await.unwrap_or(0);
+                        if got == 0 {
+                            return;
+                        }
+                        let line = String::from_utf8_lossy(&buf[..got]).split(" HTTP").next().unwrap_or_default().to_string();
+                        log.lock().push(line.clone());
+                        // It has read the request, and says nothing.
+                        if n > 0 || line.ends_with("/never") {
+                            return;
+                        }
+                        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 2\r\n\r\nok").await;
+                    }
+                });
+            }
+        });
+        let net = NetClient::new(HttpsMode::Permissive);
+        let at = |path: &str| Request::document(Url::parse(&format!("http://127.0.0.1:{port}/{path}")).unwrap());
+        let ask = async |r: Request| {
+            let ok = net.fetch(r, &|_, _| {}).await.is_ok_and(|r| &r.body[..] == b"ok");
+            // The connection goes back to the others.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            (ok, std::mem::take(&mut *asked.lock()).len())
+        };
+        let post = |path: &str| at(path).with_body(Method::POST, Some(Bytes::from_static(b"x")), Some("text/plain"));
+        assert_eq!(ask(at("a")).await, (true, 1));
+        assert_eq!(ask(at("b")).await, (true, 2), "asked again");
+        assert_eq!(ask(at("c")).await, (true, 1), "the one that ended isn't used");
+        assert_eq!(ask(post("d")).await, (false, 1), "what may change something is never sent twice");
+        assert_eq!(ask(at("never")).await, (false, 1), "a new connection has no such excuse");
+    }
+
+    #[test]
+    fn servers_hear_only_of_pictures_that_can_be_shown() {
+        assert!(!Destination::Image.accept().contains("avif"));
     }
 
     #[test]
