@@ -85,21 +85,21 @@ The full list is in [docs/features.md](docs/features.md). Something broken? [Ope
 flowchart LR
     subgraph Browser
         net[Network<br>TLS, cache, cookies, blocker]
-        style[HTML and CSS]
-        layout[Layout]
+        look[HTML and CSS]
+        place[Layout]
         paint[Painting<br>on the GPU]
-        net --> style --> layout --> paint
+        net --> look --> place --> paint
     end
     subgraph Page["One locked-in process per page"]
         js[DOM and scripts<br>V8]
     end
-    style <-->|checked messages| js
+    look <-->|checked messages| js
 ```
 
 Every page runs in a process of its own. On Windows that process has no network and can't read your files. It can only send the browser messages, and the browser treats every one of them as if an attacker had written it. If a page crashes, only that page is gone.
 
-**Written for Oxide:** the HTML parser, the CSS engine, layout, painting, the DOM, the sandbox and the whole user interface.
-**Not written for Oxide:** [V8](https://v8.dev) runs JavaScript and WebAssembly, [`hyper`](https://hyper.rs) and [`rustls`](https://github.com/rustls/rustls) speak to servers, [`wgpu`](https://wgpu.rs) speaks to the graphics card, [SQLite](https://sqlite.org) stores your data, and Windows decodes video.
+- **Written for Oxide:** the HTML parser, the CSS engine, layout, painting, the DOM, the sandbox and the whole user interface.
+- **Not written for Oxide:** [V8](https://v8.dev) runs JavaScript and WebAssembly, [`hyper`](https://hyper.rs) and [`rustls`](https://github.com/rustls/rustls) speak to servers, [`wgpu`](https://wgpu.rs) speaks to the graphics card, [SQLite](https://sqlite.org) stores your data, and Windows decodes video.
 
 ## Build it yourself
 
