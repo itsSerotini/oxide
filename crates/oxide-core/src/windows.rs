@@ -215,11 +215,23 @@ fn forget(tx: &Transaction, dir: &Path, id: i64) -> Result<(), ProfileError> {
 /// Takes the downloads of a window that doesn't run off its list. Returns the unfinished
 /// files that are left of them.
 fn forget_downloads(tx: &Transaction, win: i64, since: i64) -> Result<Vec<String>, ProfileError> {
-    let which = "FROM downloads WHERE win = ?1 AND COALESCE(finished, ?2) >= ?2";
+    // (What was cut off ended when its window was last heard of.)
+    let which = "FROM downloads WHERE win = ?1 AND COALESCE(finished, (SELECT saved FROM windows WHERE id = win), ?2) >= ?2";
     let mut stmt = tx.prepare(&format!("SELECT path {which} AND state <> 'done' AND path IS NOT NULL"))?;
     let parts = stmt.query_map([win, since], |r| r.get::<_, String>(0))?.flatten().collect();
     tx.execute(&format!("DELETE {which}"), [win, since])?;
     Ok(parts)
+}
+
+/// Puts downloads of other windows after those of `me`: `which` says whose.
+fn adopt_downloads(tx: &Transaction, me: i64, which: &str, by: impl rusqlite::Params) -> Result<(), ProfileError> {
+    let mut stmt = tx.prepare(&format!("SELECT rowid FROM downloads WHERE {which} ORDER BY win, pos"))?;
+    let theirs = stmt.query_map(by, |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
+    let last: i64 = tx.query_row("SELECT COALESCE(MAX(pos), -1) FROM downloads WHERE win = ?1", [me], |r| r.get(0))?;
+    for (n, row) in theirs.into_iter().enumerate() {
+        tx.execute("UPDATE downloads SET win = ?1, pos = ?2 WHERE rowid = ?3", [me, last + 1 + n as i64, row])?;
+    }
+    Ok(())
 }
 
 impl Profile {
@@ -262,7 +274,7 @@ impl Profile {
         tx.execute("UPDATE windows SET pid = ?2, used = ?3, saved = MAX(saved, ?3) WHERE id = ?1", params![id, std::process::id(), now])?;
         tx.execute("DELETE FROM inbox WHERE win = ?1 AND what = 'close'", [id])?;
         // Downloads of windows that are gone go on in this one's list.
-        tx.execute("UPDATE downloads SET win = ?1, pos = pos + (win + 1) * 1000000 WHERE win NOT IN (SELECT id FROM windows)", [id])?;
+        adopt_downloads(&tx, id, "win NOT IN (SELECT id FROM windows)", [])?;
         tx.commit()?;
         self.window = Some(held);
         let browser = if new && !first { self.new_window(&rows) } else { self.load_browser(id) };
@@ -306,10 +318,8 @@ impl Profile {
         // (At the very end the others are done, even if their processes haven't gone yet.)
         for r in rows(&tx, &dir, me)?.into_iter().filter(|r| if ending { Some(r.id) != me } else { !r.live }) {
             parts.extend(forget_downloads(&tx, r.id, since)?);
-            if !ending {
-                if r.closed.is_some() {
-                    forget(&tx, &dir, r.id)?;
-                }
+            if !ending && r.closed.is_some() {
+                forget(&tx, &dir, r.id)?;
                 continue;
             }
             let mut stmt = tx.prepare("SELECT ws, pos, history, cursor FROM session_tabs WHERE win = ?1")?;
@@ -325,6 +335,7 @@ impl Profile {
         tx.execute("DELETE FROM inbox WHERE win NOT IN (SELECT id FROM windows)", [])?;
         stamp(&tx, News::Downloads)?;
         tx.commit()?;
+        oxide_net::schema::settle(&self.conn);
         parts.into_iter().map(PathBuf::from).for_each(|p| crate::downloads::remove_part(&p));
         Ok(())
     }
@@ -342,8 +353,7 @@ impl Profile {
         }
         let items = Self::downloads_in(&tx, "win = ?1", win)?;
         // (Until this window saves its list, they stay in it under other places.)
-        let sql = "UPDATE downloads SET win = ?1, pos = pos + (win + 1) * 1000000 WHERE win = ?2";
-        tx.execute(sql, [me, win])?;
+        adopt_downloads(&tx, me, "win = ?1", [win])?;
         tx.commit()?;
         Ok(items)
     }
@@ -369,6 +379,7 @@ impl Profile {
         }
         stamp(&tx, News::Downloads)?;
         tx.commit()?;
+        oxide_net::schema::settle(&self.conn);
         parts.into_iter().map(PathBuf::from).for_each(|p| crate::downloads::remove_part(&p));
         Ok(())
     }

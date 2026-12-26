@@ -325,6 +325,12 @@ impl FrameTree {
     fn own_history(&mut self, id: TabId, change: oxide_js::HistoryChange) {
         use oxide_js::HistoryChange as C;
         let Some(root) = self.frames.get(&id).map(|f| f.root) else { return };
+        // (What says something of an entry that isn't there costs others nothing.)
+        if let C::Replace { entry, .. } = &change
+            && !self.frames[&id].own.iter().any(|p| p.entry == *entry)
+        {
+            return;
+        }
         // What the frames of a tab keep of it together: their oldest go first, and what is too
         // much then is only in the page itself.
         let (more, instead) = match &change {

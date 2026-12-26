@@ -55,10 +55,20 @@ impl Ranges {
         self.live.is_empty()
     }
 
+    /// Whether something changes here when `child` leaves `parent`. (Which of many children one
+    /// is takes long to find out.)
+    pub fn touched_by(&self, doc: &Document, parent: NodeId, child: NodeId) -> bool {
+        self.live.values().flatten().any(|b| if b.node == parent { b.at > 0 } else { is_within(doc, b.node, child) })
+    }
+
     /// `child` was put into `parent`.
     pub fn inserted(&mut self, doc: &Document, parent: NodeId, child: NodeId) {
+        // Nothing is after the last one.
+        if doc.node(child).next_sibling.is_none() {
+            return;
+        }
         let mut index = None;
-        for b in self.bounds().filter(|b| b.node == parent) {
+        for b in self.bounds().filter(|b| b.node == parent && b.at > 0) {
             if b.at > *index.get_or_insert_with(|| index_of(doc, child)) {
                 b.at += 1;
             }
@@ -139,7 +149,8 @@ fn text_before(doc: &Document, b: Bound) -> Option<NodeId> {
         None => doc.node(n).parent,
     };
     let mut at = match b.at.checked_sub(1) {
-        Some(i) => doc.children(b.node).nth(i as usize).map(last),
+        // (A comment has text, but no children.)
+        Some(i) => doc.children(b.node).nth(i as usize).map(last).or_else(|| before(b.node)),
         None => before(b.node),
     };
     while let Some(n) = at {

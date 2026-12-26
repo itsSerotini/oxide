@@ -1730,6 +1730,28 @@ fn ranges_follow_the_document() {
 }
 
 #[test]
+fn a_page_that_changes_as_it_is_selected_in_breaks_nothing() {
+    let mut r = rt("<body><p id=p>hello world</p><p id=q>last<!--note--></p></body>");
+    let first = r.with_document(|d| {
+        d.descendants(oxide_html::Document::ROOT).find(|&n| matches!(d.node(n).data, oxide_html::NodeData::Text(_))).unwrap()
+    });
+    run(
+        &mut r,
+        "window.p = document.getElementById('p'); window.s = getSelection(); p.addEventListener('selectstart', () => { p.firstChild.data = 'hi'; });",
+    );
+    r.text_selected(Some(((first, 0), (first, 11))));
+    assert_eq!(r.eval("s.toString()").unwrap(), "hi");
+    run(&mut r, "s.removeAllRanges(); p.addEventListener('selectstart', () => p.firstChild.remove());");
+    r.text_selected(Some(((first, 0), (first, 2))));
+    assert_eq!(r.eval("s.rangeCount").unwrap(), "0");
+    // A comment has no text to see, but there is some before it.
+    r.take_requests();
+    run(&mut r, "window.q = document.getElementById('q'); s.setBaseAndExtent(q.firstChild, 1, q.lastChild, 2);");
+    let told = r.take_requests().into_iter().find_map(|q| if let crate::HostRequest::Select(s) = q { s } else { None });
+    assert_eq!(told.map(|((_, a), (_, b))| (a, b)), Some((1, 4)));
+}
+
+#[test]
 fn the_selection_is_what_the_user_sees() {
     let mut r = rt("<body><p id=p>a😀b <b>two</b></p><p id=q>last</p><div id=h></div></body>");
     let text = |r: &Runtime, i: usize| {

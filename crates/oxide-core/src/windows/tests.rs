@@ -275,6 +275,28 @@ fn a_cleared_history_is_cleared_in_windows_that_do_not_run() {
     assert_eq!(s.workspaces[0].tabs[2].history, ["https://b.test/2"]);
 }
 
+/// The lists of windows that are gone go to the next one, however often it has happened.
+#[test]
+fn downloads_that_change_hands_twice_find_a_place() {
+    let d = Dir::new("hands");
+    let [mut a, mut b, mut c] = three(&d);
+    b.save_downloads(&[item("b", State::Done, None, None)]).unwrap();
+    c.save_downloads(&[item("c", State::Done, None, None)]).unwrap();
+    a.save_downloads(&[item("a", State::Done, None, None)]).unwrap();
+    let of_b = b.me().unwrap();
+    drop(b);
+    a.order(of_b, Order::Forget(DownloadId(1))).unwrap();
+    // Neither had the time to save its list.
+    drop((a, c));
+    for _ in 0..3 {
+        let (p, _) = d.start_with(Start::User { restore: false }).unwrap();
+        let mut names: Vec<_> = p.downloads_where("win <> ?1", -1).unwrap().into_iter().map(|i| i.name).collect();
+        names.sort();
+        assert_eq!(names, ["a", "b", "c"]);
+        set(&p, "DELETE FROM windows");
+    }
+}
+
 #[test]
 fn one_list_of_downloads_for_all_windows() {
     let d = Dir::new("one-list");

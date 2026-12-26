@@ -55,6 +55,9 @@ pub struct Palette {
     /// What is missing of a known address after what was typed: shown as if it were typed and
     /// selected, and where it leads.
     pub completion: Option<Completion>,
+    /// What an input method is composing, and where its window belongs.
+    pub preedit: String,
+    pub caret: std::cell::Cell<oxide_gfx::Rect>,
     /// The user has just taken something away: it isn't put back.
     shortened: bool,
     /// The settings it was made with.
@@ -163,6 +166,8 @@ impl Default for Palette {
             scroll: 0,
             dirty: true,
             completion: None,
+            preedit: String::new(),
+            caret: Default::default(),
             shortened: false,
             settings: 0,
         }
@@ -189,6 +194,7 @@ impl Palette {
 
     pub fn hide(&mut self) {
         self.open = false;
+        self.preedit.clear();
     }
 
     pub fn insert(&mut self, s: &str) {
@@ -212,11 +218,11 @@ impl Palette {
 
     pub fn backspace(&mut self, word: bool) {
         self.shortened = true;
-        if self.completion.take().is_some() && self.selected == 0 {
-            // What was only proposed goes first.
-        } else if self.selected_all {
+        if self.selected_all {
             self.query.clear();
-            self.selected_all = false;
+            (self.selected_all, self.completion) = (false, None);
+        } else if self.completion.take().is_some() && self.selected == 0 {
+            // What was only proposed goes first.
         } else if word {
             let trimmed = self.query.trim_end().len();
             let cut = self.query[..trimmed].char_indices().rfind(|(_, c)| c.is_whitespace() || matches!(c, '/' | '.'));
@@ -229,6 +235,8 @@ impl Palette {
     }
 
     pub fn select_all(&mut self) {
+        // All that is seen, with what completes it.
+        self.accept();
         self.selected_all = !self.query.is_empty();
     }
 
@@ -283,11 +291,13 @@ impl Palette {
                 score: i32::MAX,
             });
         }
-        if !q.is_empty() {
-            let typed = engines::typed(settings, q);
+        // What is in the field is what Enter opens, also when it is all selected.
+        let whole = self.query.trim();
+        if !whole.is_empty() {
+            let typed = engines::typed(settings, whole);
             let url = typed.url();
             let (is_search, title, detail) = match &typed {
-                Typed::Go(url) => (false, format!("Open {q}"), oxide_core::shown_url(url).into_owned()),
+                Typed::Go(url) => (false, format!("Open {whole}"), oxide_core::shown_url(url).into_owned()),
                 Typed::Search { with, words } => (true, format!("Search for “{words}”"), with.name.clone()),
             };
             self.items.push(Item {
@@ -461,6 +471,23 @@ mod tests {
         let p = typed(&b, "ex");
         assert_eq!(p.selected_action(), Some(PaletteAction::Open("https://www.example.org/".into())));
         assert_eq!(p.items[1].kind, "Search");
+    }
+
+    #[test]
+    fn what_is_selected_is_what_enter_opens() {
+        let mut b = Browser::with_demo_session();
+        been(&mut b, "https://example.org/", 3, 0);
+        let mut p = Palette::default();
+        p.show(Some("https://a.test/x"), Target::CurrentTab, Instant::now());
+        p.refresh(&b, &Settings::default());
+        assert_eq!(p.selected_action(), Some(PaletteAction::Open("https://a.test/x".into())));
+        assert!(p.items.iter().any(|i| i.kind == "Tab"), "the tabs are there as well");
+        // All of it goes, with what completed it.
+        let mut p = typed(&b, "exa");
+        p.select_all();
+        assert_eq!(p.query, "example.org");
+        p.backspace(false);
+        assert_eq!((p.query.as_str(), &p.completion, p.selected_all), ("", &None, false));
     }
 
     #[test]

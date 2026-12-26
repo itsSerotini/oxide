@@ -1586,7 +1586,9 @@ impl WindowState {
         if self.ui_state.editing.is_none() {
             self.ui_state.preedit.clear();
         }
-        let own = self.ui_state.editing.map(|e| (None, e.caret));
+        // The address field is over all others.
+        let palette = self.shell.palette.open.then(|| self.shell.palette.caret.get());
+        let own = palette.or(self.ui_state.editing.map(|e| e.caret)).map(|r| (None, r));
         let target = own.or_else(|| self.page_ime().map(|(tab, r)| (Some(tab), r)));
         if target.map(|t| t.0) != self.ime.map(|t| t.0) {
             self.window.set_ime_allowed(target.is_some());
@@ -1606,7 +1608,14 @@ impl WindowState {
 
     /// The page whose text field has the keyboard, and where its caret is.
     fn page_ime(&self) -> Option<(TabId, oxide_gfx::Rect)> {
-        self.key_target().filter(|_| !self.page_covered() && self.ui_state.focus.is_none()).and_then(|tab| {
+        let s = &self.shell;
+        let other = s.select.is_some()
+            || s.picker.is_some()
+            || s.page_menu.is_some()
+            || s.devtools.input_focused
+            || s.settings_page.is_recording()
+            || self.page_covered();
+        self.key_target().filter(|_| !other && self.ui_state.focus.is_none()).and_then(|tab| {
             let (_, page) = self.shell.page_of(tab)?;
             let f = page
                 .form
@@ -1630,6 +1639,17 @@ impl WindowState {
         use oxide_core::script::HostMsg;
         let Some((tab, _)) = self.ime else { return };
         let Some(tab) = tab else {
+            if self.shell.palette.open {
+                let pal = &mut self.shell.palette;
+                pal.preedit.clear();
+                match ime {
+                    winit::event::Ime::Preedit(text, _) => pal.preedit = text,
+                    winit::event::Ime::Commit(text) => pal.insert(&text),
+                    _ => {}
+                }
+                self.window.request_redraw();
+                return;
+            }
             match ime {
                 winit::event::Ime::Preedit(text, _) => self.ui_state.preedit = text,
                 winit::event::Ime::Commit(text) => {

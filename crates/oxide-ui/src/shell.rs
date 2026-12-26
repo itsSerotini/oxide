@@ -657,10 +657,12 @@ impl Shell {
         self.in_front(tab) && self.page_of(tab).is_some_and(|(n, _)| n == nav)
     }
 
-    /// The page that keys go to: the one clicked last (`clicked`) as long as it is there to be
-    /// seen, else that of the tab in front (it has the keyboard after it loads).
+    /// The page that keys go to: that of the tab in use, or the frame in it that was clicked last
+    /// (`clicked`). (The other half of a split view is in use once it is clicked.)
     pub fn key_target(&self, clicked: Option<TabId>) -> Option<TabId> {
-        let there = |t: &TabId| self.in_front(*t) && (!oxide_core::frames::is_frame(*t) || self.frames.get(*t).is_some());
+        let active = self.browser.workspace().active;
+        let there =
+            |t: &TabId| active == Some(self.frames.root_of(*t)) && (!oxide_core::frames::is_frame(*t) || self.frames.get(*t).is_some());
         clicked.filter(there).or_else(|| self.browser.active_tab().map(|t| t.id))
     }
 

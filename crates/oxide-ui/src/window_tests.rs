@@ -1096,7 +1096,10 @@ fn keys_go_to_the_tab_in_front() {
     let second = s.browser.open_tab("https://other.test/");
     assert_eq!(s.key_target(Some(first)), Some(second));
     s.browser.workspace_mut().split = Some(first);
-    assert_eq!(s.key_target(Some(first)), Some(first), "both are seen");
+    assert_eq!(s.key_target(Some(first)), Some(second), "both are seen, but this one is in use");
+    s.browser.activate(first);
+    assert_eq!(s.key_target(Some(first)), Some(first));
+    s.browser.activate(second);
     // A frame that is gone has no keyboard.
     let gone = TabId(oxide_core::frames::FRAME_ID_BASE + 7);
     assert_eq!(s.key_target(Some(gone)), Some(second));
@@ -1451,6 +1454,18 @@ fn find_counts_marks_and_goes_to_hits() {
     w.keys(vec![EditKey::Escape]);
     assert!(!w.shell.find.is_open(w.tab) && w.state.focus.is_none() && w.state.editing.is_none());
     assert_eq!(w.selected(), None);
+}
+
+/// As many hits as before can be others, and another page has none of the one before.
+#[test]
+fn hits_are_those_of_the_page_that_is_there() {
+    let mut w = Window::new("<p id=a>needle</p><p id=b>needle</p><p id=c>needle</p>");
+    w.find("needle");
+    w.keys(vec![EditKey::Enter { ctrl: false }]);
+    assert_eq!(w.shell.find.tally(w.tab), Some((2, 3, false)));
+    let nav = w.shell.browser.tab_any(w.tab).unwrap().nav;
+    assert!(w.shell.find.hits(w.tab, nav).is_some());
+    assert!(w.shell.find.hits(w.tab, nav + 1).is_none());
 }
 
 /// The first key after Ctrl+F is for the bar, also when no frame came between.

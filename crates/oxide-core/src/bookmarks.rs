@@ -350,20 +350,22 @@ impl Bookmarks {
     }
 
     /// A folder as other browsers take it.
-    fn items_of(&self, id: i64, depth: usize) -> Vec<Item> {
+    fn items_of(inside: &HashMap<i64, Vec<&Mark>>, id: i64, depth: usize) -> Vec<Item> {
         if depth > MAX_DEPTH + 2 {
             return Vec::new();
         }
         let item = |m: &Mark| match &m.url {
             Some(u) => Item::Link { url: u.clone(), title: m.title.clone(), added: Some(m.added / 1000) },
-            None => Item::Folder { name: m.title.clone(), items: self.items_of(m.id, depth + 1) },
+            None => Item::Folder { name: m.title.clone(), items: Self::items_of(inside, m.id, depth + 1) },
         };
-        self.in_folder(id).map(item).collect()
+        inside.get(&id).into_iter().flatten().map(|m| item(m)).collect()
     }
 
     /// All of it as a file for another browser, or for this one later.
     pub fn to_file(&self) -> String {
-        let folder = |id| Item::Folder { name: self.name(id).into(), items: self.items_of(id, 1) };
+        let mut inside: HashMap<i64, Vec<&Mark>> = HashMap::new();
+        self.marks.iter().for_each(|m| inside.entry(m.parent).or_default().push(m));
+        let folder = |id| Item::Folder { name: self.name(id).into(), items: Self::items_of(&inside, id, 1) };
         bookmark_file::write(&[folder(BAR), folder(OTHER)])
     }
 }

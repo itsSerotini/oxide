@@ -125,7 +125,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     // there is something new.
     Migration::Sql(
         "CREATE TABLE visits (id INTEGER PRIMARY KEY, url TEXT NOT NULL, at INTEGER NOT NULL);
-         INSERT INTO visits (url, at) SELECT url, last_visit FROM history ORDER BY last_visit;
+         INSERT INTO visits (url, at) SELECT url, last_visit FROM history
+             WHERE url IS NOT NULL AND last_visit IS NOT NULL ORDER BY last_visit;
          CREATE INDEX visits_at ON visits(at);
          CREATE INDEX visits_url ON visits(url);
 
@@ -134,7 +135,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
          );
          INSERT INTO marks (id, parent, pos, url, title, added)
              SELECT 9 + ROW_NUMBER() OVER (ORDER BY added DESC, rowid DESC), 1,
-                    ROW_NUMBER() OVER (ORDER BY added DESC, rowid DESC) - 1, url, title, added FROM bookmarks;
+                    ROW_NUMBER() OVER (ORDER BY added DESC, rowid DESC) - 1, url, title, added FROM bookmarks
+             WHERE url IS NOT NULL;
          DROP TABLE bookmarks;
 
          ALTER TABLE downloads ADD COLUMN no INTEGER NOT NULL DEFAULT 0;
@@ -352,7 +354,7 @@ impl Profile {
         }
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_ms();
-        let mut forgot = false;
+        let (mut forgot, mut gone) = (false, false);
         if changes.iter().any(|c| matches!(c, ProfileChange::Marks(_))) {
             let before = marks_in(&tx)?;
             let mut marks = before.clone();
@@ -362,6 +364,7 @@ impl Profile {
                 }
             }
             save_marks(&tx, &before, &marks)?;
+            gone = before.len() > marks.len();
             out.bookmarks = Some(marks);
         }
         for c in changes {
@@ -400,8 +403,10 @@ impl Profile {
             stamp(&tx, News::History)?;
         }
         tx.commit()?;
-        if forgot {
+        if forgot || gone {
             schema::settle(&self.conn);
+        }
+        if forgot {
             out.history = Some(self.history()?);
         }
         Ok(out)
@@ -501,7 +506,7 @@ impl Profile {
     pub fn save_downloads(&mut self, items: &[Item]) -> Result<(), ProfileError> {
         let win = self.own()?;
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM downloads WHERE win = ?1", [win])?;
+        let before = tx.execute("DELETE FROM downloads WHERE win = ?1", [win])?;
         for (pos, i) in items.iter().enumerate() {
             let state = match &i.state {
                 State::Asking => continue,
@@ -542,6 +547,9 @@ impl Profile {
         }
         stamp(&tx, News::Downloads)?;
         tx.commit()?;
+        if before > items.len() {
+            schema::settle(&self.conn);
+        }
         Ok(())
     }
 

@@ -125,6 +125,8 @@ struct Bar {
     /// Pages that are being searched, and when each was last.
     pending: HashSet<TabId>,
     last: HashMap<TabId, Instant>,
+    /// Something was searched again since the hits were put in order.
+    fresh: bool,
     /// All hits in order.
     all: Vec<Stretch>,
     /// The one the user is at, and where that is: the next search goes on from there.
@@ -274,8 +276,8 @@ impl Bar {
 
 impl Find {
     /// What to mark in a page.
-    pub fn hits(&self, view: TabId) -> Option<Hits<'_>> {
-        let (bar, v) = self.bars.values().find_map(|b| Some((b, b.views.get(&view)?)))?;
+    pub fn hits(&self, view: TabId, nav: u64) -> Option<Hits<'_>> {
+        let (bar, v) = self.bars.values().find_map(|b| Some((b, b.views.get(&view).filter(|v| v.key.0 == nav)?)))?;
         let current = bar.current.filter(|c| c.0 == view).map(|c| c.1);
         Some(Hits { found: &v.found, current })
     }
@@ -347,6 +349,7 @@ impl Find {
         bar.last.insert(d.view, Instant::now());
         let (found, order) = d.found.unwrap_or_default();
         bar.views.insert(d.view, View { key: d.key, found, order });
+        bar.fresh = true;
     }
 
     /// The number of hits of a tab, which one the user is at, and whether there are more.
@@ -422,8 +425,13 @@ fn update(ui: &mut Ui, shell: &mut Shell, root: TabId) {
     let Find { bars, searcher, .. } = &mut shell.find;
     let Some(bar) = bars.get_mut(&root) else { return };
     let mut changed = false;
-    bar.views.retain(|v, _| {
-        let there = views.iter().any(|w| w.0 == *v);
+    let last = &mut bar.last;
+    bar.views.retain(|v, of| {
+        // (What was found in the page before says nothing of this one, which is searched at once.)
+        let there = views.iter().any(|w| (w.0, w.1) == (*v, of.key.0));
+        if !there {
+            last.remove(v);
+        }
         changed |= !there;
         there
     });
@@ -461,7 +469,8 @@ fn update(ui: &mut Ui, shell: &mut Shell, root: TabId) {
     let mut before = std::mem::take(&mut bar.all);
     let mut left = MAX_HITS as u32;
     bar.arrange(root, &inside, &mut left);
-    changed |= before != bar.all;
+    // (As many as before can still be others.)
+    changed |= std::mem::take(&mut bar.fresh) || before != bar.all;
     before.clear();
     let lost = bar.current.is_none_or(|c| bar.number(c).is_none());
     // (Until all are searched the first hit may still come.)
@@ -484,6 +493,8 @@ fn update(ui: &mut Ui, shell: &mut Shell, root: TabId) {
         let bar = shell.find.bars.get(&root).expect("it was there");
         let to = bar.first_from_view(seen, root);
         let bar = shell.find.bars.get_mut(&root).expect("it was there");
+        // (The page is painted already.)
+        ui.wants_redraw |= bar.current != to;
         bar.go_to(to);
         let steps = std::mem::take(&mut bar.steps);
         if steps != 0 {

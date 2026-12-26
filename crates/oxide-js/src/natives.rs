@@ -974,7 +974,8 @@ fn insert_before(c: &mut Call) -> Result<Value> {
         }
         let old_parent = st.doc.node(child).parent;
         let old_siblings = (st.doc.node(child).prev_sibling, st.doc.node(child).next_sibling);
-        let old_place = old_parent.filter(|_| !st.ranges.is_empty()).map(|p| (p, crate::ranges::index_of(&st.doc, child)));
+        let old_place =
+            old_parent.filter(|&p| st.ranges.touched_by(&st.doc, p, child)).map(|p| (p, crate::ranges::index_of(&st.doc, child)));
         let ok = st.doc.insert_before(parent, child, reference);
         let connected = ok && st.doc.is_connected(child);
         if ok {
@@ -1125,7 +1126,7 @@ fn remove(c: &mut Call) -> Result<Value> {
             st.sheet_node_changed(p);
             st.mark_grown(p);
         }
-        if let Some(p) = parent.filter(|_| !st.ranges.is_empty()) {
+        if let Some(p) = parent.filter(|&p| st.ranges.touched_by(&st.doc, p, id)) {
             let State { ranges, doc, .. } = &mut *st;
             ranges.removed(doc, p, id, crate::ranges::index_of(doc, id));
         }

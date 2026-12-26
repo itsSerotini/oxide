@@ -168,6 +168,8 @@ impl Clicks {
             LoadEvent::OpenTab { url, target, window, post, no_downloads, .. } => {
                 if !target.is_empty() {
                     let found = shell.frames.named(from.0, &target, &|t| page_in(shell, t));
+                    // (Where the user has gone to a page of Oxide since, it isn't theirs any more.)
+                    let found = found.filter(|f| !is_ours(shell, f.0));
                     if let Some((to, act)) = found {
                         // (Without an address the page only wants to have the window.)
                         if !url.is_empty() {
@@ -207,7 +209,7 @@ impl Clicks {
                 }
             }
             LoadEvent::TellWindow { target, ask, .. } => {
-                let to = shell.frames.window(from, target)?;
+                let to = shell.frames.window(from, target).filter(|&t| !is_ours(shell, t))?;
                 let own = matches!(target, MessageTarget::Own);
                 match ask {
                     // The user's own tabs stay.
@@ -516,6 +518,11 @@ impl Clicks {
 }
 
 /// The page of a tab.
+/// Whether a tab has a page of Oxide itself.
+fn is_ours(shell: &Shell, tab: TabId) -> bool {
+    shell.browser.tab_any(tab).is_some_and(oxide_core::Tab::is_internal)
+}
+
 fn page_in(shell: &Shell, tab: TabId) -> Option<(u64, Arc<Page>)> {
     page_of_tab(&shell.browser, tab)
 }

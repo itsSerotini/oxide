@@ -16,7 +16,7 @@
 //!   [`migrate`] returns [`SchemaError::TooNew`] and the caller falls back to memory, so
 //!   an older build can't damage a profile written by a newer one.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
@@ -68,14 +68,22 @@ pub fn migrate(conn: &mut Connection, db: &'static str, migrations: &[Migration]
     if found > supported {
         return Err(SchemaError::TooNew { db, found, supported });
     }
-    for (i, step) in migrations.iter().enumerate().skip(found as usize) {
-        let next = i as u32 + 1;
-        let tx = conn.transaction()?;
+    let mut at = found;
+    while at < supported {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // (Another window may have begun at the same time, and been first.)
+        at = version(&tx)?;
+        let Some(step) = migrations.get(at as usize) else { break };
+        let next = at + 1;
         step.apply(&tx)?;
         // PRAGMA arguments can't be bound as parameters; `next` is an integer.
         tx.execute_batch(&format!("PRAGMA user_version = {next}"))?;
         tx.commit()?;
-        tracing::debug!(db, from = next - 1, to = next, "schema migrated");
+        tracing::debug!(db, from = at, to = next, "schema migrated");
+        at = next;
+    }
+    if at > supported {
+        return Err(SchemaError::TooNew { db, found: at, supported });
     }
     Ok(supported)
 }
@@ -110,6 +118,24 @@ mod tests {
         migrate(&mut conn, "test.db", MIGRATIONS).unwrap();
         let (a, b): (i64, String) = conn.query_row("SELECT a, b FROM t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((a, b.as_str()), (7, "x"));
+    }
+
+    #[test]
+    fn windows_that_start_together_all_get_the_latest_version() {
+        let path = std::env::temp_dir().join(format!("oxide-schema-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Connection::open(&path).unwrap().execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|s| {
+            let open = || {
+                let mut conn = Connection::open(&path).unwrap();
+                start.wait();
+                migrate(&mut conn, "test.db", MIGRATIONS).unwrap()
+            };
+            let all: Vec<_> = (0..6).map(|_| s.spawn(open)).collect();
+            all.into_iter().for_each(|t| assert_eq!(t.join().unwrap(), 2));
+        });
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

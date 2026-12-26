@@ -3078,6 +3078,9 @@
       O.pressTaken();
       return false;
     }
+    // (That may have changed the page.)
+    if (!from.isConnected || !to.isConnected) return false;
+    ao = Math.min(ao, nodeLength(from)); fo = Math.min(fo, nodeLength(to));
     selection.setBaseAndExtent(from, ao, to, fo);
     return true;
   };

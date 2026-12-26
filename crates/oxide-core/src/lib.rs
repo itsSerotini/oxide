@@ -262,6 +262,28 @@ impl Tab {
             && (a + 1..=b).all(|i| self.places.get(i).and_then(|p| p.step.as_ref()).is_some_and(|s| s.frame == frame))
     }
 
+    /// The document of a frame went on to `now` from an earlier entry of its own: those it had
+    /// after that are gone, and so are the steps to them. Returns whether there were any.
+    fn drop_ahead(&mut self, frame: TabId, now: &frames::FramePlace) -> bool {
+        let before = self.places.len();
+        let mut i = self.cursor + 1;
+        while i < self.places.len().min(self.history.len()) {
+            let own = |s: &frames::FrameStep| s.frame == frame && s.from.nav == now.nav && s.to.nav == now.nav;
+            if self.places[i].step.as_ref().is_some_and(|s| own(s)) {
+                self.places.remove(i);
+                self.history.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let gone = before != self.places.len();
+        // Where it goes elsewhere after them, it goes from here.
+        if gone && let Some(s) = self.places.iter_mut().skip(self.cursor + 1).filter_map(|p| p.step.as_mut()).find(|s| s.frame == frame) {
+            Arc::make_mut(s).from = now.clone();
+        }
+        gone
+    }
+
     /// Goes to an entry of the document that is showing. Returns where that takes its frames.
     fn step_to(&mut self, to: usize) -> Vec<(TabId, frames::FramePlace)> {
         let mut moves: Vec<(TabId, frames::FramePlace)> = Vec::new();
@@ -620,6 +642,9 @@ impl Browser {
                 self.has_steps = true;
             }
             // What it shows is another now, in the same place of the list.
+            F::Step(frames::FrameStep { from: ref old, to: ref new, frame }) if old.nav == new.nav && t.drop_ahead(frame, new) => {
+                self.frame_changed(id, change, counts)
+            }
             F::Step(frames::FrameStep { frame, from: old, to: new }) | F::Replace { frame, old, new } => {
                 for s in t.places.iter_mut().filter_map(|p| p.step.as_mut()).filter(|s| s.frame == frame) {
                     for end in [s.from.is(&old), s.to.is(&old)].into_iter().enumerate().filter(|e| e.1).map(|e| e.0) {
@@ -1390,6 +1415,33 @@ mod load_tests {
         b.take_frame_moves();
         b.go_back(id);
         assert_eq!((b.take_traversals(), b.take_frame_moves().len()), (vec![(id, 0)], 0));
+    }
+
+    /// Without a click a frame's step is none of the tab's, but what it had ahead is gone.
+    #[test]
+    fn a_frame_that_goes_on_by_itself_has_nothing_ahead() {
+        use frames::{FrameChange as F, FramePlace, FrameStep};
+        let mut b = Browser::with_demo_session();
+        let id = b.open_tab("https://example.org/");
+        loaded(&mut b, id);
+        let frame = TabId(frames::FRAME_ID_BASE + 1);
+        let other = TabId(frames::FRAME_ID_BASE + 2);
+        let place = |nav, entry| FramePlace::test(&format!("https://f.test/{nav}#{entry}"), nav, entry);
+        let step = |frame, from, to| F::Step(FrameStep { frame, from, to });
+        let at = |b: &Browser| b.tab(id).map(|t| (t.cursor, t.history.len(), t.places.len())).unwrap();
+        b.frame_changed(id, step(frame, place(10, 0), place(10, 1)), true);
+        b.frame_changed(id, step(frame, place(10, 1), place(10, 2)), true);
+        b.frame_changed(id, step(other, place(20, 0), place(20, 1)), true);
+        b.frame_changed(id, step(frame, place(10, 2), place(11, 0)), true);
+        b.go(id, -3);
+        b.take_frame_moves();
+        assert_eq!(at(&b), (1, 5, 5));
+        b.frame_changed(id, step(frame, place(10, 1), place(10, 3)), false);
+        assert_eq!(at(&b), (1, 4, 4));
+        b.go(id, 2);
+        assert_eq!(b.take_frame_moves(), [(other, place(20, 1)), (frame, place(11, 0))]);
+        b.go_back(id);
+        assert_eq!(b.take_frame_moves(), [(frame, place(10, 3))]);
     }
 
     #[test]

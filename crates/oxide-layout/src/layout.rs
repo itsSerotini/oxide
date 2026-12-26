@@ -181,7 +181,7 @@ fn lay_out(
     let memos = ctx.memos;
     let area = frag.rect;
     // What sticks out to the right can be scrolled to (but for less than a line of the screen).
-    let reach = frag.rect.x + frag.scroll_size().0;
+    let reach = frag.rect.x + frag.border_widths[3] + frag.scroll_size().0;
     let content_w = if reach > viewport_w + 0.5 { reach } else { viewport_w };
     let mut list = display::flatten(&frag, content_w, content_h, canvas);
     list.dark = root.style.dark;
@@ -837,6 +837,24 @@ fn chars_after_transform(text: &str, shown: &str) -> Option<Vec<u32>> {
         rest = rest.char_indices().nth(n).map_or("", |(b, _)| &rest[b..]);
     }
     Some(of)
+}
+
+/// A word that begins at the character `at` of what is shown, with that place. Where it is
+/// longer than what it is the text of (`of`), a part of its own begins.
+fn parts_of<'a>(mut word: &'a str, mut at: u32, of: Option<&[u32]>) -> Vec<(&'a str, u32)> {
+    let mut parts = Vec::with_capacity(1);
+    if let Some(v) = of {
+        let mut left = word.chars().count();
+        while let Some(cut) = (1..left).find(|&i| v.get(at as usize + i).is_some_and(|c| *c != v[at as usize] + i as u32)) {
+            let (head, rest) = word.split_at(word.char_indices().nth(cut).map_or(word.len(), |c| c.0));
+            parts.push((head, at));
+            (word, at, left) = (rest, at + cut as u32, left - cut);
+        }
+    }
+    if !word.is_empty() {
+        parts.push((word, at));
+    }
+    parts
 }
 
 fn transform(text: &str, t: TextTransform, at_word_start: &mut bool) -> String {
@@ -1651,17 +1669,11 @@ impl<'t> Ctx<'t, '_> {
                             let mut start = at;
                             for ch in line.chars() {
                                 if ch == ' ' || ch == '\t' {
-                                    if !word.is_empty() {
-                                        let w = self.m.width(&word, &font);
-                                        out.push(Piece::Word {
-                                            text: std::mem::take(&mut word),
-                                            w,
-                                            style: style.clone(),
-                                            link: *link,
-                                            deco: d,
-                                            of: of(start),
-                                        });
+                                    for (text, from) in parts_of(&word, start, of_chars.as_deref()) {
+                                        let (style, w) = (style.clone(), self.m.width(text, &font));
+                                        out.push(Piece::Word { text: text.into(), w, style, link: *link, deco: d, of: of(from) });
                                     }
+                                    word.clear();
                                     for _ in 0..if ch == '\t' { 8 } else { 1 } {
                                         let style = style.clone();
                                         out.push(Piece::Space { w: space_w, style, link: *link, breakable, deco: d, of: of(at) });
@@ -1672,9 +1684,9 @@ impl<'t> Ctx<'t, '_> {
                                 }
                                 at += 1;
                             }
-                            if !word.is_empty() {
-                                let w = self.m.width(&word, &font);
-                                out.push(Piece::Word { text: word, w, style: style.clone(), link: *link, deco: d, of: of(start) });
+                            for (text, from) in parts_of(&word, start, of_chars.as_deref()) {
+                                let (style, w) = (style.clone(), self.m.width(text, &font));
+                                out.push(Piece::Word { text: text.into(), w, style, link: *link, deco: d, of: of(from) });
                             }
                             last_space = false;
                         } else {
@@ -1700,23 +1712,10 @@ impl<'t> Ctx<'t, '_> {
                                     }
                                     last_space = false;
                                 } else if !word.is_empty() {
-                                    let w = self.m.width(word, &font);
-                                    let mut word = word;
-                                    let mut from = at;
-                                    // Where it is longer than what it is the text of, a part of its own begins.
-                                    let end = at + length;
-                                    while let Some(v) = &of_chars
-                                        && let Some(cut) = (1..(end - from) as usize)
-                                            .find(|&i| v.get(from as usize + i).is_some_and(|c| *c != v[from as usize] + i as u32))
-                                    {
-                                        let (head, rest) = word.split_at(word.char_indices().nth(cut).map_or(word.len(), |c| c.0));
-                                        let (style, w) = (style.clone(), self.m.width(head, &font));
-                                        out.push(Piece::Word { text: head.into(), w, style, link: *link, deco: d, of: of(from) });
-                                        (word, from) = (rest, from + cut as u32);
+                                    for (text, from) in parts_of(word, at, of_chars.as_deref()) {
+                                        let (style, w) = (style.clone(), self.m.width(text, &font));
+                                        out.push(Piece::Word { text: text.into(), w, style, link: *link, deco: d, of: of(from) });
                                     }
-                                    let w = if from == at { w } else { self.m.width(word, &font) };
-                                    let style = style.clone();
-                                    out.push(Piece::Word { text: word.to_string(), w, style, link: *link, deco: d, of: of(from) });
                                     last_space = false;
                                 }
                                 at += length;

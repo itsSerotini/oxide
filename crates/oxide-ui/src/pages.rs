@@ -656,7 +656,7 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: (f32, f32
                 actions,
                 &mut embeds,
                 selection,
-                shell.find.hits(tab.id),
+                shell.find.hits(tab.id, tab.nav),
                 &mut shell.failed,
             );
             crate::webview::keep_moving(ui, &mut shell.layouts, tab.id, page, frame, &scrolled);
@@ -745,7 +745,7 @@ fn frames(
                             actions,
                             &mut inner,
                             selection,
-                            shell.find.hits(id),
+                            shell.find.hits(id, nav),
                             &mut shell.failed,
                         );
                         crate::webview::keep_moving(ui, &mut shell.layouts, id, &page, e.rect, &scrolled);

@@ -230,12 +230,15 @@ impl LocalStorage {
         match &inner.conn {
             Some(c) => {
                 let clear = || -> rusqlite::Result<HashSet<StorageKey>> {
-                    let mut stmt = c.prepare("SELECT DISTINCT partition, origin FROM items WHERE set_at >= ?1")?;
+                    let tx = c.unchecked_transaction()?;
+                    let mut stmt = tx.prepare("SELECT DISTINCT partition, origin FROM items WHERE set_at >= ?1")?;
                     let keys = stmt.query_map([since], |r| Ok(StorageKey { partition: r.get(0)?, origin: r.get(1)? }))?;
                     let keys = keys.collect::<rusqlite::Result<HashSet<_>>>()?;
                     for k in &keys {
-                        c.execute("DELETE FROM items WHERE partition = ?1 AND origin = ?2", [&k.partition, &k.origin])?;
+                        tx.execute("DELETE FROM items WHERE partition = ?1 AND origin = ?2", [&k.partition, &k.origin])?;
                     }
+                    drop(stmt);
+                    tx.commit()?;
                     Ok(keys)
                 };
                 let keys = clear().inspect_err(|e| tracing::warn!(error = %e, "couldn't clear the local storage")).unwrap_or_default();
@@ -267,7 +270,7 @@ impl LocalStorage {
             let now = load(inner, &key).clone();
             // Whether something is gone that its pages know. (If it was never read here, they
             // may know anything.)
-            let gone = had.get(&key).is_none_or(|had| had.iter().any(|(k, _)| !now.iter().any(|(n, _)| n == k)));
+            let gone = had.get(&key).is_none_or(|had| had.iter().any(|item| !now.contains(item)));
             if !gone {
                 continue;
             }

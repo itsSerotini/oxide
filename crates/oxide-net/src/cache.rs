@@ -241,7 +241,11 @@ impl HttpCache {
         self.entries.retain(|_, e| cutoff.is_some_and(|c| e.stored_at < c));
         self.bytes = self.entries.values().map(|e| e.body.len()).sum();
         if let Some(d) = &self.disk {
+            // What goes here leaves the file too (what makes room for others may stay in it).
+            let _ = d.conn.execute_batch("PRAGMA secure_delete = ON;");
             let _ = d.conn.execute("DELETE FROM entries WHERE stored_at >= ?1", [unix_ms(since)]);
+            let _ = d.conn.execute_batch("PRAGMA secure_delete = OFF;");
+            schema::settle(&d.conn);
         }
     }
 
@@ -430,7 +434,10 @@ impl DiskCache {
     }
 
     pub fn clear(&self) {
+        // (The file is made anew: it had more than its table.)
         let _ = self.conn.execute("DELETE FROM entries", []);
+        let _ = self.conn.execute_batch("VACUUM;");
+        schema::settle(&self.conn);
     }
 
     pub fn total_bytes(&self) -> u64 {

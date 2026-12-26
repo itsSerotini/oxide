@@ -4,6 +4,7 @@
 //! Persistent cookies (those with an expiry) can be written through to SQLite
 //! ([`CookieJar::open`]); session cookies live only in memory.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use cookie::{Cookie, SameSite};
@@ -412,6 +413,16 @@ impl CookieJar {
     pub fn forget(&mut self, since: Option<std::time::SystemTime>) {
         let since = since.map_or(i64::MIN, crate::cache::unix_ms);
         self.cookies.retain(|c| c.set_at < since);
+        // An older value of one that was set again, and then deleted, by another window.
+        let Some(conn) = &self.store else { return };
+        let there = || -> rusqlite::Result<HashSet<(String, String, String, String)>> {
+            let mut stmt = conn.prepare("SELECT name, domain, path, partition FROM cookies")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect()
+        };
+        if let Ok(there) = there() {
+            let key = |c: &StoredCookie| (c.name.clone(), c.domain.clone(), c.path.clone(), c.partition.clone());
+            self.cookies.retain(|c| c.expires.is_none() || there.contains(&key(c)));
+        }
     }
 
     /// Removes those that were set at or after `since` (memory and disk).

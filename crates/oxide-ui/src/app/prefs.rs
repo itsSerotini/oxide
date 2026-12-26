@@ -732,15 +732,16 @@ impl WindowState {
 
     /// Forgets what the user wants forgotten each time.
     pub(super) fn clear_on_exit(&mut self) {
-        // Another window may be using it all: the last one does this.
-        if !self.prefs.is_last() {
+        // No page writes anything any more: not after another window has cleared it all either.
+        self.loader.retain(|_| false);
+        // Another window may be using it all: the last one does this. (Not knowing isn't
+        // being the last.)
+        if (self.profile.is_some() && self.prefs.open.is_none()) || !self.prefs.is_last() {
             return;
         }
         let choice = to_clear(&mut self.shell.settings, self.profile.as_ref());
         if choice.history || choice.cookies || choice.cache {
             self.prefs.forget_past = choice.history;
-            // No page writes anything any more.
-            self.loader.retain(|_| false);
             self.clear_browsing_data(choice);
         }
     }

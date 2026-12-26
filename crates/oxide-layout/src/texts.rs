@@ -549,6 +549,7 @@ mod tests {
         assert_eq!(found("<p>Ac\u{327}a\u{303}o it’s", 1000.0, "ação").len(), 1);
         assert_eq!(found("<p>it’s", 1000.0, "it's"), ["it’s"]);
         assert_eq!(found("<p style='text-transform:uppercase'>straße weiß", 1000.0, "weiss"), ["weiß"]);
+        assert_eq!(found("<pre style='text-transform:uppercase'>straße  weiße", 1000.0, "e"), ["e", "e", "e"]);
         let (doc, list) = laid_out("<p>Ab ab", 1000.0);
         assert_eq!(find(&list, &Order::new(&doc), &Query::new("ab", true).unwrap(), &|| false).unwrap().len(), 1);
     }

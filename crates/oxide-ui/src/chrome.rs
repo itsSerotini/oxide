@@ -1127,11 +1127,22 @@ fn palette(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Act
         let prev_t = ui.push_clip(text_r.inset_xy(0.0, 0.0));
         ui.text_at(&style, &pal.query, x, ty, p.text_primary.fade(t));
         // What finishes the address: selected, as the next key takes its place.
-        if let Some(c) = pal.completion.as_ref().filter(|_| pal.selected == 0) {
+        if let Some(c) = pal.completion.as_ref().filter(|_| pal.selected == 0 && pal.preedit.is_empty()) {
             let rest = Rect::new(x + m.width, ty, ui.measure(&style, &c.rest).width, style.line_height);
             ui.fill(rest, p.accent.fade(0.28 * t), 0.0);
             ui.text_at(&style, &c.rest, rest.x, ty, p.text_primary.fade(t));
         }
+        ui.restore_clip(prev_t);
+    }
+    let at = if pal.query.is_empty() { 0.0 } else { ui.measure(&style, &pal.query).width.min(text_r.w - 2.0) };
+    pal.caret.set(Rect::new(text_r.x + at, text_r.y, 1.0, text_r.h));
+    if !pal.preedit.is_empty() {
+        let ty = text_r.y + ((text_r.h - style.line_height) * 0.5).round();
+        let r = Rect::new(text_r.x + at, ty, ui.measure(&style, &pal.preedit).width.min(text_r.w - at), style.line_height);
+        ui.fill(r, bg, 0.0);
+        ui.fill(Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0), p.text_primary.fade(t), 0.0);
+        let prev_t = ui.push_clip(text_r);
+        ui.text_at(&style, &pal.preedit, r.x, ty, p.text_primary.fade(t));
         ui.restore_clip(prev_t);
     }
     // Caret, blinking from the moment the palette opened.

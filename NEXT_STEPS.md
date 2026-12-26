@@ -89,6 +89,9 @@ Done on 2026-12-26, with all seven small fixes: [docs/history.md](docs/history.m
 | 23-G | A download that runs in another window shows its progress as it was last saved |
 | 23-H | Turning the wheel in a box that scrolls also stops the smooth scrolling of what is around it |
 | 23-I | Not tried by hand: shortcuts with Ctrl (tests cover them), the system's own windows for a bookmarks file, a bookmarks file made by a real browser |
+| 23-J | A page can fill the list for Back by itself with `pushState`, without a click. Other browsers pass over such entries |
+| 23-K | Clearing data, bringing in many bookmarks and deleting history happen on the window's own thread: with much of it the window stands still for a moment |
+| 23-L | What is selected in a component without a place for it (no `slot`) isn't marked. The frames of a tab share the room for `history.state`, so a frame can push out what another kept |
 
 ## Phase 24: Sites that keep data 📦
 
