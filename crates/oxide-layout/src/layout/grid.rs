@@ -20,7 +20,7 @@ use oxide_css::style::{Alignment, Display, Overflow};
 use oxide_css::values::{LengthPercentage as LP, LengthPercentageAuto as LPA};
 
 use super::{Bfc, Ctx, border, border_box_height, border_box_width, margins, padding, scrolls};
-use crate::boxes::LayoutBox;
+use crate::boxes::{BoxKind, LayoutBox, Replaced};
 use crate::display::Fragment;
 
 /// Tracks a grid can have on each axis. Lines and spans past them are the last (as in
@@ -578,13 +578,17 @@ impl<'t> Ctx<'t, '_> {
                 Alignment::Auto => s.justify_items,
                 j => j,
             };
-            let by_height = super::width_by_height(it, area_w, None);
+            let by_height = super::width_by_height(it, area_w, None).map(|w| super::clamp_width(st, w, area_w));
+            // What has a size of its own keeps it, unless told otherwise (§6.2).
+            let own = is_picture(it) && justify == Alignment::Normal;
             let stretch = matches!(justify, Alignment::Normal | Alignment::Stretch)
                 && st.width.is_auto()
                 && !m.auto_l
                 && !m.auto_r
                 && (by_height.is_none() || justify == Alignment::Stretch);
-            let forced = if stretch {
+            let forced = if own {
+                None
+            } else if stretch {
                 Some((area_w - m.l - m.r).max(0.0))
             } else if by_height.is_some() {
                 by_height
@@ -632,8 +636,9 @@ impl<'t> Ctx<'t, '_> {
             if let Some(v) = st.height.lp().filter(|l| l.percent != 0.0) {
                 let want = super::border_box_height(st, v.resolve(area_h), area_w);
                 let want = super::clamp_height(st, want, area_w, Some(area_h));
-                let w = Some(f.rect.w);
-                self.set_height(it, (area_w, Some(area_h)), w, &mut f, want);
+                // (The width of a picture goes by it.)
+                let by_height = super::width_by_height(it, area_w, Some(area_h)).map(|w| super::clamp_width(st, w, area_w));
+                self.fill(it, (area_w, area_h), by_height.unwrap_or(f.rect.w), &mut f, want);
                 h = f.rect.h + m.t + m.b;
             }
             let align = match st.align_self {
@@ -648,11 +653,12 @@ impl<'t> Ctx<'t, '_> {
                 Alignment::Center => (area_h - h) / 2.0,
                 Alignment::End | Alignment::FlexEnd | Alignment::SelfEnd => area_h - h,
                 // (Its width says how high something with a ratio is.)
+                Alignment::Normal if is_picture(it) => 0.0,
                 Alignment::Normal if st.height.is_auto() && super::ratio(it, area_w).is_some() => 0.0,
                 Alignment::Normal | Alignment::Stretch if st.height.is_auto() && !m.auto_t && !m.auto_b => {
                     let h = super::clamp_height(st, area_h - m.t - m.b, area_w, Some(area_h));
-                    let w = Some(f.rect.w);
-                    self.set_height(it, (area_w, Some(area_h)), w, &mut f, h);
+                    let w = f.rect.w;
+                    self.fill(it, (area_w, area_h), w, &mut f, h);
                     0.0
                 }
                 _ => 0.0,
@@ -675,6 +681,20 @@ impl<'t> Ctx<'t, '_> {
         let end = row_y.last().zip(row_sizes.last()).map_or(0.0, |(y, h)| y + h);
         used.max(end)
     }
+
+    /// Makes an item `w` by `h`, in an area this large.
+    fn fill(&mut self, it: &'t LayoutBox, (area_w, area_h): (f32, f32), w: f32, f: &mut Fragment, h: f32) {
+        if is_picture(it) {
+            *f = self.redo(|c| c.block_at_height(it, (area_w, Some(area_h)), Some(w), h));
+        } else {
+            self.set_height(it, (area_w, Some(area_h)), Some(w), f, h);
+        }
+    }
+}
+
+/// Whether a box is a picture, or something else with a size of its own.
+fn is_picture(b: &LayoutBox) -> bool {
+    matches!(b.kind, BoxKind::Replaced(Replaced::Image { .. }))
 }
 
 /// Whether a box is laid out as a grid (grid boxes share the flex box kind).

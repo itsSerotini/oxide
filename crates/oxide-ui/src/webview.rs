@@ -713,11 +713,13 @@ pub fn paint(
                     Some((img, by)) => {
                         let at = place_in(fit, (img.width / by, img.height / by), r, *scale);
                         let shows = *opacity > 0.0 && !is_empty(at.intersect(&r).intersect(&ui.clip()));
-                        let img = match page.sources.shown(*node, &page.images).filter(|_| shows) {
-                            Some(c) => moving(ui, page, &c.key).unwrap_or(img),
-                            None => img,
-                        };
-                        image(ui, &img, at, (r, fit.radius), *opacity);
+                        // (One nobody sees isn't painted: the frame it stands at would take the
+                        // place of the one that shows elsewhere on the page.)
+                        if shows {
+                            let shown = page.sources.shown(*node, &page.images);
+                            let img = shown.and_then(|c| moving(ui, page, &c.key)).unwrap_or(img);
+                            image(ui, &img, at, (r, fit.radius), *opacity);
+                        }
                     }
                     // An SVG with nothing to draw draws nothing.
                     None if page.document.element(*node).is_some_and(|e| &*e.name == "svg") => {}

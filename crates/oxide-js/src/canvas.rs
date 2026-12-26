@@ -522,8 +522,8 @@ pub(crate) fn paint<'a>(p: &[f64], bitmap: Option<&'a Bitmap>) -> Option<Ink<'a>
     let d = rest.get(2..)?;
     let stops = |s: &[f64]| -> Option<Vec<GradientStop>> {
         let n = *s.first()? as usize;
-        let s = s.get(1..1 + n * 5)?;
-        Some(s.chunks(5).map(|c| GradientStop::new(c[0].clamp(0.0, 1.0) as f32, color(c[1], c[2], c[3], c[4], alpha))).collect())
+        let s = s.get(1..n.checked_mul(5)?.checked_add(1)?)?;
+        Some(s.chunks_exact(5).map(|c| GradientStop::new(c[0].clamp(0.0, 1.0) as f32, color(c[1], c[2], c[3], c[4], alpha))).collect())
     };
     let mut within = None;
     let shader = match kind as u8 {
@@ -716,16 +716,14 @@ impl Canvas {
     pub fn write(&mut self, rgba: &[u8], w: u32, h: u32, x: i64, y: i64) {
         let (pw, ph) = (self.pixmap.width() as i64, self.pixmap.height() as i64);
         let data = Arc::make_mut(&mut self.pixmap).data_mut();
-        for row in 0..h as i64 {
+        // Only what falls on the canvas: the sizes are whatever the page says.
+        for row in (-y).max(0)..(ph - y).min(h as i64) {
             let dy = y + row;
-            if dy < 0 || dy >= ph {
-                continue;
-            }
-            for col in 0..w as i64 {
+            for col in (-x).max(0)..(pw - x).min(w as i64) {
                 let dx = x + col;
-                let s = ((row * w as i64 + col) * 4) as usize;
-                if dx < 0 || dx >= pw || s + 3 >= rgba.len() {
-                    continue;
+                let s = (row as usize * w as usize + col as usize).saturating_mul(4);
+                if s.saturating_add(3) >= rgba.len() {
+                    return;
                 }
                 let d = ((dy * pw + dx) * 4) as usize;
                 let a = rgba[s + 3] as u32;

@@ -37,6 +37,8 @@ const MOST_JOBS: usize = 64;
 const MOST_JOB_BYTES: usize = 64 << 20;
 /// Bytes of files that may wait here. A process that decodes nothing gets no more.
 const MOST_WAITING: usize = 256 << 20;
+/// How many may wait, however small (a page draws at most 2000 SVGs at a time).
+const MOST_WAITERS: usize = 10_000;
 
 /// Bytes of moving pictures' frames that all pages may hold together. Past the first, no
 /// picture keeps the frames it has shown; past the second, none gets new ones.
@@ -46,6 +48,8 @@ const FRAMES_MOST: usize = 256 << 20;
 const PICTURE_KEPT: usize = 32 << 20;
 /// Bytes of frames a picture has decoded ahead (at least two frames, at most eight).
 const AHEAD: usize = 16 << 20;
+/// Bytes of the last frame up to which a picture that has ended keeps it out of view.
+const LAST_KEPT: usize = 4 << 20;
 /// Longest a moving picture is out of view before its frames go.
 const UNSEEN: f64 = 10.0;
 
@@ -144,7 +148,8 @@ impl Desk {
     /// Has `bytes` decoded, which are `id` from then on.
     fn decode(&self, id: u64, bytes: Vec<u8>, kind: PictureKind, done: Done) {
         let mut jobs = self.jobs();
-        let full = !jobs.waiting.is_empty() && jobs.waiting_bytes.saturating_add(bytes.len()) > MOST_WAITING;
+        let full =
+            !jobs.waiting.is_empty() && jobs.waiting_bytes.saturating_add(bytes.len()) > MOST_WAITING || jobs.waiting.len() >= MOST_WAITERS;
         if jobs.closed || full {
             drop(jobs);
             return done(None);
@@ -349,7 +354,8 @@ impl Reel {
             self.asked = None;
             self.room.clear();
         }
-        let Some(held) = held else { return false };
+        // (Its room went while nobody saw it. Whoever does by now asks again.)
+        let Some(held) = held else { return self.waiting && self.asked.is_none() };
         if index == 0 || index < from || index > last || pixels.len() != self.first.pixels.len() || self.over {
             return false;
         }
@@ -582,11 +588,16 @@ impl ImageStore {
     /// others.
     pub fn tidy(&self, now: f64) -> bool {
         let mut held = false;
-        for r in self.reels().values_mut().filter(|r| !r.over && !r.frames.is_empty()) {
+        for r in self.reels().values_mut().filter(|r| !r.frames.is_empty() || !r.room.is_empty()) {
+            // (One that has ended keeps its last frame, unless that is a large one.)
+            if r.over && r.first.pixels.len() <= LAST_KEPT {
+                continue;
+            }
             if now - r.seen > UNSEEN {
                 // It starts over when it is seen again.
                 r.frames.clear();
-                (r.index, r.waiting, r.seen) = (0, false, f64::NEG_INFINITY);
+                r.room.clear();
+                (r.index, r.played, r.over, r.waiting, r.seen) = (0, 0, false, false, f64::NEG_INFINITY);
             } else {
                 held = true;
             }
@@ -607,6 +618,11 @@ impl ImageStore {
 }
 
 fn looks_like_svg(bytes: &[u8], content_type: Option<&str>, url: &str) -> bool {
+    // (Pages have SVGs in them, and data can have anything: neither is one, whatever its address.)
+    let is = |t: &str| content_type.is_some_and(|c| c.to_ascii_lowercase().contains(t));
+    if is("html") || is("json") || is("javascript") {
+        return false;
+    }
     if content_type.is_some_and(|c| c.contains("svg")) {
         return true;
     }
@@ -1054,6 +1070,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn out_of_view_no_picture_keeps_the_memory_of_others() {
+        let _alone = COUNTED.lock();
+        let (store, _jobs) = hostile();
+        let before = FRAMES.load(Ordering::Relaxed);
+        let first = |w: u32| Arc::new(checked(says(w, 1, (1.0, 1.0), w as usize * 4), true).unwrap().0);
+        let large = first(MAX_DIM);
+        // Asked for frames that never come.
+        assert!(store.insert("a".into(), large.clone()));
+        store.reels().insert("a".into(), Reel::new(7, large, Movement { plays: None, delay: 50 }, 0.0));
+        assert_eq!(store.show("a", 1.0, false).unwrap().1, Some(1.05));
+        assert!(FRAMES.load(Ordering::Relaxed) > before);
+        assert!(store.tidy(5.0), "it may be seen again");
+        assert_eq!(FRAMES.load(Ordering::Relaxed), before + store.reels()["a"].room.iter().map(|h| h.0).sum::<usize>());
+        store.tidy(20.0);
+        assert_eq!(FRAMES.load(Ordering::Relaxed), before);
+        // They come after all: nothing is taken, and whoever waits by then asks again.
+        store.show("a", 21.0, false);
+        store.show("a", 21.1, false);
+        let (from, last) = store.reels()["a"].asked.unwrap();
+        for i in from..last {
+            assert!(!store.frame(7, i, 0, vec![1; MAX_DIM as usize * 4]));
+        }
+        assert!(store.frame(7, last, 0, vec![1; MAX_DIM as usize * 4]));
+        store.show("a", 21.2, false);
+        assert_eq!(store.reels()["a"].room.len(), (last - from + 1) as usize);
+        store.close();
+        assert_eq!(FRAMES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn a_page_is_no_picture_because_there_is_one_in_it() {
+        let page = b"<!doctype html><title>Account</title><svg></svg>";
+        for t in ["text/html; charset=utf-8", "application/json", "TEXT/HTML"] {
+            assert_eq!(kind_of(page, Some(t), "https://a.example/account/x.svg"), None, "{t}");
+        }
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
+        for t in [None, Some("image/svg+xml"), Some("text/plain"), Some("application/octet-stream")] {
+            assert_eq!(kind_of(svg, t, "https://a.example/x.svg"), Some(PictureKind::Svg), "{t:?}");
+        }
+    }
+
+    #[test]
     fn a_process_that_decodes_nothing_gets_no_more_files() {
         let (store, _jobs) = hostile();
         let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1066,6 +1124,16 @@ pub(crate) mod tests {
         }
         // 64 MB are with it, 256 wait.
         assert_eq!(refused.load(Ordering::Relaxed), 4);
+        // Nor more than so many, however small.
+        let (store, _jobs) = hostile();
+        for _ in 0..MOST_JOBS + MOST_WAITERS + 5 {
+            let refused = refused.clone();
+            let done = Box::new(move |_: Option<Picture>| {
+                refused.fetch_add(1, Ordering::Relaxed);
+            });
+            store.desk.decode(new_image_id(), vec![], PictureKind::Raster, done);
+        }
+        assert_eq!(refused.load(Ordering::Relaxed), 9);
     }
 
     #[test]

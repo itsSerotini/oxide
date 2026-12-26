@@ -288,7 +288,17 @@ fn odd_numbers_and_forged_ones() {
         "[1e30, -1e30, NaN, Infinity].map((v) => name(() => { x.getImageData(v, v, 2, 2); x.putImageData(x.createImageData(2, 2), v, v) })).join()",
         "ok,ok,ok,ok",
     );
-    r.eval("var out = []; const no = (o) => createImageBitmap(i, o).then((b) => out.push(b.width), (e) => out.push(e.name)); no({ resizeWidth: Infinity, resizeHeight: 1 }); no({ resizeWidth: 1e9, resizeHeight: 1 }); createImageBitmap(i).then((b) => { window.kept = b })").unwrap();
+    // Sizes that aren't those of the data, and lists of stops that say they are longer.
+    r.eval(
+        "x.putImageData({ data: new Uint8ClampedArray([1, 2, 3, 255]), width: 1e20, height: 1 }, 0, 0);
+         x.putImageData({ data: new Uint8ClampedArray(4), width: 1e20, height: 1e20 }, 0, -1e9);
+         x.putImageData({ data: new Uint8ClampedArray(16).fill(255), width: 2, height: 2 }, -1, -1);
+         { const g = x.createLinearGradient(0, 0, 9, 9); g._stops = { length: 3689348814741913600, flat: () => new Array(16384).fill(0) };
+           x.fillStyle = g; x.fillRect(0, 0, 9, 9); x.fillStyle = 'black' }",
+    )
+    .unwrap();
+    check(&mut r, "at(0, 0) + ' ' + at(1, 0)", "255,255,255,255 0,0,0,0");
+    r.eval("x.clearRect(0, 0, 9, 9); var out = []; const no = (o) => createImageBitmap(i, o).then((b) => out.push(b.width), (e) => out.push(e.name)); no({ resizeWidth: Infinity, resizeHeight: 1 }); no({ resizeWidth: 1e9, resizeHeight: 1 }); createImageBitmap(i).then((b) => { window.kept = b })").unwrap();
     r.run_timers(std::time::Instant::now());
     check(&mut r, "out.join()", "InvalidStateError,InvalidStateError");
     // Pixels a page asks for itself are gone with the next, and it can't let go of others'.

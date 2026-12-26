@@ -238,9 +238,10 @@ pub(crate) fn position(parts: &[&CV], ctx: &LengthContext) -> Option<(LP, LP)> {
                     Some(o) => o,
                     None => position_keyword(&k)?,
                 };
+                // (`center` is where both start, whichever it is for: `top 10px center`.)
                 if horizontal(&k) {
                     x = pos;
-                } else {
+                } else if edge {
                     y = pos;
                 }
                 i += if off.is_some() { 2 } else { 1 };
@@ -548,6 +549,20 @@ mod tests {
             Some(Some(ImageSource::Gradient(g))) => (*g).clone(),
             other => panic!("{src}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_position_may_have_an_offset_on_one_side_only() {
+        let at = |v: &str| {
+            let html = oxide_html::parse(&format!("<p style='object-position: {v}'>"));
+            let styles = crate::style::compute_styles(&html, &[], &Default::default());
+            let (x, y) = styles.get(html.find_element("p").unwrap()).unwrap().object_position;
+            ((x.percent, x.px), (y.percent, y.px))
+        };
+        assert_eq!(at("top 10px center"), ((50.0, 0.0), (0.0, 10.0)));
+        assert_eq!(at("center bottom 10px"), ((50.0, 0.0), (100.0, -10.0)));
+        assert_eq!(at("right 10px center"), ((100.0, -10.0), (50.0, 0.0)));
+        assert_eq!(at("center left 10px"), ((0.0, 10.0), (50.0, 0.0)));
     }
 
     #[test]

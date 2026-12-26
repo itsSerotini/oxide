@@ -336,6 +336,13 @@ fn height_by_ratio(b: &LayoutBox, w: f32, cb_w: f32) -> Option<f32> {
 /// The width a box gets from the height it says it has, if it says nothing of its width.
 fn width_by_height(b: &LayoutBox, cb_w: f32, cb_h: Option<f32>) -> Option<f32> {
     let s = &*b.style;
+    if let BoxKind::Replaced(Replaced::Image { ratio: Some(r), .. }) = b.kind {
+        // (Its own size goes by a height in px already.)
+        let share = s.height.lp().filter(|h| h.percent != 0.0 && s.width.is_auto())?;
+        let h = clamp_height(s, border_box_height(s, share.resolve(cb_h?), cb_w), cb_w, cb_h);
+        let (bd, pd) = (border(s), padding(s, cb_w));
+        return Some(clamp_length((h - bd.v() - pd.v()).max(0.0) * r) + bd.h() + pd.h());
+    }
     if !s.width.is_auto() || s.aspect_ratio.ratio.is_none() {
         return None;
     }
@@ -943,8 +950,8 @@ impl<'t> Ctx<'t, '_> {
             Some(w) => w,
             None => match (s.width.lp(), replaced_size) {
                 (Some(w), _) => border_box_width(s, w, cb_w),
-                (None, Some((rw, _))) => rw + bd.h() + pd.h(),
-                (None, None) if matches!(s.width, LPA::Content(_)) => self.shrink_to_fit(b, (cb_w - mg.l - mg.r).max(0.0), cb_w),
+                (None, Some((rw, _))) => width_by_height(b, cb_w, cb_h).unwrap_or(rw + bd.h() + pd.h()),
+                (None, None) if matches!(s.width, LPA::Content(_)) => self.shrink_to_fit(b, (cb_w - mg.l - mg.r).max(0.0), (cb_w, cb_h)),
                 (None, None) => width_by_height(b, cb_w, cb_h).unwrap_or((cb_w - mg.l - mg.r).max(0.0)),
             },
         };
@@ -1258,7 +1265,7 @@ impl<'t> Ctx<'t, '_> {
                 continue;
             }
             if child.is_float() {
-                let f = self.float(child, content_w, bfc, origin, y + pending, off);
+                let f = self.float(child, (content_w, content_h), bfc, origin, y + pending, off);
                 frag.inside().children.push(f);
                 continue;
             }
@@ -1281,7 +1288,7 @@ impl<'t> Ctx<'t, '_> {
                 .then(|| (band_w - mg.l - mg.r).max(0.0));
             // A button is as wide as its contents, whatever its `display` (HTML, "button layout").
             if child.style.width.is_auto() && Self::is_button(child) {
-                forced = Some(self.shrink_to_fit(child, (band_w - mg.l - mg.r).max(0.0), content_w));
+                forced = Some(self.shrink_to_fit(child, (band_w - mg.l - mg.r).max(0.0), (content_w, content_h)));
             }
             let mut f = self.block(child, content_w, content_h, bfc, (origin.0 + band_x + mg.l, origin.1 + y), forced, absorb);
             // Horizontal placement: auto margins and legacy `-webkit-center`.
@@ -1312,11 +1319,19 @@ impl<'t> Ctx<'t, '_> {
         if carry_bottom { (y, Some(pending)) } else { (y + pending, None) }
     }
 
-    fn float(&mut self, child: &'t LayoutBox, content_w: f32, bfc: &mut Bfc, origin: (f32, f32), y: f32, off: (f32, f32)) -> Fragment {
+    fn float(
+        &mut self,
+        child: &'t LayoutBox,
+        (content_w, content_h): (f32, Option<f32>),
+        bfc: &mut Bfc,
+        origin: (f32, f32),
+        y: f32,
+        off: (f32, f32),
+    ) -> Fragment {
         let mg = margins(&child.style, content_w);
         let avail = (content_w - mg.l - mg.r).max(0.0);
-        let w = self.shrink_to_fit(child, avail, content_w);
-        let mut f = self.block(child, content_w, None, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
+        let w = self.shrink_to_fit(child, avail, (content_w, content_h));
+        let mut f = self.block(child, content_w, content_h, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
         let mut y_min = origin.1 + y;
         if child.style.clear != Clear::None {
             y_min = y_min.max(bfc.clear_y(y_min, child.style.clear));
@@ -1328,11 +1343,11 @@ impl<'t> Ctx<'t, '_> {
         f
     }
 
-    fn shrink_to_fit(&mut self, b: &'t LayoutBox, avail: f32, cb_w: f32) -> f32 {
+    fn shrink_to_fit(&mut self, b: &'t LayoutBox, avail: f32, (cb_w, cb_h): (f32, Option<f32>)) -> f32 {
         if let Some(w) = b.style.width.lp() {
             return clamp_width(&b.style, border_box_width(&b.style, w, cb_w), cb_w);
         }
-        if let Some(w) = width_by_height(b, cb_w, None) {
+        if let Some(w) = width_by_height(b, cb_w, cb_h) {
             return clamp_width(&b.style, w, cb_w);
         }
         let (min, max) = self.intrinsic(b);
@@ -1406,7 +1421,7 @@ impl<'t> Ctx<'t, '_> {
             (None, Some(l), Some(r)) if s.width.is_auto() => clamp_width(s, (cb.w - l - r - mg.l - mg.r).max(0.0), cb.w),
             _ => {
                 let avail = (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - mg.l - mg.r).max(0.0);
-                self.shrink_to_fit(b, avail, cb.w)
+                self.shrink_to_fit(b, avail, (cb.w, Some(cb.h)))
             }
         };
         let mut f = match between {
@@ -1765,7 +1780,7 @@ impl<'t> Ctx<'t, '_> {
                         atomics.entry(idx).or_insert_with(|| {
                             let ab = atomic_box(items, idx);
                             let mg = margins(&ab.style, content_w);
-                            let aw = self.shrink_to_fit(ab, (content_w - mg.l - mg.r).max(0.0), content_w);
+                            let aw = self.shrink_to_fit(ab, (content_w - mg.l - mg.r).max(0.0), (content_w, content_h));
                             let aw = if matches!(ab.kind, BoxKind::Replaced(_)) && ab.style.width.is_auto() { None } else { Some(aw) };
                             // The block container is the containing block: percentages resolve against it.
                             let f = self.block(ab, content_w, content_h, &mut Bfc::default(), (0.0, 0.0), aw, false);
@@ -2089,12 +2104,13 @@ impl<'t> Ctx<'t, '_> {
             for c in items {
                 let mg = margins(&c.style, content_w);
                 let (imin, imax) = self.intrinsic(c);
+                let by_height = width_by_height(c, content_w, spec_h);
                 let basis = match c.style.flex_basis.lp() {
                     Some(l) => border_box_width(&c.style, l, content_w),
                     None => match c.style.width.lp() {
                         Some(w) => border_box_width(&c.style, w, content_w),
                         // By its `aspect-ratio`, from the height it has or will be stretched to.
-                        None => width_by_height(c, content_w, spec_h).or_else(|| by_line(c, &mg)).unwrap_or(imax),
+                        None => by_height.or_else(|| by_line(c, &mg)).unwrap_or(imax),
                     },
                 };
                 let min = match c.style.min_width.lp() {
@@ -2104,6 +2120,8 @@ impl<'t> Ctx<'t, '_> {
                         // min-content width of the contents (not the item's own width).
                         let fixed = c.style.width.lp().is_some_and(|w| w.percent == 0.0) || c.style.aspect_ratio.ratio.is_some();
                         let content = if fixed { self.content_intrinsic(c).0 } else { imin };
+                        // (A picture's own size counts for no more than its height makes of it.)
+                        let content = content.min(by_height.filter(|_| matches!(c.kind, BoxKind::Replaced(_))).unwrap_or(f32::MAX));
                         content.min(c.style.width.lp().map_or(f32::MAX, |w| border_box_width(&c.style, w, content_w)))
                     }
                     None => 0.0,
@@ -2260,7 +2278,7 @@ impl<'t> Ctx<'t, '_> {
                 let w = if stretch {
                     (content_w - mg.l - mg.r).max(0.0)
                 } else {
-                    self.shrink_to_fit(c, (content_w - mg.l - mg.r).max(0.0), content_w)
+                    self.shrink_to_fit(c, (content_w - mg.l - mg.r).max(0.0), (content_w, spec_h))
                 };
                 let f = self.block(c, content_w, spec_h, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
                 let st = &c.style;
@@ -3886,6 +3904,43 @@ mod tests {
             let ((w, h), _) = at(&format!("<img src=a style='width:50px;aspect-ratio:{r}'>"), own);
             assert!(w.is_finite() && h.is_finite());
         }
+    }
+
+    #[test]
+    fn pictures_keep_their_shape_whatever_holds_them() {
+        let at = |html: &str| {
+            let doc = oxide_html::parse(&format!("<body style='margin:0;line-height:0'>{html}</body>"));
+            let styles = compute_styles(&doc, &[], &StyleContext::default());
+            let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| Some((200.0, 100.0))).0;
+            let rect = d.items.iter().find_map(|i| match i {
+                PaintItem::Image { rect, .. } => Some((rect.w, rect.h)),
+                _ => None,
+            });
+            rect.unwrap()
+        };
+        // A share of a height that is known says how wide it is.
+        for img in ["", "display:block;", "float:left;", "display:inline-block;", "position:absolute;"] {
+            let html = format!("<div style='height:200px;position:relative'><img src=a style='{img}height:25%'></div>");
+            assert_eq!(at(&html), (100.0, 50.0), "{img}");
+            let html = html.replace("25%", "50%;max-width:80px");
+            assert_eq!(at(&html), (80.0, 100.0), "{img}");
+        }
+        for of in ["display:flex", "display:flex;align-items:center", "display:flex;flex-direction:column;align-items:flex-start"] {
+            assert_eq!(at(&format!("<div style='{of};height:200px'><img src=a style='height:25%'></div>")), (100.0, 50.0), "{of}");
+        }
+        // Of one that isn't, it says nothing.
+        assert_eq!(at("<div><img src=a style='height:25%'></div>"), (200.0, 100.0));
+        // A grid's cells don't pull at it unless told to.
+        let grid = |of: &str, img: &str| {
+            at(&format!("<div style='display:grid;grid-template:200px / 300px;{of}'><img src=a style='{img}'></div>"))
+        };
+        assert_eq!(grid("", ""), (200.0, 100.0));
+        assert_eq!(grid("", "width:100px"), (100.0, 50.0));
+        assert_eq!(grid("", "width:100%"), (300.0, 150.0));
+        assert_eq!(grid("", "max-width:100px"), (100.0, 50.0));
+        assert_eq!(grid("", "height:25%"), (100.0, 50.0));
+        assert_eq!(grid("align-items:stretch;justify-items:stretch", ""), (300.0, 200.0));
+        assert_eq!(grid("", "width:100%;height:100%"), (300.0, 200.0));
     }
 
     /// The backgrounds and shadows painted, in order.

@@ -1612,7 +1612,7 @@ fn img_source(c: &mut Call) -> Result<Value> {
 }
 
 /// `loadImage(key, lazy)`: an `<img>` shows this ([`oxide_css::srcset::Chosen::key`]); the host fetches it and
-/// answers with [`crate::Runtime::image_loaded`].
+/// answers with [`crate::Runtime::image_loaded`]. False if the address is too long for it.
 fn load_image(c: &mut Call) -> Result<Value> {
     let url = c.str(0)?;
     if url.len() <= MAX_IMAGE_URL {
@@ -1623,12 +1623,13 @@ fn load_image(c: &mut Call) -> Result<Value> {
             }
             st.requests.push(HostRequest::LoadImage { url });
         });
+        return Ok(Value::Bool(true));
     }
-    Ok(Value::Undefined)
+    Ok(Value::Bool(false))
 }
 
-/// `data:` URLs past this length aren't sent to the host.
-const MAX_IMAGE_URL: usize = 1 << 20;
+/// `data:` URLs past this length aren't sent to the host: no picture comes of them.
+const MAX_IMAGE_URL: usize = 32 << 20;
 
 /// `wsClose(id, code, reason)` (`code` -1: none).
 fn ws_close(c: &mut Call) -> Result<Value> {

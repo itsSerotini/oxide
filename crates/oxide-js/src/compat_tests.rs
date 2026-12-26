@@ -1012,6 +1012,28 @@ fn links_load_stylesheets_and_say_so() {
 }
 
 #[test]
+fn a_picture_says_how_it_is_fetched_and_what_became_of_it() {
+    let mut r = rt("<img id=i>");
+    let of = |r: &mut Runtime| r.eval("i.crossOrigin + ' ' + i.getAttribute('crossorigin')").unwrap();
+    assert_eq!(of(&mut r), "null null");
+    r.eval("i.crossOrigin = ''").unwrap();
+    assert_eq!(of(&mut r), "anonymous ");
+    r.eval("i.crossOrigin = 'use-credentials'").unwrap();
+    assert_eq!(of(&mut r), "use-credentials use-credentials");
+    r.eval("i.crossOrigin = null").unwrap();
+    assert_eq!(of(&mut r), "null null");
+    // A long address is one like any other; one that is far too long is an error, not silence.
+    let mut asked = |r: &mut Runtime, n: usize| {
+        r.eval(&format!("var got = ''; i.onerror = () => got = 'error'; i.src = 'data:image/png;base64,' + 'A'.repeat({n})")).unwrap();
+        let n = r.take_requests().into_iter().filter(|q| matches!(q, crate::HostRequest::LoadImage { .. })).count();
+        r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(10));
+        (n, r.eval("got").unwrap())
+    };
+    assert_eq!(asked(&mut r, 3 << 20), (1, String::new()));
+    assert_eq!(asked(&mut r, 33 << 20), (0, "error".into()));
+}
+
+#[test]
 fn computed_style_is_the_cascade() {
     let mut r = rt(
         "<style>:root { --gap: 3px } .x { padding: var(--gap); font-size: 2em } .x::before { content: 'q' } .off { display: none }</style><div id=d>t</div>",

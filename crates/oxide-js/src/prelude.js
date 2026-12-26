@@ -1293,6 +1293,15 @@
       configurable: true,
     });
   }
+  // `crossOrigin = null` takes the attribute away; an unknown word means "anonymous".
+  Object.defineProperty(Element.prototype, 'crossOrigin', {
+    get() {
+      const v = O.getAttr(this.__oxideId, 'crossorigin');
+      return v === null || v === undefined ? null : v.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous';
+    },
+    set(v) { if (v === null || v === undefined) this.removeAttribute('crossorigin'); else this.setAttribute('crossorigin', String(v)); },
+    configurable: true,
+  });
   // A canvas's width and height are numbers, 300 by 150 unless set.
   for (const k of ['width', 'height']) {
     const base = Object.getOwnPropertyDescriptor(Element.prototype, k);
@@ -1708,7 +1717,10 @@
     let w = imageWaiting.get(key);
     if (!w) imageWaiting.set(key, (w = new Set()));
     w.add(img);
-    if (!imageRequested.has(key)) { imageRequested.add(key); O.loadImage(key, String(O.getAttr(img.__oxideId, 'loading')).toLowerCase() === 'lazy'); }
+    if (!imageRequested.has(key)) {
+      imageRequested.add(key);
+      if (!O.loadImage(key, String(O.getAttr(img.__oxideId, 'loading')).toLowerCase() === 'lazy')) setTimeout(() => global.__oxide_imageLoaded(key, false), 0);
+    }
   }
   const updateImagesIn = (root) => {
     if (root === null || root === undefined || nodeDocument(root) !== document) return;
@@ -3781,7 +3793,7 @@
     else {
       // (A canvas nothing was drawn on is transparent.)
       b = pictureOf(source, 'createImageBitmap');
-      if (!b && source.tagName === 'CANVAS') b = drawn(O.cvData(new Uint8Array(source.width * source.height * 4), source.width, source.height));
+      if (!b && source.tagName === 'CANVAS' && source.width * source.height <= 4096 * 4096) b = drawn(O.cvData(new Uint8Array(source.width * source.height * 4), source.width, source.height));
     }
     if (!b) throw invalidState('The source image could not be decoded.');
     try {
