@@ -1468,6 +1468,16 @@ fn hits_are_those_of_the_page_that_is_there() {
     assert!(w.shell.find.hits(w.tab, nav + 1).is_none());
 }
 
+/// F3 before anything was looked for opens a bar to type in.
+#[test]
+fn the_next_of_nothing_asks_what_to_find() {
+    let mut w = Window::new("<p>needle</p>");
+    w.shell.run(crate::commands::Command::FindNext, Instant::now());
+    assert!(w.shell.find.takes_keys());
+    w.keys(vec![EditKey::Insert("needle".into())]);
+    assert_eq!(w.shell.find.tally(w.tab), Some((1, 1, false)));
+}
+
 /// The first key after Ctrl+F is for the bar, also when no frame came between.
 #[test]
 fn the_find_bar_has_the_keyboard_at_once() {

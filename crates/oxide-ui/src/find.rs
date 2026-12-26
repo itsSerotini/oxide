@@ -325,7 +325,10 @@ impl Find {
     pub fn step(&mut self, tab: TabId, by: i32, case: bool) {
         if !self.is_open(tab) {
             self.open(tab, None, case);
-            self.focus = None;
+            // (With nothing to look for yet, the user is about to say what.)
+            if !self.last.is_empty() {
+                self.focus = None;
+            }
         }
         if let Some(b) = self.bars.get_mut(&tab) {
             b.step(by);
