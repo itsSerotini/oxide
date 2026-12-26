@@ -1,8 +1,8 @@
-# Oxide — Handoff after Phase 19, part 1
+# Oxide — Handoff after Phase 21
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
-Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17, §6o, §1, §3.1 and §8 for Phase 18, and §6p, §1 and §8 for Phase 19's first part. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
+Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17, §6o, §1, §3.1 and §8 for Phase 18, §6p, §1 and §8 for Phase 19's first part, §6q for Phase 20 and §6r for Phase 21. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
 ---
 
@@ -13,10 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **741 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **823 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 14; 741 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 24,262 of the 32,988 subtests in the pages it compares pass (§6k, §6n); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 14; 823 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: 26,117 of the 35,772 subtests in the pages it compares pass (§6k, §6n); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -852,7 +852,7 @@ Done on branch `phase7` in `docs/history.md` Milestone 3 order, one commit per i
   - **Caret and selection:** a press in a field sends `HostMsg::Caret { node, caret, extend }`; `FormState::anchor` holds the selection; the layout paints it. Shift/arrows, Ctrl+A, typing over a selection, `selectionStart/End`, `setSelectionRange` and `select()` work.
   - **Page text selection** is the UI's (`webview::TextSelection`, per tab and frame in `Shell::selections`), found while painting; a drag is not a click.
   - **Clipboard:** only the UI process touches it (`arboard`). Copy/cut in fields fire `copy`/`cut` events, then `FromPage::Copy`, honoured only within 2 s of the user's Ctrl+C/X in that page (`WindowState::copy_request`). Paste: Ctrl+V reads the clipboard and sends `HostMsg::Paste` (a `paste` event, then `insertFromPaste`). Password fields never copy.
-  - **`<select>`** (`oxide-ui/src/select_popup.rs`): the control shows the selected option with ▾; a click or Space/Enter/F4/Alt+↓ (`FromPage::OpenSelect`) opens a chrome overlay anchored with the layout's hit boxes and `Shell::views` (where each page was drawn this frame). The choice returns as `HostMsg::SelectOption`. Up/Down on a closed select step directly.
+  - **`<select>`** (`oxide-ui/src/select_popup.rs`): the control shows the selected option with ▾; a click or Space/Enter/F4/Alt+↓ (`FromPage::OpenPicker`) opens a chrome overlay anchored with the layout's hit boxes and `Shell::views` (where each page was drawn this frame). The choice returns as `HostMsg::SelectOption`. Up/Down on a closed select step directly.
   - **Keyboard scrolling** is the renderer's default action for uncancelled keys outside fields (`input.rs::scroll_key`), sent through the existing `ScrollTo`. Keys now reach the active tab without a click (`WindowState::key_target`).
   - **Inline focus rings:** inline spans paint their outline per line, after the text (`layout.rs::span_rect`).
   - **IME:** the window enables IME while a page's (non-password) text field has the keyboard and places the candidate window at the caret (`app.rs::update_ime`). Pre-edit text is `HostMsg::Composition` → `FormState::preedit`, drawn underlined at the caret; commits are `HostMsg::Text` (`compositionend`, then insertion).
@@ -1321,6 +1321,10 @@ A page is hostile, and may take over its own process: V8 compiles code at run ti
 | `Ready` | hang detection starts with it; a process that doesn't send it within 60 s is stopped |
 | `Update` | the tree is a tree and at most 512 deep; focus, hover, fullscreen, modals and form values name nodes there are; the caret is within the text; the URL has the page's origin, or the old one stays |
 | `Navigate` | parsed; `http(s)`, `data`, `about` only; 256 KiB; the loader decides the new origin |
+| `Navigate`, `OpenTab`, `Fetch` with files | a file by its id only, and only one that was given to a document of this process (they are of one origin); a form with any other isn't sent. The browser reads the files itself (§6r) |
+| `OpenTab` | `http(s)` or `about:blank`; names up to 256 bytes. Which window a name means, and whether this page may show something there, is found in the browser's own tree of frames and list of opened tabs (`FrameTree::named`, `may_lead`); a new tab, or a frame of another site leading its tab, takes a click as below, and no sandbox without `allow-popups` / `allow-top-navigation` |
+| `TellWindow` | a tab this very document opened, or (going somewhere) one of its own origin; only tabs that pages opened close themselves; `focus` takes a click |
+| `ReadFileSync` | an id given to a document of this process, at most 16 MiB, 4 at a time; `None` if the file isn't what it was when it was chosen |
 | `OpenTab`, `Fullscreen` | `http(s)`; an element there is; **a click or key within 5 s in that page or a frame of it** (it was: in any tab), which is used up by it; Escape doesn't count |
 | `Download` | `http(s)`, 256 KiB, a name of at most 1,024 bytes that is made safe later (§6m); not from a sandboxed frame without `allow-downloads`; another origin's address is an ordinary `Navigate`. **A click or key within 5 s that counts for that page (§6m), used up by it**, or the user is asked |
 | `SaveData` | the same click and sandbox; name 1,024 and type 256 bytes; counts against the renderer's room |
@@ -1338,7 +1342,7 @@ A page is hostile, and may take over its own process: V8 compiles code at run ti
 | `Canvas` | a `<canvas>` of the page; as many bytes as the size needs; 8,192 px a side |
 | `MediaSink`, `MediaVideo`, `MediaAudio` | a `<video>` or `<audio>` of the page; sizes, rates and sample counts; 64 players, 90 pictures each, 1.5 GiB; 32 sound streams in 10 s; NaN and infinite numbers |
 | `ScrollTo`, `Pointer` | finite numbers, nodes there are, 1,000 wheel listeners. The `revision` isn't checked: it only moves this page's own view |
-| `OpenSelect` | a `<select>` of the page; the page is on screen and had a click or key within 5 s |
+| `OpenPicker` | what the control is comes from the browser's own copy of the page; the page is on screen and had a click or key within 5 s; one picker at a time. For files that click is used up |
 | `Copy` | only right after the user pressed copy or cut in that page; 16 MiB |
 | `PostMessage` | the browser says who sent it and compares the target's origin; 16 MiB |
 | `Log`, `EvalResult` | text for the log, 64 KiB a line; the log has a limit |
@@ -1662,6 +1666,43 @@ One JSON file for all settings, another kind for a theme. A file is read like an
 
 ---
 
+## 6r. Phase 21: forms that work
+
+### Files (`oxide-core/src/files.rs`, `oxide-net/src/upload.rs`)
+
+- **A page knows files by a random 128-bit id**, with name, type, size and date. The table from id to path is the broker's; each document has its own part, which goes with it. A frame of another site, or the page that comes next, can do nothing with an id it has seen. `value` is `C:\fakepath\name`.
+- **How they are chosen:** `OpenPicker` -> `WindowState::open_picker` -> the system's window on a thread of its own (`ask_path`, one at a time) -> `give_files` looks at tab, navigation and element once more -> `ScriptHandle::choose_files`. Dropped files go to the innermost page under the pointer (`scrolling::page_at`), as `HostMsg::DropFiles`.
+- **Nothing is read whole.** Scripts read up to 16 MiB at a time (`ReadFileSync`). What is sent is a list of parts (`Upload`): bytes, or a stretch of a file, which goes out in pieces of 256 KiB straight from the disk. A file whose size or date has changed ends the upload. There is no limit on the size of a file; at most 1,000 are chosen at once, 20,000 for a document.
+- **Tests answer for the user:** with `OXIDE_CAPTURE` set no window of the system opens; `OXIDE_CHOOSE=<path;path>` is what was "chosen".
+
+### Controls
+
+- Sliders, colours, list boxes and dates have their state in the page (`forms.js`, `forms.rs`); `oxide_html::form` reads what a page wrote (`slider`, `date_value`, `list_rows`) for both sides, with limits. Layout paints them from the box tree (`layout/controls.rs`): what they show has to be in `Replaced`, or the memo hands out old pictures.
+- **Pickers** (`oxide-ui/src/pickers.rs`) are drawn by the window over the page. They read value and limits from the browser's copy as they open, and use up the click they were opened with. What is picked carries the navigation it was for (`nav`), as in the list of a `<select>`: the next page never gets it. That list has at most 10,000 rows. Dates are counted in days as `i64`, years 1 to 9999: nothing a page writes makes a loop longer.
+- `:valid` and the like are flags of a node (`oxide-html/src/checked.rs`), set by the page's process. At most 5,000 controls are judged.
+- `inert`, popovers and `command` are in `forms.js`; `inert` also keeps the pointer out (`style`).
+
+### Windows (`frames.rs`, `clicks.rs`)
+
+- `window.open` answers at once with a `RemoteWindow` if the user has just done something in the page; the browser may still say no, and then `closed` is true. All such windows are treated as another site's, also when they are of the same origin: messages, `close`, `focus`, `closed`, and an address that can be set but not read.
+- `FrameTree::opened` knows who opened what. The user going elsewhere by themselves ends it at once, in either of the two tabs (`unlink`, as the load starts). A tab opens, or comes to the front, only for a page that is on screen itself. An opener of another origin can't be led anywhere by the tab it opened (stricter than the standard).
+
+### Small fixes
+
+- **Up and Down** in a `<textarea>`: the window sends the lines around the caret (`HostMsg::Rows`) before the key.
+- **Save As** begins in `downloads.save-as`, a setting.
+- **"Open without protection"** is drawn by `error_page`, for `NetError::HttpsOnly` only. A bad certificate has no such button. No message of a page leads to `Action::AllowPlain`.
+
+### Checked
+
+- 823 tests, clippy, Rust 1.91, the benches once, and the web platform tests: 26,117 pass, and nothing that passed stopped. New among them: the folders for constraints, inputs, popovers and `FormData`. (Run them with nothing else going on: some go by the clock. After `--update`, look at the lines that lost a check: a page that is right only sometimes is recorded as it happened to be.)
+- **In the running app** (release build, off screen, throwaway profiles, a server on this computer, dark and light): the button for a site without protection, one file and two files, slider, colour, date and list box with mouse and keys, and what the server got of them.
+- Not tried by hand: the system's own window for files, dropping from the Explorer, and keys with Ctrl or Shift (posted keys have none; tests cover them).
+- The diff was reviewed by another model, twice: 15 findings, then 6, all mended but one that wasn't a mistake (a button with `command` and no `type` does nothing in a form: so the standard has it). Among them: files dropped on an enlarged page went to the wrong frame, a tab kept its opener when the user had gone elsewhere, a list of a million options stopped the window, and a click counted for a page that was no longer in front.
+
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -1737,7 +1778,7 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ### 8.1 Next steps
 
-[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 20 on: one big thing and several small fixes per phase. The limits listed in §6c–§6p have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
+[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 21 on: one big thing and several small fixes per phase. The limits listed in §6c–§6r have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
 
 ### 8.2 Attention points (gotchas)
 

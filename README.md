@@ -67,12 +67,11 @@ Oxide looks for new versions itself (you can turn that off in the settings) and 
 
 ## What works, and what doesn't
 
-Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 24,302 single checks pass there today, and none of them may stop passing. It is far from all of the web.
+Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 26,117 single checks pass there today, and none of them may stop passing. It is far from all of the web.
 
 Good to know before you try it:
 
 - **Pictures:** moving ones stand still, and some are blurred or squeezed.
-- **Forms:** files can't be uploaded yet, and sliders and colour fields don't work.
 - **YouTube** plays, but its server may stop a video after about a minute.
 - **Google and other sites** may ask you to prove that you aren't a robot.
 - **Not there yet:** finding text in a page, extensions, a password manager, sync, private windows, printing, WebGL, HTTP/3.

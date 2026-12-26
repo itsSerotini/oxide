@@ -670,6 +670,24 @@ How it is built and what was checked: HANDOFF §6q.
 
 **Not in a phase, because it isn't ours to fix:** YouTube refusing the rest of a video after about 48 s (13-1) and Google's sign-in script (12-7). Oxide says what it is and doesn't work around such checks.
 
+### Phase 21 as it was done (2026-12-25) — forms that work
+
+How it is built and what was checked: HANDOFF §6r.
+
+| # | Part | Result |
+|---|---|---|
+| 21-1 ✅ | Choosing files | Windows' own window, one or several, `accept`, dropping, `File`, `FileList`, `FormData`, multipart. Read from the disk as they are sent; the page never learns where they are |
+| 21-2 ✅ | Sliders and colours | Mouse, keyboard, `min`, `max`, `step`; a picker with hue, saturation, lightness and the code |
+| 21-3 ✅ (14-J) | Dates and times | A calendar for days, weeks and months, sliders for the time |
+| 21-4 ✅ | List boxes | Click, Shift, Ctrl, dragging, keyboard, typing |
+| 21-a ✅ (14-I) | `:valid`, `:invalid`, `:indeterminate`, `:target` | |
+| 21-b ✅ (14-C) | Popovers, `command`, `inert` | |
+| 21-c ✅ (12-6) | A select without a choice looks like it | |
+| 21-d ✅ | Up and Down follow the lines as they are shown | Home and End too |
+| 21-e ✅ (16-G, 14-E) | Names of frames and tabs | Links, forms and `window.open`, which returns the window; `opener`, `close()` |
+| 21-f ✅ (19-B) | "Save As" remembers its place | A setting, *Settings → Downloads* |
+| 21-g ✅ (18-F) | "Open without protection" | Only on Oxide's own error page, only for that error |
+
 ## Milestone 4 — Performance (interleave with 2–3)
 
 Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low memory per tab.

@@ -48,7 +48,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 - DOM bindings for nodes, events (capture and bubble), `classList`, `dataset`, `style`, `innerHTML`, `MutationObserver`, `fetch`/`XMLHttpRequest` with byte-exact bodies, `URL`, `FormData`, `Blob`, `TextEncoder`/`TextDecoder`, `localStorage` (persisted per origin), `WebSocket`, canvas 2D and more.
 - Iframes: frames of the page's own origin share its renderer and can be reached by scripts; other origins and sandboxed frames run in their own process, and `postMessage` to them goes through the browser, which checks origins.
 - `document.write`, `<dialog>`, the session history (`pushState`, `popstate`, Back and Forward within a page), and typing in date and time fields.
-- Pointer, focus and keyboard events routed to the page; editable text fields with click-to-place caret, selection, copy/cut/paste and IME; a `<select>` popup; keyboard scrolling; checkboxes, radios, labels and GET/POST form submission.
+- Pointer, focus and keyboard events routed to the page; editable text fields with click-to-place caret, selection, copy/cut/paste and IME; a `<select>` popup and list boxes; sliders; pickers for colours, dates, weeks, months and times; choosing and dropping files, sent straight from the disk; popovers; keyboard scrolling; checkboxes, radios, labels and GET/POST form submission, also into named frames and tabs.
 
 **Process isolation and persistence**
 - Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `postcard` frames, which the browser decodes as untrusted input. On Windows that process has no network and can't read your files. Networking, cookies, styling, layout and painting stay in the browser process.
@@ -119,10 +119,10 @@ Not everything, but what is most often noticed.
 
 - **CSS:** no rotated or skewed transforms, inset shadows or multiple background layers; Grid has no `dense` packing or subgrid; `lab()`/`oklch()`/`color-mix()` are not supported; `@supports` and `@container` rules always apply.
 - **Layout:** scroll containers scroll vertically only.
-- **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements, popover API or WebGL; `window.open` returns nothing; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
+- **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements or WebGL; a tab opened by `window.open` can be spoken to, but its document can't be reached; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
 - **Pictures:** GIF, WebP and APNG don't move; no AVIF; no `<picture>`, and only the first address of a `srcset` is used; no `object-fit` or `aspect-ratio`.
-- **Forms:** no choosing of files, sliders or colour fields; dates are typed, not picked.
+- **Forms:** a form that isn't filled in as it asks is sent all the same.
 - **Browser:** tabs can't be dragged to another window; no finding of text in a page, printing, private windows, extensions, password manager or sync.
-- **Input:** no double-click word selection in pages; no `<select multiple>` list box; textarea Up/Down follow the text's own lines, not the wrapped ones.
+- **Input:** no double-click word selection in pages.
 - **Network:** no HTTP/3; a saved page is its HTML alone, without its images and styles; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** only Windows 11 is tested; see [development.md](development.md#prerequisites).

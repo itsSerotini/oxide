@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-25):** Phases 1–20 are done, except for macOS and Linux (see the end). Oxide 0.1.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.1.0) for Windows. What was made since then (pictures on Wikipedia, text on Hacker News, and Phase 20) waits for 0.1.1.
+**Where it stands (2026-12-25):** Phases 1–21 are done, except for macOS and Linux (see the end). Oxide 0.1.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.1.0) for Windows. What was made since then (pictures on Wikipedia, text on Hacker News, and Phase 20) waits for 0.1.1.
 
 ## How the plan works
 
@@ -39,28 +39,18 @@ Done on 2026-12-25, with all seven small fixes: [docs/history.md](docs/history.m
 | 20-D | `Tab` leaves the sheet for clearing data; `Ui::forget_focus_order` is the way to keep it there |
 | 20-E | MDN's page for a wrong address has its columns now, but words for screen readers ("(external)") show in its footer, one letter wide: hidden text isn't cut off there |
 
-## Phase 21: Forms that work
+## Phase 21: Forms that work ✅
 
-**Big: the fields that are missing.** Today nobody can choose a file to upload, or move a slider.
+Done on 2026-12-25, with all seven small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6r how it works. What is left:
 
-| # | Part | Done when |
-|---|---|---|
-| 21-1 | `<input type=file>` with Windows' own window, several files, dropping files on it, and `File`/`FormData` | A picture can be uploaded to a real site. The page process only ever gets the files that were chosen |
-| 21-2 | Sliders (`range`) and colours (`color`) | They can be used with mouse and keyboard, and look like the rest |
-| 21-3 | Pickers for dates and times (14-J) | A date can be picked without typing |
-| 21-4 | `<select multiple>` and list boxes | Several entries can be chosen |
-
-**Small:**
-
-| # | Fix |
+| # | What |
 |---|---|
-| 21-a | `:valid`, `:invalid`, `:indeterminate`, `:target` (part of 14-I) |
-| 21-b | Popovers, `command`/`commandfor`, and `inert` that really blocks (14-C) |
-| 21-c | A select's `selectedIndex = -1` is drawn (12-6) |
-| 21-d | Up and Down in a `<textarea>` follow the wrapped lines |
-| 21-e | `<a target=name>` and `window.open` reach a named frame; `window.open` returns the window (16-G, 14-E) |
-| 21-f | "Save As" remembers its place over a restart (19-B) |
-| 21-g | The "only secure" error page gets a button to allow the site (18-F) |
+| 21-A | A form that isn't filled in as it asks is sent all the same: there is no message at the field |
+| 21-B | A tab of the same origin opened by `window.open` can't be reached into (`w.document`), only spoken to. `Cross-Origin-Opener-Policy` isn't read |
+| 21-C | A tab opened from a sandboxed frame isn't sandboxed itself |
+| 21-D | While files are dragged over a page nothing shows where they would go; folders are left out; upload progress is only told at the end |
+| 21-E | The `form` attribute of a control outside its form is ignored; `:default` never matches |
+| 21-F | Not tried by hand: the system's own window for files, and dropping from the Explorer (both have tests up to that point) |
 
 ## Phase 22: Pictures as they should be 📦
 
