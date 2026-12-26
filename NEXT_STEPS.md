@@ -24,6 +24,11 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **27** | Faster starts, less memory | 8 | |
 | **28** | Video in a window of its own, tab previews | 6 | 📦 0.5.0 |
 | **29** | For everyone: screen readers, right-to-left, printing | 5 | |
+| **30** | AI-Ready 1: agents on this computer can read pages in Oxide | 4 | 📦 0.6.0 |
+| **31** | AI-Ready 2: agents that act, and ask at risky steps | 4 | |
+| **32** | AI-Ready 3: the browser for agents that build websites | 4 | 📦 0.7.0 |
+| **33** | AI-Ready 4: talk to your agent inside Oxide | 4 | |
+| **34** | AI-Ready 5: sites that offer tools to agents | 2 | 📦 |
 
 ---
 
@@ -217,6 +222,104 @@ Done on 2026-12-26, with AVIF and all seven small fixes: [docs/history.md](docs/
 | 29-c | DevTools: shadow trees, and changing styles in place |
 | 29-d | Vertical writing (14-H) |
 | 29-e | Checking of spelling |
+
+## Phases 30 to 34: AI-Ready
+
+Agents on the user's computer, such as Claude Code, connect to Oxide and bring the model; Oxide has no AI account of its own. What it is, how it is built and what can go wrong: [docs/ai.md](docs/ai.md). They need three things from earlier phases: a session of its own (25-1), questions kept per site (25-2) and the accessibility tree (29-1).
+
+## Phase 30: Agents can read 📦
+
+**Big: an agent connects and understands pages.** It can open addresses in its own tabs, but not click or type.
+
+| # | Part | Done when |
+|---|---|---|
+| 30-1 | `oxide --mcp` and the pipe to the running browser | Claude Code connects with one command; off means there is no pipe; no other Windows user and no website gets in |
+| 30-2 | The question when an agent connects, its own workspace without sign-ins, the stop button | The user sees at all times which tabs an agent has, and one click ends it |
+| 30-3 | Pages as a snapshot, text and picture | Claude Code answers questions about long pages, pages with frames and pages made by scripts; hidden text, passwords and card numbers are not in it |
+| 30-4 | A tab lent to read | Only that tab, only until the task ends, and the user is told what lending means |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 30-a | A list of what the agent did, cleared with the history |
+| 30-b | "AI agents" in the settings, with the command to copy |
+| 30-c | "What changed since last time", so that long pages stay cheap |
+| 30-d | How much room snapshots take, measured on ten real sites against Playwright's |
+
+## Phase 31: Agents can act
+
+**Big: clicking and typing, with the browser as the gate.** Security work: a review of the whole change belongs to it.
+
+| # | Part | Done when |
+|---|---|---|
+| 31-1 | Click, type, choose, keys, scroll, wait | An agent fills in and sends a form of several pages in its own tabs, while the user types in another tab and loses no letter |
+| 31-2 | The gate: what is free, what asks, what never happens | The table in the design is a table in the code, with a test for each cell |
+| 31-3 | A tab lent to act; changing requests are held until the user agrees | Tried on real sites: it asks before sending, and not at every click |
+| 31-4 | Pages that try to trick the agent, as a test collection | None of them gets past the gate, even with an agent that does whatever the page says |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 31-a | "Your turn": the agent hands over for signing in or a bot check, and goes on after it |
+| 31-b | The agent's pointer is shown when the user watches |
+| 31-c | Files are handed over and saved after a question |
+| 31-d | Permissions of agents are listed and taken back under Privacy and sites |
+
+## Phase 32: For agents that build websites 📦
+
+**Big: Claude Code tests its own work in Oxide.** Only for pages of this computer (`localhost`), where little can go wrong.
+
+| # | Part | Done when |
+|---|---|---|
+| 32-1 | Console, network and errors as tools | An agent finds and repairs a planted fault in a small web app by itself |
+| 32-2 | Scripts, window sizes, dark and light, slow network | It checks a page as a phone and as a computer |
+| 32-3 | Without a window (`oxide --mcp --headless`) | It runs in a test on GitHub |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 32-a | Two pictures compared, with the difference marked |
+| 32-b | "Ask the agent about this" on an element in DevTools |
+| 32-c | Where a page's time goes, as text |
+| 32-d | A page of instructions for agents, and a guide in the README |
+
+## Phase 33: Your agent inside Oxide
+
+**Big: a side panel to talk to it.** Oxide starts the agent the user already has, over the open Agent Client Protocol, and gives it the tools of Phases 30 to 32.
+
+| # | Part | Done when |
+|---|---|---|
+| 33-1 | A side panel next to the page | "What does this page say about X?" is answered by Claude Code, without leaving Oxide |
+| 33-2 | The agent's own questions appear in it | Everything it asks (files, commands) can be answered there, and is kept apart from Oxide's questions |
+| 33-3 | More than one agent | At least two work, chosen in the settings |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 33-a | Selected text and several tabs are given along, by the user only |
+| 33-b | Translate, explain, summarise as entries of the menu, which can be changed |
+| 33-c | Conversations are kept or not, as the user likes, and never from private windows |
+| 33-d | The panel says who runs the model, and that the page goes there |
+
+## Phase 34: Sites that offer tools 📦
+
+**Big: WebMCP.** A site says what it can do ("search flights", "add to basket"), and the agent uses that instead of guessing at buttons. Only if the draft is still alive by then: today Chrome and Edge are trying it out.
+
+| # | Part | Done when |
+|---|---|---|
+| 34-1 | `document.modelContext` and tools described in forms | A demo site made for Chrome works |
+| 34-2 | Its tools go through the gate | A tool counts as an action of the site, whatever it says about itself |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 34-a | The tools of a page are shown to the user |
+| 34-b | Its web platform tests join the subset |
 
 ---
 
