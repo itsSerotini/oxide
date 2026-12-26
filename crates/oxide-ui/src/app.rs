@@ -1235,6 +1235,7 @@ impl WindowState {
                     self.geometry_sent.insert(tab, (nav, list.revision, at, now));
                     let msg = oxide_core::script::HostMsg::Layout {
                         revision: list.revision,
+                        pictures: list.pictures,
                         geometry: list.geometry.clone(),
                         width: list.width,
                         height: list.height,

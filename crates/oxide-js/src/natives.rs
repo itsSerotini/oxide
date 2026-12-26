@@ -312,6 +312,9 @@ pub(crate) struct State {
     /// What they have to draw with.
     /// Images asked for that `load` waits for.
     pub images_out: HashSet<String>,
+    /// When the last image came, and the version of the pictures a layout with it knows,
+    /// if there was none since.
+    pub image_came: Option<(Instant, u64)>,
     pub picture_source: Option<std::sync::Arc<dyn crate::PictureSource>>,
     drawn_pictures: crate::canvas::Pictures,
     bitmaps: crate::canvas::Owner,
@@ -532,6 +535,7 @@ impl State {
             next_socket: 1,
             canvases: Default::default(),
             images_out: HashSet::new(),
+            image_came: None,
             picture_source: None,
             drawn_pictures: Default::default(),
             bitmaps: Default::default(),

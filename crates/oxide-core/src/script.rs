@@ -706,11 +706,12 @@ impl Broker {
         // (As the browser itself would write it.)
         let parsed = oxide_css::srcset::Source::of_key(&url).filter(|(u, _)| matches!(u.scheme(), "http" | "https" | "data"));
         let Some(u) = parsed.map(|(u, cors)| oxide_css::srcset::Source::key(&u, cors)) else {
-            self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size: None }));
+            self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size: None, pictures: 0 }));
             return;
         };
         if let Some(size) = self.page.images.outcome(&u) {
-            self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size }));
+            let pictures = self.page.images.version();
+            self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size, pictures }));
         } else if self.initial_images.contains(&u) {
             // Answered when the page loader settles it (`settle_awaited_images`).
             if self.images_awaited.len() < MAX_PAGE_IMAGES {
@@ -731,7 +732,7 @@ impl Broker {
         let mut settled = Vec::new();
         self.images_awaited.retain(|url| match images.outcome(url) {
             Some(size) => {
-                settled.push(HostMsg::ImageLoaded { url: url.clone(), size });
+                settled.push(HostMsg::ImageLoaded { url: url.clone(), size, pictures: images.version() });
                 false
             }
             None => true,
@@ -758,7 +759,7 @@ impl Broker {
             return;
         }
         if self.images_requested.len() >= MAX_PAGE_IMAGES {
-            self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size: None }));
+            self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size: None, pictures: 0 }));
             return;
         }
         self.images_requested.insert(url.clone());
@@ -766,12 +767,13 @@ impl Broker {
         let (events, wake, to_page, tab, nav) = (self.events.clone(), self.wake.clone(), self.to_page.clone(), self.tab, self.nav);
         self.rt.spawn(async move {
             let size = crate::image::fetch_image(&net, &url, &page).await;
+            let pictures = page.images.version();
             drop(page);
             if size.is_some() {
                 events.send_now(LoadEvent::ImagesUpdated { tab, nav });
                 wake();
             }
-            to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size }));
+            to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size, pictures }));
         });
     }
 

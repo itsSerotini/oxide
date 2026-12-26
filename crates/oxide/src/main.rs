@@ -438,6 +438,7 @@ fn tell_geometry(
     let (list, _) = oxide_layout::layout_document(&page.document, &page.styles, media.width, media.height, &mut m, &|_| None);
     let msg = oxide_core::script::HostMsg::Layout {
         revision: list.revision,
+        pictures: u64::MAX,
         geometry: list.geometry.clone(),
         width: list.width,
         height: list.height,

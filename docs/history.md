@@ -713,7 +713,7 @@ Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low m
 - ✅ **Incremental restyle** after DOM mutations and a Bloom filter for descendant selectors (Phase 17), and layout that keeps what stays the same.
 - ✅ **Large JavaScript (found in Phase 8):** V8 (Phase 11) compiles lazily; YouTube's whole results page takes 1.6 s of page-thread time. Left: a startup snapshot of the prelude (7–10 ms per page) and caching compiled code per script.
 - **Large CSS:** YouTube's 3.8 MB now parses and styles in ~150 ms (measured 2026-12-18), down from the ~2 s noted earlier; re-measure before working on it. `cssparser` is still pinned and unused.
-- **Compositor:** ✅ damage tracking and a kept picture that scrolling moves (Phase 17). Left: an image atlas and mipmaps.
+- **Compositor:** ✅ damage tracking and a kept picture that scrolling moves (Phase 17). Mipmaps since Phase 22. Left: an image atlas.
 - ✅ **Benchmarks:** `crates/oxide-bench` (Phase 10): criterion benches for parse, cascade, restyle, layout and JavaScript on generated fixtures, run once in CI.
 
 ## Milestone 5 — Remaining items from the original vision

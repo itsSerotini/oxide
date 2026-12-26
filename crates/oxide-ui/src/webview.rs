@@ -302,7 +302,11 @@ fn lay_out_with(
         true => page.players.size_of(n),
         false => node_image(page, n).map(|(i, by)| (i.width / by, i.height / by)),
     };
-    layouter.layout(&page.document, &styles, &page.form, width, height, &mut m, &sizes)
+    // Read first: a picture that comes meanwhile may not be in it.
+    let pictures = page.images.version();
+    let (mut list, stats) = layouter.layout(&page.document, &styles, &page.form, width, height, &mut m, &sizes);
+    list.pictures = pictures;
+    (list, stats)
 }
 
 /// Adds `page`'s web fonts to `text` (once each).

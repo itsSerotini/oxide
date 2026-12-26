@@ -66,6 +66,12 @@ impl Browser {
             let mut quiet = true;
             for ev in loader.drain() {
                 quiet = false;
+                // A picture's size counts in the layout (of that page, not of the one before).
+                if let LoadEvent::ImagesUpdated { tab, nav: n } = &ev
+                    && if *tab == TAB { *n == nav } else { frames.all().any(|f| f.id == *tab && f.nav == *n) }
+                {
+                    done.remove(tab);
+                }
                 let current = page.clone().map(|p| (nav, p));
                 let page_of = move |t: TabId| current.clone().filter(|_| t == TAB);
                 let Some(ev) = frames.dispatch(ev, &mut loader, &page_of) else { continue };
@@ -123,7 +129,13 @@ impl Browser {
         }
         loader.send(
             tab,
-            HostMsg::Layout { revision: list.revision, geometry: list.geometry.clone(), width: list.width, height: list.height },
+            HostMsg::Layout {
+                revision: list.revision,
+                pictures: list.pictures,
+                geometry: list.geometry.clone(),
+                width: list.width,
+                height: list.height,
+            },
         );
     }
 }

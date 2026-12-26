@@ -143,6 +143,8 @@ pub enum HostMsg {
     ImageLoaded {
         url: String,
         size: Option<(f32, f32)>,
+        /// Layouts have it from this version of the page's pictures on.
+        pictures: u64,
     },
     /// What became of a stylesheet a `<link>` wants (the answer to [`FromPage::LoadSheet`]).
     SheetLoaded {
@@ -153,9 +155,11 @@ pub enum HostMsg {
     /// [`FromPage::Pong`] between tasks, so a script stuck in a loop never answers.
     Ping(u64),
     /// The browser laid the page out: where its elements are, and the page size. Geometry
-    /// APIs answer from it. `revision` is the document's that was laid out.
+    /// APIs answer from it. `revision` is the document's that was laid out, `pictures` the
+    /// version of its pictures.
     Layout {
         revision: u64,
+        pictures: u64,
         geometry: Arc<oxide_layout::Geometry>,
         width: f32,
         height: f32,

@@ -197,7 +197,7 @@ fn descriptors(about: &str) -> Option<Size> {
             "w" if size.is_none() => size = Some(Size::Width(whole()?)),
             "x" if size.is_none() => {
                 let plain = number.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
-                let n = number.parse::<f32>().ok().filter(|n| plain && n.is_finite() && *n > 0.0)?;
+                let n = number.parse::<f32>().ok().filter(|n| plain && n.is_finite() && *n >= 0.0)?;
                 size = Some(Size::Density(n));
             }
             "h" if !height => {
@@ -225,9 +225,10 @@ fn source_size(sizes: Option<&str>, media: &MediaContext) -> f32 {
     let size = values.split(|c| matches!(c, CV::Token(Token::Comma))).find_map(|part| {
         let end = part.iter().rposition(|c| !c.is_ws())?;
         // (A plain 0 is a length here too.)
-        let size = length_px(&part[end], &ctx).filter(|s| *s >= 0.0)?;
+        let calculated = matches!(part[end], CV::Function { .. });
+        let size = length_px(&part[end], &ctx).map(|s| if calculated { s.max(0.0) } else { s }).filter(|s| *s >= 0.0)?;
         let about: Vec<CV> = part[..end].iter().filter(|c| !c.is_ws()).cloned().collect();
-        (about.is_empty() || MediaList::parse(&about).matches(media)).then_some(size)
+        (about.is_empty() || crate::media::condition(&about, media) == Some(true)).then_some(size)
     });
     size.unwrap_or(media.width).max(1e-3)
 }
@@ -245,6 +246,16 @@ mod tests {
         let doc = oxide_html::parse(html);
         let c = choose(&doc, doc.find_element("img")?, &Url::parse("https://a.test/").unwrap(), &media)?;
         Some((c.url.path()[1..].to_string(), c.density))
+    }
+
+    #[test]
+    fn sizes_take_conditions_only() {
+        for (sizes, want) in [("print 100vw, 1px", "s"), ("not print 100vw, 1px", "s"), ("all 1px", "l"), ("(min-width: 1px) 1px", "s")] {
+            let got = shown(&format!("<img srcset='s 50w, l 5000w' sizes='{sizes}'>"), at(800.0, 1.0));
+            assert_eq!(got.unwrap().0, want, "{sizes}");
+        }
+        assert_eq!(shown("<img srcset='s 50w, l 5000w' sizes='min(-100px, 1px)'>", at(800.0, 1.0)).unwrap().0, "s");
+        assert_eq!(shown("<img srcset='zero 0x'>", at(800.0, 1.0)).unwrap().0, "zero");
     }
 
     #[test]

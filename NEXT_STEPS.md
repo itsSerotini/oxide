@@ -65,6 +65,7 @@ Done on 2026-12-26, with AVIF and all seven small fixes: [docs/history.md](docs/
 | 22-E | A canvas gets the first frame of a moving picture, not the one that shows |
 | 22-F | An `<img>` taken out of its `<picture>` by `textContent` or `innerHTML` keeps the `<source>`'s address until it changes |
 | 22-G | More than 256 MB of very large moving pictures on the screen at once: those that find no room stand still |
+| 22-H | `revert-layer` on `width` or `height` also drops what the element's attributes say; `not (something unknown)` in a media query counts as true |
 
 ## Phase 23: Find in page, history and bookmarks
 

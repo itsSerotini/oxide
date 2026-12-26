@@ -29,7 +29,7 @@ fn lay(r: &mut Runtime) {
         .collect();
     let styles = compute_styles(&doc, &css.iter().collect::<Vec<_>>(), &StyleContext::default());
     let list = layout_document(&doc, &styles, 400.0, 300.0, &mut FixedMeasurer, &|_| None).0;
-    r.set_geometry(list.revision, list.geometry, (list.width, list.height));
+    r.set_geometry(list.revision, 0, list.geometry, (list.width, list.height));
 }
 
 fn wait(r: &mut Runtime, ms: u64) {

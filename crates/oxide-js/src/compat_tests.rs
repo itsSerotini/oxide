@@ -452,8 +452,8 @@ fn images_load_and_report_their_size() {
     );
     assert_eq!(urls(&mut r), ["https://example.test/dir/b.png"]);
     assert_eq!(r.eval("c + ':' + p.complete + ':' + p.naturalWidth").unwrap(), "false:false:0");
-    r.image_loaded("https://example.test/a.png", Some((120.0, 90.0)));
-    r.image_loaded("https://example.test/dir/b.png", None);
+    r.image_loaded("https://example.test/a.png", Some((120.0, 90.0)), 1);
+    r.image_loaded("https://example.test/dir/b.png", None, 1);
     assert_eq!(r.eval("seen.join()").unwrap(), "p:load:120x90:true,i:error,i:undecodable");
     // A known URL settles from what is known, in a task, without asking again.
     run(
@@ -1597,8 +1597,26 @@ fn the_first_choice_is_the_right_one() {
         .collect();
     assert_eq!(asked, ["https://example.test/large.png", "https://example.test/lazy.png"]);
     assert!(r.images_pending());
-    r.image_loaded("https://example.test/large.png", None);
+    r.image_loaded("https://example.test/large.png", None, 1);
     assert!(!r.images_pending());
+    assert!(r.image_came().is_none());
+    r.image_loaded("https://example.test/lazy.png", Some((3.0, 2.0)), 1);
+    assert!(r.image_came().is_some(), "load waits for a layout with it");
+    let nothing = std::sync::Arc::<oxide_layout::Geometry>::default();
+    r.set_geometry(0, 0, nothing.clone(), (800.0, 600.0));
+    assert!(r.image_came().is_some(), "this one is older");
+    r.set_geometry(0, 1, nothing, (800.0, 600.0));
+    assert!(r.image_came().is_none());
+    // Addresses that lead nowhere.
+    r.eval(
+        "window.bad = []; for (const [k, v] of Object.entries({ empty: '', broken: 'http://[' })) {
+           const i = new Image(); i.onerror = () => bad.push(k); i.onload = () => bad.push('load'); i.src = v; }
+         const n = new Image(); n.onerror = () => bad.push('none'); n.srcset = '';",
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    r.run_timers(std::time::Instant::now());
+    assert_eq!(r.eval("bad.join()").unwrap(), "empty,broken");
 }
 
 #[test]
@@ -1612,7 +1630,7 @@ fn pictures_with_a_choice() {
         asked.map(|u| u.rsplit('/').next().unwrap().to_string()).collect()
     };
     assert_eq!(urls(&mut r), ["small.png", "a900.png"]);
-    r.image_loaded("https://example.test/a900.png", Some((900.0, 450.0)));
+    r.image_loaded("https://example.test/a900.png", Some((900.0, 450.0)), 1);
     run(
         &mut r,
         "window.p = document.getElementById('p'); window.w = document.getElementById('w'); window.seen = [];
@@ -1624,7 +1642,7 @@ fn pictures_with_a_choice() {
     let mut media = oxide_css::media::MediaContext { device_pixel_ratio: 2.0, width: 1024.0, height: 768.0, ..Default::default() };
     r.set_media(media);
     assert_eq!(urls(&mut r), ["large.png"]);
-    r.image_loaded("https://example.test/large.png", Some((200.0, 100.0)));
+    r.image_loaded("https://example.test/large.png", Some((200.0, 100.0)), 1);
     assert_eq!(r.eval("seen.join()").unwrap(), "large.png:100");
     media.device_pixel_ratio = 1.0;
     r.set_media(media);

@@ -556,8 +556,14 @@ impl Runtime {
 
     /// What became of an image (see [`HostRequest::LoadImage`]): its intrinsic size, or
     /// `None` if it failed. The `<img>`s showing it get `load` or `error`.
-    pub fn image_loaded(&mut self, url: &str, size: Option<(f32, f32)>) {
-        natives::with(|st| st.images_out.remove(url));
+    /// Layouts know it from version `pictures` of the page's pictures on.
+    pub fn image_loaded(&mut self, url: &str, size: Option<(f32, f32)>, pictures: u64) {
+        natives::with(|st| {
+            st.images_out.remove(url);
+            if size.is_some() {
+                st.image_came = Some((std::time::Instant::now(), pictures));
+            }
+        });
         let (w, h) = size.unwrap_or((0.0, 0.0));
         self.call_global("__oxide_imageLoaded", &[Value::from(url), Value::from(size.is_some()), Value::from(w), Value::from(h)]);
     }
@@ -661,6 +667,11 @@ impl Runtime {
     /// Whether images are on their way that `load` waits for (all but lazy ones).
     pub fn images_pending(&self) -> bool {
         natives::with(|st| !st.images_out.is_empty())
+    }
+
+    /// When the last image came, if the page has no layout with it yet.
+    pub fn image_came(&self) -> Option<std::time::Instant> {
+        natives::with(|st| st.image_came.map(|i| i.0))
     }
 
     /// Whether parser-inserted module scripts are still waiting for their imports.
@@ -823,21 +834,23 @@ impl Runtime {
             kind: RegionKind::Box,
         };
         let hits = boxes.into_iter().map(region).collect();
-        self.set_geometry(revision, std::sync::Arc::new(oxide_layout::Geometry { hits, ..Default::default() }), page);
+        self.set_geometry(revision, 0, std::sync::Arc::new(oxide_layout::Geometry { hits, ..Default::default() }), page);
     }
 
-    /// The browser laid the document's `revision` out. Geometry APIs answer from this until
-    /// the next layout, or until a script measures what it has just changed: those keep
-    /// seeing the newer document, while observers see this layout.
     /// Whether the browser has laid the document out.
     pub fn laid_out(&self) -> bool {
         natives::with(|st| st.laid.page != (0.0, 0.0))
     }
 
-    pub fn set_geometry(&mut self, revision: u64, geometry: std::sync::Arc<oxide_layout::Geometry>, page: (f32, f32)) {
+    /// The browser laid the document's `revision` out. Geometry APIs answer from this until
+    /// the next layout, or until a script measures what it has just changed: those keep
+    /// seeing the newer document, while observers see this layout. `pictures`: see
+    /// [`Runtime::image_loaded`].
+    pub fn set_geometry(&mut self, revision: u64, pictures: u64, geometry: std::sync::Arc<oxide_layout::Geometry>, page: (f32, f32)) {
         natives::with(|st| {
             let nodes = st.nodes_in(revision);
             st.laid = geometry::Laid::new(geometry, page, nodes);
+            st.image_came.take_if(|i| i.1 <= pictures);
             st.layout_came(revision);
             st.limit_scrolls(revision);
         });

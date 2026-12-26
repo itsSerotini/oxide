@@ -57,7 +57,7 @@ fn page(html: &str, shelf: Shelf) -> (Runtime, Arc<Shelf>) {
             } else {
                 2.0
             };
-            r.image_loaded(&url, (!url.ends_with("none.png")).then_some((size, size)));
+            r.image_loaded(&url, (!url.ends_with("none.png")).then_some((size, size)), 1);
         }
     }
     r.eval(

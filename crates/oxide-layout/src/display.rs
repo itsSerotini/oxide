@@ -608,6 +608,8 @@ impl PaintItem {
 pub struct DisplayList {
     /// The [`Document::revision`](oxide_html::Document) laid out.
     pub revision: u64,
+    /// The version of the page's pictures it knows the sizes of (set by the browser).
+    pub pictures: u64,
     pub items: Vec<PaintItem>,
     pub links: Vec<Region>,
     /// Where elements are, for hit testing and for scripts.

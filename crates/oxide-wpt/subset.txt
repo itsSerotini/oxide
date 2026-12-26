@@ -32,6 +32,7 @@ xhr/formdata
 + common
 + fonts
 + html/resources
++ html/canvas/resources
 + css/support
 + images
 + media

@@ -45,7 +45,16 @@ fn load(url: &str, seconds: f64, media: MediaContext) -> Arc<Page> {
                 _ => continue,
             };
             let (list, _) = layouter.lay_out(TAB, &p, media.width, media.height, 0.0);
-            loader.send(TAB, HostMsg::Layout { revision: list.revision, geometry: list.geometry, width: list.width, height: list.height });
+            loader.send(
+                TAB,
+                HostMsg::Layout {
+                    revision: list.revision,
+                    pictures: list.pictures,
+                    geometry: list.geometry,
+                    width: list.width,
+                    height: list.height,
+                },
+            );
             page = Some(p);
         }
         std::thread::sleep(Duration::from_millis(5));

@@ -246,6 +246,9 @@ enum Load {
 /// How long `load` waits for a layout.
 const LAYOUT_WAIT: Duration = Duration::from_millis(500);
 
+/// How long `load` waits for a layout with the last picture in it.
+const PICTURE_WAIT: Duration = Duration::from_millis(300);
+
 /// How long `load` waits for frames and images. One that takes longer shouldn't hold the page up.
 const FRAMES_WAIT: Duration = Duration::from_secs(10);
 
@@ -440,7 +443,16 @@ impl Renderer {
                 self.docs[i].load = Load::Frames(Instant::now() + FRAMES_WAIT);
                 self.finish_loading(no);
             }
-            Load::Frames(until) if !(self.rt.images_pending() || self.awaits_frames(i)) || Instant::now() >= until => {
+            Load::Frames(until) if Instant::now() < until && (self.rt.images_pending() || self.awaits_frames(i)) => {}
+            // Scripts measure pictures at `load`, so it comes after a layout that has them.
+            Load::Frames(until) if Instant::now() < until && self.rt.image_came().is_some() => {
+                let due = self.rt.image_came().map_or(until, |t| t + PICTURE_WAIT);
+                if due < until {
+                    self.docs[i].load = Load::Frames(due);
+                    self.finish_loading(no);
+                }
+            }
+            Load::Frames(_) => {
                 self.docs[i].load = Load::Done;
                 self.rt.lifecycle("complete");
                 self.service(no);
@@ -566,8 +578,12 @@ impl Renderer {
             start,
         };
         self.start(doc, init, || ());
+        // (Nothing yet, if a script has already said what the element is to show instead.)
         if loaded && let Some(i) = self.find(no) {
-            self.frame_loaded(i);
+            let waits = |d: &oxide_html::Document| d.element(node).is_some_and(|e| e.attr("src").is_some() || e.attr("srcdoc").is_some());
+            if self.select(parent).is_some() && !self.rt.with_document(waits) {
+                self.frame_loaded(i);
+            }
         }
     }
 
@@ -709,7 +725,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
         HostMsg::ScriptLoaded(node, url, r) => rt.run_loaded_script(node, r, &url),
         HostMsg::ModuleLoaded(url, r) => rt.module_loaded(&url, r),
         HostMsg::SheetLoaded { url, ok } => rt.sheet_loaded(&url, ok),
-        HostMsg::ImageLoaded { url, size } => rt.image_loaded(&url, size),
+        HostMsg::ImageLoaded { url, size, pictures } => rt.image_loaded(&url, size, pictures),
         HostMsg::Message { data, origin, source } => {
             if !matches!(&source, oxide_js::MessageSource::Child(n) if !known(n)) {
                 rt.deliver_message(&data, &origin, source);
@@ -717,7 +733,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
         }
         HostMsg::WindowClosed(w) => rt.window_closed(w),
         HostMsg::Rows(node, rows) => rt.set_rows(node, rows),
-        HostMsg::Layout { revision, geometry, width, height } => rt.set_geometry(revision, geometry, (width, height)),
+        HostMsg::Layout { revision, pictures, geometry, width, height } => rt.set_geometry(revision, pictures, geometry, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
         HostMsg::ElementScroll(node, x, y) => {
             if known(&node) {

@@ -13,10 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **823 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **889 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 14; 823 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 26,117 of the 35,772 subtests in the pages it compares pass (§6k, §6n); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 14; 889 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: 36,080 of the 50,578 subtests in the pages it compares pass (§6k, §6n, §6s); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -1387,7 +1387,7 @@ Every request says which site asks. For things in a page that is `Page::asker` (
 
 ### `load` waits for frames, and since Phase 22 for images (`renderer.rs`)
 
-From the inside out: a frame's `load`, the `<iframe>` element's, then the page's. It waits 10 s at most, and not for `loading=lazy`. Images asked for before `load` count the same way (`State::images_out`), so a script finds them ready to draw. Frames that fail to load count as loaded. For elements the browser shows nothing in (too deep, too many) `FrameTree::refuse` says so, or the page would wait for them; so does `FrameTree::without_frames`, for programs that read a page without its frames (`--dump`).
+From the inside out: a frame's `load`, the `<iframe>` element's, then the page's. It waits 10 s at most, and not for `loading=lazy`. Images asked for before `load` count the same way (`State::images_out`), so a script finds them ready to draw. Then it waits for a layout that knows them, up to 300 ms: layouts and `ImageLoaded` both carry the version of the page's pictures (`ImageStore::version`), so that a layout from just before doesn't count. An empty `<iframe>` whose `src` a script has already set gets no `load` for the empty page. Frames that fail to load count as loaded. For elements the browser shows nothing in (too deep, too many) `FrameTree::refuse` says so, or the page would wait for them; so does `FrameTree::without_frames`, for programs that read a page without its frames (`--dump`).
 
 ### V8 updates
 
@@ -1702,6 +1702,52 @@ One JSON file for all settings, another kind for a theme. A file is read like an
 - Not tried by hand: the system's own window for files, dropping from the Explorer, and keys with Ctrl or Shift (posted keys have none; tests cover them).
 - The diff was reviewed by another model, twice: 15 findings, then 6, all mended but one that wasn't a mistake (a button with `command` and no `type` does nothing in a form: so the standard has it). Among them: files dropped on an enlarged page went to the wrong frame, a tab kept its opener when the user had gone elsewhere, a list of a million options stopped the window, and a click counted for a page that was no longer in front.
 
+
+## 6s. Phase 22: pictures as they should be
+
+### Decoding (`oxide-core/src/picture.rs`, `image.rs`)
+
+- **No picture is decoded in the browser's process any more**, SVGs included. The browser fetches the file and gives it to the page's process (`PictureJob::Decode`, `Desk`: at most 64 jobs or 64 MiB at a time, 256 MiB waiting), where threads called `oxide-picture` decode it. A panic there costs the picture, not the page. Only Oxide's own icons still go through `own_svg`.
+- What comes back is checked before anything is made of it (`checked`): sides up to 4,096, exactly as many bytes as they need, finite sizes; answers and frames nobody asked for are dropped.
+- **AVIF** (`picture/avif.rs`): `rusty_av1d` 1.3 (dav1d in Rust, BSD-2-Clause), without its assembly, so it needs no NASM. The container is read by our own parser, with a limit on entries (their extents can take no bytes) and on tiles. It handles 8, 10 and 12 bits, alpha, grids, turning, mirroring and cropping. `rusty_av1d` panics at some broken files, which is expected, and its debug checks *abort*: `[profile.dev.package.rusty_av1d]` turns them off. HDR is shown as if it were sRGB, and of a sequence only the first picture.
+
+### Moving pictures
+
+- The first frame comes like any picture. The browser asks for the others as it is about to show them (`Reel`, `PictureJob::Frames`), 2 to 8 ahead (16 MiB). `ImageStore::show` says what is seen now and when that changes; the window sleeps until then (`Ui::animate_at`), and nothing is laid out again.
+- **Limits:** 32 MiB of frames kept per picture, so that a small one needn't be decoded at each turn; from 128 MiB for all pages no picture keeps what it has shown; past 256 MiB none gets more and it stands still until there is room (asked again once a second). Room is taken when frames are asked for, not when they come. A picture nobody has seen for 10 s lets go of its frames and starts over. In the page's process: 256 MiB of files, 256 MiB of decoders.
+- Times up to 10 ms mean 100 ms. A late frame doesn't hurry the ones after it. Out of view, in a tab behind or in a minimised window it stands still; with "reduced motion" the first frame stays.
+- One texture per picture: a new frame is written over the old one.
+
+### Which picture (`oxide-css/src/srcset.rs`)
+
+`choose` is the one place that decides, for the browser (`image::Sources`) and for the page (`O.imgSource`), so both name the same address and nothing is fetched twice. The page is told its window and its scale before its first line runs (`Runtime::with_media`), as it would otherwise choose for scale 1 first. The scale is the zoom times what the user has set for the screen (`media_for`). The key of a picture also says how it was fetched (`crossorigin`). The old picture stays until the new one is there. The `<source>`s count for the first `<img>` of a `<picture>`, within its first 256 nodes. The chosen address gets the same checks as `src`: content blocker, HTTPS policy, cookies. (There is no CSP, no `Referer` header and no `loading=lazy` in Oxide, for either.) What `<source type>` accepts and what `Accept` says is the same list.
+
+### CSS
+
+- **`aspect-ratio`** in blocks, flex and grid; a box still grows with what is in it. `object-fit` and `object-position` for pictures, videos and canvases.
+- **Backgrounds** are lists (`Layers`): at most 64; stops of a gradient and shadows of a box at most 1,000. All of it is parsed for every element, so a list without an end costs memory times the elements. Tiles with room between them are drawn one by one, at most 4,096 per layer and 65,536 per frame; all others are one quad.
+- **Colours** (`color.rs`): `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`, `color-mix()`, brought into sRGB. `settle` puts the right side of `light-dark()` in before a value is read; nesting is limited.
+- **Canvas background:** the root's if it has a colour or a picture, else the body's; then the body paints none. A page that says `color-scheme: dark` gets a dark one.
+- **Lone table parts** get an anonymous table in `block_level_children`.
+
+### Drawing (`oxide-gfx`)
+
+- **Mipmaps** are made on the graphics card (`mip.wgsl`), only for a picture that is shown smaller than two thirds. They count in the 256 MiB for textures, and textures of closed tabs go at once (`trim_images`).
+- **Inner shadows** are a kind of quad (`KIND_INSET`): a box but for a rounded hole.
+
+### Canvas (`oxide-js/src/canvas.rs`)
+
+- Scripts never hold pixels, only the numbers of bitmaps. Each `Bitmap` knows whether the page may read it, and a canvas that draws one that isn't `clean` is shut for good: `getImageData`, `toDataURL` and `toBlob` throw `SecurityError`. This is decided in Rust; a page that forges numbers or changes prototypes only reaches bitmaps that are marked.
+- **Who may read is decided by the browser**, from every address the file came through (`way`) and the origin it knows of the page, never from what the page says. `DecodedImage::clean`; `MediaHub::taint` for videos, also for the frame that shows already.
+- Bitmaps of scripts: 256 MiB; patterns are let go first. V8 is told of them (`held_outside`), never below zero: it ends the process.
+
+### Checked
+
+- 889 tests, clippy, Rust 1.91, the benches once, and the web platform tests: 36,080 of 50,578 pass, and no page that was there before passes fewer. New among them: the folders for backgrounds, colours, images, `aspect-ratio`, `<canvas>` and `<img>`. Three pages have other numbers for their subtests, two as there are more properties now, and `presentational-hints-rollback` as `revert` is right now and `revert-layer` isn't (22-H).
+- In the release app, off-screen, with generated pictures from a local server, dark and light: GIF, WebP and APNG at two moments; `srcset` at 100 and 200 % (each address fetched once); AVIF with 8 and 10 bits and with alpha; all of `object-fit`; backgrounds, colours, shadows; a canvas, which throws `SecurityError` once it has another origin's picture.
+- An idle page took 5 ms of processor time a second and one with four moving pictures 3 ms, both in the noise (before the phase: 2 ms).
+- Against the version before: scrolling 0.22 ms a frame, the same; layout the same; the cascade of a page of 900 elements 0.55 instead of 0.50 ms, as elements have more properties.
+- Three independent reviews (memory and hostile files, canvas and origins, CSS and layout). No way was found to read another origin's pixels. What they found is fixed or in `NEXT_STEPS.md`.
 
 ---
 

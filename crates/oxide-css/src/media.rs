@@ -105,7 +105,7 @@ fn query(q: &[CV], ctx: &MediaContext) -> bool {
 }
 
 /// `<media-condition>`: `not X`, `X and Y and …`, `X or Y or …`.
-fn condition(c: &[CV], ctx: &MediaContext) -> Option<bool> {
+pub(crate) fn condition(c: &[CV], ctx: &MediaContext) -> Option<bool> {
     if c.first().is_some_and(|x| ident_is(x, "not")) {
         return Some(!in_parens(c.get(1)?, ctx)?);
     }
