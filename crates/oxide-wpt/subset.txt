@@ -18,6 +18,10 @@ css/css-variables
 css/cssom
 css/cssom-view
 css/selectors
+html/semantics/forms/constraints
+html/semantics/forms/the-input-element
+html/semantics/popovers
+xhr/formdata
 + resources
 + common
 + fonts
