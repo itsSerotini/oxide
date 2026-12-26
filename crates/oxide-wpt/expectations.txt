@@ -98,7 +98,7 @@ css/css-cascade/layer-basic.html OK 34 2,5,13-14,16,18-19,21-22,24,28,31-34
 css/css-cascade/layer-counter-style-override.html OK 4 3-4
 css/css-cascade/layer-cssom-insert-after-style.html OK 12 1-7,10,12
 css/css-cascade/layer-cssom-order-reverse-at-property.html OK 2 1-2
-css/css-cascade/layer-cssom-order-reverse.html OK 4 1,3
+css/css-cascade/layer-cssom-order-reverse.html OK 4 1
 css/css-cascade/layer-font-face-override.html OK 4 1-4
 css/css-cascade/layer-import.html TIMEOUT 24 1-24
 css/css-cascade/layer-important.html OK 9 4-9

@@ -1212,6 +1212,7 @@
         if (!dx && !dy && id >= 0) continue;
         scrollElement(el, x + dx, y + dy, scrollBehavior(o));
         const now = scrollPosition(el);
+        if (now[0] !== x || now[1] !== y) continue; // it is there already
         const goes = (to, i) => Math.max(0, Math.min(to, scrollSize(el, i) - clientSize(el, i))) - now[i];
         left += goes(x + dx, 0); top += goes(y + dy, 1);
       }
@@ -3029,6 +3030,7 @@
       if (inPage(node)) this.setBaseAndExtent(node, 0, node, node.nodeType === 3 || node.nodeType === 8 ? 0 : nodeLength(node));
     }
     setBaseAndExtent(a, ao, f, fo) {
+      if (typeof (a && a.nodeType) !== 'number' || typeof (f && f.nodeType) !== 'number') throw new TypeError("Failed to execute 'setBaseAndExtent' on 'Selection': the ends must be Nodes.");
       const r = new Range();
       ao = Number(ao) >>> 0; fo = Number(fo) >>> 0;
       if (ao > nodeLength(a) || fo > nodeLength(f)) throw new DOMException('The offset is larger than the node\'s length.', 'IndexSizeError');

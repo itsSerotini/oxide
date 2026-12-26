@@ -133,7 +133,7 @@ struct WindowState {
     /// write is only honoured right after one.
     copy_request: Option<(TabId, Instant)>,
     /// Keys that a page heard being pressed.
-    page_keys: std::collections::HashMap<PhysicalKey, TabId>,
+    page_keys: std::collections::HashMap<PhysicalKey, (TabId, u64)>,
     /// Files dropped on the window just now.
     dropped: Vec<std::path::PathBuf>,
     /// When and where the user last pressed the secondary button in a page: it may have a
@@ -1240,7 +1240,8 @@ impl WindowState {
             }
         }
         let saved = self.downloads_saved;
-        if let Some(items) = self.loader.downloads().changed_since(&mut self.downloads_saved)
+        if retry.is_none()
+            && let Some(items) = self.loader.downloads().changed_since(&mut self.downloads_saved)
             && let Err(e) = profile.save_downloads(&items)
         {
             tracing::warn!(error = %e, "couldn't save the list of downloads");
@@ -1348,12 +1349,13 @@ impl WindowState {
     fn page_key(&mut self, event: &KeyEvent, down: bool) -> bool {
         let heard = if down { None } else { self.page_keys.remove(&event.physical_key) };
         let Some(tab) = self.key_target() else { return false };
+        let page = self.shell.page_of(tab).map(|(nav, _)| (tab, nav));
         // A page hears that a key was let go only if it heard that it was pressed.
-        if !down && heard != Some(tab) || self.page_covered() || self.ui_state.focus.is_some() {
+        if !down && (heard.is_none() || heard != page) || self.page_covered() || self.ui_state.focus.is_some() {
             return false;
         }
-        if down {
-            self.page_keys.insert(event.physical_key, tab);
+        if let Some(page) = page.filter(|_| down) {
+            self.page_keys.insert(event.physical_key, page);
         }
         // A key that is held doesn't say it again and again.
         if down && !event.repeat && acts(event) {

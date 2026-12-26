@@ -572,7 +572,8 @@ fn bring_into_view(
         let s = &g.spaces[i];
         match s.kind {
             SpaceKind::Fixed => return r,
-            SpaceKind::Scroll { user } if let Some(node) = s.scroller() => {
+            SpaceKind::Scroll { user } => {
+                let Some(node) = s.scroller() else { continue };
                 let at = positions.get(&node).copied().unwrap_or_default();
                 let scale = (s.scale.0.abs().max(0.001), s.scale.1.abs().max(0.001));
                 let c = s.clip;

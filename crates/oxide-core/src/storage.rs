@@ -258,14 +258,27 @@ impl LocalStorage {
     pub fn read_again(&self) {
         let mut inner = self.lock();
         let inner = &mut *inner;
-        let Some(c) = &inner.conn else { return };
-        let there = || -> rusqlite::Result<HashSet<StorageKey>> {
-            let mut stmt = c.prepare("SELECT DISTINCT partition, origin FROM items")?;
-            stmt.query_map([], |r| Ok(StorageKey { partition: r.get(0)?, origin: r.get(1)? }))?.collect()
-        };
-        let Ok(there) = there() else { return };
-        inner.cache.clear();
-        inner.cleared(|k| !there.contains(k));
+        if inner.conn.is_none() {
+            return;
+        }
+        let had = std::mem::take(&mut inner.cache);
+        let open: HashSet<StorageKey> = inner.listeners.iter().map(|l| l.1.clone()).collect();
+        for key in open {
+            let now = load(inner, &key).clone();
+            // Whether something is gone that its pages know. (If it was never read here, they
+            // may know anything.)
+            let gone = had.get(&key).is_none_or(|had| had.iter().any(|(k, _)| !now.iter().any(|(n, _)| n == k)));
+            if !gone {
+                continue;
+            }
+            inner.cleared(|k| *k == key);
+            // They may have set something since.
+            for (_, _, tell) in inner.listeners.iter().filter(|l| l.1 == key) {
+                for (k, v) in &now {
+                    tell(StorageChange { key: Some(k.clone()), old: None, new: Some(v.clone()), url: String::new() });
+                }
+            }
+        }
     }
 }
 
@@ -354,7 +367,15 @@ mod tests {
             if let Some(path) = path {
                 LocalStorage::open(Some(path)).clear_all();
                 s.read_again();
-                assert_eq!((s.items(&b).len(), heard.lock().unwrap().last()), (0, Some(&(2, None))));
+                assert_eq!((s.items(&b).len(), heard.lock().unwrap().split_off(1)), (0, vec![(2, None)]), "one had nothing any more");
+                // What was set since stays, and a page that is open has just that.
+                s.apply(&b, StorageOp::Set("old".into(), "1".into()), 0, "");
+                let other = LocalStorage::open(Some(path));
+                other.clear_all();
+                other.apply(&b, StorageOp::Set("new".into(), "2".into()), 0, "");
+                heard.lock().unwrap().clear();
+                s.read_again();
+                assert_eq!(*heard.lock().unwrap(), [(2, None), (2, Some("new".into()))]);
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

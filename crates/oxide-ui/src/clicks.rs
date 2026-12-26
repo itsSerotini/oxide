@@ -6,7 +6,7 @@
 //! below it, and not for the page that comes after. A load has the click that was there
 //! when it began: a server can hold its answer back until the user clicks on something else.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,8 +47,10 @@ pub struct Clicks {
     /// Tabs that frames opened which may not save files.
     never: HashSet<TabId>,
     used: Option<Instant>,
-    /// The click that a frame's newest step in a tab's history was for.
-    stepped: HashMap<TabId, Instant>,
+    /// The clicks that frames' steps in a tab's history were for, and up to when none counts
+    /// any more.
+    stepped: VecDeque<Instant>,
+    stepped_until: Option<Instant>,
 }
 
 impl Clicks {
@@ -345,6 +347,17 @@ impl Clicks {
         ok
     }
 
+    /// Whether a frame's step for a click is one of its tab: once for each click, whichever
+    /// frame it is, or many frames together could fill the list.
+    fn may_step(&mut self, click: Option<Instant>) -> bool {
+        let Some(at) = click.filter(|at| Some(*at) > self.stepped_until && !self.stepped.contains(at)) else { return false };
+        self.stepped.push_back(at);
+        if self.stepped.len() > 32 {
+            self.stepped_until = self.stepped_until.max(self.stepped.pop_front());
+        }
+        true
+    }
+
     /// Whether a page is in a tab that was opened by a frame which may not save files.
     fn may_not_save(&self, shell: &Shell, tab: TabId) -> bool {
         self.never.contains(&shell.frames.root_of(tab))
@@ -394,14 +407,7 @@ impl Clicks {
                 // One step for each thing they did, or it could fill the list.
                 F::Step(FrameStep { frame, .. }) => {
                     let click = led.map_or_else(|| self.for_file(shell, *frame), |l| l.0);
-                    let ok = click.is_some() && click.as_ref() > self.stepped.get(frame);
-                    if let Some(at) = click.filter(|_| ok) {
-                        if self.stepped.len() >= Self::MANY {
-                            self.stepped.retain(|_, t| t.elapsed() < Self::FRESH * 12);
-                        }
-                        self.stepped.insert(*frame, at);
-                    }
-                    ok
+                    self.may_step(click)
                 }
                 F::Go { frame, .. } => match (shell.page_of(root), shell.page_of(*frame)) {
                     (Some((_, a)), Some((_, b))) => a.principal.same(&b.principal) && shell.frames.may_leave(*frame),
@@ -745,6 +751,17 @@ mod tests {
 
     /// A link in a frame is a step for Back, of whichever site the frame is, and what a page
     /// put into `history.state` is there again after a reload.
+    #[test]
+    fn a_click_is_good_for_one_step() {
+        let mut c = Clicks::default();
+        let first = Instant::now();
+        let at = |n: u64| Some(first + Duration::from_secs(n));
+        assert!(!c.may_step(None) && c.may_step(at(2)) && !c.may_step(at(2)));
+        assert!(c.may_step(at(1)), "one that took longer to load");
+        assert!((3..60).all(|n| c.may_step(at(n))));
+        assert!((1..60).all(|n| !c.may_step(at(n))) && c.stepped.len() <= 32);
+    }
+
     #[test]
     fn frames_go_back_and_forth_with_the_tab() {
         const IN: &str = "<title>in</title><a id=go href=/page?1>x</a><a id=here href=#here>y</a>";
