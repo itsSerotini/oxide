@@ -292,6 +292,12 @@ impl App {
                 let _ = p.send_event(Wake);
             }
         })));
+        let find_proxy = std::sync::Mutex::new(self.proxy.clone());
+        shell.find.searcher = Some(crate::find::Searcher::spawn(Arc::new(move || {
+            if let Ok(p) = find_proxy.lock() {
+                let _ = p.send_event(Wake);
+            }
+        })));
         window.request_redraw();
         self.win = Some(WindowState {
             gfx,
@@ -359,6 +365,9 @@ impl ApplicationHandler<Wake> for App {
             for (tab, nav) in worker.take_failed() {
                 w.loader.crash(tab, nav, "its layout failed");
             }
+            w.window.request_redraw();
+        }
+        if w.shell.find.is_searching() {
             w.window.request_redraw();
         }
         if w.loader.downloads().take_news() {
@@ -450,13 +459,14 @@ impl ApplicationHandler<Wake> for App {
                 continue;
             }
             // A page asked to scroll (`scrollTo`, `scrollIntoView`): the window owns scrolling.
-            if let LoadEvent::ScrollTo { tab, nav, y, .. } = ev {
+            if let LoadEvent::ScrollTo { tab, nav, x, y } = ev {
                 let current = match w.shell.frames.get(tab) {
                     Some(f) => f.nav == nav,
                     None => w.shell.browser.tab(tab).is_some_and(|t| t.nav == nav),
                 };
                 if current {
                     w.shell.page_scroll.insert(tab, y);
+                    w.shell.page_scroll_x.insert(tab, x);
                     w.shell.coming_back.remove(&tab);
                     w.shell.scroll_jumps.insert(tab);
                     changed = true;
@@ -465,12 +475,21 @@ impl ApplicationHandler<Wake> for App {
             }
             if let LoadEvent::Pointer { tab, nav, ask } = ev {
                 if w.shell.page_of(tab).is_some_and(|(n, _)| n == nav) {
-                    if ask == oxide_core::script::PointerAsk::PressTaken {
-                        w.shell.selections.entry(tab).or_default().clear();
-                        changed = true;
-                    } else {
-                        changed |= w.shell.scrolling.ask(tab, nav, ask);
+                    use oxide_core::script::PointerAsk;
+                    use oxide_layout::texts::Point;
+                    let selection = w.shell.selections.entry(tab).or_default();
+                    match ask {
+                        PointerAsk::PressTaken => selection.press_taken(),
+                        PointerAsk::Select(ends) => {
+                            let point = |(node, at)| Point { node, at };
+                            selection.set(ends.map(|(a, b)| (point(a), point(b))));
+                        }
+                        ask => {
+                            changed |= w.shell.scrolling.ask(tab, nav, ask);
+                            continue;
+                        }
                     }
+                    changed = true;
                 }
                 continue;
             }
@@ -815,6 +834,9 @@ impl WindowState {
         // (These hold on to a page and its pictures.)
         s.layouts.retain(|t, _| live.contains(t) || s.frames.get(*t).is_some());
         s.page_scroll.retain(|t, _| !gone(t));
+        s.page_scroll_x.retain(|t, _| !gone(t));
+        s.page_width.retain(|t, _| !gone(t));
+        s.find.retain(|t| !gone(&t));
         s.page_height.retain(|t, _| !gone(t));
         s.frame_rects.retain(|t, _| !gone(t));
         s.selections.retain(|t, _| !gone(t));
@@ -1143,6 +1165,10 @@ impl WindowState {
                 PageEvent::Up(n, button) => {
                     self.loader.send(tab, HostMsg::PointerUp(n, button));
                 }
+                PageEvent::Select(ends) => {
+                    let ends = ends.map(|(a, b)| ((a.node, a.at), (b.node, b.at)));
+                    self.loader.send(tab, HostMsg::Selection(ends));
+                }
                 PageEvent::Caret(node, caret, extend) => {
                     self.loader.send(tab, HostMsg::Caret { node, caret, extend });
                 }
@@ -1420,12 +1446,13 @@ impl WindowState {
                     .focus
                     .filter(|&f| oxide_html::form::is_text_field(&page.document, f) && !oxide_html::form::is_password(&page.document, f))?;
                 let (frame, scroll) = *self.shell.views.get(&tab)?;
+                let (left, scroll) = scroll;
                 let field = self.shell.layouts.get(&tab)?.list.field(f).cloned()?;
                 // (The page's process says where the caret is: any number.)
                 let caret = page.form.caret.saturating_add(page.form.preedit.as_ref().map_or(0, |p| p.chars().count()));
                 let r = field.caret_rect(caret).unwrap_or(field.rect);
                 let (dx, dy) = self.shell.with_scrolled(tab, |list, s| list.geometry.shift(field.space, s))?;
-                let at = oxide_gfx::Rect::new(frame.x + r.x + dx, frame.y + r.y + dy - scroll, 1.0, r.h);
+                let at = oxide_gfx::Rect::new(frame.x + r.x + dx - left, frame.y + r.y + dy - scroll, 1.0, r.h);
                 Some((tab, at.zoomed(self.shell.zoom_of(tab))))
             },
         )
@@ -1533,7 +1560,8 @@ impl WindowState {
                 let _ = self.window.drag_resize_window(dir);
                 return;
             }
-            let double = self.clicks_near.press(Instant::now(), self.input.mouse);
+            let clicks = self.clicks_near.press(Instant::now(), self.input.mouse);
+            let double = clicks == 2;
             if self.outcome.in_drag_region && !self.shell.palette.open {
                 if double {
                     self.window_action(WindowAction::ToggleMaximize, event_loop);
@@ -1545,6 +1573,7 @@ impl WindowState {
             self.input.down = true;
             self.input.pressed = true;
             self.input.double_click = double;
+            self.input.clicks = clicks;
         } else {
             self.input.down = false;
             self.input.released = true;
@@ -1670,7 +1699,8 @@ impl WindowState {
         }
 
         // A text field of the window has the keyboard, or a slider that wants the arrows.
-        if self.ui_state.editing.is_some() {
+        // (Or the bar that looks for text will: it was just asked for.)
+        if self.ui_state.editing.is_some() || self.shell.find.takes_keys() {
             if let Some(k) = self.edit_key(event, &char_key) {
                 self.input.keys.push(k);
                 return;

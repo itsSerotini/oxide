@@ -39,6 +39,8 @@ pub enum PageEvent {
     /// A press or drag in a text field: the caret goes here (`true`: extending the
     /// selection).
     Caret(oxide_html::NodeId, usize, bool),
+    /// The user has selected this much of the page's text, or no longer any.
+    Select(Option<(oxide_layout::texts::Point, oxide_layout::texts::Point)>),
 }
 
 /// Everything the chrome can ask for. Collected during a frame, applied after it.
@@ -189,6 +191,13 @@ pub struct Shell {
     pub zen: bool,
     pub palette: Palette,
     pub page_scroll: HashMap<TabId, f32>,
+    /// How far sideways, and how wide a page is.
+    pub page_scroll_x: HashMap<TabId, f32>,
+    pub page_width: HashMap<TabId, f32>,
+    /// The page of the window's own in front is to give its search field the keyboard.
+    pub focus_search: bool,
+    /// What the user looks for in pages.
+    pub find: crate::find::Find,
     /// How far down a page was when the user left it: it goes there once it is that long.
     pub coming_back: HashMap<TabId, (f32, Instant)>,
     pub page_height: HashMap<TabId, f32>,
@@ -219,9 +228,11 @@ pub struct Shell {
     /// The open picker of a colour or date, if any.
     pub picker: Option<crate::pickers::Picker>,
     /// Where each page (tab or frame) was drawn this frame, and its scroll.
-    pub views: HashMap<TabId, (oxide_gfx::Rect, f32)>,
+    pub views: HashMap<TabId, (oxide_gfx::Rect, (f32, f32))>,
     /// The same for the frame before the one being drawn: what the pointer was aimed at.
-    pub drawn: HashMap<TabId, (oxide_gfx::Rect, f32)>,
+    pub drawn: HashMap<TabId, (oxide_gfx::Rect, (f32, f32))>,
+    /// Where the tabs in front are, on screen.
+    pub panes: Vec<(TabId, oxide_gfx::Rect)>,
     pub list_scroll: f32,
     /// The tab that was brought into view last in the list, and which one it was there.
     pub in_view: Option<(TabId, usize)>,
@@ -262,6 +273,10 @@ impl Shell {
             zen: false,
             palette: Palette::default(),
             page_scroll: HashMap::new(),
+            page_scroll_x: HashMap::new(),
+            page_width: HashMap::new(),
+            focus_search: false,
+            find: Default::default(),
             coming_back: HashMap::new(),
             page_height: HashMap::new(),
             scroll_jumps: Default::default(),
@@ -278,6 +293,7 @@ impl Shell {
             picker: None,
             views: HashMap::new(),
             drawn: HashMap::new(),
+            panes: Vec::new(),
             list_scroll: 0.0,
             in_view: None,
             sidebar_drag: None,
@@ -437,7 +453,7 @@ impl Shell {
         let (view, scroll) = *self.views.get(&id)?;
         let at = self.scrolling.positions(id, self.page_of(id)?.0);
         let of = |n| at.get(&n).copied().unwrap_or_default();
-        let s = oxide_layout::Scrolled { page: (0.0, scroll), viewport: (view.w, view.h), of: &of };
+        let s = oxide_layout::Scrolled { page: scroll, viewport: (view.w, view.h), of: &of };
         Some(f(&self.layouts.get(&id)?.list, &s))
     }
 
@@ -584,6 +600,7 @@ impl Shell {
     /// A tab starts to load a page the user was at `y` of before (0 for a new one).
     pub fn come_back_to(&mut self, tab: TabId, y: f32) {
         self.page_scroll.remove(&tab);
+        self.page_scroll_x.remove(&tab);
         self.scroll_jumps.insert(tab);
         if y > 0.0 {
             self.coming_back.insert(tab, (y, Instant::now()));
@@ -613,6 +630,18 @@ impl Shell {
             Command::ZoomOut => self.zoom(-1),
             Command::ZoomReset => self.zoom(0),
             Command::SavePage => return Some(WindowAction::SavePage),
+            Command::Find => self.find_in_page(),
+            Command::FindNext | Command::FindPrev => {
+                if let Some(id) = active {
+                    self.find.step(id, if cmd == Command::FindNext { 1 } else { -1 }, self.settings.bool("find.case"));
+                }
+            }
+            Command::History => self.open_internal("oxide://history"),
+            Command::Bookmarks => self.open_internal("oxide://bookmarks"),
+            Command::ToggleBookmarksBar => {
+                let on = self.settings.bool("layout.bookmarks");
+                self.settings.set("layout.bookmarks", if on { "0" } else { "1" });
+            }
             Command::NewWindow => return Some(WindowAction::New),
             Command::CloseAllWindows => return Some(WindowAction::CloseAll),
             Command::OpenAddress => {
@@ -735,6 +764,22 @@ impl Shell {
             }
             None => drop(self.browser.open_tab("oxide://settings")),
         }
+    }
+
+    /// Opens the bar that looks for text, with what is selected.
+    fn find_in_page(&mut self) {
+        let Some(id) = self.browser.workspace().active else { return };
+        // The window's own pages have a field for it.
+        if self.browser.tab(id).is_some_and(|t| t.is_internal()) {
+            self.focus_search = true;
+            return;
+        }
+        // (In one of its frames or the page itself.)
+        let of = |t: &TabId| self.selections.get(t)?.text(&self.layouts.get(t)?.list);
+        let inside = self.frames.all().map(|f| f.id).filter(|f| self.frames.within(*f, id));
+        let selected = std::iter::once(id).chain(inside).find_map(|t| of(&t));
+        let selected = selected.map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && t.chars().count() <= 200 && !t.contains('\n'));
+        self.find.open(id, selected, self.settings.bool("find.case"));
     }
 
     fn open_internal(&mut self, url: &str) {

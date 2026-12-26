@@ -57,6 +57,8 @@ pub enum InlineItem {
         text: String,
         style: Arc<ComputedStyle>,
         link: Hit,
+        /// The text node it is the text of (`None`: generated).
+        node: Option<NodeId>,
     },
     /// Start of an inline element (its left padding/border/margin, background span).
     Start {
@@ -82,7 +84,9 @@ impl InlineItem {
     fn is_like(&self, o: &InlineItem) -> bool {
         use InlineItem::*;
         match (self, o) {
-            (Text { text: a, style: sa, link: la }, Text { text: b, style: sb, link: lb }) => a == b && la == lb && same_style(sa, sb),
+            (Text { text: a, style: sa, link: la, node: na }, Text { text: b, style: sb, link: lb, node: nb }) => {
+                a == b && la == lb && na == nb && same_style(sa, sb)
+            }
             (Start { style: a, node: na }, Start { style: b, node: nb }) | (End { style: a, node: na }, End { style: b, node: nb }) => {
                 na == nb && same_style(a, b)
             }
@@ -550,7 +554,7 @@ impl<'a> Builder<'a> {
     /// A `::before`/`::after` box with its generated text.
     fn pseudo(&self, n: NodeId, ps: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {
         let text = ps.content.as_deref().unwrap_or("").to_string();
-        let text_item = |text: String| InlineItem::Text { text, style: ps.clone(), link: hit_of(ps, link, n) };
+        let text_item = |text: String| InlineItem::Text { text, style: ps.clone(), link: hit_of(ps, link, n), node: None };
         match ps.display {
             Display::Inline => {
                 out.push(Child::Inline(InlineItem::Start { style: ps.clone(), node: n }));
@@ -578,6 +582,7 @@ impl<'a> Builder<'a> {
                     text: t.clone(),
                     style: parent_style.clone(),
                     link: hit_of(parent_style, link, parent),
+                    node: Some(c),
                 }));
             }
             NodeData::Element(e) => {

@@ -1704,3 +1704,64 @@ fn pictures_with_a_choice() {
     run(&mut r, "document.body.append(d)");
     assert_eq!(urls(&mut r), ["moved.png"]);
 }
+
+#[test]
+fn ranges_follow_the_document() {
+    let mut r = rt("<body><p id=p>one <b>two</b> three</p><p id=q>last</p></body>");
+    run(
+        &mut r,
+        "window.p = document.getElementById('p'); window.q = document.getElementById('q');
+         window.at = (g) => [g.startContainer.data ?? g.startContainer.nodeName, g.startOffset, g.endContainer.data ?? g.endContainer.nodeName, g.endOffset].join();
+         window.rg = document.createRange(); rg.setStart(p.firstChild, 2); rg.setEnd(p.lastChild, 3);",
+    );
+    let steps = [
+        ("p.firstChild.insertData(0, 'xx'); at(rg)", "xxone ,4, three,3"),
+        ("p.lastChild.data = 'new'; at(rg)", "xxone ,4,new,0"),
+        ("rg.setEnd(p, 2); p.prepend('é', document.createElement('i')); at(rg)", "xxone ,4,P,4"),
+        ("const rest = p.childNodes[2].splitText(3); at(rg) + ':' + p.childNodes.length", "ne ,1,P,5:6"),
+        ("rest.previousSibling.data = 'xxo'; p.normalize(); at(rg)", "xxone ,4,P,4"),
+        ("q.append(p.querySelector('b')); at(rg)", "xxone ,4,P,3"),
+        ("p.childNodes[2].remove(); at(rg)", "P,2,P,2"),
+        ("rg.selectNodeContents(q.querySelector('b')); q.innerHTML = 'gone'; at(rg)", "P,0,P,0"),
+    ];
+    for (src, want) in steps {
+        assert_eq!(r.eval(src).unwrap_or_else(|e| e), want, "{src}");
+    }
+}
+
+#[test]
+fn the_selection_is_what_the_user_sees() {
+    let mut r = rt("<body><p id=p>a😀b <b>two</b></p><p id=q>last</p><div id=h></div></body>");
+    let text = |r: &Runtime, i: usize| {
+        r.with_document(|d| d.descendants(oxide_html::Document::ROOT).filter(|&n| matches!(d.node(n).data, oxide_html::NodeData::Text(_))).nth(i).unwrap())
+    };
+    let news = |r: &mut Runtime| {
+        r.take_requests().into_iter().filter_map(|q| if let crate::HostRequest::Select(s) = q { Some(s) } else { None }).collect::<Vec<_>>()
+    };
+    run(
+        &mut r,
+        "window.log = []; for (const t of ['selectstart', 'selectionchange']) document.addEventListener(t, (e) => log.push(t));
+         window.s = getSelection(); window.p = document.getElementById('p');",
+    );
+    let (a, b) = (text(&r, 0), text(&r, 1));
+    // Backwards, from the middle of “two”.
+    r.text_selected(Some(((b, 1), (a, 2))));
+    r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(20));
+    assert_eq!(r.eval("[s.toString(), s.anchorOffset, s.focusOffset, s.direction, s.type, log].join()").unwrap(), "b t,1,3,backward,Range,selectstart,selectionchange");
+    assert_eq!(news(&mut r), [], "the browser knows");
+    // Scripts change it, and the browser hears of that once.
+    run(&mut r, "s.selectAllChildren(p.lastChild); s.extend(document.getElementById('q').firstChild, 2);");
+    let q = text(&r, 2);
+    assert_eq!(news(&mut r), [Some(((b, 0), (q, 2)))]);
+    assert_eq!(news(&mut r), []);
+    run(&mut r, "p.lastChild.remove();");
+    assert_eq!(r.eval("s.anchorNode === p && s.toString()").unwrap(), "la");
+    assert_eq!(news(&mut r), [Some(((q, 0), (q, 2)))], "it follows the page");
+    run(&mut r, "s.removeAllRanges()");
+    assert_eq!(news(&mut r), [None]);
+    // A page that takes the press keeps what is selected; one that refuses has nothing new.
+    run(&mut r, "s.selectAllChildren(p); document.onselectstart = (e) => e.preventDefault(); s.collapse(p, 0);");
+    r.text_selected(Some(((a, 0), (a, 1))));
+    assert_eq!(r.eval("s.type").unwrap(), "Caret");
+    assert!(r.take_requests().contains(&crate::HostRequest::PressTaken));
+}

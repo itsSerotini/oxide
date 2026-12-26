@@ -857,6 +857,7 @@ fn inherited_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
     a.depth != b.depth
         || a.visibility != b.visibility
         || a.pointer_events != b.pointer_events
+        || a.user_select != b.user_select
         || a.fill != b.fill
         || a.cursor != b.cursor
         || a.color != b.color

@@ -17,8 +17,9 @@ pub mod display;
 pub mod geometry;
 pub mod layout;
 mod text;
+pub mod texts;
 
-pub use display::{DisplayList, PaintItem};
+pub use display::{DisplayList, Join, PaintItem, Source};
 pub use geometry::{Geometry, Scrolled};
 pub use layout::{LayoutStats, Layouter, layout_document, layout_document_with};
 pub use text::{FixedMeasurer, FontSpec, TextMeasurer};

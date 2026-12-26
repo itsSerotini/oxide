@@ -5,7 +5,7 @@ use oxide_css::values::Rgba;
 
 use super::Ctx;
 use crate::boxes::{LayoutBox, Picker};
-use crate::display::{BorderPaint, Fragment, Hit, Item};
+use crate::display::{BorderPaint, Fragment, Hit, Item, Join};
 use crate::{FontSpec, Rect};
 
 /// Oxide's accent marks what is chosen.
@@ -40,6 +40,8 @@ impl Ctx<'_, '_> {
             decoration: 0,
             decoration_color: color,
             link: Hit { link: b.link, node: b.node },
+            source: None,
+            before: Join::Break,
         };
         frag.inside().items.push(item);
     }

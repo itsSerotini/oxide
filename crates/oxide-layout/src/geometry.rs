@@ -160,6 +160,8 @@ pub struct Geometry {
     pub metrics: Vec<(NodeId, Metrics)>,
     /// The user can't scroll the page (`overflow: hidden` on the root or the body).
     pub locked: bool,
+    /// The same, sideways.
+    pub locked_x: bool,
 }
 
 /// The nodes of `regions` under page point (x, y), topmost first. One can come up twice.

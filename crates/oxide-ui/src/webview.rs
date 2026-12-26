@@ -17,6 +17,7 @@ use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_gfx::{ImageDraw, PageFonts};
 use oxide_html::NodeId;
 use oxide_layout::display::{Fit, Layer, Radii, Xf};
+use oxide_layout::texts::{self, Order, Point, Span};
 use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, Scrolled, TextMeasurer};
 
 use crate::shell::{Action, PageEvent};
@@ -129,6 +130,11 @@ impl CachedLayout {
             && self.list.same_at_height(self.height, height)
             && self.images == images
             && !page.animations.moved_on(self.at, now, |n| self.shows(n))
+    }
+
+    /// The page and its layout, if that is of the navigation `nav`.
+    pub fn of(&self, nav: u64) -> Option<(Arc<Page>, Arc<DisplayList>)> {
+        (self.nav == nav).then(|| (self.page.clone(), self.list.clone()))
     }
 
     fn shows(&self, n: NodeId) -> bool {
@@ -377,7 +383,7 @@ pub fn keep_moving(ui: &mut Ui, cache: &mut HashMap<TabId, CachedLayout>, tab: T
     let effects = &c.list.effects;
     for r in g.hits.iter().chain(&g.boxes).chain(&g.inlines).filter(|r| moving.contains(&r.node)) {
         let shift = r.space.map_or((0.0, 0.0), |i| placed[i as usize].shift);
-        let on_screen = r.rect.translate(frame.x + shift.0, frame.y + shift.1 - s.page.1);
+        let on_screen = r.rect.translate(frame.x + shift.0 - s.page.0, frame.y + shift.1 - s.page.1);
         if !effects.is_empty() || r.rect.w <= 0.0 || r.rect.h <= 0.0 || on_screen.intersects(&view) {
             shown.insert(r.node);
         }
@@ -428,16 +434,29 @@ const EMBED_LAYERS: usize = 6;
 /// A position in a page's text: a text item of the display list and a char offset.
 type TextPos = (usize, usize);
 
-/// Text the user selects in a page with the pointer (outside text fields, which the
-/// page itself handles), and the press or drag in progress.
+/// What a press chooses, and a drag that follows it goes by.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum Unit {
+    #[default]
+    Char,
+    Word,
+    Paragraph,
+}
+
+/// Text that is selected in a page (outside text fields, which the page itself handles):
+/// by the user with the pointer, or by a script. And the press or drag in progress.
 #[derive(Debug, Default, Clone)]
 pub struct TextSelection {
-    /// The display list the positions index (`None`: nothing selected).
-    list: Option<usize>,
-    /// The runs of text the selection starts and ends in, to find it in the next list.
-    runs: [String; 2],
-    anchor: TextPos,
-    focus: TextPos,
+    /// Where it starts and where the user went from there (the same: just a place).
+    ends: Option<(Point, Point)>,
+    /// The page doesn't know yet.
+    news: bool,
+    /// What the press chose, which stays selected, and what was before it.
+    unit: Unit,
+    start: Option<(Point, Point)>,
+    before: Option<(Point, Point)>,
+    /// The order of the texts in the document (by address and revision) they are in.
+    order: Option<((usize, u64), Arc<Order>)>,
     /// Where the primary button went down, and the text field it went down in.
     press: Option<(oxide_gfx::Point, Option<NodeId>)>,
     /// The element it went down on, and whether that is in a link.
@@ -448,50 +467,104 @@ pub struct TextSelection {
 }
 
 impl TextSelection {
-    fn range(&self, list: &DisplayList) -> Option<(TextPos, TextPos)> {
-        (self.list == Some(list as *const DisplayList as usize) && self.anchor != self.focus)
-            .then(|| if self.anchor <= self.focus { (self.anchor, self.focus) } else { (self.focus, self.anchor) })
+    /// What is selected, and the order of the texts it counts on.
+    fn span(&self) -> Option<(Span, &Arc<Order>)> {
+        let ((a, b), (_, order)) = (self.ends?, self.order.as_ref()?);
+        Some((order.between(a, b)?, order))
     }
 
-    /// The selected text, in display order; runs on different lines are joined with
-    /// line breaks.
+    /// Learns the order of the texts in `doc`, if it matters.
+    fn read(&mut self, doc: &Arc<oxide_html::Document>) {
+        let key = (Arc::as_ptr(doc) as usize, doc.revision);
+        if self.ends.is_some() && self.order.as_ref().is_none_or(|o| o.0 != key) {
+            self.order = Some((key, Arc::new(Order::new(doc))));
+        }
+    }
+
+    /// The selected text as the page shows it.
     pub fn text(&self, list: &DisplayList) -> Option<String> {
-        let ((i0, c0), (i1, c1)) = self.range(list)?;
-        let mut out = String::new();
-        let mut last_y: Option<f32> = None;
-        for (i, item) in list.items.iter().enumerate().take(i1 + 1).skip(i0) {
-            let PaintItem::Text { text, y, font, .. } = item else { continue };
-            let from = if i == i0 { c0 } else { 0 };
-            let to = if i == i1 { c1 } else { text.chars().count() };
-            if let Some(ly) = last_y
-                && (y - ly).abs() > font.line_height * 0.5
-            {
-                out.push('\n');
-            }
-            out.extend(text.chars().skip(from).take(to.saturating_sub(from)));
-            last_y = Some(*y);
-        }
-        (!out.is_empty()).then_some(out)
+        let (span, order) = self.span()?;
+        Some(span.text(list, order)).filter(|t| !t.is_empty())
     }
 
+    /// Selects what a script of the page does (`None`: nothing).
+    pub fn set(&mut self, ends: Option<(Point, Point)>) {
+        (self.ends, self.news, self.start) = (ends, false, None);
+    }
+
+    fn put(&mut self, ends: Option<(Point, Point)>) {
+        self.news |= self.ends != ends;
+        self.ends = ends;
+    }
+
+    /// Nothing is selected.
     pub fn clear(&mut self) {
-        self.list = None;
+        self.put(None);
+        (self.start, self.before) = (None, None);
     }
 
-    /// Goes on in the next layout of the page, if the text is still where it was in it.
-    fn carry_to(&mut self, list: &DisplayList) {
-        let text = |at: TextPos| if let Some(PaintItem::Text { text, .. }) = list.items.get(at.0) { Some(text) } else { None };
-        let same = self.list.is_some() && text(self.anchor) == Some(&self.runs[0]) && text(self.focus) == Some(&self.runs[1]);
-        self.list = same.then_some(list as *const DisplayList as usize);
+    /// The page handles the press itself: what was selected before it stays.
+    pub fn press_taken(&mut self) {
+        if self.start.take().is_some() {
+            (self.ends, self.news) = (self.before, false);
+        }
     }
 
-    fn note_runs(&mut self, list: &DisplayList) {
-        for (at, run) in [self.anchor, self.focus].into_iter().zip(&mut self.runs) {
-            if let Some(PaintItem::Text { text, .. }) = list.items.get(at.0) {
-                run.clone_from(text);
+    /// The place `at` in the text, and what is chosen there.
+    fn chosen(unit: Unit, list: &DisplayList, at: TextPos) -> Option<(Point, Point)> {
+        let whole = match unit {
+            Unit::Char => None,
+            Unit::Word => texts::word_at(list, at.0, at.1),
+            Unit::Paragraph => texts::paragraph_at(list, at.0),
+        };
+        whole.or_else(|| texts::point(list, at.0, at.1).map(|p| (p, p)))
+    }
+
+    /// The button went down at `at`: `clicks` in a row.
+    fn press_at(&mut self, list: &DisplayList, at: TextPos, clicks: u8, extend: bool) {
+        self.unit = match clicks {
+            2 => Unit::Word,
+            3.. => Unit::Paragraph,
+            _ => Unit::Char,
+        };
+        let Some(new) = Self::chosen(self.unit, list, at) else { return self.clear() };
+        self.before = self.ends;
+        match self.ends.filter(|_| extend && self.unit == Unit::Char) {
+            Some((anchor, _)) => {
+                self.start = Some((anchor, anchor));
+                self.put(Some((anchor, new.1)));
+            }
+            None => {
+                self.start = Some(new);
+                self.put(Some(new));
             }
         }
     }
+
+    /// The pointer went to `at` with the button down.
+    fn drag_to(&mut self, list: &DisplayList, at: TextPos) {
+        let (Some((from, to)), Some(new)) = (self.start, Self::chosen(self.unit, list, at)) else { return };
+        let Some((_, order)) = &self.order else { return };
+        // What the press chose stays, whichever way it goes.
+        let ends = if order.cmp(new.0, from).is_lt() { (to, new.0) } else { (from, new.1) };
+        self.put(Some(ends));
+    }
+
+    /// What the page is to know: the two ends, if they are news.
+    fn take_news(&mut self) -> Option<Option<(Point, Point)>> {
+        std::mem::take(&mut self.news).then_some(self.ends)
+    }
+}
+
+/// Whether the user may select the text of a node (`user-select`).
+fn selectable(page: &Page, text: NodeId) -> bool {
+    let doc = &page.document;
+    let parent = (text.index() < doc.len()).then(|| doc.node(text).parent).flatten();
+    parent.is_none_or(|p| can_select(page, p))
+}
+
+fn can_select(page: &Page, element: NodeId) -> bool {
+    page.styles.get(element).is_none_or(|s| s.user_select != oxide_css::style::UserSelect::None)
 }
 
 /// The char boundary in `text` nearest to `dx` from its start.
@@ -508,6 +581,17 @@ fn char_at(ui: &mut Ui, style: &TextStyle, text: &str, dx: f32) -> usize {
     best.0
 }
 
+/// What was found in a page, and which hit the user is at.
+#[derive(Clone, Copy)]
+pub struct Hits<'a> {
+    pub found: &'a texts::Found,
+    pub current: Option<u32>,
+}
+
+/// Behind what was found, and behind the one the user is at.
+const HIT: Color = Color::rgba(1.0, 0.82, 0.1, 0.45);
+const HIT_NOW: Color = Color::rgba(1.0, 0.5, 0.05, 0.8);
+
 /// Like [`paint`], but if that panics the page's tab is noted in `failed` and nothing more
 /// of it is painted.
 #[allow(clippy::too_many_arguments)]
@@ -521,11 +605,12 @@ pub fn paint_safely(
     actions: &mut Vec<Action>,
     embeds: &mut Vec<Embed>,
     selection: &mut TextSelection,
+    found: Option<Hits<'_>>,
     failed: &mut Vec<(TabId, u64)>,
 ) -> f32 {
     let clip = ui.clip();
     let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        paint(&mut *ui, tab, page, list, frame, s, &mut *actions, &mut *embeds, &mut *selection)
+        paint(&mut *ui, tab, page, list, frame, s, &mut *actions, &mut *embeds, &mut *selection, found)
     }));
     painted.unwrap_or_else(|_| {
         ui.restore_clip(clip);
@@ -537,7 +622,8 @@ pub fn paint_safely(
 
 /// Paints the display list into `frame`, scrolled as `s` says. Returns the content height.
 /// `<iframe>` boxes are not painted here but listed in `embeds`. `selection` is the
-/// page's pointer text selection (painted here, and updated by presses and drags).
+/// page's text selection (painted here, and updated by presses and drags), `found` what the
+/// user is looking for in the page.
 #[allow(clippy::too_many_arguments)]
 pub fn paint(
     ui: &mut Ui,
@@ -549,6 +635,7 @@ pub fn paint(
     actions: &mut Vec<Action>,
     embeds: &mut Vec<Embed>,
     selection: &mut TextSelection,
+    found_text: Option<Hits<'_>>,
 ) -> f32 {
     // What is behind a page that is shown dark is dark, too.
     let behind = if list.dark { oxide_css::color::DARK_CANVAS } else { 0xffffff };
@@ -556,11 +643,7 @@ pub fn paint(
     let canvas = list.background.map_or(behind, |c| over(color(c), behind));
     ui.fill(frame, canvas, 0.0);
     let resp = ui.interact(id(("page", tab)), frame, false);
-    let list_key = list as *const DisplayList as usize;
-    if selection.list.is_some_and(|l| l != list_key) {
-        // A new layout: positions in the old one may mean nothing now.
-        selection.carry_to(list);
-    }
+    selection.read(&page.document);
     // Where to look for a text position: the pointer while pressing or dragging in text.
     let pressing = resp.press_started && ui.input.mouse.is_some_and(|m| frame.contains(m));
     let dragging = !pressing && ui.input.down && selection.press.is_some_and(|(_, field)| field.is_none());
@@ -568,10 +651,10 @@ pub fn paint(
     // Best text position found for `seek`: inside a run, then beside one on its row,
     // then the end of the last run above the pointer.
     let mut found: Option<(u8, TextPos)> = None;
-    let sel_range = selection.range(list);
+    let selected = selection.span().map(|(span, order)| (span, order.clone()));
     let highlight = Color::rgba(0xD9 as f32 / 255.0, 0x6B as f32 / 255.0, 0x43 as f32 / 255.0, 0.33);
 
-    let scroll = s.page.1;
+    let (scroll_x, scroll) = s.page;
     let (top, bottom) = (scroll, scroll + frame.h);
     // Where scrolling has put what is in each space, and how far what is being painted
     // moved for the one it is in.
@@ -580,8 +663,8 @@ pub fn paint(
     // A place on the page is rounded a little first: what is left of it after scrolling is
     // then the same however far that was.
     let fine = |v: f32| (v * 64.0).round() / 64.0;
-    let to_screen = |x: f32, y: f32| (frame.x + (fine(x) + moved.get().0), frame.y + (fine(y) + (moved.get().1 - scroll)));
-    ui.scroller(id(("page", tab)), frame, (0.0, scroll));
+    let to_screen = |x: f32, y: f32| (frame.x + (fine(x) + (moved.get().0 - scroll_x)), frame.y + (fine(y) + (moved.get().1 - scroll)));
+    ui.scroller(id(("page", tab)), frame, (scroll_x, scroll));
     // Open spaces: the clip and the move around each, and which one to draw scrollbars
     // for, how opaque.
     type Bars = Option<(usize, f32)>;
@@ -635,27 +718,41 @@ pub fn paint(
                     }
                 }
             }
-            PaintItem::Text { x, y, width, text, font, color: c, .. } => {
+            PaintItem::Text { x, y, width, text, font, color: c, source, .. } => {
                 let key = Arc::as_ptr(&font.family) as usize;
                 let role = *roles.entry(key).or_insert_with(|| ui.text.resolve_family(&font.family));
                 let style = font_style(font, role);
                 let (sx, sy) = to_screen(*x, *y);
-                // The selected part of the run, under its text.
-                if let Some(((i0, c0), (i1, c1))) = sel_range
-                    && (i0..=i1).contains(&index)
+                // Parts of the run are marked under its text.
+                let mark = |ui: &mut Ui, chars: std::ops::Range<usize>, color: Color| {
+                    let w = |ui: &mut Ui, k: usize| {
+                        let end = text.char_indices().nth(k).map_or(text.len(), |(b, _)| b);
+                        if k == 0 { 0.0 } else { ui.text.measure_width(&style, &text[..end]).width }
+                    };
+                    let (x0, x1) = (w(ui, chars.start), w(ui, chars.end));
+                    ui.fill(Rect::new(sx + x0, sy, x1 - x0, font.line_height), color, 0.0);
+                };
+                if let Some((span, order)) = &selected
+                    && let Some(chars) = span.of(item, order)
+                    && source.as_ref().is_some_and(|s| selectable(page, s.node))
                 {
-                    let n = text.chars().count();
-                    let from = if index == i0 { c0.min(n) } else { 0 };
-                    let to = if index == i1 { c1.min(n) } else { n };
-                    if from < to {
-                        let mut w = |k: usize| {
-                            if k == 0 { 0.0 } else { ui.text.measure_width(&style, &text.chars().take(k).collect::<String>()).width }
-                        };
-                        let (x0, x1) = (w(from), w(to));
-                        ui.fill(Rect::new(sx + x0, sy, x1 - x0, font.line_height), highlight, 0.0);
+                    mark(ui, chars, highlight);
+                }
+                if let Some(h) = &found_text {
+                    // (Of a long line only what can be seen: there may be very many.)
+                    let clip = ui.clip();
+                    let long = text.len() > 2000;
+                    for (n, chars) in h.found.within(item).take(if long { 2000 } else { usize::MAX }) {
+                        let current = h.current == Some(n);
+                        if sx > clip.right() {
+                            break;
+                        }
+                        mark(ui, chars, if current { HIT_NOW } else { HIT });
                     }
                 }
-                if let Some(m) = seek {
+                if let Some(m) = seek
+                    && source.as_ref().is_some_and(|s| selectable(page, s.node))
+                {
                     let r = Rect::new(sx, sy, *width, font.line_height);
                     let n = text.chars().count();
                     let best = found.map_or(0, |(rank, _)| rank);
@@ -687,7 +784,7 @@ pub fn paint(
                     // Its page isn't laid out again while something scales it.
                     let r = if let PaintItem::Image { rect, .. } = &list.items[index] { Rect::new(x, y, rect.w, rect.h) } else { r };
                     let layer = ui.layer() + 1;
-                    embeds.push(Embed { node: *node, rect: r, clip: ui.clip(), layer, page: (frame.x, frame.y - scroll) });
+                    embeds.push(Embed { node: *node, rect: r, clip: ui.clip(), layer, page: (frame.x - scroll_x, frame.y - scroll) });
                     ui.begin_page(layer + EMBED_LAYERS);
                     continue;
                 }
@@ -769,7 +866,7 @@ pub fn paint(
                     }
                     None => {
                         if sp.clips() {
-                            ui.push_clip(Rect::new(frame.x + p.seen.x, frame.y + (p.seen.y - scroll), p.seen.w, p.seen.h));
+                            ui.push_clip(Rect::new(frame.x + (p.seen.x - scroll_x), frame.y + (p.seen.y - scroll), p.seen.w, p.seen.h));
                         }
                         if let (Some(node), Some(_)) = (sp.scroller(), own) {
                             let (x, y) = sp.offset(s);
@@ -818,14 +915,14 @@ pub fn paint(
                     let b = e.bounds;
                     let seen = |t: Transform| {
                         let r = place(now.map(|n| (t, n.origin))).rect(b);
-                        r.translate(frame.x, frame.y - scroll).intersects(&view)
+                        r.translate(frame.x - scroll_x, frame.y - scroll).intersects(&view)
                     };
                     let mut places = base.map(|b| page.animations.places(e.of.target, b)).unwrap_or_default();
                     places.extend(now.map(|n| n.transform));
                     // (On its way between two places it may cross the view.)
                     let on_way = || {
                         let all = places.iter().map(|t| place(now.map(|n| (*t, n.origin))).rect(b));
-                        all.reduce(|a, b| a.union(&b)).is_some_and(|r| r.translate(frame.x, frame.y - scroll).intersects(&view))
+                        all.reduce(|a, b| a.union(&b)).is_some_and(|r| r.translate(frame.x - scroll_x, frame.y - scroll).intersects(&view))
                     };
                     if !e.of.moves || places.iter().any(|t| seen(*t)) || on_way() {
                         ui.animate_at(next);
@@ -864,7 +961,7 @@ pub fn paint(
         .input
         .mouse
         .filter(|m| frame.contains(*m) && resp.hovered)
-        .and_then(|m| list.link_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, s));
+        .and_then(|m| list.link_at_scrolled(m.x - frame.x + scroll_x, m.y - frame.y + scroll, s));
     let mut link_url = None;
     if let Some(node) = hovered_link {
         ui.cursor = CursorKind::Pointer;
@@ -880,7 +977,7 @@ pub fn paint(
         .input
         .mouse
         .filter(|m| over(m) || held)
-        .map(|m| if frame.contains(m) { list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, s) } else { None });
+        .map(|m| if frame.contains(m) { list.hit_at_scrolled(m.x - frame.x + scroll_x, m.y - frame.y + scroll, s) } else { None });
     if let Some(m) = ui.input.mouse.filter(|m| over(m) || held) {
         actions.push(Action::PageInput { tab, event: PageEvent::Pointer(m.x - frame.x, m.y - frame.y) });
     }
@@ -916,25 +1013,28 @@ pub fn paint(
     // Pressing starts a selection: a caret (and a selection the page keeps) in a text
     // field, or a text selection the browser keeps elsewhere. Dragging extends it.
     if pressing && let Some(m) = ui.input.mouse {
-        let (px, py) = (m.x - frame.x, m.y - frame.y + scroll);
+        let (px, py) = (m.x - frame.x + scroll_x, m.y - frame.y + scroll);
         let field = pointer.flatten().filter(|&n| list.field(n).is_some());
         selection.press = Some((m, field));
         selection.dragged = false;
-        selection.clear();
+        // (Buttons and the like leave what is selected alone.)
+        let apart = field.is_none() && pointer.flatten().is_some_and(|n| !can_select(page, n));
         match field {
+            _ if apart => selection.start = None,
             Some(n) => {
+                selection.clear();
                 if let Some(c) = list.caret_at(n, px, py, s) {
                     actions.push(Action::PageInput { tab, event: PageEvent::Caret(n, c, ui.input.shift) });
                 }
             }
-            None => {
-                if let Some((_, pos)) = found {
-                    selection.list = Some(list_key);
-                    selection.anchor = pos;
-                    selection.focus = pos;
-                    selection.note_runs(list);
+            None => match found {
+                // (Words are chosen in the text, not beside it.)
+                Some((rank, pos)) => {
+                    let clicks = if rank == 3 { ui.input.clicks } else { 1 };
+                    selection.press_at(list, pos, clicks, ui.input.shift);
                 }
-            }
+                None => selection.clear(),
+            },
         }
     } else if ui.input.down
         && let (Some((start, field)), Some(m)) = (selection.press, ui.input.mouse)
@@ -946,16 +1046,14 @@ pub fn paint(
         if selection.dragged {
             match field {
                 Some(n) => {
-                    if let Some(c) = list.caret_at(n, m.x - frame.x, m.y - frame.y + scroll, s) {
+                    if let Some(c) = list.caret_at(n, m.x - frame.x + scroll_x, m.y - frame.y + scroll, s) {
                         actions.push(Action::PageInput { tab, event: PageEvent::Caret(n, c, true) });
                     }
                 }
                 None => {
-                    if let Some((_, pos)) = found
-                        && selection.list == Some(list_key)
-                    {
-                        selection.focus = pos;
-                        selection.note_runs(list);
+                    if let Some((_, pos)) = found {
+                        selection.read(&page.document);
+                        selection.drag_to(list, pos);
                     }
                 }
             }
@@ -964,9 +1062,10 @@ pub fn paint(
     let dragged = selection.dragged;
     if ui.input.released && selection.press.is_some() {
         selection.press = None;
-        if selection.anchor == selection.focus {
-            selection.clear();
-        }
+    }
+    if let Some(ends) = selection.take_news() {
+        ui.wants_redraw = true;
+        actions.push(Action::PageInput { tab, event: PageEvent::Select(ends) });
     }
     // A click goes to the innermost element that both the press and the release were in;
     // scripts get the first say. Dragging a link isn't following it.
@@ -974,7 +1073,7 @@ pub fn paint(
         && !(dragged && selection.pressed_link)
         && let Some(m) = ui.input.mouse
     {
-        let target = list.hit_at_scrolled(m.x - frame.x, m.y - frame.y + scroll, s);
+        let target = list.hit_at_scrolled(m.x - frame.x + scroll_x, m.y - frame.y + scroll, s);
         let doc = &page.document;
         let known = |n: &NodeId| n.index() < doc.len();
         let up = |n: NodeId| std::iter::successors(Some(n).filter(known), |&n| doc.node(n).parent.or_else(|| doc.shadow_host(n)));
@@ -1332,36 +1431,5 @@ mod height_tests {
             let [before, after] = resized(page, height);
             assert!(Arc::ptr_eq(&before, &after));
         }
-    }
-}
-
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-
-    #[test]
-    fn selected_text_spans_runs_and_lines() {
-        let font = FontSpec::from_style(&oxide_css::style::ComputedStyle::initial());
-        let run = |x: f32, y: f32, t: &str| PaintItem::Text {
-            x,
-            y,
-            width: 50.0,
-            text: t.into(),
-            font: font.clone(),
-            color: oxide_css::values::Rgba::BLACK,
-            baseline: 12.0,
-        };
-        let list = DisplayList {
-            items: vec![run(0.0, 0.0, "Hello "), run(40.0, 0.0, "brave"), PaintItem::PopSpace, run(0.0, 30.0, "new world")],
-            ..Default::default()
-        };
-        let mut sel =
-            TextSelection { list: Some(&list as *const DisplayList as usize), anchor: (3, 3), focus: (0, 2), ..Default::default() };
-        assert_eq!(sel.text(&list).as_deref(), Some("llo brave\nnew"), "backwards selections read forwards");
-        sel.focus = sel.anchor;
-        assert_eq!(sel.text(&list), None, "a collapsed selection is nothing");
-        sel.focus = (0, 2);
-        sel.clear();
-        assert_eq!(sel.text(&list), None);
     }
 }

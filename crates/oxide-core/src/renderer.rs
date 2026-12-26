@@ -716,6 +716,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
                 rt.set_caret(node, caret, extend);
             }
         }
+        HostMsg::Selection(ends) => rt.text_selected(ends),
         HostMsg::Resize(media) => {
             rt.set_media(media);
             rt.set_viewport(media.width, media.height);
@@ -786,6 +787,7 @@ fn request(link: &dyn Link, req: HostRequest, sandbox: Option<String>) {
         HostRequest::ScrollElement { node, x, y, revision } => FromPage::Pointer(PointerAsk::ScrollElement { node, x, y, revision }),
         HostRequest::WheelListeners(nodes) => FromPage::Pointer(PointerAsk::WheelListeners(nodes)),
         HostRequest::PressTaken => FromPage::Pointer(PointerAsk::PressTaken),
+        HostRequest::Select(ends) => FromPage::Pointer(PointerAsk::Select(ends)),
         // `Renderer::service` has these.
         HostRequest::Media(_) | HostRequest::OpenPicker(_) => return,
         HostRequest::Fullscreen(node) => FromPage::Fullscreen(node),

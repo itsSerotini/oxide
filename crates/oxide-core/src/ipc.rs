@@ -131,6 +131,9 @@ pub enum HostMsg {
         caret: usize,
         extend: bool,
     },
+    /// The user selected this much of the page's text, outside of fields (`None`: nothing is
+    /// selected any more).
+    Selection(Option<oxide_js::Ends>),
     /// The size it is shown at, and what the user wants of pages.
     Resize(oxide_css::media::MediaContext),
     Wants(oxide_js::Wants),
@@ -343,6 +346,8 @@ pub enum PointerAsk {
     WheelDone { id: u32, scroll: bool },
     /// The page handles the press itself: it selects no text.
     PressTaken,
+    /// A script selected this much of the page's text (`None`: nothing is selected).
+    Select(Option<oxide_js::Ends>),
 }
 
 /// What the lists among them take.

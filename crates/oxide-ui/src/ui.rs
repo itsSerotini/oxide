@@ -34,6 +34,8 @@ pub struct Input {
     pub pressed: bool,
     pub released: bool,
     pub double_click: bool,
+    /// Which press in a row it is: 1 to 3.
+    pub clicks: u8,
     /// Wheel delta; positive scrolls content up (towards the end).
     pub scroll: f32,
     /// The same sideways (Shift and the wheel, tilting wheels, touchpads).
@@ -54,22 +56,23 @@ pub struct Input {
     pub keys: Vec<EditKey>,
 }
 
-/// Tells the second press of a double click from others.
+/// Tells the second and the third press of a double or triple click from others.
 #[derive(Debug, Default)]
-pub struct DoubleClick(Option<(Instant, Point)>);
+pub struct DoubleClick(Option<(Instant, Point, u8)>);
 
 impl DoubleClick {
-    /// The left button went down at `at`: whether that makes a double click.
-    pub fn press(&mut self, now: Instant, at: Option<Point>) -> bool {
+    /// The left button went down at `at`: which press in a row that is, from 1 to 3.
+    pub fn press(&mut self, now: Instant, at: Option<Point>) -> u8 {
         let Some(at) = at else {
             self.0 = None;
-            return false;
+            return 1;
         };
         let near = |p: Point| (p.x - at.x).abs() <= 4.0 && (p.y - at.y).abs() <= 4.0;
-        let double = self.0.is_some_and(|(t, p)| now.saturating_duration_since(t) < Duration::from_millis(400) && near(p));
-        // A third press begins anew.
-        self.0 = (!double).then_some((now, at));
-        double
+        let before = self.0.filter(|(t, p, _)| now.saturating_duration_since(*t) < Duration::from_millis(400) && near(*p));
+        // A fourth press begins anew.
+        let n = before.map_or(1, |(.., n)| n % 3 + 1);
+        self.0 = Some((now, at, n));
+        n
     }
 }
 
@@ -126,6 +129,7 @@ impl Input {
         self.pressed = false;
         self.released = false;
         self.double_click = false;
+        self.clicks = 0;
         self.menu = false;
         self.scroll = 0.0;
         self.scroll_x = 0.0;
@@ -229,6 +233,8 @@ pub struct Ui<'a> {
     under: Option<Vec<Rect>>,
     /// The pointer is over something above what is being drawn: nothing reacts to it.
     pub covered: bool,
+    /// The press of this frame doesn't take the keyboard from what has it.
+    pub keeps_focus: bool,
     clip: Rect,
     /// How much larger things are painted than they say.
     zoom: f32,
@@ -263,6 +269,7 @@ impl<'a> Ui<'a> {
             layer: 0,
             under: None,
             covered: false,
+            keeps_focus: false,
             clip: Rect::EVERYTHING,
             zoom: 1.0,
             next_hot: None,
@@ -284,7 +291,7 @@ impl<'a> Ui<'a> {
         let hot_changed = self.state.hot != self.next_hot;
         self.state.hot = self.next_hot;
         // A click anywhere else leaves a text field.
-        if self.input.pressed && self.state.focus.is_some() && self.state.active != self.state.focus {
+        if self.input.pressed && self.state.focus.is_some() && self.state.active != self.state.focus && !self.keeps_focus {
             self.state.focus = None;
             self.wants_redraw = true;
         }

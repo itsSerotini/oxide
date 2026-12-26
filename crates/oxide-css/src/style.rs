@@ -201,6 +201,7 @@ keyword_enum!(Cursor {
 } default Auto);
 keyword_enum!(Visibility { Visible = "visible", Hidden = "hidden", Collapse = "collapse" } default Visible);
 keyword_enum!(PointerEvents { Auto = "auto", None = "none" } default Auto);
+keyword_enum!(UserSelect { Auto = "auto", Text = "text", None = "none", All = "all" } default Auto);
 
 /// SVG `fill` (inherited). Oxide applies it to an inline `<svg>`'s root, so icons coloured
 /// with `fill: currentColor` on a wrapper element (YouTube's) take the text colour.
@@ -413,6 +414,9 @@ pub struct ComputedStyle {
     pub visibility: Visibility,
     /// `pointer-events: none` boxes aren't hit by the pointer (SVG's other values act as `auto`).
     pub pointer_events: PointerEvents,
+    pub user_select: UserSelect,
+    /// `scroll-behavior: smooth`: what scripts and links scroll moves there.
+    pub scroll_smooth: bool,
     /// In something `inert`: nothing the pointer can reach, whatever else is said.
     pub inert: bool,
     pub fill: Fill,
@@ -576,6 +580,8 @@ impl ComputedStyle {
             opacity: 1.0,
             visibility: Visibility::Visible,
             pointer_events: PointerEvents::Auto,
+            user_select: UserSelect::Auto,
+            scroll_smooth: false,
             inert: false,
             fill: Fill::Initial,
             motion: default_motion(),
@@ -664,6 +670,8 @@ impl ComputedStyle {
         ComputedStyle {
             visibility: parent.visibility,
             pointer_events: parent.pointer_events,
+            // (What `auto` comes to.)
+            user_select: if parent.user_select == UserSelect::Text { UserSelect::Auto } else { parent.user_select },
             inert: parent.inert,
             fill: parent.fill,
             cursor: parent.cursor,
@@ -733,6 +741,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "border-top-color" => border_color.top, "border-right-color" => border_color.right,
         "border-bottom-color" => border_color.bottom, "border-left-color" => border_color.left,
         "overflow-x" => overflow_x, "overflow-y" => overflow_y, "opacity" => opacity, "visibility" => visibility, "pointer-events" => pointer_events, "fill" => fill,
+        "user-select" => user_select, "-webkit-user-select" => user_select, "scroll-behavior" => scroll_smooth,
         "color" => color, "background-color" => background_color, "background-image" => background_image,
         "background-size" => background_size, "background-position" => background_position,
         "background-repeat" => background_repeat, "background-origin" => background_origin,
@@ -1395,6 +1404,15 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "pointer-events" => {
             set!(s.pointer_events, kw_enum(v, PointerEvents::parse).or_else(|| v.first().and_then(CV::ident).map(|_| PointerEvents::Auto)))
         }
+        "user-select" | "-webkit-user-select" => set!(s.user_select, kw_enum(v, UserSelect::parse)),
+        "scroll-behavior" => set!(
+            s.scroll_smooth,
+            match keyword(v).as_deref() {
+                Some("smooth") => Some(true),
+                Some("auto") => Some(false),
+                _ => None,
+            }
+        ),
         // Set by the browser's own sheet only (`[inert]`), and for good.
         "-oxide-inert" => {
             s.inert = true;
@@ -2019,7 +2037,8 @@ dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: ca
 video:fullscreen { background: black; }
 video { object-fit: contain; }
 a:any-link, summary, label[for] { cursor: pointer; }
-input, textarea { cursor: text; }
+input, textarea { cursor: text; user-select: text; }
+button, select, input[type=submit i], input[type=button i], input[type=reset i], input[type=file i] { user-select: none; }
 button, select, input[type=submit i], input[type=button i], input[type=reset i], input[type=checkbox i], input[type=radio i], input[type=image i], input[type=file i], input[type=range i], input[type=color i] { cursor: default; }
 :disabled { cursor: default; }
 "#;

@@ -470,6 +470,19 @@ impl Runtime {
         });
     }
 
+    /// The user has selected this much of the page's text (`None`: nothing is any more).
+    pub fn text_selected(&mut self, ends: Option<crate::Ends>) {
+        let ends = with(|st| ends.and_then(|(a, b)| Some((st.units_at(a)?, st.units_at(b)?))));
+        let args: Vec<Value> = match ends {
+            Some((a, b)) => [a.0.0, a.1, b.0.0, b.1].map(Value::from).into(),
+            None => vec![Value::Null],
+        };
+        // (`false`: the page wouldn't have it.)
+        if self.call_value("__oxide_select", &args).truthy() {
+            with(|st| st.selection_is_known());
+        }
+    }
+
     /// The selected text of the focused field (never a password's).
     fn selected_text(&self, f: NodeId) -> Option<String> {
         with(|st| {

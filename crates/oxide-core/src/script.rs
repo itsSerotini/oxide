@@ -1352,6 +1352,7 @@ impl Broker {
                         nodes.truncate(MAX_WHEEL_LISTENERS);
                         PointerAsk::WheelListeners(nodes)
                     }
+                    PointerAsk::Select(Some((a, b))) if a.0.index() >= doc.len() || b.0.index() >= doc.len() => return,
                     ask => ask,
                 };
                 self.events.send(LoadEvent::Pointer { tab: self.tab, nav: self.nav, ask });
@@ -2316,6 +2317,7 @@ mod hostile_tests {
                     0 => PointerAsk::ScrollElement { node, x: self.float(), y: self.float(), revision: u64::MAX },
                     1 => PointerAsk::WheelListeners(vec![node; 5000]),
                     2 => PointerAsk::WheelDone { id, scroll: true },
+                    3 => PointerAsk::Select(Some(((node, id), (node, u32::MAX)))),
                     _ => PointerAsk::PressTaken,
                 }),
                 17 => FromPage::EvalResult(Ok(self.text())),

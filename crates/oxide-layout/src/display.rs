@@ -195,6 +195,64 @@ pub struct BorderPaint {
     pub radius: Radii,
 }
 
+/// Where in the page's document a run of text comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// The text node.
+    pub node: NodeId,
+    /// Which character of the node's text the first one shown is.
+    pub start: u32,
+    /// Where the two stop going together (white space that is shown as one space, say):
+    /// from this character shown on, it is this one of the node.
+    jumps: Option<Box<[(u32, u32)]>>,
+}
+
+impl Source {
+    pub(crate) fn new(node: NodeId, start: u32, jumps: Vec<(u32, u32)>) -> Self {
+        Self { node, start, jumps: (!jumps.is_empty()).then(|| jumps.into()) }
+    }
+
+    /// The character of the node that the `shown`th one of the run is.
+    pub fn char_of(&self, shown: usize) -> usize {
+        let jumps = self.jumps.as_deref().unwrap_or(&[]);
+        let i = jumps.partition_point(|j| j.0 as usize <= shown);
+        let (at, is) = i.checked_sub(1).map_or((0, self.start), |i| jumps[i]);
+        is as usize + (shown - at as usize)
+    }
+
+    /// Where the node's `of`th character is in the run, of `len` characters: the first one
+    /// that isn't before it.
+    pub fn shown(&self, of: usize, len: usize) -> usize {
+        let (mut lo, mut hi) = (0, len);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.char_of(mid) < of { lo = mid + 1 } else { hi = mid }
+        }
+        lo
+    }
+}
+
+/// What is between a run of text and the one before it in the same block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Join {
+    /// Nothing: a word goes on.
+    #[default]
+    Nothing,
+    /// White space that isn't in either.
+    Space,
+    /// Something that isn't text: a picture, a box of its own.
+    Object,
+    /// A new line.
+    Break,
+}
+
+impl Join {
+    /// This, and then that.
+    pub(crate) fn and(self, then: Join) -> Join {
+        self.max(then)
+    }
+}
+
 /// Content painted by a fragment, in its local (border-box) coordinates.
 #[derive(Debug, Clone)]
 pub enum Item {
@@ -211,6 +269,8 @@ pub enum Item {
         decoration: u8,
         decoration_color: Rgba,
         link: Hit,
+        source: Option<Source>,
+        before: Join,
     },
     Rect {
         rect: Rect,
@@ -455,7 +515,7 @@ impl Fragment {
     }
 
     /// The size of what the padding box could scroll to.
-    fn scroll_size(&self) -> (f32, f32) {
+    pub(crate) fn scroll_size(&self) -> (f32, f32) {
         let ([bt, br, bb, bl], reach) = (self.border_widths, self.reach());
         ((self.rect.w - br).max(reach.0) - bl, (self.rect.h - bb).max(reach.1) - bt)
     }
@@ -508,6 +568,11 @@ pub enum PaintItem {
         font: FontSpec,
         color: Rgba,
         baseline: f32,
+        /// `None`: it is in no text node (a list's bullets, a text field's value).
+        source: Option<Source>,
+        before: Join,
+        /// The runs of one block of text have the same number, and follow each other.
+        block: u32,
     },
     Placeholder {
         rect: Rect,
@@ -668,7 +733,7 @@ impl DisplayList {
             .or_else(|| list("inline box", &g.inlines, &h.inlines))
             .or_else(|| list("space", &g.spaces, &h.spaces))
             .or_else(|| list("metrics", &g.metrics, &h.metrics))
-            .or_else(|| list("lock", &[g.locked], &[h.locked]))
+            .or_else(|| list("lock", &[g.locked_x, g.locked], &[h.locked_x, h.locked]))
     }
 
     /// The link under page point (x, y), topmost first.
@@ -761,6 +826,8 @@ struct Flattener {
     geo: Geometry,
     /// Steps taken so far.
     work: usize,
+    /// Boxes with text so far.
+    blocks: u32,
 }
 
 impl Flattener {
@@ -937,6 +1004,7 @@ impl Flattener {
             *c = self.mark();
         }
         if f.visible {
+            self.blocks += 1;
             for it in f.items() {
                 self.item(it, x, y, opacity, space);
             }
@@ -1027,7 +1095,7 @@ impl Flattener {
     fn item(&mut self, it: &Item, x: f32, y: f32, opacity: f32, space: Option<usize>) {
         let from = self.out.items.len();
         match it {
-            Item::Text { x: tx, y: ty, width, text, font, color, baseline, decoration, decoration_color, link } => {
+            Item::Text { x: tx, y: ty, width, text, font, color, baseline, decoration, decoration_color, link, source, before } => {
                 let (ax, ay) = (x + tx, y + ty);
                 self.out.items.push(PaintItem::Text {
                     x: ax,
@@ -1037,6 +1105,9 @@ impl Flattener {
                     font: font.clone(),
                     color: fade(*color, opacity),
                     baseline: *baseline,
+                    source: source.clone(),
+                    before: *before,
+                    block: self.blocks,
                 });
                 if *decoration != 0 {
                     let t = (font.size / 14.0).max(1.0);
@@ -1180,7 +1251,8 @@ impl Flattener {
 pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba>) -> DisplayList {
     // The page scrolls to whatever overflows (e.g. `html { height: 100% }`).
     let height = height.max(root.extent().bottom() + root.rect.y);
-    let mut fl = Flattener { out: DisplayList { width, height, background, ..Default::default() }, geo: Geometry::default(), work: 0 };
+    let out = DisplayList { width, height, background, ..Default::default() };
+    let mut fl = Flattener { out, geo: Geometry::default(), work: 0, blocks: 0 };
     let mut deferred = Vec::new();
     let mut content = Mark::default();
     let all = Place { parent: Rect::default(), reach: Rect::default(), opacity: 1.0, space: None, shift: 0 };

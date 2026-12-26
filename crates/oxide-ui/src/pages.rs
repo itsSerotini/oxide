@@ -71,6 +71,15 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         false => (scroll * dots).round() / dots,
     };
 
+    let max_x = (shell.page_width.get(&tab.id).copied().unwrap_or(0.0) - frame.w / zoom).max(0.0);
+    let target = shell.page_scroll_x.get(&tab.id).copied().unwrap_or(0.0).clamp(0.0, max_x);
+    if shell.page_scroll_x.contains_key(&tab.id) {
+        shell.page_scroll_x.insert(tab.id, target);
+    }
+    let across = ui.animate(id(("page.scroll.x", tab.id)), target, took);
+    let across = if (across - target).abs() < 0.5 { target } else { across };
+    let across = (across * dots).round() / dots;
+
     let progress = tab.load_progress();
     let height = if tab.hibernated {
         hibernated(ui, tab, frame, actions)
@@ -88,14 +97,14 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
             _ if matches!(tab.load, LoadState::Loaded(_)) => {
                 let before = ui.begin_zoom(zoom);
                 ui.begin_page(crate::chrome::LAYER_BASE);
-                let height = web(ui, shell, tab, frame.zoomed(1.0 / zoom), scroll, actions);
+                let height = web(ui, shell, tab, frame.zoomed(1.0 / zoom), (across, scroll), actions);
                 ui.end_page();
                 ui.end_zoom(before);
                 height
             }
             _ => {
                 ui.begin_page(crate::chrome::LAYER_BASE);
-                let height = web(ui, shell, tab, frame, scroll, actions);
+                let height = web(ui, shell, tab, frame, (0.0, 0.0), actions);
                 ui.end_page();
                 height
             }
@@ -114,6 +123,12 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         let thumb_h = (view_h / height * track.h).max(tk.space.s8);
         let thumb_y = track.y + (scroll / (height - view_h)) * (track.h - thumb_h);
         let r = Rect::new(track.right() - tk.space.s1, thumb_y, tk.space.s1, thumb_h);
+        ui.fill(r, p.text_tertiary.fade(0.35), tk.radius.full);
+    }
+    if max_x > 0.5 && matches!(tab.load, LoadState::Loaded(_)) {
+        let (track, view_w) = (frame.inset(tk.space.s1), frame.w / zoom);
+        let w = (view_w / (view_w + max_x) * track.w).max(tk.space.s8);
+        let r = Rect::new(track.x + across / max_x * (track.w - w), track.bottom() - tk.space.s1, w, tk.space.s1);
         ui.fill(r, p.text_tertiary.fade(0.35), tk.radius.full);
     }
 
@@ -587,7 +602,7 @@ fn design_system(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
 // ---------------------------------------------------------------------------------------
 // Web pages: laid out and painted by oxide-layout.
 
-fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, actions: &mut Vec<Action>) -> f32 {
+fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: (f32, f32), actions: &mut Vec<Action>) -> f32 {
     match &tab.load {
         LoadState::Loaded(page) => {
             // Painting shapes text with the UI's text system: it needs the page's fonts too.
@@ -605,13 +620,14 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
             actions.push(Action::PageViewport { tab: tab.id, nav: tab.nav, width: vw, height: vh });
             // The page's geometry APIs answer from this layout and scroll position.
             actions.push(Action::PageGeometry { tab: tab.id, nav: tab.nav, list: crate::shell::LayoutRef(list.clone()) });
-            actions.push(Action::PageScroll { tab: tab.id, nav: tab.nav, x: 0.0, y: scroll });
+            actions.push(Action::PageScroll { tab: tab.id, nav: tab.nav, x: scroll.0, y: scroll.1 });
+            shell.page_width.insert(tab.id, list.width);
             // Everything the page emits from here on is withdrawn while the picker is on.
             let first_action = actions.len();
             shell.scrolling.limit(tab.id, tab.nav, list.revision, &list.geometry);
             let at = shell.scrolling.positions(tab.id, tab.nav);
             let of = |n| at.get(&n).copied().unwrap_or_default();
-            let scrolled = oxide_layout::Scrolled { page: (0.0, scroll), viewport: (frame.w, frame.h), of: &of };
+            let scrolled = oxide_layout::Scrolled { page: scroll, viewport: (frame.w, frame.h), of: &of };
             let mut embeds = Vec::new();
             shell.views.insert(tab.id, (frame, scroll));
             let selection = shell.selections.entry(tab.id).or_default();
@@ -625,6 +641,7 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: f32, acti
                 actions,
                 &mut embeds,
                 selection,
+                shell.find.hits(tab.id),
                 &mut shell.failed,
             );
             crate::webview::keep_moving(ui, &mut shell.layouts, tab.id, page, frame, &scrolled);
@@ -677,13 +694,16 @@ fn frames(
                         let (vw, vh) = (e.rect.w.round(), e.rect.h.round());
                         actions.push(Action::PageViewport { tab: id, nav, width: vw, height: vh });
                         let max = (list.height - e.rect.h).max(0.0);
-                        let scroll = shell.page_scroll.get(&id).copied().unwrap_or(0.0).clamp(0.0, max).round();
+                        let max_x = (list.width - e.rect.w).max(0.0);
+                        shell.page_width.insert(id, list.width);
+                        let at = |m: &std::collections::HashMap<_, f32>, max: f32| m.get(&id).copied().unwrap_or(0.0).clamp(0.0, max).round();
+                        let scroll = (at(&shell.page_scroll_x, max_x), at(&shell.page_scroll, max));
                         actions.push(Action::PageGeometry { tab: id, nav, list: crate::shell::LayoutRef(list.clone()) });
-                        actions.push(Action::PageScroll { tab: id, nav, x: 0.0, y: scroll });
+                        actions.push(Action::PageScroll { tab: id, nav, x: scroll.0, y: scroll.1 });
                         shell.scrolling.limit(id, nav, list.revision, &list.geometry);
                         let at = shell.scrolling.positions(id, nav);
                         let of = |n| at.get(&n).copied().unwrap_or_default();
-                        let scrolled = oxide_layout::Scrolled { page: (0.0, scroll), viewport: (e.rect.w, e.rect.h), of: &of };
+                        let scrolled = oxide_layout::Scrolled { page: scroll, viewport: (e.rect.w, e.rect.h), of: &of };
                         let mut inner = Vec::new();
                         shell.views.insert(id, (e.rect, scroll));
                         let selection = shell.selections.entry(id).or_default();
@@ -697,6 +717,7 @@ fn frames(
                             actions,
                             &mut inner,
                             selection,
+                            shell.find.hits(id),
                             &mut shell.failed,
                         );
                         crate::webview::keep_moving(ui, &mut shell.layouts, id, &page, e.rect, &scrolled);

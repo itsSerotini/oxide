@@ -18,7 +18,7 @@ use oxide_html::{Document, FormState, NodeId};
 
 use crate::Rect;
 use crate::boxes::{self, BoxKind, InlineItem, LayoutBox, Replaced};
-use crate::display::{self, Background, BorderPaint, DisplayList, Fit, Fragment, Hit, Item, Layer, StaticPosition};
+use crate::display::{self, Background, BorderPaint, DisplayList, Fit, Fragment, Hit, Item, Join, Layer, Source, StaticPosition};
 use crate::geometry::{Region, RegionKind};
 use crate::text::{FontSpec, TextMeasurer};
 
@@ -109,7 +109,8 @@ fn lay_out(
     let says = |b: &LayoutBox| b.style.overflow_x != Overflow::Visible || b.style.overflow_y != Overflow::Visible;
     let from = std::iter::once(&root).chain(body).find(|b| says(b));
     let viewport_overflow = from.and_then(|b| b.node);
-    let locked = from.is_some_and(|b| matches!(b.style.overflow_y, Overflow::Hidden | Overflow::Clip));
+    let locks = |o: fn(&ComputedStyle) -> Overflow| from.is_some_and(|b| matches!(o(&b.style), Overflow::Hidden | Overflow::Clip));
+    let (locked_x, locked) = (locks(|s| s.overflow_x), locks(|s| s.overflow_y));
     let memos = known.memos_for(&root, stats.boxes, viewport_overflow);
     let mut by_order = Vec::with_capacity(stats.boxes);
     root.in_order(&mut by_order);
@@ -179,7 +180,10 @@ fn lay_out(
     let whole = !ctx.late && ctx.may_redo();
     let memos = ctx.memos;
     let area = frag.rect;
-    let mut list = display::flatten(&frag, viewport_w, content_h, canvas);
+    // What sticks out to the right can be scrolled to (but for less than a line of the screen).
+    let reach = frag.rect.x + frag.scroll_size().0;
+    let content_w = if reach > viewport_w + 0.5 { reach } else { viewport_w };
+    let mut list = display::flatten(&frag, content_w, content_h, canvas);
     list.dark = root.style.dark;
     let all = Rect::new(0.0, 0.0, list.width, list.height.max(viewport_h));
     let on_canvas = lent.into_iter().rev().map(|layer| display::PaintItem::BackgroundImage {
@@ -197,7 +201,7 @@ fn lay_out(
     let inlines = inline_extents(doc, styles, &list);
     let geometry = Arc::make_mut(&mut list.geometry);
     geometry.inlines = inlines;
-    geometry.locked = locked;
+    (geometry.locked_x, geometry.locked) = (locked_x, locked);
     stats.flatten_time = t.elapsed();
     stats.paint_items = list.items.len();
     if whole {
@@ -783,6 +787,7 @@ enum Piece {
         style: Arc<ComputedStyle>,
         link: Hit,
         deco: (u8, Rgba),
+        of: Of,
     },
     Space {
         w: f32,
@@ -790,6 +795,7 @@ enum Piece {
         link: Hit,
         breakable: bool,
         deco: (u8, Rgba),
+        of: Of,
     },
     Break,
     /// A zero-width break opportunity inside a word (`word-break: break-all`).
@@ -805,6 +811,32 @@ enum Piece {
         style: Arc<ComputedStyle>,
         w: f32,
     },
+}
+
+/// Which character of which text node a piece starts with (`None`: of no node).
+type Of = Option<(NodeId, u32)>;
+
+/// Which characters of `text` those of `shown` are, `text` after a [`transform`], if the
+/// two don't go together one by one ("ß" is "SS").
+fn chars_after_transform(text: &str, shown: &str) -> Option<Vec<u32>> {
+    if text.chars().count() == shown.chars().count() {
+        return None;
+    }
+    let mut of = Vec::new();
+    let mut rest = shown;
+    for (i, c) in text.chars().enumerate() {
+        let (upper, lower) = (c.to_uppercase(), c.to_lowercase());
+        let n = if upper.len() > 1 && rest.starts_with(&upper.to_string()) {
+            c.to_uppercase().len()
+        } else if lower.len() > 1 && rest.starts_with(&lower.to_string()) {
+            c.to_lowercase().len()
+        } else {
+            1
+        };
+        of.extend(std::iter::repeat_n(i as u32, n));
+        rest = rest.char_indices().nth(n).map_or("", |(b, _)| &rest[b..]);
+    }
+    Some(of)
 }
 
 fn transform(text: &str, t: TextTransform, at_word_start: &mut bool) -> String {
@@ -872,7 +904,41 @@ struct Ctx<'t, 'm> {
 }
 
 /// A text run being accumulated on a line: (text, x, width, style, link, decoration).
-type Run = Option<(String, f32, f32, Arc<ComputedStyle>, Hit, (u8, Rgba))>;
+type Run = Option<Running>;
+
+struct Running {
+    text: String,
+    /// How many characters that is.
+    chars: u32,
+    x: f32,
+    w: f32,
+    style: Arc<ComputedStyle>,
+    link: Hit,
+    deco: (u8, Rgba),
+    /// Where it starts, and where it stops going together with its node.
+    of: Of,
+    jumps: Vec<(u32, u32)>,
+    before: Join,
+}
+
+impl Running {
+    /// Whether more text with this style goes in the same run.
+    fn goes_on(&self, style: &Arc<ComputedStyle>, link: &Hit, of: &Of) -> bool {
+        Arc::ptr_eq(&self.style, style) && self.link == *link && self.of.map(|o| o.0) == of.map(|o| o.0)
+    }
+
+    fn add(&mut self, text: &str, w: f32, of: Of) {
+        if let (Some((_, start)), Some((_, at))) = (self.of, of) {
+            let (from, is) = self.jumps.last().copied().unwrap_or((0, start));
+            if is + (self.chars - from) != at {
+                self.jumps.push((self.chars, at));
+            }
+        }
+        self.text.push_str(text);
+        self.chars += text.chars().count() as u32;
+        self.w += w;
+    }
+}
 
 fn atomic_box(items: &[InlineItem], idx: usize) -> &LayoutBox {
     match &items[idx] {
@@ -1538,6 +1604,8 @@ impl<'t> Ctx<'t, '_> {
             decoration: 0,
             decoration_color: s.color,
             link: Hit { link: None, node: b.node },
+            source: None,
+            before: Join::Break,
         });
     }
 
@@ -1553,10 +1621,15 @@ impl<'t> Ctx<'t, '_> {
         let mut cap_start = true;
         for (idx, it) in items.iter().enumerate() {
             match it {
-                InlineItem::Text { text, style, link } => {
+                InlineItem::Text { text, style, link, node } => {
                     let font = FontSpec::from_style(style);
                     let d = deco.iter().fold((0u8, style.color), |acc, (bits, c)| if *bits != 0 { (acc.0 | bits, *c) } else { acc });
-                    let text = transform(text, style.text_transform, &mut cap_start);
+                    let raw = text;
+                    let text = transform(raw, style.text_transform, &mut cap_start);
+                    let of_chars = if style.text_transform == TextTransform::None { None } else { chars_after_transform(raw, &text) };
+                    // Characters so far, and which of the node's one is.
+                    let mut at = 0u32;
+                    let of = |at: u32| node.map(|n| (n, of_chars.as_ref().map_or(at, |v| v.get(at as usize).copied().unwrap_or(at))));
                     let space_w = self.m.width(" ", &font) + style.word_spacing;
                     let preserve = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces);
                     let breakable = !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::Nowrap);
@@ -1567,16 +1640,17 @@ impl<'t> Ctx<'t, '_> {
                                 out.push(Piece::Break);
                                 last_space = !preserve;
                             } else if !last_space {
-                                out.push(Piece::Space { w: space_w, style: style.clone(), link: *link, breakable, deco: d });
+                                out.push(Piece::Space { w: space_w, style: style.clone(), link: *link, breakable, deco: d, of: of(at) });
                                 last_space = true;
                             }
+                            at += 1;
                         }
                         if preserve {
                             // Keep every space; tabs become 8 spaces.
-                            let line = line.replace('\t', "        ");
                             let mut word = String::new();
+                            let mut start = at;
                             for ch in line.chars() {
-                                if ch == ' ' {
+                                if ch == ' ' || ch == '\t' {
                                     if !word.is_empty() {
                                         let w = self.m.width(&word, &font);
                                         out.push(Piece::Word {
@@ -1585,26 +1659,35 @@ impl<'t> Ctx<'t, '_> {
                                             style: style.clone(),
                                             link: *link,
                                             deco: d,
+                                            of: of(start),
                                         });
                                     }
-                                    out.push(Piece::Space { w: space_w, style: style.clone(), link: *link, breakable, deco: d });
+                                    for _ in 0..if ch == '\t' { 8 } else { 1 } {
+                                        let style = style.clone();
+                                        out.push(Piece::Space { w: space_w, style, link: *link, breakable, deco: d, of: of(at) });
+                                    }
+                                    start = at + 1;
                                 } else {
                                     word.push(ch);
                                 }
+                                at += 1;
                             }
                             if !word.is_empty() {
                                 let w = self.m.width(&word, &font);
-                                out.push(Piece::Word { text: word, w, style: style.clone(), link: *link, deco: d });
+                                out.push(Piece::Word { text: word, w, style: style.clone(), link: *link, deco: d, of: of(start) });
                             }
                             last_space = false;
                         } else {
                             let mut first = true;
                             for word in line.split([' ', '\t', '\r', '\x0C']) {
                                 if !first && !last_space {
-                                    out.push(Piece::Space { w: space_w, style: style.clone(), link: *link, breakable, deco: d });
+                                    let style = style.clone();
+                                    out.push(Piece::Space { w: space_w, style, link: *link, breakable, deco: d, of: of(at) });
                                     last_space = true;
                                 }
+                                at += u32::from(!first);
                                 first = false;
+                                let length = word.chars().count() as u32;
                                 if !word.is_empty() && style.word_break_all && breakable {
                                     for (ci, ch) in word.chars().enumerate() {
                                         if ci > 0 {
@@ -1612,14 +1695,30 @@ impl<'t> Ctx<'t, '_> {
                                         }
                                         let text = ch.to_string();
                                         let w = self.m.width(&text, &font);
-                                        out.push(Piece::Word { text, w, style: style.clone(), link: *link, deco: d });
+                                        let of = of(at + ci as u32);
+                                        out.push(Piece::Word { text, w, style: style.clone(), link: *link, deco: d, of });
                                     }
                                     last_space = false;
                                 } else if !word.is_empty() {
                                     let w = self.m.width(word, &font);
-                                    out.push(Piece::Word { text: word.to_string(), w, style: style.clone(), link: *link, deco: d });
+                                    let mut word = word;
+                                    let mut from = at;
+                                    // Where it is longer than what it is the text of, a part of its own begins.
+                                    while let Some(v) = &of_chars
+                                        && let Some(cut) = (1..word.chars().count())
+                                            .find(|&i| v.get(from as usize + i).is_some_and(|c| *c != v[from as usize] + i as u32))
+                                    {
+                                        let (head, rest) = word.split_at(word.char_indices().nth(cut).map_or(word.len(), |c| c.0));
+                                        let (style, w) = (style.clone(), self.m.width(head, &font));
+                                        out.push(Piece::Word { text: head.into(), w, style, link: *link, deco: d, of: of(from) });
+                                        (word, from) = (rest, from + cut as u32);
+                                    }
+                                    let w = if from == at { w } else { self.m.width(word, &font) };
+                                    let style = style.clone();
+                                    out.push(Piece::Word { text: word.to_string(), w, style, link: *link, deco: d, of: of(from) });
                                     last_space = false;
                                 }
+                                at += length;
                             }
                         }
                     }
@@ -1676,8 +1775,8 @@ impl<'t> Ctx<'t, '_> {
             if full || w + pw > room + 0.01 {
                 if edge {
                     edges.push((pi, 0.0));
-                } else if !full && let Piece::Word { text, style, link, deco, .. } = &pieces[pi] {
-                    let (style, link, deco) = (style.clone(), *link, *deco);
+                } else if !full && let Piece::Word { text, style, link, deco, of, .. } = &pieces[pi] {
+                    let (style, link, deco, of) = (style.clone(), *link, *deco, *of);
                     let word = FontSpec::from_style(&style);
                     let mut head = text.clone();
                     let mut hw = pw;
@@ -1686,7 +1785,7 @@ impl<'t> Ctx<'t, '_> {
                     }
                     if !head.is_empty() {
                         kept.push((pieces.len(), hw));
-                        pieces.push(Piece::Word { text: head, w: hw, style, link, deco });
+                        pieces.push(Piece::Word { text: head, w: hw, style, link, deco, of });
                         w += hw;
                     }
                 }
@@ -1704,7 +1803,7 @@ impl<'t> Ctx<'t, '_> {
         }
         kept.push((pieces.len(), dots));
         let link = Hit { link: b.link, node: b.node };
-        pieces.push(Piece::Word { text: "…".into(), w: dots, style: b.style.clone(), link, deco: (0, Rgba::rgb(0)) });
+        pieces.push(Piece::Word { text: "…".into(), w: dots, style: b.style.clone(), link, deco: (0, Rgba::rgb(0)), of: None });
         kept.append(&mut edges);
         *line = kept;
         w + dots
@@ -1744,6 +1843,8 @@ impl<'t> Ctx<'t, '_> {
         // Outlines of inline elements (focus rings) go over the text.
         let mut rings: Vec<Item> = Vec::new();
         let mut texts: Vec<Item> = Vec::new();
+        // What the next run of text comes after.
+        let mut before = Join::Break;
         // Inline spans open across line boundaries: (style, start x on current line).
         let mut open_spans: Vec<Arc<ComputedStyle>> = Vec::new();
 
@@ -1755,6 +1856,7 @@ impl<'t> Ctx<'t, '_> {
                 && matches!(&pieces[i], Piece::Space { style, .. } if !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces))
             {
                 i += 1;
+                before = before.and(Join::Space);
             }
             if i >= n || self.clamp == Some(0) || self.is_late() {
                 break;
@@ -1795,21 +1897,25 @@ impl<'t> Ctx<'t, '_> {
                 if line.is_empty()
                     && wraps
                     && pw > avail + 0.01
-                    && let Piece::Word { text, style, link, deco, .. } = &pieces[i]
+                    && let Piece::Word { text, style, link, deco, of, .. } = &pieces[i]
                     && style.overflow_wrap
                     && text.chars().count() > 1
                 {
-                    let (text, style, link, deco) = (text.clone(), style.clone(), *link, *deco);
+                    let (text, style, link, deco, of) = (text.clone(), style.clone(), *link, *deco, *of);
+                    let later = |chars: usize| of.map(|(node, at)| (node, at + chars as u32));
                     let font = FontSpec::from_style(&style);
                     let bounds: Vec<usize> = text.char_indices().map(|(b, _)| b).skip(1).collect();
                     // Every line measures what is left of the word: a huge one goes in parts.
                     if bounds.len() > LONG_WORD {
                         let mut parts = Vec::new();
                         let mut from = 0;
+                        let mut chars = 0;
                         for to in bounds.into_iter().skip(LONG_WORD - 1).step_by(LONG_WORD).chain([text.len()]) {
                             let part = text[from..to].to_string();
                             let w = self.m.width(&part, &font);
-                            parts.push(Piece::Word { text: part, w, style: style.clone(), link, deco });
+                            let count = part.chars().count();
+                            parts.push(Piece::Word { text: part, w, style: style.clone(), link, deco, of: later(chars) });
+                            chars += count;
                             parts.push(Piece::Soft);
                             from = to;
                         }
@@ -1829,9 +1935,9 @@ impl<'t> Ctx<'t, '_> {
                     let (head, tail) = (text[..cut].to_string(), text[cut..].to_string());
                     let (hw, tw) = (self.m.width(&head, &font), self.m.width(&tail, &font));
                     let v = pieces.to_mut();
-                    v[i] = Piece::Word { text: head, w: hw, style: style.clone(), link, deco };
+                    v[i] = Piece::Word { text: head, w: hw, style: style.clone(), link, deco, of };
                     v.insert(i + 1, Piece::Soft);
-                    v.insert(i + 2, Piece::Word { text: tail, w: tw, style, link, deco });
+                    v.insert(i + 2, Piece::Word { text: tail, w: tw, style, link, deco, of: later(lo + 1) });
                     n = v.len();
                     continue;
                 }
@@ -1866,11 +1972,13 @@ impl<'t> Ctx<'t, '_> {
                 i += 1;
             }
             // Trailing collapsible spaces don't count.
+            let mut after = if forced { Join::Break } else { Join::Nothing };
             while let Some(&(pi, pw)) = line.last() {
                 if matches!(&pieces[pi], Piece::Space { style, .. } if !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces))
                 {
                     line.pop();
                     w -= pw;
+                    after = after.and(Join::Space);
                 } else {
                     break;
                 }
@@ -1889,6 +1997,7 @@ impl<'t> Ctx<'t, '_> {
                 if forced {
                     y += strut.line_height;
                 }
+                before = before.and(after);
                 first_line = false;
                 continue;
             }
@@ -1954,9 +2063,10 @@ impl<'t> Ctx<'t, '_> {
             let mut span_starts: Vec<(Arc<ComputedStyle>, f32)> = open_spans.iter().map(|s| (s.clone(), x)).collect();
             // Merge words/spaces of the same style and link into one text item.
             let mut run: Run = None;
-            let flush = |run: &mut Run, texts: &mut Vec<Item>, m: &mut dyn TextMeasurer| {
-                if let Some((text, rx, rw, style, link, deco)) = run.take() {
+            let flush = |run: &mut Run, texts: &mut Vec<Item>, m: &mut dyn TextMeasurer, next: &mut Join| {
+                if let Some(Running { text, x: rx, w: rw, style, link, deco, of, jumps, before, .. }) = run.take() {
                     if style.visibility != Visibility::Visible {
+                        *next = before.and(Join::Space);
                         return;
                     }
                     let font = FontSpec::from_style(&style);
@@ -1966,7 +2076,12 @@ impl<'t> Ctx<'t, '_> {
                         VerticalAlign::Sub => style.font_size * 0.2,
                         _ => 0.0,
                     };
-                    let text = text.trim_end().to_string();
+                    let shown = text.trim_end();
+                    *next = if shown.is_empty() { before } else { Join::Nothing };
+                    if shown.len() < text.len() {
+                        *next = next.and(Join::Space);
+                    }
+                    let text = shown.to_string();
                     if text.is_empty() {
                         return;
                     }
@@ -1981,38 +2096,42 @@ impl<'t> Ctx<'t, '_> {
                         decoration: deco.0,
                         decoration_color: deco.1,
                         link,
+                        source: of.map(|(node, at)| Source::new(node, at, jumps)),
+                        before,
                     });
                 }
             };
+            let begin = |x: f32, style: &Arc<ComputedStyle>, link: &Hit, deco: &(u8, Rgba), of: &Of, before: Join| Running {
+                text: String::new(),
+                chars: 0,
+                x,
+                w: 0.0,
+                style: style.clone(),
+                link: *link,
+                deco: *deco,
+                of: *of,
+                jumps: Vec::new(),
+                before,
+            };
             for &(pi, pw) in &line {
                 match &pieces[pi] {
-                    Piece::Word { text, style, link, deco, .. } => match &mut run {
-                        Some((t, _, rw, rs, rl, _)) if Arc::ptr_eq(rs, style) && rl == link => {
-                            t.push_str(text);
-                            *rw += pw;
-                        }
-                        _ => {
-                            flush(&mut run, &mut texts, self.m);
-                            run = Some((text.clone(), x, pw, style.clone(), *link, *deco));
-                        }
-                    },
                     // Justified spaces end the run, so each word is placed on its own.
                     Piece::Space { breakable: true, .. } if justify_extra > 0.0 => {
-                        flush(&mut run, &mut texts, self.m);
+                        flush(&mut run, &mut texts, self.m, &mut before);
+                        before = before.and(Join::Space);
                         x += justify_extra;
                     }
-                    Piece::Space { style, link, deco, .. } => match &mut run {
-                        Some((t, _, rw, rs, rl, _)) if Arc::ptr_eq(rs, style) && rl == link => {
-                            t.push(' ');
-                            *rw += pw;
+                    p @ (Piece::Word { style, link, deco, of, .. } | Piece::Space { style, link, deco, of, .. }) => {
+                        if !run.as_ref().is_some_and(|r| r.goes_on(style, link, of)) {
+                            flush(&mut run, &mut texts, self.m, &mut before);
+                            run = Some(begin(x, style, link, deco, of, before));
                         }
-                        _ => {
-                            flush(&mut run, &mut texts, self.m);
-                            run = Some((" ".to_string(), x, pw, style.clone(), *link, *deco));
-                        }
-                    },
+                        let text = if let Piece::Word { text, .. } = p { text } else { " " };
+                        run.as_mut().expect("just made").add(text, pw, *of);
+                    }
                     Piece::Atomic { idx, .. } => {
-                        flush(&mut run, &mut texts, self.m);
+                        flush(&mut run, &mut texts, self.m, &mut before);
+                        before = before.and(Join::Object);
                         if let Some((mut f, mg)) = atomics.remove(idx) {
                             let h = f.rect.h + mg.t + mg.b;
                             let ab = atomic_box(items, *idx);
@@ -2030,12 +2149,12 @@ impl<'t> Ctx<'t, '_> {
                         }
                     }
                     Piece::Start { style, .. } => {
-                        flush(&mut run, &mut texts, self.m);
+                        flush(&mut run, &mut texts, self.m, &mut before);
                         span_starts.push((style.clone(), x));
                         open_spans.push(style.clone());
                     }
                     Piece::End { style, .. } => {
-                        flush(&mut run, &mut texts, self.m);
+                        flush(&mut run, &mut texts, self.m, &mut before);
                         if let Some(pos) = span_starts.iter().rposition(|(s, _)| Arc::ptr_eq(s, style)) {
                             let (ss, sx) = span_starts.remove(pos);
                             span_rect(&ss, sx, x + pw, baseline, off, &mut bgs, &mut rings);
@@ -2048,7 +2167,8 @@ impl<'t> Ctx<'t, '_> {
                 }
                 x += pw;
             }
-            flush(&mut run, &mut texts, self.m);
+            flush(&mut run, &mut texts, self.m, &mut before);
+            before = before.and(after);
             // Spans still open at the end of the line paint up to here.
             for (ss, sx) in span_starts {
                 span_rect(&ss, sx, x, baseline, off, &mut bgs, &mut rings);
@@ -3682,7 +3802,8 @@ mod tests {
         );
         let t = texts(&d);
         let ys: Vec<f32> = t.iter().map(|t| t.2).collect();
-        assert_eq!(ys, [0.0, ys[1], ys[1]], "{t:?}");
+        // (What comes after a box of its own is in a text node of its own.)
+        assert_eq!(ys, [0.0, 0.0, ys[2], ys[2], ys[2]], "{t:?}");
     }
 
     #[test]

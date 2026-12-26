@@ -1341,3 +1341,158 @@ mod pictures {
         assert_eq!(behind("color-scheme:dark;background:rgb(1,2,3)", true), [1, 2, 3, 255]);
     }
 }
+
+impl Window {
+    /// Presses the button at (x, y) of the page, the `clicks`th time in a row, and lets it go
+    /// at `to`. Returns what the page is told is selected.
+    fn select(&mut self, (x, y): (f32, f32), clicks: u8, to: (f32, f32)) -> Vec<PageEvent> {
+        self.point(x, y);
+        self.frame();
+        (self.input.pressed, self.input.down, self.input.clicks) = (true, true, clicks);
+        let mut events = self.frame();
+        if to != (x, y) {
+            self.point(to.0, to.1);
+            events.extend(self.frame());
+        }
+        (self.input.released, self.input.down) = (true, false);
+        events.extend(self.frame());
+        self.frame();
+        events.into_iter().filter(|e| matches!(e, PageEvent::Select(_))).collect()
+    }
+
+    fn selected(&self) -> Option<String> {
+        self.shell.selections[&self.tab].text(&self.shell.layouts[&self.tab].list)
+    }
+
+    /// Types into what has the keyboard.
+    fn keys(&mut self, keys: Vec<EditKey>) {
+        self.input.keys = keys;
+        self.frame();
+        self.frame();
+        self.frame();
+    }
+
+    fn find(&mut self, text: &str) -> Option<(usize, usize, bool)> {
+        self.shell.run(crate::commands::Command::Find, Instant::now());
+        self.keys(vec![EditKey::Insert(text.into())]);
+        self.shell.find.tally(self.tab)
+    }
+}
+
+#[test]
+fn clicks_in_a_row_take_words_and_paragraphs() {
+    let mut w = Window::new("<p style='margin:0'>one <b>tw</b>o, three</p><p style='margin:0'>next one</p>");
+    assert_eq!(w.select((45.0, 9.0), 1, (45.0, 9.0)).len(), 1, "a place is news as well");
+    assert_eq!(w.selected(), None);
+    w.select((40.0, 9.0), 2, (40.0, 9.0));
+    assert_eq!(w.selected().as_deref(), Some("two"));
+    w.select((40.0, 9.0), 3, (40.0, 9.0));
+    assert_eq!(w.selected().as_deref(), Some("one two, three"));
+    // A drag goes on by words, whichever way.
+    w.select((40.0, 9.0), 2, (10.0, 9.0));
+    assert_eq!(w.selected().as_deref(), Some("one two"));
+    w.select((40.0, 9.0), 2, (15.0, 27.0));
+    assert_eq!(w.selected().as_deref(), Some("two, three\nnext"));
+    // Beside the text it is no word.
+    w.select((600.0, 9.0), 2, (600.0, 9.0));
+    assert_eq!(w.selected(), None);
+}
+
+#[test]
+fn what_cant_be_selected_leaves_the_selection_alone() {
+    let mut w = Window::new("<p style='margin:0'>some words</p><button style='width:100px;height:30px'>Bold</button>");
+    w.select((10.0, 9.0), 2, (10.0, 9.0));
+    assert!(w.select((50.0, 30.0), 1, (50.0, 30.0)).is_empty());
+    assert_eq!(w.selected().as_deref(), Some("some"));
+    // So does a press the page takes for itself.
+    w.point(80.0, 9.0);
+    w.frame();
+    (w.input.pressed, w.input.down, w.input.clicks) = (true, true, 1);
+    w.frame();
+    w.shell.selections.get_mut(&w.tab).unwrap().press_taken();
+    (w.input.released, w.input.down) = (true, false);
+    w.frame();
+    assert_eq!(w.selected().as_deref(), Some("some"));
+}
+
+#[test]
+fn find_counts_marks_and_goes_to_hits() {
+    let mut w = Window::new(
+        "<p>a needle</p><div style='height:3000px'></div><p>Needle <i>nee</i>dle</p>\
+         <div id=l style='height:100px;overflow:auto'><div style='height:900px'></div>needle</div>",
+    );
+    assert_eq!(w.find("needle"), Some((1, 4, false)));
+    assert_eq!(w.page_at(), 0.0, "it is in view");
+    w.keys(vec![EditKey::Enter { ctrl: false }]);
+    assert_eq!(w.shell.find.tally(w.tab), Some((2, 4, false)));
+    assert!(w.page_at() > 2000.0);
+    w.keys(vec![EditKey::Enter { ctrl: false }]);
+    w.keys(vec![EditKey::Enter { ctrl: false }]);
+    assert!(w.at("l") > 700.0, "what scrolls in the page scrolls");
+    w.shell.run(crate::commands::Command::FindNext, Instant::now());
+    w.frame();
+    assert_eq!(w.shell.find.tally(w.tab), Some((1, 4, false)), "round it goes");
+    w.shell.run(crate::commands::Command::FindPrev, Instant::now());
+    w.frame();
+    assert_eq!(w.shell.find.tally(w.tab), Some((4, 4, false)));
+    // Typing goes on from there, and the page hears nothing of it.
+    w.input.keys = vec![EditKey::Insert("s".into())];
+    assert_eq!(w.frame(), []);
+    w.frame();
+    assert_eq!(w.shell.find.tally(w.tab), Some((0, 0, false)));
+    w.keys(vec![EditKey::Backspace { word: false }]);
+    assert_eq!(w.shell.find.tally(w.tab), Some((4, 4, false)));
+    // Capitals.
+    w.shell.settings.set("find.case", "1");
+    w.frame();
+    w.frame();
+    assert_eq!(w.shell.find.tally(w.tab).map(|t| t.1), Some(3));
+    // Escape closes it, and the keyboard is the page's.
+    w.keys(vec![EditKey::Escape]);
+    assert!(!w.shell.find.is_open(w.tab) && w.state.focus.is_none() && w.state.editing.is_none());
+    assert_eq!(w.shell.selections[&w.tab].text(&w.shell.layouts[&w.tab].list), None);
+}
+
+/// The first key after Ctrl+F is for the bar, also when no frame came between.
+#[test]
+fn the_find_bar_has_the_keyboard_at_once() {
+    let mut w = Window::new("<input id=i><p>word");
+    w.shell.run(crate::commands::Command::Find, Instant::now());
+    assert!(w.shell.find.takes_keys());
+    w.keys(vec![EditKey::Insert("w".into())]);
+    assert!(!w.shell.find.takes_keys() && w.state.editing.is_some());
+    assert_eq!(w.shell.find.tally(w.tab), Some((1, 1, false)));
+    // A press in the page gives it to the page; the bar stays.
+    w.select((300.0, 300.0), 1, (300.0, 300.0));
+    assert!(w.state.focus.is_none() && w.shell.find.is_open(w.tab));
+    // Again: what was typed is there, to be typed over.
+    assert_eq!(w.find("or"), Some((1, 1, false)));
+    // Another tab has none, and nothing typed there goes to this one's.
+    let other = Window::add(&mut w.shell, "<p>word");
+    w.frame();
+    assert!(!w.shell.find.is_open(other) && w.state.focus.is_none());
+}
+
+#[test]
+fn wide_pages_scroll_sideways() {
+    let mut w = Window::new("<div id=w style='width:3000px;height:50px'>x</div>");
+    w.shell.settings.set("look.motion", "none");
+    w.point(20.0, 100.0);
+    w.input.scroll_x = 100.0;
+    w.frame();
+    w.frame();
+    assert_eq!(w.shell.page_scroll_x.get(&w.tab), Some(&100.0));
+    assert_eq!(w.shell.views[&w.tab].1.0, 100.0);
+    w.point(20.0, 100.0);
+    w.input.scroll_x = 90000.0;
+    w.frame();
+    w.frame();
+    let v = w.view();
+    assert_eq!(w.shell.page_scroll_x[&w.tab], 3000.0 - v.w.floor());
+    let mut w = Window::new("<style>body{overflow-x:hidden}</style><div style='width:3000px;height:50px'>x</div>");
+    w.point(20.0, 100.0);
+    w.input.scroll_x = 100.0;
+    w.frame();
+    w.frame();
+    assert_eq!(w.shell.views[&w.tab].1.0, 0.0);
+}

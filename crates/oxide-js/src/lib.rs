@@ -21,6 +21,7 @@ mod measure;
 mod modules;
 mod motion;
 mod natives;
+mod ranges;
 mod text;
 mod worker;
 mod write;
@@ -42,6 +43,7 @@ pub use forms::{BodyPart, ChosenFile, FileId, MAX_READ};
 pub use input::FieldRow;
 pub use input::{KeyInput, Modifiers};
 pub use modules::ModuleFetcher;
+pub use ranges::Ends;
 pub use natives::{
     CookieStore, HistoryChange, HostRequest, LogLevel, MessageSource, MessageTarget, OpenTab, WindowAsk, WsData, may_become,
 };
@@ -771,7 +773,10 @@ impl Runtime {
     }
 
     pub fn take_requests(&mut self) -> Vec<HostRequest> {
-        natives::with(|st| std::mem::take(&mut st.requests))
+        natives::with(|st| {
+            st.tell_selection();
+            std::mem::take(&mut st.requests)
+        })
     }
 
     pub fn take_console(&mut self) -> Vec<(LogLevel, String)> {

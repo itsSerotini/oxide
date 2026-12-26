@@ -349,6 +349,15 @@ fn rows() -> Vec<(Section, Vec<Row>)> {
                     number(30.0, 500.0, 10.0, "%"),
                     "100",
                 ),
+                (
+                    "find.case",
+                    "Find in page",
+                    "Match capitals and accents",
+                    "Off: “cafe” finds “Café” too.",
+                    "search text case sensitive ctrl f",
+                    Bool,
+                    "0",
+                ),
                 ("page.font-size", "Text", "Text size", "Where a page doesn't say.", "font bigger", number(6.0, 72.0, 1.0, "px"), "16"),
                 (
                     "page.min-size",

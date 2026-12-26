@@ -105,7 +105,8 @@ impl Scrolling {
                 }
                 scroll
             }
-            PointerAsk::PressTaken => false,
+            // The window's.
+            PointerAsk::PressTaken | PointerAsk::Select(_) => false,
         }
     }
 
@@ -132,6 +133,12 @@ impl Scrolling {
             true
         });
         self.changed.append(&mut changed);
+    }
+
+    /// The browser scrolls an element.
+    pub fn put(&mut self, page: TabId, nav: u64, node: NodeId, to: (f32, f32)) {
+        self.page(page, nav).at.insert(node, to);
+        self.changed.push((page, node, to));
     }
 
     /// Forgets pages that are gone.
@@ -204,7 +211,7 @@ pub fn page_at(shell: &Shell, m: Point) -> Option<(TabId, Option<NodeId>, (f32, 
     let page = frame.map_or(tab, |f| f.0);
     let (view, _) = *shell.views.get(&page)?;
     let at = (m.x - view.x, m.y - view.y);
-    let node = shell.with_scrolled(page, |l, s| l.hit_at_scrolled(at.0, at.1 + s.page.1, s)).flatten();
+    let node = shell.with_scrolled(page, |l, s| l.hit_at_scrolled(at.0 + s.page.0, at.1 + s.page.1, s)).flatten();
     Some((page, node, at))
 }
 
@@ -219,8 +226,8 @@ pub fn wheel(shell: &mut Shell, tab: TabId, m: Point, delta: (f32, f32)) {
     {
         let at = shell.scrolling.positions(page, nav);
         let of = |n: NodeId| at.get(&n).copied().unwrap_or_default();
-        let s = Scrolled { page: (0.0, scroll), viewport: (view.w, view.h), of: &of };
-        let node = layout.list.geometry.hit_at_scrolled(m.x - view.x, m.y - view.y + scroll, &s);
+        let s = Scrolled { page: scroll, viewport: (view.w, view.h), of: &of };
+        let node = layout.list.geometry.hit_at_scrolled(m.x - view.x + scroll.0, m.y - view.y + scroll.1, &s);
         let listeners = &shell.scrolling.page(page, nav).listeners;
         let document = &doc.document;
         let up = |n: &NodeId| (n.index() < document.len()).then(|| document.node(*n).parent.or_else(|| document.shadow_host(*n))).flatten();
@@ -258,8 +265,8 @@ fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
         let Some(list) = shell.layouts.get(&page).map(|l| l.list.clone()) else { continue };
         let at = shell.scrolling.positions(page, nav);
         let of = |n: NodeId| at.get(&n).copied().unwrap_or_default();
-        let s = Scrolled { page: (0.0, scroll), viewport: (view.w, view.h), of: &of };
-        let (targets, left) = wheel_targets(&list.geometry, m.x - view.x, m.y - view.y + scroll, delta, &s);
+        let s = Scrolled { page: scroll, viewport: (view.w, view.h), of: &of };
+        let (targets, left) = wheel_targets(&list.geometry, m.x - view.x + scroll.0, m.y - view.y + scroll.1, delta, &s);
         for (node, to) in targets {
             let p = shell.scrolling.page(page, nav);
             p.at.insert(node, to);
@@ -274,6 +281,15 @@ fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
             if (next - cur).abs() > 0.01 {
                 shell.page_scroll.insert(page, next);
                 delta.1 = 0.0;
+            }
+        }
+        if !list.geometry.locked_x {
+            let max = (shell.page_width.get(&page).copied().unwrap_or(0.0) - view.w).max(0.0);
+            let cur = shell.page_scroll_x.get(&page).copied().unwrap_or(0.0).clamp(0.0, max);
+            let next = (cur + delta.0).clamp(0.0, max);
+            if (next - cur).abs() > 0.01 {
+                shell.page_scroll_x.insert(page, next);
+                delta.0 = 0.0;
             }
         }
         if delta == (0.0, 0.0) {

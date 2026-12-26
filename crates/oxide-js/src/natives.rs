@@ -157,6 +157,8 @@ pub enum HostRequest {
     WheelListeners(Vec<NodeId>),
     /// `mousedown` was cancelled, or a drag started: the press selects no text.
     PressTaken,
+    /// A script selected something, or it moved.
+    Select(Option<crate::Ends>),
     /// A media element, MediaSource or SourceBuffer call for the renderer's media engine.
     Media(oxide_media::engine::Command),
     /// The page wants this element shown fullscreen (`None`: it left fullscreen). The
@@ -338,6 +340,7 @@ pub(crate) struct State {
     /// Some `MutationObserver` is observing: record DOM changes.
     pub observing: bool,
     pub mutations: Vec<MutationRecord>,
+    pub ranges: crate::ranges::Ranges,
     /// The browser's last layout, and those scripts force in between.
     pub laid: crate::geometry::Laid,
     pub measuring: crate::measure::Measuring,
@@ -551,6 +554,7 @@ impl State {
             interaction_dirty: false,
             cookies: None,
             observing: false,
+            ranges: Default::default(),
             mutations: Vec::new(),
             measuring: Default::default(),
             laid: Default::default(),
@@ -806,6 +810,10 @@ fn replace_children(st: &mut State, id: NodeId, f: impl FnOnce(&mut State)) {
     let before: Vec<NodeId> = if st.observing { st.doc.children(id).collect() } else { Vec::new() };
     let connected = st.doc.is_connected(id);
     let old: Vec<NodeId> = if connected { st.doc.children(id).collect() } else { Vec::new() };
+    if !st.ranges.is_empty() {
+        let State { ranges, doc, .. } = &mut *st;
+        ranges.emptied(doc, id);
+    }
     f(st);
     for c in old {
         let now = st.doc.is_connected(c);
@@ -890,6 +898,10 @@ fn set_text(c: &mut Call) -> Result<Value> {
                     path: path_of(&st.doc, id),
                 });
             }
+            let State { ranges, doc, .. } = &mut *st;
+            if let NodeData::Text(old) | NodeData::Comment(old) = &doc.node(id).data {
+                ranges.text_changes(c, id, old, &t);
+            }
             st.doc.set_text_content(id, &t);
         } else {
             replace_children(st, id, |st| st.doc.set_text_content(id, &t));
@@ -956,6 +968,7 @@ fn insert_before(c: &mut Call) -> Result<Value> {
         }
         let old_parent = st.doc.node(child).parent;
         let old_siblings = (st.doc.node(child).prev_sibling, st.doc.node(child).next_sibling);
+        let old_place = old_parent.filter(|_| !st.ranges.is_empty()).map(|p| (p, crate::ranges::index_of(&st.doc, child)));
         let ok = st.doc.insert_before(parent, child, reference);
         let connected = ok && st.doc.is_connected(child);
         if ok {
@@ -966,6 +979,11 @@ fn insert_before(c: &mut Call) -> Result<Value> {
             track_connection(st, child, was_connected, connected);
         }
         if ok {
+            let State { ranges, doc, .. } = &mut *st;
+            if let Some((from, index)) = old_place {
+                ranges.removed(doc, from, child, index);
+            }
+            ranges.inserted(doc, parent, child);
             st.sheet_node_changed(parent);
             st.sheet_node_changed(child);
             st.touch();
@@ -1055,6 +1073,8 @@ impl State {
         if let Some(p) = self.doc.node(root).parent {
             self.sheet_node_changed(p);
             self.mark_grown(p);
+            let State { ranges, doc, .. } = &mut *self;
+            ranges.inserted(doc, p, root);
             let (prev, next) = (self.doc.node(root).prev_sibling, self.doc.node(root).next_sibling);
             record_children(self, p, vec![root], Vec::new(), prev, next);
         }
@@ -1098,6 +1118,10 @@ fn remove(c: &mut Call) -> Result<Value> {
         if let Some(p) = parent {
             st.sheet_node_changed(p);
             st.mark_grown(p);
+        }
+        if let Some(p) = parent.filter(|_| !st.ranges.is_empty()) {
+            let State { ranges, doc, .. } = &mut *st;
+            ranges.removed(doc, p, id, crate::ranges::index_of(doc, id));
         }
         st.doc.detach(id);
         // Without a parent (a shadow root) it stayed where it was.
@@ -2359,6 +2383,7 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         crate::geometry::NATIVES,
         crate::css::NATIVES,
         crate::motion::NATIVES,
+        crate::ranges::NATIVES,
         crate::text::NATIVES,
         crate::write::NATIVES,
         forms::NATIVES,

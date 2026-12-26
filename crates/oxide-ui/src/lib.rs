@@ -15,6 +15,7 @@ mod clicks;
 pub mod commands;
 pub mod devtools;
 pub mod downloads;
+pub mod find;
 pub mod fuzzy;
 pub mod gradient;
 pub mod icons;

@@ -438,7 +438,7 @@ mod tests {
         };
         frame(50.0, Input::default());
         let mut press = |ms: u64, x: f32| {
-            let double = clicks.press(start + Duration::from_millis(ms), Some(oxide_gfx::Point { x, y: 16.0 }));
+            let double = clicks.press(start + Duration::from_millis(ms), Some(oxide_gfx::Point { x, y: 16.0 })) == 2;
             frame(x, Input { down: true, pressed: true, double_click: double, ..Input::default() });
             // The hand trembles.
             let is = frame(x + 1.0, Input { down: true, ..Input::default() });

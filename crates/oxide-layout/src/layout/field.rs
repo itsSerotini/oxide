@@ -14,7 +14,7 @@ use oxide_css::style::ComputedStyle;
 
 use super::Ctx;
 use crate::boxes::{Editing, Field, LayoutBox};
-use crate::display::{FieldLine, Fragment, Hit, Item, TextField};
+use crate::display::{FieldLine, Fragment, Hit, Item, Join, TextField};
 use crate::{FontSpec, Rect};
 
 /// A line of a text control: its first char's index and its text.
@@ -176,6 +176,8 @@ impl Ctx<'_, '_> {
                 decoration: 0,
                 decoration_color: color,
                 link: Hit { link: b.link, node: b.node },
+                source: None,
+                before: Join::Break,
             });
         }
         // The composition's underline.

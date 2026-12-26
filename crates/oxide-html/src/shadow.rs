@@ -190,6 +190,58 @@ impl Document {
         out
     }
 
+    /// Every text node and `<iframe>` in the order the flat tree has them. Unlike
+    /// [`Self::flat_descendants`] it takes no longer than the document is large, whatever its
+    /// slots are like.
+    pub fn flat_texts(&self) -> Vec<NodeId> {
+        let wanted = |n: NodeId| match &self.node(n).data {
+            NodeData::Text(_) => true,
+            NodeData::Element(e) => &*e.name == "iframe",
+            _ => false,
+        };
+        if !self.has_shadow_roots() {
+            return self.descendants(Document::ROOT).filter(|&n| wanted(n)).collect();
+        }
+        let mut assigned: std::collections::HashMap<NodeId, Vec<NodeId>> = Default::default();
+        for (&host, &root) in &self.shadows {
+            let mut slots: std::collections::HashMap<&str, NodeId> = Default::default();
+            for n in self.descendants(root) {
+                if let Some(e) = self.element(n).filter(|e| &*e.name == "slot") {
+                    slots.entry(e.attr("name").unwrap_or("")).or_insert(n);
+                }
+            }
+            for c in self.children(host).filter(|_| !slots.is_empty()) {
+                let name = match &self.node(c).data {
+                    NodeData::Element(e) => e.attr("slot").unwrap_or(""),
+                    NodeData::Text(_) => "",
+                    _ => continue,
+                };
+                if let Some(&slot) = slots.get(name) {
+                    assigned.entry(slot).or_default().push(c);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![Document::ROOT];
+        let mut left = 2 * self.len();
+        while let Some(n) = stack.pop() {
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            if wanted(n) {
+                out.push(n);
+            }
+            let from = stack.len();
+            match assigned.get(&n) {
+                Some(nodes) => stack.extend(nodes),
+                None => stack.extend(self.children(self.shadow_root(n).unwrap_or(n))),
+            }
+            stack[from..].reverse();
+        }
+        out
+    }
+
     /// The flat-tree parent: the slot a host child is assigned to, the host of a
     /// shadow root's child, or the DOM parent.
     pub fn flat_parent(&self, node: NodeId) -> Option<NodeId> {

@@ -46,6 +46,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     // Viewport frame(s), with DevTools docked underneath when open.
     // Pages record where they're drawn as they paint (select popups anchor to them).
     shell.drawn = std::mem::take(&mut shell.views);
+    shell.panes.clear();
     // The frame has a margin on the sides where no sidebar is.
     let (left, right) = match at {
         TabsAt::Left => (side_w, inset),
@@ -84,6 +85,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     ui.set_layer(LAYER_OVERLAY);
     shell.over.clear();
     crate::popups::draw(ui, shell, page_area, actions);
+    crate::find::draw(ui, shell);
     zoom_note(ui, shell, page_area);
     // (Text is over all else of its layer: what covers it needs one of its own.)
     ui.set_layer(LAYER_OVERLAY + 1);
@@ -1016,6 +1018,7 @@ fn viewport(ui: &mut Ui, shell: &mut Shell, area: Rect, radius: f32, framed: f32
         }
         let Some(tab) = shell.browser.tab(tab_id).cloned() else { continue };
         let inner = frame.inset(tk.size.hairline);
+        shell.panes.push((tab_id, inner));
         let prev = ui.push_clip(inner);
         pages::draw(ui, shell, &tab, inner, radius, actions);
         ui.restore_clip(prev);
