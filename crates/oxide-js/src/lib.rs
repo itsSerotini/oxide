@@ -560,8 +560,10 @@ impl Runtime {
     pub fn image_loaded(&mut self, url: &str, size: Option<(f32, f32)>, pictures: u64) {
         natives::with(|st| {
             st.images_out.remove(url);
-            if size.is_some() {
-                st.image_came = Some((std::time::Instant::now(), pictures));
+            // (Its layout may have come first.)
+            if size.is_some() && pictures > st.pictures_laid {
+                let newest = st.image_came.map_or(pictures, |i| i.1.max(pictures));
+                st.image_came = Some((std::time::Instant::now(), newest));
             }
         });
         let (w, h) = size.unwrap_or((0.0, 0.0));
@@ -850,6 +852,7 @@ impl Runtime {
         natives::with(|st| {
             let nodes = st.nodes_in(revision);
             st.laid = geometry::Laid::new(geometry, page, nodes);
+            st.pictures_laid = st.pictures_laid.max(pictures);
             st.image_came.take_if(|i| i.1 <= pictures);
             st.layout_came(revision);
             st.limit_scrolls(revision);

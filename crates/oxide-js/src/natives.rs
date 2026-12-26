@@ -315,6 +315,8 @@ pub(crate) struct State {
     /// When the last image came, and the version of the pictures a layout with it knows,
     /// if there was none since.
     pub image_came: Option<(Instant, u64)>,
+    /// The newest version of the pictures that a layout knew.
+    pub pictures_laid: u64,
     pub picture_source: Option<std::sync::Arc<dyn crate::PictureSource>>,
     drawn_pictures: crate::canvas::Pictures,
     bitmaps: crate::canvas::Owner,
@@ -536,6 +538,7 @@ impl State {
             canvases: Default::default(),
             images_out: HashSet::new(),
             image_came: None,
+            pictures_laid: 0,
             picture_source: None,
             drawn_pictures: Default::default(),
             bitmaps: Default::default(),

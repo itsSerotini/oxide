@@ -580,7 +580,8 @@ impl Renderer {
         self.start(doc, init, || ());
         // (Nothing yet, if a script has already said what the element is to show instead.)
         if loaded && let Some(i) = self.find(no) {
-            let waits = |d: &oxide_html::Document| d.element(node).is_some_and(|e| e.attr("src").is_some() || e.attr("srcdoc").is_some());
+            let source = |d: &oxide_html::Document| crate::frames::iframe_source(d, node, &init.base);
+            let waits = |d: &oxide_html::Document| source(d).is_some_and(|s| s.url.as_str() != "about:blank");
             if self.select(parent).is_some() && !self.rt.with_document(waits) {
                 self.frame_loaded(i);
             }

@@ -644,6 +644,7 @@ impl Broker {
             self.publish_motion();
         }
         self.draw_svgs(&p);
+        let start = Instant::now();
         loop {
             // Wake up at least every watchdog tick, messages or not, and more often while
             // media plays (the renderer hears its clocks from here).
@@ -651,6 +652,11 @@ impl Broker {
                 self.watchdog.poll_interval()
             } else {
                 self.watchdog.poll_interval().min(Duration::from_millis(50))
+            };
+            // The page's `load` waits to hear of its first pictures.
+            let wait = match self.images_awaited.is_empty() || start.elapsed() > Duration::from_secs(10) {
+                true => wait,
+                false => wait.min(Duration::from_millis(20)),
             };
             let wait = match self.motion.next_event() {
                 Some(due) => wait.min(Duration::from_secs_f64((due - clock()).clamp(0.0, 3600.0))),

@@ -1688,16 +1688,17 @@
     const [key, url, density] = O.imgSource(img.__oxideId) || [null, null, 1];
     const prev = imgStates.get(img);
     // An address that leads nowhere (or an empty one) is an error, no address isn't.
-    const bad = key ? null : O.getAttr(img.__oxideId, 'src');
+    const here = nodeDocument(img.__oxideId) === document;
+    const bad = key || !here ? null : O.getAttr(img.__oxideId, 'src');
     if (prev && prev.key === key && prev.bad === bad) { prev.density = density; return; }
     if (prev && prev.key) { const w = imageWaiting.get(prev.key); if (w) w.delete(img); }
     // (One in such a document asks when it comes into this one.)
-    const inert = key && nodeDocument(img.__oxideId) !== document;
+    const inert = key && !here;
     const st = { key: inert ? null : key, url, density, bad, done: !key, waiters: prev ? prev.waiters : [] };
     imgStates.set(img, st);
     if (!key) {
       for (const w of st.waiters.splice(0)) w(false);
-      if (bad !== null && nodeDocument(img.__oxideId) === document) {
+      if (bad !== null) {
         setTimeout(() => { if (imgStates.get(img) === st) dispatch(img, trusted(new Event('error'))); }, 0);
       }
       return;

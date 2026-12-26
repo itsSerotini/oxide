@@ -1607,6 +1607,8 @@ fn the_first_choice_is_the_right_one() {
     assert!(r.image_came().is_some(), "this one is older");
     r.set_geometry(0, 1, nothing, (800.0, 600.0));
     assert!(r.image_came().is_none());
+    r.image_loaded("https://example.test/lazy.png", Some((3.0, 2.0)), 1);
+    assert!(r.image_came().is_none(), "the layout with it came first");
     // Addresses that lead nowhere.
     r.eval(
         "window.bad = []; for (const [k, v] of Object.entries({ empty: '', broken: 'http://[' })) {
@@ -1617,6 +1619,15 @@ fn the_first_choice_is_the_right_one() {
     std::thread::sleep(std::time::Duration::from_millis(15));
     r.run_timers(std::time::Instant::now());
     assert_eq!(r.eval("bad.join()").unwrap(), "empty,broken");
+    // Not in a document that loads nothing, but once it comes into this one.
+    r.eval(
+        "bad = []; const d = document.implementation.createHTMLDocument(''), late = d.createElement('img');
+         late.onerror = () => bad.push('late'); d.body.appendChild(late); late.src = ''; document.body.appendChild(late);",
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    r.run_timers(std::time::Instant::now());
+    assert_eq!(r.eval("bad.join()").unwrap(), "late");
 }
 
 #[test]

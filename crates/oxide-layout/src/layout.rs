@@ -1400,7 +1400,8 @@ impl<'t> Ctx<'t, '_> {
         let wide = high.filter(|_| has_ratio && (l.is_none() || r.is_none())).and_then(|h| width_by_ratio(b, h, cb.w));
         let between = between.filter(|_| wide.is_some() || ratio(b, cb.w).is_none());
         let w = match (s.width.lp(), l, r) {
-            _ if let Some(w) = wide => clamp_width(s, w, cb.w),
+            // (There is none beside a width that is said.)
+            (None, _, _) if wide.is_some() => clamp_width(s, wide.unwrap_or_default(), cb.w),
             (Some(w), _, _) => clamp_width(s, border_box_width(s, w, cb.w), cb.w),
             (None, Some(l), Some(r)) if s.width.is_auto() => clamp_width(s, (cb.w - l - r - mg.l - mg.r).max(0.0), cb.w),
             _ => {
