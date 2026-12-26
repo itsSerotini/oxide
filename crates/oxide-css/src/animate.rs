@@ -49,7 +49,7 @@ pub enum Val {
 }
 
 /// The most shadows a box has that a page says it has seen.
-const MAX_SHADOWS: usize = 1000;
+const MAX_SHADOWS: usize = crate::paint::MAX_PARTS;
 
 impl Val {
     /// What it takes besides its own size, in bytes.

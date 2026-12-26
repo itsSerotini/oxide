@@ -71,7 +71,6 @@ Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run t
 
 Good to know before you try it:
 
-- **Pictures:** moving ones stand still, and some are blurred or squeezed.
 - **YouTube** plays, but its server may stop a video after about a minute.
 - **Google and other sites** may ask you to prove that you aren't a robot.
 - **Not there yet:** finding text in a page, extensions, a password manager, sync, private windows, printing, WebGL, HTTP/3.

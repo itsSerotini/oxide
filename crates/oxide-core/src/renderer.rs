@@ -246,7 +246,7 @@ enum Load {
 /// How long `load` waits for a layout.
 const LAYOUT_WAIT: Duration = Duration::from_millis(500);
 
-/// How long `load` waits for frames. One that takes longer shouldn't hold the page up.
+/// How long `load` waits for frames and images. One that takes longer shouldn't hold the page up.
 const FRAMES_WAIT: Duration = Duration::from_secs(10);
 
 /// One document: the page's own, or that of a same-origin frame.
@@ -290,10 +290,9 @@ pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>
         let (progress, link) = (progress.clone(), link.clone());
         let _ = std::thread::Builder::new().name("oxide-page-inbox".into()).spawn(move || answer_and_forward(rx, tx, &progress, &*link));
     }
-    let mut rt = Runtime::new((*init.document).clone(), init.url.clone(), (init.media.width, init.media.height));
+    let mut rt = Runtime::with_media((*init.document).clone(), init.url.clone(), init.media);
     rt.set_progress(progress.clone());
     rt.set_identity(init.principal.clone(), init.base.clone(), !init.no_scripts);
-    rt.set_media(init.media);
     rt.set_wants(init.wants.clone());
     rt.shown_as(init.document.clone());
     {
@@ -441,7 +440,7 @@ impl Renderer {
                 self.docs[i].load = Load::Frames(Instant::now() + FRAMES_WAIT);
                 self.finish_loading(no);
             }
-            Load::Frames(until) if !self.awaits_frames(i) || Instant::now() >= until => {
+            Load::Frames(until) if !(self.rt.images_pending() || self.awaits_frames(i)) || Instant::now() >= until => {
                 self.docs[i].load = Load::Done;
                 self.rt.lifecycle("complete");
                 self.service(no);

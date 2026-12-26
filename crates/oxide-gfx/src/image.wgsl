@@ -14,7 +14,7 @@ struct Inst {
     @location(1) uv: vec4<f32>,
     @location(2) clip: vec4<f32>,
     @location(3) tint: vec4<f32>,
-    // opacity, mode (0 image, 1 mask), how much it is shrunk (log2: the mipmap), tiled
+    // opacity, mode (0 image, 1 mask), how much it is shrunk (log2: the mipmap), tiled (1 across, 2 down, 3 both)
     @location(4) params: vec4<f32>,
     // A rounded rect that cuts it off, and its corners.
     @location(5) round: vec4<f32>,
@@ -72,11 +72,10 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
     var uv = in.uv;
     let lod = in.params.z;
-    if (in.params.w < 0.5) {
-        // Not tiled: the other side doesn't show at the edges.
-        let edge = min(0.5 * exp2(ceil(lod)) / vec2<f32>(textureDimensions(tex)), vec2<f32>(0.5));
-        uv = clamp(uv, edge, 1.0 - edge);
-    }
+    // Where it isn't tiled, the other side doesn't show at the edges.
+    let edge = min(0.5 * exp2(ceil(lod)) / vec2<f32>(textureDimensions(tex)), vec2<f32>(0.5));
+    let tiled = vec2<bool>(in.params.w == 1.0 || in.params.w == 3.0, in.params.w >= 2.0);
+    uv = select(clamp(uv, edge, 1.0 - edge), uv, tiled);
     let texel = textureSampleLevel(tex, samp, uv, lod);
     if (in.params.y > 0.5) {
         // Mask: the texture's alpha cuts out the (straight-alpha) tint colour.

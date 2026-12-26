@@ -248,6 +248,7 @@ impl<'a> Ui<'a> {
     pub fn new(scene: &'a mut Scene, text: &'a mut TextSystem, theme: Theme, input: &Input, state: &'a mut UiState, now: Instant) -> Self {
         scene.clear();
         crate::gradient::begin_frame();
+        crate::webview::begin_frame();
         (state.editing, state.arrows, state.focus_rect) = (None, None, None);
         let focus_order = std::mem::take(&mut state.focus_order);
         Ui {

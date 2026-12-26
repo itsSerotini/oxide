@@ -117,10 +117,17 @@ fn angle(c: &CV) -> Option<f32> {
     }
 }
 
+/// Stops of a gradient and shadows of a box, which every element has for itself: what
+/// comes after so many isn't drawn.
+pub(crate) const MAX_PARTS: usize = 1000;
+
 fn split_commas(args: &[CV]) -> Vec<Vec<&CV>> {
     let mut out = vec![Vec::new()];
     for c in significant(args) {
         if matches!(c, CV::Token(Token::Comma)) {
+            if out.len() == MAX_PARTS {
+                break;
+            }
             out.push(Vec::new());
         } else if let Some(last) = out.last_mut() {
             last.push(c);
@@ -223,7 +230,8 @@ pub(crate) fn position(parts: &[&CV], ctx: &LengthContext) -> Option<(LP, LP)> {
             let mut i = 0;
             while i < parts.len() {
                 let k = kw(parts[i])?;
-                let off = parts.get(i + 1).filter(|c| kw(c).is_none()).and_then(|c| values::lp_from(c, ctx));
+                let edge = horizontal(&k) || vertical(&k);
+                let off = parts.get(i + 1).filter(|c| edge && kw(c).is_none()).and_then(|c| values::lp_from(c, ctx));
                 let from_end = matches!(k.as_str(), "right" | "bottom");
                 let pos = match off {
                     Some(o) if from_end => LP { px: -o.px, percent: 100.0 - o.percent },
@@ -556,7 +564,7 @@ mod tests {
             size("20px 50% at right 5px top"),
             (false, RadialSize::Radii(LP::px(20.0), half), (LP { px: -5.0, percent: 100.0 }, LP::ZERO))
         );
-        assert_eq!(size("ellipse in oklch longer hue").0, false);
+        assert!(!size("ellipse in oklch longer hue").0);
         for bad in ["circle 10%", "circle 1px 2px", "ellipse 3px", "-1px", "circle circle", "1px 2px 3px", "closest-side 4px"] {
             assert_eq!(image_source(&parse_values(&format!("radial-gradient({bad}, red, blue)")), &ctx()), Some(None), "{bad}");
         }
@@ -624,5 +632,18 @@ mod tests {
         assert_eq!((scale(&parse_values("50%")), scale(&parse_values("none"))), (Some(Some((0.5, 0.5))), Some(None)));
         assert_eq!(transform_origin(&parse_values("left top"), &ctx()), Some((LP::ZERO, LP::ZERO)));
         assert_eq!(transform_origin(&parse_values("bottom"), &ctx()).unwrap().1.percent, 100.0);
+    }
+
+    #[test]
+    fn lists_have_an_end() {
+        let ctx = ctx();
+        let many = |one: &str| crate::parser::parse_values(&vec![one; 50_000].join(","));
+        assert_eq!(box_shadow(&many("0 0 1px red"), &ctx).unwrap().len(), MAX_PARTS);
+        let position = |s: &str| {
+            let v = crate::parser::parse_values(s);
+            position(&significant(&v).collect::<Vec<_>>(), &ctx)
+        };
+        assert!(position("right 10px top").is_some());
+        assert!(position("bogus 10px top").is_none() && position("center 10px bottom").is_none());
     }
 }

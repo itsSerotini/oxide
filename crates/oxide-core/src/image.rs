@@ -35,6 +35,8 @@ const MAX_BYTES: usize = 2 << 30;
 /// is stopped if it falls too far behind (one larger file goes alone).
 const MOST_JOBS: usize = 64;
 const MOST_JOB_BYTES: usize = 64 << 20;
+/// Bytes of files that may wait here. A process that decodes nothing gets no more.
+const MOST_WAITING: usize = 256 << 20;
 
 /// Bytes of moving pictures' frames that all pages may hold together. Past the first, no
 /// picture keeps the frames it has shown; past the second, none gets new ones.
@@ -121,6 +123,8 @@ struct Jobs {
     /// There won't be a process any more.
     closed: bool,
     waiting: VecDeque<(u64, Arc<Blob>, PictureKind, Done)>,
+    /// The bytes of those.
+    waiting_bytes: usize,
     /// Those the process has, with their bytes.
     given: HashMap<u64, (usize, Done)>,
     bytes: usize,
@@ -140,10 +144,12 @@ impl Desk {
     /// Has `bytes` decoded, which are `id` from then on.
     fn decode(&self, id: u64, bytes: Vec<u8>, kind: PictureKind, done: Done) {
         let mut jobs = self.jobs();
-        if jobs.closed {
+        let full = !jobs.waiting.is_empty() && jobs.waiting_bytes.saturating_add(bytes.len()) > MOST_WAITING;
+        if jobs.closed || full {
             drop(jobs);
             return done(None);
         }
+        jobs.waiting_bytes += bytes.len();
         jobs.waiting.push_back((id, Arc::new(Blob(bytes)), kind, done));
         drop(jobs);
         self.give();
@@ -161,6 +167,7 @@ impl Desk {
                 return;
             }
             let Some((id, bytes, kind, done)) = jobs.waiting.pop_front() else { return };
+            jobs.waiting_bytes -= size;
             jobs.bytes += size;
             jobs.given.insert(id, (size, done));
             drop(guard);
@@ -235,6 +242,8 @@ struct Reel {
     waiting: bool,
     /// The first and last frame of those the process was asked for.
     asked: Option<(u32, u32)>,
+    /// The memory for those that haven't come.
+    room: Vec<Held>,
     /// It has come to its end.
     over: bool,
     seen: f64,
@@ -254,6 +263,7 @@ impl Reel {
             since: now,
             waiting: false,
             asked: None,
+            room: Vec::new(),
             over: false,
             seen: f64::NEG_INFINITY,
         }
@@ -317,11 +327,15 @@ impl Reel {
         let missing = (1..=ahead).filter_map(|n| self.after(n)).map(|(i, _)| i).find(|i| self.frame(*i).is_none());
         let Some(from) = missing else { return (due, None) };
         let most = ahead.min(self.total.map_or(u32::MAX, |t| t.saturating_sub(from))).max(1);
-        let count = (0..most).take_while(|n| self.frame(from.saturating_add(*n)).is_none()).count() as u32;
-        if FRAMES.load(Ordering::Relaxed).saturating_add(size.saturating_mul(count as usize)) > FRAMES_MOST {
+        let count = (0..most).take_while(|n| self.frame(from.saturating_add(*n)).is_none()).count();
+        // (Of what is left, others may want some too: if there isn't enough, one has to do.)
+        let left = FRAMES_MOST.saturating_sub(FRAMES.load(Ordering::Relaxed)) / size;
+        let count = if left < count { left.min(1) } else { count } as u32;
+        if count == 0 {
             // Others have the memory. Perhaps not for long.
             return (due.or(Some(now + 1.0)), None);
         }
+        self.room = (0..count).map(|_| Held::new(size)).collect();
         self.asked = Some((from, from.saturating_add(count - 1)));
         (due, Some((from, count)))
     }
@@ -330,15 +344,17 @@ impl Reel {
     fn put(&mut self, index: u32, ms: u32, pixels: Vec<u8>) -> bool {
         // As asked, and of the picture's size.
         let Some((from, last)) = self.asked else { return false };
+        let held = self.room.pop();
         if index == last {
             self.asked = None;
+            self.room.clear();
         }
+        let Some(held) = held else { return false };
         if index == 0 || index < from || index > last || pixels.len() != self.first.pixels.len() || self.over {
             return false;
         }
         let f = &self.first;
         let img = DecodedImage { version: u64::from(index), pixels: pixels.into(), ..**f };
-        let held = Held::new(img.pixels.len());
         self.frames.insert(index, Frame { img: Arc::new(img), delay: delay(ms), _held: held });
         self.waiting
     }
@@ -346,6 +362,7 @@ impl Reel {
     /// There are `total` frames.
     fn ends(&mut self, total: u32) -> bool {
         self.asked = None;
+        self.room.clear();
         if total <= self.index.max(1) {
             self.over = true;
         } else if self.total.is_none() {
@@ -483,10 +500,14 @@ impl ImageStore {
             return None;
         };
         let (size, img) = ((img.width, img.height), Arc::new(img));
-        if let Some(m) = moving {
-            self.reels().insert(key.clone(), Reel::new(id, img.clone(), m, 0.0));
+        let reel = moving.map(|m| Reel::new(id, img.clone(), m, 0.0));
+        if !self.insert(key.clone(), img) {
+            return None;
         }
-        self.insert(key, img).then_some(size)
+        if let Some(r) = reel {
+            self.reels().insert(key, r);
+        }
+        Some(size)
     }
 
     /// Has an SVG drawn, `px` pixels on its longer side, and keeps it as `key` in place of what
@@ -665,13 +686,12 @@ impl Sources {
         let mut out = HashMap::new();
         for n in doc.descendants(Document::ROOT) {
             let Some(e) = doc.element(n).filter(|e| &*e.name == "img") else { continue };
-            let picture = doc.node(n).parent.filter(|p| doc.element(*p).is_some_and(|e| &*e.name == "picture"));
+            let sources = oxide_css::srcset::sources(doc, n);
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            let around = picture.into_iter().flat_map(|p| doc.children(p)).take_while(|c| *c != n).filter_map(|c| doc.element(c));
-            for e in around.filter(|e| &*e.name == "source").chain([e]) {
+            for e in sources.iter().copied().chain([e]) {
                 ["src", "srcset", "sizes", "media", "type", "crossorigin"].map(|a| e.attr(a)).hash(&mut h);
             }
-            let (asked, choice) = (h.finish(), picture.is_some() || e.attr("srcset").is_some());
+            let (asked, choice) = (h.finish(), !sources.is_empty() || e.attr("srcset").is_some());
             let old = was.and_then(|(s, m)| Some((s.0.get(&n)?, m)));
             if let Some((s, m)) = old
                 && s.asked == asked
@@ -996,12 +1016,15 @@ pub(crate) mod tests {
         assert_eq!(due, Some(1.02));
         let Some(PictureJob::Frames { from, count, .. }) = jobs.lock().unwrap().pop() else { panic!("asked for nothing") };
         assert!(from == 1 && (2..=8).contains(&count));
-        for (index, bytes) in [(0, 4), (from + count, 4), (u32::MAX, 4), (1, 3), (2, 1 << 20)] {
+        // (Room for them is taken at once. What is no answer uses it up at most.)
+        assert_eq!(FRAMES.load(Ordering::Relaxed), before + 4 * count as usize);
+        for (index, bytes) in [(0, 4), (from + count, 4), (u32::MAX, 4), (2, 1 << 20)] {
             store.frame(id, index, 0, vec![1; bytes]);
         }
-        assert_eq!(FRAMES.load(Ordering::Relaxed), before);
+        assert!(FRAMES.load(Ordering::Relaxed) <= before + 4 * count as usize);
+        assert!(store.reels()["a"].frames.is_empty());
         store.frame(id, 1, u32::MAX, vec![1; 4]);
-        assert_eq!(FRAMES.load(Ordering::Relaxed), before + 4);
+        assert_eq!(store.reels()["a"].frames.len(), 1);
         // Ends that can't be, one after the other.
         for total in [0, 1, u32::MAX, 0, 3] {
             store.frame_end(id, total);
@@ -1009,6 +1032,40 @@ pub(crate) mod tests {
                 let _ = store.show("a", now, false);
             }
         }
+    }
+
+    /// Many at once, each of which has room: together they hold no more than they may, and
+    /// a picture the page has no room for isn't kept at all.
+    #[test]
+    fn frames_on_their_way_count() {
+        let _alone = COUNTED.lock();
+        let before = FRAMES.load(Ordering::Relaxed);
+        let first = Arc::new(checked(says(2048, 2048, (1.0, 1.0), 2048 * 2048 * 4), true).unwrap().0);
+        let mut reels: Vec<Reel> = (0..40).map(|i| Reel::new(i, first.clone(), Movement { plays: None, delay: 20 }, 0.0)).collect();
+        for _ in 0..3 {
+            for r in &mut reels {
+                r.go(1.0);
+            }
+        }
+        assert!(FRAMES.load(Ordering::Relaxed) - before <= FRAMES_MOST);
+        assert!(reels.iter().filter(|r| r.asked.is_some()).count() >= 8);
+        drop(reels);
+        assert_eq!(FRAMES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn a_process_that_decodes_nothing_gets_no_more_files() {
+        let (store, _jobs) = hostile();
+        let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..24 {
+            let refused = refused.clone();
+            let done = Box::new(move |_: Option<Picture>| {
+                refused.fetch_add(1, Ordering::Relaxed);
+            });
+            store.desk.decode(new_image_id(), vec![0; 16 << 20], PictureKind::Raster, done);
+        }
+        // 64 MB are with it, 256 wait.
+        assert_eq!(refused.load(Ordering::Relaxed), 4);
     }
 
     #[test]

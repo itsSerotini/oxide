@@ -1689,15 +1689,17 @@
     const prev = imgStates.get(img);
     if (prev && prev.key === key) { prev.density = density; return; }
     if (prev && prev.key) { const w = imageWaiting.get(prev.key); if (w) w.delete(img); }
-    const st = { key, url, density, done: !key, waiters: prev ? prev.waiters : [] };
+    // (One in such a document asks when it comes into this one.)
+    const inert = key && nodeDocument(img.__oxideId) !== document;
+    const st = { key: inert ? null : key, url, density, done: !key, waiters: prev ? prev.waiters : [] };
     imgStates.set(img, st);
     if (!key) { for (const w of st.waiters.splice(0)) w(false); return; }
-    if (nodeDocument(img.__oxideId) !== document) return;
+    if (inert) return;
     if (imageResults.has(key)) { setTimeout(() => settleImage(img, key), 0); return; }
     let w = imageWaiting.get(key);
     if (!w) imageWaiting.set(key, (w = new Set()));
     w.add(img);
-    if (!imageRequested.has(key)) { imageRequested.add(key); O.loadImage(key); }
+    if (!imageRequested.has(key)) { imageRequested.add(key); O.loadImage(key, String(O.getAttr(img.__oxideId, 'loading')).toLowerCase() === 'lazy'); }
   }
   const updateImagesIn = (root) => {
     if (root === null || root === undefined || nodeDocument(root) !== document) return;
@@ -1732,7 +1734,9 @@
     O.insertBefore = function (parent, child, ref) {
       const name = O.nodeName(child);
       const was = name === 'SOURCE' || name === 'IMG' ? O.parent(child) : null;
+      const inert = otherDocuments.size > 0 && nodeDocument(child) !== document;
       const r = insertBefore.call(O, parent, child, ref);
+      if (inert) updateImagesIn(child);
       pictureChanged(parent);
       if (was !== null && was !== parent && O.nodeName(was) === 'PICTURE') {
         pictureChanged(was);

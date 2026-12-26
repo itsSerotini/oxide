@@ -5,7 +5,7 @@
 //! runtime per thread, matching one script thread per tab.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -283,19 +283,19 @@ pub(crate) struct State {
     pub attribute_changes: u64,
     /// Every id and `name` seen on an element, and how many nodes were looked at (see
     /// [`named_element`]).
-    pub names_seen: (usize, std::collections::HashSet<String>),
+    pub names_seen: (usize, HashSet<String>),
     /// The URL the document was loaded from (`url` changes with `pushState`).
     pub loaded_from: Url,
     pub styles: crate::css::Styles,
     pub requests: Vec<HostRequest>,
     pub console: Vec<(LogLevel, String)>,
     timers: BinaryHeap<Timer>,
-    cancelled: std::collections::HashSet<u32>,
+    cancelled: HashSet<u32>,
     next_timer: u32,
     next_fetch: u32,
     start: Instant,
     /// Script elements already executed or requested (so re-insertion doesn't rerun).
-    started_scripts: std::collections::HashSet<NodeId>,
+    started_scripts: HashSet<NodeId>,
     /// Inserted scripts the runtime starts at its next checkpoint (inline classic
     /// scripts and every module script).
     pub inserted_scripts: Vec<InsertedScript>,
@@ -310,6 +310,8 @@ pub(crate) struct State {
     /// `<canvas>` bitmaps.
     pub canvases: crate::canvas::Canvases,
     /// What they have to draw with.
+    /// Images asked for that `load` waits for.
+    pub images_out: HashSet<String>,
     pub picture_source: Option<std::sync::Arc<dyn crate::PictureSource>>,
     drawn_pictures: crate::canvas::Pictures,
     bitmaps: crate::canvas::Owner,
@@ -318,7 +320,7 @@ pub(crate) struct State {
     /// Typed values, focus and caret.
     pub form: FormState,
     /// Fields whose value the user edited last (length limits only bind those).
-    pub typed: std::collections::HashSet<NodeId>,
+    pub typed: HashSet<NodeId>,
     /// The focused field's value when it gained focus (for `change` on blur).
     pub focus_value: Option<String>,
     /// Counts changes of the values, and the generation and count `:invalid` is right for.
@@ -427,6 +429,7 @@ pub(crate) fn install_frame(doc: Document, url: Url, viewport: (f32, f32), initi
         s.cookies = p.cookies.clone();
         s.media_caps = p.media_caps;
         s.script_host = p.script_host.clone();
+        s.picture_source = p.picture_source.clone();
         s.local_storage = p.local_storage.clone();
         s.loaded_from = p.base();
         s.principal = p.principal.clone();
@@ -528,6 +531,7 @@ impl State {
             local_storage_persists: false,
             next_socket: 1,
             canvases: Default::default(),
+            images_out: HashSet::new(),
             picture_source: None,
             drawn_pictures: Default::default(),
             bitmaps: Default::default(),
@@ -1600,12 +1604,18 @@ fn img_source(c: &mut Call) -> Result<Value> {
     Ok(chosen.map_or(Value::Null, |c| Value::list([s(&c.key), s(c.url.as_str()), Value::from(c.density as f64)])))
 }
 
-/// `loadImage(key)`: an `<img>` shows this ([`oxide_css::srcset::Chosen::key`]); the host fetches it and
+/// `loadImage(key, lazy)`: an `<img>` shows this ([`oxide_css::srcset::Chosen::key`]); the host fetches it and
 /// answers with [`crate::Runtime::image_loaded`].
 fn load_image(c: &mut Call) -> Result<Value> {
     let url = c.str(0)?;
     if url.len() <= MAX_IMAGE_URL {
-        with(|st| st.requests.push(HostRequest::LoadImage { url }));
+        let lazy = c.truthy(1);
+        with(|st| {
+            if !lazy {
+                st.images_out.insert(url.clone());
+            }
+            st.requests.push(HostRequest::LoadImage { url });
+        });
     }
     Ok(Value::Undefined)
 }
@@ -1985,10 +1995,15 @@ fn cv_measure(c: &mut Call) -> Result<Value> {
     Ok(Value::list([w, asc, desc].map(Value::from)))
 }
 
+/// A coordinate that sums don't overflow with.
+fn place(v: f64) -> i64 {
+    v.clamp(-1e9, 1e9) as i64
+}
+
 /// `cvGet(id, x, y, w, h)` → Uint8Array of un-premultiplied RGBA; `null` if the page may not
 /// read it.
 fn cv_get(c: &mut Call) -> Result<Value> {
-    let (x, y) = (num(c, 1)? as i64, num(c, 2)? as i64);
+    let (x, y) = (place(num(c, 1)?), place(num(c, 2)?));
     let (w, h) = (num(c, 3)?.clamp(0.0, 16384.0) as u32, num(c, 4)?.clamp(0.0, 16384.0) as u32);
     if (w as u64) * (h as u64) > crate::canvas::MAX_PIXELS {
         return Err(Error::Range("getImageData: area too large".into()));
@@ -2003,7 +2018,7 @@ fn cv_get(c: &mut Call) -> Result<Value> {
 fn cv_put(c: &mut Call) -> Result<Value> {
     let Some(data) = c.bytes(1)? else { return Ok(Value::Undefined) };
     let (w, h) = (num(c, 2)?.max(0.0) as u32, num(c, 3)?.max(0.0) as u32);
-    let (x, y) = (num(c, 4)? as i64, num(c, 5)? as i64);
+    let (x, y) = (place(num(c, 4)?), place(num(c, 5)?));
     on_canvas(c, |cv| cv.write(&data, w, h, x, y));
     Ok(Value::Undefined)
 }
@@ -2087,7 +2102,11 @@ fn cv_keep(c: &mut Call) -> Result<Value> {
     let Some(src) = crate::canvas::bitmap(num(c, 0)? as u32) else { return Ok(Value::Null) };
     let own = (num(c, 1)? as f32, num(c, 2)? as f32);
     let Some(from) = four(c, 3)? else { return Ok(Value::Null) };
-    let size = (num(c, 4)?.clamp(0.0, 1e6) as u32, num(c, 5)?.clamp(0.0, 1e6) as u32);
+    let (w, h) = (num(c, 4)?, num(c, 5)?);
+    if !(w <= 1e6 && h <= 1e6) {
+        return Ok(Value::Null);
+    }
+    let size = (w.max(0.0) as u32, h.max(0.0) as u32);
     let made = crate::canvas::resized(&src, own, from, size, c.truthy(6));
     Ok(made.map_or(Value::Null, |b| hold(c, b, crate::canvas::Use::Kept)))
 }
@@ -2100,8 +2119,9 @@ fn cv_pattern(c: &mut Call) -> Result<Value> {
 
 /// `cvDrop(bitmap, held)`: `held` if it came from `cvKeep` or `cvPattern`.
 fn cv_drop(c: &mut Call) -> Result<Value> {
-    let bytes = crate::canvas::forget(num(c, 0)? as u32);
-    if c.truthy(1) {
+    let held = c.truthy(1);
+    let bytes = crate::canvas::forget(num(c, 0)? as u32, held);
+    if held {
         c.held_outside(-(bytes as i64));
     }
     Ok(Value::Undefined)
@@ -2264,7 +2284,7 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("wsSend", ws_send, 2),
         ("wsClose", ws_close, 3),
         ("imgSource", img_source, 1),
-        ("loadImage", load_image, 1),
+        ("loadImage", load_image, 2),
         ("cvReset", cv_reset, 3),
         ("cvFill", cv_fill, 5),
         ("cvStroke", cv_stroke, 10),

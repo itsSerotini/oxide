@@ -152,27 +152,32 @@ fn lay_out(
     let content_h = (frag.rect.bottom() + m_root.b).max(bfc.bottom());
 
     // Canvas background: the root's, else the body's (CSS Backgrounds §2.11.2).
-    let canvas = Some(root.style.background()).filter(|c| c.a > 0).or_else(|| body.map(|b| b.style.background()).filter(|c| c.a > 0));
-    if canvas.is_some() && frag.background.as_ref().map(|b| b.color) == canvas {
+    let has_own = root.style.background().a > 0 || !frag.layers.is_empty();
+    let from = if has_own { Some(&root) } else { body };
+    let canvas = from.map(|b| b.style.background()).filter(|c| c.a > 0);
+    // Its images are placed in the root's box, whosever they are.
+    let mut lent = Vec::new();
+    if has_own {
         frag.background = None;
+        lent = std::mem::take(&mut frag.layers);
+    } else if let Some(b) = body.filter(|b| b.node.is_some() && b.style.mask_image.is_none())
+        && let Some(i) = frag.children().iter().position(|c| c.node == b.node)
+    {
+        let body = &mut frag.inside().children[i];
+        body.background = None;
+        lent = std::mem::take(&mut body.layers);
+        let (bd, pd) = (border(&root.style), padding(&root.style, viewport_w));
+        let boxes = |b| origin_box(b, [bd.t, bd.r, bd.b, bd.l], [pd.t, pd.r, pd.b, pd.l]);
+        let shown = b.style.background_image.iter().enumerate().filter(|(_, image)| image.is_some());
+        for (layer, (i, _)) in lent.iter_mut().zip(shown) {
+            Arc::make_mut(layer).origin = boxes(*b.style.background_origin.get(i));
+        }
     }
     stats.layout_time = t.elapsed();
     let t = Instant::now();
     // What was cut short isn't worth keeping.
     let whole = !ctx.late && ctx.may_redo();
     let memos = ctx.memos;
-    // So are its images: the root's, else the body's. They are placed in the root's box.
-    let lent = if !frag.layers.is_empty() || root.style.background().a > 0 {
-        std::mem::take(&mut frag.layers)
-    } else if let Some(n) = body.and_then(|b| b.node)
-        && let Some(i) = frag.children().iter().position(|c| c.node == Some(n) && !c.layers.is_empty())
-    {
-        let body = &mut frag.inside().children[i];
-        body.background = None;
-        std::mem::take(&mut body.layers)
-    } else {
-        Vec::new()
-    };
     let area = frag.rect;
     let mut list = display::flatten(&frag, viewport_w, content_h, canvas);
     list.dark = root.style.dark;
@@ -615,12 +620,8 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     }
     f.transform = s.whole_transform().filter(|t| *t != oxide_css::paint::Transform::IDENTITY).map(|t| (t, s.transform_origin));
     use oxide_css::paint::ImageSource;
-    use oxide_css::style::{BgAttachment, BgBox};
-    let boxes = |b: BgBox| match b {
-        BgBox::Border => [0.0; 4],
-        BgBox::Padding => bw,
-        BgBox::Content => std::array::from_fn(|i| bw[i] + pd[i]),
-    };
+    use oxide_css::style::BgAttachment;
+    let boxes = |b| origin_box(b, bw, pd);
     if let Some(bg) = &mut f.background {
         bg.inset = boxes(*s.background_clip.get(s.background_image.iter().count() - 1));
     }
@@ -656,6 +657,16 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
         }))
     };
     f.layers = s.background_image.iter().enumerate().filter_map(layer).collect();
+}
+
+/// How far inside a border box one of its boxes is.
+fn origin_box(b: oxide_css::style::BgBox, border: [f32; 4], padding: [f32; 4]) -> [f32; 4] {
+    use oxide_css::style::BgBox;
+    match b {
+        BgBox::Border => [0.0; 4],
+        BgBox::Padding => border,
+        BgBox::Content => std::array::from_fn(|i| border[i] + padding[i]),
+    }
 }
 
 // ----------------------------------------------------------------------------------
@@ -991,10 +1002,13 @@ impl<'t> Ctx<'t, '_> {
                 h
             }
             BoxKind::Flex => {
+                // What `aspect-ratio` says is no more than what is in it needs.
+                let grows = by_ratio.filter(|_| s.min_height.is_auto() && !scrolls(s.overflow_y));
+                let spec_h = if grows.is_some() { None } else { spec_h };
                 let h = self.flex_or_grid(b, content_w, spec_h, off, &mut frag);
                 // `min-height` leaves space to share out as well (`min-height: 100vh` with
                 // a growing middle).
-                match definite(s.min_height, cb_h).map(content_of) {
+                match definite(s.min_height, cb_h).map(content_of).or(grows) {
                     Some(min) if spec_h.is_none() && min > h + 0.5 && self.may_redo() => {
                         frag.inside().children.clear();
                         frag.statics.clear();
@@ -1067,10 +1081,6 @@ impl<'t> Ctx<'t, '_> {
         if new_bfc {
             // Formatting-context roots contain their floats.
             content_h = content_h.max(own_bfc.bottom() - (bd.t + pd.t));
-        }
-        if by_ratio.is_some() && matches!(b.kind, BoxKind::Flex) {
-            let ends = frag.children().iter().filter(|c| !c.absolute).map(|c| c.rect.bottom() - off.1);
-            content_h = ends.fold(0.0, f32::max);
         }
         let mut h = match by_ratio {
             Some(h) if s.min_height.is_auto() && !scrolls(s.overflow_y) => h.max(content_h),
@@ -3831,6 +3841,14 @@ mod tests {
         assert_eq!(flex("flex-direction:column", "aspect-ratio:2"), Some((400.0, 200.0)));
         assert_eq!(flex("flex-direction:column;align-items:center", "aspect-ratio:2;height:30px"), Some((60.0, 30.0)));
         let grid = |of: &str, s: &str| boxes(&format!("<div style='display:grid;{of}'>{}<p></p><p></p></div>", b(s)));
+        assert_eq!(grid("grid-template-columns:100px", "aspect-ratio:4;height:50px"), Some((200.0, 50.0)), "wider than its column");
+        assert_eq!(grid("grid-template-columns:300px", "aspect-ratio:2;height:50px;justify-self:stretch"), Some((300.0, 50.0)));
+        // A container grows with what is in it, stretched or not.
+        for of in ["display:flex", "display:flex;align-items:flex-end", "display:grid"] {
+            let html = format!("<div class=b style='{of};width:200px;aspect-ratio:2'><div><div style='height:180px'></div></div></div>");
+            assert_eq!(boxes(&html), Some((200.0, 180.0)), "{of}");
+            assert_eq!(boxes(&html.replace("180px", "20px")), Some((200.0, 100.0)), "{of}");
+        }
         assert_eq!(grid("grid-template-columns:repeat(4,1fr)", "aspect-ratio:1"), Some((100.0, 100.0)));
         assert_eq!(grid("grid-template-columns:repeat(4,1fr)", "aspect-ratio:1;height:20px"), Some((20.0, 20.0)));
     }
@@ -3916,6 +3934,14 @@ mod tests {
         // The root's come first; then the body keeps its own.
         let css = "html { background: url(r) } body { margin: 10px; height: 30px; background: url(a) }";
         assert_eq!(painted(&lay("<body></body>", css, 400.0)), ["r 0,0 400x600 in 0,0 400x40", "a 10,10 380x30 in 10,10 380x30"]);
+        // The body's colour stays with it then, and is painted once if not.
+        let d = lay("<body></body>", "html { background: url(r) } body { height: 30px; background: red }", 400.0);
+        assert_eq!((d.background, rects(&d).len()), (None, 1));
+        let d = lay("<body></body>", "body { margin: 10px; height: 30px; background: rgb(0 0 255 / .5) }", 400.0);
+        assert_eq!((d.background.is_some(), rects(&d).len()), (true, 0));
+        // Places in the box are the root's.
+        let css = "html { padding: 5px } body { border: 20px solid; padding: 30px; background: url(a) content-box }";
+        assert!(painted(&lay("<body></body>", css, 400.0))[0].contains("in 5,5 "), "{:?}", painted(&lay("<body></body>", css, 400.0)));
     }
 
     #[test]
@@ -3955,6 +3981,13 @@ mod tests {
         // The old way to centre something.
         let d = lay("<div style='display:table-cell;height:100px;vertical-align:middle'>mid</div>", &css, 300.0);
         assert_eq!(texts(&d)[0].2, 40.0);
+        // A float ends a table; what is out of flow doesn't, and stays behind it.
+        let d = lay("<b>a</b><i style='float:left'>f</i><b>b</b>", &css, 300.0);
+        let t = texts(&d);
+        assert!(t[0].0 == "a" && t[1].2 > t[0].2 && t[2].2 > t[0].2, "{t:?}");
+        let d = lay("<b>a</b><i style='position:absolute'>p</i><b>b</b>", &css, 300.0);
+        let y = |s: &str| texts(&d).into_iter().find(|t| t.0 == s).unwrap().2;
+        assert!(y("a") == y("b") && y("p") > y("a"));
         // A real table's parts stay in it.
         let d = lay("<table><tr><td>a<td>b</table>", &css, 300.0);
         assert_eq!(texts(&d)[0].2, texts(&d)[1].2);

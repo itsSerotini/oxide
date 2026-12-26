@@ -90,7 +90,13 @@ impl Bitmap {
 
     /// The bytes it holds, with room for the smaller ones.
     pub fn bytes(&self) -> usize {
-        self.pixels.data().len() / 3 * 4
+        let (mut w, mut h) = (self.pixels.width() as usize, self.pixels.height() as usize);
+        let mut pixels = w * h;
+        while w > 1 || h > 1 {
+            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+            pixels += w * h;
+        }
+        pixels * 4
     }
 
     /// These pixels halved `times` times (as often as there is something to halve).
@@ -117,7 +123,7 @@ fn halve(of: &Pixmap) -> Option<Pixmap> {
     let mut out = Pixmap::new(to_w, to_h)?;
     let from = of.data();
     let at = |x: u32, y: u32| (y.min(h - 1) as usize * w as usize + x.min(w - 1) as usize) * 4;
-    for (i, px) in out.data_mut().chunks_exact_mut(4).enumerate() {
+    for (i, px) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = (i as u32 % to_w * 2, i as u32 / to_w * 2);
         let four = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
         for (k, v) in px.iter_mut().enumerate() {
@@ -149,6 +155,8 @@ struct Bitmaps {
     all: BTreeMap<u32, (Rc<Bitmap>, Use, u64)>,
     last: u32,
     bytes: usize,
+    /// The one that is there for a single call: there is only ever one.
+    once: Option<u32>,
 }
 
 thread_local! {
@@ -181,8 +189,18 @@ impl Owner {
     /// Its number, or `None` if there are too many; and the bytes that were let go for it.
     pub fn hold(&self, bitmap: Rc<Bitmap>, what: Use) -> Option<(u32, usize)> {
         BITMAPS.with_borrow_mut(|b| {
+            if what == Use::Once {
+                // (Pages can ask for them without a use for them.)
+                if let Some(last) = b.once.take() {
+                    b.forget(last);
+                }
+                b.last = b.last.checked_add(1)?;
+                b.once = Some(b.last);
+                b.all.insert(b.last, (bitmap, what, self.0));
+                return Some((b.last, 0));
+            }
             let (bytes, before) = (bitmap.bytes(), b.bytes);
-            while what != Use::Once && b.bytes + bytes > MAX_BITMAPS {
+            while b.bytes + bytes > MAX_BITMAPS {
                 let oldest = b.all.iter().find(|(_, v)| v.1 == Use::Pattern).map(|(id, _)| *id)?;
                 b.forget(oldest);
             }
@@ -197,8 +215,10 @@ impl Owner {
 
 impl Bitmaps {
     fn forget(&mut self, id: u32) -> Option<Rc<Bitmap>> {
-        let (bitmap, ..) = self.all.remove(&id)?;
-        self.bytes -= bitmap.bytes();
+        let (bitmap, what, _) = self.all.remove(&id)?;
+        if what != Use::Once {
+            self.bytes -= bitmap.bytes();
+        }
         Some(bitmap)
     }
 }
@@ -207,9 +227,17 @@ pub(crate) fn bitmap(id: u32) -> Option<Rc<Bitmap>> {
     BITMAPS.with_borrow(|b| b.all.get(&id).map(|v| v.0.clone()))
 }
 
-/// Lets go of one, and says how many bytes it had.
-pub(crate) fn forget(id: u32) -> usize {
-    BITMAPS.with_borrow_mut(|b| b.forget(id)).map_or(0, |b| b.bytes())
+/// Lets go of one, if it was `held` or for one call as said, and says how many bytes it had.
+pub(crate) fn forget(id: u32, held: bool) -> usize {
+    BITMAPS.with_borrow_mut(|b| {
+        let is = b.all.get(&id).is_some_and(|v| (v.1 != Use::Once) == held);
+        is.then(|| b.forget(id)).flatten().map_or(0, |b| b.bytes())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn held() -> usize {
+    BITMAPS.with_borrow(|b| b.all.len())
 }
 
 /// Pictures scripts have drawn, so that the browser is asked for them once: the most lately

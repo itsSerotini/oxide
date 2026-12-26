@@ -163,15 +163,18 @@ pub fn begin_frame() {
 
 /// A cached raster of `g` for a `w` × `h` box: (texture id, pixels, texture size).
 pub fn texture(g: &Gradient, current: Rgba, w: f32, h: f32) -> (u64, Arc<[u8]>, (u32, u32)) {
-    let most = if SPENT.get() > FRAME_PIXELS { ROUGH_SIDE } else { MAX_SIDE };
-    let side = |v: f32| (v.ceil().max(1.0) as u32).min(most);
-    let size = (side(w), side(h));
+    let sized = |most: u32| [w, h].map(|v| (v.ceil().max(1.0) as u32).min(most));
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     format!("{g:?} {current:?}").hash(&mut hasher);
     (w.to_bits(), h.to_bits()).hash(&mut hasher);
     // High bit set: never collides with decoded image ids.
-    let id = hasher.finish() | (1 << 63);
+    let fine = hasher.finish() | (1 << 63);
+    ROUGH_SIDE.hash(&mut hasher);
+    let rough = hasher.finish() | (1 << 63);
     CACHE.with_borrow_mut(|(map, clock)| {
+        // (A rough one only for as long as there is no time for more.)
+        let (id, most) = if map.contains_key(&fine) || SPENT.get() <= FRAME_PIXELS { (fine, MAX_SIDE) } else { (rough, ROUGH_SIDE) };
+        let size: (u32, u32) = sized(most).into();
         *clock += 1;
         let now = *clock;
         if let Some(c) = map.get_mut(&id) {

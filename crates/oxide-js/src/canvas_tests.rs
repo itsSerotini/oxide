@@ -281,6 +281,25 @@ fn image_bitmaps() {
 
 /// Workers have no canvases, and nothing that makes a picture into pixels.
 #[test]
+fn odd_numbers_and_forged_ones() {
+    let (mut r, _) = page("<img id=i src=/red.png>", Shelf::default());
+    check(
+        &mut r,
+        "[1e30, -1e30, NaN, Infinity].map((v) => name(() => { x.getImageData(v, v, 2, 2); x.putImageData(x.createImageData(2, 2), v, v) })).join()",
+        "ok,ok,ok,ok",
+    );
+    r.eval("var out = []; const no = (o) => createImageBitmap(i, o).then((b) => out.push(b.width), (e) => out.push(e.name)); no({ resizeWidth: Infinity, resizeHeight: 1 }); no({ resizeWidth: 1e9, resizeHeight: 1 }); createImageBitmap(i).then((b) => { window.kept = b })").unwrap();
+    r.run_timers(std::time::Instant::now());
+    check(&mut r, "out.join()", "InvalidStateError,InvalidStateError");
+    // Pixels a page asks for itself are gone with the next, and it can't let go of others'.
+    let before = crate::canvas::held();
+    r.eval("for (let k = 0; k < 50; k++) c.__oxideBitmap()").unwrap();
+    assert!(crate::canvas::held() <= before + 1);
+    r.eval("for (let n = 0; n < 200; n++) x.drawImage({ __oxideBitmap: () => ({ n, pw: 1, ph: 1, w: 1, h: 1, once: true }) }, 0, 0); x.clearRect(0, 0, 8, 8); x.drawImage(kept, 0, 0)").unwrap();
+    check(&mut r, "at(0, 0)", "255,0,0,255");
+}
+
+#[test]
 fn workers_have_no_way_to_pictures() {
     for (file, js) in [("worker.js", include_str!("worker.js")), ("shared.js", include_str!("shared.js"))] {
         for name in ["ImageBitmap", "OffscreenCanvas", "cvTake", "cvPicture", "ImageData"] {

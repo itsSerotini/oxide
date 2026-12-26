@@ -358,7 +358,12 @@ impl MediaHub {
                 s.shown = Some((f.pts, Arc::new(img)));
             }
         }
-        s.shown.as_ref().map(|(_, img)| img.clone())
+        let (_, img) = s.shown.as_mut()?;
+        if img.clean && !clean {
+            // (It was the page's own until now.)
+            *img = Arc::new(DecodedImage { clean, pixels: img.pixels.clone(), ..**img });
+        }
+        Some(img.clone())
     }
 
     /// The intrinsic size of the picture `node` shows, if any.
@@ -492,6 +497,24 @@ mod tests {
         assert!(!r[0].3);
         hub.command(1, SinkCmd::Close, media);
         assert!(hub.is_empty());
+    }
+
+    /// Also the frame that shows already.
+    #[test]
+    fn a_video_from_elsewhere_isnt_the_pages_to_read() {
+        let hub = MediaHub::default();
+        let media = |n: NodeId| n == NodeId(7);
+        hub.command(1, SinkCmd::Open { node: 7 }, media);
+        hub.command(1, SinkCmd::Start { epoch: 1, time: 0, has_audio: false }, media);
+        hub.video(1, 1, frame(0));
+        assert!(hub.frame_for(NodeId(7)).unwrap().clean);
+        hub.taint(2);
+        assert!(hub.frame_for(NodeId(7)).unwrap().clean);
+        hub.taint(1);
+        assert!(!hub.frame_for(NodeId(7)).unwrap().clean);
+        hub.command(1, SinkCmd::Start { epoch: 2, time: 0, has_audio: false }, media);
+        hub.video(1, 2, frame(0));
+        assert!(!hub.frame_for(NodeId(7)).unwrap().clean);
     }
 
     #[test]

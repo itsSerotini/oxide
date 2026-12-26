@@ -197,6 +197,7 @@ pub(crate) fn items(scene: &Scene, text: &mut TextSystem, scale: f32, seed: u64,
                 let mut rest = Mix(seed ^ 1);
                 rest.add(d.id);
                 rest.add(d.version);
+                rest.add(u64::from(d.width) << 32 | u64::from(d.height));
                 rest.floats(&d.uv);
                 rest.floats(&d.radii);
                 rest.floats(&[d.opacity]);

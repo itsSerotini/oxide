@@ -11,13 +11,19 @@ dom/traversal
 html/syntax/parsing
 html/syntax/parsing-html-fragments
 html/syntax/serializing-html-fragments
+css/css-backgrounds
 css/css-cascade
+css/css-color
 css/css-flexbox
+css/css-images
 css/css-position
+css/css-sizing/aspect-ratio
 css/css-variables
 css/cssom
 css/cssom-view
 css/selectors
+html/semantics/embedded-content/the-canvas-element
+html/semantics/embedded-content/the-img-element
 html/semantics/forms/constraints
 html/semantics/forms/the-input-element
 html/semantics/popovers
@@ -27,4 +33,6 @@ xhr/formdata
 + fonts
 + html/resources
 + css/support
++ images
++ media
 - html/syntax/parsing/html5lib_url.html

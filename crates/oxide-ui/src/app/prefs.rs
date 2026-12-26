@@ -588,7 +588,8 @@ impl WindowState {
                 "window" => self.shell.theme().mode == ThemeMode::Dark,
                 _ => false,
             },
-            device_pixel_ratio: self.shell.zoom_of(tab),
+            // What the user has set for the screen counts as well as the zoom.
+            device_pixel_ratio: self.shell.zoom_of(tab) * self.gfx.scale(),
             reduced_motion: self.shell.reduced_motion,
             font_size: s.number("page.font-size"),
             min_font_size: s.number("page.min-size"),

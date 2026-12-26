@@ -696,7 +696,8 @@ impl WindowState {
             c.before_frame(&mut self.gfx);
         }
         let stats = self.gfx.render(&self.scene, theme.p().bg_sidebar);
-        if std::mem::take(&mut self.closed) {
+        // (What was drawn before still counts as seen.)
+        if stats.presented && std::mem::take(&mut self.closed) {
             self.gfx.trim_images();
         }
         if let Some(c) = &self.capture {
@@ -1257,7 +1258,7 @@ impl WindowState {
                     self.loader.set_viewport(tab, media);
                 }
                 if !oxide_core::frames::is_frame(tab) {
-                    let zoom = media.device_pixel_ratio;
+                    let zoom = self.shell.zoom_of(tab);
                     self.last_viewport = Some((width * zoom, height * zoom));
                 }
                 return;

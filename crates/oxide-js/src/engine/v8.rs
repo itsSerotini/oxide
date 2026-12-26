@@ -55,6 +55,8 @@ struct Shared {
     realms: RefCell<HashMap<u32, Global<v8::Context>>>,
     frames: RefCell<HashMap<realms::Key, realms::Frame>>,
     prepared: RefCell<Rc<realms::Prepared>>,
+    /// Bytes outside the heap it was told of ([`Call::held_outside`]).
+    outside: std::cell::Cell<i64>,
 }
 
 fn shared(scope: &PinScope) -> Rc<Shared> {
@@ -117,6 +119,7 @@ impl Engine {
             realms: RefCell::default(),
             frames: RefCell::default(),
             prepared: RefCell::default(),
+            outside: std::cell::Cell::default(),
         });
         isolate.set_slot(shared.clone());
         let context = {
@@ -571,7 +574,12 @@ pub(crate) struct Call<'a, 's, 'i> {
 impl<'s> Call<'_, 's, '_> {
     /// So many more bytes outside the heap (or fewer) hang on objects in it, so that garbage
     /// with much behind it is collected in time.
+    /// (Never below nothing: V8 ends the process then, and what is let go may have been
+    /// another engine's on this thread.)
     pub fn held_outside(&mut self, more: i64) {
+        let outside = &shared(self.scope).outside;
+        let more = more.max(-outside.get());
+        outside.set(outside.get() + more);
         self.scope.adjust_amount_of_external_allocated_memory(more);
     }
 

@@ -71,8 +71,10 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
         out.color2 = inst.color2 * s;
     }
     if (kind > 3.5) {
-        // The hole in an inner shadow, and its corners.
-        out.border_color = inst.border_color * s;
+        // The hole in an inner shadow, and its corners. A sharp one is on whole pixels.
+        let h = inst.border_color * s;
+        let at = on_pixel(h.xy);
+        out.border_color = select(h, vec4<f32>(at, on_pixel(h.xy + h.zw) - at), inst.params.w * s < 0.5);
         out.color2 = inst.color2 * s;
     }
     out.clip = inst.clip * s - vec4<f32>(NUDGE);
@@ -143,10 +145,11 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color.rgb * a, a);
     } else if (kind > 3.5) {
         // An inner shadow: the box, but for a hole.
-        let blur = max(in.params.w, 1.0);
+        let blur = max(in.params.w, 0.5);
         let h = in.border_color.zw * 0.5;
         let hc = in.border_color.xy + h;
-        let d = sd_rrect(in.pos.xy, hc, h, corner_radius(in.pos.xy, hc, in.color2, h));
+        // (Without a hole it is all shadow.)
+        let d = select(sd_rrect(in.pos.xy, hc, h, corner_radius(in.pos.xy, hc, in.color2, h)), 1e6, min(h.x, h.y) <= 0.0);
         let cov = clamp(0.5 - sd_rrect(in.pos.xy, c, half, radius), 0.0, 1.0);
         let a = in.color.a * smoothstep(-blur, blur, d) * cov;
         return vec4<f32>(in.color.rgb * a, a);

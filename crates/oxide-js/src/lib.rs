@@ -175,7 +175,14 @@ impl Runtime {
 
     /// Creates the runtime for `doc` at `url`. Only one runtime may live per thread.
     pub fn new(doc: Document, url: Url, viewport: (f32, f32)) -> Self {
-        natives::install(doc, url, viewport);
+        let (width, height) = viewport;
+        Self::with_media(doc, url, oxide_css::media::MediaContext { width, height, ..Default::default() })
+    }
+
+    /// One whose window is like `media` from the start: images choose by it at once.
+    pub fn with_media(doc: Document, url: Url, media: oxide_css::media::MediaContext) -> Self {
+        natives::install(doc, url, (media.width, media.height));
+        natives::with(|st| st.prefers = media);
         let mut engine = Engine::new(Options { loader: Some(Rc::new(modules::Current)), ..Options::default() });
         // Structured clone and MessagePorts are shared with workers (worker.rs).
         let scripts = &[
@@ -550,6 +557,7 @@ impl Runtime {
     /// What became of an image (see [`HostRequest::LoadImage`]): its intrinsic size, or
     /// `None` if it failed. The `<img>`s showing it get `load` or `error`.
     pub fn image_loaded(&mut self, url: &str, size: Option<(f32, f32)>) {
+        natives::with(|st| st.images_out.remove(url));
         let (w, h) = size.unwrap_or((0.0, 0.0));
         self.call_global("__oxide_imageLoaded", &[Value::from(url), Value::from(size.is_some()), Value::from(w), Value::from(h)]);
     }
@@ -648,6 +656,11 @@ impl Runtime {
     /// premultiplied RGBA).
     pub fn take_canvas_frames(&mut self) -> Vec<(NodeId, u32, u32, Vec<u8>)> {
         natives::with(|st| st.canvases.take_frames())
+    }
+
+    /// Whether images are on their way that `load` waits for (all but lazy ones).
+    pub fn images_pending(&self) -> bool {
+        natives::with(|st| !st.images_out.is_empty())
     }
 
     /// Whether parser-inserted module scripts are still waiting for their imports.

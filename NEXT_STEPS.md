@@ -52,28 +52,19 @@ Done on 2026-12-25, with all seven small fixes: [docs/history.md](docs/history.m
 | 21-E | The `form` attribute of a control outside its form is ignored; `:default` never matches |
 | 21-F | Not tried by hand: the system's own window for files, and dropping from the Explorer (both have tests up to that point) |
 
-## Phase 22: Pictures as they should be 📦
+## Phase 22: Pictures as they should be ✅ 📦
 
-**Big: every kind of picture, in the right size.**
+Done on 2026-12-26, with AVIF and all seven small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6s how it works. What is left:
 
-| # | Part | Done when |
-|---|---|---|
-| 22-1 | Moving pictures: GIF, WebP and APNG | They move at their own speed, stop when out of view, and follow "reduced motion" |
-| 22-2 | `<picture>`, `sizes` and the whole of `srcset` | New: only the first address is used, so pictures are blurred or needlessly large |
-| 22-3 | AVIF | Decoded in the page's locked-in process, if a decoder fits; otherwise written down as left out |
-| 22-4 | `object-fit`, `object-position` and `aspect-ratio` | Thumbnails are no longer squeezed |
-
-**Small:**
-
-| # | Fix |
+| # | What |
 |---|---|
-| 22-a | Inset shadows, drawn |
-| 22-b | Several backgrounds on one box; `background-clip`, `-origin`, `-attachment`; sizes of radial gradients |
-| 22-c | `oklch()`, `lab()`, `color-mix()`; `light-dark()` follows the theme |
-| 22-d | A page without colours of its own goes dark when it says it can (18-C) |
-| 22-e | Mipmaps, so that shrunk pictures don't shimmer |
-| 22-f | Canvas: `drawImage` of pictures and videos, shadows, patterns |
-| 22-g | A lone `display: table-cell` or `table-row` gets its table (19-H) |
+| 22-A | `loading=lazy`, so that pictures further down are only fetched when they are near |
+| 22-B | `image-set()`, `background-clip: text` and conic gradients aren't drawn; an inline element paints no background picture |
+| 22-C | An AVIF that moves shows its first picture; HDR and wide colours are brought into sRGB |
+| 22-D | Canvas: no `OffscreenCanvas` (so none in workers) and no `ImageBitmap` in messages; an SVG drawn larger than it is gets blurred; an SVG's own `<image>` can't be drawn; `copy` and `source-in` only change what the shape covers |
+| 22-E | A canvas gets the first frame of a moving picture, not the one that shows |
+| 22-F | An `<img>` taken out of its `<picture>` by `textContent` or `innerHTML` keeps the `<source>`'s address until it changes |
+| 22-G | More than 256 MB of very large moving pictures on the screen at once: those that find no room stand still |
 
 ## Phase 23: Find in page, history and bookmarks
 

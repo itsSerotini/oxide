@@ -981,6 +981,9 @@ impl Flattener {
     /// Paints the outer or the inner shadows of `f`, a box at `r`.
     fn shadows(&mut self, f: &Fragment, r: Rect, opacity: f32, inner: bool) {
         let Some((shadows, current)) = &f.shadows else { return };
+        if self.full() {
+            return;
+        }
         // (Boxes share the list: there can be many of both.)
         self.work += shadows.len();
         // The first is on top.

@@ -21,8 +21,8 @@ const MAX_TILES: usize = 1024;
 pub fn is_avif(bytes: &[u8]) -> bool {
     let Some((kind, brands, _)) = next_box(bytes) else { return false };
     let major = brands.get(..4);
-    let other = brands.get(8..).unwrap_or_default().chunks_exact(4).take(64);
-    kind == *b"ftyp" && major.into_iter().chain(other).any(|b| b == b"avif" || b == b"avis")
+    let other = brands.get(8..).unwrap_or_default().as_chunks::<4>().0.iter().take(64);
+    kind == *b"ftyp" && major.into_iter().chain(other.map(|b| &b[..])).any(|b| b == b"avif" || b == b"avis")
 }
 
 /// Reads big-endian numbers off the front of a slice.
@@ -104,6 +104,8 @@ struct Meta<'a> {
     /// `(kind, from, to)`.
     refs: Vec<([u8; 4], u32, u32)>,
     idat: &'a [u8],
+    /// Entries read so far, of every kind that says something about an item.
+    entries: usize,
 }
 
 impl<'a> Meta<'a> {
@@ -129,6 +131,7 @@ impl<'a> Meta<'a> {
 
     /// The item `id`, made if it is new.
     fn item_mut(&mut self, id: u32) -> Option<&mut Item> {
+        self.enter(1)?;
         let i = match self.items.iter().position(|i| i.id == id) {
             Some(i) => i,
             None if self.items.len() < MAX_ITEMS => {
@@ -138,6 +141,12 @@ impl<'a> Meta<'a> {
             None => return None,
         };
         self.items.get_mut(i)
+    }
+
+    /// Counts entries, which may take no bytes, or name one item again and again.
+    fn enter(&mut self, n: usize) -> Option<()> {
+        self.entries += n;
+        (self.entries <= 4 * MAX_ITEMS).then_some(())
     }
 
     fn item(&self, id: u32) -> Option<&Item> {
@@ -172,6 +181,7 @@ impl<'a> Meta<'a> {
             r.u16()?;
             let base = r.num(base)?;
             let extents = r.u16()?;
+            self.enter(extents.into())?;
             let mut found = Vec::new();
             for _ in 0..extents {
                 r.num(index)?;
@@ -313,12 +323,11 @@ fn av1(bytes: Vec<u8>) -> Option<rusty_av1d::Picture> {
         if more.is_ok() {
             return None;
         }
-        let next = decoder.send_pending_data();
-        // Neither a picture nor any progress.
-        if next.is_err() && decoder.get_picture().is_err() {
-            return None;
+        more = decoder.send_pending_data();
+        if more.is_err() {
+            // A picture is in the way, or there is no progress.
+            return decoder.get_picture().ok();
         }
-        more = next;
     }
 }
 
@@ -422,10 +431,12 @@ fn picture(file: &[u8], meta: &Meta<'_>, item: &Item) -> Option<RgbaImage> {
         let tile = meta.item(id).filter(|t| &t.kind == b"av01")?;
         let p = av1(meta.bytes(file, tile)?)?;
         let (tw, th) = size_of(&p)?;
-        // All of one size, and none that lies outside: so there is no more to decode than to show.
+        // All of one size, and none that lies outside: so there is not much more to decode
+        // than to show. (Where there is one row or column, tiles can be of any size.)
         let (tw, th) = (tw as u64, th as u64);
         let covers = |tile: u64, n: u32, all: u64| tile * u64::from(n) >= all && tile * u64::from(n - 1) < all;
-        (*size.get_or_insert((tw, th)) == (tw, th) && covers(tw, cols, w) && covers(th, rows, h)).then_some(())?;
+        let much = tw * th * (rows * cols) as u64 > 2 * MAX_PIXELS;
+        (*size.get_or_insert((tw, th)) == (tw, th) && !much && covers(tw, cols, w) && covers(th, rows, h)).then_some(())?;
         let (col, row) = (i as u64 % u64::from(cols), i as u64 / u64::from(cols));
         image::imageops::replace(&mut whole, &colour(&p, said)?, (col * tw) as i64, (row * th) as i64);
     }
@@ -534,6 +545,27 @@ mod tests {
         let img = decode(ALPHA).unwrap();
         assert!(img.get_pixel(5, 5).0[3] > 250 && img.get_pixel(44, 5).0[3] < 5);
         assert!(!is_avif(b"\0\0\0\x18ftypheic") && !is_avif(b"") && !is_avif(&TEN[4..]));
+    }
+
+    /// Entries that take no bytes, and tiles that are larger than what they are for.
+    #[test]
+    fn small_files_dont_make_much_work() {
+        let t = std::time::Instant::now();
+        let mut iloc = vec![0u8; 4];
+        iloc.extend([0, 0, 0xff, 0xff]);
+        for i in 0..u16::MAX {
+            iloc.extend([(i >> 8) as u8, i as u8, 0, 0, 0xff, 0xff]);
+        }
+        let mut meta = Meta::default();
+        assert!(meta.locations(Reader(&iloc)).is_none());
+        let mut ipma = vec![0u8; 4];
+        ipma.extend(u32::MAX.to_be_bytes());
+        ipma.extend(vec![0; 3 << 20]);
+        let mut boxed = ((ipma.len() + 8) as u32).to_be_bytes().to_vec();
+        boxed.extend(b"ipma");
+        boxed.extend(ipma);
+        assert!(Meta::default().properties(&boxed).is_none());
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     }
 
     /// Files cut off, with bytes changed, and with every number in their boxes at its most.

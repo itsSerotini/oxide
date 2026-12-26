@@ -46,7 +46,7 @@ const D50_TO_D65: M3 = [
     [0.012314014864481998, -0.020507649298898964, 1.330365926242124],
 ];
 const RGB_TO_LMS: M3 = [
-    [0.4122214694707630, 0.5363325372617349, 0.0514459932675022],
+    [0.412221469470763, 0.5363325372617349, 0.0514459932675022],
     [0.2119034958178251, 0.6806995506452344, 0.1073969535369406],
     [0.0883024591900564, 0.2817188391361215, 0.6299787016738222],
 ];
@@ -56,8 +56,8 @@ const LMS_TO_RGB: M3 = [
     [-0.0041960761386754, -0.7034186179359362, 1.7076146940746113],
 ];
 const LMS_TO_OKLAB: M3 = [
-    [0.2104542683093140, 0.7936177747023054, -0.0040720430116193],
-    [1.9779985324311684, -2.4285922420485799, 0.4505937096174110],
+    [0.210454268309314, 0.7936177747023054, -0.0040720430116193],
+    [1.9779985324311684, -2.42859224204858, 0.450593709617411],
     [0.0259040424655478, 0.7827717124575296, -0.8086757549230774],
 ];
 const OKLAB_TO_LMS: M3 = [
@@ -124,7 +124,7 @@ impl Space {
         }
     }
 
-    fn from_rgb(self, c: [f64; 3]) -> [f64; 3] {
+    fn of_rgb(self, c: [f64; 3]) -> [f64; 3] {
         let gamma = || c.map(|v| to_gamma(v).clamp(0.0, 1.0));
         match self {
             Space::Srgb => c.map(to_gamma),
@@ -134,7 +134,7 @@ impl Space {
             Space::Xyz => mul(&RGB_TO_XYZ, c),
             Space::XyzD50 => mul(&D65_TO_D50, mul(&RGB_TO_XYZ, c)),
             Space::Lab => {
-                let xyz = Space::XyzD50.from_rgb(c);
+                let xyz = Space::XyzD50.of_rgb(c);
                 let f = [0, 1, 2].map(|i| {
                     let v = xyz[i] / D50[i];
                     if v > 216.0 / 24389.0 { v.cbrt() } else { (24389.0 / 27.0 * v + 16.0) / 116.0 }
@@ -143,7 +143,7 @@ impl Space {
             }
             Space::Oklab => mul(&LMS_TO_OKLAB, mul(&RGB_TO_LMS, c).map(f64::cbrt)),
             Space::Lch | Space::Oklch => {
-                let [l, a, b] = if self == Space::Lch { Space::Lab } else { Space::Oklab }.from_rgb(c);
+                let [l, a, b] = if self == Space::Lch { Space::Lab } else { Space::Oklab }.of_rgb(c);
                 [l, a.hypot(b), hue_of(a, b)]
             }
             Space::Hsl | Space::Hwb => {
@@ -335,7 +335,7 @@ fn mix(args: &[&CV]) -> Option<Wide> {
         return None;
     }
     let (t, less) = (pb / sum, sum.min(1.0));
-    let (mut ca, mut cb) = (space.from_rgb(a.0), space.from_rgb(b.0));
+    let (mut ca, mut cb) = (space.of_rgb(a.0), space.of_rgb(b.0));
     // A colour without a hue takes the other's.
     if let Some(h) = space.hue() {
         let grey = |c: &[f64; 3]| match space {

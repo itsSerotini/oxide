@@ -18,7 +18,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 - CSS Syntax Level 3 tokenizer and parser; `@media` and `@import` (fetched concurrently).
 - Selectors: type, class, id, attribute (all operators), combinators, structural pseudo-classes, `:not()`/`:is()`/`:where()`, `::before`/`::after`, and live `:hover`, `:active`, `:focus` and `:focus-visible`.
 - Media Queries Level 4, including range syntax and `prefers-color-scheme`.
-- `calc()`/`min()`/`max()`/`clamp()`, custom properties with `var()`, modern and legacy colour syntax.
+- `calc()`/`min()`/`max()`/`clamp()`, custom properties with `var()`, modern and legacy colour syntax up to `oklch()`, `color-mix()` and `light-dark()`.
 - Cascade with origins, `!important`, presentational hints and quirks-mode table rules; selector matching runs in parallel with `rayon`. Hover and focus changes restyle incrementally.
 - Shadow DOM style scoping: each shadow tree's `<style>` sheets apply inside it only, with `:host`, `:host()` and `::slotted()`.
 
@@ -35,8 +35,9 @@ The details, part by part. The short version is in the [README](../README.md), a
 **Rendering** (`oxide-gfx`)
 - A single instanced SDF pipeline for rounded rectangles, borders, gradients, soft shadows and stroked icons.
 - Text shaping and rasterisation through `glyphon` / cosmic-text, with a shared glyph atlas and shaping caches.
-- Images as GPU textures: PNG, JPEG, GIF (first frame), WebP, ICO, BMP, SVG via `resvg`, and `data:` URLs; `background-image` and `mask-image` with size, position and repeat.
-- Linear, radial and repeating gradients, `box-shadow`, per-corner `border-radius`, 2D `transform` (translate and scale) and `@font-face` web fonts (WOFF2, WOFF, TrueType, OpenType).
+- Images as GPU textures with mipmaps: PNG, JPEG, GIF, WebP, AVIF, ICO, BMP, SVG via `resvg`, and `data:` URLs, all decoded in the page's sandboxed process. GIF, WebP and APNG move, only while they are seen, and not with reduced motion.
+- `<picture>`, `srcset` with `sizes`, `object-fit` and `object-position`; several backgrounds on one box, with size, position, repeat, origin, clip and attachment; `mask-image`.
+- Linear, radial and repeating gradients, outer and inner `box-shadow`, per-corner `border-radius`, 2D `transform` (translate and scale) and `@font-face` web fonts (WOFF2, WOFF, TrueType, OpenType).
 - CSS transitions, `@keyframes` animations and `element.animate()`; `transform` and `opacity` move without a layout.
 - On-demand rendering with FIFO (vsync) presentation; an idle window draws nothing, and only what changed is painted again.
 
@@ -45,7 +46,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 - WebAssembly (including streaming compilation), `Intl`, and dedicated Web Workers.
 - A time limit per script task and a memory limit per page: a runaway page fails alone.
 - ES modules (`<script type=module>`, `import`, dynamic `import()`, import maps), custom elements and Shadow DOM.
-- DOM bindings for nodes, events (capture and bubble), `classList`, `dataset`, `style`, `innerHTML`, `MutationObserver`, `fetch`/`XMLHttpRequest` with byte-exact bodies, `URL`, `FormData`, `Blob`, `TextEncoder`/`TextDecoder`, `localStorage` (persisted per origin), `WebSocket`, canvas 2D and more.
+- DOM bindings for nodes, events (capture and bubble), `classList`, `dataset`, `style`, `innerHTML`, `MutationObserver`, `fetch`/`XMLHttpRequest` with byte-exact bodies, `URL`, `FormData`, `Blob`, `TextEncoder`/`TextDecoder`, `localStorage` (persisted per origin), `WebSocket`, canvas 2D (with pictures, videos, patterns, shadows and `ImageBitmap`) and more.
 - Iframes: frames of the page's own origin share its renderer and can be reached by scripts; other origins and sandboxed frames run in their own process, and `postMessage` to them goes through the browser, which checks origins.
 - `document.write`, `<dialog>`, the session history (`pushState`, `popstate`, Back and Forward within a page), and typing in date and time fields.
 - Pointer, focus and keyboard events routed to the page; editable text fields with click-to-place caret, selection, copy/cut/paste and IME; a `<select>` popup and list boxes; sliders; pickers for colours, dates, weeks, months and times; choosing and dropping files, sent straight from the disk; popovers; keyboard scrolling; checkboxes, radios, labels and GET/POST form submission, also into named frames and tabs.
@@ -117,10 +118,10 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 
 Not everything, but what is most often noticed.
 
-- **CSS:** no rotated or skewed transforms, inset shadows or multiple background layers; Grid has no `dense` packing or subgrid; `lab()`/`oklch()`/`color-mix()` are not supported; `@supports` and `@container` rules always apply.
+- **CSS:** no rotated or skewed transforms; Grid has no `dense` packing or subgrid; no conic gradients, `image-set()` or `background-clip: text`; colours outside sRGB are brought into it; `@supports` and `@container` rules always apply.
 - **Layout:** scroll containers scroll vertically only.
-- **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements or WebGL; a tab opened by `window.open` can be spoken to, but its document can't be reached; canvas can't draw `<img>` or `<video>` and has no shadows, patterns or text shaping.
-- **Pictures:** GIF, WebP and APNG don't move; no AVIF; no `<picture>`, and only the first address of a `srcset` is used; no `object-fit` or `aspect-ratio`.
+- **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements or WebGL; a tab opened by `window.open` can be spoken to, but its document can't be reached; canvas has no text shaping, no conic gradients and no `OffscreenCanvas`.
+- **Pictures:** HDR is shown like any other picture; an AVIF never moves; no `loading=lazy`, everything is fetched at once.
 - **Forms:** a form that isn't filled in as it asks is sent all the same.
 - **Browser:** tabs can't be dragged to another window; no finding of text in a page, printing, private windows, extensions, password manager or sync.
 - **Input:** no double-click word selection in pages.

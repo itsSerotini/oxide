@@ -85,7 +85,7 @@ oxide/
 | `oxide` (bin) | entry point, CLI | tracing-subscriber 0.3, anyhow, url | ui, core, css, gfx, layout |
 | `oxide-ui` | window, event loop, chrome, palette, page view, select popup, design tokens | winit 0.30.13, pollster 0.4, arboard 3.7 (clipboard) | core, gfx, css, net, layout, html |
 | `oxide-gfx` | wgpu renderer: SDF quads, text (glyphon), images | wgpu 30.0.2, glyphon 0.12 (cosmic-text 0.19), bytemuck | — |
-| `oxide-core` | `Browser` model (tabs/workspaces/history), load pipeline, `Loader` (Tokio), image fetch/decode, broker + renderer processes (IPC, sandbox, watchdog), SQLite profile, DevTools data | tokio 1.54, image 0.25 (png/jpeg/gif/webp/ico/bmp), resvg 0.51, base64 0.22, percent-encoding, serde + postcard (IPC), rusqlite 0.44, windows-sys | net, html, css, js |
+| `oxide-core` | `Browser` model (tabs/workspaces/history), load pipeline, `Loader` (Tokio), image fetch/decode, broker + renderer processes (IPC, sandbox, watchdog), SQLite profile, DevTools data | tokio 1.54, image 0.25 (png/jpeg/gif/webp/ico/bmp), rusty_av1d 1.3 (AVIF), resvg 0.51, base64 0.22, percent-encoding, serde + postcard (IPC), rusqlite 0.44, windows-sys | net, html, css, js |
 | `oxide-net` | HTTP client, TLS, memory + disk cache, persistent partitioned cookies, charset, schema migrations | hyper 1.13, hyper-util 0.1.22, hyper-rustls 0.27 (aws-lc-rs, http1+http2, webpki-roots), rustls 0.23 (`prefer-post-quantum`), url, cookie 0.18, psl, encoding_rs, flate2, brotli-decompressor, rusqlite, parking_lot, tokio-tungstenite 0.28 + tokio-rustls 0.26 (WebSockets) | — |
 | `oxide-html` | tokenizer, tree builder, arena DOM | string_cache 0.8, smallvec 1.15 | — |
 | `oxide-css` | CSS syntax, selectors, media queries, values, cascade | rayon 1.12, smallvec | html |
@@ -346,7 +346,7 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 - Flex: direction, wrap, grow, shrink, basis, order, justify/align items/self/content, row/column gap.
 - `custom` (custom properties) and `content`.
 
-**Shorthands:** margin, padding, inset, border(-side), border-width/style/color, overflow, gap, flex-flow, list-style, text-decoration, background (one layer), mask, flex, font, place-items/content, margin/padding-block/inline. `-webkit-mask*` and `-webkit-background-size` are unprefixed.
+**Shorthands:** margin, padding, inset, border(-side), border-width/style/color, overflow, gap, flex-flow, list-style, text-decoration, background, mask, flex, font, place-items/content, margin/padding-block/inline. `-webkit-mask*` and `-webkit-background-size` are unprefixed.
 
 **`Styles` API:** `get`, `get_arc`, `before`, `after`, `element_count`, plus match/cascade timings.
 
@@ -448,10 +448,10 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 - Each quad carries its own clip rect (fragment discard).
 
 **Images** (`image.rs` + `image.wgsl`):
-- `ImagePipeline` with one texture and bind group per image id (`HashMap<u64, GpuTexture>`). Textures unused for 600 frames are evicted once there are more than 256.
+- `ImagePipeline` with one texture and bind group per image id (`HashMap<u64, GpuTexture>`), at most 256 MiB beyond what is on the screen.
 - `Rgba8Unorm`, premultiplied, linear filtering, repeat addressing (tiling via UVs outside 0–1).
 - Rounded-corner clip and a **mask mode** (texture alpha × tint).
-- **No mipmaps and no atlas.**
+- Mipmaps for pictures shown much smaller than they are (§6s); no atlas.
 
 **Text** (`text.rs`):
 - glyphon 0.12 with **one shared glyph atlas** (`TextAtlas`, `ColorMode::Web`, trimmed every frame) and one `TextRenderer` per layer.
@@ -500,10 +500,10 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 - Events: `LoadEvent::{Progress, Done, ImagesUpdated}`, sent over `std::sync::mpsc` together with a `Waker` callback (the UI's event-loop proxy).
 - Progress is throttled to 2% steps. After `Done`, the same task loads images and sends `ImagesUpdated` at most every 50 ms.
 
-**Images** (`image.rs`): see §7 for decoding.
+**Images** (`image.rs`): see §6s for decoding.
 - `ImageStore` (`Mutex<HashMap<String, Arc<DecodedImage>>>` plus a version counter).
-- `image_urls(page)` collects `<img src | first srcset candidate>` and background/mask URLs of visible elements, at most 160.
-- `load_images` runs 8 concurrent fetches via a semaphore and decodes on the blocking pool.
+- `image_urls(page)` collects what each `<img>` chooses (§6s) and background/mask URLs of visible elements, at most 160.
+- `load_images` runs 8 concurrent fetches via a semaphore; the page's process decodes them (§6s).
 
 **JavaScript:** implemented in Phase 4. See §6. `Page` also gained `sheets`, `media` and `scripts` (`PageScript { node, name, source }`), and `images` is now an `Arc<ImageStore>` so snapshots share it.
 
@@ -559,10 +559,10 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
 - **DOM:** *mutable since Phase 4* (`mutate.rs`). `NodeId`s stay append-only (detached nodes remain in the arena), and each published `Page` snapshot is immutable inside an `Arc`.
 - **HTML parser gaps** *(closed in Phase 14, §6k)*: adoption agency/formatting reconstruction, foster parenting, `<template>` contents, foreign-content rules, the full entity table, quirks/limited-quirks detection (only "has a doctype").
 - **CSS gaps:**
-  - Missing features: Grid layout (falls back to flex), transforms, transitions/animations *(added in Phases 10 and 17)*, gradients, box-shadow, text-shadow, filters, `@font-face` (no web fonts), multiple background layers.
-  - Missing properties: `background-origin`/`clip`/`attachment`, `object-fit`, `aspect-ratio`, `columns`, `writing-mode`/`direction` (no RTL).
+  - Missing features: Grid layout (falls back to flex), transforms, transitions/animations *(added in Phases 10 and 17)*, gradients, box-shadow, text-shadow, filters, `@font-face` (no web fonts).
+  - Missing properties: `columns`, `writing-mode`/`direction` (no RTL).
   - Partial or missing pseudo-classes: `:has()`, `:lang()`, `:nth-child(… of S)`.
-  - `@supports` is always applied and `light-dark()` always takes the light value.
+  - `@supports` is always applied.
   - Counters in `content` aren't rendered, and nor is `attr()`.
 - **Layout gaps:**
   - Text: no `text-align: justify`; no hyphenation or `overflow-wrap`/`word-break`.
@@ -574,7 +574,7 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
   - No inline-SVG rendering, no `<iframe>` contents, no form-control intrinsic styling (e.g. the Wikipedia search-box icon is partly clipped).
 - **Performance:**
   - Synchronous relayout on the UI thread for any width change. Wikipedia's cold layout (~90 ms) causes a visible hitch; dragging the sidebar or animating split view relayouts every frame (~14 ms warm on Wikipedia).
-  - One draw call per image (no atlas); no mipmaps (large images shrunk on screen alias).
+  - One draw call per image (no atlas).
   - *Since Phase 17* styles, layout and painting redo only what changed (§6n). The box tree and the display list are still built for the whole page, and the whole document travels between the processes.
 - **Responsiveness:** media queries and `vw`/`vh` are evaluated once per load, not on resize.
 - **Network:**
@@ -809,7 +809,7 @@ Done on top of Phase 5, in `docs/history.md` Milestone 2 order. Each item has un
   - **Gradients:** `oxide-css/paint.rs` parses `linear-`/`radial-gradient` and their `repeating-` forms, and `background-image` is now an `ImageSource` (URL or gradient). `oxide-ui/gradient.rs` rasterises gradients on the CPU into cached textures, which the image pipeline draws.
   - **Shadows:** outer `box-shadow` layers are drawn with the shadow quad.
   - **Transforms:** `transform` is reduced to scale and translation about `transform-origin`, and applied while flattening to everything the box paints, its hit and link regions, and positioned descendants (`display::Xf`).
-  - **Not rendered:** rotation and skew, inset shadows, true opacity groups, and per-corner radii on gradients and images (they use the top-left radius).
+  - **Not rendered:** rotation and skew, true opacity groups, and per-corner radii on gradients and images (they use the top-left radius).
 - **6.5 Web fonts.**
   - The parser keeps `@font-face` rules. `oxide-core/fonts.rs` picks the first usable source (WOFF2, WOFF, TrueType, OpenType), fetches up to 32 per page after the page is shown, and decodes them (WOFF2 via `woff2-patched`, WOFF 1.0 via `flate2`).
   - `TextSystem::add_font` registers each font under its CSS family name in both the UI's and the worker's text systems. `Page.fonts.version()` is part of the layout key.
@@ -1292,7 +1292,7 @@ A page is hostile, and may take over its own process: V8 compiles code at run ti
 2. What it says to the browser is worth nothing until checked. It is told only what a page of its origin may know, and the browser alone decides which origin that is (`origin.rs`).
 3. Neither it nor a page's plain content takes the browser down. The tab is what can be lost.
 
-**Not covered:** bugs in Windows' kernel or in the parts of the browser process that take a page's bytes (HTML, CSS, images, fonts, SVG and layout run there, in safe Rust except for a few dependencies); what a process can learn by timing; a tab that uses CPU within its limits; two frames of one origin, which share a process on purpose (§6k); macOS and Linux, where there is no confinement at all (1.6).
+**Not covered:** bugs in Windows' kernel or in the parts of the browser process that take a page's bytes (HTML, CSS, fonts and layout run there, in safe Rust except for a few dependencies); what a process can learn by timing; a tab that uses CPU within its limits; two frames of one origin, which share a process on purpose (§6k); macOS and Linux, where there is no confinement at all (1.6).
 
 ### The sandbox (`sandbox.rs`)
 
@@ -1334,7 +1334,9 @@ A page is hostile, and may take over its own process: V8 compiles code at run ti
 | `LoadScript`, `LoadScriptSync` | another origin's body only if it can be a script: not JSON, HTML, XML, CSV or media, nor against `nosniff` |
 | `LoadModule`, `LoadModuleSync` | CORS |
 | `LoadSheet`, `GetSheetSync` | another origin's body only as `text/css`, or untyped if it looks like CSS; own origin means the document's, not the tab's; 1,000 for a page, 64 MiB of text |
-| `LoadImage` | only its size is told; 2,000 for a page, 2 GiB of pixels |
+| `LoadImage` | only its size is told; 2,000 for a page, 2 GiB of pixels; past that the answer is "no picture" |
+| `Picture`, `Frame`, `FrameEnd` | an answer to a job this process has, for its own page; sides up to 4,096, as many bytes as the size needs, finite sizes; a frame only if it was asked for, of the size of the first (§6s) |
+| `ReadPictureSync` | a picture of this very page by its key, or what one of its videos shows; the browser adds whether the page may read it |
 | `MediaFetch` | another origin's only if it isn't text, JSON, XML, HTML or PDF; 4 MiB, 16 at a time |
 | `GetCookie`, `SetCookie` | the page's origin, never `HttpOnly`; 4 KiB, 180 for a site, 400 days |
 | `Storage` | applied to the page's origin, whatever it says; quota |
@@ -1366,7 +1368,7 @@ Work is limited too: a layout gives up after 10 s, a display list after 300 mill
 
 ### SVGs draw no files (`svg.rs`)
 
-SVGs are drawn in the browser process, by `usvg` and `resvg`. By default `usvg` opens whatever path an `<image href>` names, a network share too, so any page could have the unconfined process read an SVG from the disk or contact another computer. Found when the phase was reviewed; as old as SVG support. `tree` now gives it a resolver that takes SVGs in `data:` addresses only, one level deep. **Never call `usvg` with its default resolvers.**
+SVGs are drawn by `usvg` and `resvg`, since Phase 22 in the page's process (§6s). By default `usvg` opens whatever path an `<image href>` names, a network share too, so any page could have the then unconfined process read an SVG from the disk or contact another computer. Found when the phase was reviewed; as old as SVG support. `tree` now gives it a resolver that takes SVGs in `data:` addresses only, one level deep. **Never call `usvg` with its default resolvers.**
 
 An SVG is measured before it is drawn (`expanded`). Every reference counts: several in one attribute, those in `style`, and those of `<style>` sheets, matched with `simplecss` as `usvg` does. Patterns that each use the one before twice doubled the time to draw with each level.
 
@@ -1383,9 +1385,9 @@ Every request says which site asks. For things in a page that is `Page::asker` (
 
 `only_a_site_itself_sends_its_same_site_cookies` tries all of this against a real server.
 
-### `load` waits for frames (`renderer.rs`)
+### `load` waits for frames, and since Phase 22 for images (`renderer.rs`)
 
-From the inside out: a frame's `load`, the `<iframe>` element's, then the page's. It waits 10 s at most, and not for `loading=lazy`. Frames that fail to load count as loaded. For elements the browser shows nothing in (too deep, too many) `FrameTree::refuse` says so, or the page would wait for them; so does `FrameTree::without_frames`, for programs that read a page without its frames (`--dump`).
+From the inside out: a frame's `load`, the `<iframe>` element's, then the page's. It waits 10 s at most, and not for `loading=lazy`. Images asked for before `load` count the same way (`State::images_out`), so a script finds them ready to draw. Frames that fail to load count as loaded. For elements the browser shows nothing in (too deep, too many) `FrameTree::refuse` says so, or the page would wait for them; so does `FrameTree::without_frames`, for programs that read a page without its frames (`--dump`).
 
 ### V8 updates
 
@@ -1735,7 +1737,7 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 - **`crates/oxide-ui/src/brand.rs`:**
   - Embeds the three SVGs with `include_bytes!`, via `enum Brand { Icon, Mark, Favicon }`.
   - `Brand::mark_for(size)` picks the favicon cut at 24 px and below.
-  - `raster(brand, px)` caches rasters per thread, keyed by `(brand, px)`. It uses `oxide_core::image::rasterize_svg(bytes, px)`, a sized variant of the resvg path.
+  - `raster(brand, px)` caches rasters per thread, keyed by `(brand, px)`. It uses `oxide_core::image::own_svg(svg, px)`, for Oxide's own SVGs only.
   - `draw(ui, brand, rect, opacity)` rasterises at 3× the logical size, bucketed to powers of two (32–1024), and fits the image with its aspect preserved.
   - `window_icon()` produces a 256 px straight-alpha `winit::window::Icon`.
 - **Window and taskbar:** `App::create_window` calls `.with_window_icon(brand::window_icon())`.

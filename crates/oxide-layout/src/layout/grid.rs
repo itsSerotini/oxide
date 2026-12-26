@@ -583,9 +583,11 @@ impl<'t> Ctx<'t, '_> {
                 && st.width.is_auto()
                 && !m.auto_l
                 && !m.auto_r
-                && by_height.is_none();
+                && (by_height.is_none() || justify == Alignment::Stretch);
             let forced = if stretch {
                 Some((area_w - m.l - m.r).max(0.0))
+            } else if by_height.is_some() {
+                by_height
             } else if st.width.is_auto() {
                 let (_, mx) = self.intrinsic(it);
                 Some(mx.min((area_w - m.l - m.r).max(0.0)))

@@ -668,14 +668,14 @@ mod tests {
             assert!((12..20).contains(&at(x, 9)[0]), "{x}: {:?}", at(x, 9));
         }
         let full = 1024 * 1024 * 4;
-        assert_eq!(gfx.painter.images.held(), full * 4 / 3);
+        assert_eq!(gfx.painter.images.held(), full * 4 / 3 - 1);
         // Another frame of it goes in the same texture, small copies and all.
         lined.version = 1;
         lined.pixels = [200, 200, 200, 255].repeat(full as usize / 4).into();
         scene.clear();
         scene.layer(0).images.push((0, lined));
         assert_eq!(paint(&mut gfx, &scene)(30, 30)[0], 200);
-        assert_eq!((gfx.painter.images.held(), gfx.painter.images.count()), (full * 4 / 3, 1));
+        assert_eq!((gfx.painter.images.held(), gfx.painter.images.count()), (full * 4 / 3 - 1, 1));
 
         // The other side doesn't show at the edges, and corners are cut off where they are.
         let two = |x: u32, _| if x == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };

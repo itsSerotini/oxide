@@ -1583,6 +1583,24 @@ fn nodes_only_go_where_they_may() {
     }
 }
 
+/// Nothing is asked for twice because the window is only known later; and `load` waits.
+#[test]
+fn the_first_choice_is_the_right_one() {
+    let doc = oxide_html::parse("<img srcset='/small.png 1x, /large.png 2x'><img loading=lazy src=/lazy.png>");
+    let media = oxide_css::media::MediaContext { device_pixel_ratio: 2.0, ..Default::default() };
+    let mut r = Runtime::with_media(doc, "https://example.test/".parse().unwrap(), media);
+    r.set_media(media);
+    let asked: Vec<String> = r
+        .take_requests()
+        .into_iter()
+        .filter_map(|q| if let crate::HostRequest::LoadImage { url } = q { Some(url) } else { None })
+        .collect();
+    assert_eq!(asked, ["https://example.test/large.png", "https://example.test/lazy.png"]);
+    assert!(r.images_pending());
+    r.image_loaded("https://example.test/large.png", None);
+    assert!(!r.images_pending());
+}
+
 #[test]
 fn pictures_with_a_choice() {
     let mut r = rt("<body><picture id=pic><source type=image/nope srcset=/no.png><source media='(min-width: 2000px)' srcset=/wide.png>\
@@ -1619,4 +1637,13 @@ fn pictures_with_a_choice() {
     run(&mut r, "const s = document.createElement('source'); s.srcset = '/first.png'; pic.prepend(s); w.sizes = '10px'");
     assert_eq!(urls(&mut r), ["first.png", "a300.png"]);
     assert_eq!(r.eval("p.currentSrc + p.complete").unwrap(), "https://example.test/first.pngfalse");
+    // One from a document that loads nothing is asked for when it comes into the page.
+    run(
+        &mut r,
+        "window.d = new DOMParser().parseFromString('<p><img src=/moved.png></p>', 'text/html').querySelector('p');
+        d.firstChild.sizes = '1px'",
+    );
+    assert_eq!(urls(&mut r), [""; 0]);
+    run(&mut r, "document.body.append(d)");
+    assert_eq!(urls(&mut r), ["moved.png"]);
 }

@@ -728,10 +728,15 @@ impl<'a> Builder<'a> {
                     run.push(i);
                 }
                 Child::Block(b) if b.is_out_of_flow() => absolute.push(b),
-                Child::Block(b) if b.is_float() && !flex_container => out.push(b),
+                Child::Block(b) if b.is_float() && !flex_container => {
+                    end_table(&mut table, &mut run, &mut out);
+                    out.push(b);
+                }
                 Child::Block(b) if loose(&b) => {
-                    flush(&mut run, &mut out);
-                    out.append(&mut absolute);
+                    if table.0.is_empty() {
+                        flush(&mut run, &mut out);
+                        out.append(&mut absolute);
+                    }
                     table.1.clear();
                     table.0.push(b);
                 }

@@ -754,9 +754,14 @@ impl Broker {
     /// Fetches and decodes an image into the page's store (once), then repaints and
     /// tells the page what became of it.
     fn fetch_image(&mut self, url: String) {
-        if self.images_requested.len() >= MAX_PAGE_IMAGES || !self.images_requested.insert(url.clone()) {
+        if self.images_requested.contains(&url) {
             return;
         }
+        if self.images_requested.len() >= MAX_PAGE_IMAGES {
+            self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size: None }));
+            return;
+        }
+        self.images_requested.insert(url.clone());
         let (net, page) = (self.net.clone(), self.page.clone());
         let (events, wake, to_page, tab, nav) = (self.events.clone(), self.wake.clone(), self.to_page.clone(), self.tab, self.nav);
         self.rt.spawn(async move {
@@ -1057,7 +1062,7 @@ impl Broker {
             return;
         }
         let (net, page, asker, counter) =
-            (self.net.clone(), self.page.principal.url().clone(), self.page.asker.clone(), self.media_fetches.clone());
+            (self.net.clone(), self.page.principal.clone(), self.page.asker.clone(), self.media_fetches.clone());
         self.rt.spawn(async move {
             let result = fetch_media_range(&net, parsed, &page, &asker, start, end).await.map(|(chunk, own)| {
                 if !own {
@@ -1950,7 +1955,7 @@ pub(crate) async fn fetch_cors_image(
 async fn fetch_media_range(
     net: &NetClient,
     url: Url,
-    page: &Url,
+    page: &Principal,
     asker: &Asker,
     start: u64,
     end: u64,
@@ -1963,7 +1968,7 @@ async fn fetch_media_range(
             return Ok((MediaChunk { offset: start, total: Some(total), data: Vec::new() }, true));
         }
         let s = start as usize;
-        let e = (end as usize).min(b.len());
+        let e = (end as usize).clamp(s, b.len());
         return Ok((MediaChunk { offset: start, total: Some(total), data: b[s..e].to_vec() }, true));
     }
     let mut req = Request::subresource(url, Destination::Media, asker);
@@ -1972,10 +1977,10 @@ async fn fetch_media_range(
         .await
         .map_err(|_| "media fetch timeout".to_string())?
         .map_err(|e| e.to_string())?;
-    if !crate::guard::may_play(&resp, page) {
+    if !crate::guard::may_play(&resp, page.url()) {
         return Err(format!("{} is no media", resp.url));
     }
-    let own = resp.way.iter().chain([&resp.url]).all(|u| u.origin() == page.origin());
+    let own = resp.way.iter().chain([&resp.url]).all(|u| page.has(u));
     let status = resp.status.as_u16();
     match status {
         206 => {

@@ -707,11 +707,12 @@ pub fn paint(
                         image(ui, &img, Rect::new(r.x + dx, r.y + dy, w, h), (r, fit.radius), *opacity);
                     }
                     Some((img, by)) => {
-                        let img = match page.sources.shown(*node, &page.images) {
+                        let at = place_in(fit, (img.width / by, img.height / by), r, *scale);
+                        let shows = *opacity > 0.0 && !is_empty(at.intersect(&r).intersect(&ui.clip()));
+                        let img = match page.sources.shown(*node, &page.images).filter(|_| shows) {
                             Some(c) => moving(ui, page, &c.key).unwrap_or(img),
                             None => img,
                         };
-                        let at = place_in(fit, (img.width / by, img.height / by), r, *scale);
                         image(ui, &img, at, (r, fit.radius), *opacity);
                     }
                     // An SVG with nothing to draw draws nothing.
@@ -735,7 +736,7 @@ pub fn paint(
                 let inner = Rect::new(x, y, inner.w, inner.h);
                 let (x, y) = to_screen(rect.x, rect.y);
                 let hole = (Rect::new(x, y, rect.w, rect.h), *radius);
-                ui.quad(Quad::inset(inner, *corners, hole, blur.max(0.5), color(*c)));
+                ui.quad(Quad::inset(inner, *corners, hole, *blur, color(*c)));
             }
             PaintItem::Shadow { rect, radius, blur, color: c, around: (inner, corners) } => {
                 let (ix, iy) = to_screen(inner.x, inner.y);
@@ -1093,6 +1094,19 @@ fn image(ui: &mut Ui, img: &DecodedImage, at: Rect, cut: (Rect, Radii), opacity:
 
 /// Tiles of one background that are drawn one by one: only those with room around them are.
 const MAX_TILES: usize = 4096;
+/// Such tiles in one frame.
+const FRAME_TILES: usize = 16 * MAX_TILES;
+/// Longest side of a tile: past it, places in it can't be told apart.
+const MAX_TILE: f32 = 1e7;
+
+thread_local! {
+    static TILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Another frame begins.
+pub fn begin_frame() {
+    TILES.set(0);
+}
 
 /// Where a background's tiles are on one axis: each one's start and length, and the texture
 /// coordinates there.
@@ -1106,6 +1120,9 @@ fn tiles(repeat: BgRepeat, (start, room): (f32, f32), tile: f32, at: LP, (from, 
         BgRepeat::Space => {
             let step = tile + (room - fit * tile).max(0.0) / (fit - 1.0);
             let n = ((from - start - tile) / step).ceil();
+            if n.is_nan() || n.abs() >= 1e6 {
+                return Vec::new();
+            }
             let starts = (0..MAX_TILES).map(|i| start + (n + i as f32) * step);
             starts.take_while(|x| *x < to).map(|x| (x, tile, 0.0, 1.0)).collect()
         }
@@ -1121,14 +1138,14 @@ fn tiles(repeat: BgRepeat, (start, room): (f32, f32), tile: f32, at: LP, (from, 
 /// texture coordinates.
 fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, layer: &Layer, opacity: f32, scale: (f32, f32)) {
     let seen = cut.0.intersect(&ui.clip());
-    if is_empty(seen) || is_empty(area) {
+    if is_empty(seen) || is_empty(area) || opacity <= 0.0 {
         return;
     }
     // A gradient has no size of its own, and no shape.
     let (img, own) = match &layer.image {
         ImageSource::Url(url) => {
-            let Some(img) = page.base.join(url).ok().and_then(|u| moving(ui, page, u.as_str())) else { return };
-            let own = (img.width.max(1.0) * scale.0, img.height.max(1.0) * scale.1);
+            let Some(img) = page.base.join(url).ok().and_then(|u| Some((page.images.get(u.as_str())?, u))) else { return };
+            let own = (img.0.width.max(1.0) * scale.0, img.0.height.max(1.0) * scale.1);
             (Some(img), Some(own))
         }
         ImageSource::Gradient(_) => (None, None),
@@ -1158,7 +1175,9 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
             }
         }
     };
-    if !(tw >= 0.5 && th >= 0.5) {
+    let shows = |w: f32, h: f32| w >= 0.5 && h >= 0.5;
+    (tw, th) = (tw.min(MAX_TILE), th.min(MAX_TILE));
+    if !shows(tw, th) {
         return;
     }
     // `round`: as many as nearly fit, a little larger or smaller. The other side follows,
@@ -1182,8 +1201,23 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
             tw *= th / before.1;
         }
     }
+    (tw, th) = (tw.min(MAX_TILE), th.min(MAX_TILE));
+    if !shows(tw, th) {
+        return;
+    }
+    let position = (scaled(layer.position.0, scale.0), scaled(layer.position.1, scale.1));
+    // (Only what is seen of it: there can be very many. Tiled in one piece it covers all of
+    // the box, so that it stays the same while that scrolls.)
+    let along = |r: BgRepeat, all: (f32, f32), seen: (f32, f32)| if r == BgRepeat::Space { seen } else { all };
+    let (x, y) = layer.repeat;
+    let columns = tiles(x, (area.x, area.w), tw, position.0, along(x, (cut.0.x, cut.0.right()), (seen.x, seen.right())));
+    let rows = tiles(y, (area.y, area.h), th, position.1, along(y, (cut.0.y, cut.0.bottom()), (seen.y, seen.bottom())));
+    let is_seen = |(x, w, ..): &(f32, f32, f32, f32), from: f32, to: f32| *x < to && x + w > from;
+    if !columns.iter().any(|c| is_seen(c, seen.x, seen.right())) || !rows.iter().any(|r| is_seen(r, seen.y, seen.bottom())) {
+        return;
+    }
     let base = match (&img, &layer.image) {
-        (Some(img), _) => draw(img, area),
+        (Some((img, url)), _) => draw(&moving(ui, page, url.as_str()).unwrap_or_else(|| img.clone()), area),
         (None, ImageSource::Gradient(g)) => {
             let (id, pixels, (width, height)) = crate::gradient::texture(g, layer.current, tw, th);
             let (uv, clip) = ([0.0, 0.0, 1.0, 1.0], Rect::EVERYTHING);
@@ -1193,16 +1227,10 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
         _ => return,
     };
     let base = ImageDraw { round: cut.0, radii: cut.1, opacity, mask: layer.mask.map(color), ..base };
-    let position = (scaled(layer.position.0, scale.0), scaled(layer.position.1, scale.1));
-    // (Only what is seen of it: there can be very many. Tiled in one piece it covers all of
-    // the box, so that it stays the same while that scrolls.)
-    let along = |r: BgRepeat, all: (f32, f32), seen: (f32, f32)| if r == BgRepeat::Space { seen } else { all };
-    let (x, y) = layer.repeat;
-    let columns = tiles(x, (area.x, area.w), tw, position.0, along(x, (cut.0.x, cut.0.right()), (seen.x, seen.right())));
-    let rows = tiles(y, (area.y, area.h), th, position.1, along(y, (cut.0.y, cut.0.bottom()), (seen.y, seen.bottom())));
     let before = ui.push_clip(cut.0);
     let all = rows.iter().flat_map(|r| columns.iter().map(move |c| (c, r)));
-    for ((x, w, u0, u1), (y, h, v0, v1)) in all.take(MAX_TILES) {
+    for ((x, w, u0, u1), (y, h, v0, v1)) in all.take(MAX_TILES.min(FRAME_TILES.saturating_sub(TILES.get()))) {
+        TILES.set(TILES.get() + 1);
         ui.image(ImageDraw { rect: Rect::new(*x, *y, *w, *h), uv: [*u0, *v0, *u1, *v1], ..base.clone() });
     }
     ui.restore_clip(before);

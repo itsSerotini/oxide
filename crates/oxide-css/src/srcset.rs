@@ -74,6 +74,25 @@ enum Size {
     Width(f32),
 }
 
+/// How far into a `<picture>` its `<source>`s are looked for.
+const MOST_NODES: usize = 256;
+
+/// The `<source>`s an `<img>` has a choice of: those before it in its `<picture>`, whose
+/// first image it is. (More images there would each read all of them again.)
+pub fn sources(doc: &Document, img: NodeId) -> Vec<&oxide_html::dom::ElementData> {
+    let picture = doc.node(img).parent.filter(|p| doc.element(*p).is_some_and(|e| &*e.name == "picture"));
+    let mut found = Vec::new();
+    for n in picture.into_iter().flat_map(|p| doc.children(p)).take(MOST_NODES) {
+        match doc.element(n) {
+            _ if n == img => return found,
+            Some(e) if &*e.name == "img" => break,
+            Some(e) if &*e.name == "source" => found.push(e),
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
 /// The picture of `<img>` (`None`: none, or one with a bad address).
 pub fn choose(doc: &Document, img: NodeId, base: &Url, media: &MediaContext) -> Option<Chosen> {
     let e = doc.element(img)?;
@@ -82,9 +101,7 @@ pub fn choose(doc: &Document, img: NodeId, base: &Url, media: &MediaContext) -> 
         let url = base.join(url).ok()?;
         Some(Chosen { density, key: Source::key(&url, cors), url })
     };
-    let picture = doc.node(img).parent.filter(|p| doc.element(*p).is_some_and(|e| &*e.name == "picture"));
-    let sources = picture.into_iter().flat_map(|p| doc.children(p)).take_while(|n| *n != img);
-    for s in sources.filter_map(|n| doc.element(n)).filter(|e| &*e.name == "source") {
+    for s in sources(doc, img) {
         let Some(set) = s.attr("srcset") else { continue };
         let shown = s.attr("media").is_none_or(|m| m.trim().is_empty() || MediaList::parse(&parse_values(m)).matches(media));
         if !shown || !s.attr("type").is_none_or(decodes) {
@@ -252,6 +269,19 @@ mod tests {
         assert_eq!(name("<img srcset='a 100w 50h'>").as_deref(), Some("a"));
         assert_eq!(name("<img src=''>"), None);
         assert_eq!(name("<img src=' '>"), None);
+    }
+
+    /// Every image of a page would read all that comes before it again.
+    #[test]
+    fn many_images_and_sources_in_one_picture_end() {
+        let html = format!("<picture>{}{}</picture>", "<source media='(width: 0px)' srcset=a>".repeat(5000), "<img src=b>".repeat(5000));
+        let doc = oxide_html::parse(&html);
+        let (t, base) = (std::time::Instant::now(), Url::parse("https://a.test/").unwrap());
+        for n in doc.descendants(Document::ROOT).filter(|n| doc.element(*n).is_some_and(|e| &*e.name == "img")) {
+            assert_eq!(choose(&doc, n, &base, &at(800.0, 1.0)).unwrap().url.path(), "/b");
+        }
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        assert_eq!(shown("<picture><source srcset=s><img src=one><img src=two></picture>", at(800.0, 1.0)).unwrap().0, "s");
     }
 
     #[test]

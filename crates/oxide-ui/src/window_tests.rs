@@ -1331,8 +1331,8 @@ mod pictures {
             w.frame();
             w.frame();
             let v = w.view();
-            let quads = w.scene.layers().iter().flat_map(|l| &l.under).map(|q| q.looks());
-            let c = quads.filter(|(r, _)| r.x == v.x && r.w == v.w && r.h == v.h).last().unwrap().1;
+            let mut quads = w.scene.layers().iter().flat_map(|l| &l.under).map(|q| q.looks());
+            let c = quads.rfind(|(r, _)| r.x == v.x && r.w == v.w && r.h == v.h).unwrap().1;
             c.map(|v| (v * 255.0).round() as u8)
         };
         assert_eq!(behind("color-scheme:light dark", true), [0x12, 0x12, 0x12, 255]);

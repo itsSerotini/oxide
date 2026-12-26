@@ -364,7 +364,7 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "object-fit" => s.object_fit.as_str().into(),
         "object-position" => format!("{} {}", lp(s.object_position.0), lp(s.object_position.1)),
         "aspect-ratio" => {
-            let ratio = s.aspect_ratio.ratio.map(|(w, h)| format!("{} / {}", num(w), num(h)));
+            let ratio = s.aspect_ratio.ratio.map(|(w, h)| format!("{w} / {h}"));
             let auto = s.aspect_ratio.auto.then(|| "auto".to_owned());
             auto.into_iter().chain(ratio).collect::<Vec<_>>().join(" ")
         }

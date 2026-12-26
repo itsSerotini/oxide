@@ -820,6 +820,10 @@ fn background_shorthand(v: &[CV], is_mask: bool) -> Option<Vec<(String, Vec<CV>)
     let mut layers = v.split(|c| matches!(c, CV::Token(Token::Comma))).peekable();
     let mut count = 0;
     while let Some(layer) = layers.next() {
+        count += 1;
+        if count > crate::paint::MAX_LAYERS && layers.peek().is_some() {
+            continue;
+        }
         let mut parts: [Vec<CV>; 7] = Default::default();
         let [image, position, size, repeat, origin, clip, attachment] = &mut parts;
         let mut after_slash = false;
@@ -862,9 +866,8 @@ fn background_shorthand(v: &[CV], is_mask: bool) -> Option<Vec<(String, Vec<CV>)
         if image.len() > 1 {
             return Some(Vec::new());
         }
-        count += 1;
         if count > crate::paint::MAX_LAYERS {
-            // (The rest is only read for the colour.)
+            // (The last is only read for the colour.)
             continue;
         }
         let or = ["none", "left", "auto", "repeat", "padding-box", "border-box", "scroll"];
@@ -928,16 +931,7 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "flex-flow" => &["flex-direction", "flex-wrap"],
         "list-style" => &["list-style-type", "list-style-position"],
         "text-decoration" => &["text-decoration-line", "text-decoration-color"],
-        "background" => &[
-            "background-color",
-            "background-image",
-            "background-position",
-            "background-size",
-            "background-repeat",
-            "background-origin",
-            "background-clip",
-            "background-attachment",
-        ],
+        "background" => &BACKGROUND,
         "mask" => &["mask-image", "mask-position", "mask-size", "mask-repeat"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
         "font" => &["font-style", "font-weight", "font-size", "line-height", "font-family"],
@@ -2634,8 +2628,9 @@ fn declare<'a>(
             let mut set = |name: &str, v: &[CV]| {
                 set_name(name);
                 let settled;
-                let v = if (name.contains("color") || matches!(name, "background-image" | "mask-image" | "box-shadow" | "fill"))
-                    && crate::color::unsettled(v, s.dark)
+                // (The value first: that is quicker, and hardly any is.)
+                let v = if crate::color::unsettled(v, s.dark)
+                    && (name.contains("color") || matches!(name, "background-image" | "mask-image" | "box-shadow" | "fill"))
                 {
                     settled = crate::color::settle(v, s.dark, if name == "color" { parent.color } else { s.color });
                     &settled
@@ -2675,6 +2670,15 @@ fn declare<'a>(
                     }
                 }
             };
+            // Mostly only a colour is said, which needs no lists of values for the others.
+            if dname == "background" && wide.is_none() && values::color(&value).is_some() {
+                set("background-color", &value);
+                for name in &BACKGROUND[1..] {
+                    set_name(name);
+                    copy_longhand(name, s, &initial);
+                }
+                continue;
+            }
             match expand(dname, &value, wide.as_deref()) {
                 Some(list) => {
                     if let Some(w) = &mut work {
@@ -2687,6 +2691,18 @@ fn declare<'a>(
         }
     }
 }
+
+/// What `background` sets.
+const BACKGROUND: [&str; 8] = [
+    "background-color",
+    "background-image",
+    "background-position",
+    "background-size",
+    "background-repeat",
+    "background-origin",
+    "background-clip",
+    "background-attachment",
+];
 
 /// What `<meta name=color-scheme>` in the head of document element `html` says.
 fn meta_color_scheme(doc: &Document, html: NodeId) -> Option<&str> {

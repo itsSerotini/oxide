@@ -61,7 +61,7 @@ impl ImageDraw {
         let x = (u1 - u0).abs() * self.width as f32 / (self.rect.w * scale);
         let y = (v1 - v0).abs() * self.height as f32 / (self.rect.h * scale);
         let by = x.max(y);
-        if by > SHRUNK && by.is_finite() { by.log2() } else { 0.0 }
+        if by > SHRUNK && by.is_finite() { by.log2().min(16.0) } else { 0.0 }
     }
 
     /// Whether all its pixels are there, and it isn't larger than a texture can be.
@@ -82,9 +82,10 @@ struct GpuTexture {
     last_used: u64,
 }
 
-/// What a texture takes. (All the smaller copies are a third of it.)
+/// What a texture takes, with its smaller copies.
 fn bytes(t: &GpuTexture) -> u64 {
-    t.size.0 as u64 * t.size.1 as u64 * if t.levels > 1 { 16 } else { 12 } / 3
+    let side = |v: u32, level: u32| u64::from((v >> level).max(1));
+    (0..t.levels.min(32)).map(|l| side(t.size.0, l) * side(t.size.1, l) * 4).sum()
 }
 
 pub(crate) struct ImagePipeline {
@@ -256,6 +257,7 @@ impl ImagePipeline {
             if let Some(t) = self.textures.get_mut(&d.id) {
                 t.last_used = self.frame;
             }
+            let tiled = |axis: usize| [d.uv[axis], d.uv[axis + 2]].iter().any(|v| !(0.0..=1.0).contains(v));
             let (tint, mode) = match d.mask {
                 Some(c) => (c.to_array(), 1.0),
                 None => ([0.0; 4], 0.0),
@@ -265,7 +267,7 @@ impl ImagePipeline {
                 uv: d.uv,
                 clip: [d.clip.x, d.clip.y, d.clip.right(), d.clip.bottom()],
                 tint,
-                params: [d.opacity, mode, level, f32::from(d.uv.iter().any(|v| !(0.0..=1.0).contains(v)))],
+                params: [d.opacity, mode, level, f32::from(tiled(0)) + 2.0 * f32::from(tiled(1))],
                 round: [d.round.x, d.round.y, d.round.w, d.round.h],
                 radii: d.radii,
             });
@@ -400,7 +402,7 @@ impl ImagePipeline {
 fn write(queue: &wgpu::Queue, texture: &wgpu::Texture, d: &ImageDraw) {
     queue.write_texture(
         wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        &d.pixels[..(d.width * d.height * 4) as usize],
+        &d.pixels[..d.width as usize * d.height as usize * 4],
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * d.width), rows_per_image: Some(d.height) },
         wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: 1 },
     );

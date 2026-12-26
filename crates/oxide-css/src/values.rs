@@ -411,8 +411,9 @@ pub fn color_from(c: &CV) -> Option<ColorValue> {
             // Which side it is depends on the element: the cascade puts that one in
             // (`crate::color::settle`), and this is for what isn't one's.
             "light-dark" => {
-                let first = args.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
-                color(first)
+                let mut sides = args.split(|c| matches!(c, CV::Token(Token::Comma)));
+                let (first, second) = (color(sides.next()?)?, color(sides.next()?));
+                (second.is_some() && sides.next().is_none()).then_some(first)
             }
             _ => crate::color::function(c).map(ColorValue::Rgba),
         },

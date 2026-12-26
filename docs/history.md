@@ -610,7 +610,7 @@ How it is built: HANDOFF §6o. Open:
 | 18-B | "Block all" cookies | Blocks cookies only: `localStorage` still works on the page |
 | 18-C | Dark pages | Sites that follow `prefers-color-scheme` go dark; a page without colours of its own stays white (`color-scheme` isn't applied to the canvas) |
 | 18-D | Clearing on exit | Doesn't happen when Oxide is killed or the computer goes off. Open tabs stay, without their back lists |
-| 18-E | Zoom | The address shown for a link under the pointer grows with the page. `devicePixelRatio` has the zoom, not the screen's scale (as before) |
+| 18-E | Zoom | The address shown for a link under the pointer grows with the page. `devicePixelRatio` has the zoom, not the screen's scale (as before; both since Phase 22) |
 | 18-F | "Only secure" | Its error page has no button to allow the site: that is under Privacy and sites |
 | 18-G | Language | Of pages only: Oxide itself speaks English |
 | 18-H | ✅ Older faults found on the way | Fixed before Phase 19: a site gets no `Strict` cookies (nor `Lax` ones for things in a page) once a redirect led over another site (HANDOFF §6l); an IP address or a trailing dot in a cookie's `Domain`; a damaged date in the list of downloads; timers with enormous delays, in workers too; the waiting wheel turn in split view; the background of `<body>` fills the page, and fields have a text colour of their own |
@@ -687,6 +687,24 @@ How it is built and what was checked: HANDOFF §6r.
 | 21-e ✅ (16-G, 14-E) | Names of frames and tabs | Links, forms and `window.open`, which returns the window; `opener`, `close()` |
 | 21-f ✅ (19-B) | "Save As" remembers its place | A setting, *Settings → Downloads* |
 | 21-g ✅ (18-F) | "Open without protection" | Only on Oxide's own error page, only for that error |
+
+### Phase 22 as it was done (2026-12-26) — pictures as they should be
+
+How it is built and what was checked: HANDOFF §6s.
+
+| # | Part | Result |
+|---|---|---|
+| 22-1 ✅ | Moving pictures | GIF, WebP and APNG, in `<img>` and backgrounds, at their own speed and as often as they say; still when out of view or with reduced motion; memory limited |
+| 22-2 ✅ | `<picture>`, `srcset`, `sizes` | `x` and `w`, `media`, `type`, `currentSrc`; another picture when window or zoom change. One function decides for browser and page |
+| 22-3 ✅ | AVIF | `rusty_av1d` (BSD-2-Clause), in the page's process, like every other picture now |
+| 22-4 ✅ | `object-fit`, `object-position`, `aspect-ratio` | Also in flex and grid |
+| 22-a ✅ | Inset shadows | |
+| 22-b ✅ | Several backgrounds, `-clip`, `-origin`, `-attachment`, `space` and `round`, radial gradient sizes | |
+| 22-c ✅ | `oklch()`, `oklab()`, `lab()`, `lch()`, `color()`, `color-mix()`, `light-dark()` | Shown in sRGB |
+| 22-d ✅ (18-C) | Dark pages | `color-scheme` reaches the canvas |
+| 22-e ✅ | Mipmaps | |
+| 22-f ✅ | Canvas: pictures, videos, patterns, shadows, `createImageBitmap` | Shut by what another origin's picture touches |
+| 22-g ✅ (19-H) | Lone table cells and rows | |
 
 ## Milestone 4 — Performance (interleave with 2–3)
 
