@@ -1117,10 +1117,9 @@ impl WindowState {
     }
 
     /// Forwards a key to the focused page, if any. Returns whether it was sent.
-    /// The page keys go to: the one clicked last, else the active tab (a page has the
-    /// keyboard after it loads, until the user clicks the chrome).
+    /// The page keys go to, see [`Shell::key_target`].
     fn key_target(&self) -> Option<TabId> {
-        self.page_focus.or_else(|| self.shell.browser.active_tab().map(|t| t.id))
+        self.shell.key_target(self.page_focus)
     }
 
     fn page_key(&mut self, event: &KeyEvent, down: bool) -> bool {

@@ -1086,3 +1086,18 @@ fn a_site_can_be_opened_without_protection() {
         assert_eq!(allows(&press(&mut w, "plain")), there);
     }
 }
+
+/// What is typed goes to the tab the user sees, not to one they clicked in before.
+#[test]
+fn keys_go_to_the_tab_in_front() {
+    let mut w = Window::new("<input>");
+    let (first, s) = (w.tab, &mut w.shell);
+    assert_eq!(s.key_target(Some(first)), Some(first));
+    let second = s.browser.open_tab("https://other.test/");
+    assert_eq!(s.key_target(Some(first)), Some(second));
+    s.browser.workspace_mut().split = Some(first);
+    assert_eq!(s.key_target(Some(first)), Some(first), "both are seen");
+    // A frame that is gone has no keyboard.
+    let gone = TabId(oxide_core::frames::FRAME_ID_BASE + 7);
+    assert_eq!(s.key_target(Some(gone)), Some(second));
+}

@@ -801,6 +801,21 @@ mod tests {
         assert_eq!((b.url(tab), b.tabs()), ("/".to_string(), n));
     }
 
+    /// Even beside others of its own site.
+    #[test]
+    fn a_sandboxed_frame_leads_only_itself() {
+        const OUTER: &str = "<title>ready</title><iframe name=f sandbox='allow-scripts allow-same-origin' src='OTHER/inner'></iframe>
+            <iframe name=g src='OTHER/page?g'></iframe>";
+        let mut b = Bench::new("leads", OUTER, INNER);
+        let (f, g) = (b.frame_named("f"), b.frame_named("g"));
+        b.until(|b| b.url(g) == "/page?g");
+        b.click(f, "beside");
+        b.settle();
+        assert_eq!(b.url(g), "/page?g");
+        b.click(f, "self");
+        b.until(|b| b.url(f) == "/page?1");
+    }
+
     #[test]
     fn a_window_and_its_opener() {
         let mut b = Bench::new("opener", WINDOWS, INNER);

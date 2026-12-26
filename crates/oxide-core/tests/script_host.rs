@@ -121,6 +121,20 @@ fn timers_keep_running_after_load() {
     assert_eq!(last, "3");
 }
 
+/// A page that is ready just as the user goes on has no place in the tab any more: what is
+/// typed or said to the next one mustn't reach it.
+#[test]
+fn a_page_that_comes_too_late_gets_no_tab() {
+    let mut loader = Loader::new(HttpsMode::HttpsOnly, Arc::new(|| {})).unwrap();
+    let tab = TabId(1);
+    loader.start(tab, 1, data_url("<p>first</p>"), MediaContext::default());
+    // (It is done, and nobody has looked yet.)
+    std::thread::sleep(Duration::from_millis(500));
+    loader.start(tab, 2, data_url("<p>second</p>"), MediaContext::default());
+    loader.drain();
+    assert_ne!(loader.host(tab).map(|h| h.nav()), Some(1));
+}
+
 #[test]
 fn pages_without_scripts_still_get_a_page_thread() {
     let (loader, tab, _page) = load("<p>static</p>");

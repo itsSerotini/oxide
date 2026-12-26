@@ -374,7 +374,8 @@ impl FrameTree {
             return Some(false);
         }
         let top = !is_frame(to);
-        if self.root_of(from) != self.root_of(to) || top && self.frames.get(&from).is_some_and(|f| f.sandbox.no_top) {
+        let kept = self.frames.get(&from).is_some_and(|f| if top { f.sandbox.no_top } else { f.sandbox.on });
+        if self.root_of(from) != self.root_of(to) || kept {
             return None;
         }
         let (_, page) = self.page_at(from, page_of)?;

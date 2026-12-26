@@ -115,8 +115,32 @@ impl Document {
         up.is_some_and(|s| {
             self.element(s)
                 .is_some_and(|e| &*e.name == "select" && e.attr("multiple").is_none() && e.attr("size").is_none_or(|v| v.trim() == "1"))
+                && self.may_be_first(n, s)
                 && self.shown_option(s) == Some(n)
         })
+    }
+
+    /// Whether an option is enabled and none before it in its select is, as only the first
+    /// such one is shown unasked. (Going by the ones just before it, a long list is looked at
+    /// once in all, and not once for each option.)
+    fn may_be_first(&self, n: NodeId, select: NodeId) -> bool {
+        let enabled = |n: NodeId| self.element(n).is_some_and(|e| &*e.name == "option" && e.attr("disabled").is_none());
+        if !enabled(n) {
+            return false;
+        }
+        let mut at = n;
+        loop {
+            while let Some(before) = self.node(at).prev_sibling {
+                if enabled(before) || self.descendants(before).any(enabled) {
+                    return false;
+                }
+                at = before;
+            }
+            match self.node(at).parent {
+                Some(p) if p != select => at = p,
+                _ => return true,
+            }
+        }
     }
 
     /// Gives the copy of a subtree (as [`Document::clone_node`] made it) the state of the
@@ -166,5 +190,20 @@ mod tests {
         d.set_checked(o[2], Some(true));
         assert_eq!(o.iter().map(|&n| d.matches_checked(n)).collect::<Vec<_>>(), [false, false, true]);
         assert_eq!(d.shown_option(s), Some(o[2]));
+    }
+
+    /// Every option of a long list is asked: that takes no look at all of them each time.
+    #[test]
+    fn long_lists_are_quick() {
+        for (start, first) in [("", 0), ("<option>a", 0), ("<option disabled>a", 1)] {
+            let rest = if start.contains("disabled") { "<option disabled>b" } else { "<option>b" };
+            let d = crate::parse(&format!("<select>{start}{}<option>z</select>", rest.repeat(60_000)));
+            let s = d.find_element("select").unwrap();
+            let o: Vec<NodeId> = d.descendants(s).filter(|&n| d.element(n).is_some_and(|e| &*e.name == "option")).collect();
+            let begun = std::time::Instant::now();
+            let on: Vec<usize> = (0..o.len()).filter(|&i| d.matches_checked(o[i])).collect();
+            assert_eq!(on, [if first == 0 { 0 } else { o.len() - 1 }]);
+            assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
+        }
     }
 }

@@ -553,11 +553,23 @@ impl Shell {
         .flatten()
     }
 
-    /// Whether the page of `tab` (or of a frame) at its navigation `nav` is to be seen.
-    pub fn on_screen(&self, tab: TabId, nav: u64) -> bool {
+    /// Whether a tab, or the one a frame is in, is in front.
+    pub fn in_front(&self, tab: TabId) -> bool {
         let root = self.frames.root_of(tab);
         let ws = self.browser.workspace();
-        (ws.active == Some(root) || ws.split == Some(root)) && self.page_of(tab).is_some_and(|(n, _)| n == nav)
+        ws.active == Some(root) || ws.split == Some(root)
+    }
+
+    /// Whether the page of `tab` (or of a frame) at its navigation `nav` is to be seen.
+    pub fn on_screen(&self, tab: TabId, nav: u64) -> bool {
+        self.in_front(tab) && self.page_of(tab).is_some_and(|(n, _)| n == nav)
+    }
+
+    /// The page that keys go to: the one clicked last (`clicked`) as long as it is there to be
+    /// seen, else that of the tab in front (it has the keyboard after it loads).
+    pub fn key_target(&self, clicked: Option<TabId>) -> Option<TabId> {
+        let there = |t: &TabId| self.in_front(*t) && (!oxide_core::frames::is_frame(*t) || self.frames.get(*t).is_some());
+        clicked.filter(there).or_else(|| self.browser.active_tab().map(|t| t.id))
     }
 
     /// The same for the picker of a colour or date. There is one at a time.

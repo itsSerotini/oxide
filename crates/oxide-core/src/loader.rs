@@ -206,6 +206,8 @@ pub struct Loader {
     watchdog: WatchdogConfig,
     /// DevTools' console and network log, per tab.
     logs: HashMap<TabId, SharedLog>,
+    /// The newest load of each tab and frame.
+    newest: HashMap<TabId, u64>,
     /// Those of the pages that are still there while another loads in their tab.
     old_logs: HashMap<TabId, SharedLog>,
     /// Every origin's `localStorage` (persisted in the profile).
@@ -250,6 +252,7 @@ impl Loader {
             job: None,
             watchdog: WatchdogConfig::default(),
             logs: HashMap::new(),
+            newest: HashMap::new(),
             old_logs: HashMap::new(),
             storage,
             downloads,
@@ -432,6 +435,7 @@ impl Loader {
         let log = TabLog::shared();
         let net = self.net.with_observer(crate::devtools::observer(&log));
         self.logs.insert(tab, log);
+        self.newest.insert(tab, nav);
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         let progress_tx = tx.clone();
@@ -515,6 +519,7 @@ impl Loader {
         for t in dead {
             self.cancel(t);
         }
+        self.newest.retain(|t, _| keep(*t));
     }
 
     /// Events that arrived since the last call. A finished load starts the page's
@@ -523,11 +528,18 @@ impl Loader {
         // Tasks stay registered after `Done`: they keep loading images until replaced.
         let events: Vec<LoadEvent> = self.rx.try_iter().map(|(e, _)| e).collect();
         for e in &events {
-            // A hung renderer is stopped right away: dropping its handle kills the process.
-            if let LoadEvent::Hung { tab, nav, .. } = e
+            // A renderer that hangs, or sends what none of ours would, is stopped right away:
+            // dropping its handle kills the process.
+            if let LoadEvent::Hung { tab, nav, .. } | LoadEvent::Crashed { tab, nav, .. } = e
                 && self.hosts.get(tab).is_some_and(|h| h.nav() == *nav)
             {
                 self.hosts.remove(tab);
+            }
+            // One that was ready just as the next began: the tab is no longer its place.
+            if let LoadEvent::Done { tab, nav, .. } = e
+                && self.newest.get(tab) != Some(nav)
+            {
+                continue;
             }
             if let LoadEvent::Done { tab, result: Err(PageError::File(_)), .. } = e {
                 if let Some(log) = self.old_logs.remove(tab) {

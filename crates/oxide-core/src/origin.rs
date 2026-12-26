@@ -74,6 +74,8 @@ pub struct Sandbox {
     pub no_scripts: bool,
     /// No `allow-downloads`.
     pub no_downloads: bool,
+    /// There is one: it leads no frame but itself and those inside it.
+    pub on: bool,
     /// No `allow-popups`.
     pub no_popups: bool,
     /// No `allow-top-navigation` (with or without `-by-user-activation`: it always takes that).
@@ -86,6 +88,7 @@ impl Sandbox {
         let Some(v) = value else { return Self::default() };
         let allows = |k: &str| v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(k));
         Self {
+            on: true,
             opaque: !allows("allow-same-origin"),
             no_scripts: !allows("allow-scripts"),
             no_downloads: !allows("allow-downloads"),
@@ -99,6 +102,7 @@ impl Sandbox {
             opaque: self.opaque || outer.opaque,
             no_scripts: self.no_scripts || outer.no_scripts,
             no_downloads: self.no_downloads || outer.no_downloads,
+            on: self.on || outer.on,
             no_popups: self.no_popups || outer.no_popups,
             no_top: self.no_top || outer.no_top,
         }
@@ -126,15 +130,18 @@ mod tests {
     #[test]
     fn sandboxes() {
         assert_eq!(Sandbox::parse(None), Sandbox::default());
-        assert_eq!(Sandbox::parse(Some("")), Sandbox { opaque: true, no_scripts: true, no_downloads: true, no_popups: true, no_top: true });
+        assert_eq!(
+            Sandbox::parse(Some("")),
+            Sandbox { on: true, opaque: true, no_scripts: true, no_downloads: true, no_popups: true, no_top: true }
+        );
         assert_eq!(
             Sandbox::parse(Some("Allow-Scripts allow-same-origin allow-downloads allow-popups allow-top-navigation")),
-            Sandbox::default()
+            Sandbox { on: true, ..Sandbox::default() }
         );
         let inner = Sandbox::parse(None).within(Sandbox::parse(Some("allow-scripts")));
         assert_eq!(
             inner,
-            Sandbox { opaque: true, no_scripts: false, no_downloads: true, no_popups: true, no_top: true },
+            Sandbox { on: true, opaque: true, no_scripts: false, no_downloads: true, no_popups: true, no_top: true },
             "frames inside are as sandboxed"
         );
     }
