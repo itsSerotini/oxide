@@ -1518,3 +1518,430 @@ fn wide_pages_scroll_sideways() {
     w.frame();
     assert_eq!(w.shell.views[&w.tab].1.0, 0.0);
 }
+
+// ---------------------------------------------------------------------------------------
+// History and bookmarks
+
+mod library {
+    use oxide_core::HistoryEntry;
+    use oxide_core::bookmarks::{BAR, Edit, OTHER};
+
+    use super::*;
+    use crate::commands::Command;
+    use crate::library::bookmarks::FileAction;
+    use crate::ui::{Id, id};
+
+    const DAY: i64 = 86_400_000;
+
+    fn window() -> Window {
+        let mut w = Window::new("<p>x</p>");
+        w.shell.reduced_motion = true;
+        let now = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let entry = |url: &str, title: &str, ago| HistoryEntry { url: url.into(), title: title.into(), visits: 1, last: now - ago };
+        w.shell.browser.history = vec![
+            entry("https://a.test/one", "First <b>page", 0),
+            entry("https://b.test/two", "Second\npage", 1),
+            entry("https://old.test/", "Old", 3 * DAY),
+        ];
+        w.shell.browser.take_profile_changes();
+        w
+    }
+
+    impl Window {
+        /// Draws a frame and does what the user asked for in it; returns what the window is to do.
+        fn step(&mut self) -> Vec<FileAction> {
+            let mut actions = Vec::new();
+            let mut ui = Ui::new(&mut self.scene, &mut self.text, self.shell.theme(), &self.input, &mut self.state, Instant::now());
+            crate::chrome::build(&mut ui, &mut self.shell, 1000.0, 800.0, &mut actions);
+            ui.finish();
+            self.input.end_frame();
+            let mut files = Vec::new();
+            for a in actions {
+                if let Action::MarkFile(f) = &a {
+                    files.push(f.clone());
+                }
+                self.shell.apply(a, Instant::now());
+            }
+            files
+        }
+
+        /// Where something is; `None` if it isn't on the screen.
+        fn find_at(&mut self, id: Id) -> Option<Rect> {
+            (self.state.focus, self.state.focus_visible, self.state.focus_rect) = (Some(id), true, None);
+            self.step();
+            let r = self.state.focus_rect;
+            self.state.focus = None;
+            r
+        }
+
+        #[track_caller]
+        fn press(&mut self, id: Id) -> Vec<FileAction> {
+            let at = self.find_at(id).expect("it is on the screen").center();
+            self.tap(at)
+        }
+
+        fn tap(&mut self, at: Point) -> Vec<FileAction> {
+            (self.input.mouse, self.input.mouse_moved) = (Some(at), true);
+            self.step();
+            self.step();
+            (self.input.down, self.input.pressed) = (true, true);
+            self.step();
+            (self.input.down, self.input.released) = (false, true);
+            let files = self.step();
+            self.step();
+            files
+        }
+
+        fn write(&mut self, text: &str) {
+            self.input.keys = vec![EditKey::Insert(text.into())];
+            self.step();
+            self.step();
+        }
+
+        fn open_page(&mut self, cmd: Command) {
+            self.shell.run(cmd, Instant::now());
+            self.step();
+            self.step();
+        }
+
+        fn row(&mut self, id: i64) -> Option<Rect> {
+            self.find_at(crate::ui::id(("bookmarks.row", id)))
+        }
+
+        fn names(&self, folder: i64) -> Vec<String> {
+            self.shell.browser.bookmarks.in_folder(folder).map(|m| m.title.clone()).collect()
+        }
+
+        fn url(&self) -> String {
+            self.shell.browser.active_tab().unwrap().url().to_string()
+        }
+
+        fn mark(&mut self, parent: i64, name: &str) -> i64 {
+            let next = self.shell.browser.bookmarks.next();
+            let edit = match name.strip_prefix('/') {
+                Some(f) => Edit::AddFolder { parent, at: None, title: f.into() },
+                None => Edit::Add { parent, at: None, url: format!("https://{name}.test/"), title: name.into() },
+            };
+            assert!(self.shell.edit_bookmarks(edit));
+            next
+        }
+
+        fn carry(&mut self, from: Point, to: Point) {
+            (self.input.mouse, self.input.mouse_moved) = (Some(from), true);
+            self.step();
+            (self.input.down, self.input.pressed) = (true, true);
+            self.step();
+            for t in [0.5, 1.0] {
+                self.input.mouse = Some(Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t));
+                self.input.mouse_moved = true;
+                self.step();
+            }
+            (self.input.down, self.input.released) = (false, true);
+            self.step();
+            self.step();
+        }
+    }
+
+    fn day_of(w: &Window, url: &str) -> String {
+        let wanted = oxide_core::past::Wanted { most: 100, ..Default::default() };
+        let found = oxide_core::past::in_memory(&w.shell.browser.history, &wanted);
+        found.visits.into_iter().find(|v| v.url == url).unwrap().day
+    }
+
+    fn been(w: &Window) -> Vec<&str> {
+        w.shell.browser.history.iter().map(|h| h.url.as_str()).collect()
+    }
+
+    #[test]
+    fn the_history_is_searched_opened_and_deleted() {
+        let mut w = window();
+        w.open_page(Command::History);
+        assert_eq!(w.url(), "oxide://history");
+        assert_eq!(w.shell.browser.active_tab().unwrap().title, "History");
+        let row = |w: &Window, url: &str| id(("history.row", (&day_of(w, url), &url.to_string())));
+        let (one, old) = (row(&w, "https://a.test/one"), row(&w, "https://old.test/"));
+        // What is typed at once is searched for.
+        w.write("old");
+        assert!(w.find_at(one).is_none() && w.find_at(old).is_some());
+        w.press(id("history.search"));
+        w.input.keys = vec![EditKey::Escape];
+        w.step();
+        w.step();
+        assert!(w.find_at(one).is_some(), "Escape empties the field");
+        // One, by the button at the end of its row.
+        let key = (&day_of(&w, "https://b.test/two"), &"https://b.test/two".to_string());
+        w.press(id(("history.delete", key)));
+        assert_eq!(been(&w), ["https://a.test/one", "https://old.test/"]);
+        // A day, which asks first.
+        let day = day_of(&w, "https://old.test/");
+        w.press(id(("history.day", day.as_str())));
+        assert_eq!(been(&w).len(), 2);
+        w.press(id(("history.day", day.as_str())));
+        assert_eq!(been(&w), ["https://a.test/one"]);
+        // And it opens what it shows.
+        w.press(one);
+        assert_eq!(w.url(), "https://a.test/one");
+    }
+
+    #[test]
+    fn many_pages_are_deleted_together() {
+        let mut w = window();
+        w.open_page(Command::History);
+        for url in ["https://a.test/one", "https://old.test/"] {
+            let key = (&day_of(&w, url), &url.to_string());
+            w.press(id(("history.tick", key)));
+        }
+        w.press(id(("history.chosen", 0usize)));
+        assert_eq!(been(&w).len(), 3, "it asks first");
+        w.press(id(("history.chosen", 0usize)));
+        assert_eq!(been(&w), ["https://b.test/two"]);
+        // Those a search found.
+        w.press(id("history.search"));
+        w.write("second");
+        w.press(id(("history.do", 1usize)));
+        w.press(id(("history.chosen", 0usize)));
+        assert!(been(&w).is_empty());
+        // What is deleted isn't proposed either.
+        w.shell.palette.show(None, crate::palette::Target::CurrentTab, Instant::now());
+        w.shell.palette.insert("b.te");
+        w.step();
+        assert!(w.shell.palette.completion.is_none());
+        assert!(w.shell.palette.items.iter().all(|i| i.kind != "History"));
+    }
+
+    #[test]
+    fn a_long_history_is_drawn_where_it_is_seen() {
+        let mut w = window();
+        let last = w.shell.browser.history[0].last;
+        w.shell.browser.history = (0..5000)
+            .map(|i| HistoryEntry { url: format!("https://p{i}.test/"), title: format!("Page {i}"), visits: 1, last: last - i })
+            .collect();
+        w.open_page(Command::History);
+        let drawn = |w: &Window| w.scene.layers().iter().map(|l| l.text.len()).sum::<usize>();
+        assert!(drawn(&w) < 400, "{}", drawn(&w));
+        // It gets longer as the user goes on.
+        let tab = w.shell.browser.active_tab().unwrap().id;
+        let short = w.shell.page_height[&tab];
+        w.shell.page_scroll.insert(tab, short);
+        for _ in 0..4 {
+            w.step();
+        }
+        assert!(w.shell.page_height[&tab] > short * 1.5);
+        assert!(drawn(&w) < 400);
+    }
+
+    #[test]
+    fn bookmarks_go_into_folders_and_in_order() {
+        let mut w = window();
+        w.shell.browser.bookmarks = Default::default();
+        let ids: Vec<i64> = ["a", "b", "/f", "c"].iter().map(|n| w.mark(BAR, n)).collect();
+        w.open_page(Command::Bookmarks);
+        let at = |w: &mut Window, i: usize| w.row(ids[i]).unwrap();
+        // The last before the first.
+        let (from, to) = (at(&mut w, 3).center(), at(&mut w, 0));
+        w.carry(from, Point::new(from.x, to.y + 2.0));
+        assert_eq!(w.names(BAR), ["c", "a", "b", "f"]);
+        assert_eq!(w.url(), "oxide://bookmarks", "a drag opens nothing");
+        // Into the folder.
+        let (from, to) = (at(&mut w, 0).center(), at(&mut w, 2).center());
+        w.carry(from, to);
+        assert_eq!((w.names(BAR), w.names(ids[2])), (vec!["c".into(), "b".into(), "f".into()], vec!["a".to_string()]));
+        // A press opens the folder, and what is in it can be moved by the keyboard's way as well.
+        w.press(id(("bookmarks.row", ids[2])));
+        assert!(w.row(ids[0]).is_some() && w.row(ids[1]).is_none());
+        w.press(id(("bookmarks.tick", ids[0])));
+        w.press(id(("bookmarks.chosen", 1usize)));
+        w.press(id(("bookmarks.way", &BAR)));
+        w.press(id(("bookmarks.moving", 0usize)));
+        assert_eq!(w.names(BAR), ["c", "b", "f", "a"]);
+        // By name.
+        w.press(id(("bookmarks.do", 1usize)));
+        assert_eq!(w.names(BAR), ["f", "a", "b", "c"], "folders first");
+        w.press(id(("bookmarks.row", ids[1])));
+        assert_eq!(w.url(), "https://b.test/");
+    }
+
+    #[test]
+    fn a_bookmark_is_renamed_and_deleted() {
+        let mut w = window();
+        w.shell.browser.bookmarks = Default::default();
+        let (a, b) = (w.mark(BAR, "a"), w.mark(BAR, "b"));
+        w.open_page(Command::Bookmarks);
+        w.press(id(("bookmarks", "edit", a)));
+        // The keyboard is at the name, and what is typed takes its place.
+        w.write("New <i>name");
+        w.press(id(("bookmarks.field", "url", a)));
+        w.input.keys = vec![EditKey::SelectAll, EditKey::Insert("javascript://x.test/%0aalert(1)".into())];
+        w.step();
+        w.step();
+        w.press(id(("bookmarks.edit", 0usize)));
+        assert_eq!(w.names(BAR), ["a", "b"], "a script is no bookmark");
+        w.press(id(("bookmarks.field", "url", a)));
+        w.input.keys = vec![EditKey::SelectAll, EditKey::Insert("new.test/x".into()), EditKey::Enter { ctrl: false }];
+        w.step();
+        w.step();
+        let m = w.shell.browser.bookmarks.get(a).unwrap().clone();
+        assert_eq!((m.title.as_str(), m.url.as_deref()), ("New <i>name", Some("https://new.test/x")));
+        // Up and down without a drag.
+        w.press(id(("bookmarks", "edit", a)));
+        w.press(id(("bookmarks.edit", 3usize)));
+        assert_eq!(w.names(BAR), ["b", "New <i>name"]);
+        w.press(id(("bookmarks.edit", 1usize)));
+        w.press(id(("bookmarks", "delete", b)));
+        assert_eq!(w.names(BAR), ["New <i>name"]);
+        // A folder with something in it says what goes.
+        let f = w.mark(BAR, "/f");
+        w.mark(f, "in");
+        w.mark(f, "in2");
+        w.press(id(("bookmarks", "delete", f)));
+        assert_eq!(w.names(BAR).len(), 2);
+        w.press(id(("bookmarks.chosen", 0usize)));
+        w.press(id(("bookmarks.chosen", 0usize)));
+        assert_eq!(w.names(BAR).len(), 1);
+    }
+
+    #[test]
+    fn a_new_folder_gets_its_name_and_a_file_comes_in() {
+        let mut w = window();
+        w.open_page(Command::Bookmarks);
+        w.press(id(("bookmarks.do", 0usize)));
+        w.write("Recipes");
+        w.input.keys = vec![EditKey::Enter { ctrl: false }];
+        w.step();
+        w.step();
+        assert_eq!(w.names(BAR).last().map(String::as_str), Some("Recipes"));
+        assert_eq!(w.press(id(("bookmarks.do", 2usize))), [FileAction::Import(None)]);
+        assert_eq!(w.press(id(("bookmarks.do", 3usize))), [FileAction::Export(None)]);
+        let file = b"<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><DT><H3>F</H3><DL><DT><A HREF=\"https://in.test/\">In</A>\
+                     <DT><A HREF=\"javascript:alert(1)\">Bad</A></DL></DL>";
+        let read = oxide_core::bookmark_file::read(file).unwrap();
+        w.shell.bookmarks_page.imported(&read);
+        w.shell.edit_bookmarks(Edit::Import { title: "Imported".into(), items: read.items });
+        w.step();
+        assert_eq!(w.names(OTHER), ["Imported"]);
+        assert!(w.shell.browser.is_bookmarked("https://in.test/"));
+        assert!(w.shell.bookmarks_page.note.as_deref().is_some_and(|n| n.contains("1 bookmark") && n.contains("1 was left out")));
+        // A search finds it wherever it is.
+        w.press(id("bookmarks.search"));
+        w.write("in.test");
+        let of = w.shell.browser.bookmarks.links().find(|(u, _)| *u == "https://in.test/").unwrap().1.id;
+        assert!(w.row(of).is_some());
+    }
+
+    #[test]
+    fn the_bar_opens_bookmarks_and_folders() {
+        let mut w = window();
+        w.shell.browser.bookmarks = Default::default();
+        let (a, f) = (w.mark(BAR, "a"), w.mark(BAR, "/f"));
+        let (g, deep) = (w.mark(f, "/g"), w.mark(f, "in"));
+        let deepest = w.mark(g, "deep");
+        assert!(w.find_at(id(("bar", a))).is_none(), "there is none unless the user wants one");
+        let tall = w.view().h;
+        w.shell.run(Command::ToggleBookmarksBar, Instant::now());
+        w.step();
+        w.step();
+        assert!(w.view().h < tall && w.view().h > tall - 40.0);
+        w.press(id(("bar", a)));
+        assert_eq!(w.url(), "https://a.test/");
+        let r = w.find_at(id(("bar", f))).unwrap();
+        w.press(id(("bar", f)));
+        let menu = w.shell.bar_menu.clone().expect("a list");
+        // The keyboard goes into the folder in it and back.
+        let marks = w.shell.browser.bookmarks.clone();
+        let mut m = menu.clone();
+        m.step(&marks, 1);
+        assert_eq!(m.choose(&marks, false, false), None);
+        assert!(matches!(m.choose(&marks, false, false), Some(Action::Go { url, .. }) if url == "https://deep.test/"));
+        assert!(m.leave() && !m.leave());
+        // With the pointer; the rows take no keyboard focus, so their places are looked for.
+        let found = |w: &mut Window, of: i64| {
+            (0..60).map(|i| Point::new(r.x + 60.0, r.y + i as f32 * 8.0)).find(|p| {
+                w.input.mouse = Some(*p);
+                w.step();
+                w.state.hot == Some(id(("bar.row", of)))
+            })
+        };
+        let at = found(&mut w, g).expect("the folder");
+        w.tap(at);
+        let at = found(&mut w, deepest).expect("what is in it");
+        w.tap(at);
+        assert_eq!(w.url(), "https://deep.test/");
+        assert!(w.shell.bar_menu.is_none());
+        // A press beside the list only closes it.
+        w.press(id(("bar", f)));
+        w.tap(Point::new(800.0, 600.0));
+        assert!(w.shell.bar_menu.is_none() && w.url() == "https://deep.test/");
+        // The other button is for changing it.
+        let r = w.find_at(id(("bar", f))).unwrap();
+        (w.input.mouse, w.input.mouse_moved) = (Some(r.center()), true);
+        w.step();
+        w.input.other_buttons = vec![(2, true)];
+        w.step();
+        w.step();
+        assert_eq!(w.url(), "oxide://bookmarks");
+        assert!(w.find_at(id(("bookmarks.field", "title", f))).is_some());
+        let _ = deep;
+    }
+
+    /// More bookmarks than fit are in a list at the end of the bar.
+    #[test]
+    fn what_does_not_fit_on_the_bar_is_in_a_list() {
+        let mut w = window();
+        let ids: Vec<i64> = (0..40).map(|i| w.mark(BAR, &format!("mark-number-{i}"))).collect();
+        w.shell.settings.set("layout.bookmarks", "1");
+        w.step();
+        w.step();
+        assert!(w.find_at(id(("bar", ids[0]))).is_some() && w.find_at(id(("bar", ids[39]))).is_none());
+        w.press(id("bar.more"));
+        let mut m = w.shell.bar_menu.clone().expect("a list");
+        m.step(&w.shell.browser.bookmarks, -1);
+        let last = m.choose(&w.shell.browser.bookmarks, false, true);
+        assert!(matches!(last, Some(Action::Go { url, new_tab: true }) if url == "https://mark-number-39.test/"));
+    }
+
+    /// No page leads to them, and none of the user's own pages can be shown in one.
+    #[test]
+    fn pages_do_not_reach_them() {
+        let mut w = Window::new("<a href=oxide://bookmarks>x</a><iframe src=oxide://history></iframe>");
+        let tab = w.tab;
+        for url in ["oxide://history", "oxide://bookmarks", "OXIDE:history"] {
+            for new_tab in [false, true] {
+                w.shell.apply(Action::Navigate { tab, url: url.into(), new_tab }, Instant::now());
+                w.frame();
+                assert!(w.shell.browser.workspace().tabs.iter().all(|t| !t.url().to_lowercase().starts_with("oxide:h")));
+                assert!(w.shell.browser.workspace().tabs.iter().all(|t| !t.url().starts_with("oxide://b")));
+            }
+        }
+    }
+
+    /// Ctrl+F is the window's own pages' own search, and does nothing to a page later on.
+    #[test]
+    fn find_is_the_search_of_these_pages() {
+        let mut w = window();
+        for (cmd, field) in [(Command::History, "history.search"), (Command::Bookmarks, "bookmarks.search")] {
+            w.open_page(cmd);
+            w.state.focus = None;
+            w.shell.run(Command::Find, Instant::now());
+            w.step();
+            assert_eq!(w.state.focus, Some(id(field)));
+            assert!(!w.shell.focus_search);
+        }
+        w.shell.browser.activate(w.tab);
+        w.step();
+        w.shell.focus_search = true;
+        w.step();
+        assert!(!w.shell.focus_search);
+    }
+
+    #[test]
+    fn the_star_puts_bookmarks_where_the_user_wants() {
+        let mut w = window();
+        w.shell.browser.bookmarks = Default::default();
+        w.shell.settings.set("bookmarks.folder", "other");
+        w.shell.run(Command::ToggleBookmark, Instant::now());
+        assert_eq!((w.names(BAR).len(), w.names(OTHER).len()), (0, 1));
+        assert!(w.shell.is_bookmarked());
+        w.shell.run(Command::ToggleBookmark, Instant::now());
+        assert!(!w.shell.is_bookmarked() && w.shell.browser.bookmarks.is_empty());
+    }
+}
