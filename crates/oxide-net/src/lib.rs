@@ -17,6 +17,7 @@ mod download;
 pub mod filter;
 pub mod resume;
 pub mod schema;
+pub mod upload;
 pub mod websocket;
 
 pub use client::{

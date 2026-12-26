@@ -17,6 +17,7 @@ use oxide_html::{Document, FormState, NodeData, NodeId};
 use url::Url;
 
 use crate::engine::{Call, Error, Native, Result, Value};
+use crate::forms::{self, BodyPart};
 
 /// What a page does to the tab's session history. A document numbers its own entries,
 /// from 0 for the one it was loaded into.
@@ -46,8 +47,13 @@ pub enum HostRequest {
     Navigate(String),
     /// The same, in place of the current history entry (`location.replace()`, a reload).
     Replace(String),
-    /// Open a new tab at this address (a `target=_blank` link, `window.open()`).
-    OpenTab(String),
+    /// Show something in another window (a link or form with a `target`, `window.open()`).
+    OpenTab(OpenTab),
+    /// Something else for another window.
+    TellWindow {
+        target: MessageTarget,
+        ask: WindowAsk,
+    },
     /// Save what is at this address of the page's origin (a link with `download`).
     Download {
         url: String,
@@ -70,7 +76,7 @@ pub enum HostRequest {
     Submit {
         url: String,
         content_type: String,
-        body: Vec<u8>,
+        body: Vec<BodyPart>,
     },
     /// `fetch()` / XHR: answer with [`crate::Runtime::complete_fetch`]. `mode` and
     /// `credentials` are the Fetch API's (`cors`/`no-cors`/`same-origin`,
@@ -79,7 +85,7 @@ pub enum HostRequest {
         id: u32,
         url: String,
         method: String,
-        body: Option<Vec<u8>>,
+        body: Option<Vec<BodyPart>>,
         headers: Vec<(String, String)>,
         mode: String,
         credentials: String,
@@ -95,8 +101,8 @@ pub enum HostRequest {
     },
     /// Put text on the clipboard (the user copied or cut a selection).
     Copy(String),
-    /// Show the option popup of this `<select>` (opened from the keyboard).
-    OpenSelect(NodeId),
+    /// Show the picker of this control: a list of options, files, colours or dates.
+    OpenPicker(NodeId),
     /// A `localStorage` change to persist: (`None` key: `clear()`; `None` value: removal).
     Storage {
         key: Option<String>,
@@ -166,6 +172,40 @@ pub enum WsData {
     Binary(Vec<u8>),
 }
 
+/// What to show in another window, and in which.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OpenTab {
+    pub url: String,
+    /// The name of a frame or tab, `_parent` or `_top`; empty: a new tab.
+    pub target: String,
+    /// What the document calls the window, should it be a new tab (0: it keeps no hold on it).
+    pub window: u32,
+    /// The type and body of a form.
+    pub post: Option<(String, Vec<BodyPart>)>,
+}
+
+/// What a page may want of a window that isn't its own.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WindowAsk {
+    Close,
+    Focus,
+    /// Go to this address.
+    Go(String),
+}
+
+/// Where a message comes from, seen from the window that gets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MessageSource {
+    /// The parent, or an ancestor.
+    Above,
+    /// The frame an `<iframe>` element shows.
+    Child(NodeId),
+    /// A tab the document has opened, by the number it gave it (0: one it doesn't know).
+    Window(u32),
+    /// The page that opened this tab.
+    Opener,
+}
+
 /// Which window a cross-window `postMessage` is for, seen from the sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MessageTarget {
@@ -175,6 +215,12 @@ pub enum MessageTarget {
     Top,
     /// The window an `<iframe>` element of this document shows.
     Child(NodeId),
+    /// A tab the document has opened, by the number it gave it ([`OpenTab::window`]).
+    Window(u32),
+    /// The page that opened this tab.
+    Opener,
+    /// The window itself.
+    Own,
 }
 
 /// Script access to the cookie jar (`document.cookie`), provided by the host.
@@ -222,6 +268,12 @@ pub(crate) struct State {
     pub wants: crate::Wants,
     /// The user has done something in the page.
     pub activated: bool,
+    /// When they last did.
+    pub acted: Option<Instant>,
+    /// See [`crate::Runtime::set_rows`].
+    pub rows: Option<(NodeId, Vec<crate::FieldRow>)>,
+    /// Where the caret was put by Up or Down in a text field, and where it would rather be (px).
+    pub goal: Option<(NodeId, usize, f32)>,
     pub motion: crate::motion::Motion,
     pub dirty: bool,
     /// Counts changes to the document, and to what decides its stylesheets.
@@ -265,6 +317,9 @@ pub(crate) struct State {
     pub typed: std::collections::HashSet<NodeId>,
     /// The focused field's value when it gained focus (for `change` on blur).
     pub focus_value: Option<String>,
+    /// Counts changes of the values, and the generation and count `:invalid` is right for.
+    pub values_changed: u64,
+    pub judged: Option<(u64, u64)>,
     /// Element state or form values changed since the last publish.
     pub interaction_dirty: bool,
     /// The browser's cookie jar, for `document.cookie` (none in tests: always empty).
@@ -442,6 +497,9 @@ impl State {
             prefers: Default::default(),
             wants: Default::default(),
             activated: false,
+            acted: None,
+            rows: None,
+            goal: None,
             motion: Default::default(),
             dirty: false,
             generation: 0,
@@ -470,6 +528,8 @@ impl State {
             form: FormState::default(),
             typed: Default::default(),
             focus_value: None,
+            values_changed: 0,
+            judged: None,
             interaction_dirty: false,
             cookies: None,
             observing: false,
@@ -1335,11 +1395,16 @@ fn navigate(c: &mut Call) -> Result<Value> {
     Ok(Value::Undefined)
 }
 
+/// `openTab(url, target, window, type?, …body)`: see [`OpenTab`].
 fn open_tab(c: &mut Call) -> Result<Value> {
-    let u = c.str(0)?;
+    let (u, target) = (c.str(0)?, c.str(1)?);
+    let window = c.number(2)?.unwrap_or(0.0) as u32;
+    let post = if c.truthy(3) { Some((c.str(3)?, forms::body(c, 4)?.unwrap_or_default())) } else { None };
     with(|st| {
-        if let Ok(abs) = st.base().join(&u) {
-            st.requests.push(HostRequest::OpenTab(abs.to_string()));
+        // (No address: the window as it is, or an empty one.)
+        let to = if u.is_empty() { Some(u) } else { st.base().join(&u).ok().map(String::from) };
+        if let Some(url) = to {
+            st.requests.push(HostRequest::OpenTab(OpenTab { url, target, window, post }));
         }
     });
     Ok(Value::Undefined)
@@ -1550,18 +1615,34 @@ fn decode_utf8(c: &mut Call) -> Result<Value> {
     Ok(s(&String::from_utf8_lossy(bytes)))
 }
 
-/// `postMessage(kind, child, data, targetOrigin)`: `kind` is `parent`, `top` or `child` (then
-/// `child` is the `<iframe>` element's id); `data` is already serialized.
-fn post_message(c: &mut Call) -> Result<Value> {
-    let kind = c.str(0)?;
-    let target = match kind.as_str() {
+/// The window that the first two arguments name: `parent`, `top`, `opener`, `own`, `window`
+/// with its number, or `child` with the `<iframe>` element's id.
+fn target_arg(c: &mut Call) -> Result<Option<MessageTarget>> {
+    Ok(Some(match c.str(0)?.as_str() {
         "parent" => MessageTarget::Parent,
         "top" => MessageTarget::Top,
-        _ => match id_arg(c, 1) {
-            Some(n) => MessageTarget::Child(n),
-            None => return Ok(Value::Undefined),
-        },
+        "opener" => MessageTarget::Opener,
+        "own" => MessageTarget::Own,
+        "window" => MessageTarget::Window(c.number(1)?.unwrap_or(0.0) as u32),
+        _ => return Ok(id_arg(c, 1).map(MessageTarget::Child)),
+    }))
+}
+
+/// `tellWindow(kind, which, ask, url)`: see [`WindowAsk`].
+fn tell_window(c: &mut Call) -> Result<Value> {
+    let Some(target) = target_arg(c)? else { return Ok(Value::Undefined) };
+    let ask = match c.str(2)?.as_str() {
+        "close" => WindowAsk::Close,
+        "focus" => WindowAsk::Focus,
+        _ => WindowAsk::Go(c.str(3)?),
     };
+    with(|st| st.requests.push(HostRequest::TellWindow { target, ask }));
+    Ok(Value::Undefined)
+}
+
+/// `postMessage(kind, which, data, targetOrigin)`: `data` is already serialized.
+fn post_message(c: &mut Call) -> Result<Value> {
+    let Some(target) = target_arg(c)? else { return Ok(Value::Undefined) };
     let data = c.str(2)?;
     let target_origin = c.str(3)?;
     with(|st| st.requests.push(HostRequest::PostMessage { target, data, target_origin }));
@@ -1707,22 +1788,14 @@ fn log(c: &mut Call) -> Result<Value> {
     Ok(Value::Undefined)
 }
 
-/// A request body from JS: a UTF-8 string, or (`binary`) a "byte string" with one char
-/// per byte, as the prelude produces from typed arrays and blobs.
-fn body_bytes(c: &mut Call, i: usize, binary: bool) -> Result<Option<Vec<u8>>> {
-    let s = c.opt_str(i)?;
-    Ok(s.map(|s| if binary { s.chars().map(|c| c as u32 as u8).collect() } else { s.into_bytes() }))
-}
-
-/// `fetch(url, method, body, headers[k, v, …], binaryBody, mode, credentials)` → id.
+/// `fetch(url, method, headers[k, v, …], mode, credentials, body, binary, layout)` → id.
 fn fetch(c: &mut Call) -> Result<Value> {
     let url = c.str(0)?;
     let method = c.str(1)?.to_ascii_uppercase();
-    let binary = c.truthy(4);
-    let body = body_bytes(c, 2, binary)?;
-    let headers = c.strs(3)?.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
-    let mode = c.opt_str(5)?.unwrap_or_else(|| "cors".into());
-    let credentials = c.opt_str(6)?.unwrap_or_else(|| "same-origin".into());
+    let headers = c.strs(2)?.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
+    let mode = c.opt_str(3)?.unwrap_or_else(|| "cors".into());
+    let credentials = c.opt_str(4)?.unwrap_or_else(|| "same-origin".into());
+    let body = forms::body(c, 5)?;
     let id = with(|st| {
         let id = st.next_fetch;
         st.next_fetch += 1;
@@ -1741,12 +1814,11 @@ fn fetch(c: &mut Call) -> Result<Value> {
     Ok(Value::from(id))
 }
 
-/// `submit(url, contentType, body, binary)`: a POST form navigation.
+/// `submit(url, contentType, body, binary, layout)`: a POST form navigation.
 fn submit(c: &mut Call) -> Result<Value> {
     let u = c.str(0)?;
     let content_type = c.str(1)?;
-    let binary = c.truthy(3);
-    let body = body_bytes(c, 2, binary)?.unwrap_or_default();
+    let body = forms::body(c, 2)?.unwrap_or_default();
     with(|st| {
         if let Ok(abs) = st.url.join(&u) {
             st.requests.push(HostRequest::Submit { url: abs.to_string(), content_type, body });
@@ -2036,7 +2108,8 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("navigate", navigate, 1),
         ("setUrl", set_url, 1),
         ("history", history, 2),
-        ("openTab", open_tab, 1),
+        ("openTab", open_tab, 3),
+        ("tellWindow", tell_window, 4),
         ("download", download, 2),
         ("saveData", save_data, 3),
         ("menu", menu, 2),
@@ -2080,8 +2153,8 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("workerTerminate", worker_terminate, 1),
         ("portSend", port_send, 3),
         ("newPortId", new_port_id, 0),
-        ("fetch", fetch, 7),
-        ("submit", submit, 4),
+        ("fetch", fetch, 8),
+        ("submit", submit, 5),
         ("takeMutations", take_mutations, 0),
         ("setObserving", set_observing, 1),
         ("getCookie", get_cookie, 0),
@@ -2107,7 +2180,16 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("takeNode", take_node, 2),
         ("realm", realm, 0),
     ];
-    [table, crate::geometry::NATIVES, crate::css::NATIVES, crate::motion::NATIVES, crate::text::NATIVES, crate::write::NATIVES].concat()
+    [
+        table,
+        crate::geometry::NATIVES,
+        crate::css::NATIVES,
+        crate::motion::NATIVES,
+        crate::text::NATIVES,
+        crate::write::NATIVES,
+        forms::NATIVES,
+    ]
+    .concat()
 }
 
 /// `OXIDE_TRACE_DOM=1`: logs destructive DOM operations (debugging aid).
@@ -2168,6 +2250,7 @@ impl State {
     pub fn store_value(&mut self, n: NodeId, v: String) {
         let changed = self.doc.set_blank(n, v.is_empty());
         self.form.values.insert(n, v);
+        self.values_changed += 1;
         if changed && self.doc.element(n).is_some_and(|e| e.attr("placeholder").is_some()) {
             self.touch();
         }

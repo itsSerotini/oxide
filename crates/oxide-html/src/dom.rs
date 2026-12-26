@@ -140,6 +140,8 @@ pub struct Document {
     /// Controls whose checkedness was set (see [`crate::checked`]).
     #[serde(default)]
     pub(crate) checked: std::collections::HashMap<NodeId, bool>,
+    /// See [`crate::checked::flag`].
+    pub(crate) flags: std::collections::HashMap<NodeId, u16>,
     /// Text fields whose value was set, and whether that left them empty.
     #[serde(default)]
     pub(crate) blank: std::collections::HashMap<NodeId, bool>,
@@ -185,6 +187,7 @@ impl Document {
             hosts: Default::default(),
             script_sheets: Default::default(),
             checked: Default::default(),
+            flags: Default::default(),
             blank: Default::default(),
             defined: Default::default(),
         }

@@ -27,6 +27,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         && !shell.palette.open
         && !shell.arrange.is_open()
         && shell.select.is_none()
+        && shell.picker.is_none()
         && let Some(m) = ui.input.mouse.filter(|m| frame.contains(*m))
         && !shell.over.iter().any(|r| r.contains(m))
         && !(tab.url().starts_with("oxide://settings") && shell.settings_page.takes_wheel(m))
@@ -768,6 +769,17 @@ fn error_page(ui: &mut Ui, tab: &Tab, err: &PageError, frame: Rect, actions: &mu
     }
     if resp.clicked {
         actions.push(Action::Run(Command::Reload));
+    }
+    if let PageError::Net(oxide_net::NetError::HttpsOnly(_)) = err {
+        let label = "Open without protection";
+        let w = crate::widgets::button_width(ui, label);
+        let r = Rect::new(br.right() + tk.space.s2, y, w, br.h);
+        if crate::widgets::button(ui, id(("plain", tab.id)), r, label, false, true) {
+            actions.push(Action::AllowPlain(tab.id));
+        }
+        y += br.h + tk.space.s4;
+        let note = "Others on the network could then read and change what you see and send there. Oxide remembers this for the site; you can take it back in its permissions.";
+        ui.text_at(&tk.type_.meta.wrapped(col_w), note, x, y, p.text_tertiary);
     }
     frame.h
 }

@@ -26,6 +26,7 @@ use url::Url;
 
 use crate::LogLevel;
 use crate::engine::{Call, Engine, Native, Options, Result, Stopper, Value};
+use crate::forms::{self, FileId};
 
 pub(crate) const MESSAGING: &str = include_str!("messaging.js");
 pub(crate) const SHARED: &str = include_str!("shared.js");
@@ -39,6 +40,10 @@ pub trait WorkerHost: Send + Sync {
     /// Fetches a classic script (a worker's main script or an `importScripts` URL),
     /// blocking the calling thread.
     fn load_script(&self, url: &Url) -> Result<String, String>;
+    /// Reads a piece of a file the user gave to the page, blocking the calling thread.
+    fn read_file(&self, _id: FileId, _start: u64, _len: u64) -> Option<Vec<u8>> {
+        None
+    }
     /// Hands an event to the page thread and wakes its loop, which passes it to
     /// [`crate::Runtime::worker_event`].
     fn to_page(&self, event: WorkerEvent);
@@ -504,6 +509,13 @@ fn new_port_id(_: &mut Call) -> Result<Value> {
     Ok(Value::from(hub.new_port(Owner::Worker(id)) as f64))
 }
 
+/// `readFile(id, start, length)`: as in pages.
+fn read_file(c: &mut Call) -> Result<Value> {
+    let Some((id, start, len)) = forms::wanted(c)? else { return Ok(Value::Null) };
+    let hub = with(|st| st.hub.clone());
+    Ok(c.blocking(|| hub.host.read_file(id, start, len)).map_or(Value::Null, Value::Bytes))
+}
+
 /// `importScripts(url)`: fetches and runs one classic script in the worker's global
 /// scope. Returns null, or the network error as a string (worker.js throws a
 /// `NetworkError`); the script's own exceptions propagate.
@@ -556,6 +568,7 @@ fn register(engine: &mut Engine) {
         ("portSend", port_send, 3),
         ("newPortId", new_port_id, 0),
         ("importScript", import_script, 1),
+        ("readFile", read_file, 3),
         ("randomBytes", crate::natives::random_bytes, 1),
         ("close", close, 0),
         ("uncaught", uncaught, 2),

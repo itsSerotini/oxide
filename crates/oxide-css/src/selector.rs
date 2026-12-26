@@ -2,7 +2,8 @@
 //! flag), structural and logical pseudo-classes, pseudo-elements, and all four
 //! combinators. Stored right-to-left for matching.
 
-use oxide_html::{Atom, Document, NodeData, NodeId};
+use oxide_html::checked::flag;
+use oxide_html::{Atom, Document, NodeData, NodeId, form};
 use smallvec::SmallVec;
 
 use crate::parser::ComponentValue as CV;
@@ -92,7 +93,18 @@ pub enum Pseudo {
     Lang(Vec<String>),
     /// `:dir(rtl)` (true) or `:dir(ltr)`.
     Rtl(bool),
-    /// Recognised but unsupported (`:visited`, `:invalid`…): never matches.
+    /// `:target`, `:indeterminate`, `:popover-open`, and Oxide's own `:-oxide-current`: what the
+    /// page's process says of the element ([`flag`]).
+    Flagged(u16),
+    /// `:valid` (true) or `:invalid`.
+    Valid(bool),
+    /// `:user-valid` (true) or `:user-invalid`.
+    UserValid(bool),
+    /// `:in-range` (true) or `:out-of-range`.
+    InRange(bool),
+    /// Oxide's own `:-oxide-list`: a `<select>` that is a list box.
+    List,
+    /// Recognised but unsupported (`:visited`, `:autofill`…): never matches.
     Never,
 }
 
@@ -499,9 +511,19 @@ fn parse_pseudo_class(name: &str) -> Option<Pseudo> {
         "open" => Pseudo::Open,
         "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
         "modal" => Pseudo::Modal,
+        "target" => Pseudo::Flagged(flag::TARGET),
+        "indeterminate" => Pseudo::Flagged(flag::INDETERMINATE),
+        "popover-open" => Pseudo::Flagged(flag::POPOVER),
+        "-oxide-current" => Pseudo::Flagged(flag::CURRENT),
+        "-oxide-list" => Pseudo::List,
+        "valid" => Pseudo::Valid(true),
+        "invalid" => Pseudo::Valid(false),
+        "user-valid" => Pseudo::UserValid(true),
+        "user-invalid" => Pseudo::UserValid(false),
+        "in-range" => Pseudo::InRange(true),
+        "out-of-range" => Pseudo::InRange(false),
         // Valid but not tracked: never match.
-        "visited" | "target" | "target-within" | "checked-within" | "invalid" | "valid" | "default" | "indeterminate" | "popover-open"
-        | "autofill" | "user-invalid" | "user-valid" | "in-range" | "out-of-range" | "playing" | "paused" => Pseudo::Never,
+        "visited" | "target-within" | "checked-within" | "default" | "autofill" | "playing" | "paused" => Pseudo::Never,
         _ => return None,
     })
 }
@@ -916,7 +938,7 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
         Pseudo::FocusVisible => state.focus == Some(el) && (state.focus_visible || is_text_field(e)),
         Pseudo::FocusWithin => state.focus.is_some_and(|f| doc.is_host_including_ancestor(el, f)),
         Pseudo::Fullscreen => state.fullscreen == Some(el),
-        Pseudo::Modal => state.modals.contains(&Some(el)) || state.fullscreen == Some(el),
+        Pseudo::Modal => (state.modals.contains(&Some(el)) && !doc.has_flag(el, flag::POPOVER)) || state.fullscreen == Some(el),
         Pseudo::Host(arg) => doc.shadow_root(el).is_some() && arg.as_ref().is_none_or(|l| l.iter().any(|s| s.matches_in(doc, state, el))),
         Pseudo::Required => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_some(),
         Pseudo::Optional => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_none(),
@@ -949,12 +971,42 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
             };
             std::iter::once(el).chain(doc.ancestors(el)).find_map(of).is_some_and(|d| d.eq_ignore_ascii_case("rtl")) == *rtl
         }
+        // A bar that doesn't say how far it is.
+        Pseudo::Flagged(flag::INDETERMINATE) if &*e.name == "progress" => e.attr("value").is_none(),
+        Pseudo::Flagged(f) => doc.has_flag(el, *f),
+        Pseudo::Valid(yes) => is_judged(doc, el) && doc.has_flag(el, flag::INVALID) != *yes,
+        Pseudo::UserValid(yes) => doc.has_flag(el, flag::TRIED) && is_judged(doc, el) && doc.has_flag(el, flag::INVALID) != *yes,
+        Pseudo::InRange(yes) => {
+            let ranged = ["number", "range", "date", "time", "month", "week", "datetime-local"];
+            let limited = e.attr("min").is_some() || e.attr("max").is_some() || &*form::input_type(doc, el).unwrap_or_default() == "range";
+            limited
+                && form::input_type(doc, el).is_some_and(|t| ranged.contains(&&*t))
+                && is_judged(doc, el)
+                && doc.has_flag(el, flag::OUT_OF_RANGE) != *yes
+        }
+        Pseudo::List => form::list_rows(doc, el).is_some(),
         Pseudo::Never => false,
     }
 }
 
+/// Whether an element's value has to do ("candidate for constraint validation"), or it is
+/// a group of such controls.
+fn is_judged(doc: &Document, el: NodeId) -> bool {
+    let Some(e) = doc.element(el) else { return false };
+    let editable = e.attr("readonly").is_none();
+    let kind = match &*e.name {
+        "form" | "fieldset" => return true,
+        "input" => editable && !matches!(&*form::input_type(doc, el).unwrap_or_default(), "hidden" | "button" | "reset"),
+        "button" => !e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("button") || t.eq_ignore_ascii_case("reset")),
+        "textarea" => editable,
+        "select" => true,
+        _ => false,
+    };
+    kind && !is_disabled(doc, el)
+}
+
 /// Whether a control is disabled, by itself or with the group it is in.
-fn is_disabled(doc: &Document, el: NodeId) -> bool {
+pub fn is_disabled(doc: &Document, el: NodeId) -> bool {
     let has = |n: NodeId, name: &str| doc.element(n).is_some_and(|e| &*e.name == name && e.attr("disabled").is_some());
     let Some(e) = doc.element(el) else { return false };
     if e.attr("disabled").is_some() {

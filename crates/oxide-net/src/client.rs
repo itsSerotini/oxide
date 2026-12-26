@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, Method, StatusCode, header};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{HttpConnector, HttpInfo};
@@ -19,6 +19,7 @@ use url::Url;
 use crate::cache::HttpCache;
 use crate::cookies::{Ask, Asker, CookieJar};
 use crate::download::{Download, Fetched};
+use crate::upload::{Sending, Upload};
 use crate::{HttpsMode, NetError};
 
 const MAX_REDIRECTS: usize = 20;
@@ -72,7 +73,7 @@ pub struct Request {
     /// The document that asks, as [`Asker::document`] has it.
     pub document: Option<Url>,
     pub method: Method,
-    pub body: Option<Bytes>,
+    pub body: Option<Upload>,
     /// Extra request headers (from scripts or forms). Headers the browser controls
     /// (`Cookie`, `Host`, `Content-Length`…) are ignored here.
     pub headers: Vec<(String, String)>,
@@ -122,7 +123,7 @@ impl Request {
     }
 
     /// Sets the method and body (e.g. a POST form or `fetch` with a body).
-    pub fn with_body(mut self, method: Method, body: Option<Bytes>, content_type: Option<&str>) -> Self {
+    pub fn with_body(mut self, method: Method, body: Option<Upload>, content_type: Option<&str>) -> Self {
         self.method = method;
         self.body = body;
         if let Some(ct) = content_type {
@@ -269,9 +270,9 @@ pub struct NetClient {
 }
 
 struct Inner {
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    client: Client<HttpsConnector<HttpConnector>, Sending>,
     /// Keeps no connection, so each request has a new one.
-    fresh: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    fresh: Client<HttpsConnector<HttpConnector>, Sending>,
     /// Both ends of the connections that answered last.
     answered: Mutex<VecDeque<(SocketAddr, SocketAddr)>>,
     cache: Mutex<HttpCache>,
@@ -559,10 +560,7 @@ impl NetClient {
 
     /// Sends a request. A server may end a connection it has kept just as it is used again:
     /// what changes nothing is then asked for once more, on another one.
-    async fn send(
-        &self,
-        req: http::Request<Full<Bytes>>,
-    ) -> Result<http::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+    async fn send(&self, req: http::Request<Sending>) -> Result<http::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
         let ends = |e: &http::Extensions| e.get::<HttpInfo>().map(|i| (i.local_addr(), i.remote_addr()));
         let again = req.method().is_safe().then(|| req.clone());
         let e = match self.inner.client.request(req).await {
@@ -620,7 +618,9 @@ impl NetClient {
     ) -> Result<Fetched, NetError> {
         let asked = self.observer.as_ref().map(|_| (req.method.to_string(), req.url.to_string(), req.destination, Instant::now()));
         let blocked = Mutex::new(None);
-        let result = match tokio::time::timeout(self.timeout, self.fetch_inner(req, progress, is_file, &blocked)).await {
+        // What is sent takes its time.
+        let wait = self.timeout.saturating_add(req.body.as_ref().map_or(Duration::ZERO, Upload::time));
+        let result = match tokio::time::timeout(wait, self.fetch_inner(req, progress, is_file, &blocked)).await {
             Ok(r) => r,
             Err(_) => Err(NetError::Timeout),
         };
@@ -756,8 +756,7 @@ impl NetClient {
                     builder = builder.header(header::IF_MODIFIED_SINCE, lm);
                 }
             }
-            let http_req =
-                builder.body(Full::new(body_bytes.clone().unwrap_or_default())).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
+            let http_req = builder.body(body_bytes.clone().unwrap_or_default().send()).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
             let asked = self.send(http_req);
             // A site without HTTPS may not even say so: it has less time where there is another way.
             let first = plain.is_some()
@@ -1132,7 +1131,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             (ok, std::mem::take(&mut *asked.lock()).len())
         };
-        let post = |path: &str| at(path).with_body(Method::POST, Some(Bytes::from_static(b"x")), Some("text/plain"));
+        let post = |path: &str| at(path).with_body(Method::POST, Some(Bytes::from_static(b"x").into()), Some("text/plain"));
         assert_eq!(ask(at("a")).await, (true, 1));
         assert_eq!(ask(at("b")).await, (true, 2), "asked again");
         assert_eq!(ask(at("c")).await, (true, 1), "the one that ended isn't used");

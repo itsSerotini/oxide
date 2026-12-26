@@ -389,24 +389,12 @@ globalThis.__oxide_messaging = function (env) {
       }
 
       // Check File before Blob since File extends Blob.
-      if (env.File && v instanceof env.File) {
+      if (env.files.isBlob(v)) {
         seen.set(v, nextId++);
-        return {
-          $: 'Fi',
-          b: bytesToBinary(v._bytes),
-          type: v.type || '',
-          name: v.name || '',
-          lm: v.lastModified || 0,
-        };
-      }
-
-      if (env.Blob && v instanceof env.Blob) {
-        seen.set(v, nextId++);
-        return {
-          $: 'Bl',
-          b: bytesToBinary(v._bytes),
-          type: v.type || '',
-        };
+        // Files the user chose stay where they are; only their numbers go.
+        const { text, layout } = env.files.wire(v);
+        const out = { $: 'Bl', b: text, p: layout, type: v.type };
+        return '_name' in v ? { ...out, $: 'Fi', name: v.name, lm: v.lastModified } : out;
       }
 
       seen.set(v, nextId++);
@@ -582,18 +570,11 @@ globalThis.__oxide_messaging = function (env) {
           seen.push(err);
           return err;
         }
-        case 'Bl': {
-          const blob = new env.Blob([binaryToBytes(node.b)], { type: node.type });
+        case 'Bl':
+        case 'Fi': {
+          const blob = node.$ === 'Fi' ? env.files.fileOf(partsOf(node), node.name, node.type, node.lm) : env.files.blobOf(partsOf(node), node.type);
           seen.push(blob);
           return blob;
-        }
-        case 'Fi': {
-          const file = new env.File([binaryToBytes(node.b)], node.name, {
-            type: node.type,
-            lastModified: node.lm,
-          });
-          seen.push(file);
-          return file;
         }
         case 'P': {
           const port = createdPorts[node.i];
@@ -615,6 +596,19 @@ globalThis.__oxide_messaging = function (env) {
     const transfer = options && options.transfer !== undefined ? transferList(options) : null;
     const serialized = serialize(value, transfer);
     return deserialize(serialized.json, serialized.ports).value;
+  }
+
+  // What `files.wire` made of a blob.
+  function partsOf(node) {
+    const bytes = binaryToBytes(node.b);
+    let at = 0;
+    return node.p.map((entry) => {
+      const [first, start, len] = entry.split(':');
+      if (start !== undefined) return { file: first, start: Number(start), len: Number(len) };
+      const part = { bytes: bytes.subarray(at, at + Number(first)) };
+      at += part.bytes.length;
+      return part;
+    });
   }
 
   function deliverPortMessage(portId, json, ports) {

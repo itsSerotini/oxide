@@ -20,6 +20,8 @@ pub struct Changes {
     pub hosts: Vec<NodeId>,
     /// Controls whose checkedness was set.
     pub checked: Vec<NodeId>,
+    /// Elements with other flags ([`crate::checked::flag`]).
+    pub flags: Vec<NodeId>,
     /// Text fields that became empty, or no longer are.
     pub blank: Vec<NodeId>,
     /// Scripts defined a custom element.
@@ -92,12 +94,16 @@ impl Document {
             let either = old.checked.keys().chain(self.checked.keys());
             out.checked.extend(either.filter(|n| old.checked.get(n) != self.checked.get(n)));
         }
+        if self.flags != old.flags {
+            let either = old.flags.keys().chain(self.flags.keys());
+            out.flags.extend(either.filter(|n| old.flags.get(n) != self.flags.get(n)));
+        }
         if self.blank != old.blank {
             let either = old.blank.keys().chain(self.blank.keys());
             out.blank.extend(either.filter(|n| old.blank.get(n) != self.blank.get(n)));
         }
         out.defined = self.defined != old.defined;
-        for list in [&mut out.children, &mut out.checked, &mut out.blank] {
+        for list in [&mut out.children, &mut out.checked, &mut out.blank, &mut out.flags] {
             list.sort_unstable();
             list.dedup();
         }
@@ -140,6 +146,8 @@ mod tests {
         assert_eq!(c.hosts, [id("e")]);
         let c = changes(&|d| d.set_checked(id("e"), Some(true)));
         assert_eq!(c.checked, [id("e")]);
+        let c = changes(&|d| _ = d.set_flag(id("e"), crate::checked::flag::TARGET, true));
+        assert_eq!(c, Changes { flags: vec![id("e")], ..Default::default() });
         assert_eq!(crate::parse("<p>").changes_since(&old), None);
     }
 }

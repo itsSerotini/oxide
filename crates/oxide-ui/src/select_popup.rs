@@ -13,6 +13,10 @@ use oxide_html::{Document, NodeId};
 use crate::shell::{Action, Shell};
 use crate::ui::{Align, Ui, id};
 
+/// Rows a list shows, and characters of each: a page can have millions.
+const MAX_ROWS: usize = 10_000;
+const MAX_LABEL: usize = 300;
+
 /// One row: an option, or an `<optgroup>` heading.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
@@ -27,34 +31,40 @@ pub struct Row {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectPopup {
     pub tab: TabId,
+    pub nav: u64,
     pub node: NodeId,
     pub rows: Vec<Row>,
     /// The highlighted row (pointer or keyboard).
     pub hover: Option<usize>,
     scroll: f32,
+    /// The rows with the most characters: one of them is the widest.
+    longest: Vec<usize>,
 }
 
 fn label_of(doc: &Document, n: NodeId) -> String {
     let e = doc.element(n);
     let text = doc.text_content(n).split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() { e.and_then(|e| e.attr("label")).unwrap_or("").to_string() } else { text }
+    let text = if text.is_empty() { e.and_then(|e| e.attr("label")).unwrap_or("") } else { &text };
+    text.chars().take(MAX_LABEL).collect()
 }
 
 /// The popup for `node` of `page`, or `None` if it isn't an enabled single-choice
 /// `<select>` with options.
-pub fn open(page: &Page, tab: TabId, node: NodeId) -> Option<SelectPopup> {
+pub fn open(page: &Page, (tab, nav): (TabId, u64), node: NodeId) -> Option<SelectPopup> {
     let doc = &page.document;
-    let e = doc.element(node)?;
-    if &*e.name != "select" || e.attr("disabled").is_some() || e.attr("multiple").is_some() {
+    if oxide_core::page::Control::of(page, node) != Some(oxide_core::page::Control::Select) {
         return None;
     }
     let mut rows = Vec::new();
     let mut index = 0;
     for n in doc.descendants(node) {
+        if rows.len() >= MAX_ROWS {
+            break;
+        }
         let Some(c) = doc.element(n) else { continue };
         match &*c.name {
             "optgroup" => rows.push(Row {
-                label: c.attr("label").unwrap_or("").to_string(),
+                label: c.attr("label").unwrap_or("").chars().take(MAX_LABEL).collect(),
                 heading: true,
                 disabled: true,
                 selected: false,
@@ -80,14 +90,19 @@ pub fn open(page: &Page, tab: TabId, node: NodeId) -> Option<SelectPopup> {
     if index == 0 {
         return None;
     }
-    // With nothing marked selected, the first option is the one shown.
+    // With nothing marked selected, the first option is the one shown, unless there is none.
     if !rows.iter().any(|r| r.selected)
+        && rows.len() < MAX_ROWS
+        && !doc.has_flag(node, oxide_html::checked::flag::UNCHOSEN)
         && let Some(r) = rows.iter_mut().find(|r| !r.heading)
     {
         r.selected = true;
     }
     let hover = rows.iter().position(|r| r.selected);
-    Some(SelectPopup { tab, node, rows, hover, scroll: 0.0 })
+    let mut longest: Vec<usize> = (0..rows.len()).collect();
+    longest.sort_by_cached_key(|&i| std::cmp::Reverse(rows[i].label.chars().count()));
+    longest.truncate(50);
+    Some(SelectPopup { tab, nav, node, rows, hover, scroll: 0.0, longest })
 }
 
 impl SelectPopup {
@@ -112,12 +127,12 @@ impl SelectPopup {
     /// The highlighted option's action, if it can be chosen.
     pub fn choose(&self) -> Option<Action> {
         let r = self.rows.get(self.hover?)?;
-        (!r.heading && !r.disabled).then_some(Action::SelectOption { tab: self.tab, node: self.node, index: r.index })
+        (!r.heading && !r.disabled).then_some(Action::SelectOption { tab: self.tab, nav: self.nav, node: self.node, index: r.index })
     }
 }
 
 /// The select's box on screen, from the page's last layout and where it was drawn.
-fn anchor(shell: &Shell, tab: TabId, node: NodeId) -> Option<Rect> {
+pub(crate) fn anchor(shell: &Shell, tab: TabId, node: NodeId) -> Option<Rect> {
     let (frame, scroll) = *shell.views.get(&tab)?;
     let r = shell.with_scrolled(tab, |list, s| list.geometry.box_of(node, s))??;
     Some(Rect::new(frame.x + r.x, frame.y + r.y - scroll, r.w, r.h).zoomed(shell.zoom_of(tab)))
@@ -126,7 +141,7 @@ fn anchor(shell: &Shell, tab: TabId, node: NodeId) -> Option<Rect> {
 pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Action>) {
     let Some(popup) = shell.select.as_ref() else { return };
     // The page went away (navigated, switched, hidden): so does its popup.
-    let Some(anchor) = anchor(shell, popup.tab, popup.node) else {
+    let Some(anchor) = anchor(shell, popup.tab, popup.node).filter(|_| shell.on_screen(popup.tab, popup.nav)) else {
         actions.push(Action::CloseSelect);
         return;
     };
@@ -135,7 +150,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
     let style = tk.type_.body;
     let row_h = tk.size.palette_row - tk.space.s2;
     let pad = tk.space.s1;
-    let widest = popup.rows.iter().map(|r| ui.measure(&style, &r.label).width).fold(0.0f32, f32::max);
+    let widest = popup.longest.iter().map(|&i| ui.measure(&style, &popup.rows[i].label).width).fold(0.0f32, f32::max);
     let pw = (widest + tk.space.s6 * 2.0).max(anchor.w).min(w - tk.space.s4).ceil();
     let content_h = popup.rows.len() as f32 * row_h;
     let ph = (content_h + 2.0 * pad).min(row_h * 12.0 + 2.0 * pad);
@@ -172,7 +187,8 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
     let prev = ui.push_clip(panel.inset(pad));
     let mut new_hover = popup.hover;
     let mut chosen = None;
-    for (i, r) in popup.rows.iter().enumerate() {
+    let first = (popup.scroll / row_h) as usize;
+    for (i, r) in popup.rows.iter().enumerate().skip(first).take((ph / row_h) as usize + 2) {
         let ry = panel.y + pad + i as f32 * row_h - popup.scroll;
         if ry + row_h < panel.y || ry > panel.bottom() {
             continue;
@@ -187,7 +203,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
             ui.fill(rr, p.bg_hover, tk.radius.sm);
         }
         if resp.clicked && usable {
-            chosen = Some(Action::SelectOption { tab: popup.tab, node: popup.node, index: r.index });
+            chosen = Some(Action::SelectOption { tab: popup.tab, nav: popup.nav, node: popup.node, index: r.index });
         }
         let indent = if r.heading { tk.space.s3 } else { tk.space.s6 };
         let color = if r.heading {
@@ -218,6 +234,18 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
 mod tests {
     use super::*;
 
+    /// A page can have any number of options, of any length.
+    #[test]
+    fn lists_have_an_end() {
+        let html = format!("data:text/html,<select>{}", format!("<option>{}", "x".repeat(400)).repeat(MAX_ROWS + 50));
+        let page =
+            oxide_core::page::load_blocking(oxide_net::Url::parse(&html).unwrap(), oxide_css::media::MediaContext::default()).unwrap();
+        let s =
+            page.document.descendants(Document::ROOT).find(|&n| page.document.element(n).is_some_and(|e| &*e.name == "select")).unwrap();
+        let pop = open(&page, (TabId(1), 1), s).unwrap();
+        assert_eq!((pop.rows.len(), pop.rows[0].label.len(), pop.longest.len()), (MAX_ROWS, MAX_LABEL, 50));
+    }
+
     #[test]
     fn options_groups_and_stepping() {
         let url = oxide_net::Url::parse(
@@ -228,7 +256,7 @@ mod tests {
         let page = oxide_core::page::load_blocking(url, oxide_css::media::MediaContext::default()).unwrap();
         let s =
             page.document.descendants(Document::ROOT).find(|&n| page.document.element(n).is_some_and(|e| &*e.name == "select")).unwrap();
-        let mut pop = open(&page, TabId(1), s).unwrap();
+        let mut pop = open(&page, (TabId(1), 1), s).unwrap();
         let labels: Vec<(&str, bool, bool)> = pop.rows.iter().map(|r| (r.label.as_str(), r.heading, r.disabled)).collect();
         assert_eq!(
             labels,
@@ -246,6 +274,6 @@ mod tests {
         assert_eq!(pop.hover, Some(1), "disabled options and headings are skipped");
         pop.step(-1);
         assert_eq!(pop.hover, Some(1), "the first usable option stops the highlight");
-        assert_eq!(pop.choose(), Some(Action::SelectOption { tab: TabId(1), node: s, index: 0 }));
+        assert_eq!(pop.choose(), Some(Action::SelectOption { tab: TabId(1), nav: 1, node: s, index: 0 }));
     }
 }

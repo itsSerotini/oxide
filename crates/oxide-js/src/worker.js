@@ -345,7 +345,7 @@
   let blobUrls = 0;
   const blobStore = new Map();
 
-  const { URL, URLSearchParams, TextDecoder, SubtleCrypto } = global.__oxide_shared;
+  const { URL, URLSearchParams, TextDecoder, TextEncoder, SubtleCrypto, Blob, File, files } = global.__oxide_shared;
   delete global.__oxide_shared;
   URL.createObjectURL = (b) => { const u = 'blob:' + location.origin + '/' + (++blobUrls); blobStore.set(u, b); return u; };
   URL.revokeObjectURL = (u) => { blobStore.delete(String(u)); };
@@ -396,114 +396,16 @@
     return outStr;
   }
 
-  // ---------------------------------------------------------------- encoding, Blob, File
-  function toBytes(v) {
-    if (v instanceof Uint8Array) return v;
-    if (v instanceof ArrayBuffer) return new Uint8Array(v);
-    if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
-    return null;
-  }
-
-  class TextEncoder {
-    get encoding() { return 'utf-8'; }
-    encode(s = '') {
-      s = String(s);
-      const outBytes = [];
-      for (let i = 0; i < s.length; i++) {
-        let c = s.charCodeAt(i);
-        if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
-          const d = s.charCodeAt(i + 1);
-          if (d >= 0xdc00 && d < 0xe000) {
-            c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
-            i++;
-          } else {
-            c = 0xfffd;
-          }
-        } else if (c >= 0xd800 && c < 0xe000) {
-          c = 0xfffd;
-        }
-        if (c < 0x80) outBytes.push(c);
-        else if (c < 0x800) outBytes.push(0xc0 | (c >> 6), 0x80 | (c & 63));
-        else if (c < 0x10000) outBytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-        else outBytes.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-      }
-      return new Uint8Array(outBytes);
-    }
-    encodeInto(source, dest) {
-      if (!(dest instanceof Uint8Array)) {
-        throw new TypeError('TextEncoder.encodeInto: expected a Uint8Array');
-      }
-      const s = String(source);
-      let read = 0;
-      let written = 0;
-      const max = dest.length;
-      for (let i = 0; i < s.length; i++) {
-        let c = s.charCodeAt(i);
-        let units = 1;
-        if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
-          const d = s.charCodeAt(i + 1);
-          if (d >= 0xdc00 && d < 0xe000) {
-            c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
-            units = 2;
-          } else {
-            c = 0xfffd;
-          }
-        } else if (c >= 0xd800 && c < 0xe000) {
-          c = 0xfffd;
-        }
-        const need = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
-        if (written + need > max) break;
-        if (need === 1) {
-          dest[written++] = c;
-        } else if (need === 2) {
-          dest[written++] = 0xc0 | (c >> 6);
-          dest[written++] = 0x80 | (c & 63);
-        } else if (need === 3) {
-          dest[written++] = 0xe0 | (c >> 12);
-          dest[written++] = 0x80 | ((c >> 6) & 63);
-          dest[written++] = 0x80 | (c & 63);
-        } else {
-          dest[written++] = 0xf0 | (c >> 18);
-          dest[written++] = 0x80 | ((c >> 12) & 63);
-          dest[written++] = 0x80 | ((c >> 6) & 63);
-          dest[written++] = 0x80 | (c & 63);
-        }
-        read += units;
-        if (units === 2) i++;
-      }
-      return { read, written };
+  files.pauseWith(() => new Promise((r) => setTimeout(r, 0)));
+  class ProgressEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.lengthComputable = !!init.lengthComputable;
+      this.loaded = Number(init.loaded) || 0;
+      this.total = Number(init.total) || 0;
     }
   }
-
-  class Blob {
-    constructor(parts = [], opts = {}) {
-      const chunks = [];
-      for (const p of parts) {
-        if (p instanceof Blob) chunks.push(p._bytes);
-        else if (toBytes(p)) chunks.push(toBytes(p));
-        else chunks.push(new TextEncoder().encode(String(p)));
-      }
-      const len = chunks.reduce((n, c) => n + c.length, 0);
-      const bytes = new Uint8Array(len);
-      let o = 0;
-      for (const c of chunks) { bytes.set(c, o); o += c.length; }
-      Object.defineProperty(this, '_bytes', { value: bytes });
-      this.type = String(opts.type || '').toLowerCase();
-    }
-    get size() { return this._bytes.length; }
-    text() { return Promise.resolve(new TextDecoder().decode(this._bytes)); }
-    arrayBuffer() { return Promise.resolve(this._bytes.slice().buffer); }
-    bytes() { return Promise.resolve(this._bytes.slice()); }
-    slice(a = 0, b = this.size, type = '') { return new Blob([this._bytes.slice(a, b)], { type }); }
-  }
-
-  class File extends Blob {
-    constructor(parts, name, opts = {}) {
-      super(parts, opts);
-      this.name = String(name);
-      this.lastModified = opts.lastModified !== undefined ? Number(opts.lastModified) : Date.now();
-    }
-  }
+  const { FileReader, FileReaderSync } = files.readers({ EventTarget, ProgressEvent, dispatch: (t, ev) => { ev.isTrusted = true; dispatch(t, ev); }, base64: (b) => btoa(files.byteString(b)) });
 
   // ---------------------------------------------------------------- performance
   const workerTimeOrigin = O.timeOrigin();
@@ -640,8 +542,7 @@
     dispatch,
     reportError,
     DOMException,
-    Blob,
-    File,
+    files,
     setTimeout,
     portSend(destPortId, json, portIds) { O.portSend(destPortId, json, portIds); },
     newPortId() { return O.newPortId(); },
@@ -688,6 +589,9 @@
     Event,
     MessageEvent,
     ErrorEvent,
+    ProgressEvent,
+    FileReader,
+    FileReaderSync,
     DOMException,
     setTimeout,
     setInterval,

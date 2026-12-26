@@ -89,7 +89,7 @@ impl Events {
             LoadEvent::PostMessage { data, .. } => data.len(),
             LoadEvent::Copy { text, .. } => text.len(),
             LoadEvent::SaveData { data, .. } => data.len(),
-            LoadEvent::Navigate { post: Some(p), .. } => p.body.len(),
+            LoadEvent::Navigate { post: Some(p), .. } | LoadEvent::OpenTab { post: Some(p), .. } => p.body.held(),
             // Holds a document of its own.
             LoadEvent::Updated { .. } => 4 << 20,
             _ => 0,

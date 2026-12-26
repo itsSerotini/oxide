@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use oxide_css::style::{Display, Float, ListStyleType, Overflow, Position};
-use oxide_css::values::clamp_length;
+use oxide_css::values::{Rgba, clamp_length};
 use oxide_css::{ComputedStyle, Styles};
-use oxide_html::{Document, FormState, NodeData, NodeId};
+use oxide_html::checked::flag;
+use oxide_html::{Document, FormState, NodeData, NodeId, form};
 
 use crate::display::Hit;
 
@@ -32,9 +33,22 @@ pub enum Replaced {
     Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, by_node: bool },
     /// Form controls showing text: buttons, selects and text fields. `rows` is a
     /// `<textarea>`'s visible line count (0 for single-line controls).
-    Control { text: String, placeholder: bool, width: f32, rows: u32, field: Option<Field> },
-    /// A checkbox or radio button (13×13), drawn natively.
-    Check { checked: bool, radio: bool },
+    Control { text: String, placeholder: bool, width: f32, rows: u32, field: Option<Field>, picker: Option<Picker> },
+    /// A checkbox or radio button (13×13), drawn natively. `mixed`: `:indeterminate`.
+    Check { checked: bool, radio: bool, mixed: bool },
+    /// `<input type=range>`: how far along its value is, from 0 to 1.
+    Slider { place: f32 },
+    /// `<input type=color>`.
+    Swatch { color: Rgba },
+    /// `<input type=file>`: what is chosen, and whether that can be several.
+    Files { name: String, many: bool },
+}
+
+/// What the sign at the end of a field opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picker {
+    Date,
+    Time,
 }
 
 #[derive(Debug)]
@@ -79,6 +93,15 @@ impl InlineItem {
     }
 }
 
+/// The picker of an `<input>` of this type, if it has a field too.
+fn picker(ty: &str) -> Option<Picker> {
+    match ty {
+        "date" | "month" | "week" | "datetime-local" => Some(Picker::Date),
+        "time" => Some(Picker::Time),
+        _ => None,
+    }
+}
+
 /// Whether two styles are the same to layout, which doesn't use custom properties (there
 /// can be thousands).
 fn same_style(a: &Arc<ComputedStyle>, b: &Arc<ComputedStyle>) -> bool {
@@ -107,6 +130,8 @@ pub enum BoxKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Attrs {
     pub button: bool,
+    /// A control that can't be used.
+    pub disabled: bool,
     pub colspan: usize,
     /// 0 means "to the end of the table".
     pub rowspan: usize,
@@ -120,7 +145,7 @@ pub struct Attrs {
 
 impl Attrs {
     /// Those of a box without an element.
-    const NONE: Self = Self { button: false, colspan: 1, rowspan: 1, span: 1, ordinal: 1, item: false };
+    const NONE: Self = Self { button: false, disabled: false, colspan: 1, rowspan: 1, span: 1, ordinal: 1, item: false };
 
     fn of(doc: &Document, n: NodeId, style: &ComputedStyle) -> Self {
         let Some(e) = doc.element(n) else { return Self::NONE };
@@ -130,6 +155,7 @@ impl Attrs {
             && !matches!(style.list_style_type, None | Disc | Circle | Square | DisclosureOpen | DisclosureClosed);
         Self {
             button: &*e.name == "button",
+            disabled: e.attr("disabled").is_some(),
             colspan: number("colspan").clamp(1, 1000),
             rowspan: number("rowspan").min(65534),
             span: number("span").clamp(1, 1000),
@@ -404,18 +430,42 @@ impl<'a> Builder<'a> {
             "input" => {
                 let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
                 match ty.as_str() {
-                    "checkbox" | "radio" => Replaced::Check { checked: self.doc.is_checked(n), radio: ty == "radio" },
+                    "checkbox" | "radio" => Replaced::Check {
+                        checked: self.doc.is_checked(n),
+                        radio: ty == "radio",
+                        mixed: self.doc.has_flag(n, flag::INDETERMINATE),
+                    },
+                    "range" => {
+                        let slider = form::slider(self.doc, n)?;
+                        let value = form::number(&self.form.value(self.doc, n)).unwrap_or(slider.min);
+                        Replaced::Slider { place: slider.place(value) as f32 }
+                    }
+                    "color" => {
+                        let value = self.form.value(self.doc, n);
+                        Replaced::Swatch {
+                            color: Rgba::rgb(u32::from_str_radix(value.trim_start_matches('#'), 16).unwrap_or(0) & 0xffffff),
+                        }
+                    }
+                    "file" => Replaced::Files { name: self.form.value(self.doc, n), many: e.attr("multiple").is_some() },
                     "submit" | "button" | "reset" => Replaced::Control {
                         text: e.attr("value").unwrap_or(if ty == "reset" { "Reset" } else { "Submit" }).to_string(),
                         placeholder: false,
                         width: 0.0,
                         rows: 0,
                         field: None,
+                        picker: None,
                     },
                     _ => {
                         let (text, placeholder) = self.field_text(n);
                         let cols = e.attr("size").and_then(|s| s.parse::<f32>().ok()).filter(sane).unwrap_or(20.0).min(10_000.0);
-                        Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: 0, field: self.field(n) }
+                        Replaced::Control {
+                            text,
+                            placeholder,
+                            width: cols * style.font_size * 0.55,
+                            rows: 0,
+                            field: self.field(n),
+                            picker: picker(&ty),
+                        }
                     }
                 }
             }
@@ -423,8 +473,17 @@ impl<'a> Builder<'a> {
                 let cols = e.attr("cols").and_then(|s| s.parse::<f32>().ok()).filter(sane).unwrap_or(20.0).min(10_000.0);
                 let (text, placeholder) = self.field_text(n);
                 let rows = e.attr("rows").and_then(|s| s.trim().parse::<u32>().ok()).filter(|r| *r > 0).unwrap_or(2);
-                Replaced::Control { text, placeholder, width: cols * style.font_size * 0.55, rows: rows.min(1000), field: self.field(n) }
+                Replaced::Control {
+                    text,
+                    placeholder,
+                    width: cols * style.font_size * 0.55,
+                    rows: rows.min(1000),
+                    field: self.field(n),
+                    picker: None,
+                }
             }
+            // A list box is a box like others.
+            "select" if form::list_rows(self.doc, n).is_some() => return None,
             "select" => {
                 // The selected option (or the first), with a marker that it opens.
                 let label = self
@@ -432,7 +491,7 @@ impl<'a> Builder<'a> {
                     .shown_option(n)
                     .map(|o| self.doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" "))
                     .unwrap_or_default();
-                Replaced::Control { text: format!("{label}  \u{25BE}"), placeholder: false, width: 0.0, rows: 0, field: None }
+                Replaced::Control { text: format!("{label}  \u{25BE}"), placeholder: false, width: 0.0, rows: 0, field: None, picker: None }
             }
             _ => return None,
         })
@@ -445,7 +504,7 @@ impl<'a> Builder<'a> {
             selection: self.form.selection_in(n),
             preedit: self.form.preedit.clone().unwrap_or_default(),
         });
-        oxide_html::form::is_text_field(self.doc, n).then_some(Field { editing })
+        form::is_text_field(self.doc, n).then_some(Field { editing })
     }
 
     /// What a text field shows: its value (masked for passwords), else its placeholder.
@@ -453,11 +512,11 @@ impl<'a> Builder<'a> {
         let value = self.form.value(self.doc, n);
         if value.is_empty() {
             let own = || self.doc.element(n).and_then(|e| e.attr("placeholder"));
-            let ph = oxide_html::form::date_format(self.doc, n).or_else(own).unwrap_or("");
+            let ph = form::date_format(self.doc, n).or_else(own).unwrap_or("");
             return (ph.to_string(), true);
         }
-        if oxide_html::form::is_password(self.doc, n) {
-            return (oxide_html::form::mask(&value), false);
+        if form::is_password(self.doc, n) {
+            return (form::mask(&value), false);
         }
         // Textareas keep their line breaks; single-line fields can't contain any.
         (value.replace('\r', ""), false)
@@ -573,6 +632,7 @@ impl<'a> Builder<'a> {
     fn is_replaced(&self, n: NodeId) -> bool {
         self.doc.element(n).is_some_and(|e| {
             matches!(&*e.name, "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "textarea" | "select")
+                && form::list_rows(self.doc, n).is_none()
         })
     }
 

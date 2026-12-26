@@ -24,14 +24,14 @@ use std::sync::Arc;
 
 use oxide_css::media::MediaContext;
 use oxide_html::{Document, NodeId};
-use oxide_js::MessageTarget;
+use oxide_js::{MessageSource, MessageTarget};
 use url::Url;
 
-use crate::TabId;
 use crate::loader::{LoadEvent, Loader};
-use crate::origin::Sandbox;
+use crate::origin::{Principal, Sandbox};
 use crate::page::{Page, PageError};
 use crate::script::HostMsg;
+use crate::{PostBody, TabId};
 
 /// Frame ids start here; tab ids stay far below.
 pub const FRAME_ID_BASE: u64 = 1 << 48;
@@ -44,6 +44,16 @@ pub const MAX_FRAMES_PER_PAGE: usize = 16;
 
 /// Frames per tab at most, whichever documents they are in.
 const MAX_FRAMES_PER_TAB: usize = 128;
+
+/// Tabs that pages have a hold on, at most.
+const MAX_OPENED: usize = 256;
+
+/// Tells a page, if it is still there, that a tab it opened is gone.
+pub fn tell_page(loader: &Loader, (tab, nav): (TabId, u64), window: u32) {
+    if let Some(h) = loader.host(tab).filter(|h| h.nav() == nav && window != 0) {
+        h.send(HostMsg::WindowClosed(window));
+    }
+}
 
 /// Whether `id` names a frame rather than a tab.
 pub fn is_frame(id: TabId) -> bool {
@@ -120,7 +130,22 @@ pub struct FrameTree {
     next_nav: u64,
     /// Frames whose load a page around them began, and that page.
     started: Vec<(TabId, TabId)>,
+    opened: Vec<Opened>,
 }
+
+/// A tab that a page opened, and has a hold on.
+struct Opened {
+    /// The page: its tab or frame, and that one's navigation.
+    by: (TabId, u64),
+    origin: Principal,
+    /// What the page calls it.
+    window: u32,
+    name: String,
+    tab: TabId,
+}
+
+/// Finds a tab's navigation and page.
+pub type PageOf<'a> = &'a dyn Fn(TabId) -> Option<(u64, Arc<Page>)>;
 
 /// What an `<iframe>` element asks to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,7 +268,7 @@ impl FrameTree {
                         f.begin(self.next_nav);
                         let load = load(node, &src);
                         f.sandbox = load.sandbox;
-                        loader.start_frame(id, f.nav, src.url, load, (parent, node), media(node));
+                        loader.start_frame(id, f.nav, src.url, None, load, (parent, node), media(node));
                         self.note_started(id, parent);
                     }
                 }
@@ -259,7 +284,7 @@ impl FrameTree {
                     tracing::debug!(frame = id.0, src = %src.url, "frame load");
                     let load = load(node, &src);
                     let sandbox = load.sandbox;
-                    loader.start_frame(id, nav, src.url.clone(), load, (parent, node), media(node));
+                    loader.start_frame(id, nav, src.url.clone(), None, load, (parent, node), media(node));
                     let load = FrameLoad::Loading;
                     self.frames.insert(
                         id,
@@ -324,18 +349,146 @@ impl FrameTree {
 
     /// Loads `url` in a frame (a link or script in it navigated).
     pub fn navigate(&mut self, id: TabId, url: Url, loader: &mut Loader) {
-        self.navigate_within(id, url, Sandbox::default(), loader);
+        self.navigate_within(id, url, None, Sandbox::default(), None, loader);
+    }
+
+    /// The page of `by` shows `url` in a frame that isn't its own (see [`Self::may_lead`]).
+    pub fn navigate_by(&mut self, id: TabId, url: Url, post: Option<PostBody>, (by, page): (TabId, &Page), loader: &mut Loader) {
+        self.navigate_within(id, url, post, Sandbox::default(), Some(page), loader);
+        self.note_started(id, by);
+    }
+
+    /// The page at `id`, a frame or a tab.
+    fn page_at(&self, id: TabId, page_of: PageOf) -> Option<(u64, Arc<Page>)> {
+        match self.frames.get(&id) {
+            Some(f) => f.page().map(|p| (f.nav, p.clone())),
+            None => page_of(id),
+        }
+    }
+
+    /// Whether the page of `from` may show something else in `to`, a frame or tab of the same
+    /// tree, and if so whether that takes something the user did: what is in it, what is in
+    /// pages of its origin, and the tab itself.
+    pub fn may_lead(&self, from: TabId, to: TabId, page_of: PageOf) -> Option<bool> {
+        if self.within(to, from) {
+            return Some(false);
+        }
+        let top = !is_frame(to);
+        if self.root_of(from) != self.root_of(to) || top && self.frames.get(&from).is_some_and(|f| f.sandbox.no_top) {
+            return None;
+        }
+        let (_, page) = self.page_at(from, page_of)?;
+        let mut at = Some(to);
+        while let Some(id) = at {
+            if self.page_at(id, page_of).is_some_and(|(_, p)| p.principal.same(&page.principal)) {
+                return Some(false);
+            }
+            at = self.frames.get(&id).map(|f| f.parent);
+        }
+        top.then_some(true)
+    }
+
+    /// Whether a page may open tabs at all.
+    pub fn may_open_tabs(&self, id: TabId) -> bool {
+        self.frames.get(&id).is_none_or(|f| !f.sandbox.no_popups)
+    }
+
+    /// The window the page of `from` means by `name`, with what [`Self::may_lead`] says.
+    pub fn named(&self, from: TabId, name: &str, page_of: PageOf) -> Option<(TabId, bool)> {
+        let lead = |to: TabId| self.may_lead(from, to, page_of).map(|act| (to, act));
+        if name.eq_ignore_ascii_case("_top") {
+            return lead(self.root_of(from));
+        }
+        if name.eq_ignore_ascii_case("_parent") {
+            return lead(self.frames.get(&from).map_or(from, |f| f.parent));
+        }
+        let root = self.root_of(from);
+        let is = |f: &&Frame| {
+            f.root == root
+                && self
+                    .page_at(f.parent, page_of)
+                    .is_some_and(|(nav, p)| nav == f.parent_nav && p.document.element(f.node).is_some_and(|e| e.attr("name") == Some(name)))
+        };
+        let mut frames: Vec<&Frame> = self.frames.values().filter(is).collect();
+        // Its own come first.
+        frames.sort_by_key(|f| (!self.within(f.id, from), f.depth, f.id.0));
+        if let Some(found) = frames.iter().find_map(|f| lead(f.id)) {
+            return Some(found);
+        }
+        let (_, page) = self.page_at(from, page_of).filter(|_| self.may_open_tabs(from))?;
+        let mine = |o: &&Opened| o.name == name && self.root_of(o.by.0) == root && o.origin.same(&page.principal);
+        self.opened.iter().rev().find(mine).map(|o| (o.tab, false))
+    }
+
+    /// The page `by` has opened `tab`, and calls it `window` and `name`.
+    pub fn link(&mut self, by: (TabId, u64), page: &Page, window: u32, name: &str, tab: TabId, loader: &mut Loader) {
+        if self.opened.iter().any(|o| o.tab == tab && o.by == by) {
+            return;
+        }
+        if self.opened.len() >= MAX_OPENED {
+            let old = self.opened.remove(0);
+            tell_page(loader, old.by, old.window);
+            self.orphan(old.tab, loader);
+        }
+        self.opened.push(Opened { by, origin: page.principal.clone(), window, name: name.into(), tab });
+        loader.opened.entry(tab).or_insert_with(|| name.into());
+    }
+
+    /// The user takes the tab elsewhere by themselves: what comes there has nothing to do
+    /// with the page that opened it, nor with the tabs that its pages have opened.
+    pub fn unlink(&mut self, tab: TabId, loader: &mut Loader) {
+        let frames = &self.frames;
+        let of = |t: TabId| std::iter::successors(Some(t), |t| frames.get(t).map(|f| f.parent)).last() == Some(tab);
+        let gone: Vec<Opened> = self.opened.extract_if(.., |o| o.tab == tab || of(o.by.0)).collect();
+        for o in gone {
+            tell_page(loader, o.by, o.window);
+            self.orphan(o.tab, loader);
+        }
+    }
+
+    /// Whoever opened the tab is gone, unless there is another.
+    fn orphan(&self, tab: TabId, loader: &mut Loader) {
+        if !self.opened.iter().any(|o| o.tab == tab) {
+            loader.opened.remove(&tab);
+            loader.send(tab, HostMsg::WindowClosed(0));
+        }
+    }
+
+    /// Tells pages which of the tabs they opened, or that opened them, are no longer there.
+    pub fn retain_windows(&mut self, there: impl Fn(TabId) -> bool, loader: &mut Loader) {
+        let frames = &self.frames;
+        let gone = |t: TabId| if is_frame(t) { !frames.contains_key(&t) } else { !there(t) };
+        let lost: Vec<Opened> = self.opened.extract_if(.., |o| gone(o.tab) || gone(o.by.0)).collect();
+        for o in lost {
+            tell_page(loader, o.by, o.window);
+            self.orphan(o.tab, loader);
+        }
+        loader.opened.retain(|t, _| there(*t));
+    }
+
+    /// The tab or frame a page means by `target`, as far as it is a tab it has to do with:
+    /// one it opened, or the one that opened it.
+    pub fn window(&self, from: (TabId, u64), target: MessageTarget) -> Option<TabId> {
+        match target {
+            MessageTarget::Window(w) => self.opened.iter().find(|o| o.by == from && o.window == w).map(|o| o.tab),
+            MessageTarget::Opener => self.opened.iter().find(|o| o.tab == from.0).map(|o| o.by.0),
+            MessageTarget::Child(node) => self.by_element.get(&(from.0, from.1, node)).copied(),
+            MessageTarget::Top => Some(self.root_of(from.0)),
+            MessageTarget::Parent => Some(self.frames.get(&from.0).map_or(from.0, |f| f.parent)),
+            MessageTarget::Own => Some(from.0),
+        }
     }
 
     /// `sandbox`: what the renderer says the element has, which may be newer than the page
     /// known here. It can only take more away.
-    fn navigate_within(&mut self, id: TabId, url: Url, sandbox: Sandbox, loader: &mut Loader) {
+    /// `by`: the page that asks, if it isn't the one in the frame.
+    fn navigate_within(&mut self, id: TabId, url: Url, post: Option<PostBody>, sandbox: Sandbox, by: Option<&Page>, loader: &mut Loader) {
         let Some(f) = self.frames.get_mut(&id) else { return };
-        // Only a document navigates its frame, so there is one.
-        let Some(page) = f.page().cloned() else { return };
+        let own = f.page().cloned();
+        let Some(page) = by.or(own.as_deref()) else { return };
         // A `srcdoc` document may reload itself. Any other page, which can be of another
         // origin, must not get its content.
-        let html = f.src.html.clone().filter(|_| url.as_str() == "about:srcdoc" && page.url.as_str() == "about:srcdoc");
+        let html = f.src.html.clone().filter(|_| by.is_none() && url.as_str() == "about:srcdoc" && page.url.as_str() == "about:srcdoc");
         if !matches!(url.scheme(), "http" | "https" | "data") && url.as_str() != "about:blank" && html.is_none() {
             return;
         }
@@ -345,13 +498,13 @@ impl FrameTree {
         let media = MediaContext { width: 300.0, height: 150.0, ..page.media };
         let load = crate::page::FrameLoad {
             around: f.around.clone(),
-            // The document in it asks, not the one around it.
+            // The document in it asks (or another), not the one around it.
             asked_by: page.asker.site.clone(),
             creator: (page.principal.clone(), page.base.clone()),
             sandbox: f.sandbox,
             html,
         };
-        loader.start_frame(id, f.nav, url, load, (f.parent, f.node), media);
+        loader.start_frame(id, f.nav, url, post, load, (f.parent, f.node), media);
     }
 
     /// Applies a loader event if it's about a frame. Events for tabs (and frame scroll
@@ -366,6 +519,7 @@ impl FrameTree {
             | LoadEvent::Navigate { tab, nav, .. }
             | LoadEvent::History { tab, nav, .. }
             | LoadEvent::OpenTab { tab, nav, .. }
+            | LoadEvent::TellWindow { tab, nav, .. }
             | LoadEvent::Download { tab, nav, .. }
             | LoadEvent::SaveData { tab, nav, .. }
             | LoadEvent::Menu { tab, nav, .. }
@@ -376,7 +530,7 @@ impl FrameTree {
             | LoadEvent::Hung { tab, nav, .. }
             | LoadEvent::PostMessage { tab, nav, .. }
             | LoadEvent::Copy { tab, nav, .. }
-            | LoadEvent::OpenSelect { tab, nav, .. }
+            | LoadEvent::OpenPicker { tab, nav, .. }
             | LoadEvent::Fullscreen { tab, nav, .. } => (*tab, *nav),
         };
         if !is_frame(tab) {
@@ -422,12 +576,11 @@ impl FrameTree {
                 self.sync(tab, nav, &page, loader);
                 None
             }
-            LoadEvent::Navigate { url, sandbox, .. } => {
-                // POST navigations in frames load as GET (frames keep no history).
+            LoadEvent::Navigate { url, post, sandbox, .. } => {
                 let base = self.frames.get(&tab).and_then(|f| f.page().map(|p| p.url.clone()));
                 if let Some(u) = base.and_then(|b| b.join(&url).ok()).or_else(|| Url::parse(&url).ok()) {
                     let sandbox = sandbox.map_or_else(Sandbox::default, |s| Sandbox::parse(Some(&s)));
-                    self.navigate_within(tab, u, sandbox, loader);
+                    self.navigate_within(tab, u, post, sandbox, None, loader);
                 }
                 None
             }
@@ -449,8 +602,9 @@ impl FrameTree {
             | LoadEvent::Pointer { .. }
             | LoadEvent::PostMessage { .. }
             | LoadEvent::Copy { .. }
-            | LoadEvent::OpenSelect { .. }
+            | LoadEvent::OpenPicker { .. }
             | LoadEvent::OpenTab { .. }
+            | LoadEvent::TellWindow { .. }
             | LoadEvent::Download { .. }
             | LoadEvent::SaveData { .. }
             | LoadEvent::Menu { .. }
@@ -495,31 +649,35 @@ impl FrameTree {
         target_origin: &str,
         page_of: &dyn Fn(TabId) -> Option<(u64, Arc<Page>)>,
     ) -> Option<(TabId, HostMsg)> {
-        let page = |id: TabId| match self.frames.get(&id) {
-            Some(f) => f.page().map(|p| (f.nav, p.clone())),
-            None => page_of(id),
-        };
+        let page = |id: TabId| self.page_at(id, page_of);
         let (nav, sender_page) = page(sender)?;
         if nav != sender_nav {
             return None;
         }
-        // The receiver, and the sender as the receiver sees it (`None`: its parent or
-        // an ancestor; `Some(n)`: the frame shown by its `<iframe>` element `n`).
+        // The receiver, and the sender as the receiver sees it.
         let (dest, source) = match target {
             MessageTarget::Parent => match self.frames.get(&sender) {
-                Some(f) => (f.parent, Some(f.node)),
-                None => (sender, None),
+                Some(f) => (f.parent, MessageSource::Child(f.node)),
+                None => (sender, MessageSource::Above),
             },
             MessageTarget::Top => {
                 let mut cur = sender;
-                let mut via = None;
+                let mut via = MessageSource::Above;
                 while let Some(f) = self.frames.get(&cur) {
-                    via = Some(f.node);
+                    via = MessageSource::Child(f.node);
                     cur = f.parent;
                 }
                 (cur, via)
             }
-            MessageTarget::Child(node) => (self.by_element.get(&(sender, nav, node)).copied()?, None),
+            MessageTarget::Child(node) => (self.by_element.get(&(sender, nav, node)).copied()?, MessageSource::Above),
+            MessageTarget::Window(_) => (self.window((sender, nav), target)?, MessageSource::Opener),
+            MessageTarget::Opener => {
+                let o = self.opened.iter().find(|o| o.tab == sender)?;
+                // Another page may be there by now, which knows nothing of this one.
+                let known = page(o.by.0).is_some_and(|(nav, _)| nav == o.by.1);
+                (o.by.0, MessageSource::Window(if known { o.window } else { 0 }))
+            }
+            MessageTarget::Own => return None,
         };
         let (_, dest_page) = page(dest)?;
         let origin = sender_page.principal.to_string();

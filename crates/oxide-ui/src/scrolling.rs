@@ -190,6 +190,24 @@ fn pages_at(shell: &Shell, tab: TabId, m: Point) -> Vec<(TabId, Rect)> {
     frames.chain(own).collect()
 }
 
+/// The page at `m`, and the element there: for files that are dropped on it. (Between two
+/// frames: `views` is what is on screen.)
+pub fn page_at(shell: &Shell, m: Point) -> Option<(TabId, Option<NodeId>, (f32, f32))> {
+    let ws = shell.browser.workspace();
+    // Where pages are is in their own px, which the user may have made larger.
+    let (tab, m) = [ws.active, ws.split].into_iter().flatten().find_map(|t| {
+        let z = shell.zoom_of(t);
+        let m = Point::new(m.x / z, m.y / z);
+        shell.views.get(&t).is_some_and(|(r, _)| r.contains(m)).then_some((t, m))
+    })?;
+    let frame = shell.frame_rects.get(&tab).into_iter().flatten().rev().find(|(_, r)| r.contains(m));
+    let page = frame.map_or(tab, |f| f.0);
+    let (view, _) = *shell.views.get(&page)?;
+    let at = (m.x - view.x, m.y - view.y);
+    let node = shell.with_scrolled(page, |l, s| l.hit_at_scrolled(at.0, at.1 + s.page.1, s)).flatten();
+    Some((page, node, at))
+}
+
 /// The wheel turned over `tab` at `m`. Pages hear about it, and what is under the pointer
 /// scrolls: now, or once a page that may want the wheel for itself has said it doesn't.
 pub fn wheel(shell: &mut Shell, tab: TabId, m: Point, delta: (f32, f32)) {

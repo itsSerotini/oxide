@@ -51,6 +51,9 @@ pub fn selected_attributes<'a>(sheets: impl IntoIterator<Item = &'a Stylesheet>)
                     Pseudo::Rtl(_) => &["dir"],
                     Pseudo::Open => &["open"],
                     Pseudo::PlaceholderShown => &["placeholder", "value"],
+                    Pseudo::Flagged(_) => &["value"],
+                    Pseudo::Valid(_) | Pseudo::UserValid(_) | Pseudo::InRange(_) => &["type", "readonly", "min", "max", "disabled"],
+                    Pseudo::List => &["multiple", "size"],
                     _ => &[],
                 };
                 out.extend(more.iter().map(|a| Atom::from(*a)));

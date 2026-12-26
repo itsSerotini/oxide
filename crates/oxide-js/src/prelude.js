@@ -864,7 +864,10 @@
     const sel = String(t) === '*' ? '*' : CSS.escape(String(t));
     return live(scope, 'tag ' + sel, HTMLCollection, true, () => qsa(scope.__oxideId, sel, false));
   };
+  // Selectors about the values of controls go by what was last found of them.
+  const judge = (s) => { if (/valid|indeterminate|-range/.test(s)) global.__oxide_refreshForms(); };
   function qsa(scope, sel, first) {
+    judge(sel);
     const r = O.qsa(scope, String(sel), first);
     if (r === null) throw new DOMException(`'${sel}' is not a valid selector`, 'SyntaxError');
     return r;
@@ -1022,12 +1025,14 @@
     querySelector(s) { return wrap(qsa(this.__oxideId, s, true)[0] ?? -1); }
     querySelectorAll(s) { return wrapAll(qsa(this.__oxideId, s, false)); }
     matches(s) {
+      judge(s);
       const r = O.matches(this.__oxideId, String(s));
       if (r === null) throw new DOMException(`'${s}' is not a valid selector`, 'SyntaxError');
       return r;
     }
     webkitMatchesSelector(s) { return this.matches(s); }
     closest(s) {
+      judge(s);
       for (let e = this; e && e.nodeType === 1; e = e.parentElement) {
         const r = O.matches(e.__oxideId, String(s), this.__oxideId);
         if (r === null) throw new DOMException(`'${s}' is not a valid selector`, 'SyntaxError');
@@ -1083,6 +1088,7 @@
       if (t === 'INPUT' || t === 'TEXTAREA') {
         const ty = (this.getAttribute('type') || '').toLowerCase();
         if (t === 'INPUT' && (ty === 'checkbox' || ty === 'radio')) return this.getAttribute('value') ?? 'on';
+        if (t === 'INPUT' && ty === 'file') { const f = forms.filesOf(this)[0]; return f ? 'C:\\fakepath\\' + f.name : ''; }
         return O.getValue(this.__oxideId);
       }
       if (t === 'SELECT') { const o = selectedOptions(this)[0]; return o ? o.value : ''; }
@@ -1092,6 +1098,11 @@
     set value(v) {
       const t = this.tagName;
       if (t === 'INPUT' || t === 'TEXTAREA') {
+        if (t === 'INPUT' && inputType(this) === 'file') {
+          if (v !== null && String(v) !== '') throw new DOMException("Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string.", 'InvalidStateError');
+          forms.putFiles(this, []);
+          return;
+        }
         // Checkboxes, buttons and hidden fields keep their value in the attribute.
         if (t === 'INPUT' && ['checkbox', 'radio', 'hidden', 'submit', 'button', 'reset', 'image'].includes(inputType(this))) O.setAttr(this.__oxideId, 'value', String(v));
         else O.setValue(this.__oxideId, v === null ? '' : String(v));
@@ -1100,8 +1111,7 @@
       if (t === 'SELECT') {
         let found = false;
         for (const o of this.querySelectorAll('option')) { const on = !found && o.value === String(v); found = found || on; O.setChecked(o.__oxideId, on); }
-        if (!found) noneSelected.add(this);
-        else noneSelected.delete(this);
+        setUnchosen(this, !found);
         return;
       }
       O.setAttr(this.__oxideId, 'value', String(v));
@@ -1109,7 +1119,7 @@
     get selectedIndex() { const o = selectedOptions(this)[0]; return o ? this.querySelectorAll('option').indexOf(o) : -1; }
     set selectedIndex(i) {
       this.querySelectorAll('option').forEach((o, j) => O.setChecked(o.__oxideId, j === Number(i)));
-      if (Number(i) < 0) noneSelected.add(this); else noneSelected.delete(this);
+      setUnchosen(this, !this.querySelectorAll('option')[Number(i)]);
     }
     // Checkedness is the control's own state; the `checked` attribute is its default.
     get checked() { return O.isChecked(this.__oxideId); }
@@ -1125,7 +1135,7 @@
     }
     set selected(v) {
       const s = this.closest('select');
-      if (s) noneSelected.delete(s);
+      if (s) setUnchosen(s, false);
       if (v && s && !s.hasAttribute('multiple')) for (const o of s.querySelectorAll('option')) if (o !== this) O.setChecked(o.__oxideId, false);
       O.setChecked(this.__oxideId, !!v);
     }
@@ -1147,7 +1157,7 @@
     click() {
       dispatchActivation(this, new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, view: global }));
     }
-    focus() { if (O.isFocusable(this.__oxideId) || this.hasAttribute('tabindex')) doFocus(this, false); }
+    focus() { if (O.isFocusable(this.__oxideId) || (this.hasAttribute('tabindex') && !O.isInert(this.__oxideId))) doFocus(this, false); }
     blur() { if (O.focused() === this.__oxideId) doFocus(null, false); }
     select() { if (O.focused() !== this.__oxideId) this.focus(); if (O.focused() === this.__oxideId) O.setCaret(this.value.length, 0); }
     submit() { if (this.tagName === 'FORM') doSubmit(this, null); }
@@ -1235,13 +1245,13 @@
 
   // A select's chosen options. A drop-down shows its first enabled option when none is
   // marked, unless a script chose none.
-  const noneSelected = new WeakSet();
+  const setUnchosen = (select, on) => O.setFlag(select.__oxideId, 4, on);
   function selectedOptions(select) {
     const opts = select.querySelectorAll('option');
     const on = opts.filter((o) => O.isChecked(o.__oxideId));
     if (select.hasAttribute('multiple')) return on;
     if (on.length) return [on[on.length - 1]];
-    if (noneSelected.has(select) || Number(select.getAttribute('size')) > 1) return [];
+    if (O.flag(select.__oxideId, 4) || Number(select.getAttribute('size')) > 1) return [];
     return opts.filter((o) => !o.hasAttribute('disabled')).slice(0, 1);
   }
   function radioGroup(el) {
@@ -1525,6 +1535,11 @@
         v.badInput = Number.isNaN(n);
         v.rangeUnderflow = !!min && n < Number(min);
         v.rangeOverflow = !!max && n > Number(max);
+        const by = el.getAttribute('step') || '1', from = Number(min || el.getAttribute('value') || 0) || 0;
+        if (ty === 'number' && by.toLowerCase() !== 'any') {
+          const step = Number(by) > 0 ? Number(by) : 1, steps = (n - from) / step;
+          v.stepMismatch = Math.abs(steps - Math.round(steps)) > 1e-7 * Math.max(1, Math.abs(steps));
+        }
       }
     }
     if (['date', 'time', 'month', 'week', 'datetime-local'].includes(ty)) {
@@ -1540,7 +1555,7 @@
     return v;
   }
   function willValidate(el) {
-    if (el.disabled || el.hasAttribute('readonly') || el.closest('datalist, fieldset[disabled]')) return false;
+    if (el.hasAttribute('readonly') || O.matches(el.__oxideId, ':disabled') || el.closest('datalist')) return false;
     if (el.tagName === 'INPUT') return !['hidden', 'button', 'reset'].includes(inputType(el));
     return el.tagName === 'BUTTON' ? el.type === 'submit' : el.tagName === 'SELECT' || el.tagName === 'TEXTAREA';
   }
@@ -1567,7 +1582,7 @@
       validationMessage: accessor(function () { return validationMessage(this); }),
     });
     Object.assign(p, {
-      setCustomValidity(m) { customValidity.set(this, String(m)); },
+      setCustomValidity(m) { customValidity.set(this, String(m)); forms.setCustom(this, String(m) !== ''); },
       checkValidity() { return checkValidity(this); },
       reportValidity() { return reportValidity(this); },
     });
@@ -2948,7 +2963,7 @@
     O.log('error', 'Uncaught ' + fmt(e) + (e && e.stack ? '\n' + e.stack : ''));
   }
   // The text of a script at a `blob:` URL (`null`: no such object).
-  global.__oxide_blobText = (url) => { const b = blobStore.get(url); return b instanceof Blob ? O.decodeUtf8(b._bytes) : null; };
+  global.__oxide_blobText = (url) => { const b = blobStore.get(url); return isBlob(b) ? O.decodeUtf8(b._bytes) : null; };
   global.__oxide_uncaught = (e, file, line, column) => handledByWindow(e, String(file ?? ''), line, column);
   global.reportError = function (e) {
     if (!arguments.length) throw new TypeError("Failed to execute 'reportError': 1 argument required, but only 0 present.");
@@ -3059,6 +3074,7 @@
     entryAt = i;
     const e = entries[i];
     O.setUrl(e.url);
+    if (bare(old) === bare(O.href())) fragmentTarget();
     dispatch(global, trusted(new PopStateEvent('popstate', { state: e.state })));
     hashChanged(old);
     // Once the page has put back what was there.
@@ -3104,28 +3120,33 @@
   // changed; otherwise the page is loading (images arriving above push the part down), and
   // moves only while it is where that put it.
   let fragmentAt = 0;
-  function scrollToFragment(clicked) {
+  function fragmentTarget() {
     const raw = parts()[7].slice(1);
-    if (!clicked && (!raw || Math.abs(global.scrollY - fragmentAt) > 1)) return;
     let name = raw;
     try { name = decodeURIComponent(raw); } catch (_) {}
-    const el = raw && (document.getElementById(raw) || document.getElementById(name) || document.getElementsByName(name).find((e) => e.tagName === 'A'));
+    const el = (raw && (document.getElementById(raw) || document.getElementById(name) || document.getElementsByName(name).find((e) => e.tagName === 'A'))) || null;
+    forms.setTarget(el);
+    return { raw, name, el };
+  }
+  function scrollToFragment(clicked) {
+    const { raw, name, el } = fragmentTarget();
+    if (!clicked && (!raw || Math.abs(global.scrollY - fragmentAt) > 1)) return;
     if (el) {
       for (let d = el; (d = d.parentElement && d.parentElement.closest('details:not([open])'));) d.setAttribute('open', '');
       el.scrollIntoView();
     } else if (clicked && (!raw || name.toLowerCase() === 'top')) global.scrollTo(0, 0);
     fragmentAt = global.scrollY;
   }
-  // A new tab. Its window isn't within the page's reach, as if opened with `noopener`.
-  global.open = (url = '', target = '') => {
-    const name = String(target).toLowerCase();
-    if (['_self', '_top', '_parent'].includes(name) && url !== '') { (name === '_self' ? global : global.top).location.href = O.resolve(String(url)); return global; }
-    if (url !== '') O.openTab(String(url));
-    return null;
+  global.open = (url = '', target = '', features = '') => {
+    const alone = String(features).toLowerCase().split(/[\s,]+/).some((f) => /^no(opener|referrer)(=(yes|1|true)?)?$/.test(f));
+    return openIn(String(url), String(target) || '_blank', !alone);
   };
+  global.close = () => { if (global.top === global) O.tellWindow('own', 0, 'close', ''); };
 
   // ---------------------------------------------------------------- URL
-  const { URL, URLSearchParams, TextDecoder, SubtleCrypto } = global.__oxide_shared;
+  const { URL, URLSearchParams, TextDecoder, TextEncoder, SubtleCrypto, Blob, File, files } = global.__oxide_shared;
+  const { isBlob, toBytes, byteString } = files;
+  const { FileReader } = files.readers({ EventTarget, ProgressEvent, dispatch: (t, ev) => dispatch(t, trusted(ev)), base64: (b) => btoa(byteString(b)) });
   global.SubtleCrypto = SubtleCrypto;
   delete global.__oxide_shared;
   URL.createObjectURL = (b) => { const u = 'blob:' + O.origin() + '/' + (++blobUrls); blobStore.set(u, b); return u; };
@@ -3133,74 +3154,39 @@
 
   // ---------------------------------------------------------------- fetch & XHR
   // ---------------------------------------------------------------- encoding, blobs, forms
-  class TextEncoder {
-    get encoding() { return 'utf-8'; }
-    encode(s = '') {
-      s = String(s);
-      const out = [];
-      for (let i = 0; i < s.length; i++) {
-        let c = s.charCodeAt(i);
-        if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
-          const d = s.charCodeAt(i + 1);
-          if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } else c = 0xfffd;
-        } else if (c >= 0xd800 && c < 0xe000) c = 0xfffd;
-        if (c < 0x80) out.push(c);
-        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
-        else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-        else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-      }
-      return new Uint8Array(out);
-    }
-    encodeInto(s, dest) {
-      // Only whole characters are written.
-      let read = 0, written = 0;
-      for (const ch of String(s)) {
-        const b = this.encode(ch);
-        if (written + b.length > dest.length) break;
-        dest.set(b, written);
-        written += b.length; read += ch.length;
-      }
-      return { read, written };
-    }
-  }
-  function toBytes(v) {
-    if (v instanceof Uint8Array) return v;
-    if (v instanceof ArrayBuffer) return new Uint8Array(v);
-    if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
-    return null;
-  }
-  // A string with one char per byte: how binary bodies cross to Rust.
-  function byteString(bytes) { let s = ''; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)); return s; }
-
-  class Blob {
-    constructor(parts = [], opts = {}) {
-      const chunks = [];
-      for (const p of parts) {
-        if (p instanceof Blob) chunks.push(p._bytes);
-        else if (toBytes(p)) chunks.push(toBytes(p));
-        else chunks.push(new TextEncoder().encode(String(p)));
-      }
-      const len = chunks.reduce((n, c) => n + c.length, 0);
-      const bytes = new Uint8Array(len);
-      let o = 0; for (const c of chunks) { bytes.set(c, o); o += c.length; }
-      Object.defineProperty(this, '_bytes', { value: bytes });
-      this.type = String(opts.type || '').toLowerCase();
-    }
-    get size() { return this._bytes.length; }
-    text() { return Promise.resolve(new TextDecoder().decode(this._bytes)); }
-    arrayBuffer() { return Promise.resolve(this._bytes.slice().buffer); }
-    bytes() { return Promise.resolve(this._bytes.slice()); }
-    slice(a = 0, b = this.size, type = '') { return new Blob([this._bytes.slice(a, b)], { type }); }
-    stream() { return new Response(this).body; }
-  }
-  class File extends Blob { constructor(parts, name, opts = {}) { super(parts, opts); this.name = String(name); this.lastModified = opts.lastModified || Date.now(); } }
+  // Timers of the page itself, so that it goes on while a big file is read.
+  files.pauseWith(() => new Promise((r) => addTimer(r, 0, false, [], false)));
+  Blob.prototype.stream = function () {
+    let it;
+    return new ReadableStream({
+      pull(c) {
+        it ??= files.pieces(this._blob);
+        const { value, done } = it.next();
+        if (done) c.close(); else c.enqueue(value.slice());
+      },
+      _blob: this,
+    }, { highWaterMark: 0 });
+  };
   let blobUrls = 0;
   const blobStore = new Map();
 
+  const entriesFor = (form, submitter) => {
+    const list = entryList(form, submitter);
+    if (!list) throw new DOMException('The form is being submitted.', 'InvalidStateError');
+    return list;
+  };
+  const entryValue = (v, name) => (!isBlob(v) ? String(v) : name === undefined && v instanceof File ? v
+    : files.fileOf(v._parts, name ?? v.name ?? 'blob', v.type, v.lastModified ?? Date.now()));
   class FormData {
-    constructor(form, submitter) { Object.defineProperty(this, '_e', { value: form ? formEntries(form, submitter || null) : [] }); }
-    append(k, v, name) { this._e.push([String(k), v instanceof Blob ? (v instanceof File ? v : new File([v], name || 'blob', { type: v.type })) : String(v)]); }
-    set(k, v, name) { this.delete(k); this.append(k, v, name); }
+    constructor(form, submitter) { Object.defineProperty(this, '_e', { value: form !== undefined && form !== null ? entriesFor(form, submitter || null) : [] }); }
+    append(k, v, name) { this._e.push([String(k), entryValue(v, name)]); }
+    set(k, v, name) {
+      k = String(k);
+      const at = this._e.findIndex((x) => x[0] === k);
+      if (at < 0) { this.append(k, v, name); return; }
+      this._e[at] = [k, entryValue(v, name)];
+      for (let i = this._e.length - 1; i > at; i--) if (this._e[i][0] === k) this._e.splice(i, 1);
+    }
     get(k) { const e = this._e.find((x) => x[0] === String(k)); return e ? e[1] : null; }
     getAll(k) { return this._e.filter((x) => x[0] === String(k)).map((x) => x[1]); }
     has(k) { return this._e.some((x) => x[0] === String(k)); }
@@ -3215,26 +3201,27 @@
   function multipart(entries) {
     const boundary = '----OxideFormBoundary' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
     const enc = new TextEncoder();
-    const esc = (s) => String(s).replace(/\r\n?|\n/g, '\r\n').replace(/"/g, '%22');
+    const esc = (s) => s.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22');
+    const lines = (s) => String(s).replace(/\r\n?|\n/g, '\r\n');
     const parts = [];
     for (const [k, v] of entries) {
-      if (v instanceof Blob) {
-        parts.push(enc.encode('--' + boundary + '\r\nContent-Disposition: form-data; name="' + esc(k) + '"; filename="' + esc(v.name || 'blob') + '"\r\nContent-Type: ' + (v.type || 'application/octet-stream') + '\r\n\r\n'));
-        parts.push(v._bytes, enc.encode('\r\n'));
+      if (isBlob(v)) {
+        parts.push(enc.encode('--' + boundary + '\r\nContent-Disposition: form-data; name="' + esc(lines(k)) + '"; filename="' + esc(v.name) + '"\r\nContent-Type: ' + (v.type || 'application/octet-stream') + '\r\n\r\n'));
+        parts.push(v, enc.encode('\r\n'));
       } else {
-        parts.push(enc.encode('--' + boundary + '\r\nContent-Disposition: form-data; name="' + esc(k) + '"\r\n\r\n' + String(v).replace(/\r\n?|\n/g, '\r\n') + '\r\n'));
+        parts.push(enc.encode('--' + boundary + '\r\nContent-Disposition: form-data; name="' + esc(lines(k)) + '"\r\n\r\n' + lines(v) + '\r\n'));
       }
     }
     parts.push(enc.encode('--' + boundary + '--\r\n'));
-    return { bytes: new Blob(parts)._bytes, type: 'multipart/form-data; boundary=' + boundary };
+    return { blob: new Blob(parts), type: 'multipart/form-data; boundary=' + boundary };
   }
-  // Fetch "extract a body": → { text | bytes, type }.
+  // Fetch "extract a body": → { text | bytes | blob, type }.
   function extractBody(body) {
     if (body === undefined || body === null) return null;
     if (typeof body === 'string') return { text: body, type: 'text/plain;charset=UTF-8' };
     if (body instanceof URLSearchParams) return { text: body.toString(), type: 'application/x-www-form-urlencoded;charset=UTF-8' };
     if (body instanceof FormData) return multipart(body._e);
-    if (body instanceof Blob) return { bytes: body._bytes, type: body.type || null };
+    if (isBlob(body)) return { blob: body, type: body.type || null };
     const b = toBytes(body);
     if (b) return { bytes: b, type: null };
     return { text: String(body), type: 'text/plain;charset=UTF-8' };
@@ -3505,12 +3492,13 @@
       this.cache = init.cache || 'default'; this.redirect = init.redirect || 'follow'; this.referrer = 'about:client';
     }
     clone() { return new Request(this); }
-    text() { const b = extractBody(this._body); return Promise.resolve(b ? (b.text ?? new TextDecoder().decode(b.bytes)) : ''); }
+    text() { const b = extractBody(this._body); return b ? bodyRead(b).then((x) => new TextDecoder().decode(x)) : Promise.resolve(''); }
     json() { return this.text().then(JSON.parse); }
   }
-  // A body is { text } or { bytes } (from extractBody); responses keep bytes exact.
-  const bodyText = (b) => (b.text !== undefined ? b.text : O.decodeUtf8(b.bytes));
-  const bodyBytes = (b) => (b.bytes !== undefined ? b.bytes : new TextEncoder().encode(b.text));
+  // A body is { text }, { bytes } or { blob } (from extractBody); responses keep bytes exact.
+  const bodyText = (b) => (b.text !== undefined ? b.text : b.blob ? b.blob.text() : O.decodeUtf8(b.bytes));
+  const bodyBytes = (b) => (b.bytes !== undefined ? b.bytes : b.blob ? b.blob._bytes : new TextEncoder().encode(b.text));
+  const bodyRead = (b) => (b.blob ? b.blob.bytes() : Promise.resolve(bodyBytes(b).slice()));
   class Response {
     constructor(body = null, init = {}) {
       const b = extractBody(body) || { text: '' };
@@ -3526,6 +3514,12 @@
       if (this._null) return null;
       if (!this._stream) {
         const resp = this;
+        if (resp._body.blob) {
+          const r = resp._body.blob.stream().getReader();
+          const pull = (c) => { resp.bodyUsed = true; return r.read().then(({ value, done }) => { if (done) c.close(); else c.enqueue(value); }); };
+          Object.defineProperty(this, '_stream', { value: new ReadableStream({ pull }, { highWaterMark: 0 }) });
+          return this._stream;
+        }
         const stream = new ReadableStream({
           pull(c) {
             resp.bodyUsed = true;
@@ -3541,18 +3535,24 @@
     _use() { if (this.bodyUsed) return Promise.reject(new TypeError('Body has already been consumed.')); this.bodyUsed = true; return Promise.resolve(this._body); }
     text() { return this._use().then(bodyText); }
     json() { return this.text().then((t) => JSON.parse(t)); }
-    arrayBuffer() { return this._use().then((b) => bodyBytes(b).slice().buffer); }
-    bytes() { return this._use().then((b) => bodyBytes(b).slice()); }
-    blob() { return this._use().then((b) => new Blob([bodyBytes(b)], { type: this.headers.get('content-type') || '' })); }
+    arrayBuffer() { return this.bytes().then((b) => b.buffer); }
+    bytes() { return this._use().then(bodyRead); }
+    blob() { return this._use().then((b) => new Blob([b.blob || bodyBytes(b)], { type: this.headers.get('content-type') || '' })); }
     formData() { return this.text().then((t) => { const f = new FormData(); for (const [k, v] of new URLSearchParams(t)) f.append(k, v); return f; }); }
     clone() {
       if (this.bodyUsed) throw new TypeError('Body has already been consumed.');
       const b = this._body;
-      return new Response(this._null ? null : b.bytes !== undefined ? b.bytes.slice() : b.text, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, type: this.type });
+      return new Response(this._null ? null : b.blob || (b.bytes !== undefined ? b.bytes.slice() : b.text), { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, type: this.type });
     }
     static json(data, init = {}) { const h = new Headers(init.headers); if (!h.has('content-type')) h.set('content-type', 'application/json'); return new Response(JSON.stringify(data), { ...init, headers: h }); }
     static error() { return new Response('', { status: 0, type: 'error' }); }
     static redirect(url, status = 302) { return new Response('', { status, headers: { location: String(url) } }); }
+  }
+  // How a body crosses to the browser: text, a string of bytes, or that and where the files go in it.
+  function bodyWire(b) {
+    if (!b) return [null, false, null];
+    if (b.blob) { const w = files.wire(b.blob); return [w.text, true, w.layout]; }
+    return b.bytes ? [byteString(b.bytes), true, null] : [b.text, false, null];
   }
   function startFetch(input, init = {}) {
     const req = input instanceof Request && init && Object.keys(init).length === 0 ? input : new Request(input, init);
@@ -3561,7 +3561,7 @@
       if (signal && signal.aborted) { reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')); return; }
       if (req.url.startsWith('blob:')) {
         const b = blobStore.get(req.url.split('#')[0]);
-        if (!(b instanceof Blob)) reject(new TypeError('Failed to fetch'));
+        if (!isBlob(b)) reject(new TypeError('Failed to fetch'));
         else resolve(new Response(b, { url: req.url, headers: { 'content-type': b.type, 'content-length': String(b.size) } }));
         return;
       }
@@ -3569,7 +3569,7 @@
       if (body && body.type && !req.headers.has('content-type')) req.headers.set('content-type', body.type);
       const flat = [];
       for (const [k, v] of req.headers) flat.push(k, v);
-      const id = O.fetch(req.url, req.method, body ? (body.bytes ? byteString(body.bytes) : body.text) : null, flat, !!(body && body.bytes), req.mode, req.credentials);
+      const id = O.fetch(req.url, req.method, flat, req.mode, req.credentials, ...bodyWire(body));
       pending.set(id, { resolve, reject });
       if (signal) signal.addEventListener('abort', () => { if (pending.delete(id)) reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')); });
     });
@@ -3598,8 +3598,9 @@
     }
   }
 
+  class XMLHttpRequestUpload extends EventTarget {}
   class XMLHttpRequest extends EventTarget {
-    constructor() { super(); this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.response = ''; this.responseType = ''; this.responseURL = ''; this._headers = new Headers(); this._req = new Headers(); this.withCredentials = false; this.timeout = 0; this.upload = new EventTarget(); }
+    constructor() { super(); this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.response = ''; this.responseType = ''; this.responseURL = ''; this._headers = new Headers(); this._req = new Headers(); this.withCredentials = false; this.timeout = 0; this.upload = new XMLHttpRequestUpload(); }
     open(method, url, async = true) { this._method = String(method).toUpperCase(); this._url = url; this._req = new Headers(); this._aborted = false; if (async === false) this._sync = true; this._set(1); }
     setRequestHeader(k, v) { this._req.append(k, v); }
     overrideMimeType() {}
@@ -3609,11 +3610,22 @@
     _set(s) { this.readyState = s; this.dispatchEvent(new Event('readystatechange')); }
     send(body) {
       this._ctl = new AbortController();
+      if (this._method === 'GET' || this._method === 'HEAD') body = null;
+      if (body instanceof FormData) {
+        const m = multipart(body._e);
+        if (!this._req.has('content-type')) this._req.set('content-type', m.type);
+        body = m.blob;
+      }
+      const all = body === undefined || body === null ? 0 : isBlob(body) ? body.size : (toBytes(body) || new TextEncoder().encode(String(body))).length;
+      // How far it is isn't known on the way, only when it is through.
+      const sent = (...types) => { if (all) for (const type of types) dispatch(this.upload, trusted(new ProgressEvent(type, type === 'error' || type === 'abort' ? {} : { lengthComputable: true, loaded: type === 'loadstart' ? 0 : all, total: all }))); };
       const init = { method: this._method, headers: this._req, body, credentials: this.withCredentials ? 'include' : 'same-origin', signal: this._ctl.signal };
       if (this.timeout > 0) addTimer(() => { if (this.readyState !== 4) { this._ctl.abort(); this._set(4); this.dispatchEvent(new ProgressEvent('timeout')); this.dispatchEvent(new ProgressEvent('loadend')); } }, this.timeout, false, [], false);
       this.dispatchEvent(new ProgressEvent('loadstart'));
+      sent('loadstart');
       startFetch(this._url, init).then((r) => {
         if (this._aborted) return;
+        sent('progress', 'load', 'loadend');
         this.status = r.status; this.statusText = r.statusText; this.responseURL = r.url; this._headers = r.headers;
         this._set(2);
         return r.bytes().then((bytes) => {
@@ -3629,13 +3641,15 @@
           this.dispatchEvent(new ProgressEvent('loadend'));
         });
       }, (e) => {
+        sent(this._aborted ? 'abort' : 'error', 'loadend');
         if (this._aborted) { this._set(4); this.dispatchEvent(new ProgressEvent('abort')); this.dispatchEvent(new ProgressEvent('loadend')); return; }
         this._set(4); this.dispatchEvent(new ProgressEvent('error')); this.dispatchEvent(new ProgressEvent('loadend'));
       });
     }
   }
-  for (const t of ['load', 'error', 'loadend', 'readystatechange', 'abort', 'timeout', 'progress']) {
-    Object.defineProperty(XMLHttpRequest.prototype, 'on' + t, Object.getOwnPropertyDescriptor(EventTarget.prototype, 'on' + t) || {
+  for (const C of [XMLHttpRequest, XMLHttpRequestUpload]) for (const t of ['loadstart', 'load', 'error', 'loadend', 'readystatechange', 'abort', 'timeout', 'progress']) {
+    if (C === XMLHttpRequestUpload && t === 'readystatechange') continue;
+    Object.defineProperty(C.prototype, 'on' + t, Object.getOwnPropertyDescriptor(EventTarget.prototype, 'on' + t) || {
       get() { const m = handlerProps.get(this); return (m && m.get(t)) || null; },
       set(fn) { let m = handlerProps.get(this); if (!m) { m = new Map(); handlerProps.set(this, m); } m.set(t, fn); },
     });
@@ -4337,7 +4351,7 @@
   // Structured clone and MessagePorts come from messaging.js, shared with workers, so a
   // port can move between this engine and a worker's (reCAPTCHA hands one over).
   const messaging = global.__oxide_messaging({
-    EventTarget, MessageEvent, dispatch, reportError, DOMException, Blob, File,
+    EventTarget, MessageEvent, dispatch, reportError, DOMException, files,
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     portSend: (port, json, ports) => O.portSend(port, json, ports),
     newPortId: () => O.newPortId(),
@@ -4659,7 +4673,7 @@
       if (this.readyState === 0) throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
       if (this.readyState !== 1) return;
       if (typeof data === 'string') { O.wsSend(this._id, data); return; }
-      const b = data instanceof Blob ? data._bytes : toBytes(data);
+      const b = isBlob(data) ? data._bytes : toBytes(data);
       if (b) O.wsSend(this._id, b instanceof Uint8Array ? b.slice() : new Uint8Array(b));
       else O.wsSend(this._id, String(data));
     }
@@ -5021,6 +5035,9 @@
     const measure = O[name];
     O[name] = (...args) => { cssom.flush(); animations.flush(); return measure(...args); };
   }
+  // So are the states of form controls, which selectors ask for.
+  const computed = O.computed;
+  O.computed = (...args) => { global.__oxide_refreshForms(); return computed(...args); };
   delete global.__oxide_cssom;
   documentFonts = cssom.fonts;
   Object.assign(global, cssom.globals);
@@ -5031,30 +5048,93 @@
   // reaches them is postMessage, which the browser routes and origin-checks. The receiver
   // learns the sender's real origin from the browser.
   const denied = () => { throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError'); };
+  // What each of them is, which is nothing for scripts to see: { kind, el, which, gone }.
+  // `which`: the number of a tab this page has opened.
+  const remotes = new WeakMap();
+  const remote = (w) => remotes.get(w) || denied();
+  const isTab = ({ kind }) => kind === 'window' || kind === 'opener';
+  const tell = ({ kind, el, which }, ask, url = '') => O.tellWindow(kind, el ? el.__oxideId : which, ask, url);
   class RemoteWindow {
-    constructor(kind, el) { this._kind = kind; this._el = el || null; }
+    constructor(kind, el = null, which = 0) { remotes.set(this, { kind, el, which, gone: false }); }
     postMessage(data, targetOrigin) {
       const t = typeof targetOrigin === 'object' && targetOrigin ? targetOrigin.targetOrigin : targetOrigin;
       const json = JSON.stringify(cloneMessage(data) ?? null);
-      O.postMessage(this._kind, this._el ? this._el.__oxideId : null, json === undefined ? 'null' : json, t == null ? '/' : String(t));
+      const { kind, el, which } = remote(this);
+      O.postMessage(kind, el ? el.__oxideId : which, json === undefined ? 'null' : json, t == null ? '/' : String(t));
     }
-    get closed() { return !!this._el && !this._el.isConnected; }
+    get closed() { const { gone, el } = remote(this); return gone || (!!el && !el.isConnected); }
     get window() { return this; }
     get self() { return this; }
     get frames() { return this; }
     get length() { return 0; }
-    get parent() { return this._el ? global : this; }
-    get top() { return this._el ? global.top : topWindow; }
-    get location() { return denied(); }
+    get parent() { return remote(this).el ? global : this; } // (A tab's is itself.)
+    get top() { return remote(this).el ? global.top : isTab(remote(this)) ? this : topWindow; }
+    get opener() { return remote(this).kind === 'window' ? global : null; }
+    get location() { return new RemoteLocation(this); }
+    set location(url) { tell(remote(this), 'go', O.resolve(String(url))); }
     get document() { return denied(); }
-    focus() {}
+    close() { if (remote(this).kind === 'window') tell(remote(this), 'close'); }
+    focus() { if (isTab(remote(this))) tell(remote(this), 'focus'); }
     blur() {}
+  }
+  // Another origin's address can be changed, not read.
+  class RemoteLocation {
+    #of;
+    constructor(of) { this.#of = of; }
+    get href() { return denied(); }
+    set href(url) { this.#of.location = url; }
+    replace(url) { this.#of.location = url; }
+    toString() { return denied(); }
+  }
+  for (const name of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'assign', 'reload']) {
+    Object.defineProperty(RemoteLocation.prototype, name, { get: denied, set: denied, configurable: true });
+  }
+  // The tabs this page has opened, by number and by name; and the page that opened this one.
+  const tabs = new Map(), tabsByName = new Map();
+  let openerWindow = null, tabCount = 0;
+  global.__oxide_setOpened = (name) => { openerWindow = new RemoteWindow('opener'); global.name = name; };
+  global.__oxide_windowClosed = (which) => {
+    const w = which ? tabs.get(which) : openerWindow;
+    if (w) remote(w).gone = true;
+    tabs.delete(which);
+  };
+  // Shows `url` in the window of a name, for a link, a form (`post`: its type and body) or
+  // `window.open()`. Which one that is, and whether it may be, is the browser's to say.
+  // `hold`: the page wants to have to do with it later.
+  function openIn(url, name, hold, post = []) {
+    const special = name.toLowerCase();
+    const own = special === '_self' || name === '' || ((special === '_top' || special === '_parent') && global[special.slice(1)] === global) || (name === global.name && special !== '_blank');
+    if (own) {
+      if (post.length) O.submit(O.resolve(url), ...post); else if (url !== '') goTo(url);
+      return global;
+    }
+    if (special === '_top' || special === '_parent') {
+      if (url !== '') O.openTab(url, special, 0, ...post);
+      return global[special.slice(1)];
+    }
+    const frame = special !== '_blank' && document.getElementsByName(name).find((e) => e.tagName === 'IFRAME');
+    if (frame) {
+      if (url !== '') O.openTab(url, name, 0, ...post);
+      return contentWindowOf(frame);
+    }
+    const target = special === '_blank' ? '' : name;
+    let w = target && hold ? tabsByName.get(target) : null;
+    if (w && w.closed) w = null;
+    if (w && url === '') { w.focus(); return w; }
+    if (!w && hold && O.recentlyUsed()) {
+      w = new RemoteWindow('window', null, ++tabCount);
+      tabs.set(tabCount, w);
+      if (target) tabsByName.set(target, w);
+    }
+    O.openTab(url, target, w ? remote(w).which : 0, ...post);
+    return w || null;
   }
   // Properties a page may assign over.
   function replaceable(name, get) {
     const set = (value) => { Object.defineProperty(global, name, { value, writable: true, enumerable: true, configurable: true }); };
     Object.defineProperty(global, name, { get, set, enumerable: true, configurable: true });
   }
+  replaceable('opener', () => openerWindow);
   let framed = false;
   const parentWindow = new RemoteWindow('parent');
   const topWindow = new RemoteWindow('top');
@@ -5105,17 +5185,19 @@
   // A window scripts hold shows another origin's document now: it has what a
   // `RemoteWindow` has.
   global.__oxide_remoteWindow = (win, id) => {
-    const remote = remoteWindowOf(wrap(id));
+    const from = remoteWindowOf(wrap(id));
     for (const [name, d] of Object.entries(Object.getOwnPropertyDescriptors(RemoteWindow.prototype))) {
       if (name === 'constructor') continue;
-      const get = () => { const v = remote[name]; return v === remote ? win : v; };
-      Object.defineProperty(win, name, d.get ? { get } : { value: d.value.bind(remote) });
+      const get = () => { const v = from[name]; return v === from ? win : v; };
+      const set = d.set && ((v) => { from[name] = v; });
+      Object.defineProperty(win, name, d.get ? { get, set } : { value: d.value.bind(from) });
     }
   };
-  global.__oxide_message = (data, origin, source) => {
+  global.__oxide_message = (data, origin, kind, which) => {
     let v = null;
     try { v = JSON.parse(data); } catch (_) {}
-    const src = source === null || source === undefined ? (framed ? global.parent : global) : contentWindowOf(wrap(source));
+    const src = kind === 'child' ? contentWindowOf(wrap(which)) : kind === 'window' ? tabs.get(which) || null
+      : kind === 'opener' ? openerWindow : framed ? global.parent : global;
     dispatch(global, trusted(new MessageEvent('message', { data: v, origin, source: src })));
   };
   for (const [name, i] of [['scrollX', 0], ['scrollY', 1], ['pageXOffset', 0], ['pageYOffset', 1]]) {
@@ -5167,12 +5249,12 @@
   // it's cancelled (HTML "legacy-pre-activation behavior").
   function preActivate(el) {
     const ty = inputType(el);
-    if (el.hasAttribute && el.hasAttribute('disabled')) return null;
+    if (ty && forms.isDisabled(el)) return null;
     if (ty === 'checkbox') {
-      const was = O.isChecked(el.__oxideId);
+      const was = O.isChecked(el.__oxideId), between = el.indeterminate;
       el.indeterminate = false;
       O.setChecked(el.__oxideId, !was);
-      return { changed: true, undo() { O.setChecked(el.__oxideId, was); } };
+      return { changed: true, undo() { O.setChecked(el.__oxideId, was); el.indeterminate = between; } };
     }
     if (ty === 'radio') {
       if (O.isChecked(el.__oxideId)) return { changed: false, undo() {} };
@@ -5194,7 +5276,7 @@
     const out = [];
     for (const c of form.querySelectorAll('input, select, textarea, button')) {
       const name = c.getAttribute('name');
-      if (!name || c.hasAttribute('disabled')) continue;
+      if (!name || forms.isDisabled(c)) continue;
       const t = c.tagName;
       const ty = inputType(c);
       if (t === 'BUTTON' || ['submit', 'button', 'reset', 'image'].includes(ty)) {
@@ -5205,9 +5287,14 @@
         if (O.isChecked(c.__oxideId)) out.push([name, c.getAttribute('value') ?? 'on']);
         continue;
       }
-      if (ty === 'file') continue;
+      if (ty === 'file') {
+        const files = forms.filesOf(c);
+        if (!files.length) out.push([name, new File([], '', { type: 'application/octet-stream' })]);
+        for (const f of files) out.push([name, f]);
+        continue;
+      }
       if (t === 'SELECT') {
-        for (const o of selectedOptions(c)) if (!o.hasAttribute('disabled')) out.push([name, o.value]);
+        for (const o of selectedOptions(c)) if (!forms.isDisabled(o)) out.push([name, o.value]);
         continue;
       }
       out.push([name, c.value]);
@@ -5215,6 +5302,19 @@
     return out;
   }
 
+  // What a form sends, after scripts have had a look at it.
+  const collecting = new WeakSet();
+  function entryList(form, submitter) {
+    if (collecting.has(form)) return null;
+    collecting.add(form);
+    const formData = new FormData();
+    try {
+      formData._e.push(...formEntries(form, submitter));
+      dispatch(form, trusted(new FormDataEvent('formdata', { bubbles: true, formData })));
+    } finally { collecting.delete(form); }
+    return formData._e;
+  }
+  const entryText = ([k, v]) => [k, isBlob(v) ? v.name : v];
   function submitForm(form, submitter) {
     if (!form) return;
     const ev = new Event('submit', { bubbles: true, cancelable: true });
@@ -5224,6 +5324,12 @@
     doSubmit(form, submitter);
   }
 
+  const baseTarget = () => document.querySelector('base[target]')?.getAttribute('target') || '';
+  // Whether a link or form keeps a hold on the window it opens.
+  const holds = (target, rel) => {
+    const says = (rel || '').toLowerCase().split(/\s+/);
+    return !says.includes('noopener') && !says.includes('noreferrer') && (target.toLowerCase() !== '_blank' || says.includes('opener'));
+  };
   function doSubmit(form, submitter) {
     const attr = (n) => (submitter && submitter.getAttribute('form' + n)) || form.getAttribute(n);
     const method = (attr('method') || 'get').toLowerCase();
@@ -5232,38 +5338,44 @@
       if (d) closeDialog(d, submitter ? submitter.getAttribute('value') ?? undefined : undefined);
       return;
     }
+    const target = attr('target') || baseTarget();
+    const hold = holds(target, form.getAttribute('rel'));
     if (method === 'post') {
       const enctype = (attr('enctype') || '').toLowerCase();
-      const entries = formEntries(form, submitter);
+      const entries = entryList(form, submitter);
+      if (!entries) return;
       const action = O.resolve(attr('action') || location.href).split('#')[0];
+      const send = (...post) => openIn(action, target, hold, post);
       if (enctype === 'multipart/form-data') {
         const m = multipart(entries);
-        O.submit(action, m.type, byteString(m.bytes), true);
+        send(m.type, ...bodyWire(m));
       } else if (enctype === 'text/plain') {
-        O.submit(action, 'text/plain', entries.map(([k, v]) => k + '=' + v).join('\r\n') + '\r\n', false);
+        send('text/plain', entries.map((e) => entryText(e).join('=') + '\r\n').join(''), false, null);
       } else {
         const p = new URLSearchParams();
-        for (const [k, v] of entries) p.append(k, v);
-        O.submit(action, 'application/x-www-form-urlencoded', p.toString(), false);
+        for (const e of entries) p.append(...entryText(e));
+        send('application/x-www-form-urlencoded', p.toString(), false, null);
       }
       return;
     }
     if (method !== 'get') return;
     const params = new URLSearchParams();
-    for (const [k, v] of formEntries(form, submitter)) params.append(k, v);
+    for (const e of entryList(form, submitter) || []) params.append(...entryText(e));
     const base = O.resolve(attr('action') || location.href).split('#')[0].split('?')[0];
     const url = base + '?' + params.toString();
-    const named = attr('target') || document.querySelector('base[target]')?.getAttribute('target') || '';
-    if (named.toLowerCase() === '_blank') O.openTab(url); else O.navigate(url);
+    if (target === '' || target.toLowerCase() === '_self') O.navigate(url); else openIn(url, target, hold);
   }
 
   function resetForm(form) {
     if (!dispatch(form, trusted(new Event('reset', { bubbles: true, cancelable: true })))) return;
     for (const c of form.querySelectorAll('input, textarea')) {
-      if (['checkbox', 'radio'].includes(inputType(c))) O.setChecked(c.__oxideId, null); else O.setValue(c.__oxideId, c.defaultValue);
+      forms.setFlag(c, forms.FLAG.TRIED, false);
+      if (['checkbox', 'radio'].includes(inputType(c))) O.setChecked(c.__oxideId, null);
+      else if (inputType(c) === 'file') forms.putFiles(c, []);
+      else O.setValue(c.__oxideId, c.defaultValue);
     }
     for (const s of form.querySelectorAll('select')) {
-      noneSelected.delete(s);
+      setUnchosen(s, false);
       for (const o of s.querySelectorAll('option')) O.setChecked(o.__oxideId, null);
     }
   }
@@ -5274,7 +5386,7 @@
     const old = oldId === null ? null : wrap(oldId);
     if (old === el) { if (el) O.setFocus(el.__oxideId, !!visible); return; }
     if (old) {
-      if (O.takeChanged(old.__oxideId)) dispatch(old, new Event('change', { bubbles: true }));
+      if (O.takeChanged(old.__oxideId)) { forms.setFlag(old, forms.FLAG.TRIED, true); dispatch(old, new Event('change', { bubbles: true })); }
       O.setFocus(-1, false);
       dispatch(old, new FocusEvent('blur', { relatedTarget: el, view: global }));
       dispatch(old, new FocusEvent('focusout', { bubbles: true, relatedTarget: el, view: global }));
@@ -5318,6 +5430,7 @@
     const proceed = dispatch(el, ev);
     if (!proceed) { if (pre) pre.undo(); return; }
     if (pre && pre.changed) {
+      if (ev.isTrusted) forms.setFlag(el, forms.FLAG.TRIED, true);
       dispatch(el, new InputEvent('input', { bubbles: true }));
       dispatch(el, new Event('change', { bubbles: true }));
     }
@@ -5329,12 +5442,16 @@
     // Default action of the nearest element with activation behavior.
     for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
       const ty = inputType(e);
+      if (forms.activate(e, ev)) return;
       if (ty === 'checkbox' || ty === 'radio') return; // done, and not for a link around it
-      if (e.tagName === 'BUTTON' || ['submit', 'reset', 'image'].includes(ty)) {
-        if (e.hasAttribute('disabled')) return;
+      if (e.tagName === 'BUTTON' || ['submit', 'reset', 'image', 'button'].includes(ty)) {
+        if (forms.isDisabled(e)) return;
         const bt = e.tagName === 'BUTTON' ? (e.getAttribute('type') || 'submit').toLowerCase() : ty;
-        if (bt === 'submit' || bt === 'image') submitForm(e.form, e);
-        else if (bt === 'reset' && e.form) resetForm(e.form);
+        // A button that is told of another element doesn't submit unless it says so.
+        const told = !e.hasAttribute('type') && (e.hasAttribute('commandfor') || e.hasAttribute('command'));
+        if (e.form && !told && (bt === 'submit' || bt === 'image')) submitForm(e.form, e);
+        else if (e.form && bt === 'reset') resetForm(e.form);
+        else if (!e.form || !told) forms.command(e);
         return;
       }
       if (e.tagName === 'LABEL') {
@@ -5355,10 +5472,9 @@
           try { (0, eval)(decodeURIComponent(href.slice(11))); } catch (err) { reportError(err); }
         } else if (e.hasAttribute('download') && saveLink(href, e.getAttribute('download'))) {
           // Done: a file to save, not a place to go to.
-        } else if ((e.getAttribute('target') || (document.querySelector('base[target]') || e).getAttribute('target') || '').toLowerCase() === '_blank') {
-          O.openTab(href);
         } else {
-          goTo(href);
+          const target = e.getAttribute('target') || baseTarget();
+          openIn(O.resolve(href), target, holds(target, e.getAttribute('rel')));
         }
         return;
       }
@@ -5425,7 +5541,7 @@
       Object.defineProperties(this, { items: { value: new DataTransferItemList(), enumerable: true }, _mode: { value: 'readwrite', writable: true } });
     }
     get types() { return Object.freeze([...new Set(this.items.map((i) => (i.kind === 'file' ? 'Files' : i.type)))]); }
-    get files() { return listOf(FileList, this._mode === 'protected' ? [] : this.items.filter((i) => i.kind === 'file').map((i) => i._value)); }
+    get files() { return forms.fileList(this._mode === 'protected' ? [] : this.items.filter((i) => i.kind === 'file').map((i) => i._value)); }
     getData(f) {
       const item = this._mode === 'protected' ? null : this.items.find((i) => i.kind === 'string' && i.type === dataFormat(f));
       return item ? item._value : '';
@@ -5441,7 +5557,7 @@
     }
     setDragImage() {}
   }
-  Object.assign(global, { DataTransfer, DataTransferItem, DataTransferItemList, FileList });
+  Object.assign(global, { DataTransfer, DataTransferItem, DataTransferItemList, FileList, FileReader });
   let drag = null; // { source, x, y, data?, over?, drops? }
   const draggableAt = (el) => {
     for (let e = el; e; e = e.parentElement) {
@@ -5502,6 +5618,7 @@
     // A press keeps the pointer's events coming when it leaves the page.
     const under = id === null ? (pointerAt.buttons ? document.documentElement : null) : wrap(id);
     if (!under || dragMove(under)) return;
+    forms.move(under);
     const el = captureTarget(under);
     dispatch(el, trusted(new PointerEvent('pointermove', mouseInit(el, { bubbles: true, cancelable: true, view: global, button: -1, pressure: pointerAt.buttons ? 0.5 : 0 }))));
     if (el.isConnected) dispatch(el, trusted(new MouseEvent('mousemove', mouseInit(el, { bubbles: true, cancelable: true, view: global }))));
@@ -5545,6 +5662,7 @@
       pointerAt.pressed = { button, at: now, x: pointerAt.x, y: pointerAt.y, count: again ? last.count + 1 : 1 };
       pointerAt.buttons |= bit;
       drag = null;
+      if (button === 0) forms.pressPopovers(under);
     } else {
       pointerAt.buttons &= ~bit;
       if (drag && drag.data && button === 0) { dragEnd(under); return true; }
@@ -5560,9 +5678,11 @@
     const b = pointerAt.noMouse || !el.isConnected || dispatch(el, trusted(new MouseEvent('mouse' + kind, init)));
     if (down && button === 0) {
       if (!b) O.pressTaken();
+      else if (forms.press(under)) O.pressTaken();
       else { const source = draggableAt(under); if (source) drag = { source, x: pointerAt.x, y: pointerAt.y }; }
     }
     if (!down) {
+      if (button === 0) { forms.release(); forms.releasePopovers(under); }
       toCapture = null;
       captureTarget(el);
       if (button !== 0 && el.isConnected) dispatch(el, trusted(new PointerEvent('auxclick', init)));
@@ -5603,6 +5723,7 @@
     ev.keyCode = ev.which = kc;
     ev.charCode = type === 'keypress' && key.length === 1 ? key.charCodeAt(0) : 0;
     const proceed = dispatch(el, ev);
+    if (proceed && type === 'keydown' && key === 'Escape' && forms.closeByKey()) return false;
     const dialog = proceed && type === 'keydown' && key === 'Escape' && inFront();
     if (!dialog) return proceed;
     if (dialog.closedBy !== 'none') askToClose(dialog);
@@ -5615,16 +5736,19 @@
     ev.locale = '';
     dispatch(id === null ? document : wrap(id), ev);
   };
+  // Whether the control used the key.
+  global.__oxide_controlKey = (id, key, shiftKey, ctrlKey, altKey, metaKey) => forms.key(wrap(id), key, { shiftKey, ctrlKey, altKey, metaKey });
   // The user picked option `index` of a select (from its popup, or with Up/Down):
   // it becomes the selected one, with `input` and `change` if that changed anything.
   global.__oxide_selectOption = (id, index) => {
     const sel = wrap(id);
-    if (!sel || sel.tagName !== 'SELECT' || sel.hasAttribute('disabled')) return;
+    if (!sel || sel.tagName !== 'SELECT' || forms.isDisabled(sel)) return;
     const opts = sel.querySelectorAll('option');
     const o = opts[index];
     if (!o || o.hasAttribute('disabled') || (o.parentElement && o.parentElement.tagName === 'OPTGROUP' && o.parentElement.hasAttribute('disabled'))) return;
     if (sel.selectedIndex === index) return;
-    noneSelected.delete(sel);
+    setUnchosen(sel, false);
+    forms.setFlag(sel, forms.FLAG.TRIED, true);
     opts.forEach((x, j) => O.setChecked(x.__oxideId, j === index));
     dispatch(sel, trusted(new Event('input', { bubbles: true, composed: true })));
     dispatch(sel, trusted(new Event('change', { bubbles: true })));
@@ -5801,6 +5925,19 @@
       return ['any', 'closerequest', 'none'].includes(v) ? v : modals.includes(this) ? 'closerequest' : 'none';
     }, function (v) { this.setAttribute('closedby', v); }),
   });
+
+  const forms = global.__oxide_forms({
+    O, H, HTMLElement, global, document, wrap, dispatch, trusted, inputType, validityOf, willValidate, listOf, doFocus, files, FileList,
+    DOMException, Event, ToggleEvent, DragEvent, DataTransfer, mouseInit, pointerAt, accessor,
+    dialogs: {
+      open: (d) => openDialog(d, true), close: closeDialog, ask: askToClose,
+      // Popovers are in front of the page as modal dialogs are, but block nothing.
+      raise: (el) => setModals([...modals.filter((m) => m !== el && m.isConnected), el]),
+      lower: (el) => setModals(modals.filter((m) => m !== el)),
+      isInFront: (el) => modals.indexOf(el) > modals.indexOf(inFront()),
+    },
+  });
+  delete global.__oxide_forms;
 
   // ---------------------------------------------------------------- fullscreen
   // One fullscreen element per page (no nesting). The browser shows it over the whole

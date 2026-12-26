@@ -487,6 +487,15 @@ fn rows() -> Vec<(Section, Vec<Row>)> {
             Section::Downloads,
             vec![
                 ("downloads.folder", "Downloads", "Folder", "Empty: your downloads folder.", "save location directory path", Folder, ""),
+                (
+                    "downloads.save-as",
+                    "Downloads",
+                    "Folder for Save As",
+                    "Where the window opens: the last folder you saved something in. Empty: your downloads folder.",
+                    "save location directory path remember",
+                    Folder,
+                    "",
+                ),
                 ("downloads.ask", "Downloads", "Ask where to save each file", "", "location prompt", Bool, "0"),
             ],
         ),

@@ -126,6 +126,8 @@ struct WindowState {
     /// The page the user last asked to copy or cut in, and when: a page's clipboard
     /// write is only honoured right after one.
     copy_request: Option<(TabId, Instant)>,
+    /// Files dropped on the window just now.
+    dropped: Vec<std::path::PathBuf>,
     /// When and where the user last pressed the secondary button in a page: it may have a
     /// menu right after.
     page_menu_at: Option<(TabId, Instant, Point)>,
@@ -308,6 +310,7 @@ impl App {
             page_hover: None,
             page_focus: None,
             copy_request: None,
+            dropped: Vec::new(),
             version: None,
             page_menu_at: None,
             clicks: Default::default(),
@@ -377,10 +380,7 @@ impl ApplicationHandler<Wake> for App {
                 continue;
             };
             // New tabs only as the user acts: no page opens them by itself.
-            if let LoadEvent::OpenTab { tab, nav, url, no_downloads } = &ev {
-                changed |= w.clicks.open_tab(&mut w.shell, (*tab, *nav), url, *no_downloads);
-                continue;
-            }
+            let Some(ev) = w.clicks.windows(ev, &mut w.shell, &mut w.loader, &mut changed) else { continue };
             // A menu, right after the user asked for one there.
             if let LoadEvent::Menu { tab, nav, link, image } = ev {
                 let frames = &w.shell.frames;
@@ -393,9 +393,13 @@ impl ApplicationHandler<Wake> for App {
                 }
                 continue;
             }
-            if let LoadEvent::OpenSelect { tab, nav, node } = ev {
-                let gesture = w.clicks.in_page(&w.shell, tab);
-                changed |= gesture && w.shell.open_select_for_page(tab, nav, node);
+            // The picker of a control: right after the user did something in that very page.
+            if let LoadEvent::OpenPicker { tab, nav, node } = ev {
+                if w.clicks.in_page(&w.shell, tab) && w.open_picker(tab, nav, node) {
+                    // It doesn't come back by itself when the user closes it.
+                    w.clicks.spend(&w.shell, tab);
+                    changed = true;
+                }
                 continue;
             }
             // An element asks for fullscreen: granted to the active tab right after the user
@@ -526,6 +530,8 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::CursorMoved { position, .. } => w.on_cursor(position),
             // The real pointer is never in a captured window; only posted moves are.
+            // One for each file; `about_to_wait` has them all.
+            WindowEvent::DroppedFile(path) => w.dropped.push(path),
             WindowEvent::CursorLeft { .. } if w.capture.is_some() => {}
             WindowEvent::CursorLeft { .. } => {
                 w.input.mouse = None;
@@ -577,6 +583,14 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(w) = self.win.as_mut()
+            && !w.dropped.is_empty()
+        {
+            let files = std::mem::take(&mut w.dropped);
+            if let Some(at) = w.pointer_now() {
+                w.drop_files(at, files);
+            }
+        }
         let mut next = self.win.as_ref().and_then(|w| w.next_blink);
         // Windows may not ask a window outside the desktop to paint, so a captured one also
         // paints when its picture is wanted, and every second.
@@ -748,6 +762,9 @@ impl WindowState {
             .collect();
         // Frames of closed, hibernated or failed tabs go first; live frames stay loaded.
         self.shell.frames.retain_tabs(|t| live.contains(&t), &mut self.loader);
+        let b = &self.shell.browser;
+        // (One that shows a page of the browser's own is the user's again.)
+        self.shell.frames.retain_windows(|t| b.tab_any(t).is_some_and(|t| !t.is_internal()), &mut self.loader);
         let frames = &self.shell.frames;
         self.loader.retain(|t| live.contains(&t) || frames.get(t).is_some());
         self.shell.scrolling.retain(|t| live.contains(&t) || frames.get(t).is_some());
@@ -781,7 +798,17 @@ impl WindowState {
             let zoom = self.shell.zoom_of(r.tab);
             let media = self.media_for(r.tab, (width / zoom).round(), (height / zoom).round());
             self.shell.come_back_to(r.tab, r.scroll);
+            if r.asked_by.is_none() {
+                self.shell.frames.unlink(r.tab, &mut self.loader);
+            }
             self.loader.start_with(r.tab, r.nav, r.url, r.post, r.asked_by, media);
+        }
+    }
+
+    /// Tells a page something, unless another is in its place by now.
+    fn tell_page(&self, (tab, nav): (TabId, u64), msg: oxide_core::script::HostMsg) {
+        if let Some(h) = self.loader.host(tab).filter(|h| h.nav() == nav) {
+            h.send(msg);
         }
     }
 
@@ -1107,6 +1134,11 @@ impl WindowState {
             let shortcut = (self.modifiers.control_key() || self.modifiers.alt_key() || self.modifiers.super_key()) && !types(event);
             self.clicks.key(&self.shell, tab, !shortcut);
         }
+        if let Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Home | NamedKey::End) = event.logical_key
+            && let Some((node, rows)) = self.shell.rows_at_caret(tab)
+        {
+            self.loader.send(tab, oxide_core::script::HostMsg::Rows(node, rows));
+        }
         let key = oxide_core::script::KeyInput {
             key: match (&event.logical_key, event.text.as_deref()) {
                 (Key::Character(s), _) => s.to_string(),
@@ -1192,6 +1224,7 @@ impl WindowState {
             }
             Action::Settings(a) => return self.settings_action(a),
             Action::Popups(a) => return self.popup_action(a),
+            Action::AllowPlain(tab) => return self.allow_plain(tab),
             Action::Download(a) => return self.download_action(a, event_loop),
             Action::Shield(a) => return self.shield_action(a, event_loop),
             Action::Update(a) => return self.update_action(a, event_loop),
@@ -1220,14 +1253,24 @@ impl WindowState {
                 }
                 return;
             }
-            Action::SelectOption { tab, node, index } => {
-                self.loader.send(tab, oxide_core::script::HostMsg::SelectOption { node, index });
+            Action::SelectOption { tab, nav, node, index } => {
+                self.tell_page((tab, nav), oxide_core::script::HostMsg::SelectOption { node, index });
                 self.shell.select = None;
                 return;
+            }
+            Action::Pick { tab, nav, node, value, done } => {
+                self.tell_page((tab, nav), oxide_core::script::HostMsg::Picked { node, value: value.clone(), done });
+                if done {
+                    // The page has the keyboard again.
+                    (self.ui_state.focus, self.ui_state.focus_visible) = (None, false);
+                }
+                Action::Pick { tab, nav, node, value, done }
             }
             Action::PageClick { tab, node, link, new_tab } => {
                 // A click on a `<select>` opens its popup (the page still gets the click).
                 if let Some(n) = node
+                    && !self.prefs.asking
+                    && self.shell.picker.is_none()
                     && self.shell.page_of(tab).is_some_and(|(_, p)| p.document.element(n).is_some_and(|e| &*e.name == "select"))
                 {
                     self.shell.apply(Action::OpenSelect { tab, node: n }, Instant::now());
@@ -1522,6 +1565,25 @@ impl WindowState {
                 }
                 Key::Named(NamedKey::Escape | NamedKey::Tab) => self.shell.select = None,
                 _ => {}
+            }
+            return;
+        }
+
+        // So does an open picker.
+        if let Some(picker) = &self.shell.picker {
+            let close = picker.close();
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => self.apply(close, event_loop),
+                Key::Named(NamedKey::Tab) => self.ui_state.cycle_focus(shift),
+                key => {
+                    let edits = self.ui_state.editing.is_some();
+                    let edit = self.edit_key(event, &char_key).filter(|k| edits || is_way(k));
+                    if let Some(k) = edit {
+                        self.input.keys.push(k);
+                    } else if matches!(key, Key::Named(NamedKey::Enter | NamedKey::Space)) && self.ui_state.focus_visible {
+                        self.input.activate = true;
+                    }
+                }
             }
             return;
         }

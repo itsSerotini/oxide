@@ -12,7 +12,7 @@ use oxide_html::NodeId;
 
 use crate::shell::{Action, PageEvent, Shell};
 use crate::tokens::ThemeMode;
-use crate::ui::{Input, Ui, UiState};
+use crate::ui::{EditKey, Input, Ui, UiState};
 
 struct Window {
     shell: Shell,
@@ -910,5 +910,179 @@ mod arranging {
             w.act();
             assert_eq!(pins(&w).last(), Some(&t));
         }
+    }
+}
+
+// ---- pickers ----
+
+impl Window {
+    /// Draws a frame, and returns what the user did in it.
+    fn acts(&mut self, keys: &[EditKey]) -> Vec<Action> {
+        self.input.keys = keys.to_vec();
+        let mut actions = Vec::new();
+        let theme = self.shell.theme();
+        let mut ui = Ui::new(&mut self.scene, &mut self.text, theme, &self.input, &mut self.state, Instant::now());
+        crate::chrome::build(&mut ui, &mut self.shell, 1000.0, 800.0, &mut actions);
+        ui.finish();
+        self.input.end_frame();
+        actions
+    }
+
+    /// The same, of what was picked.
+    fn picks(&mut self, keys: &[EditKey]) -> Vec<(Option<String>, bool)> {
+        let actions = self.acts(keys);
+        let picked = |a: Action| {
+            let Action::Pick { ref value, done, .. } = a else { return None };
+            let value = value.clone();
+            self.shell.apply(a, Instant::now());
+            Some((value, done))
+        };
+        actions.into_iter().filter_map(picked).collect()
+    }
+
+    fn open(&mut self, id: &str) -> bool {
+        let nav = self.shell.browser.tab(self.tab).unwrap().nav;
+        let node = self.id(id);
+        self.shell.open_picker_for_page(self.tab, nav, node, Point { x: 300.0, y: 300.0 })
+    }
+
+    /// Clicks at a point of the window.
+    fn click_at(&mut self, x: f32, y: f32) -> Vec<(Option<String>, bool)> {
+        self.input.mouse = Some(Point { x, y });
+        self.picks(&[]);
+        (self.input.pressed, self.input.down) = (true, true);
+        let mut out = self.picks(&[]);
+        (self.input.released, self.input.down) = (true, false);
+        out.extend(self.picks(&[]));
+        out
+    }
+}
+
+const LEFT: EditKey = EditKey::Left { word: false, select: false };
+const RIGHT: EditKey = EditKey::Right { word: false, select: false };
+const DOWN: EditKey = EditKey::Down { select: false };
+
+#[test]
+fn a_date_is_picked_without_typing() {
+    let mut w = Window::new(
+        "<input id=d type=date value=2024-02-28 min=2024-02-10 max=2024-03-20><input id=t type=datetime-local value=2024-01-31T10:30>",
+    );
+    assert!(w.open("d") && !w.open("t"), "one at a time");
+    // The keyboard: a week on, a day on, and Enter.
+    assert!(w.picks(&[]).is_empty() && w.picks(&[DOWN, RIGHT]).is_empty());
+    w.input.activate = true;
+    assert_eq!(w.picks(&[]), [(Some("2024-03-07".into()), true)]);
+    assert!(w.shell.picker.is_none());
+    // Not past what the page takes.
+    w.open("d");
+    w.picks(&[]);
+    w.picks(&[EditKey::PageDown, EditKey::PageDown, EditKey::PageDown]);
+    w.input.activate = true;
+    assert_eq!(w.picks(&[]), [(Some("2024-03-20".into()), true)]);
+    // The mouse: somewhere among the days of February (weeks begin on a Sunday or Monday).
+    w.open("d");
+    w.picks(&[]);
+    let area = w.shell.with_scrolled(w.tab, |l, s| l.geometry.box_of(w.id("d"), s)).flatten().unwrap();
+    let v = w.view();
+    let (x, top) = (v.x + area.x + 12.0, v.y + area.y + area.h + 4.0 + 12.0);
+    let out = w.click_at(x + 3.5 * 32.0, top + 32.0 + 16.0 + 2.5 * 32.0);
+    assert!(out.len() == 1 && out[0].1 && out[0].0.as_deref().is_some_and(|d| d.starts_with("2024-02-1")), "{out:?}");
+    // A press outside leaves the value as it is.
+    w.open("t");
+    w.picks(&[]);
+    assert_eq!(w.click_at(900.0, 700.0), [(None, true)]);
+}
+
+#[test]
+fn colours_change_as_they_are_mixed() {
+    let mut w = Window::new("<input id=c type=color value=#ff0000><input id=off type=color disabled><input id=text>");
+    assert!(!w.open("off") && !w.open("text"));
+    assert!(w.open("c"));
+    w.picks(&[]);
+    let out = w.picks(&[RIGHT]);
+    assert!(out.len() == 1 && !out[0].1 && out[0].0.as_deref().is_some_and(|c| c.starts_with("#ff") && c != "#ff0000"), "{out:?}");
+    assert!(w.shell.picker.is_some());
+    w.picks(&[LEFT]);
+    // Lightness.
+    w.state.cycle_focus(false);
+    w.state.cycle_focus(false);
+    assert_eq!(w.picks(&[EditKey::End { all: false, select: false }]), [(Some("#ffffff".into()), false)]);
+    // Another tab in front: it is gone.
+    w.shell.browser.open_tab("oxide://about");
+    assert_eq!(w.picks(&[]), [(None, true)]);
+}
+
+/// A page names its limits, and they can be anything.
+#[test]
+fn odd_dates_harm_nothing() {
+    let odd = ["", "9999-12-31", "0001-01-01", "4294967295-12-31", "99999999999999999999-01-01", "é", "-1", "2024-13-01"];
+    for ty in ["date", "month", "week", "time", "datetime-local"] {
+        for min in odd {
+            let step = ["1e-300", "1e300", "NaN", "0", "7200"][min.len() % 5];
+            let mut w = Window::new(&format!("<input id=d type={ty} min='{min}' max='{}' step={step} value='{min}'>", odd[min.len() % 8]));
+            assert!(w.open("d"));
+            w.picks(&[]);
+            for k in [EditKey::PageUp, EditKey::PageDown, DOWN, EditKey::Home { all: false, select: false }, RIGHT] {
+                w.picks(&vec![k; 40]);
+            }
+            w.input.activate = true;
+            w.picks(&[]);
+        }
+    }
+}
+
+#[test]
+fn list_boxes_have_no_popup() {
+    let mut w = Window::new("<select id=l multiple><option>a<option>b</select><select id=o><option>a</select>");
+    let nav = w.shell.browser.tab(w.tab).unwrap().nav;
+    let (list, one) = (w.id("l"), w.id("o"));
+    w.shell.open_select_for_page(w.tab, nav, list);
+    assert!(w.shell.select.is_none());
+    w.shell.open_select_for_page(w.tab, nav, one);
+    assert!(w.shell.select.is_some());
+}
+
+/// A file that is dropped goes to the innermost page under the pointer.
+#[test]
+fn drops_land_where_they_fall() {
+    let mut w = Window::new("<input id=f type=file style='position:absolute;left:0;top:200px;width:300px;height:40px'>");
+    w.frame();
+    let v = w.view();
+    let (tab, node, at) = crate::scrolling::page_at(&w.shell, Point { x: v.x + 20.0, y: v.y + 210.0 }).unwrap();
+    assert_eq!((tab, node), (w.tab, Some(w.id("f"))));
+    assert_eq!(at, (20.0, 210.0));
+    assert!(crate::scrolling::page_at(&w.shell, Point { x: -5.0, y: 0.0 }).is_none());
+    // Also on a page the user has made larger.
+    w.shell.settings.set("page.zoom", "200");
+    w.frame();
+    w.frame();
+    let v = w.view();
+    let (_, node, at) = crate::scrolling::page_at(&w.shell, Point { x: (v.x + 20.0) * 2.0, y: (v.y + 210.0) * 2.0 }).unwrap();
+    assert_eq!((node, at), (Some(w.id("f")), (20.0, 210.0)));
+}
+
+// ---- sites without protection ----
+
+/// The button is the window's own: it is there for one error only, and what a page shows or
+/// says never comes to the same.
+#[test]
+fn a_site_can_be_opened_without_protection() {
+    use oxide_core::page::PageError;
+    use oxide_net::NetError;
+    let press = |w: &mut Window, key: &str| {
+        w.state.focus = Some(crate::ui::id((key, w.tab)));
+        w.state.focus_visible = true;
+        w.input.activate = true;
+        w.acts(&[])
+    };
+    let mut w = Window::new("<button autofocus>Open without protection</button>");
+    let allows = |a: &[Action]| a.iter().any(|a| matches!(a, Action::AllowPlain(_)));
+    assert!(!allows(&press(&mut w, "plain")), "a page has none");
+    for (err, there) in
+        [(NetError::HttpsOnly("old.test".into()), true), (NetError::Dns("old.test".into()), false), (NetError::Tls("x".into()), false)]
+    {
+        w.shell.browser.tab_mut(w.tab).unwrap().load = oxide_core::LoadState::Failed(PageError::Net(err));
+        w.frame();
+        assert_eq!(allows(&press(&mut w, "plain")), there);
     }
 }

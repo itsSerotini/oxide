@@ -38,6 +38,8 @@ pub(super) enum Done {
     Wrote(What, Result<PathBuf, String>),
     /// Where a file goes. Without a path the user changed their mind.
     Place(DownloadId, Option<PathBuf>),
+    /// Files for an `<input type=file>` of a page: the tab, its navigation, and the element.
+    Files((TabId, u64, oxide_html::NodeId), Option<Vec<PathBuf>>),
     Standing(oxide_core::default_browser::Standing),
     Chose(Result<(), String>),
 }
@@ -52,7 +54,7 @@ pub(super) struct Prefs {
     pub(super) words: Arc<AtomicBool>,
     done: (Sender<Done>, Receiver<Done>),
     /// A window of the system is open.
-    asking: bool,
+    pub(super) asking: bool,
     /// Held as long as this window is open.
     open: Option<std::fs::File>,
     /// Tabs are kept without the pages they had before.
@@ -319,6 +321,7 @@ impl WindowState {
                 Done::Read(what, Err(e)) | Done::Wrote(what, Err(e)) => page.say(what, e),
                 Done::Standing(s) => page.standing = Some(s),
                 Done::Chose(r) => page.unopened = r.err(),
+                Done::Files(to, paths) => self.give_files(to, paths),
                 Done::Place(id, None) => {
                     self.loader.downloads().cancel(id);
                     self.shell.downloads.set(self.loader.downloads().items());
@@ -326,6 +329,9 @@ impl WindowState {
                 Done::Place(id, Some(path)) => {
                     // (The system has asked about a file that is there.)
                     let good = self.loader.downloads().allow_as(id, &path, true);
+                    if good {
+                        remember_place(&mut self.shell.settings, &path);
+                    }
                     self.shell.downloads.misplaced = (!good).then_some(id);
                     self.shell.downloads.set(self.loader.downloads().items());
                 }
@@ -336,11 +342,11 @@ impl WindowState {
 
     /// Has the user choose a file or folder in a window of the system.
     #[cfg(windows)]
-    fn ask_path(
+    fn ask_path<T: Send + 'static>(
         &mut self,
         set: impl FnOnce(rfd::FileDialog) -> rfd::FileDialog,
-        ask: impl FnOnce(rfd::FileDialog) -> Option<PathBuf> + Send + 'static,
-        then: impl FnOnce(PathBuf) -> Done + Send + 'static,
+        ask: impl FnOnce(rfd::FileDialog) -> Option<T> + Send + 'static,
+        then: impl FnOnce(T) -> Done + Send + 'static,
         otherwise: Done,
     ) {
         // One at a time, and none over a window nobody sees.
@@ -350,6 +356,104 @@ impl WindowState {
         self.prefs.asking = true;
         let dialog = set(rfd::FileDialog::new().set_parent(&*self.window));
         self.prefs.background(move || ask(dialog).map_or(otherwise, then));
+    }
+
+    /// Opens the picker of a control in a page. (The user did something there just now.)
+    pub(super) fn open_picker(&mut self, tab: TabId, nav: u64, node: oxide_html::NodeId) -> bool {
+        use oxide_core::page::Control;
+        let Some((_, page)) = self.shell.page_of(tab).filter(|_| self.shell.on_screen(tab, nav)) else { return false };
+        // One at a time.
+        if self.prefs.asking || self.shell.picker.is_some() || self.shell.select.is_some() {
+            return false;
+        }
+        match Control::of(&page, node) {
+            Some(Control::Select) => self.shell.open_select_for_page(tab, nav, node),
+            Some(Control::File { many, accept }) => {
+                // Each time takes an act of its own.
+                if self.clicks.spend(&self.shell, tab) {
+                    self.ask_files((tab, nav, node), many, &accept);
+                }
+                false
+            }
+            Some(_) => {
+                let at = self.input.mouse.unwrap_or_default();
+                self.shell.open_picker_for_page(tab, nav, node, at)
+            }
+            None => false,
+        }
+    }
+
+    /// Has the user choose files for a page.
+    fn ask_files(&mut self, to: (TabId, u64, oxide_html::NodeId), many: bool, accept: &str) {
+        // Off the screen nobody can: a test says which ones.
+        if self.capture.is_some() {
+            let files = std::env::var_os("OXIDE_CHOOSE").map(|v| std::env::split_paths(&v).collect());
+            return self.give_files(to, files);
+        }
+        #[cfg(windows)]
+        {
+            let endings = oxide_core::files::endings(accept);
+            self.ask_path(
+                |d| if endings.is_empty() { d } else { d.add_filter("What the page asks for", &endings).add_filter("All files", &["*"]) },
+                move |d| if many { d.pick_files() } else { d.pick_file().map(|f| vec![f]) },
+                move |files| Done::Files(to, Some(files)),
+                Done::Files(to, None),
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = (many, accept);
+    }
+
+    /// The files go to the page that asked, if it is still there and still wants some.
+    fn give_files(&mut self, (tab, nav, node): (TabId, u64, oxide_html::NodeId), files: Option<Vec<PathBuf>>) {
+        let Some(oxide_core::page::Control::File { many, .. }) =
+            self.shell.page_of(tab).filter(|(n, _)| *n == nav).and_then(|(_, p)| oxide_core::page::Control::of(&p, node))
+        else {
+            return;
+        };
+        let files = files.map(|mut f| {
+            f.truncate(if many { oxide_core::files::MAX_CHOSEN } else { 1 });
+            f
+        });
+        if let Some(host) = self.loader.host(tab).filter(|h| h.nav() == nav) {
+            host.choose_files(node, files);
+        }
+    }
+
+    /// Files were dropped on the window. The page there gets them.
+    pub(super) fn drop_files(&mut self, at: oxide_gfx::Point, mut files: Vec<PathBuf>) {
+        // (Not through something of the window's own that covers it.)
+        let s = &self.shell;
+        let covered = s.palette.open
+            || s.arrange.is_open()
+            || s.clear_data.open
+            || self.prefs.asking
+            || s.picker.is_some()
+            || s.select.is_some()
+            || s.page_menu.is_some()
+            || s.over.iter().any(|r| r.contains(at));
+        let Some((tab, node, at)) = crate::scrolling::page_at(&self.shell, at).filter(|_| !covered) else { return };
+        files.truncate(oxide_core::files::MAX_CHOSEN);
+        let nav = self.shell.page_of(tab).map(|(nav, _)| nav);
+        if let Some(host) = self.loader.host(tab).filter(|h| Some(h.nav()) == nav) {
+            host.drop_files(node, at, files);
+        }
+    }
+
+    /// Where the pointer is: while something is dragged from another program, the window
+    /// doesn't hear of it.
+    pub(super) fn pointer_now(&self) -> Option<oxide_gfx::Point> {
+        #[cfg(windows)]
+        {
+            let mut p = windows_sys::Win32::Foundation::POINT::default();
+            // SAFETY: it only writes the struct.
+            let ok = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) } != 0;
+            let origin = self.window.inner_position().ok().filter(|_| ok)?;
+            let s = self.gfx.scale();
+            Some(oxide_gfx::Point::new((p.x - origin.x) as f32 / s, (p.y - origin.y) as f32 / s))
+        }
+        #[cfg(not(windows))]
+        self.input.mouse
     }
 
     pub(super) fn settings_action(&mut self, a: SettingsAction) {
@@ -397,7 +501,8 @@ impl WindowState {
         {
             let list = self.loader.downloads();
             let Some(name) = list.items().into_iter().find(|i| i.id == id).map(|i| i.name) else { return };
-            let dir = list.dir();
+            let dir = self.shell.settings.get("downloads.save-as");
+            let dir = if dir.is_empty() { list.dir() } else { Some(PathBuf::from(dir)) };
             self.ask_path(
                 |mut d| {
                     // Windows may not show the ending. It then adds it to a name without one.
@@ -446,6 +551,14 @@ impl WindowState {
         // The page shows it at once.
         self.apply_settings();
         self.apply(Action::Run(Command::Reload), event_loop);
+    }
+
+    /// The user goes on to a site that has no secure connection.
+    pub(super) fn allow_plain(&mut self, tab: TabId) {
+        if allow_plain(&mut self.shell, tab) {
+            self.apply_settings();
+            self.shell.browser.reload(tab);
+        }
     }
 
     pub(super) fn popup_action(&mut self, a: PopupAction) {
@@ -521,9 +634,54 @@ impl WindowState {
     }
 }
 
+/// The next file is likely to go to the same folder, also after a restart.
+fn remember_place(s: &mut Settings, file: &std::path::Path) {
+    if let Some(dir) = file.parent().and_then(|d| d.to_str()) {
+        s.set("downloads.save-as", dir);
+    }
+}
+
+/// Lets the browser reach a site without protection, if it is what keeps the tab from it.
+/// The button for it is on the window's own error page.
+fn allow_plain(shell: &mut crate::shell::Shell, tab: TabId) -> bool {
+    let Some(oxide_core::LoadState::Failed(oxide_core::page::PageError::Net(oxide_net::NetError::HttpsOnly(host)))) =
+        shell.browser.tab(tab).map(|t| &t.load)
+    else {
+        return false;
+    };
+    let Ok(url) = oxide_net::Url::parse(&format!("http://{host}/")) else { return false };
+    shell.settings.set_site(&oxide_net::cookies::site_of(&url), "https", Some("off"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_as_begins_where_it_ended() {
+        let mut s = Settings::default();
+        let dir = std::env::temp_dir().join("oxide ü");
+        remember_place(&mut s, &dir.join("a.txt"));
+        assert_eq!(s.get("downloads.save-as"), dir.to_str().unwrap());
+        assert!(!s.take_changes().is_empty(), "it is written down, for the next start");
+    }
+
+    #[test]
+    fn only_the_site_that_failed_is_allowed() {
+        use oxide_core::page::PageError;
+        use oxide_net::NetError;
+        let mut shell = crate::shell::Shell::new(crate::tokens::ThemeMode::Dark);
+        let tab = shell.browser.open_tab("http://www.old.test/");
+        assert!(!allow_plain(&mut shell, tab), "it still loads");
+        let fail = |shell: &mut crate::shell::Shell, e| {
+            shell.browser.tab_mut(tab).unwrap().load = oxide_core::LoadState::Failed(PageError::Net(e))
+        };
+        fail(&mut shell, NetError::Tls("expired".into()));
+        assert!(!allow_plain(&mut shell, tab), "a bad certificate is another matter");
+        fail(&mut shell, NetError::HttpsOnly("www.old.test".into()));
+        assert!(allow_plain(&mut shell, tab));
+        assert_eq!(shell.settings.sites().collect::<Vec<_>>(), [("old.test", "https", "off")]);
+    }
 
     #[test]
     fn settings_become_the_policy_of_the_network() {

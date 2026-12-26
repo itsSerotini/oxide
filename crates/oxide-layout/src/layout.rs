@@ -22,6 +22,9 @@ use crate::display::{self, Background, BgImage, BorderPaint, DisplayList, Fragme
 use crate::geometry::{Region, RegionKind};
 use crate::text::{FontSpec, TextMeasurer};
 
+#[cfg(test)]
+mod control_tests;
+mod controls;
 mod field;
 mod grid;
 mod memo;
@@ -845,6 +848,9 @@ impl<'t> Ctx<'t, '_> {
         let replaced_size = match &b.kind {
             BoxKind::Replaced(Replaced::Image { width, height, .. }) => Some((*width, *height)),
             BoxKind::Replaced(Replaced::Check { .. }) => Some((13.0, 13.0)),
+            BoxKind::Replaced(Replaced::Slider { .. }) => Some((129.0, controls::THUMB)),
+            BoxKind::Replaced(Replaced::Swatch { .. }) => Some((44.0, 21.0)),
+            BoxKind::Replaced(Replaced::Files { many, .. }) => Some(self.file_size(*many, s)),
             BoxKind::Replaced(Replaced::Control { text, width, rows, .. }) => {
                 let font = FontSpec::from_style(s);
                 let tw = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };
@@ -939,56 +945,30 @@ impl<'t> Ctx<'t, '_> {
                     Replaced::Image { .. } if content_w >= 8.0 && h >= 8.0 => {
                         frag.inside().items.push(Item::Placeholder { rect: Rect::new(off.0, off.1, content_w, h) });
                     }
-                    Replaced::Check { checked, radio } => {
-                        let size = content_w.min(h).max(8.0);
-                        let rect = Rect::new(off.0, off.1 + (h - size) / 2.0, size, size);
-                        let radius = [if *radio { size / 2.0 } else { 2.5 }; 4];
-                        // Oxide's accent marks the checked state.
-                        let accent = Rgba::rgb(0xD96B43);
-                        let white = Rgba::rgb(0xffffff);
-                        if *checked {
-                            frag.inside().items.push(Item::Rect { rect, color: accent, radius });
-                            if *radio {
-                                let d = size * 0.32;
-                                frag.inside().items.push(Item::Rect {
-                                    rect: Rect::new(rect.x + d, rect.y + d, size - 2.0 * d, size - 2.0 * d),
-                                    color: white,
-                                    radius: [size; 4],
-                                });
-                            } else {
-                                let font = FontSpec {
-                                    size: size * 0.85,
-                                    line_height: size,
-                                    weight: 700,
-                                    italic: false,
-                                    ..FontSpec::from_style(s)
-                                };
-                                let tw = self.m.width("✓", &font);
-                                frag.inside().items.push(Item::Text {
-                                    x: rect.x + (size - tw) / 2.0,
-                                    y: rect.y,
-                                    width: tw,
-                                    text: "✓".into(),
-                                    baseline: self.m.baseline(&font),
-                                    font,
-                                    color: white,
-                                    decoration: 0,
-                                    decoration_color: white,
-                                    link: Hit { link: b.link, node: b.node },
-                                });
-                            }
-                        } else {
-                            let gray = Rgba::rgb(0x767676);
-                            frag.inside().items.push(Item::Rect { rect, color: white, radius });
-                            frag.inside()
-                                .items
-                                .push(Item::Border { rect, paint: BorderPaint { widths: [1.0; 4], colors: [gray; 4], radius } });
-                        }
-                        frag.baseline = Some(rect.bottom() - 2.0);
+                    Replaced::Check { checked, radio, mixed } => {
+                        self.check(b, s, (*checked, *radio, *mixed), Rect::new(off.0, off.1, content_w, h), &mut frag);
                     }
-                    Replaced::Control { text, placeholder, rows, field, .. } => {
-                        clip_content |=
-                            self.text_control(b, s, (text, *placeholder), field.as_ref(), *rows > 0, off, content_w, h, &mut frag);
+                    Replaced::Slider { place } => self.slider(*place, b.attrs.disabled, Rect::new(off.0, off.1, content_w, h), &mut frag),
+                    Replaced::Swatch { color } => self.swatch(*color, Rect::new(off.0, off.1, content_w, h), &mut frag),
+                    Replaced::Files { name, many } => {
+                        clip_content = true;
+                        self.file(b, s, (name, *many), Rect::new(off.0, off.1, content_w, h), &mut frag);
+                    }
+                    Replaced::Control { text, placeholder, rows, field, picker, .. } => {
+                        clip_content |= self.text_control(
+                            b,
+                            s,
+                            (text, *placeholder),
+                            field.as_ref(),
+                            *rows > 0,
+                            off,
+                            content_w - if picker.is_some() { controls::SIGN } else { 0.0 },
+                            h,
+                            &mut frag,
+                        );
+                        if let Some(p) = picker {
+                            self.sign(*p, s.color, Rect::new(off.0, off.1, content_w, h), &mut frag);
+                        }
                     }
                     _ => {}
                 }
@@ -2562,6 +2542,12 @@ impl<'t> Ctx<'t, '_> {
                 }
                 BoxKind::Replaced(Replaced::Image { width, .. }) => (*width, *width),
                 BoxKind::Replaced(Replaced::Check { .. }) => (13.0, 13.0),
+                BoxKind::Replaced(Replaced::Slider { .. }) => (129.0, 129.0),
+                BoxKind::Replaced(Replaced::Swatch { .. }) => (44.0, 44.0),
+                BoxKind::Replaced(Replaced::Files { many, .. }) => {
+                    let (w, _) = self.file_size(*many, s);
+                    (w, w)
+                }
                 BoxKind::Replaced(Replaced::Control { text, width, .. }) => {
                     let font = FontSpec::from_style(s);
                     let w = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };

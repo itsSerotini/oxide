@@ -54,11 +54,15 @@ pub enum LoadEvent {
         /// The `sandbox` attribute its frame's element has by now, if known.
         sandbox: Option<String>,
     },
-    /// The page wants a new tab (the UI opens one only right after the user did something).
+    /// The page wants to show something in another window: a frame, or a tab (the UI opens a
+    /// new one only right after the user did something). See [`oxide_js::OpenTab`].
     OpenTab {
         tab: TabId,
         nav: u64,
         url: String,
+        target: String,
+        window: u32,
+        post: Option<crate::PostBody>,
         /// It comes from a frame that may not save files.
         no_downloads: bool,
     },
@@ -138,11 +142,18 @@ pub enum LoadEvent {
         nav: u64,
         text: String,
     },
-    /// The page asks to show a `<select>`'s popup (the user opened it from the keyboard).
-    OpenSelect {
+    /// The page asks to show the picker of a control (see [`crate::page::Control`]). The UI does so only as the user acts in that page.
+    OpenPicker {
         tab: TabId,
         nav: u64,
         node: oxide_html::NodeId,
+    },
+    /// The page wants something else of a window.
+    TellWindow {
+        tab: TabId,
+        nav: u64,
+        target: oxide_js::MessageTarget,
+        ask: oxide_js::WindowAsk,
     },
     /// The page posted a message to another window; [`crate::frames::FrameTree::route_message`]
     /// delivers it.
@@ -188,6 +199,8 @@ pub struct Loader {
     /// tab or frame whose document that is in).
     places: HashMap<TabId, (u64, (TabId, NodeId))>,
     renderer: crate::script::RendererMode,
+    /// Tabs that pages opened, and what those call them: their pages have an `opener`.
+    pub(crate) opened: HashMap<TabId, String>,
     /// Sandbox job holding every renderer process (created on first use).
     job: Option<crate::sandbox::Job>,
     watchdog: WatchdogConfig,
@@ -233,6 +246,7 @@ impl Loader {
             hosts: HashMap::new(),
             places: HashMap::new(),
             renderer: crate::script::RendererMode::Thread,
+            opened: HashMap::new(),
             job: None,
             watchdog: WatchdogConfig::default(),
             logs: HashMap::new(),
@@ -360,15 +374,34 @@ impl Loader {
         asked_by: Option<String>,
         media: MediaContext,
     ) {
+        if asked_by.is_none() {
+            // The user takes it elsewhere: whoever opened it has no part in that.
+            self.opened.remove(&tab);
+        }
         self.start_inner(tab, nav, url, post, asked_by, None, media);
     }
 
     /// Loads a frame: `id` is the frame's own id (see [`crate::frames`]), `place` the
     /// parent and its `<iframe>` element. Requests and cookies are partitioned by the
     /// top-level page's URL.
-    pub fn start_frame(&mut self, id: TabId, nav: u64, url: Url, load: FrameLoad, place: (TabId, NodeId), media: MediaContext) {
-        self.start_inner(id, nav, url, None, None, Some(load), media);
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_frame(
+        &mut self,
+        id: TabId,
+        nav: u64,
+        url: Url,
+        post: Option<crate::PostBody>,
+        load: FrameLoad,
+        place: (TabId, NodeId),
+        media: MediaContext,
+    ) {
+        self.start_inner(id, nav, url, post, None, Some(load), media);
         self.places.insert(id, (nav, place));
+    }
+
+    /// Whether a page opened this tab, which may then close itself.
+    pub fn was_opened(&self, tab: TabId) -> bool {
+        self.opened.contains_key(&tab)
     }
 
     /// Whether a frame's document runs in its parent's renderer.
@@ -459,6 +492,11 @@ impl Loader {
         self.hosts.get(&tab).is_some_and(|h| h.send(msg))
     }
 
+    /// The script side of a tab's or frame's page.
+    pub fn host(&self, tab: TabId) -> Option<&ScriptHandle> {
+        self.hosts.get(&tab)
+    }
+
     /// Whether the tab has a live page thread (every loaded page does).
     pub fn has_host(&self, tab: TabId) -> bool {
         self.hosts.contains_key(&tab)
@@ -524,6 +562,7 @@ impl Loader {
                         log,
                         self.storage.clone(),
                         attach,
+                        self.opened.get(tab).cloned(),
                     );
                     if let Some(h) = host {
                         self.hosts.insert(*tab, h);

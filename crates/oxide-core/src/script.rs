@@ -27,15 +27,17 @@ use oxide_css::sheets::{SheetPart, same_sheets};
 use oxide_css::{Restyler, StyleContext, Styles, Stylesheet};
 use oxide_html::NodeId;
 use oxide_js::{FetchResponse, LogLevel};
-pub use oxide_js::{KeyInput, Modifiers};
+pub use oxide_js::{FieldRow, KeyInput, MessageTarget, Modifiers, WindowAsk};
+use oxide_net::upload::Upload;
 use oxide_net::{Asker, Destination, NetClient, Request};
 use url::Url;
 
 use crate::TabId;
 use crate::devtools::{ConsoleSource, SharedLog};
+use crate::files::Files;
 pub use crate::guard::Queued;
 use crate::guard::{Budget, Events, INBOUND, MAX_URL, Outbox, REQUESTS, Rate, Ticket};
-use crate::ipc::{FetchRequest, FromPage, MAX_FROM_PAGE, MotionUpdate, PageInit, ToPage, frame, read_sized, write_frame};
+use crate::ipc::{FetchRequest, FormPost, FromPage, MAX_FROM_PAGE, MotionUpdate, PageInit, ToPage, frame, read_sized, write_frame};
 pub use crate::ipc::{HostMsg, PointerAsk};
 use crate::loader::{LoadEvent, Waker};
 use crate::origin::Principal;
@@ -83,7 +85,7 @@ impl PageSender {
         match &self.to {
             Sink::Thread(tx) => match msg {
                 // Thread renderers read cookies and sync modules directly.
-                ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::Sheet(..) => true,
+                ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::FileRead(..) | ToPage::Sheet(..) => true,
                 msg => tx.send((self.doc, msg)).is_ok(),
             },
             Sink::Process(out) => frame(&(self.doc, msg)).is_ok_and(|f| out.send(f)),
@@ -96,6 +98,8 @@ impl PageSender {
 struct Documents {
     routes: Mutex<HashMap<u64, Route>>,
     last: AtomicU64,
+    /// What the user gave to them.
+    files: Arc<Files>,
 }
 
 struct Route {
@@ -173,6 +177,17 @@ impl ScriptHandle {
         self.to_page.send(ToPage::Host(msg))
     }
 
+    /// The user chose the files at `paths` for an `<input type=file>` (`None`: none, they
+    /// closed the window).
+    pub fn choose_files(&self, node: NodeId, paths: Option<Vec<PathBuf>>) {
+        let _ = self.broker.send(BrokerMsg::Files(To::Input(node), paths));
+    }
+
+    /// The user dropped files on the page.
+    pub fn drop_files(&self, node: Option<NodeId>, at: (f32, f32), paths: Vec<PathBuf>) {
+        let _ = self.broker.send(BrokerMsg::Files(To::Page(node, at), Some(paths)));
+    }
+
     /// The user chose to wait for an unresponsive page: the watchdog's clocks restart.
     pub fn wait(&self) {
         let _ = self.broker.send(BrokerMsg::Wait);
@@ -222,6 +237,7 @@ impl Drop for ScriptHandle {
         // An exit we caused isn't a crash.
         self.closing.store(true, Ordering::SeqCst);
         self.documents.routes().remove(&self.to_page.doc);
+        self.documents.files.forget(self.to_page.doc);
         if self.is_attached() {
             self.to_page.send(ToPage::Close);
         }
@@ -251,6 +267,14 @@ enum BrokerMsg {
     SheetLoaded(String),
     /// The page's viewport changed size (or another media feature changed).
     Viewport(oxide_css::media::MediaContext),
+    /// The user gave the page files (`None`: they chose none after all).
+    Files(To, Option<Vec<PathBuf>>),
+}
+
+/// What files are for.
+enum To {
+    Input(NodeId),
+    Page(Option<NodeId>, (f32, f32)),
 }
 
 /// A renderer thread's link: cookies straight from the jar, messages over a channel.
@@ -281,6 +305,10 @@ impl Link for ThreadLink {
         self.rt.block_on(fetch_script_text(&self.net, url.clone(), self.page.url(), &self.asker))
     }
 
+    fn read_file(&self, file: oxide_js::FileId, start: u64, len: u64) -> Option<Vec<u8>> {
+        self.documents.upgrade()?.files.read(file, start, len)
+    }
+
     fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<SheetPart>>> {
         self.sheets.parts(url)
     }
@@ -289,6 +317,16 @@ impl Link for ThreadLink {
         let link = self.documents.upgrade()?.routes().get(&doc)?.link.clone()?;
         Some(link)
     }
+}
+
+/// The longest name of a window that a page may use.
+const MAX_NAME: usize = 256;
+
+/// An address that a page may show in a tab: nothing of the browser's own, and nothing that
+/// passes for a page of its own making.
+fn for_a_window(url: &str) -> Option<String> {
+    let u = Url::parse(url).ok()?;
+    (u.as_str() == "about:blank" || matches!(u.scheme(), "https" | "http") && u.as_str().len() <= MAX_URL).then(|| u.into())
 }
 
 /// Starts the renderer for `page` and its broker, which sends to `events`, or with `attach` has the renderer of the
@@ -308,6 +346,7 @@ pub fn spawn(
     log: Option<SharedLog>,
     storage: Arc<crate::storage::LocalStorage>,
     attach: Option<(&ScriptHandle, NodeId)>,
+    opened: Option<String>,
 ) -> Option<ScriptHandle> {
     // The boundary between origins: checked here too, whatever the caller says.
     if attach.is_some_and(|(h, _)| !h.principal.same(&page.principal)) {
@@ -321,6 +360,7 @@ pub fn spawn(
         base: page.loaded_from.clone(),
         no_scripts: page.no_scripts,
         framed: crate::frames::is_frame(tab),
+        opened,
         local_storage: storage_key.as_ref().map(|k| storage.items(k)),
         document: page.document.clone(),
         media: page.media,
@@ -371,6 +411,7 @@ pub fn spawn(
     let (principal, top) = (page.principal.clone(), page.asker.top.clone());
     let page_for_images = page.clone();
     let broker = Broker {
+        files: documents.files.clone(),
         me: broker_tx.clone(),
         sheets_requested: Default::default(),
         sheets_awaited: Default::default(),
@@ -492,6 +533,8 @@ fn launch(
 
 struct Broker {
     tab: TabId,
+    /// The files the renderer's documents were given.
+    files: Arc<Files>,
     /// This broker's own inbox, for work it finishes elsewhere.
     me: Sender<BrokerMsg>,
     /// Stylesheets fetched since the page loaded, and those a `<link>` waits to hear of.
@@ -848,6 +891,7 @@ impl Broker {
                     self.handle(other, held);
                 }
                 BrokerMsg::Viewport(m) => viewport = Some(m),
+                BrokerMsg::Files(to, paths) => self.give_files(to, paths),
                 BrokerMsg::SheetLoaded(url) => {
                     if self.sheets_awaited.remove(&url) {
                         let ok = self.page.sheet_store.outcome(&url) == Some(true);
@@ -979,13 +1023,47 @@ impl Broker {
         });
     }
 
+    /// Tells the page of files the user gave it. Looks at them elsewhere: they can be on a
+    /// slow disk, or a network's.
+    fn give_files(&self, to: To, paths: Option<Vec<PathBuf>>) {
+        let (table, page, closing) = (self.files.clone(), self.to_page.clone(), self.closing.clone());
+        self.rt.spawn_blocking(move || {
+            let files = paths.map(|p| table.give(page.doc, p));
+            if closing.load(Ordering::SeqCst) {
+                // It is over meanwhile (a renderer goes on with its other documents).
+                return table.forget(page.doc);
+            }
+            page.send(ToPage::Host(match to {
+                To::Input(node) => HostMsg::Files { node, files },
+                To::Page(node, at) => HostMsg::DropFiles { node, at, files: files.unwrap_or_default() },
+            }));
+        });
+    }
+
+    /// What a form sends, with its files. Better nothing than half a form.
+    fn form(&self, post: Option<FormPost>) -> Result<Option<crate::PostBody>, ()> {
+        // (The type is one of ours, with a boundary at most.)
+        let Some(p) = post else { return Ok(None) };
+        if p.content_type.len() > MAX_NAME {
+            return Err(());
+        }
+        match self.files.upload(p.body) {
+            Ok(body) => Ok(Some(crate::PostBody { content_type: p.content_type, body })),
+            Err(e) => {
+                self.refuse(&format!("The form was not sent: {e}"));
+                Err(())
+            }
+        }
+    }
+
     fn refuse_download(&self) {
+        self.refuse("This frame is sandboxed without `allow-downloads`: it can't save files.");
+    }
+
+    /// Tells the page's console what it doesn't get.
+    fn refuse(&self, why: &str) {
         if let Some(log) = &self.log {
-            log.lock().console(
-                LogLevel::Error,
-                ConsoleSource::Browser,
-                "This frame is sandboxed without `allow-downloads`: it can't save files.",
-            );
+            log.lock().console(LogLevel::Error, ConsoleSource::Browser, why);
             (self.wake)();
         }
     }
@@ -1012,17 +1090,26 @@ impl Broker {
                 let to = Url::parse(&url).or_else(|_| self.page.url.join(&url)).ok();
                 let to = to.filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "about") && u.as_str().len() <= MAX_URL);
                 let Some(url) = to.map(String::from) else { return };
+                let Ok(post) = self.form(post) else { return };
                 self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post, replace, sandbox });
                 (self.wake)();
             }
-            FromPage::OpenTab(url) => {
-                // What a link may lead to, and nothing of the browser's own.
-                if let Some(url) = Url::parse(&url).ok().filter(|u| matches!(u.scheme(), "https" | "http")).map(String::from)
-                    && url.len() <= MAX_URL
-                {
-                    self.events.send(LoadEvent::OpenTab { tab: self.tab, nav: self.nav, url, no_downloads: self.page.no_downloads });
-                    (self.wake)();
+            FromPage::OpenTab(oxide_js::OpenTab { url, target, window, post }) => {
+                // (None: the window as it is.)
+                let url = if url.is_empty() { Some(url) } else { for_a_window(&url) };
+                let Some(url) = url.filter(|_| target.len() <= MAX_NAME) else { return };
+                let Ok(post) = self.form(post.map(|(content_type, body)| FormPost { content_type, body })) else { return };
+                let no_downloads = self.page.no_downloads;
+                self.events.send(LoadEvent::OpenTab { tab: self.tab, nav: self.nav, url, no_downloads, target, window, post });
+                (self.wake)();
+            }
+            FromPage::TellWindow { target, mut ask } => {
+                if let oxide_js::WindowAsk::Go(url) = &mut ask {
+                    let Some(to) = for_a_window(url) else { return };
+                    *url = to;
                 }
+                self.events.send(LoadEvent::TellWindow { tab: self.tab, nav: self.nav, target, ask });
+                (self.wake)();
             }
             FromPage::Download { url, mut name } => {
                 if self.page.no_downloads {
@@ -1080,8 +1167,13 @@ impl Broker {
                 let (net, tx, page, asker) =
                     (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.asker.clone());
                 let (log, wake) = (self.log.clone(), self.wake.clone());
+                let mut request = request;
+                let body = request.body.take().map(|b| self.files.upload(b)).transpose();
                 self.request(held, async move {
-                    let r = js_fetch(&net, request, Destination::Fetch, &page, &asker).await;
+                    let r = match body {
+                        Ok(body) => js_fetch(&net, request, body, Destination::Fetch, &page, &asker).await,
+                        Err(e) => Err(e),
+                    };
                     // Requests the same-origin policy blocked, as browsers report them.
                     if let (Err(e), Some(log)) = (&r, &log)
                         && e.contains("CORS")
@@ -1224,11 +1316,28 @@ impl Broker {
                     }
                 }
             }
-            FromPage::OpenSelect(node) => {
-                if self.page.document.get_element(node).is_none_or(|e| &*e.name != "select") {
+            FromPage::ReadFileSync { id, file, start, len } => {
+                let (files, tx) = (self.files.clone(), self.to_page.clone());
+                // A script waits for each: there are never many, unless the renderer isn't ours.
+                let Ok(place) = files.waiting.clone().try_acquire_owned() else {
+                    tx.send(ToPage::FileRead(id, None));
+                    return;
+                };
+                self.rt.spawn(async move {
+                    // One at a time gets read and sent, of few.
+                    let _place = place;
+                    let _turn = files.readers.clone().acquire_owned().await;
+                    let r = tokio::task::spawn_blocking(move || files.read(file, start, len)).await.unwrap_or_default();
+                    tx.send(ToPage::FileRead(id, r));
+                    drop(held);
+                });
+            }
+            FromPage::OpenPicker(node) => {
+                // What it is goes by the browser's own copy of the page.
+                if crate::page::Control::of(&self.page, node).is_none() {
                     return;
                 }
-                self.events.send(LoadEvent::OpenSelect { tab: self.tab, nav: self.nav, node });
+                self.events.send(LoadEvent::OpenPicker { tab: self.tab, nav: self.nav, node });
                 (self.wake)();
             }
             FromPage::Copy(text) => {
@@ -1504,7 +1613,7 @@ pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: 
         mode: "cors".into(),
         credentials: "same-origin".into(),
     };
-    let r = js_fetch(net, req, Destination::Script, page, asker).await?;
+    let r = js_fetch(net, req, None, Destination::Script, page, asker).await?;
     if !(200..300).contains(&r.status) {
         return Err(format!("HTTP {}", r.status));
     }
@@ -1572,7 +1681,14 @@ fn cors_allows(r: &oxide_net::Response, origin: &str, credentials: bool) -> bool
 /// - `no-cors` requests get an opaque response (status 0, no body or headers).
 ///
 /// `what`: a script, or anything else the page fetches.
-async fn js_fetch(net: &NetClient, mut req: JsFetch, what: Destination, page: &Url, asker: &Asker) -> Result<FetchResponse, String> {
+async fn js_fetch(
+    net: &NetClient,
+    mut req: JsFetch,
+    mut body: Option<Upload>,
+    what: Destination,
+    page: &Url,
+    asker: &Asker,
+) -> Result<FetchResponse, String> {
     let mut url = Url::parse(&req.url).map_err(|e| e.to_string())?;
     if url.scheme() == "data" {
         let (b, mime) = crate::image::data_url(url.as_str()).ok_or("invalid data: URL")?;
@@ -1589,7 +1705,6 @@ async fn js_fetch(net: &NetClient, mut req: JsFetch, what: Destination, page: &U
     }
     let mut method = oxide_net::Method::from_bytes(req.method.as_bytes()).map_err(|_| format!("invalid method {}", req.method))?;
     let mut origin = page.origin().ascii_serialization();
-    let mut body = req.body.take().map(Into::into);
     // Each redirect is a request of its own to the policy: a page's own server may send it
     // anywhere. Once another origin was involved, the response is that origin's to share.
     let (mut crossed, mut way) = (false, Vec::new());
@@ -1651,9 +1766,9 @@ async fn js_fetch(net: &NetClient, mut req: JsFetch, what: Destination, page: &U
         if !same_origin || !matches!(request.method.as_str(), "GET" | "HEAD") {
             request.browser_headers.push(("origin".into(), origin.clone()));
         }
+        let time = Duration::from_secs(30) + body.as_ref().map_or(Duration::ZERO, Upload::time);
         let fetch = net.fetch(request, &|_, _| {});
-        let r =
-            tokio::time::timeout(Duration::from_secs(30), fetch).await.map_err(|_| "timeout".to_string())?.map_err(|e| e.to_string())?;
+        let r = tokio::time::timeout(time, fetch).await.map_err(|_| "timeout".to_string())?.map_err(|e| e.to_string())?;
         // What another origin answers is only for pages it lets in, redirects too.
         if !same_origin && !opaque && !cors_allows(&r, &origin, credentials) {
             return Err(format!("CORS: {url} did not allow access from {origin}"));
@@ -1904,6 +2019,7 @@ mod document_tests {
                 None,
                 crate::storage::LocalStorage::open(None),
                 attach,
+                None,
             )
         };
         let page = load("data:text/html,<iframe></iframe>");
@@ -2012,7 +2128,7 @@ mod hostile_tests {
 
         fn message(&mut self) -> FromPage {
             let (node, id) = (self.node(), self.of(&[0u32, 1, 2, u32::MAX]));
-            match self.next() % 35 {
+            match self.next() % 37 {
                 0 | 1 => {
                     // The state below names more nodes than an empty page has, which ends the
                     // browser's trust: rare, so that most pages live to send the rest.
@@ -2038,7 +2154,15 @@ mod hostile_tests {
                     2 => HistoryChange::At(id),
                     _ => HistoryChange::Go(self.of(&[0, -1, i32::MAX, i32::MIN])),
                 }),
-                4 => FromPage::OpenTab(self.url()),
+                4 if self.of(&[true, false]) => {
+                    let target =
+                        self.of(&[MessageTarget::Own, MessageTarget::Opener, MessageTarget::Window(1), MessageTarget::Child(node)]);
+                    FromPage::TellWindow { target, ask: oxide_js::WindowAsk::Go(self.url()) }
+                }
+                4 => {
+                    let post = self.of(&[true, false]).then(|| (self.text(), Vec::new()));
+                    FromPage::OpenTab(oxide_js::OpenTab { url: self.url(), target: self.text(), window: 1, post })
+                }
                 5 => FromPage::Fetch {
                     id,
                     request: FetchRequest {
@@ -2068,7 +2192,18 @@ mod hostile_tests {
                 }),
                 17 => FromPage::EvalResult(Ok(self.text())),
                 18 => FromPage::Copy(self.text()),
-                19 => FromPage::OpenSelect(node),
+                19 => FromPage::OpenPicker(node),
+                34 => {
+                    let part = oxide_js::BodyPart::File { id: oxide_js::FileId(self.next() as u128), start: self.next(), len: self.next() };
+                    let post = Some(crate::ipc::FormPost { content_type: self.text(), body: vec![part] });
+                    FromPage::Navigate { url: self.url(), post, replace: true, sandbox: None }
+                }
+                35 => FromPage::ReadFileSync {
+                    id: self.next(),
+                    file: oxide_js::FileId(self.next() as u128),
+                    start: self.next(),
+                    len: self.next(),
+                },
                 20 => FromPage::Storage { key: Some(self.text()), value: Some(self.text()) },
                 21 => FromPage::WsOpen { id, url: self.url(), protocols: vec![self.text()] },
                 22 => FromPage::WsSend { id, data: WsData::Text(self.text()) },
@@ -2142,6 +2277,7 @@ mod hostile_tests {
                 None,
                 crate::storage::LocalStorage::open(None),
                 None,
+                None,
             )
             .unwrap();
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -2175,13 +2311,18 @@ mod hostile_tests {
                         ended += 1;
                         break;
                     }
-                    LoadEvent::Navigate { url, .. } | LoadEvent::OpenTab { url, .. } => {
+                    LoadEvent::Navigate { url, post, .. } => {
+                        assert!(post.is_none(), "a form with files nobody gave it");
                         assert!(["https", "http", "data", "about"].contains(&Url::parse(&url).unwrap().scheme()), "{url}");
+                    }
+                    LoadEvent::OpenTab { url, .. } if url.is_empty() => {}
+                    LoadEvent::OpenTab { url, .. } | LoadEvent::TellWindow { ask: oxide_js::WindowAsk::Go(url), .. } => {
+                        assert!(url == "about:blank" || ["https", "http"].contains(&Url::parse(&url).unwrap().scheme()), "{url}");
                     }
                     LoadEvent::History { change: HistoryChange::Push { url, .. } | HistoryChange::Replace { url, .. }, .. } => {
                         assert!(!url.contains('\n') && Url::parse(&url).is_ok(), "{url}");
                     }
-                    LoadEvent::OpenSelect { node, .. } => assert!(node.index() < 20),
+                    LoadEvent::OpenPicker { node, .. } => assert!(node.index() < 20),
                     LoadEvent::Download { url, name, .. } => assert!(url.host_str() == Some("site.example") && name.len() <= 1024),
                     LoadEvent::SaveData { name, mime, .. } => assert!(name.len() <= 1024 && mime.len() <= 256),
                     LoadEvent::Menu { link, image, .. } => {
@@ -2286,7 +2427,8 @@ mod hostile_tests {
             let url = page.join(path).unwrap().to_string();
             let (mode, credentials) = ("cors".into(), "same-origin".into());
             let req = FetchRequest { url, method: "GET".into(), body: None, headers, mode, credentials };
-            rt.block_on(js_fetch(&net, req, Destination::Fetch, &page, &Asker::page(&page))).map(|r| String::from_utf8(r.body).unwrap())
+            rt.block_on(js_fetch(&net, req, None, Destination::Fetch, &page, &Asker::page(&page)))
+                .map(|r| String::from_utf8(r.body).unwrap())
         };
         assert_eq!(get("/same", Vec::new()).as_deref(), Ok("own"));
         assert_eq!(get("/open", Vec::new()).as_deref(), Ok("shared"));

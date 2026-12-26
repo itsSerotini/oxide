@@ -381,6 +381,63 @@ fn fetch_sheet_in(
     })
 }
 
+/// A control that has a picker of the browser's.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Control {
+    /// A drop-down `<select>`.
+    Select,
+    /// `<input type=file>`: whether it takes several, and its `accept`.
+    File {
+        many: bool,
+        accept: String,
+    },
+    Color,
+    /// `<input type=date>` and the like.
+    Date(DateKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateKind {
+    Date,
+    Month,
+    Week,
+    Time,
+    DateTime,
+}
+
+impl Control {
+    /// What `node` is, in the browser's copy of the page. `None`: nothing with a picker, or
+    /// nothing the user can use.
+    pub fn of(page: &Page, node: NodeId) -> Option<Control> {
+        let doc = &page.document;
+        let e = doc.get_element(node)?;
+        if oxide_css::selector::is_disabled(doc, node) || oxide_html::form::is_inert(doc, node) {
+            return None;
+        }
+        if &*e.name == "select" {
+            return oxide_html::form::list_rows(doc, node).is_none().then_some(Control::Select);
+        }
+        if &*e.name != "input" {
+            return None;
+        }
+        let kind = match oxide_html::form::input_type(doc, node).as_deref()? {
+            "file" => {
+                let accept = e.attr("accept").unwrap_or_default().chars().take(4096).collect();
+                return Some(Control::File { many: e.attr("multiple").is_some(), accept });
+            }
+            "color" => return Some(Control::Color),
+            "date" => DateKind::Date,
+            "month" => DateKind::Month,
+            "week" => DateKind::Week,
+            "time" => DateKind::Time,
+            "datetime-local" => DateKind::DateTime,
+            _ => return None,
+        };
+        // (Files and colours can't be read-only.)
+        e.attr("readonly").is_none().then_some(Control::Date(kind))
+    }
+}
+
 /// Loads `url` as a top-level document. `progress` receives 0..1.
 pub async fn load_page(
     net: &NetClient,
@@ -423,7 +480,7 @@ pub async fn load_page_with(
         };
         req.document = frame.as_ref().map(|f| f.around.document.clone());
         if let Some(p) = post {
-            req = req.with_body(oxide_net::Method::POST, Some(p.body.into()), Some(&p.content_type));
+            req = req.with_body(oxide_net::Method::POST, Some(p.body), Some(&p.content_type));
         }
         let asked = req.clone();
         let got = |got, total: Option<u64>| {

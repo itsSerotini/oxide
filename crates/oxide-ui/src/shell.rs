@@ -84,10 +84,22 @@ pub enum Action {
     /// The user picked an option in a select popup (routed to the page by `app.rs`).
     SelectOption {
         tab: TabId,
+        nav: u64,
         node: oxide_html::NodeId,
         index: usize,
     },
     CloseSelect,
+    /// Reach the site this tab couldn't open without protection, now and later.
+    AllowPlain(TabId),
+    /// What the user picks in [`crate::pickers`] (`None`: nothing new), and whether they are
+    /// done (`app.rs` tells the page).
+    Pick {
+        tab: TabId,
+        nav: u64,
+        node: oxide_html::NodeId,
+        value: Option<String>,
+        done: bool,
+    },
     /// The user's answer to an unresponsive page: stop it, or keep waiting. Routed to the
     /// page's broker by `app.rs`.
     PageHang {
@@ -204,6 +216,8 @@ pub struct Shell {
     pub selections: HashMap<TabId, crate::webview::TextSelection>,
     /// The open `<select>` popup, if any.
     pub select: Option<crate::select_popup::SelectPopup>,
+    /// The open picker of a colour or date, if any.
+    pub picker: Option<crate::pickers::Picker>,
     /// Where each page (tab or frame) was drawn this frame, and its scroll.
     pub views: HashMap<TabId, (oxide_gfx::Rect, f32)>,
     /// The same for the frame before the one being drawn: what the pointer was aimed at.
@@ -261,6 +275,7 @@ impl Shell {
             frame_rects: HashMap::new(),
             selections: HashMap::new(),
             select: None,
+            picker: None,
             views: HashMap::new(),
             drawn: HashMap::new(),
             list_scroll: 0.0,
@@ -477,12 +492,18 @@ impl Shell {
             | Action::Update(_)
             | Action::Settings(_)
             | Action::Popups(_)
+            | Action::AllowPlain(_)
             | Action::PageMenu { .. }
             | Action::DevTools(_) => {}
             Action::OpenSelect { tab, node } => {
-                self.select = self.page_of(tab).and_then(|(_, p)| crate::select_popup::open(&p, tab, node));
+                self.select = self.page_of(tab).and_then(|(nav, p)| crate::select_popup::open(&p, (tab, nav), node));
             }
             Action::CloseSelect => self.select = None,
+            Action::Pick { done, .. } => {
+                if done {
+                    self.picker = None;
+                }
+            }
             Action::Navigate { tab, url, new_tab } => {
                 // A link of that page.
                 let by = Some(self.page_of(tab).map(|(_, p)| p.site()).unwrap_or_default());
@@ -507,14 +528,45 @@ impl Shell {
     /// A page asks for the list of a `<select>` of its own. Only one that is on screen gets
     /// it, as there is a single list: another tab's would close it.
     pub fn open_select_for_page(&mut self, tab: TabId, nav: u64, node: oxide_html::NodeId) -> bool {
-        let root = self.frames.get(tab).map_or(tab, |f| f.root);
-        let ws = self.browser.workspace();
-        let shown = ws.active == Some(root) || ws.split == Some(root);
-        let current = shown && self.page_of(tab).is_some_and(|(n, _)| n == nav);
+        let current = self.on_screen(tab, nav) && self.picker.is_none();
         if current {
             self.apply(Action::OpenSelect { tab, node }, Instant::now());
         }
         current
+    }
+
+    /// The lines around the caret in the focused text field of a page, as they are shown.
+    pub fn rows_at_caret(&self, tab: TabId) -> Option<(oxide_html::NodeId, Vec<oxide_core::script::FieldRow>)> {
+        const AROUND: usize = 32;
+        let (_, page) = self.page_of(tab)?;
+        let node = page.form.focus?;
+        self.with_scrolled(tab, |l, _| {
+            let lines = &l.field(node)?.lines;
+            let at = lines.iter().rposition(|l| l.start <= page.form.caret).unwrap_or(0);
+            let near = &lines[at.saturating_sub(AROUND)..(at + AROUND).min(lines.len())];
+            let row = |l: &oxide_layout::display::FieldLine| oxide_core::script::FieldRow {
+                start: l.start,
+                xs: l.xs.iter().map(|x| l.x + x).collect(),
+            };
+            Some((node, near.iter().map(row).collect()))
+        })
+        .flatten()
+    }
+
+    /// Whether the page of `tab` (or of a frame) at its navigation `nav` is to be seen.
+    pub fn on_screen(&self, tab: TabId, nav: u64) -> bool {
+        let root = self.frames.root_of(tab);
+        let ws = self.browser.workspace();
+        (ws.active == Some(root) || ws.split == Some(root)) && self.page_of(tab).is_some_and(|(n, _)| n == nav)
+    }
+
+    /// The same for the picker of a colour or date. There is one at a time.
+    pub fn open_picker_for_page(&mut self, tab: TabId, nav: u64, node: oxide_html::NodeId, at: oxide_gfx::Point) -> bool {
+        if !self.on_screen(tab, nav) || self.picker.is_some() || self.select.is_some() {
+            return false;
+        }
+        self.picker = crate::pickers::open(self, tab, node, at);
+        self.picker.is_some()
     }
 
     /// A tab starts to load a page the user was at `y` of before (0 for a new one).

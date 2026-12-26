@@ -8,6 +8,8 @@
 //!    resolved, shorthands expanded, and values computed against the parent.
 //! 3. When something changes, [`restyle`] does that only for the elements it can affect.
 
+#[cfg(test)]
+mod control_tests;
 pub mod resolve;
 pub mod restyle;
 
@@ -349,6 +351,8 @@ pub struct ComputedStyle {
     pub visibility: Visibility,
     /// `pointer-events: none` boxes aren't hit by the pointer (SVG's other values act as `auto`).
     pub pointer_events: PointerEvents,
+    /// In something `inert`: nothing the pointer can reach, whatever else is said.
+    pub inert: bool,
     pub fill: Fill,
 
     pub color: Rgba,
@@ -493,6 +497,7 @@ impl ComputedStyle {
             opacity: 1.0,
             visibility: Visibility::Visible,
             pointer_events: PointerEvents::Auto,
+            inert: false,
             fill: Fill::Initial,
             motion: default_motion(),
             color: Rgba::BLACK,
@@ -572,6 +577,7 @@ impl ComputedStyle {
         ComputedStyle {
             visibility: parent.visibility,
             pointer_events: parent.pointer_events,
+            inert: parent.inert,
             fill: parent.fill,
             cursor: parent.cursor,
             color: parent.color,
@@ -1303,6 +1309,11 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "pointer-events" => {
             set!(s.pointer_events, kw_enum(v, PointerEvents::parse).or_else(|| v.first().and_then(CV::ident).map(|_| PointerEvents::Auto)))
         }
+        // Set by the browser's own sheet only (`[inert]`), and for good.
+        "-oxide-inert" => {
+            s.inert = true;
+            true
+        }
         "fill" => set!(s.fill, if keyword(v).as_deref() == Some("none") { Some(Fill::None) } else { values::color(v).map(Fill::Color) }),
         "color" => set!(
             s.color,
@@ -1884,6 +1895,17 @@ fieldset { margin-left: 2px; margin-right: 2px; border: 2px groove gray; padding
 legend { padding-left: 2px; padding-right: 2px; }
 button, input, select, textarea { color: fieldtext; font-size: 13.333px; font-family: sans-serif; }
 input, textarea, select { border: 2px inset #767676; padding: 1px 2px; background-color: field; }
+input[type=range i] { border: none; padding: 0; margin: 2px; background-color: transparent; }
+input[type=file i] { border: none; padding: 0; background-color: transparent; }
+input[type=color i] { padding: 2px; }
+select:-oxide-list { padding: 0; overflow-x: hidden; overflow-y: auto; white-space: nowrap; line-height: 1.2; text-align: start; }
+select:-oxide-list option { display: block; padding: 1px 4px; min-height: 1.2em; }
+select:-oxide-list optgroup::before { content: attr(label); display: block; padding: 1px 4px; font-weight: bold; }
+select:-oxide-list optgroup > option { padding-left: 20px; }
+select:-oxide-list option:checked { background-color: #CECECE; color: black; }
+select:-oxide-list:focus option:checked { background-color: #D96B43; color: white; }
+select:-oxide-list option:disabled { color: graytext; }
+select:-oxide-list:focus option:-oxide-current { outline: 1px dotted; outline-offset: -1px; }
 button { border: 2px outset buttonface; padding: 1px 6px; background-color: buttonface; box-sizing: border-box; text-align: center; }
 img { border-style: none; }
 summary { display: list-item; list-style-type: disclosure-closed; }
@@ -1892,13 +1914,18 @@ details[open] > summary { list-style-type: disclosure-open; }
 input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offset: 0; }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 1em; background-color: white; color: black; }
 dialog:not([open]) { display: none; }
+[inert] { -oxide-inert: 1; }
+[popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 0.25em; overflow: auto; background-color: canvas; color: canvastext; }
+[popover]:not(:popover-open):not(dialog[open]) { display: none; }
+dialog:popover-open { display: block; }
 dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); }
 ::backdrop { display: block; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.1); }
+:popover-open::backdrop { pointer-events: none !important; background-color: transparent !important; }
 :fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; z-index: 2147483647 !important; object-fit: contain; transform: none !important; }
 video:fullscreen { background: black; }
 a:any-link, summary, label[for] { cursor: pointer; }
 input, textarea { cursor: text; }
-button, select, input[type=submit i], input[type=button i], input[type=reset i], input[type=checkbox i], input[type=radio i], input[type=image i], input[type=file i] { cursor: default; }
+button, select, input[type=submit i], input[type=button i], input[type=reset i], input[type=checkbox i], input[type=radio i], input[type=image i], input[type=file i], input[type=range i], input[type=color i] { cursor: default; }
 :disabled { cursor: default; }
 "#;
 
@@ -2406,6 +2433,9 @@ fn cascade_one(
     declare(&mut s, decls.iter().map(|d| d.4), parent, (units, &ctx.media), None, |_| {});
 
     // Computed-value fixups.
+    if s.inert {
+        s.pointer_events = PointerEvents::None;
+    }
     s.legacy_box &= matches!(s.display, Display::Flex | Display::InlineFlex);
     if s.legacy_box && s.legacy_box_vertical {
         s.flex_direction = FlexDirection::Column;
@@ -2596,6 +2626,10 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Declaration> {
     }
     if is_cell && e.attr("nowrap").is_some() {
         add("white-space", "nowrap");
+    }
+    // As many lines as it says it shows.
+    if let Some(rows) = oxide_html::form::list_rows(doc, id) {
+        add("height", &format!("calc({rows} * (1.2em + 2px))"));
     }
     if name == "table" {
         if let Some(s) = e.attr("cellspacing").and_then(dim) {

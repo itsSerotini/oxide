@@ -1,6 +1,6 @@
 //! One setting: its row, and the control for what kind it is.
 
-use oxide_gfx::{Color, Quad, Rect, TextStyle};
+use oxide_gfx::{Color, Rect, TextStyle};
 
 use crate::icons::Icon;
 use crate::settings::{Def, Kind, engines, look, number};
@@ -407,18 +407,7 @@ impl Page<'_, '_> {
                 let c = look::of_hsl([m[0], m[1], m[2]]);
                 if i == 3 { c.with_alpha(m[3]) } else { c }
             };
-            let paint = |ui: &mut crate::ui::Ui, line: Rect| {
-                // Between a few colours the way is straight.
-                let n = if i == 0 { 6 } else { 2 };
-                for k in 0..n {
-                    let (a, b) = (k as f32 / n as f32, (k + 1) as f32 / n as f32);
-                    let part = Rect::new(line.x + line.w * a, line.y, line.w / n as f32, line.h);
-                    ui.quad(Quad::rect(part, of(a)).gradient_h(of(b)));
-                }
-            };
-            if let Some(v) =
-                widgets::slider(self.ui, id(("set.mix", key, i)), track, mix[i] / top, if i == 0 { 1.0 / 72.0 } else { 0.01 }, Some(&paint))
-            {
+            if let Some(v) = widgets::color_slider(self.ui, id(("set.mix", key, i)), track, mix[i] / top, i == 0, &of) {
                 mix[i] = v * top;
                 changed = true;
             }

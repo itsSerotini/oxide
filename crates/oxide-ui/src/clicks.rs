@@ -7,13 +7,15 @@
 //! when it began: a server can hold its answer back until the user clicks on something else.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use oxide_core::TabId;
 use oxide_core::downloads::{Handoff, Hint};
 use oxide_core::frames::is_frame;
 use oxide_core::loader::{LoadEvent, Loader};
-use oxide_core::page::PageError;
+use oxide_core::page::{Page, PageError};
+use oxide_core::script::{MessageTarget, WindowAsk};
+use oxide_core::{PostBody, TabId};
 
 use crate::shell::Shell;
 
@@ -110,11 +112,30 @@ impl Clicks {
     /// The page of `tab` wants a new tab. It gets one right after the user did something in
     /// it, and the same click is good for one file, here or there. Otherwise the user is
     /// told, or has said that this site may.
-    pub fn open_tab(&mut self, shell: &mut Shell, (tab, nav): (TabId, u64), url: &str, no_downloads: bool) -> bool {
-        let Some((_, page)) = shell.page_of(tab).filter(|(n, _)| *n == nav) else { return false };
-        let Some(i) = self.take(shell, tab) else {
+    #[cfg(test)]
+    fn open_tab(&mut self, shell: &mut Shell, at: (TabId, u64), url: &str, no_downloads: bool) -> bool {
+        self.new_tab(shell, at, url, None, no_downloads).map_or_else(|news| news, |_| true)
+    }
+
+    /// (`Err`: there is none; and whether something changed.)
+    fn new_tab(
+        &mut self,
+        shell: &mut Shell,
+        (tab, nav): (TabId, u64),
+        url: &str,
+        post: Option<PostBody>,
+        no_downloads: bool,
+    ) -> Result<TabId, bool> {
+        let Some((_, page)) = shell.page_of(tab).filter(|(n, _)| *n == nav && shell.frames.may_open_tabs(tab)) else { return Err(false) };
+        // (A click in a page counts no more once another is in front of it.)
+        let click = if shell.on_screen(tab, nav) { self.take(shell, tab) } else { None };
+        let Some(i) = click else {
             let root = shell.frames.root_of(tab);
-            let Some(at) = nav_of(shell, root) else { return false };
+            let Some(at) = nav_of(shell, root) else { return Err(false) };
+            // (There is nothing to open later without what a form sends, nor in an empty tab.)
+            if post.is_some() || url == "about:blank" {
+                return Err(false);
+            }
             let no_downloads = no_downloads || self.may_not_save(shell, tab);
             let news = shell.popups.block((root, at), url, page.site(), no_downloads);
             let allowed = match shell.site_of(root) {
@@ -124,13 +145,130 @@ impl Clicks {
             if news && allowed {
                 self.open_last(shell, root);
             }
-            return news;
+            return Err(news);
         };
-        let new = shell.browser.open_tab_for(url, Some(page.site()));
+        let new = shell.browser.open_tab_with(url, post, Some(page.site()));
         self.led(shell, new, i.files.then_some(i.at), false);
         if no_downloads || self.may_not_save(shell, tab) {
             self.forbid(shell, new);
         }
+        Ok(new)
+    }
+
+    /// Does what a page wants with other windows. Other events come back.
+    pub fn windows(&mut self, ev: LoadEvent, shell: &mut Shell, loader: &mut Loader, changed: &mut bool) -> Option<LoadEvent> {
+        let (LoadEvent::OpenTab { tab, nav, .. } | LoadEvent::TellWindow { tab, nav, .. }) = &ev else { return Some(ev) };
+        let from = (*tab, *nav);
+        let (_, page) = shell.page_of(from.0).filter(|(n, _)| *n == from.1)?;
+        match ev {
+            LoadEvent::OpenTab { url, target, window, post, no_downloads, .. } => {
+                if !target.is_empty() {
+                    let found = shell.frames.named(from.0, &target, &|t| page_in(shell, t));
+                    if let Some((to, act)) = found {
+                        // (Without an address the page only wants to have the window.)
+                        if !url.is_empty() {
+                            *changed |= self.lead_to(shell, loader, (from, &page), (to, act), &url, post);
+                        }
+                        if is_frame(to) {
+                            oxide_core::frames::tell_page(loader, from, window);
+                        }
+                        if !is_frame(to) && shell.frames.root_of(from.0) != to {
+                            if window != 0 {
+                                shell.frames.link(from, &page, window, &target, to, loader);
+                            }
+                            if shell.browser.tab(to).is_some() && shell.on_screen(from.0, from.1) && self.spend(shell, from.0) {
+                                shell.browser.activate(to);
+                                *changed = true;
+                            }
+                        }
+                        return None;
+                    }
+                    // It may not lead the page around it.
+                    if ["_self", "_parent", "_top"].iter().any(|t| target.eq_ignore_ascii_case(t)) {
+                        return None;
+                    }
+                }
+                let url = if url.is_empty() { "about:blank" } else { &url };
+                match self.new_tab(shell, from, url, post, no_downloads) {
+                    Ok(new) => {
+                        *changed = true;
+                        if window != 0 {
+                            shell.frames.link(from, &page, window, &target, new, loader);
+                        }
+                    }
+                    Err(news) => {
+                        *changed |= news;
+                        oxide_core::frames::tell_page(loader, from, window);
+                    }
+                }
+            }
+            LoadEvent::TellWindow { target, ask, .. } => {
+                let to = shell.frames.window(from, target)?;
+                let own = matches!(target, MessageTarget::Own);
+                match ask {
+                    // The user's own tabs stay.
+                    WindowAsk::Close if matches!(target, MessageTarget::Window(_)) || own && loader.was_opened(to) => {
+                        shell.browser.close_tab_any(to);
+                        // Its name is free at once.
+                        let browser = &shell.browser;
+                        shell.frames.retain_windows(|t| browser.tab_any(t).is_some(), loader);
+                        *changed = true;
+                    }
+                    WindowAsk::Focus
+                        if !is_frame(to)
+                            && shell.browser.tab(to).is_some()
+                            && shell.on_screen(from.0, from.1)
+                            && self.spend(shell, from.0) =>
+                    {
+                        shell.browser.activate(to);
+                        *changed = true;
+                    }
+                    WindowAsk::Go(url) => {
+                        let act = match target {
+                            MessageTarget::Window(_) => Some(false),
+                            // Only among pages of one origin: the page the user came from
+                            // doesn't change behind their back.
+                            MessageTarget::Opener => {
+                                shell.page_of(to).is_some_and(|(_, p)| p.principal.same(&page.principal)).then_some(false)
+                            }
+                            _ => shell.frames.may_lead(from.0, to, &|t| page_in(shell, t)),
+                        };
+                        *changed |= self.lead_to(shell, loader, (from, &page), (to, act?), &url, None);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// The page of `from` shows something in `to`, another tab or frame. `act`: it may if the
+    /// user just did something in it.
+    fn lead_to(
+        &mut self,
+        shell: &mut Shell,
+        loader: &mut Loader,
+        (from, page): ((TabId, u64), &Page),
+        (to, act): (TabId, bool),
+        url: &str,
+        post: Option<PostBody>,
+    ) -> bool {
+        let click = self.for_file(shell, from.0);
+        if act && !self.spend(shell, from.0) {
+            return false;
+        }
+        if is_frame(to) {
+            let Ok(url) = oxide_net::Url::parse(url) else { return false };
+            shell.frames.navigate_by(to, url, post, (from.0, page), loader);
+            self.note_frames(shell);
+        } else {
+            shell.browser.navigate_with(to, url, post, Some(page.site()));
+            if page.no_downloads || self.may_not_save(shell, from.0) {
+                self.forbid(shell, to);
+            }
+        }
+        self.led(shell, to, click, false);
         true
     }
 
@@ -237,10 +375,7 @@ impl Clicks {
         };
         let ev = {
             let browser = &shell.browser;
-            let page_of = |t: TabId| match browser.tab_any(t).map(|t| (t.nav, &t.load)) {
-                Some((nav, oxide_core::LoadState::Loaded(p))) => Some((nav, p.clone())),
-                _ => None,
-            };
+            let page_of = |t: TabId| page_of_tab(browser, t);
             shell.frames.dispatch(ev, loader, &page_of)
         };
         if let Some((tab, before, click)) = lead
@@ -347,6 +482,18 @@ impl Clicks {
     }
 }
 
+/// The page of a tab.
+fn page_in(shell: &Shell, tab: TabId) -> Option<(u64, Arc<Page>)> {
+    page_of_tab(&shell.browser, tab)
+}
+
+fn page_of_tab(browser: &oxide_core::Browser, tab: TabId) -> Option<(u64, Arc<Page>)> {
+    match browser.tab_any(tab).map(|t| (t.nav, &t.load)) {
+        Some((nav, oxide_core::LoadState::Loaded(p))) => Some((nav, p.clone())),
+        _ => None,
+    }
+}
+
 /// The number of a tab's or frame's newest load.
 fn nav_of(shell: &Shell, tab: TabId) -> Option<u64> {
     if is_frame(tab) { shell.frames.get(tab).map(|f| f.nav) } else { shell.browser.tab_any(tab).map(|t| t.nav) }
@@ -397,6 +544,7 @@ mod tests {
                         let (extra, body) = match head.split(' ').nth(1).unwrap_or_default() {
                             "/" => ("", outer),
                             "/inner" => ("", inner),
+                            path if path.starts_with("/page") => ("", "<title>page</title>"),
                             path => {
                                 if path == "/late" {
                                     let _ = held.lock().unwrap().recv();
@@ -433,10 +581,14 @@ mod tests {
         /// As the window does it.
         fn turn(&mut self) {
             for r in self.shell.browser.take_load_requests() {
+                if r.asked_by.is_none() {
+                    self.shell.frames.unlink(r.tab, &mut self.loader);
+                }
                 self.loader.start_with(r.tab, r.nav, r.url, r.post, r.asked_by, Default::default());
             }
             for ev in self.loader.drain() {
-                if let Some(ev) = self.clicks.arrive(ev, &mut self.shell, &mut self.loader) {
+                let ev = self.clicks.arrive(ev, &mut self.shell, &mut self.loader);
+                if let Some(ev) = ev.and_then(|ev| self.clicks.windows(ev, &mut self.shell, &mut self.loader, &mut false)) {
                     self.clicks.apply(ev, &mut self.shell, &mut self.loader);
                 }
             }
@@ -561,14 +713,197 @@ mod tests {
         assert!(b.saved());
     }
 
-    /// Links with the name of a frame open in the page itself (named targets are not
-    /// supported): the click is that page's all the same.
+    /// What a link shows in a frame comes with the click on the link.
     #[test]
     fn a_link_with_the_name_of_a_frame() {
         const OUTER: &str = "<title>ready</title><a id=to href=/file target=f>x</a><iframe name=f src='OTHER/inner'></iframe>";
         let mut b = Bench::new("named", OUTER, LINKS);
         b.click(b.tab, "to");
         assert!(b.saved());
+    }
+
+    const WINDOWS: &str =
+        "<title>ready</title><p id=text>x</p><iframe name=f src='OTHER/inner'></iframe><iframe name=g src='OWN/inner'></iframe>
+        <script>onmessage = (e) => { document.title = [e.data, e.origin.split(':')[1], e.source === window.w].join() }</script>";
+    const INNER: &str = "<title>in</title><a id=self href=/page?1 target=_self>x</a><a id=top href=/page?2 target=_top>x</a><a id=beside href=/page?3 target=g>x</a>
+        <a id=named href=/page?4 target=shop>x</a><p id=text>x</p>";
+
+    impl Bench {
+        fn tabs(&self) -> usize {
+            self.shell.browser.workspace().tabs.len()
+        }
+
+        fn run(&mut self, tab: TabId, src: &str) {
+            self.loader.eval(tab, src);
+        }
+
+        /// Lets what was asked for arrive: a page answers a later message only after it.
+        fn settle(&mut self) {
+            for _ in 0..60 {
+                self.turn();
+            }
+        }
+
+        fn title(&self, tab: TabId) -> String {
+            self.shell.page_of(tab).and_then(|(_, p)| p.title.clone()).unwrap_or_default()
+        }
+
+        fn url(&self, tab: TabId) -> String {
+            self.shell
+                .page_of(tab)
+                .map(|(_, p)| match p.url.query() {
+                    Some(q) => format!("{}?{q}", p.url.path()),
+                    None => p.url.path().to_string(),
+                })
+                .unwrap_or_default()
+        }
+
+        fn frame_named(&self, name: &str) -> TabId {
+            let doc = self.shell.page_of(self.tab).unwrap().1.document.clone();
+            let is = |f: &&oxide_core::frames::Frame| doc.element(f.node).is_some_and(|e| e.attr("name") == Some(name));
+            self.shell.frames.all().find(is).unwrap().id
+        }
+    }
+
+    #[test]
+    fn names_reach_frames() {
+        let mut b = Bench::new("names", WINDOWS, INNER);
+        let (tab, f, g) = (b.tab, b.frame_named("f"), b.frame_named("g"));
+        let n = b.tabs();
+        // The page around it leads it anywhere, by link, by script and with a form.
+        b.run(tab, "open('/page?a', 'f')");
+        b.until(|b| b.url(f) == "/page?a");
+        b.run(tab, "document.body.insertAdjacentHTML('beforeend', '<iframe name=new></iframe><form method=post action=/page?b target=new><input name=q></form>'); document.forms[0].submit()");
+        b.until(|b| b.shell.frames.all().any(|f| b.url(f.id) == "/page?b"));
+        // One of another site leads neither the one beside it nor, by itself, the tab.
+        b.run(tab, "open('OTHER/inner'.replace('OTHER', document.querySelector('iframe').src.split('/inner')[0]), 'f')");
+        b.until(|b| b.url(f) == "/inner");
+        let before = b.url(g);
+        b.by_script(f, "beside");
+        b.by_script(f, "top");
+        b.settle();
+        assert_eq!((b.url(g), b.url(tab), b.tabs()), (before, "/".to_string(), n));
+        assert_eq!(b.shell.popups.of(tab).map(|p| p.urls.len()), Some(1), "it wanted a tab, for all the user knows");
+        // With a click it does lead the tab.
+        b.click(f, "top");
+        b.until(|b| b.url(tab) == "/page?2");
+        assert_eq!(b.tabs(), n);
+    }
+
+    #[test]
+    fn a_sandboxed_frame_opens_and_leads_nothing() {
+        const OUTER: &str = "<title>ready</title><iframe name=f sandbox='allow-scripts' src='OWN/inner'></iframe>";
+        let mut b = Bench::new("sandboxed", OUTER, INNER);
+        let (tab, f, n) = (b.tab, b.frame(), b.tabs());
+        b.click(f, "top");
+        b.click(f, "named");
+        b.settle();
+        assert_eq!((b.url(tab), b.tabs()), ("/".to_string(), n));
+    }
+
+    #[test]
+    fn a_window_and_its_opener() {
+        let mut b = Bench::new("opener", WINDOWS, INNER);
+        let (tab, n) = (b.tab, b.tabs());
+        let active = |b: &Bench| b.shell.browser.workspace().active.unwrap();
+        // Not without a click. (The page can't tell itself that there was one.)
+        b.run(tab, "document.dispatchEvent(new MouseEvent('click')); window.w = open('/page', 'shop'); document.title = String(w)");
+        b.until(|b| b.title(tab) == "null");
+        assert_eq!(b.tabs(), n);
+        let _ = b.shell.popups.take(tab);
+        b.click(tab, "text");
+        b.run(tab, "window.w = open('', 'shop'); w.location = document.querySelector('iframe').src");
+        b.until(|b| b.tabs() == n + 1 && b.url(active(b)) == "/inner");
+        let shop = active(&b);
+        assert_ne!(shop, tab);
+        // Messages go both ways, with where they are from, and only to whom they are for.
+        b.run(shop, "opener.postMessage('no', 'https://else.test'); opener.postMessage('hello', '*')");
+        b.until(|b| b.title(tab) == "hello,//localhost,true");
+        b.run(shop, "onmessage = (e) => { document.title = [e.data, e.source === opener, name].join() }");
+        b.settle();
+        b.run(tab, "w.postMessage('back', '*')");
+        b.until(|b| b.title(shop) == "back,true,shop");
+        // It leads its opener nowhere: that is another site's.
+        b.run(shop, "opener.location = '/page?z'");
+        // The page finds the tab again by its name; a frame of another site doesn't.
+        b.run(tab, "open('/page?again', 'shop')");
+        b.until(|b| b.url(shop) == "/page?again");
+        assert_eq!(b.url(tab), "/");
+        b.by_script(b.frame_named("f"), "named");
+        b.settle();
+        assert_eq!((b.url(shop), b.tabs()), ("/page?again".to_string(), n + 1));
+        // Closed from there; and tabs of the user's own don't close themselves.
+        b.run(tab, "close(); w.close()");
+        b.until(|b| b.tabs() == n);
+        assert!(b.shell.browser.tab_any(tab).is_some() && b.shell.browser.tab_any(shop).is_none());
+        let browser = &b.shell.browser;
+        b.shell.frames.retain_windows(|t| browser.tab_any(t).is_some(), &mut b.loader);
+        b.run(tab, "document.title = String(w.closed)");
+        b.until(|b| ["true", "false"].contains(&&*b.title(tab)));
+        assert_eq!(b.title(tab), "true");
+    }
+
+    /// Where the user goes by themselves, the page that opened the tab has no part.
+    #[test]
+    fn the_user_ends_what_a_page_has_with_a_tab() {
+        let mut b = Bench::new("cut", WINDOWS, INNER);
+        let tab = b.tab;
+        b.click(tab, "text");
+        b.run(tab, "window.w = open('/page?1')");
+        b.until(|b| b.url(b.shell.browser.workspace().active.unwrap()) == "/page?1");
+        let new = b.shell.browser.workspace().active.unwrap();
+        let to = b.shell.page_of(new).unwrap().1.url.join("/page?mine").unwrap();
+        b.shell.browser.navigate(new, to.as_str());
+        b.until(|b| b.url(new) == "/page?mine");
+        b.run(tab, "w.location = '/page?theirs'; w.close()");
+        b.run(new, "document.title = String(opener); close()");
+        b.until(|b| b.title(new) == "null");
+        b.settle();
+        assert_eq!(b.url(new), "/page?mine");
+    }
+
+    /// So it is when they take the page away that opened one; and a click in a page is no
+    /// good for it any more behind another.
+    #[test]
+    fn a_page_behind_another_opens_nothing() {
+        let mut b = Bench::new("behind", WINDOWS, INNER);
+        let (tab, n) = (b.tab, b.tabs());
+        b.click(tab, "text");
+        b.run(tab, "window.w = open('/page?1', 'shop')");
+        b.until(|b| b.tabs() == n + 1 && b.url(b.shell.browser.workspace().active.unwrap()) == "/page?1");
+        let new = b.shell.browser.workspace().active.unwrap();
+        // The click was in the page before this one was in front.
+        b.clicks.button(&b.shell, tab, 0);
+        b.run(tab, "open('/page?2'); w.focus()");
+        b.until(|b| b.shell.popups.of(tab).is_some());
+        assert_eq!((b.tabs(), b.shell.browser.workspace().active), (n + 1, Some(new)));
+        let to = b.shell.page_of(tab).unwrap().1.url.join("/page?mine").unwrap();
+        b.shell.browser.navigate(tab, to.as_str());
+        b.until(|b| b.url(tab) == "/page?mine");
+        b.run(new, "document.title = String(opener.closed); opener.location = '/page?theirs'");
+        b.until(|b| b.title(new) == "true");
+        b.settle();
+        assert_eq!(b.url(tab), "/page?mine");
+    }
+
+    /// A name without an address: the window as it is.
+    #[test]
+    fn a_window_is_found_without_leading_it() {
+        let mut b = Bench::new("found", WINDOWS, INNER);
+        let (tab, n) = (b.tab, b.tabs());
+        b.click(tab, "text");
+        b.run(tab, "open('/page?1', '_new')");
+        b.until(|b| b.tabs() == n + 1 && b.url(b.shell.browser.workspace().active.unwrap()) == "/page?1");
+        let new = b.shell.browser.workspace().active.unwrap();
+        b.shell.browser.activate(tab);
+        // Another page of that origin, which has no hold on it yet.
+        b.run(tab, "location.href = '/page?next'");
+        b.until(|b| b.url(tab) == "/page?next");
+        b.clicks.button(&b.shell, tab, 0);
+        b.run(tab, "document.dispatchEvent(new MouseEvent('click')); open('', '_new')");
+        b.until(|b| b.shell.browser.workspace().active == Some(new));
+        b.settle();
+        assert_eq!((b.url(new), b.tabs()), ("/page?1".to_string(), n + 1));
     }
 
     #[test]

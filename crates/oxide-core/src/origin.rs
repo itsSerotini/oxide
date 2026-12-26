@@ -74,6 +74,10 @@ pub struct Sandbox {
     pub no_scripts: bool,
     /// No `allow-downloads`.
     pub no_downloads: bool,
+    /// No `allow-popups`.
+    pub no_popups: bool,
+    /// No `allow-top-navigation` (with or without `-by-user-activation`: it always takes that).
+    pub no_top: bool,
 }
 
 impl Sandbox {
@@ -81,7 +85,13 @@ impl Sandbox {
     pub fn parse(value: Option<&str>) -> Self {
         let Some(v) = value else { return Self::default() };
         let allows = |k: &str| v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(k));
-        Self { opaque: !allows("allow-same-origin"), no_scripts: !allows("allow-scripts"), no_downloads: !allows("allow-downloads") }
+        Self {
+            opaque: !allows("allow-same-origin"),
+            no_scripts: !allows("allow-scripts"),
+            no_downloads: !allows("allow-downloads"),
+            no_popups: !allows("allow-popups"),
+            no_top: !allows("allow-top-navigation") && !allows("allow-top-navigation-by-user-activation"),
+        }
     }
 
     pub fn within(self, outer: Self) -> Self {
@@ -89,6 +99,8 @@ impl Sandbox {
             opaque: self.opaque || outer.opaque,
             no_scripts: self.no_scripts || outer.no_scripts,
             no_downloads: self.no_downloads || outer.no_downloads,
+            no_popups: self.no_popups || outer.no_popups,
+            no_top: self.no_top || outer.no_top,
         }
     }
 }
@@ -114,9 +126,16 @@ mod tests {
     #[test]
     fn sandboxes() {
         assert_eq!(Sandbox::parse(None), Sandbox::default());
-        assert_eq!(Sandbox::parse(Some("")), Sandbox { opaque: true, no_scripts: true, no_downloads: true });
-        assert_eq!(Sandbox::parse(Some("Allow-Scripts allow-same-origin allow-downloads")), Sandbox::default());
+        assert_eq!(Sandbox::parse(Some("")), Sandbox { opaque: true, no_scripts: true, no_downloads: true, no_popups: true, no_top: true });
+        assert_eq!(
+            Sandbox::parse(Some("Allow-Scripts allow-same-origin allow-downloads allow-popups allow-top-navigation")),
+            Sandbox::default()
+        );
         let inner = Sandbox::parse(None).within(Sandbox::parse(Some("allow-scripts")));
-        assert_eq!(inner, Sandbox { opaque: true, no_scripts: false, no_downloads: true }, "frames inside are as sandboxed");
+        assert_eq!(
+            inner,
+            Sandbox { opaque: true, no_scripts: false, no_downloads: true, no_popups: true, no_top: true },
+            "frames inside are as sandboxed"
+        );
     }
 }

@@ -27,10 +27,7 @@ pub struct FormState {
 impl FormState {
     /// The current value of a text control: its dirty value, else its default.
     pub fn value(&self, doc: &Document, n: NodeId) -> String {
-        if let Some(v) = self.values.get(&n) {
-            return v.clone();
-        }
-        default_value(doc, n)
+        sanitize(doc, n, self.values.get(&n).cloned().unwrap_or_else(|| default_value(doc, n)))
     }
 
     /// The selected range (start, end) in `n`, if it's focused and has a selection.
@@ -148,10 +145,22 @@ pub fn is_text_field(doc: &Document, n: NodeId) -> bool {
     }
 }
 
+/// Whether `n` is out of reach for the user: it, or something around it, is `inert`.
+pub fn is_inert(doc: &Document, n: NodeId) -> bool {
+    let up = |n: &NodeId| doc.node(*n).parent.or_else(|| doc.shadow_host(*n));
+    std::iter::successors(Some(n), up).any(|n| doc.element(n).is_some_and(|e| e.attr("inert").is_some()))
+}
+
+/// Whether keys do more in a control than text editing and activation (`forms.js` has them).
+pub fn has_own_keys(doc: &Document, n: NodeId) -> bool {
+    let own = |t: String| matches!(&*t, "range" | "file" | "color" | "date" | "time" | "month" | "week" | "datetime-local");
+    list_rows(doc, n).is_some() || input_type(doc, n).is_some_and(own)
+}
+
 /// Whether `n` can take focus by click or Tab (simplified HTML focusability).
 pub fn is_focusable(doc: &Document, n: NodeId) -> bool {
     let Some(e) = doc.element(n) else { return false };
-    if e.attr("disabled").is_some() || !doc.is_connected(n) {
+    if e.attr("disabled").is_some() || !doc.is_connected(n) || is_inert(doc, n) {
         return false;
     }
     if let Some(t) = e.attr("tabindex") {
@@ -206,6 +215,174 @@ mod date_tests {
         ];
         for (format, text) in bad {
             assert_eq!(date_value(format, text), "", "{text}");
+        }
+    }
+}
+
+/// The type of an `<input>`, in lower case.
+pub fn input_type(doc: &Document, n: NodeId) -> Option<String> {
+    let e = doc.element(n).filter(|e| &*e.name == "input")?;
+    Some(e.attr("type").map_or_else(|| "text".to_string(), str::to_ascii_lowercase))
+}
+
+/// A "valid floating-point number" (HTML §2.3.4.3).
+pub fn number(text: &str) -> Option<f64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let starts = digits.starts_with(|c: char| c.is_ascii_digit() || c == '.');
+    let plain = text.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'));
+    (starts && plain && !text.ends_with('.') && !text.contains(".e") && !text.contains(".E"))
+        .then(|| text.parse::<f64>().ok())
+        .flatten()
+        .filter(|v| v.is_finite())
+}
+
+/// What a slider goes through. Every number is finite, and `min <= max`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slider {
+    pub min: f64,
+    pub max: f64,
+    /// `None`: any value will do.
+    pub step: Option<f64>,
+    /// Steps are counted from here.
+    base: f64,
+    /// How many digits after the point its values have.
+    digits: usize,
+}
+
+impl Slider {
+    fn of(attr: &dyn Fn(&str) -> Option<String>) -> Self {
+        let get = |name: &str| attr(name).and_then(|v| number(v.trim()));
+        let min = get("min").unwrap_or(0.0);
+        let max = get("max").unwrap_or(100.0).max(min);
+        let step_text = attr("step").unwrap_or_default();
+        let any = step_text.trim().eq_ignore_ascii_case("any");
+        let step = number(step_text.trim()).filter(|s| *s > 0.0);
+        let base = get("min").or_else(|| get("value")).unwrap_or(0.0);
+        let digits_of = |v: f64| format!("{v}").split_once('.').map_or(0, |(_, d)| d.len());
+        let digits = digits_of(step.unwrap_or(1.0)).max(digits_of(base)).min(17);
+        Self { min, max, step: if any { None } else { Some(step.unwrap_or(1.0)) }, base, digits }
+    }
+
+    /// The value it can have that is closest to `v`.
+    pub fn fit(&self, v: f64) -> f64 {
+        let v = if v.is_finite() { v.clamp(self.min, self.max) } else { self.min };
+        // Steps too small to be told apart are none.
+        let Some(step) = self.step.filter(|s| *s > 1e-12 * v.abs().max(self.base.abs()).max(1.0)) else { return v };
+        let place = |n: f64| self.base + n * step;
+        let n = ((v - self.base) / step + 0.5).floor();
+        let n = if place(n) > self.max { ((self.max - self.base) / step).floor() } else { n };
+        let n = if place(n) < self.min { ((self.min - self.base) / step).ceil() } else { n };
+        let at = place(n);
+        if at.is_finite() && (self.min..=self.max).contains(&at) { at } else { v }
+    }
+
+    /// Where a value is on the way from `min` to `max` (0 to 1).
+    pub fn place(&self, v: f64) -> f64 {
+        // (Halves: the difference of two huge numbers may be none.)
+        let whole = self.max / 2.0 - self.min / 2.0;
+        if whole > 0.0 { ((v / 2.0 - self.min / 2.0) / whole).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    pub fn write(&self, v: f64) -> String {
+        if self.step.is_none() {
+            return format!("{v}");
+        }
+        let text = format!("{v:.*}", self.digits);
+        let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+        if text == "-0" { "0".into() } else { text.to_string() }
+    }
+}
+
+/// The range of an `<input type=range>`.
+pub fn slider(doc: &Document, n: NodeId) -> Option<Slider> {
+    let e = doc.element(n)?;
+    (input_type(doc, n)? == "range").then(|| Slider::of(&|name| e.attr(name).map(str::to_string)))
+}
+
+/// What a control can have of the text it was given (HTML, "value sanitization").
+pub fn sanitize(doc: &Document, n: NodeId, text: String) -> String {
+    match input_type(doc, n).as_deref() {
+        Some("range") => {
+            let Some(s) = slider(doc, n) else { return text };
+            let middle = s.min + (s.max / 2.0 - s.min / 2.0);
+            s.write(s.fit(number(text.trim()).unwrap_or(middle)))
+        }
+        Some("color") => match text.trim().strip_prefix('#') {
+            Some(h) if h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()) => format!("#{}", h.to_ascii_lowercase()),
+            _ => "#000000".into(),
+        },
+        _ => text,
+    }
+}
+
+/// Whether a `<select>` is a list that stays open, and how many lines of it show.
+pub fn list_rows(doc: &Document, n: NodeId) -> Option<u32> {
+    let e = doc.element(n).filter(|e| &*e.name == "select")?;
+    let size = e.attr("size").and_then(|s| s.trim().parse::<u32>().ok()).filter(|s| *s > 0);
+    let multiple = e.attr("multiple").is_some();
+    (multiple || size.is_some_and(|s| s > 1)).then(|| size.unwrap_or(4).min(1000))
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::*;
+
+    fn value(input: &str) -> String {
+        let d = crate::parse(input);
+        let n = d.find_element("input").unwrap();
+        FormState::default().value(&d, n)
+    }
+
+    #[test]
+    fn sliders_and_colours_only_have_values_they_can() {
+        let range = |attrs: &str| value(&format!("<input type=range {attrs}>"));
+        for (attrs, want) in [
+            ("", "50"),
+            ("value=7", "7"),
+            ("value=x", "50"),
+            ("value=1000", "100"),
+            ("value=-4 min=-10", "-4"),
+            ("min=10 max=5", "10"),
+            ("min=0 max=5 value=3.4", "3"),
+            ("min=0 max=5 value=3.5", "4"),
+            // Without a `min`, steps count from the value it starts with.
+            ("max=5 value=3.4", "3.4"),
+            ("min=0 max=1 step=0.1 value=0.3", "0.3"),
+            ("min=0 max=1 step=0.1 value=0.72", "0.7"),
+            ("min=1 max=10 step=4 value=10", "9"),
+            ("step=any value=1.234", "1.234"),
+            ("min=0 step=0 value=2.2", "2"),
+            ("min=0 step=-1 value=2.2", "2"),
+            ("min=nan max=inf step=nan value=20", "20"),
+            // Nothing a page writes takes long, or isn't a number.
+            ("min=0 step=1e-300 value=3", "3"),
+            ("min=0 step=1e300 value=3", "0"),
+            ("min=-1e308 max=1e308 step=any", "0"),
+        ] {
+            assert_eq!(range(attrs), want, "{attrs}");
+        }
+        for (min, max, step) in [("-1e308", "1e308", "1e-308"), ("1e308", "1.1e308", "1"), ("0", "1e-320", "1e-323"), ("-0", "0", "1")] {
+            let d = crate::parse(&format!("<input type=range min={min} max={max} step={step}>"));
+            let s = slider(&d, d.find_element("input").unwrap()).unwrap();
+            for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, 1e308, -1e308, 1e-320] {
+                let at = s.fit(v);
+                assert!(at.is_finite() && (s.min..=s.max).contains(&at) && (0.0..=1.0).contains(&s.place(at)), "{min} {max} {step} {v}");
+                assert!(s.write(at).len() < 400);
+            }
+        }
+        assert_eq!(value("<input type=color value='#AABBCC'>"), "#aabbcc");
+        for bad in ["", "red", "#abc", "#12345g", "#1234567"] {
+            assert_eq!(value(&format!("<input type=color value='{bad}'>")), "#000000");
+        }
+    }
+
+    #[test]
+    fn numbers_are_written_as_html_has_them() {
+        for (t, v) in [("1", 1.0), ("-1.5", -1.5), (".5", 0.5), ("1e2", 100.0), ("1E-2", 0.01)] {
+            assert_eq!(number(t), Some(v), "{t}");
+        }
+        for t in ["", "+1", "1.", "nan", "inf", "0x1", "1e999", "--1", "1.e2", " 1", "e5"] {
+            assert_eq!(number(t), None, "{t}");
         }
     }
 }

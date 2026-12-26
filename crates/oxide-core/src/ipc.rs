@@ -18,11 +18,10 @@ use std::sync::Arc;
 use oxide_css::ElementState;
 use oxide_css::animate::{Effect, MAX_EFFECTS, MAX_SCRIPT_SIZE, MAX_SEEN, MAX_SEEN_SIZE, Part, ScriptEffect, Seen, Target, Val};
 use oxide_html::{Document, FormState, NodeId};
-use oxide_js::{FetchResponse, KeyInput, LogLevel};
+use oxide_js::{BodyPart, ChosenFile, FetchResponse, FileId, KeyInput, LogLevel};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::PostBody;
 use crate::page::PageScript;
 
 /// Input and replies for a page (browser → renderer).
@@ -72,6 +71,24 @@ pub enum HostMsg {
         node: NodeId,
         index: usize,
     },
+    /// What the user chose for an `<input type=file>` (`None`: nothing, they closed the window).
+    Files {
+        node: NodeId,
+        files: Option<Vec<ChosenFile>>,
+    },
+    /// Files dropped on the page at a viewport position (CSS px), over an element.
+    DropFiles {
+        node: Option<NodeId>,
+        at: (f32, f32),
+        files: Vec<ChosenFile>,
+    },
+    /// The picker of a control: the value it has now (`None`: as before), and whether it is
+    /// closed.
+    Picked {
+        node: NodeId,
+        value: Option<String>,
+        done: bool,
+    },
     /// A click (or drag, with `extend`) in the focused text field put the caret here.
     Caret {
         node: NodeId,
@@ -120,13 +137,16 @@ pub enum HostMsg {
         id: Option<u32>,
     },
     /// A `postMessage` from another window. `origin` is the sender's, as the browser
-    /// knows it; `source` is `None` for the parent (or an ancestor) and the `<iframe>`
-    /// element for a child frame.
+    /// knows it.
     Message {
         data: String,
         origin: String,
-        source: Option<NodeId>,
+        source: oxide_js::MessageSource,
     },
+    /// The lines around the caret of a text field, as it shows them, for the key that follows.
+    Rows(NodeId, Vec<oxide_js::FieldRow>),
+    /// A tab the page has opened is gone; 0: the page that opened this one is.
+    WindowClosed(u32),
     /// The frame an `<iframe>` element shows has its document. `remote`: another origin's,
     /// which runs elsewhere (the renderer knows about its own), or none that could be had.
     FrameLoaded {
@@ -183,6 +203,8 @@ pub struct PageInit {
     pub no_scripts: bool,
     /// The page is shown in an `<iframe>` (`window.parent` is another window).
     pub framed: bool,
+    /// Another page opened the tab, and calls it this.
+    pub opened: Option<String>,
     /// The origin's `localStorage` items (`None`: an opaque origin, which gets none).
     pub local_storage: Option<Vec<(String, String)>>,
     pub document: Arc<Document>,
@@ -211,8 +233,17 @@ pub enum ToPage {
     Module(Url, Result<String, String>),
     /// The answer to [`FromPage::LoadScriptSync`] with the same id.
     Script(u64, Result<String, String>),
+    /// The answer to [`FromPage::ReadFileSync`] with the same id.
+    FileRead(u64, Option<Vec<u8>>),
     /// The answer to [`FromPage::GetSheetSync`]: the sheet's files, if it has loaded.
     Sheet(String, Option<Arc<Vec<oxide_css::sheets::SheetPart>>>),
+}
+
+/// The body of a form a page submits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormPost {
+    pub content_type: String,
+    pub body: Vec<BodyPart>,
 }
 
 /// A script's `fetch()`, as the browser's network side needs it.
@@ -220,7 +251,7 @@ pub enum ToPage {
 pub struct FetchRequest {
     pub url: String,
     pub method: String,
-    pub body: Option<Vec<u8>>,
+    pub body: Option<Vec<BodyPart>>,
     pub headers: Vec<(String, String)>,
     pub mode: String,
     pub credentials: String,
@@ -330,7 +361,7 @@ pub enum FromPage {
     },
     Navigate {
         url: String,
-        post: Option<PostBody>,
+        post: Option<FormPost>,
         /// In place of the current history entry.
         replace: bool,
         /// The `sandbox` attribute of the frame's element, when the renderer has that too:
@@ -338,8 +369,13 @@ pub enum FromPage {
         sandbox: Option<String>,
     },
     History(oxide_js::HistoryChange),
-    /// `window.open()`, a `target=_blank` link.
-    OpenTab(String),
+    /// `window.open()`, a link or form with a `target`.
+    OpenTab(oxide_js::OpenTab),
+    /// Something else for another window.
+    TellWindow {
+        target: oxide_js::MessageTarget,
+        ask: oxide_js::WindowAsk,
+    },
     /// A link with `download`: save what it leads to. `name`: what the page calls it.
     Download {
         url: String,
@@ -409,8 +445,17 @@ pub enum FromPage {
     EvalResult(Result<String, String>),
     /// The user copied or cut text in the page: put it on the clipboard.
     Copy(String),
-    /// Show the option popup of this `<select>` (opened from the keyboard).
-    OpenSelect(NodeId),
+    /// Show the picker of this control: a `<select>`'s options, a colour, a date, or the
+    /// file window.
+    OpenPicker(NodeId),
+    /// A piece of a file the user gave to one of the renderer's documents: the asking
+    /// thread blocks until [`ToPage::FileRead`] with the same id.
+    ReadFileSync {
+        id: u64,
+        file: FileId,
+        start: u64,
+        len: u64,
+    },
     /// A `localStorage` write (`None` key: `clear()`; `None` value: removal).
     Storage {
         key: Option<String>,
@@ -595,7 +640,7 @@ mod tests {
                 request: FetchRequest {
                     url: "https://api.example.test/".into(),
                     method: "POST".into(),
-                    body: Some(vec![1, 2, 3]),
+                    body: Some(vec![BodyPart::Bytes(vec![1, 2, 3]), BodyPart::File { id: FileId(9), start: 1, len: 2 }]),
                     headers: vec![("x-a".into(), "b".into())],
                     mode: "cors".into(),
                     credentials: "include".into(),

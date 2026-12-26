@@ -4,6 +4,29 @@
 
 use crate::{Document, NodeId};
 
+/// What else a control or element can be, besides what its attributes say. The page's process
+/// works these out; styles and layout go by them.
+pub mod flag {
+    /// Its value doesn't do (`:invalid`); also of a form or group with such a control.
+    pub const INVALID: u16 = 1;
+    /// `:indeterminate`.
+    pub const INDETERMINATE: u16 = 1 << 1;
+    /// A `<select>` a script took every choice from.
+    pub const UNCHOSEN: u16 = 1 << 2;
+    /// What the address's `#fragment` names (`:target`).
+    pub const TARGET: u16 = 1 << 3;
+    /// A popover that shows (`:popover-open`).
+    pub const POPOVER: u16 = 1 << 4;
+    /// Outside what `min` and `max` allow (`:out-of-range`).
+    pub const OUT_OF_RANGE: u16 = 1 << 5;
+    /// The user has changed it, or tried to send it (`:user-invalid`).
+    pub const TRIED: u16 = 1 << 6;
+    /// A script found its value wanting (`setCustomValidity`).
+    pub const CUSTOM: u16 = 1 << 7;
+    /// The entry of a list box the keyboard is at.
+    pub const CURRENT: u16 = 1 << 8;
+}
+
 impl Document {
     /// Whether an `<input>` is checked, or an `<option>` was chosen.
     pub fn is_checked(&self, n: NodeId) -> bool {
@@ -16,6 +39,27 @@ impl Document {
             "option" => e.attr("selected").is_some(),
             _ => false,
         })
+    }
+
+    pub fn has_flag(&self, n: NodeId, flag: u16) -> bool {
+        self.flags.get(&n).is_some_and(|f| f & flag != 0)
+    }
+
+    /// Returns whether that is new.
+    pub fn set_flag(&mut self, n: NodeId, flag: u16, on: bool) -> bool {
+        let was = self.flags.get(&n).copied().unwrap_or(0);
+        let now = if on { was | flag } else { was & !flag };
+        if now == 0 {
+            self.flags.remove(&n)
+        } else {
+            self.flags.insert(n, now)
+        };
+        was != now
+    }
+
+    /// The nodes that have any of these.
+    pub fn flagged(&self, flags: u16) -> impl Iterator<Item = NodeId> + '_ {
+        self.flags.iter().filter(move |(_, f)| **f & flags != 0).map(|(n, _)| *n)
     }
 
     /// Whether a text field has nothing in it.
@@ -40,6 +84,9 @@ impl Document {
 
     /// The option a drop-down shows: the last one chosen, else the first enabled one.
     pub fn shown_option(&self, select: NodeId) -> Option<NodeId> {
+        if self.has_flag(select, flag::UNCHOSEN) {
+            return None;
+        }
         let is_option = |n: &NodeId| self.element(*n).is_some_and(|e| &*e.name == "option");
         let mut first = None;
         let mut chosen = None;
@@ -75,13 +122,18 @@ impl Document {
     /// Gives the copy of a subtree (as [`Document::clone_node`] made it) the state of the
     /// original.
     pub fn copy_checked(&mut self, from: NodeId, to: NodeId) {
-        if self.checked.is_empty() {
+        if self.checked.is_empty() && self.flags.is_empty() {
             return;
         }
         let with_self = |d: &Self, n: NodeId| std::iter::once(n).chain(d.descendants(n)).collect::<Vec<_>>();
         for (a, b) in with_self(self, from).into_iter().zip(with_self(self, to)) {
             if let Some(on) = self.checked.get(&a).copied() {
                 self.checked.insert(b, on);
+            }
+            for f in [flag::INDETERMINATE, flag::UNCHOSEN] {
+                if self.has_flag(a, f) {
+                    self.set_flag(b, f, true);
+                }
             }
         }
     }

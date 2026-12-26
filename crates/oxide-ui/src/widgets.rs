@@ -170,3 +170,17 @@ pub fn slider(ui: &mut Ui, id: Id, r: Rect, value: f32, step: f32, track: Option
     }
     to
 }
+
+/// A [`slider`] over colours: `of` says which one is where. `round`: they go through all hues.
+pub fn color_slider(ui: &mut Ui, id: Id, r: Rect, value: f32, round: bool, of: &dyn Fn(f32) -> oxide_gfx::Color) -> Option<f32> {
+    let paint = |ui: &mut Ui, line: Rect| {
+        // Between a few colours the way is straight.
+        let n = if round { 6 } else { 2 };
+        for k in 0..n {
+            let (a, b) = (k as f32 / n as f32, (k + 1) as f32 / n as f32);
+            let part = Rect::new(line.x + line.w * a, line.y, line.w / n as f32, line.h);
+            ui.quad(oxide_gfx::Quad::rect(part, of(a)).gradient_h(of(b)));
+        }
+    };
+    slider(ui, id, r, value, if round { 1.0 / 72.0 } else { 0.01 }, Some(&paint))
+}

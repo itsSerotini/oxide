@@ -38,6 +38,8 @@ enum Key {
     /// `:hover`, `:focus`…
     State,
     Checked,
+    /// `:target`, `:invalid`… (`oxide_html::checked::flag`).
+    Flags,
     Defined,
     /// Any change to the tree (for `:has()`).
     Tree,
@@ -204,8 +206,12 @@ impl Features {
                 | Pseudo::NthOfType(..)
                 | Pseudo::NthLastOfType(..) => self.note(Key::Place, reach, subject, has),
                 Pseudo::Empty => self.note(Key::Empty, reach, subject, has),
-                Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusWithin | Pseudo::Fullscreen | Pseudo::Modal => {
+                Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusWithin | Pseudo::Fullscreen => {
                     self.note(Key::State, reach, subject, has)
+                }
+                Pseudo::Modal => {
+                    self.note(Key::Flags, reach, subject, has);
+                    self.note(Key::State, reach, subject, has);
                 }
                 // Text fields always show their focus.
                 Pseudo::FocusVisible => {
@@ -223,6 +229,16 @@ impl Features {
                 Pseudo::PlaceholderShown => attrs(&["placeholder", "value", "type"], reach),
                 // Which option a drop-down shows depends on all of them.
                 Pseudo::Checked => self.note(Key::Checked, reach, subject, has),
+                Pseudo::Flagged(_) => {
+                    attrs(&["value"], reach);
+                    self.note(Key::Flags, reach, subject, has);
+                }
+                Pseudo::Valid(_) | Pseudo::UserValid(_) | Pseudo::InRange(_) => {
+                    attrs(&["type", "readonly", "min", "max"], reach);
+                    attrs(&["disabled"], inside);
+                    self.note(Key::Flags, reach, subject, has);
+                }
+                Pseudo::List => attrs(&["multiple", "size"], reach),
                 Pseudo::Defined => self.note(Key::Defined, reach, subject, has),
                 Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(Some(l)) => {
                     for s in l {
@@ -750,6 +766,14 @@ fn mark_document_changes(m: &mut Marker<'_>, changes: &Changes, old_doc: &Docume
         m.affected(&blank, &[Key::Attr("value".into())]);
         blank.iter().for_each(|&n| m.mark(n, SELF));
     }
+    if !changes.flags.is_empty() {
+        let flagged: Vec<NodeId> = changes.flags.iter().copied().filter(|n| doc.get_element(*n).is_some()).collect();
+        // Whether a drop-down shows an option.
+        if flagged.iter().any(|n| doc.element(*n).is_some_and(|e| &*e.name == "select")) {
+            m.affected(&[], &[Key::Checked]);
+        }
+        m.affected(&flagged, &[Key::Flags]);
+    }
     if changes.defined {
         m.affected(&[], &[Key::Defined]);
     }
@@ -1095,7 +1119,12 @@ mod tests {
                 0..8 => ("class", format!("{} {}", r.pick(CLASSES), r.pick(CLASSES))),
                 8 => ("id", r.pick(&["i", "j"]).to_string()),
                 9 => ("style", r.pick(&["color: red", "--v: 9px", "display: flex", "font-size: 30px", "display: inherit", ""]).to_string()),
-                10 => (r.pick(&["disabled", "checked", "selected", "required", "readonly", "open", "href"]), String::new()),
+                10 => (
+                    r.pick(&[
+                        "disabled", "checked", "selected", "required", "readonly", "open", "href", "popover", "inert", "multiple", "min",
+                    ]),
+                    String::new(),
+                ),
                 11 => ("lang", r.pick(&["en", "pt-BR"]).to_string()),
                 12 => ("data-x", r.pick(&["1", "2"]).to_string()),
                 13 => ("dir", r.pick(&["rtl", "ltr"]).to_string()),
@@ -1136,6 +1165,15 @@ mod tests {
                         ":{}",
                         r.pick(&[
                             "checked",
+                            "valid",
+                            "invalid",
+                            "user-invalid",
+                            "target",
+                            "indeterminate",
+                            "out-of-range",
+                            "popover-open",
+                            "modal",
+                            "-oxide-list",
                             "disabled",
                             "enabled",
                             "required",
@@ -1200,7 +1238,7 @@ mod tests {
             (1..doc.len() as u32).map(NodeId).filter(|&n| doc.element(n).is_some() && &*doc.element(n).unwrap().name != "html").collect();
         let any = |r: &mut Rng| elements[r.below(elements.len())];
         let n = any(r);
-        match r.below(24) {
+        match r.below(26) {
             0..6 => {
                 for (name, value) in attributes(r) {
                     doc.set_attr(n, name, &value);
@@ -1223,6 +1261,7 @@ mod tests {
             14 => doc.set_text_content(n, r.pick(&["", "x"])),
             15 => doc.set_checked(n, Some(r.below(2) == 0)),
             16 => drop(doc.set_blank(n, r.below(2) == 0)),
+            22 | 23 => drop(doc.set_flag(n, 1 << r.below(9), r.below(3) > 0)),
             17 if r.below(4) == 0 => doc.define("x-y"),
             18 if r.below(2) == 0 => {
                 let name = &doc.element(n).unwrap().name;

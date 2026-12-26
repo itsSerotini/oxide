@@ -23,6 +23,7 @@ pub mod motion;
 pub mod page_menu;
 pub mod pages;
 pub mod palette;
+pub mod pickers;
 pub mod popups;
 pub mod scrolling;
 pub mod select_popup;

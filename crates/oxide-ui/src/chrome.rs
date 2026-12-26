@@ -91,6 +91,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     crate::shield::draw(ui, shell, w, h, actions);
     crate::updates::draw(ui, shell, w, h, actions);
     crate::select_popup::draw(ui, shell, w, h, actions);
+    crate::pickers::draw(ui, shell, w, h, actions);
     crate::page_menu::draw(ui, shell, w, h, actions);
     ui.set_layer(LAYER_OVERLAY + 2);
     palette(ui, shell, w, h, actions);

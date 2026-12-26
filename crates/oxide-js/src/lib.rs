@@ -14,6 +14,7 @@
 mod canvas;
 mod css;
 mod engine;
+mod forms;
 mod geometry;
 mod input;
 mod measure;
@@ -37,9 +38,13 @@ use url::Url;
 use engine::{Engine, Options, Setup, Value};
 
 pub use css::SheetSource;
+pub use forms::{BodyPart, ChosenFile, FileId, MAX_READ};
+pub use input::FieldRow;
 pub use input::{KeyInput, Modifiers};
 pub use modules::ModuleFetcher;
-pub use natives::{CookieStore, HistoryChange, HostRequest, LogLevel, MessageTarget, WsData, may_become};
+pub use natives::{
+    CookieStore, HistoryChange, HostRequest, LogLevel, MessageSource, MessageTarget, OpenTab, WindowAsk, WsData, may_become,
+};
 pub use worker::{WorkerEvent, WorkerHost};
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -147,6 +152,7 @@ impl Runtime {
             (worker::MESSAGING, "messaging.js"),
             (CSSOM, "cssom.js"),
             (ANIMATIONS, "animations.js"),
+            (forms::FORMS, "forms.js"),
             (PRELUDE, "prelude.js"),
         ];
         if let Err(e) = engine.set_up(Setup { object: "__oxide", natives: natives::natives(), scripts }) {
@@ -536,11 +542,25 @@ impl Runtime {
     }
 
     /// A `postMessage` from another window (see [`MessageTarget`]): `data` is JSON,
-    /// `origin` the sender's (as the browser knows it), `source` the `<iframe>` element
-    /// it came through (`None`: from the parent or an ancestor).
-    pub fn deliver_message(&mut self, data: &str, origin: &str, source: Option<NodeId>) {
-        let src = Value::from(source.map(|n| n.0));
-        self.call_global("__oxide_message", &[Value::from(data), Value::from(origin), src]);
+    /// `origin` the sender's (as the browser knows it).
+    pub fn deliver_message(&mut self, data: &str, origin: &str, source: MessageSource) {
+        let (kind, which) = match source {
+            MessageSource::Above => ("above", 0),
+            MessageSource::Child(n) => ("child", n.0),
+            MessageSource::Window(w) => ("window", w),
+            MessageSource::Opener => ("opener", 0),
+        };
+        self.call_global("__oxide_message", &[Value::from(data), Value::from(origin), Value::from(kind), Value::from(which)]);
+    }
+
+    /// The page is in a tab that another page opened, which called it `name`.
+    pub fn set_opened(&mut self, name: &str) {
+        self.call_global("__oxide_setOpened", &[Value::from(name)]);
+    }
+
+    /// A tab the page has opened is gone; 0: the page that opened this one is.
+    pub fn window_closed(&mut self, window: u32) {
+        self.call_global("__oxide_windowClosed", &[Value::from(window)]);
     }
 
     /// The origin's `localStorage` items at startup; with `persists`, writes become
@@ -698,6 +718,7 @@ impl Runtime {
 
     /// Whether the DOM changed since the last call.
     pub fn take_dirty(&mut self) -> bool {
+        self.judge_forms();
         natives::with(|st| {
             let dirty = std::mem::take(&mut st.dirty);
             if dirty {
@@ -943,6 +964,8 @@ impl Drop for Runtime {
 
 #[cfg(test)]
 mod compat_tests;
+#[cfg(test)]
+mod form_tests;
 #[cfg(test)]
 mod frame_tests;
 #[cfg(test)]

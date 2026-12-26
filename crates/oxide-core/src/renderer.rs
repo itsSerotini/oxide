@@ -20,7 +20,7 @@ use oxide_js::{HostRequest, Runtime};
 use oxide_media::engine::{Engine, Event as MediaEvent};
 use url::Url;
 
-use crate::ipc::{FetchRequest, FromPage, HostMsg, MotionUpdate, PageInit, PointerAsk, ToPage, read_frame, write_frame};
+use crate::ipc::{FetchRequest, FormPost, FromPage, HostMsg, MotionUpdate, PageInit, PointerAsk, ToPage, read_frame, write_frame};
 
 /// The renderer's connection to the browser.
 pub trait Link: Send + Sync {
@@ -32,6 +32,8 @@ pub trait Link: Send + Sync {
     /// A classic script for a worker (blocks the calling thread until the browser answers;
     /// page and worker threads may call it at the same time).
     fn load_script(&self, url: &Url) -> Result<String, String>;
+    /// A piece of a file the user gave to a document here (blocks likewise).
+    fn read_file(&self, file: oxide_js::FileId, start: u64, len: u64) -> Option<Vec<u8>>;
     /// The files of a stylesheet the browser has loaded for the page (blocks until the
     /// browser answers).
     fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<oxide_css::sheets::SheetPart>>>;
@@ -76,6 +78,10 @@ struct WorkerBridge {
 impl oxide_js::WorkerHost for WorkerBridge {
     fn load_script(&self, url: &Url) -> Result<String, String> {
         self.link.load_script(url)
+    }
+
+    fn read_file(&self, id: oxide_js::FileId, start: u64, len: u64) -> Option<Vec<u8>> {
+        self.link.read_file(id, start, len)
     }
 
     fn to_page(&self, event: oxide_js::WorkerEvent) {
@@ -164,7 +170,12 @@ fn answer_and_forward(rx: Receiver<(u64, ToPage)>, tx: Sender<(u64, Inbox)>, pro
                     ToPage::Open { parent, node, init } => Inbox::Open { parent, node, init: Box::new(init) },
                     ToPage::Close => Inbox::Close,
                     // Answers to blocking requests go to who asked (`pump_stdin`).
-                    ToPage::Init(_) | ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::Sheet(..) => continue,
+                    ToPage::Init(_)
+                    | ToPage::Cookie(_)
+                    | ToPage::Module(..)
+                    | ToPage::Script(..)
+                    | ToPage::FileRead(..)
+                    | ToPage::Sheet(..) => continue,
                 };
                 if tx.send((doc, m)).is_err() {
                     return;
@@ -324,6 +335,9 @@ impl Renderer {
         rt.set_sheet_source(Arc::new(SheetBridge(link.clone())));
         if init.framed {
             rt.set_framed(true);
+        }
+        if let Some(name) = &init.opened {
+            rt.set_opened(name);
         }
         rt.set_local_storage(init.local_storage.clone().unwrap_or_default(), init.local_storage.is_some());
         rt.set_worker_host(Arc::new(WorkerBridge { link: link.clone(), inbox: Mailbox::new(doc.no, &self.inbox) }));
@@ -546,6 +560,16 @@ impl Renderer {
                     let sandbox = self.sandbox_around(i);
                     request(&*link, req, sandbox);
                 }
+                // The browser looks at its own copy for what to show, and where.
+                HostRequest::OpenPicker(node) => {
+                    self.publish(no);
+                    link.send(FromPage::OpenPicker(node));
+                }
+                // A frame that was put in just now can be the one.
+                HostRequest::OpenTab(ref open) if !open.target.is_empty() => {
+                    self.publish(no);
+                    request(&*link, req, None);
+                }
                 req => request(&*link, req, None),
             }
         }
@@ -626,6 +650,17 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
                 rt.select_option(node, index);
             }
         }
+        HostMsg::Files { node, files } => {
+            if known(&node) {
+                rt.files_chosen(node, files);
+            }
+        }
+        HostMsg::DropFiles { node, at, files } => rt.files_dropped(node.filter(known), at, files),
+        HostMsg::Picked { node, value, done } => {
+            if known(&node) {
+                rt.value_picked(node, value, done);
+            }
+        }
         HostMsg::Caret { node, caret, extend } => {
             if known(&node) {
                 rt.set_caret(node, caret, extend);
@@ -642,7 +677,13 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
         HostMsg::ModuleLoaded(url, r) => rt.module_loaded(&url, r),
         HostMsg::SheetLoaded { url, ok } => rt.sheet_loaded(&url, ok),
         HostMsg::ImageLoaded { url, size } => rt.image_loaded(&url, size),
-        HostMsg::Message { data, origin, source } => rt.deliver_message(&data, &origin, source.filter(known)),
+        HostMsg::Message { data, origin, source } => {
+            if !matches!(&source, oxide_js::MessageSource::Child(n) if !known(n)) {
+                rt.deliver_message(&data, &origin, source);
+            }
+        }
+        HostMsg::WindowClosed(w) => rt.window_closed(w),
+        HostMsg::Rows(node, rows) => rt.set_rows(node, rows),
         HostMsg::Layout { revision, geometry, width, height } => rt.set_geometry(revision, geometry, (width, height)),
         HostMsg::Scroll(x, y) => rt.set_scroll(x, y),
         HostMsg::ElementScroll(node, x, y) => {
@@ -670,10 +711,11 @@ fn request(link: &dyn Link, req: HostRequest, sandbox: Option<String>) {
         HostRequest::Navigate(url) => FromPage::Navigate { url, post: None, replace: false, sandbox },
         HostRequest::Replace(url) => FromPage::Navigate { url, post: None, replace: true, sandbox },
         HostRequest::Submit { url, content_type, body } => {
-            FromPage::Navigate { url, post: Some(crate::PostBody { content_type, body }), replace: false, sandbox }
+            FromPage::Navigate { url, post: Some(FormPost { content_type, body }), replace: false, sandbox }
         }
         HostRequest::History(change) => FromPage::History(change),
-        HostRequest::OpenTab(url) => FromPage::OpenTab(url),
+        HostRequest::OpenTab(open) => FromPage::OpenTab(open),
+        HostRequest::TellWindow { target, ask } => FromPage::TellWindow { target, ask },
         HostRequest::Download { url, name } => FromPage::Download { url, name },
         HostRequest::SaveData { name, mime, data } => FromPage::SaveData { name, mime, data },
         HostRequest::Menu { link, image } => FromPage::Menu { link, image },
@@ -685,7 +727,6 @@ fn request(link: &dyn Link, req: HostRequest, sandbox: Option<String>) {
         HostRequest::LoadSheet { url } => FromPage::LoadSheet(url),
         HostRequest::LoadImage { url } => FromPage::LoadImage(url),
         HostRequest::Copy(text) => FromPage::Copy(text),
-        HostRequest::OpenSelect(node) => FromPage::OpenSelect(node),
         HostRequest::Storage { key, value } => FromPage::Storage { key, value },
         HostRequest::WsOpen { id, url, protocols } => FromPage::WsOpen { id, url, protocols },
         HostRequest::WsSend { id, data } => FromPage::WsSend { id, data },
@@ -696,7 +737,7 @@ fn request(link: &dyn Link, req: HostRequest, sandbox: Option<String>) {
         HostRequest::WheelListeners(nodes) => FromPage::Pointer(PointerAsk::WheelListeners(nodes)),
         HostRequest::PressTaken => FromPage::Pointer(PointerAsk::PressTaken),
         // `Renderer::service` has these.
-        HostRequest::Media(_) => return,
+        HostRequest::Media(_) | HostRequest::OpenPicker(_) => return,
         HostRequest::Fullscreen(node) => FromPage::Fullscreen(node),
     });
 }
@@ -718,14 +759,51 @@ struct Stdio {
     modules: std::sync::Mutex<Receiver<(Url, Result<String, String>)>>,
     sheets: std::sync::Mutex<Receiver<SheetAnswer>>,
     /// Threads waiting for a [`FromPage::LoadScriptSync`] answer, by request id.
-    scripts: Arc<ScriptWaiters>,
-    next_script: std::sync::atomic::AtomicU64,
+    scripts: Arc<Waiters<Result<String, String>>>,
+    /// And for a [`FromPage::ReadFileSync`] answer.
+    files: Arc<Waiters<Option<Vec<u8>>>>,
+    next_id: std::sync::atomic::AtomicU64,
 }
 
 /// A stylesheet URL and its files.
 type SheetAnswer = (String, Option<Arc<Vec<oxide_css::sheets::SheetPart>>>);
 
-type ScriptWaiters = std::sync::Mutex<std::collections::HashMap<u64, Sender<Result<String, String>>>>;
+/// Threads that wait for an answer, by the number they asked with.
+struct Waiters<T>(std::sync::Mutex<std::collections::HashMap<u64, Sender<T>>>);
+
+impl<T> Default for Waiters<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<T> Waiters<T> {
+    fn all(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, Sender<T>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ask(&self, id: u64, most: Duration, ask: impl FnOnce()) -> Option<T> {
+        let (tx, rx) = channel();
+        self.all().insert(id, tx);
+        ask();
+        let r = rx.recv_timeout(most).ok();
+        self.all().remove(&id);
+        r
+    }
+
+    /// A late answer (its thread timed out) has nobody waiting: it is dropped.
+    fn answer(&self, id: u64, r: T) {
+        if let Some(tx) = self.all().remove(&id) {
+            let _ = tx.send(r);
+        }
+    }
+}
+
+impl StdioLink {
+    fn next_id(&self) -> u64 {
+        self.io.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
 
 impl Link for StdioLink {
     fn send(&self, msg: FromPage) {
@@ -757,13 +835,14 @@ impl Link for StdioLink {
     }
 
     fn load_script(&self, url: &Url) -> Result<String, String> {
-        let id = self.io.next_script.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, rx) = channel();
-        self.io.scripts.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        self.send(FromPage::LoadScriptSync { id, url: url.clone() });
-        let r = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| Err("timed out".into()));
-        self.io.scripts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-        r
+        let id = self.next_id();
+        let ask = || self.send(FromPage::LoadScriptSync { id, url: url.clone() });
+        self.io.scripts.ask(id, Duration::from_secs(30), ask).unwrap_or_else(|| Err("timed out".into()))
+    }
+
+    fn read_file(&self, file: oxide_js::FileId, start: u64, len: u64) -> Option<Vec<u8>> {
+        let id = self.next_id();
+        self.io.files.ask(id, Duration::from_secs(30), || self.send(FromPage::ReadFileSync { id, file, start, len }))?
     }
 
     fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<oxide_css::sheets::SheetPart>>> {
@@ -815,7 +894,8 @@ pub fn main() -> i32 {
         modules: std::sync::Mutex::new(module_rx),
         sheets: std::sync::Mutex::new(sheet_rx),
         scripts: Arc::default(),
-        next_script: std::sync::atomic::AtomicU64::new(1),
+        files: Arc::default(),
+        next_id: std::sync::atomic::AtomicU64::new(1),
     });
     let link = Arc::new(StdioLink { doc: 0, io: io.clone() });
     link.send(FromPage::Ready(report));
@@ -824,8 +904,8 @@ pub fn main() -> i32 {
     std::thread::Builder::new()
         .name("oxide-renderer-in".into())
         .spawn({
-            let scripts = io.scripts.clone();
-            move || pump_stdin(host_tx, cookie_tx, module_tx, sheet_tx, &scripts)
+            let (scripts, files) = (io.scripts.clone(), io.files.clone());
+            move || pump_stdin(host_tx, cookie_tx, module_tx, sheet_tx, &scripts, &files)
         })
         .expect("spawning the input thread");
     // Run the page on a thread with a large stack (deeply recursive scripts).
@@ -843,7 +923,8 @@ fn pump_stdin(
     cookies: Sender<String>,
     modules: Sender<(Url, Result<String, String>)>,
     sheets: Sender<SheetAnswer>,
-    scripts: &ScriptWaiters,
+    scripts: &Waiters<Result<String, String>>,
+    files: &Waiters<Option<Vec<u8>>>,
 ) {
     let mut stdin = std::io::stdin().lock();
     while let Ok(Some((doc, msg))) = read_frame::<(u64, ToPage)>(&mut stdin) {
@@ -852,10 +933,11 @@ fn pump_stdin(
             ToPage::Module(u, m) => modules.send((u, m)).is_ok(),
             ToPage::Sheet(u, parts) => sheets.send((u, parts)).is_ok(),
             ToPage::Script(id, r) => {
-                // A late answer (its thread timed out) has nobody waiting: drop it.
-                if let Some(tx) = scripts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
-                    let _ = tx.send(r);
-                }
+                scripts.answer(id, r);
+                true
+            }
+            ToPage::FileRead(id, r) => {
+                files.answer(id, r);
                 true
             }
             msg => page.send((doc, msg)).is_ok(),

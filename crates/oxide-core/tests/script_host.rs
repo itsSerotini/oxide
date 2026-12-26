@@ -579,7 +579,7 @@ fn only_a_site_itself_sends_its_same_site_cookies() {
     }
 
     // The same for whole pages.
-    let form = || Some(oxide_core::PostBody { content_type: "text/plain".into(), body: b"to=me".to_vec() });
+    let form = || Some(oxide_core::PostBody { content_type: "text/plain".into(), body: b"to=me".to_vec().into() });
     let ads = || Some("localhost".to_string());
     for (path, post, by, cookies) in [
         ("/typed", None, None, "strict=1; lax=1"),
@@ -865,6 +865,7 @@ fn local_storage_is_shared_by_an_origins_pages_and_announced() {
             None,
             storage.clone(),
             None,
+            None,
         )
         .unwrap()
     };
@@ -942,6 +943,7 @@ fn websockets_run_through_the_broker() {
         Default::default(),
         None,
         storage,
+        None,
         None,
     )
     .unwrap();

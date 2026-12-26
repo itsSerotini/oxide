@@ -72,8 +72,8 @@ fn word_end(chars: &[char], mut i: usize) -> usize {
 }
 
 /// Caret movement in a multi-line value: `Home`/`End` go to the ends of the caret's
-/// line, `ArrowUp`/`ArrowDown` to the same column of the line above or below (the text's
-/// own lines; the renderer doesn't know where the field wraps them).
+/// line, `ArrowUp`/`ArrowDown` to the same column of the line above or below. These are the
+/// text's own lines, for when the browser hasn't said where the field wraps them.
 fn line_move(chars: &[char], c: usize, key: &str) -> usize {
     let line_start = |i: usize| chars[..i].iter().rposition(|&ch| ch == '\n').map_or(0, |p| p + 1);
     let line_end = |i: usize| chars[i..].iter().position(|&ch| ch == '\n').map_or(chars.len(), |p| i + p);
@@ -98,9 +98,54 @@ fn line_move(chars: &[char], c: usize, key: &str) -> usize {
     }
 }
 
+/// A line of a text field as it is shown: the character it begins with, and where the
+/// boundaries between its characters are (px).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FieldRow {
+    pub start: usize,
+    pub xs: Vec<f32>,
+}
+
+/// Caret movement among the lines a field is shown with. `goal`: where the caret was before
+/// it came through shorter lines. Returns the character, and the goal for the next step;
+/// nothing if the lines aren't those of the text.
+fn row_move(rows: &[FieldRow], len: usize, c: usize, key: &str, goal: Option<f32>) -> Option<(usize, f32)> {
+    // (They come from the browser, whose copy of the page may be older.)
+    if rows.iter().any(|r| r.start + r.xs.len().saturating_sub(1) > len) {
+        return None;
+    }
+    let i = rows.iter().rposition(|r| r.start <= c)?;
+    let last = |i: usize| {
+        let r: &FieldRow = &rows[i];
+        let end = r.start + r.xs.len().saturating_sub(1);
+        // The place after a line that goes on is the next one's first.
+        rows.get(i + 1).map_or(end, |n| end.min(n.start.saturating_sub(1))).max(r.start)
+    };
+    let row = &rows[i];
+    let x = goal.or_else(|| row.xs.get(c - row.start).copied())?;
+    let to = match key {
+        // From there on, up and down go straight.
+        "Home" => return Some((row.start, *row.xs.first()?)),
+        "End" => return Some((last(i), *row.xs.get(last(i) - row.start)?)),
+        "ArrowUp" if i == 0 => return (row.start == 0).then_some((0, x)),
+        "ArrowUp" => i - 1,
+        _ if i + 1 == rows.len() => return (last(i) == len).then_some((len, x)),
+        _ => i + 1,
+    };
+    let r = &rows[to];
+    let near = r.xs.iter().enumerate().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |(k, _)| k);
+    Some(((r.start + near).min(last(to)).min(len), x))
+}
+
 impl Runtime {
+    /// The lines around the caret of a text field as they are shown, for the key that comes
+    /// next.
+    pub fn set_rows(&mut self, node: NodeId, rows: Vec<FieldRow>) {
+        with(|st| st.rows = Some((node, rows)));
+    }
+
     /// Calls a prelude entry point and returns its result.
-    fn call_value(&mut self, name: &str, args: &[Value]) -> Value {
+    pub(crate) fn call_value(&mut self, name: &str, args: &[Value]) -> Value {
         let out = self.engine.call(name, args).unwrap_or_else(|e| {
             natives::with(|st| st.console.push((crate::LogLevel::Error, format!("Uncaught {e}"))));
             Value::Undefined
@@ -249,6 +294,14 @@ impl Runtime {
             return;
         }
         let focus = with(|st| st.form.focus.filter(|&f| st.doc.is_connected(f)));
+        if let Some(f) = focus.filter(|&f| with(|st| form::has_own_keys(&st.doc, f))) {
+            let m = k.mods;
+            let args =
+                [id(Some(f)), Value::from(&k.key), Value::from(m.shift), Value::from(m.ctrl), Value::from(m.alt), Value::from(m.meta)];
+            if self.call_value("__oxide_controlKey", &args).truthy() {
+                return;
+            }
+        }
         if let Some(f) = focus.filter(|&f| with(|st| form::is_text_field(&st.doc, f))) {
             self.edit(f, k);
             return;
@@ -261,12 +314,12 @@ impl Runtime {
             return;
         };
         let (tag, ty) = with(|st| tag_and_type(&st.doc, f));
-        if tag == "select" {
+        if tag == "select" && with(|st| form::list_rows(&st.doc, f)).is_none() {
             match k.key.as_str() {
-                "ArrowDown" | "ArrowUp" if k.mods.alt => with(|st| st.requests.push(crate::HostRequest::OpenSelect(f))),
+                "ArrowDown" | "ArrowUp" if k.mods.alt => with(|st| st.requests.push(crate::HostRequest::OpenPicker(f))),
                 "ArrowDown" => self.call_global("__oxide_selectStep", &[id(Some(f)), Value::from(1)]),
                 "ArrowUp" => self.call_global("__oxide_selectStep", &[id(Some(f)), Value::from(-1)]),
-                " " | "Enter" | "F4" => with(|st| st.requests.push(crate::HostRequest::OpenSelect(f))),
+                " " | "Enter" | "F4" => with(|st| st.requests.push(crate::HostRequest::OpenPicker(f))),
                 _ => {}
             }
             return;
@@ -493,7 +546,17 @@ impl Runtime {
                         "ArrowRight" if word => word_end(&chars, c),
                         "ArrowRight" => (c + 1).min(chars.len()),
                         // Textareas move within and between lines.
-                        key if textarea && !k.mods.ctrl => line_move(&chars, c, key),
+                        key if textarea && !k.mods.ctrl => {
+                            let goal = st.goal.filter(|g| (g.0, g.1) == (f, c) && key.starts_with("Arrow")).map(|g| g.2);
+                            let rows = st.rows.take().filter(|r| r.0 == f);
+                            match rows.and_then(|(_, rows)| row_move(&rows, chars.len(), c, key, goal)) {
+                                Some((to, x)) => {
+                                    st.goal = Some((f, to, x));
+                                    to
+                                }
+                                None => line_move(&chars, c, key),
+                            }
+                        }
                         "Home" | "ArrowUp" => 0,
                         _ => chars.len(),
                     };

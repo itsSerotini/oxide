@@ -9,6 +9,7 @@ pub mod arrange;
 pub mod default_browser;
 pub mod devtools;
 pub mod downloads;
+pub mod files;
 pub mod fonts;
 pub mod frames;
 mod guard;
@@ -62,10 +63,10 @@ pub enum LoadState {
 }
 
 /// A form submission's request body (POST navigations).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PostBody {
     pub content_type: String,
-    pub body: Vec<u8>,
+    pub body: oxide_net::upload::Upload,
 }
 
 /// A navigation the UI should start on its loader.
@@ -599,8 +600,9 @@ impl Browser {
             | LoadEvent::Pointer { .. }
             | LoadEvent::PostMessage { .. }
             | LoadEvent::Copy { .. }
-            | LoadEvent::OpenSelect { .. }
+            | LoadEvent::OpenPicker { .. }
             | LoadEvent::OpenTab { .. }
+            | LoadEvent::TellWindow { .. }
             | LoadEvent::Download { .. }
             | LoadEvent::SaveData { .. }
             | LoadEvent::Menu { .. }
@@ -752,6 +754,11 @@ impl Browser {
 
     /// Like [`Browser::open_tab`], for a page of the site `asked_by`.
     pub fn open_tab_for(&mut self, url: &str, asked_by: Option<String>) -> TabId {
+        self.open_tab_with(url, None, asked_by)
+    }
+
+    /// And with what a form sends there.
+    pub fn open_tab_with(&mut self, url: &str, post: Option<PostBody>, asked_by: Option<String>) -> TabId {
         let url = if asked_by.is_some() && is_internal_url(url) { "about:blank" } else { url };
         let mut tab = self.make_tab(url);
         tab.place_mut().asked_by = asked_by;
@@ -760,6 +767,9 @@ impl Browser {
         tab.opener = ws.active;
         let after = ws.active;
         self.put_after(tab, after);
+        if let Some(r) = self.pending.iter_mut().rev().find(|r| r.tab == id) {
+            r.post = post;
+        }
         id
     }
 
@@ -775,7 +785,8 @@ impl Browser {
     }
 
     /// Closes a tab of any workspace.
-    fn close_tab_any(&mut self, id: TabId) {
+    /// Closes a tab of any workspace.
+    pub fn close_tab_any(&mut self, id: TabId) {
         let Some(i) = self.workspaces.iter().position(|w| w.tabs.iter().any(|t| t.id == id)) else { return };
         let shown = std::mem::replace(&mut self.active_workspace, i);
         let ws = self.workspace();

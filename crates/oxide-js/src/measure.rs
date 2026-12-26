@@ -165,6 +165,9 @@ impl State {
 
     /// The user did something (or resized the window: `resized`).
     pub fn user_acted(&mut self, resized: bool) {
+        if !resized {
+            self.acted = crate::forms::now();
+        }
         let m = &mut self.measuring;
         m.resized |= resized;
         m.spent = m.spent.min(m.allowed().saturating_sub(if resized { AFTER_RESIZE } else { AFTER_INPUT }));

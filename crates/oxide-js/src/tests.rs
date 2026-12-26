@@ -3,10 +3,19 @@ use std::time::{Duration, Instant};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
-use crate::{FetchResponse, HostRequest, LogLevel, Runtime};
+use crate::{BodyPart, FetchResponse, HostRequest, LogLevel, Runtime};
 
 fn rt(html: &str) -> Runtime {
     Runtime::new(oxide_html::parse(html), Url::parse("https://example.test/dir/page.html").unwrap(), (1024.0, 768.0))
+}
+
+/// A body without files.
+fn bytes(parts: &[BodyPart]) -> Vec<u8> {
+    let piece = |p: &BodyPart| match p {
+        BodyPart::Bytes(b) => b.clone(),
+        BodyPart::File { .. } => panic!("a file"),
+    };
+    parts.iter().flat_map(piece).collect()
 }
 
 fn body_html(r: &Runtime) -> String {
@@ -263,6 +272,11 @@ fn history_entries_of_the_page() {
     );
 }
 
+/// A new tab that the page has no hold on.
+fn tab(url: String) -> HostRequest {
+    HostRequest::OpenTab(crate::OpenTab { url, target: String::new(), window: 0, post: None })
+}
+
 #[test]
 fn addresses_that_navigate() {
     let mut r = rt("<body><a id=n href=/new target=_blank>n</a></body>");
@@ -278,8 +292,8 @@ fn addresses_that_navigate() {
             HostRequest::Navigate(at("/b")),
             HostRequest::Navigate(at("/dir/page.html?q")),
             HostRequest::Replace(at("/c")),
-            HostRequest::OpenTab(at("/d")),
-            HostRequest::OpenTab(at("/new")),
+            tab(at("/d")),
+            tab(at("/new")),
         ]
     );
 }
@@ -421,7 +435,7 @@ fn forms_submit_with_get_and_post() {
         r.take_requests(),
         [
             HostRequest::Navigate("https://example.test/w/index.php?q=rust+lang&x=1&s=b".into()),
-            HostRequest::OpenTab("https://example.test/w/index.php?q=rust+lang&x=1&s=b".into())
+            tab("https://example.test/w/index.php?q=rust+lang&x=1&s=b".into())
         ]
     );
     assert_eq!(
@@ -438,7 +452,7 @@ fn forms_submit_with_get_and_post() {
         vec![HostRequest::Submit {
             url: "https://example.test/login".into(),
             content_type: "application/x-www-form-urlencoded".into(),
-            body: b"user=me&pw=a%26b+c".to_vec(),
+            body: vec![BodyPart::Bytes(b"user=me&pw=a%26b+c".to_vec())],
         }]
     );
     // multipart/form-data with a generated boundary.
@@ -446,7 +460,7 @@ fn forms_submit_with_get_and_post() {
     let reqs = r.take_requests();
     let HostRequest::Submit { content_type, body, .. } = &reqs[0] else { panic!("{reqs:?}") };
     let boundary = content_type.strip_prefix("multipart/form-data; boundary=").expect("multipart type");
-    let body = String::from_utf8(body.clone()).unwrap();
+    let body = String::from_utf8(bytes(body)).unwrap();
     assert_eq!(body, format!("--{boundary}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n--{boundary}--\r\n"));
 }
 
@@ -501,13 +515,13 @@ fn fetch_sends_bodies_headers_and_modes() {
         })
         .collect();
     assert_eq!(fetches[0].1, "POST");
-    assert_eq!(fetches[0].2.as_deref(), Some(&br#"{"x":1}"#[..]));
+    assert_eq!(fetches[0].2.as_deref().map(bytes).as_deref(), Some(&br#"{"x":1}"#[..]));
     assert!(fetches[0].3.contains(&("content-type".into(), "application/json".into())));
     assert!(fetches[0].3.contains(&("x-token".into(), "t".into())));
-    assert_eq!(fetches[1].2.as_deref(), Some(&b"q=a+b"[..]));
+    assert_eq!(fetches[1].2.as_deref().map(bytes).as_deref(), Some(&b"q=a+b"[..]));
     assert!(fetches[1].3.contains(&("content-type".into(), "application/x-www-form-urlencoded;charset=UTF-8".into())));
     assert_eq!((fetches[1].4.as_str(), fetches[1].5.as_str()), ("cors", "include"));
-    assert_eq!(fetches[2].2.as_deref(), Some(&[0u8, 255, 128][..]), "binary bodies are byte-exact");
+    assert_eq!(fetches[2].2.as_deref().map(bytes).as_deref(), Some(&[0u8, 255, 128][..]), "binary bodies are byte-exact");
     assert_eq!(r.eval("window.aborted").unwrap(), "AbortError");
 }
 
@@ -1003,7 +1017,7 @@ fn selects_change_by_popup_choice_and_arrow_keys() {
     assert_eq!(r.eval("s.selectedIndex").unwrap(), "0", "Up skips the disabled option");
     r.take_requests();
     r.key_down(&key(" "));
-    assert_eq!(r.take_requests(), vec![HostRequest::OpenSelect(s)], "Space asks the browser for the popup");
+    assert_eq!(r.take_requests(), vec![HostRequest::OpenPicker(s)], "Space asks the browser for the popup");
     assert_eq!(r.eval("log.join()").unwrap(), "cv,a");
 }
 
