@@ -390,7 +390,7 @@ mod tests {
 
     /// A window with the tabs a to f, of which c and d are in the group x. b is in front.
     fn window() -> (Browser, Vec<TabId>, GroupId) {
-        let mut b = Browser::from_session(Default::default(), Vec::new(), Vec::new());
+        let mut b = Browser::from_session(Default::default(), Vec::new(), Default::default());
         let first = b.workspace().tabs[0].id;
         let ids: Vec<TabId> = "abcdef".chars().map(|c| b.open_tab(&format!("https://{c}.test/"))).collect();
         b.close_tab(first);
@@ -418,7 +418,7 @@ mod tests {
             (a, Some(a), None, "a b x:c x:d e f"),
             (a, None, Some(GroupId(9999)), "a b x:c x:d e f"),
         ] {
-            let mut b = Browser::from_session(b.session(), Vec::new(), Vec::new());
+            let mut b = Browser::from_session(b.session(), Vec::new(), Default::default());
             // (The same tabs, with other ids.)
             let ids: Vec<TabId> = b.workspace().tabs.iter().map(|t| t.id).collect();
             let now = |id: TabId| ids[t.iter().position(|o| *o == id).unwrap()];
@@ -557,7 +557,7 @@ mod tests {
     fn what_comes_to_the_front_loads() {
         let (b, ..) = window();
         for how in [0, 1, 2] {
-            let mut b = Browser::from_session(b.session(), Vec::new(), Vec::new());
+            let mut b = Browser::from_session(b.session(), Vec::new(), Default::default());
             let front = b.workspace().active.unwrap();
             match how {
                 0 => b.close_tab(front),

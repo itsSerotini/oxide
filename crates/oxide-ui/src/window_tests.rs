@@ -418,7 +418,7 @@ fn a_new_start_asks_for_nothing_old() {
         let beside = how == "session" && more;
         let mut old = Browser::with_demo_session();
         old.open_tab("https://secret.test/");
-        let b = Browser::from_session(old.session(), Vec::new(), Vec::new());
+        let b = Browser::from_session(old.session(), Vec::new(), Default::default());
         let mut shell = Shell::with_browser(ThemeMode::Dark, b);
         shell.settings.set("start.open", how);
         shell.settings.set("start.pages", "https://one.test/\nhttps://two.test/");

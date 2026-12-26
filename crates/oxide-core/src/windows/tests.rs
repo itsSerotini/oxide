@@ -276,6 +276,44 @@ fn a_cleared_history_is_cleared_in_windows_that_do_not_run() {
 }
 
 #[test]
+fn one_list_of_downloads_for_all_windows() {
+    let d = Dir::new("one-list");
+    let [mut a, mut b, mut c] = three(&d);
+    let with = |n: u64, name: &str, state| Item { id: DownloadId(n), ..item(name, state, None, None) };
+    b.save_downloads(&[with(4, "b4", State::Running), with(3, "b3", State::Done)]).unwrap();
+    c.save_downloads(&[with(4, "c4", State::Done)]).unwrap();
+    let seen = a.other_downloads().unwrap();
+    assert_eq!(seen.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["b4", "b3", "c4"]);
+    let (win, no) = seen[0].id.elsewhere().unwrap();
+    assert_eq!((win, no, DownloadId(4).elsewhere()), (b.me().unwrap(), DownloadId(4), None));
+    // A window that runs does it itself.
+    assert!(a.order(win, Order::Cancel(no)).unwrap().is_empty());
+    assert_eq!((b.words().unwrap(), c.words().unwrap()), (vec![Word::Download(Order::Cancel(no))], vec![]));
+    let since = SystemTime::UNIX_EPOCH + Duration::from_secs(5);
+    for t in [Some(since), None] {
+        a.forget_downloads(t).unwrap();
+        assert_eq!(
+            (b.words().unwrap(), c.words().unwrap()),
+            (vec![Word::Download(Order::ForgetSince(t))], vec![Word::Download(Order::ForgetSince(t))])
+        );
+    }
+    // What another had that is gone is this one's now.
+    c.closed();
+    let gone = c.me().unwrap();
+    drop(c);
+    let had = a.order(gone, Order::Forget(DownloadId(4))).unwrap();
+    assert_eq!((had.len(), had[0].id.elsewhere()), (1, Some((gone, DownloadId(4)))));
+    assert_eq!((a.downloads().unwrap().len(), a.other_downloads().unwrap().len()), (1, 2));
+    let lost = b.me().unwrap();
+    drop(b);
+    a.forget_downloads(None).unwrap();
+    assert!(a.downloads_where("win = ?1", lost).unwrap().is_empty());
+    for (s, o) in [("cancel 1", true), ("cancel", false), ("format 1", false), ("retry -1", false), ("since 0", true)] {
+        assert_eq!(Order::read(s).is_some(), o, "{s}");
+    }
+}
+
+#[test]
 fn a_link_goes_to_the_window_used_last() {
     let d = Dir::new("link");
     let link = Url::parse("https://example.com/a?b=c").unwrap();
@@ -284,13 +322,13 @@ fn a_link_goes_to_the_window_used_last() {
     std::thread::sleep(Duration::from_millis(5));
     b.used();
     let (tx, rx) = mpsc::channel();
-    b.watch(move |settings| tx.send(settings).is_ok());
+    b.watch(move |news| tx.send(news).is_ok());
     let sender = std::thread::spawn({
         let (mut p, link) = (d.open(), link.clone());
         move || p.hand_over(&link).unwrap()
     });
     let since = Instant::now();
-    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(false));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(crate::profile::News::Words));
     if cfg!(windows) {
         assert!(since.elapsed() < Duration::from_millis(600), "it is woken: {:?}", since.elapsed());
     }

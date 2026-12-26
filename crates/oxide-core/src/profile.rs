@@ -12,6 +12,7 @@ use oxide_net::resume::{Partial, Validator};
 use oxide_net::schema::{self, Migration, SchemaError};
 use rusqlite::{Connection, params};
 
+use crate::bookmarks::{Bookmarks, Mark};
 use crate::downloads::{Asked, DownloadId, Item, State};
 use crate::session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
 use crate::windows::nudge::{self, Bell};
@@ -118,7 +119,127 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     ),
     // v8: groups have a colour.
     Migration::Sql("ALTER TABLE session_groups ADD COLUMN color INTEGER NOT NULL DEFAULT 0;"),
+    // v9: every visit has its time (of earlier ones only the last is known); bookmarks are in
+    // folders and in an order ([`crate::bookmarks`]: 1 is the bar's); downloads have a number
+    // that other windows can call them by. `stamps`: what goes up tells other windows that
+    // there is something new.
+    Migration::Sql(
+        "CREATE TABLE visits (id INTEGER PRIMARY KEY, url TEXT NOT NULL, at INTEGER NOT NULL);
+         INSERT INTO visits (url, at) SELECT url, last_visit FROM history ORDER BY last_visit;
+         CREATE INDEX visits_at ON visits(at);
+         CREATE INDEX visits_url ON visits(url);
+
+         CREATE TABLE marks (
+             id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, pos INTEGER NOT NULL, url TEXT, title TEXT NOT NULL, added INTEGER NOT NULL
+         );
+         INSERT INTO marks (id, parent, pos, url, title, added)
+             SELECT 9 + ROW_NUMBER() OVER (ORDER BY added DESC, rowid DESC), 1,
+                    ROW_NUMBER() OVER (ORDER BY added DESC, rowid DESC) - 1, url, title, added FROM bookmarks;
+         DROP TABLE bookmarks;
+
+         ALTER TABLE downloads ADD COLUMN no INTEGER NOT NULL DEFAULT 0;
+         CREATE TABLE stamps (what TEXT PRIMARY KEY, n INTEGER NOT NULL);",
+    ),
 ];
+
+/// What a window hears of others ([`Profile::watch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum News {
+    /// A setting changed.
+    Settings,
+    /// Someone has a word for this window ([`Profile::words`]).
+    Words,
+    Bookmarks,
+    /// Some of the history was deleted.
+    History,
+    /// The downloads of a window.
+    Downloads,
+}
+
+/// What [`Profile::apply`] made of things that this window has in memory, too.
+#[derive(Debug, Default)]
+pub struct Applied {
+    pub bookmarks: Option<Bookmarks>,
+    /// Some was deleted.
+    pub history: Option<Vec<HistoryEntry>>,
+}
+
+/// The names of `stamps`.
+const STAMPS: [(&str, News); 3] = [("bookmarks", News::Bookmarks), ("history", News::History), ("downloads", News::Downloads)];
+
+pub(crate) fn stamp(conn: &Connection, what: News) -> rusqlite::Result<()> {
+    if let Some((name, _)) = STAMPS.iter().find(|(_, n)| *n == what) {
+        conn.execute("INSERT INTO stamps (what, n) VALUES (?1, 1) ON CONFLICT(what) DO UPDATE SET n = n + 1", [name])?;
+    }
+    Ok(())
+}
+
+fn stamps_in(conn: &Connection) -> Option<[i64; 3]> {
+    let mut out = [0; 3];
+    for ((name, _), n) in STAMPS.iter().zip(&mut out) {
+        *n = conn.query_row("SELECT COALESCE((SELECT n FROM stamps WHERE what = ?1), 0)", [name], |r| r.get(0)).ok()?;
+    }
+    Some(out)
+}
+
+/// The bookmarks as they are stored. (A row that is damaged is left out.)
+fn marks_in(conn: &Connection) -> rusqlite::Result<Bookmarks> {
+    let mut stmt = conn.prepare("SELECT id, parent, url, title, added FROM marks ORDER BY parent, pos, id")?;
+    let rows = stmt.query_map([], |r| {
+        let mark = || -> rusqlite::Result<Mark> {
+            Ok(Mark { id: r.get(0)?, parent: r.get(1)?, url: r.get(2)?, title: r.get(3)?, added: r.get(4)? })
+        };
+        Ok(mark().ok())
+    })?;
+    let marks = rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().filter(|m| m.id >= crate::bookmarks::FIRST).collect();
+    let next = conn.query_row("SELECT COALESCE((SELECT n FROM stamps WHERE what = 'next mark'), 0)", [], |r| r.get(0))?;
+    Ok(Bookmarks::of(marks, next))
+}
+
+/// Each mark with its place in its folder.
+fn placed(b: &Bookmarks) -> std::collections::HashMap<i64, (i64, &Mark)> {
+    let mut places: std::collections::HashMap<i64, i64> = Default::default();
+    let place = |m: &Mark, places: &mut std::collections::HashMap<i64, i64>| {
+        let n = places.entry(m.parent).or_default();
+        *n += 1;
+        *n - 1
+    };
+    b.all().iter().map(|m| (m.id, (place(m, &mut places), m))).collect()
+}
+
+/// Writes what is different.
+fn save_marks(conn: &Connection, before: &Bookmarks, now: &Bookmarks) -> rusqlite::Result<()> {
+    let (old, new) = (placed(before), placed(now));
+    let mut delete = conn.prepare("DELETE FROM marks WHERE id = ?1")?;
+    for id in old.keys().filter(|id| !new.contains_key(id)) {
+        delete.execute([id])?;
+    }
+    let mut put = conn.prepare("INSERT OR REPLACE INTO marks (id, parent, pos, url, title, added) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+    for (id, (pos, m)) in new.iter().filter(|(id, at)| old.get(id) != Some(at)) {
+        put.execute(params![id, m.parent, pos, m.url, m.title, m.added])?;
+    }
+    conn.execute("INSERT OR REPLACE INTO stamps (what, n) VALUES ('next mark', ?1)", [now.next()])?;
+    stamp(conn, News::Bookmarks)
+}
+
+/// Deletes visits, and counts again what is left of their addresses.
+fn forget_visits(conn: &Connection, which: &str, by: &dyn rusqlite::ToSql) -> rusqlite::Result<()> {
+    conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS gone (url TEXT PRIMARY KEY, n INTEGER NOT NULL); DELETE FROM gone;")?;
+    conn.execute(&format!("INSERT INTO gone SELECT url, COUNT(*) FROM visits WHERE {which} GROUP BY url"), [by])?;
+    conn.execute(&format!("DELETE FROM visits WHERE {which}"), [by])?;
+    conn.execute_batch(
+        "DELETE FROM history WHERE url IN (SELECT url FROM gone) AND NOT EXISTS (SELECT 1 FROM visits v WHERE v.url = history.url);
+         UPDATE history SET visits = MAX(1, visits - (SELECT n FROM gone g WHERE g.url = history.url)),
+                            last_visit = (SELECT MAX(at) FROM visits v WHERE v.url = history.url)
+             WHERE url IN (SELECT url FROM gone);
+         DELETE FROM gone;",
+    )
+}
+
+/// Unix ms of the start of what is to be forgotten.
+pub(crate) fn since_ms(since: Option<SystemTime>) -> i64 {
+    since.map_or(i64::MIN, |t| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
@@ -189,7 +310,8 @@ impl Profile {
     }
 
     fn init(dir: &Path, mut conn: Connection) -> Result<Self, ProfileError> {
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        // (What is deleted is overwritten, too, where that costs nothing.)
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = FAST;")?;
         schema::migrate(&mut conn, "browser.db", MIGRATIONS)?;
         Ok(Self { dir: dir.to_path_buf(), conn, window: None, saved: None })
     }
@@ -200,29 +322,43 @@ impl Profile {
 
     /// Most recent visits first.
     pub fn history(&self) -> Result<Vec<HistoryEntry>, ProfileError> {
-        let mut stmt = self.conn.prepare("SELECT url, title FROM history ORDER BY last_visit DESC, rowid DESC LIMIT ?1")?;
-        let rows = stmt.query_map([HISTORY_IN_MEMORY as i64], |r| Ok(HistoryEntry { url: r.get(0)?, title: r.get(1)? }))?;
+        let mut stmt =
+            self.conn.prepare("SELECT url, title, visits, last_visit FROM history ORDER BY last_visit DESC, rowid DESC LIMIT ?1")?;
+        let rows = stmt.query_map([HISTORY_IN_MEMORY as i64], |r| {
+            let visits = r.get::<_, i64>(2)?.clamp(1, i64::from(u32::MAX)) as u32;
+            Ok(HistoryEntry { url: r.get(0)?, title: r.get(1)?, visits, last: r.get(3)? })
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Most recently added first.
-    pub fn bookmarks(&self) -> Result<Vec<HistoryEntry>, ProfileError> {
-        let mut stmt = self.conn.prepare("SELECT url, title FROM bookmarks ORDER BY added DESC, rowid DESC")?;
-        let rows = stmt.query_map([], |r| Ok(HistoryEntry { url: r.get(0)?, title: r.get(1)? }))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+    pub fn bookmarks(&self) -> Result<Bookmarks, ProfileError> {
+        Ok(marks_in(&self.conn)?)
     }
 
     pub fn visit_count(&self, url: &str) -> u32 {
         self.conn.query_row("SELECT visits FROM history WHERE url = ?1", [url], |r| r.get(0)).unwrap_or(0)
     }
 
-    /// Records history and bookmark changes.
-    pub fn apply(&mut self, changes: &[ProfileChange]) -> Result<(), ProfileError> {
+    /// Records history and bookmark changes: to what is there now, whatever other windows did.
+    pub fn apply(&mut self, changes: &[ProfileChange]) -> Result<Applied, ProfileError> {
+        let mut out = Applied::default();
         if changes.is_empty() {
-            return Ok(());
+            return Ok(out);
         }
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_ms();
+        let mut forgot = false;
+        if changes.iter().any(|c| matches!(c, ProfileChange::Marks(_))) {
+            let before = marks_in(&tx)?;
+            let mut marks = before.clone();
+            for c in changes {
+                if let ProfileChange::Marks(edit) = c {
+                    marks.apply(edit, now);
+                }
+            }
+            save_marks(&tx, &before, &marks)?;
+            out.bookmarks = Some(marks);
+        }
         for c in changes {
             match c {
                 ProfileChange::Visit(e) => {
@@ -231,21 +367,38 @@ impl Profile {
                          ON CONFLICT(url) DO UPDATE SET title = excluded.title, visits = visits + 1, last_visit = excluded.last_visit",
                         params![e.url, e.title, now],
                     )?;
+                    tx.execute("INSERT INTO visits (url, at) VALUES (?1, ?2)", params![e.url, now])?;
                 }
-                ProfileChange::Bookmark(e, true) => {
-                    tx.execute("INSERT OR REPLACE INTO bookmarks (url, title, added) VALUES (?1, ?2, ?3)", params![e.url, e.title, now])?;
-                }
-                ProfileChange::Bookmark(e, false) => {
-                    tx.execute("DELETE FROM bookmarks WHERE url = ?1", [&e.url])?;
+                ProfileChange::Marks(_) => {}
+                ProfileChange::ClearHistory { since: None } => {
+                    tx.execute_batch("DELETE FROM visits; DELETE FROM history;")?;
+                    forgot = true;
                 }
                 ProfileChange::ClearHistory { since } => {
-                    let since = since.map_or(i64::MIN, |t| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64));
-                    tx.execute("DELETE FROM history WHERE last_visit >= ?1", [since])?;
+                    forget_visits(&tx, "at >= ?1", &since_ms(*since))?;
+                    forgot = true;
+                }
+                ProfileChange::Forget(urls) => {
+                    for url in urls {
+                        tx.execute("DELETE FROM visits WHERE url = ?1", [url])?;
+                        tx.execute("DELETE FROM history WHERE url = ?1", [url])?;
+                    }
+                    forgot = true;
+                }
+                ProfileChange::ForgetDay(day) => {
+                    forget_visits(&tx, "date(at / 1000, 'unixepoch', 'localtime') = ?1", day)?;
+                    forgot = true;
                 }
             }
         }
+        if forgot {
+            stamp(&tx, News::History)?;
+        }
         tx.commit()?;
-        Ok(())
+        if forgot {
+            out.history = Some(self.history()?);
+        }
+        Ok(out)
     }
 
     /// What the user has set: every key and value.
@@ -279,10 +432,10 @@ impl Profile {
         Ok(())
     }
 
-    /// Calls `changed` whenever another window with this profile changes a setting (this one
-    /// does as well, now and then), with true, or has a word for this one ([`Profile::words`]),
-    /// with false. Ends when `changed` returns false.
-    pub fn watch(&self, changed: impl Fn(bool) -> bool + Send + 'static) {
+    /// Calls `changed` whenever another window with this profile changes something of which
+    /// there is [`News`]. (This one's own changes count as well, now and then.) Ends when
+    /// `changed` returns false.
+    pub fn watch(&self, changed: impl Fn(News) -> bool + Send + 'static) {
         if self.dir.as_os_str().is_empty() {
             return;
         }
@@ -295,9 +448,9 @@ impl Profile {
             // (It changes when another connection writes anything, and costs next to nothing.)
             let version = || conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).ok();
             let all = || Some((settings_in(&conn).ok()?, site_settings_in(&conn).ok()?));
-            let (mut seen, mut known) = (version(), all());
+            let (mut seen, mut known, mut stamps) = (version(), all(), stamps_in(&conn));
             // (It may have been told something before this began.)
-            if has_words() && !changed(false) {
+            if has_words() && !changed(News::Words) {
                 return;
             }
             loop {
@@ -307,18 +460,24 @@ impl Profile {
                     continue;
                 }
                 // (If it can't be read now, then the next time.)
-                let new = all();
-                if new.is_none() {
+                let (new, news) = (all(), stamps_in(&conn));
+                if new.is_none() || news.is_none() {
                     continue;
                 }
                 seen = now;
                 if new != known {
                     known = new;
-                    if !changed(true) {
+                    if !changed(News::Settings) {
                         return;
                     }
                 }
-                if has_words() && !changed(false) {
+                for (i, (_, what)) in STAMPS.iter().enumerate() {
+                    if news.map(|n| n[i]) != stamps.map(|n| n[i]) && !changed(*what) {
+                        return;
+                    }
+                }
+                stamps = news;
+                if has_words() && !changed(News::Words) {
                     return;
                 }
             }
@@ -352,8 +511,8 @@ impl Profile {
             let (site, top) = i.asked.as_ref().map_or((None, None), |a| (a.by.as_deref(), a.top.as_deref()));
             tx.execute(
                 "INSERT INTO downloads (pos, name, origin, url, path, received, total, state, finished, who, site, top,
-                                        validator, place, have, win)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                                        validator, place, have, win, no)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     pos as i64,
                     i.name,
@@ -371,19 +530,33 @@ impl Profile {
                     i.part.as_ref().map(|p| p.place.as_str()),
                     i.part.as_ref().map(|p| p.have as i64),
                     win,
+                    i.id.0 as i64,
                 ],
             )?;
         }
+        stamp(&tx, News::Downloads)?;
         tx.commit()?;
         Ok(())
     }
 
     /// This window's list of downloads, newest first.
     pub fn downloads(&self) -> Result<Vec<Item>, ProfileError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name, origin, url, path, received, total, state, finished, who, site, top, validator, place, have FROM downloads WHERE win = ?1 ORDER BY pos")?;
-        let rows = stmt.query_map([self.own()?], |r| {
+        let mut items = self.downloads_where("win = ?1", self.own()?)?;
+        items.iter_mut().for_each(|i| i.id = DownloadId(0));
+        Ok(items)
+    }
+
+    /// Those of all other windows. Their numbers say whose they are ([`DownloadId::elsewhere`]).
+    pub fn other_downloads(&self) -> Result<Vec<Item>, ProfileError> {
+        self.downloads_where("win <> ?1", self.own()?)
+    }
+
+    pub(crate) fn downloads_where(&self, which: &str, by: i64) -> Result<Vec<Item>, ProfileError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT name, origin, url, path, received, total, state, finished, who, site, top, validator, place, have, win, no
+             FROM downloads WHERE {which} ORDER BY win, pos"
+        ))?;
+        let rows = stmt.query_map([by], |r| {
             let name: String = r.get(0)?;
             let total = r.get::<_, Option<i64>>(5)?.map(|t| t.max(0) as u64);
             // (What was damaged can't go on, and starts over.)
@@ -393,7 +566,7 @@ impl Profile {
             let part = version.zip(place).zip(have).map(|((validator, place), have)| Partial { validator, place, have, total });
             Ok(Item {
                 part,
-                id: DownloadId(0),
+                id: DownloadId::of(r.get(14)?, r.get(15)?),
                 program: crate::downloads::names::is_program(&name),
                 name,
                 from: r.get(1)?,
@@ -530,6 +703,115 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bookmarks::{BAR, Edit, OTHER};
+    use crate::past;
+
+    fn add(url: &str, title: &str) -> Edit {
+        Edit::Add { parent: BAR, at: None, url: url.into(), title: title.into() }
+    }
+
+    /// A profile as Phase 22 left it: nothing of it is lost.
+    #[test]
+    fn a_profile_of_version_8_keeps_its_bookmarks_history_and_settings() {
+        let dir = fixture_dir("v8");
+        let c = Connection::open(dir.join("browser.db")).unwrap();
+        for m in &MIGRATIONS[..8] {
+            m.apply(&c).unwrap();
+        }
+        c.execute_batch(
+            "PRAGMA user_version = 8;
+             INSERT INTO history VALUES ('https://a.test/', 'A', 7, 1000), ('https://b.test/', 'B', 1, 2000);
+             INSERT INTO bookmarks VALUES ('https://a.test/', 'A', 10), ('https://c.test/', 'C', 30), ('https://b.test/', 'B', 20);
+             INSERT INTO settings VALUES ('page.zoom', '120');
+             INSERT INTO site_settings VALUES ('a.test', 'zoom', '150');
+             INSERT INTO downloads (win, pos, name, origin, url, received, state) VALUES (1, 0, 'a.zip', 'a.test', 'https://a.test/a.zip', 7, 'done');",
+        )
+        .unwrap();
+        drop(c);
+        let p = Profile::open(&dir).unwrap();
+        let history: Vec<_> = p.history().unwrap().into_iter().map(|h| (h.url, h.title, h.visits, h.last)).collect();
+        assert_eq!(history, [("https://b.test/".into(), "B".into(), 1, 2000), ("https://a.test/".to_string(), "A".to_string(), 7, 1000)]);
+        let marks = p.bookmarks().unwrap();
+        assert_eq!(marks.in_folder(BAR).map(|m| (m.title.as_str(), m.added)).collect::<Vec<_>>(), [("C", 30), ("B", 20), ("A", 10)]);
+        assert_eq!((marks.len(), marks.next()), (3, 13));
+        assert_eq!((p.settings().unwrap().len(), p.site_settings().unwrap().len()), (1, 1));
+        let found = past::find(&p.conn, &past::Wanted { most: 9, ..Default::default() }, || false).unwrap().unwrap();
+        assert_eq!(found.visits.iter().map(|v| v.title.as_str()).collect::<Vec<_>>(), ["B", "A"]);
+        assert_eq!(p.downloads_where("win = ?1", 1).unwrap()[0].name, "a.zip");
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_is_found_by_day_and_forgotten_in_parts() {
+        let mut p = Profile::in_memory().unwrap();
+        let visit =
+            |url: &str, title: &str| ProfileChange::Visit(HistoryEntry { url: url.into(), title: title.into(), ..Default::default() });
+        let (a, b, c) = ("https://a.test/x", "https://b.test/", "https://c.test/");
+        p.apply(&[visit(a, "Ärger <b>"), visit(b, "B"), visit(c, "C"), visit(a, "Ärger <b>"), visit(b, "B")]).unwrap();
+        // The first visits were three days ago, at noon.
+        let ago = "(CAST(strftime('%s', 'now', 'localtime', '-3 days', 'start of day', '+12 hours', 'utc') AS INTEGER) * 1000)";
+        p.conn
+            .execute_batch(&format!(
+                "UPDATE visits SET at = {ago} + id WHERE id <= 3; UPDATE history SET last_visit = {ago} WHERE url = '{c}';"
+            ))
+            .unwrap();
+        let find = |p: &Profile, words: &str, most: usize| {
+            past::find(&p.conn, &past::Wanted { words: words.into(), most, no: 1 }, || false).unwrap().unwrap()
+        };
+        let shown = |f: &past::Found| f.visits.iter().map(|v| (v.url.clone(), v.day == f.today)).collect::<Vec<_>>();
+        let all = find(&p, "", 100);
+        let s = |u: &str, today: bool| (u.to_string(), today);
+        assert_eq!(shown(&all), [s(b, true), s(a, true), s(c, false), s(b, false), s(a, false)]);
+        assert_eq!((all.visits[2].time.as_str(), all.more), ("12:00", false));
+        assert_eq!(shown(&find(&p, "ärger A.TEST", 100)), [s(a, true), s(a, false)]);
+        assert!(find(&p, "", 2).more && find(&p, "nothing", 9).visits.is_empty());
+        // A day goes: what was there on another day stays, with fewer visits.
+        let old = all.visits[2].day.clone();
+        let left = p.apply(&[ProfileChange::ForgetDay(old)]).unwrap().history.unwrap();
+        assert_eq!(left.iter().map(|h| (h.url.as_str(), h.visits)).collect::<Vec<_>>(), [(b, 1), (a, 1)]);
+        assert_eq!(shown(&find(&p, "", 100)), [s(b, true), s(a, true)]);
+        // One goes wholly.
+        let left = p.apply(&[ProfileChange::Forget(vec![b.into()])]).unwrap().history.unwrap();
+        assert_eq!((left.len(), shown(&find(&p, "", 9))), (1, vec![s(a, true)]));
+        // And what was since a time.
+        p.conn.execute_batch(&format!("UPDATE visits SET at = {ago}")).unwrap();
+        p.apply(&[visit(a, "A"), visit(c, "C")]).unwrap();
+        let since = Some(SystemTime::now() - std::time::Duration::from_secs(3600));
+        let left = p.apply(&[ProfileChange::ClearHistory { since }]).unwrap().history.unwrap();
+        assert_eq!((left.len(), left[0].url.as_str(), left[0].visits), (1, a, 1));
+        assert!(left[0].last < now_ms() - 3_600_000);
+        let left = p.apply(&[ProfileChange::ClearHistory { since: None }]).unwrap().history.unwrap();
+        assert!(left.is_empty() && find(&p, "", 9).visits.is_empty());
+    }
+
+    #[test]
+    fn windows_change_bookmarks_together() {
+        let dir = fixture_dir("marks");
+        let (mut here, mut there) = (Profile::open(&dir).unwrap(), Profile::open(&dir).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        there.watch(move |n| tx.send(n).is_ok());
+        std::thread::sleep(WATCH_EVERY / 2);
+        let apply = |p: &mut Profile, e: Edit| p.apply(&[ProfileChange::Marks(e)]).unwrap().bookmarks.unwrap();
+        apply(&mut here, add("https://a.test/", "A"));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(News::Bookmarks));
+        // Each does it to what the other left.
+        let b = apply(&mut there, Edit::AddFolder { parent: BAR, at: Some(0), title: "F".into() });
+        let (folder, a) = (b.in_folder(BAR).next().unwrap().id, b.in_folder(BAR).nth(1).unwrap().id);
+        let b = apply(&mut here, Edit::Move { ids: vec![a], parent: folder, at: None });
+        assert_eq!(b.in_folder(folder).map(|m| m.id).collect::<Vec<_>>(), [a]);
+        assert_eq!(there.bookmarks().unwrap(), Profile::open(&dir).unwrap().bookmarks().unwrap());
+        // A number isn't used twice, or an old window would change the wrong one.
+        let b = apply(&mut there, Edit::Delete(vec![folder]));
+        assert!(b.is_empty());
+        let b = apply(&mut here, Edit::Add { parent: OTHER, at: None, url: "https://b.test/".into(), title: "B".into() });
+        assert!(b.all()[0].id > folder);
+        // What is deleted leaves the suggestions of other windows.
+        here.apply(&[ProfileChange::Forget(vec!["https://a.test/".into()])]).unwrap();
+        while rx.recv_timeout(std::time::Duration::from_secs(10)).expect("it hears of it") != News::History {}
+        drop((here, there, rx));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn history_bookmarks_and_session_survive_reopening() {
@@ -540,8 +822,8 @@ mod tests {
             let mut b = p.begin(crate::windows::Start::User { restore: true }).unwrap().unwrap().browser;
             assert!(b.history.is_empty(), "nothing is invented at the first start");
             let id = b.open_tab("https://example.com/page");
-            b.set_bookmark("https://example.com/page", "Example page", true);
-            let visit = HistoryEntry { url: "https://example.com/page".into(), title: "Example page".into() };
+            b.edit_bookmarks(add("https://example.com/page", "Example page"));
+            let visit = HistoryEntry { url: "https://example.com/page".into(), title: "Example page".into(), ..Default::default() };
             p.apply(&[ProfileChange::Visit(visit.clone()), ProfileChange::Visit(visit)]).unwrap();
             p.apply(&b.take_profile_changes()).unwrap();
             assert!(p.save_session(&b.session()).unwrap());
@@ -552,8 +834,8 @@ mod tests {
         assert_eq!(p.visit_count(&url), 2);
         let b = p.begin(crate::windows::Start::User { restore: true }).unwrap().unwrap().browser;
         assert_eq!(b.session(), session);
-        assert_eq!(b.bookmarks[0].url, url);
-        assert_eq!(b.history[0].url, url, "most recent visit first");
+        assert!(b.is_bookmarked(&url));
+        assert_eq!((b.history[0].url.as_str(), b.history[0].visits), (url.as_str(), 2), "most recent visit first");
         assert_eq!(b.active_tab().unwrap().url(), url, "the active tab is restored");
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
@@ -566,9 +848,10 @@ mod tests {
         let mut there = Profile::open(&dir).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         there.watch(move |_| tx.send(()).is_ok());
+        let visit = |url: &str| ProfileChange::Visit(HistoryEntry { url: url.into(), title: "A".into(), ..Default::default() });
         std::thread::sleep(WATCH_EVERY / 2);
         // What isn't a setting wakes nobody.
-        here.apply(&[ProfileChange::Visit(HistoryEntry { url: "https://a.test/".into(), title: "A".into() })]).unwrap();
+        here.apply(&[visit("https://a.test/")]).unwrap();
         assert!(rx.recv_timeout(WATCH_EVERY * 2).is_err());
         here.save_settings([(None, "page.zoom", Some("120")), (Some("a.test"), "zoom", Some("150")), (None, "gone", None)]).unwrap();
         rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the other window hears of it");
@@ -607,7 +890,7 @@ mod tests {
         let p = Profile::open(&dir).unwrap();
         assert_eq!(schema::version(&p.conn).unwrap() as usize, MIGRATIONS.len());
         assert_eq!(p.visit_count("https://old.example/"), 3);
-        assert_eq!(p.bookmarks().unwrap()[0].url, "https://old.example/");
+        assert!(p.bookmarks().unwrap().has("https://old.example/"));
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
     }

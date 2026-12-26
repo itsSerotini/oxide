@@ -7,6 +7,7 @@
 
 pub mod arrange;
 pub mod bookmark_file;
+pub mod bookmarks;
 pub mod default_browser;
 pub mod devtools;
 pub mod downloads;
@@ -21,6 +22,7 @@ pub mod loader;
 pub mod media;
 pub mod origin;
 pub mod page;
+pub mod past;
 pub mod picture;
 pub mod profile;
 pub mod renderer;
@@ -316,10 +318,13 @@ pub struct Workspace {
     pub split: Option<TabId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub url: String,
     pub title: String,
+    /// How often the user was there, and when last (Unix ms).
+    pub visits: u32,
+    pub last: i64,
 }
 
 /// Everything the browser process knows about the session.
@@ -330,7 +335,7 @@ pub struct Browser {
     pub workspaces: Vec<Workspace>,
     pub active_workspace: usize,
     pub history: Vec<HistoryEntry>,
-    pub bookmarks: Vec<HistoryEntry>,
+    pub bookmarks: bookmarks::Bookmarks,
     pub https_mode: HttpsMode,
     next_id: u64,
     next_nav: u64,
@@ -425,7 +430,7 @@ impl Browser {
             workspaces: Vec::new(),
             active_workspace: 0,
             history: Vec::new(),
-            bookmarks: Vec::new(),
+            bookmarks: Default::default(),
             https_mode: HttpsMode::HttpsOnly,
             next_id: 1,
             next_nav: 1,
@@ -484,12 +489,12 @@ impl Browser {
             ("https://developer.mozilla.org/en-US/docs/Web/CSS/Cascade", "Introduction to the CSS cascade"),
         ]
         .into_iter()
-        .map(|(u, t)| HistoryEntry { url: u.into(), title: t.into() })
+        .map(|(u, t)| HistoryEntry { url: u.into(), title: t.into(), visits: 1, last: 0 })
         .collect();
-        b.bookmarks = vec![
-            HistoryEntry { url: "https://servo.org".into(), title: "Servo".into() },
-            HistoryEntry { url: "https://wpt.fyi".into(), title: "Web Platform Tests dashboard".into() },
-        ];
+        for (url, title) in [("https://servo.org", "Servo"), ("https://wpt.fyi", "Web Platform Tests dashboard")] {
+            let add = bookmarks::Edit::Add { parent: bookmarks::BAR, at: None, url: url.into(), title: title.into() };
+            b.bookmarks.apply(&add, 0);
+        }
         b
     }
 
@@ -731,7 +736,7 @@ impl Browser {
                         let asked_by = t.page().map(|p| p.site());
                         let state = HeldState::of(t.page(), &url, state);
                         t.push_entry(&url, Place { nav, entry, asked_by, state, ..Place::default() });
-                        let visit = HistoryEntry { url, title: t.title.clone() };
+                        let visit = HistoryEntry { url, title: t.title.clone(), ..Default::default() };
                         self.visited(visit);
                     }
                     C::Replace { url, entry, state } => {
@@ -818,7 +823,7 @@ impl Browser {
                         let final_url = page.url.to_string();
                         t.history[t.cursor] = final_url.clone();
                         t.title = page.title.clone().unwrap_or_else(|| title_for_url(&final_url));
-                        history_entry = Some(HistoryEntry { url: final_url, title: t.title.clone() });
+                        history_entry = Some(HistoryEntry { url: final_url, title: t.title.clone(), ..Default::default() });
                         t.load = LoadState::Loaded(page);
                     }
                     Err(e) => t.load = LoadState::Failed(e),
@@ -837,7 +842,9 @@ impl Browser {
             return;
         }
         h.title = h.title.chars().take(1024).collect();
-        self.history.retain(|x| x.url != h.url);
+        let before = self.history.iter().position(|x| x.url == h.url).map(|i| self.history.remove(i));
+        h.visits = before.map_or(0, |b| b.visits).saturating_add(1);
+        h.last = profile::now_ms();
         self.history.insert(0, h.clone());
         self.history.truncate(MAX_VISITED);
         self.changes.push(session::ProfileChange::Visit(h));

@@ -48,6 +48,18 @@ const CLOSED: &str = "Oxide was closed before it was finished";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DownloadId(pub u64);
 
+impl DownloadId {
+    /// One in the list of another window: `no` is its number there.
+    pub(crate) fn of(win: i64, no: i64) -> Self {
+        DownloadId(1 << 63 | (win as u64 & 0x7fff_ffff) << 32 | (no as u64 & 0xffff_ffff))
+    }
+
+    /// The window that has it, and its number there, if it is another's.
+    pub fn elsewhere(self) -> Option<(i64, DownloadId)> {
+        (self.0 >> 63 == 1).then_some(((self.0 >> 32 & 0x7fff_ffff) as i64, DownloadId(self.0 & 0xffff_ffff)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     /// A page wants to save it, and the user hasn't said yes.
@@ -102,6 +114,22 @@ impl Item {
     pub fn can_retry(&self) -> bool {
         matches!(self.state, State::Failed(_) | State::Cancelled) && self.url.starts_with("http")
     }
+}
+
+/// Opens a file with what Windows has for its type. A program is only opened if `sure`.
+pub fn open_file(path: &Path, sure: bool) -> bool {
+    // By the name it really has.
+    let program = path.file_name().is_none_or(|n| names::is_program(&n.to_string_lossy()));
+    if program && !sure {
+        return false;
+    }
+    system::open(path);
+    true
+}
+
+/// Shows a file in its folder.
+pub fn reveal_file(path: &Path) {
+    system::reveal(path);
 }
 
 /// What is to be saved.
@@ -539,19 +567,12 @@ impl Downloads {
     /// Opens a finished file with what Windows has for its type. A program is only opened
     /// if `sure`, which the user has to be asked for. False if it wasn't.
     pub fn open(&self, id: DownloadId, sure: bool) -> bool {
-        let Some(path) = self.file_of(id) else { return false };
-        // By the name it really has.
-        let program = path.file_name().is_none_or(|n| names::is_program(&n.to_string_lossy()));
-        if program && !sure {
-            return false;
-        }
-        system::open(&path);
-        true
+        self.file_of(id).is_some_and(|p| open_file(&p, sure))
     }
 
     /// Shows a finished file in its folder.
     pub fn reveal(&self, id: DownloadId) -> bool {
-        self.file_of(id).inspect(|p| system::reveal(p)).is_some()
+        self.file_of(id).inspect(|p| reveal_file(p)).is_some()
     }
 
     /// The finished ones to save in the profile, if anything changed since `seen`.
@@ -564,8 +585,10 @@ impl Downloads {
     }
 
     /// Puts back the list of an earlier run, newest first. What was still running then has
-    /// failed; what is there of it stays only if it can go on.
-    pub fn restore(&self, mut items: Vec<Item>) {
+    /// failed; what is there of it stays only if it can go on. Returns the number each had
+    /// and the one it has now.
+    pub fn restore(&self, mut items: Vec<Item>) -> Vec<(DownloadId, DownloadId)> {
+        let mut numbers = Vec::new();
         for item in items.drain(KEPT.min(items.len())..).filter(|i| i.state != State::Done) {
             item.path.iter().for_each(|p| remove_part(p));
         }
@@ -589,6 +612,7 @@ impl Downloads {
                 item.received = item.part.as_ref().map_or(item.received, |p| p.have);
             }
             l.next += 1;
+            numbers.push((item.id, DownloadId(l.next)));
             item.id = DownloadId(l.next);
             let again = Url::parse(&item.url)
                 .ok()
@@ -596,6 +620,8 @@ impl Downloads {
                 .map(|u| Box::new(ask_again(u, item.asked.as_ref())));
             l.entries.push(Entry::new(item, None, again, String::new()));
         }
+        l.changes += 1;
+        numbers
     }
 
     fn start(&self, id: DownloadId) {

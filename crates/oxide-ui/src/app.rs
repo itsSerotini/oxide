@@ -249,7 +249,7 @@ impl App {
         }
         let gfx = pollster::block_on(Gfx::new(window.clone()))?;
         let (browser, new, more) = begun.map_or_else(
-            || (Browser::from_session(Default::default(), Vec::new(), Vec::new()), false, Vec::new()),
+            || (Browser::from_session(Default::default(), Vec::new(), Default::default()), false, Vec::new()),
             |b| (b.browser, b.new, b.more),
         );
         let mut shell = Shell::with_browser(theme_from(window.theme()), browser);

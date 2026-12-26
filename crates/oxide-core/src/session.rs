@@ -4,6 +4,7 @@
 
 use std::time::Instant;
 
+use crate::bookmarks::{Bookmarks, Edit};
 use crate::{Browser, GroupColor, GroupId, HistoryEntry, HttpsMode, LoadState, Tab, TabGroup, TabId, Workspace, title_for_url};
 
 /// A change for the profile store, queued by [`Browser`] and drained by the UI.
@@ -11,10 +12,14 @@ use crate::{Browser, GroupColor, GroupId, HistoryEntry, HttpsMode, LoadState, Ta
 pub enum ProfileChange {
     /// A page finished loading (a history visit).
     Visit(HistoryEntry),
-    /// A bookmark was added (`true`) or removed.
-    Bookmark(HistoryEntry, bool),
+    /// The user did something to the bookmarks.
+    Marks(Edit),
     /// Browsing history was cleared: visits since this time (`None`: all of it).
     ClearHistory { since: Option<std::time::SystemTime> },
+    /// All visits to these addresses are forgotten.
+    Forget(Vec<String>),
+    /// The visits of a day are (`2026-12-22`, as the clock here says).
+    ForgetDay(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +130,7 @@ impl Browser {
 
     /// Rebuilds a browser from a saved session. Tabs come back unloaded and load when
     /// first shown (the active one immediately). An empty session yields one new tab.
-    pub fn from_session(session: Session, history: Vec<HistoryEntry>, bookmarks: Vec<HistoryEntry>) -> Self {
+    pub fn from_session(session: Session, history: Vec<HistoryEntry>, bookmarks: Bookmarks) -> Self {
         let mut b = Browser {
             essentials: Vec::new(),
             workspaces: Vec::new(),
@@ -201,17 +206,28 @@ impl Browser {
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {
-        self.bookmarks.iter().any(|b| b.url == url)
+        self.bookmarks.has(url)
     }
 
-    /// Adds or removes a bookmark for `url`.
-    pub fn set_bookmark(&mut self, url: &str, title: &str, on: bool) {
-        self.bookmarks.retain(|b| b.url != url);
-        let e = HistoryEntry { url: url.to_string(), title: title.to_string() };
-        if on {
-            self.bookmarks.insert(0, e.clone());
+    /// Changes the bookmarks, here and in the profile. False if there was nothing to do.
+    pub fn edit_bookmarks(&mut self, edit: Edit) -> bool {
+        let done = self.bookmarks.apply(&edit, crate::profile::now_ms());
+        if done {
+            self.changes.push(ProfileChange::Marks(edit));
         }
-        self.changes.push(ProfileChange::Bookmark(e, on));
+        done
+    }
+
+    /// Forgets that the user was at these addresses.
+    pub fn forget_visits(&mut self, urls: Vec<String>) {
+        self.history.retain(|h| !urls.contains(&h.url));
+        self.changes.push(ProfileChange::Forget(urls));
+    }
+
+    /// Forgets the visits of a day. (What else is in memory of it goes once the profile says
+    /// what is left.)
+    pub fn forget_day(&mut self, day: String) {
+        self.changes.push(ProfileChange::ForgetDay(day));
     }
 
     pub fn clear_history(&mut self) {
@@ -236,7 +252,7 @@ mod tests {
         b.navigate(id, "https://example.com/b");
         b.go_back(id);
         let s = b.session();
-        let r = Browser::from_session(s.clone(), Vec::new(), Vec::new());
+        let r = Browser::from_session(s.clone(), Vec::new(), Default::default());
         assert_eq!(r.session(), s, "restoring and saving again is lossless");
         let restored = r.workspace().tabs.iter().find(|t| t.history.len() == 2).unwrap();
         assert_eq!(restored.url(), "https://example.com/a");
@@ -253,7 +269,7 @@ mod tests {
         let (one, two) = (b.essentials[0].id, b.essentials[1].id);
         b.close_others(one);
         b.workspace_mut().split = Some(two);
-        let r = Browser::from_session(b.session(), Vec::new(), Vec::new());
+        let r = Browser::from_session(b.session(), Vec::new(), Default::default());
         let ws = r.workspace();
         assert!(ws.tabs.is_empty());
         assert_eq!((ws.active, ws.split), (Some(r.essentials[0].id), Some(r.essentials[1].id)));
@@ -267,12 +283,12 @@ mod tests {
         let id = b.open_tab("https://secret.test/");
         b.activate(id);
         let s = b.session();
-        let mut r = Browser::from_session(s.clone(), Vec::new(), Vec::new());
+        let mut r = Browser::from_session(s.clone(), Vec::new(), Default::default());
         assert_eq!(r.pending.len(), 1);
         r.forget_tabs();
         assert!(r.take_load_requests().is_empty() && r.workspaces.iter().all(|w| w.tabs.is_empty() && w.active.is_none()));
         // A pinned tab that was shown loads when it is shown again.
-        let mut r = Browser::from_session(s, Vec::new(), Vec::new());
+        let mut r = Browser::from_session(s, Vec::new(), Default::default());
         let pinned = r.essentials[0].id;
         r.activate(pinned);
         r.forget_tabs();
@@ -283,13 +299,14 @@ mod tests {
 
     #[test]
     fn empty_sessions_get_a_new_tab_and_changes_are_queued() {
-        let mut b = Browser::from_session(Session::default(), Vec::new(), Vec::new());
+        let mut b = Browser::from_session(Session::default(), Vec::new(), Default::default());
         assert_eq!(b.workspace().tabs.len(), 1);
         assert_eq!(b.active_tab().unwrap().url(), "oxide://newtab");
-        b.set_bookmark("https://servo.org", "Servo", true);
+        let add = Edit::Add { parent: crate::bookmarks::BAR, at: None, url: "https://servo.org".into(), title: "Servo".into() };
+        assert!(b.edit_bookmarks(add));
         assert!(b.is_bookmarked("https://servo.org"));
-        b.set_bookmark("https://servo.org", "Servo", false);
-        assert!(!b.is_bookmarked("https://servo.org"));
+        assert!(b.edit_bookmarks(Edit::Remove("https://servo.org".into())));
+        assert!(!b.is_bookmarked("https://servo.org") && !b.edit_bookmarks(Edit::Remove("https://servo.org".into())));
         assert_eq!(b.take_profile_changes().len(), 2);
         assert!(b.take_profile_changes().is_empty());
     }

@@ -18,7 +18,8 @@ use rusqlite::{Transaction, TransactionBehavior, params};
 use url::Url;
 
 use crate::Browser;
-use crate::profile::{Profile, ProfileError, now_ms};
+use crate::downloads::{DownloadId, Item};
+use crate::profile::{News, Profile, ProfileError, now_ms, since_ms, stamp};
 use crate::session::Session;
 
 /// Windows that were closed within so long of the last one were closed with it.
@@ -53,6 +54,41 @@ pub enum Word {
     Open(Url),
     /// All windows close.
     Close,
+    /// The user does something to its downloads, in the list that all windows show.
+    Download(Order),
+}
+
+/// What is to happen to a download in the window that has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Cancel(DownloadId),
+    Retry(DownloadId),
+    Forget(DownloadId),
+    /// Those that finished since then (`None`: all).
+    ForgetSince(Option<SystemTime>),
+}
+
+impl Order {
+    fn text(self) -> String {
+        match self {
+            Order::Cancel(id) => format!("cancel {}", id.0),
+            Order::Retry(id) => format!("retry {}", id.0),
+            Order::Forget(id) => format!("forget {}", id.0),
+            Order::ForgetSince(t) => format!("since {}", since_ms(t).max(0)),
+        }
+    }
+
+    fn read(s: &str) -> Option<Self> {
+        let (what, n) = s.split_once(' ')?;
+        let n: u64 = n.parse().ok()?;
+        Some(match what {
+            "cancel" => Order::Cancel(DownloadId(n)),
+            "retry" => Order::Retry(DownloadId(n)),
+            "forget" => Order::Forget(DownloadId(n)),
+            "since" => Order::ForgetSince(SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(n)).filter(|_| n > 0)),
+            _ => return None,
+        })
+    }
 }
 
 /// The number of a window, for as long as it runs.
@@ -167,6 +203,16 @@ fn forget(tx: &Transaction, dir: &Path, id: i64) -> Result<(), ProfileError> {
     Ok(())
 }
 
+/// Takes the downloads of a window that doesn't run off its list. Returns the unfinished
+/// files that are left of them.
+fn forget_downloads(tx: &Transaction, win: i64, since: i64) -> Result<Vec<String>, ProfileError> {
+    let which = "FROM downloads WHERE win = ?1 AND COALESCE(finished, ?2) >= ?2";
+    let mut stmt = tx.prepare(&format!("SELECT path {which} AND state <> 'done' AND path IS NOT NULL"))?;
+    let parts = stmt.query_map([win, since], |r| r.get::<_, String>(0))?.flatten().collect();
+    tx.execute(&format!("DELETE {which}"), [win, since])?;
+    Ok(parts)
+}
+
 impl Profile {
     fn writing(&mut self) -> Result<Transaction<'_>, ProfileError> {
         Ok(self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
@@ -245,17 +291,12 @@ impl Profile {
     /// time, so their tabs stay, without the pages before.
     pub fn forget_others(&mut self, since: Option<SystemTime>, ending: bool) -> Result<(), ProfileError> {
         let (dir, me) = (self.dir.clone(), self.me());
-        let since = since.map_or(i64::MIN, |t| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64));
+        let since = since_ms(since);
         let mut parts: Vec<String> = Vec::new();
         let tx = self.writing()?;
         // (At the very end the others are done, even if their processes haven't gone yet.)
         for r in rows(&tx, &dir, me)?.into_iter().filter(|r| if ending { Some(r.id) != me } else { !r.live }) {
-            {
-                let which = "FROM downloads WHERE win = ?1 AND COALESCE(finished, ?2) >= ?2";
-                let mut stmt = tx.prepare(&format!("SELECT path {which} AND state <> 'done' AND path IS NOT NULL"))?;
-                parts.extend(stmt.query_map([r.id, since], |r| r.get::<_, String>(0))?.flatten());
-                tx.execute(&format!("DELETE {which}"), [r.id, since])?;
-            }
+            parts.extend(forget_downloads(&tx, r.id, since)?);
             if !ending {
                 if r.closed.is_some() {
                     forget(&tx, &dir, r.id)?;
@@ -273,6 +314,39 @@ impl Profile {
             }
         }
         tx.execute("DELETE FROM inbox WHERE win NOT IN (SELECT id FROM windows)", [])?;
+        stamp(&tx, News::Downloads)?;
+        tx.commit()?;
+        parts.into_iter().map(PathBuf::from).for_each(|p| crate::downloads::remove_part(&p));
+        Ok(())
+    }
+
+    /// Has another window do something with one of its downloads. If that window doesn't run,
+    /// what it had comes back, for this one to go on with.
+    pub fn order(&mut self, win: i64, order: Order) -> Result<Vec<Item>, ProfileError> {
+        if self.others()?.iter().any(|r| r.id == win) {
+            self.say(win, &Word::Download(order))?;
+            return Ok(Vec::new());
+        }
+        let me = self.me().ok_or(ProfileError::NoWindow)?;
+        let items = self.downloads_where("win = ?1", win)?;
+        // (Until this window saves its list, they stay in it under other places.)
+        let sql = "UPDATE downloads SET win = ?1, pos = pos + (win + 1) * 1000000 WHERE win = ?2";
+        self.conn.execute(sql, [me, win])?;
+        Ok(items)
+    }
+
+    /// Takes the downloads that finished since then off the lists of all other windows.
+    pub fn forget_downloads(&mut self, since: Option<SystemTime>) -> Result<(), ProfileError> {
+        for r in self.others()? {
+            self.say(r.id, &Word::Download(Order::ForgetSince(since)))?;
+        }
+        let (dir, me) = (self.dir.clone(), self.me());
+        let tx = self.writing()?;
+        let mut parts = Vec::new();
+        for r in rows(&tx, &dir, me)?.into_iter().filter(|r| !r.live) {
+            parts.extend(forget_downloads(&tx, r.id, since_ms(since))?);
+        }
+        stamp(&tx, News::Downloads)?;
         tx.commit()?;
         parts.into_iter().map(PathBuf::from).for_each(|p| crate::downloads::remove_part(&p));
         Ok(())
@@ -290,8 +364,9 @@ impl Profile {
 
     fn say(&self, to: i64, word: &Word) -> Result<i64, ProfileError> {
         let (what, url) = match word {
-            Word::Open(u) => ("open", Some(u.as_str())),
+            Word::Open(u) => ("open", Some(u.to_string())),
             Word::Close => ("close", None),
+            Word::Download(order) => ("download", Some(order.text())),
         };
         self.conn.execute("INSERT INTO inbox (win, what, url) VALUES (?1, ?2, ?3)", params![to, what, url])?;
         let id = self.conn.last_insert_rowid();
@@ -328,6 +403,7 @@ impl Profile {
                 .filter_map(|(what, url)| match what.as_str() {
                     "open" => link_from_outside(&url?).map(Word::Open),
                     "close" => Some(Word::Close),
+                    "download" => Order::read(&url?).map(Word::Download),
                     _ => None,
                 })
                 .collect()
