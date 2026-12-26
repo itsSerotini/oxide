@@ -523,7 +523,13 @@ pub(crate) fn paint<'a>(p: &[f64], bitmap: Option<&'a Bitmap>) -> Option<Ink<'a>
     let stops = |s: &[f64]| -> Option<Vec<GradientStop>> {
         let n = *s.first()? as usize;
         let s = s.get(1..n.checked_mul(5)?.checked_add(1)?)?;
-        Some(s.chunks_exact(5).map(|c| GradientStop::new(c[0].clamp(0.0, 1.0) as f32, color(c[1], c[2], c[3], c[4], alpha))).collect())
+        Some(
+            s.as_chunks::<5>()
+                .0
+                .iter()
+                .map(|c| GradientStop::new(c[0].clamp(0.0, 1.0) as f32, color(c[1], c[2], c[3], c[4], alpha)))
+                .collect(),
+        )
     };
     let mut within = None;
     let shader = match kind as u8 {

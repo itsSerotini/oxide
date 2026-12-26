@@ -1672,7 +1672,7 @@
   // <img>: numeric size (the rendered size once laid out, else the attribute).
   for (const k of ['width', 'height']) {
     Object.defineProperty(H.HTMLImageElement.prototype, k, accessor(
-      function () { const r = O.rect(this.__oxideId); if (r) return Math.round(r[k === 'width' ? 2 : 3]); const v = parseInt(O.getAttr(this.__oxideId, k), 10); return v >= 0 ? v : 0; },
+      function () { const r = O.rect(this.__oxideId); if (r) return Math.round(r[k === 'width' ? 2 : 3]); const v = parseInt(O.getAttr(this.__oxideId, k), 10); return v >= 0 ? v : (k === 'width' ? this.naturalWidth : this.naturalHeight) || 0; },
       function (v) { O.setAttr(this.__oxideId, k, String(Math.max(0, Math.trunc(Number(v)) || 0))); }));
   }
   // Image loading. The browser fetches images; an <img> asks for the one it shows when that

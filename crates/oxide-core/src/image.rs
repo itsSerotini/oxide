@@ -618,7 +618,12 @@ impl ImageStore {
 }
 
 fn looks_like_svg(bytes: &[u8], content_type: Option<&str>, url: &str) -> bool {
-    // (Pages have SVGs in them, and data can have anything: neither is one, whatever its address.)
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+    let head = head.trim_start_matches('\u{feff}').trim_start();
+    if head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg")) {
+        return true;
+    }
+    // Pages have SVGs in them, and data can have anything: neither is one, whatever its address.
     let is = |t: &str| content_type.is_some_and(|c| c.to_ascii_lowercase().contains(t));
     if is("html") || is("json") || is("javascript") {
         return false;
@@ -627,12 +632,7 @@ fn looks_like_svg(bytes: &[u8], content_type: Option<&str>, url: &str) -> bool {
         return true;
     }
     let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
-    if path.ends_with(".svg") {
-        return true;
-    }
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
-    let head = head.trim_start_matches('\u{feff}').trim_start();
-    head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg"))
+    path.ends_with(".svg")
 }
 
 /// What the page's process is to take a response for; `None` if it is nothing to show. The
@@ -1106,7 +1106,7 @@ pub(crate) mod tests {
             assert_eq!(kind_of(page, Some(t), "https://a.example/account/x.svg"), None, "{t}");
         }
         let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
-        for t in [None, Some("image/svg+xml"), Some("text/plain"), Some("application/octet-stream")] {
+        for t in [None, Some("image/svg+xml"), Some("text/html"), Some("text/plain"), Some("application/octet-stream")] {
             assert_eq!(kind_of(svg, t, "https://a.example/x.svg"), Some(PictureKind::Svg), "{t:?}");
         }
     }

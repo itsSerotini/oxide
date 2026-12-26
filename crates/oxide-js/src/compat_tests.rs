@@ -1023,7 +1023,7 @@ fn a_picture_says_how_it_is_fetched_and_what_became_of_it() {
     r.eval("i.crossOrigin = null").unwrap();
     assert_eq!(of(&mut r), "null null");
     // A long address is one like any other; one that is far too long is an error, not silence.
-    let mut asked = |r: &mut Runtime, n: usize| {
+    let asked = |r: &mut Runtime, n: usize| {
         r.eval(&format!("var got = ''; i.onerror = () => got = 'error'; i.src = 'data:image/png;base64,' + 'A'.repeat({n})")).unwrap();
         let n = r.take_requests().into_iter().filter(|q| matches!(q, crate::HostRequest::LoadImage { .. })).count();
         r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(10));
@@ -1031,6 +1031,12 @@ fn a_picture_says_how_it_is_fetched_and_what_became_of_it() {
     };
     assert_eq!(asked(&mut r, 3 << 20), (1, String::new()));
     assert_eq!(asked(&mut r, 33 << 20), (0, "error".into()));
+    // One that isn't on the page is as large as it is (`canvas.width = img.width`).
+    r.eval("var off = new Image(); off.src = 'https://example.test/off.png'").unwrap();
+    assert_eq!(r.eval("off.width + ' ' + off.height").unwrap(), "0 0");
+    r.image_loaded("https://example.test/off.png", Some((120.0, 90.0)), 1);
+    assert_eq!(r.eval("off.width + ' ' + off.height").unwrap(), "120 90");
+    assert_eq!(r.eval("off.width = 30; off.width + ' ' + off.height").unwrap(), "30 90");
 }
 
 #[test]
