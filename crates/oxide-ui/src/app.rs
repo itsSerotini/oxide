@@ -283,6 +283,15 @@ impl App {
             let filters = loader.start_filters(p.dir().join("Filters"), |f| prefs::set_filters(f, &shell.settings));
             shell.shield.filters = Some(filters);
         }
+        if let Some(p) = &profile {
+            let proxy = std::sync::Mutex::new(self.proxy.clone());
+            let wake = move || {
+                if let Ok(p) = proxy.lock() {
+                    let _ = p.send_event(Wake);
+                }
+            };
+            shell.history_page.finder = oxide_core::past::Finder::new(p.dir(), Arc::new(wake));
+        }
         shell.update.updates = Some(loader.start_updates(shell.settings.bool("updates.auto")));
         loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
         // Page layout runs on its own thread; it wakes the event loop when one is ready.
@@ -371,13 +380,14 @@ impl ApplicationHandler<Wake> for App {
             w.window.request_redraw();
         }
         if w.loader.downloads().take_news() {
-            w.shell.downloads.set(w.loader.downloads().items());
+            w.show_downloads();
             for id in w.loader.downloads().take_asks() {
                 w.ask_place(id, true);
             }
             changed = true;
         }
         changed |= w.settings_news();
+        changed |= w.shell.history_page.hear();
         // (A minimized window paints no frame that would.)
         w.apply_settings();
         // The user keeps the window for its downloads.
@@ -944,6 +954,18 @@ impl WindowState {
                     self.quitting = true;
                     self.close(event_loop, false);
                 }
+                Word::Download(order) => {
+                    use oxide_core::windows::Order;
+                    let list = self.loader.downloads();
+                    match *order {
+                        Order::Cancel(id) => list.cancel(id),
+                        Order::Retry(id) => list.retry(id),
+                        Order::Forget(id) => list.forget(id),
+                        Order::ForgetSince(t) => list.forget_since(t),
+                    }
+                    self.show_downloads();
+                    self.persist(false);
+                }
             }
         }
         // (A window that is put away may not get to paint, and the page loads all the same.)
@@ -954,6 +976,13 @@ impl WindowState {
     fn download_action(&mut self, a: crate::downloads::DownloadAction, event_loop: &ActiveEventLoop) {
         use crate::downloads::DownloadAction as D;
         let list = self.loader.downloads().clone();
+        let a = match a.id().filter(|id| id.elsewhere().is_some()) {
+            Some(id) => match self.download_elsewhere(a, id) {
+                Some(a) => a,
+                None => return self.window.request_redraw(),
+            },
+            None => a,
+        };
         let panel = &mut self.shell.downloads;
         match a {
             D::Allow(id) => list.allow(id),
@@ -962,7 +991,12 @@ impl WindowState {
             D::Cancel(id) => list.cancel(id),
             D::Retry(id) => list.retry(id),
             D::Forget(id) => list.forget(id),
-            D::ForgetAll => list.forget_since(None),
+            D::ForgetAll => {
+                list.forget_since(None);
+                if let Some(Err(e)) = self.profile.as_mut().map(|p| p.forget_downloads(None)) {
+                    tracing::warn!(error = %e, "couldn't clear other windows' downloads");
+                }
+            }
             D::Open(id) | D::Run(id) | D::Reveal(id) if list.file_of(id).is_none() => {
                 panel.gone.insert(id);
                 panel.confirm = None;
@@ -983,8 +1017,55 @@ impl WindowState {
             }
             D::Quit => return self.close(event_loop, true),
         }
-        self.shell.downloads.set(list.items());
+        self.show_downloads();
         self.window.request_redraw();
+    }
+
+    /// Does something with a download of another window. If that one is gone, the download is
+    /// this one's now, and what is still to be done with it is returned.
+    fn download_elsewhere(
+        &mut self,
+        a: crate::downloads::DownloadAction,
+        id: oxide_core::downloads::DownloadId,
+    ) -> Option<crate::downloads::DownloadAction> {
+        use crate::downloads::DownloadAction as D;
+        use oxide_core::downloads::{self, State};
+        use oxide_core::windows::Order;
+        let (win, no) = id.elsewhere()?;
+        let order = match a {
+            D::Cancel(_) => Order::Cancel(no),
+            D::Retry(_) => Order::Retry(no),
+            D::Forget(_) => Order::Forget(no),
+            _ => {
+                // Its file is there for all.
+                let panel = &mut self.shell.downloads;
+                let item = panel.items.iter().find(|i| i.id == id && i.state == State::Done);
+                let Some(path) = item.and_then(|i| i.path.clone()).filter(|p| p.is_file()) else {
+                    panel.gone.insert(id);
+                    panel.confirm = None;
+                    return None;
+                };
+                match a {
+                    D::Open(_) if !downloads::open_file(&path, false) => panel.confirm = Some(id),
+                    // Only what was asked about.
+                    D::Run(_) if panel.confirm.take() == Some(id) => drop(downloads::open_file(&path, true)),
+                    D::Reveal(_) => downloads::reveal_file(&path),
+                    _ => {}
+                }
+                return None;
+            }
+        };
+        match self.profile.as_mut()?.order(win, order) {
+            Ok(items) => {
+                self.prefs.elsewhere.retain(|i| !items.iter().any(|n| n.id == i.id));
+                let numbers = self.loader.downloads().restore(items);
+                numbers.into_iter().find(|(old, _)| *old == id).map(|(_, new)| a.with(new))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "couldn't tell another window what to do with a download");
+                None
+            }
+        }
     }
 
     fn update_action(&mut self, a: crate::updates::UpdateAction, event_loop: &ActiveEventLoop) {
@@ -1048,7 +1129,6 @@ impl WindowState {
         let since = choice.range.since(std::time::SystemTime::now());
         if choice.history {
             self.loader.downloads().forget_since(since);
-            self.shell.downloads.set(self.loader.downloads().items());
             match self.profile.as_mut() {
                 Some(profile) => {
                     // Record pending visits first, so the range covers them too.
@@ -1058,14 +1138,19 @@ impl WindowState {
                         tracing::warn!(error = %e, "couldn't clear history");
                     }
                     self.shell.browser.history = profile.history().unwrap_or_default();
-                    // Windows that aren't open have some of it, too.
-                    if let Err(e) = profile.forget_others(since, self.prefs.forget_past) {
+                    self.shell.browser.bookmarks = profile.bookmarks().unwrap_or_else(|_| self.shell.browser.bookmarks.clone());
+                    // Windows that aren't open have some of it, too, and the list of downloads is
+                    // that of all.
+                    let told = if self.prefs.forget_past { Ok(()) } else { profile.forget_downloads(since) };
+                    if let Err(e) = told.and_then(|()| profile.forget_others(since, self.prefs.forget_past)) {
                         tracing::warn!(error = %e, "couldn't clear what other windows left");
                     }
                 }
                 // Without a profile there are no visit times: clear it all.
                 None => self.shell.browser.clear_history(),
             }
+            self.show_downloads();
+            self.shell.history_page.changed();
         }
         let net = self.loader.net();
         if choice.cache {
@@ -1096,8 +1181,21 @@ impl WindowState {
     fn persist(&mut self, force: bool) -> Option<Instant> {
         let profile = self.profile.as_mut()?;
         let changes = self.shell.browser.take_profile_changes();
-        if let Err(e) = profile.apply(&changes) {
-            tracing::warn!(error = %e, "couldn't save history or bookmarks");
+        match profile.apply(&changes) {
+            Ok(now) => {
+                // As they are with what other windows did.
+                if let Some(b) = now.bookmarks {
+                    self.shell.browser.bookmarks = b;
+                    self.shell.bookmarks_page.changed();
+                }
+                if let Some(h) = now.history {
+                    self.shell.browser.history = h;
+                    self.shell.history_page.changed();
+                    self.shell.palette.invalidate();
+                    self.window.request_redraw();
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "couldn't save history or bookmarks"),
         }
         if let Some(items) = self.loader.downloads().changed_since(&mut self.downloads_saved)
             && let Err(e) = profile.save_downloads(&items)
@@ -1306,6 +1404,7 @@ impl WindowState {
             Action::Popups(a) => return self.popup_action(a),
             Action::AllowPlain(tab) => return self.allow_plain(tab),
             Action::Download(a) => return self.download_action(a, event_loop),
+            Action::MarkFile(a) => return self.mark_file(a),
             Action::Shield(a) => return self.shield_action(a, event_loop),
             Action::Update(a) => return self.update_action(a, event_loop),
             Action::PageMenu { tab, act } => return self.menu_action(tab, act),
@@ -1612,6 +1711,8 @@ impl WindowState {
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => pal.hide(),
                 Key::Named(NamedKey::Enter) => {
+                    // (Of all that was typed, also since the last picture.)
+                    pal.refresh(&self.shell.browser, &self.shell.settings);
                     if let Some(a) = pal.selected_action() {
                         self.apply(Action::Palette(a), event_loop);
                     }
@@ -1620,6 +1721,8 @@ impl WindowState {
                 Key::Named(NamedKey::ArrowUp) => pal.move_selection(-1, rows),
                 Key::Named(NamedKey::Tab) => pal.move_selection(if shift { -1 } else { 1 }, rows),
                 Key::Named(NamedKey::Backspace) => pal.backspace(ctrl),
+                Key::Named(NamedKey::Delete) if pal.completion.is_some() => pal.backspace(false),
+                Key::Named(NamedKey::ArrowRight | NamedKey::End) => drop(pal.accept()),
                 _ if ctrl && char_key == "a" => pal.select_all(),
                 _ if matches!(cmd, Some(Command::Palette | Command::OpenAddress)) => pal.hide(),
                 _ if !ctrl && !alt || (ctrl && alt) => {
@@ -1681,6 +1784,22 @@ impl WindowState {
                     }
                 }
                 _ => self.shell.page_menu = None,
+            }
+            return;
+        }
+
+        if let Some(menu) = self.shell.bar_menu.as_mut() {
+            let marks = &self.shell.browser.bookmarks;
+            match &event.logical_key {
+                Key::Named(NamedKey::ArrowDown) => menu.step(marks, 1),
+                Key::Named(NamedKey::ArrowUp) => menu.step(marks, -1),
+                Key::Named(NamedKey::ArrowLeft) => drop(menu.leave()),
+                Key::Named(k @ (NamedKey::ArrowRight | NamedKey::Enter | NamedKey::Space)) => {
+                    if let Some(a) = menu.choose(marks, *k == NamedKey::ArrowRight, ctrl) {
+                        self.apply(a, event_loop);
+                    }
+                }
+                _ => self.shell.bar_menu = None,
             }
             return;
         }

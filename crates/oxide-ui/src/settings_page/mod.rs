@@ -267,6 +267,7 @@ const MAX_FOUND: usize = 40;
 pub fn draw(ui: &mut Ui, shell: &mut Shell, (tab, url): (TabId, &str), frame: Rect, scroll: f32, actions: &mut Vec<Action>) -> f32 {
     let tk = ui.theme.tokens;
     let p = *ui.theme.p();
+    let find = shell.takes_search(tab);
     let mut st = std::mem::take(&mut shell.settings_page);
     if st.urls.get(&tab).is_none_or(|u| u != url) {
         st.urls.insert(tab, url.into());
@@ -292,7 +293,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, (tab, url): (TabId, &str), frame: Re
 
     let search = Rect::new(nav_x, nav_y, if wide { nav_w } else { w }, tk.size.omnibox);
     let q = page.st.query.clone();
-    if std::mem::take(&mut page.st.start) {
+    if std::mem::take(&mut page.st.start) || find {
         (page.ui.state.focus, page.ui.state.focus_visible) = (Some(id("settings.search")), false);
     }
     let out = text_field(page.ui, id("settings.search"), search, &q, Options { hint: "Search settings", ..Options::default() });

@@ -34,6 +34,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     let strip_h = if at == TabsAt::Top { (tk.size.titlebar * sb_t).round() } else { 0.0 };
     let bar_h = (tk.size.titlebar * (1.0 - zen_t)).round();
     let top_h = strip_h + bar_h;
+    let marks_h = crate::library::bar::height(ui, shell);
     let framed = sb_t * (1.0 - zen_t);
     let inset = (tk.size.viewport_inset * framed).round();
     let radius = tk.radius.md * framed;
@@ -53,7 +54,12 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
         TabsAt::Right => (inset, side_w),
         TabsAt::Top => (inset, inset),
     };
-    let area = Rect::new(left, top_h, w - left - right, h - top_h - inset);
+    let area = Rect::new(left, top_h + marks_h, w - left - right, h - top_h - marks_h - inset);
+    if marks_h > 0.5 {
+        let end = if at == TabsAt::Right { side_w } else { 0.0 };
+        let from = if at == TabsAt::Left { side_w } else { 0.0 };
+        crate::library::bar::draw(ui, shell, Rect::new(from, top_h, w - from - end, marks_h), actions);
+    }
     crate::devtools::begin_frame(shell);
     let dock_t = ui.animate(id("devtools"), if shell.devtools.open { 1.0 } else { 0.0 }, tk.motion.base);
     let (page_area, dock) = crate::devtools::split(&shell.devtools, area, dock_t, tk.space.s1);
@@ -64,6 +70,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     let covered = std::mem::replace(&mut ui.covered, shell.arrange.is_open());
     viewport(ui, shell, page_area, radius, framed, actions);
     ui.covered = covered;
+    shell.focus_search = false;
 
     if bar_h > 0.5 {
         let x = if at == TabsAt::Left { side_w } else { 0.0 };
@@ -95,6 +102,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     crate::select_popup::draw(ui, shell, w, h, actions);
     crate::pickers::draw(ui, shell, w, h, actions);
     crate::page_menu::draw(ui, shell, w, h, actions);
+    crate::library::bar::draw_menu(ui, shell, w, h, actions);
     ui.set_layer(LAYER_OVERLAY + 2);
     palette(ui, shell, w, h, actions);
     arrange::draw(ui, shell, w, h, actions);
@@ -185,6 +193,8 @@ pub fn favicon(ui: &mut Ui, url: &str, r: Rect, bg: Color, opacity: f32) {
         "oxide://tokens" => Some(Icon::Layers),
         "oxide://blank" => Some(Icon::Globe),
         u if u.starts_with("oxide://settings") => Some(Icon::Settings),
+        "oxide://history" => Some(Icon::History),
+        "oxide://bookmarks" => Some(Icon::Bookmark),
         u if u.starts_with("oxide://") => Some(Icon::Shield),
         _ => None,
     };
@@ -1116,6 +1126,12 @@ fn palette(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Act
         let x = if m.width > text_r.w { text_r.right() - m.width - 2.0 } else { text_r.x };
         let prev_t = ui.push_clip(text_r.inset_xy(0.0, 0.0));
         ui.text_at(&style, &pal.query, x, ty, p.text_primary.fade(t));
+        // What finishes the address: selected, as the next key takes its place.
+        if let Some(c) = pal.completion.as_ref().filter(|_| pal.selected == 0) {
+            let rest = Rect::new(x + m.width, ty, ui.measure(&style, &c.rest).width, style.line_height);
+            ui.fill(rest, p.accent.fade(0.28 * t), 0.0);
+            ui.text_at(&style, &c.rest, rest.x, ty, p.text_primary.fade(t));
+        }
         ui.restore_clip(prev_t);
     }
     // Caret, blinking from the moment the palette opened.

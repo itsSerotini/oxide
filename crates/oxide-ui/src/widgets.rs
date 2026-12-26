@@ -38,6 +38,29 @@ pub fn button_width(ui: &mut Ui, label: &str) -> f32 {
     (ui.measure(&tk.type_.title, label).width + tk.space.s8).ceil()
 }
 
+/// The box of a checkbox alone. Returns whether it was clicked.
+pub fn tick(ui: &mut Ui, id: Id, r: Rect, on: bool) -> bool {
+    let tk = ui.theme.tokens;
+    let resp = ui.interact(id, r.inset(-tk.space.s1), true);
+    tick_box(ui, r, on, (resp.hover_t, resp.press_t));
+    if resp.focused {
+        ui.focus_ring(r, tk.radius.xs);
+    }
+    resp.clicked
+}
+
+fn tick_box(ui: &mut Ui, b: Rect, on: bool, (hover_t, press_t): (f32, f32)) {
+    let radius = ui.theme.tokens.radius.xs;
+    let p = *ui.theme.p();
+    if on {
+        ui.fill(b, p.accent, radius);
+        ui.icon(Icon::Check, b.inset(1.0), p.on_accent, 1.0, p.accent);
+    } else {
+        let fill = ui.theme.interactive_fill(p.bg_surface, hover_t, press_t);
+        ui.panel(b, fill, radius, p.border_strong);
+    }
+}
+
 /// A checkbox row: box, title and an optional secondary line. The whole row toggles.
 /// Returns the row's height.
 /// `at` gives the row's left, top and width (its height is computed).
@@ -54,13 +77,7 @@ pub fn checkbox(ui: &mut Ui, id: Id, at: Rect, value: &mut bool, title: &str, de
     }
     let size = tk.space.s4;
     let b = Rect::new(x, y + (ts.line_height - size) * 0.5, size, size);
-    if *value {
-        ui.fill(b, p.accent, tk.radius.xs);
-        ui.icon(Icon::Check, b.inset(1.0), p.on_accent, 1.0, p.accent);
-    } else {
-        let fill = ui.theme.interactive_fill(p.bg_surface, resp.hover_t, resp.press_t);
-        ui.panel(b, fill, tk.radius.xs, p.border_strong);
-    }
+    tick_box(ui, b, *value, (resp.hover_t, resp.press_t));
     if resp.focused {
         ui.focus_ring(b, tk.radius.xs);
     }

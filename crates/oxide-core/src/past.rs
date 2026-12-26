@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use rusqlite::Connection;
 
+use crate::HistoryEntry;
 use crate::loader::Waker;
 
 /// A page the user was at on a day.
@@ -79,9 +80,30 @@ pub fn find(conn: &Connection, wanted: &Wanted, stop: impl Fn() -> bool) -> rusq
             out.more = true;
             break;
         }
+        // (In one line: a page may have put breaks in its title.)
+        let title = title.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
         out.visits.push(Visited { url, title, day, time });
     }
     Ok(Some(out))
+}
+
+/// The same without a profile: of what is in memory, where only the last visit is known.
+pub fn in_memory(history: &[HistoryEntry], wanted: &Wanted) -> Found {
+    let look = || -> rusqlite::Result<Option<Found>> {
+        let mut conn = Connection::open_in_memory()?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE history (url TEXT PRIMARY KEY, title TEXT NOT NULL);
+             CREATE TABLE visits (id INTEGER PRIMARY KEY, url TEXT NOT NULL, at INTEGER NOT NULL);",
+        )?;
+        for h in history.iter().rev() {
+            tx.execute("INSERT OR IGNORE INTO history (url, title) VALUES (?1, ?2)", [&h.url, &h.title])?;
+            tx.execute("INSERT INTO visits (url, at) VALUES (?1, ?2)", rusqlite::params![h.url, h.last])?;
+        }
+        tx.commit()?;
+        find(&conn, wanted, || false)
+    };
+    look().ok().flatten().unwrap_or(Found { no: wanted.no, ..Default::default() })
 }
 
 /// Looks for what the page wants, off the window's thread.

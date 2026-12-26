@@ -134,6 +134,19 @@ pub enum Action {
     Download(crate::downloads::DownloadAction),
     Shield(crate::shield::ShieldAction),
     Update(crate::updates::UpdateAction),
+    /// The user goes to an address of theirs: from the history or a bookmark.
+    Go {
+        url: String,
+        new_tab: bool,
+    },
+    /// Every visit to these addresses is forgotten, or those of a day.
+    ForgetVisits(Vec<String>),
+    ForgetDay(String),
+    Marks(oxide_core::bookmarks::Edit),
+    /// Shows a bookmark on their page, to be changed.
+    EditMark(i64),
+    /// Bookmarks come from a file, or go to one (`app.rs`).
+    MarkFile(crate::library::bookmarks::FileAction),
     /// A choice in the menu of a page's link or picture (`app.rs`).
     PageMenu {
         tab: TabId,
@@ -182,6 +195,10 @@ pub struct Shell {
     /// What the user has set. Changes count from the next frame on.
     pub settings: Settings,
     pub settings_page: crate::settings_page::SettingsPage,
+    pub history_page: crate::library::history::HistoryPage,
+    pub bookmarks_page: crate::library::bookmarks::BookmarksPage,
+    /// The list of a folder on the bar with bookmarks.
+    pub bar_menu: Option<crate::library::bar::Menu>,
     pub system_theme: ThemeMode,
     theme: std::cell::Cell<Option<(u64, ThemeMode, bool, Theme)>>,
     /// What a button that is pointed at is for, and where it is; and since when.
@@ -267,6 +284,9 @@ impl Shell {
             browser,
             settings: Settings::default(),
             settings_page: Default::default(),
+            history_page: Default::default(),
+            bookmarks_page: Default::default(),
+            bar_menu: None,
             system_theme,
             theme: Default::default(),
             tip: None,
@@ -426,18 +446,29 @@ impl Shell {
     }
 
     fn toggle_bookmark(&mut self) {
+        use oxide_core::bookmarks::{BAR, Edit, OTHER};
         if let Some(t) = self.browser.active_tab() {
             let (url, title) = (t.url().to_string(), t.title.clone());
-            let on = !self.is_bookmarked();
-            self.browser.set_bookmark(&url, &title, on);
+            let parent = if self.settings.get("bookmarks.folder") == "other" { OTHER } else { BAR };
+            let edit = if self.is_bookmarked() { Edit::Remove(url) } else { Edit::Add { parent, at: None, url, title } };
+            self.edit_bookmarks(edit);
         }
     }
 
     pub fn is_bookmarked(&self) -> bool {
-        self.browser.active_tab().is_some_and(|t| self.browser.bookmarks.iter().any(|b| b.url == t.url()))
+        self.browser.active_tab().is_some_and(|t| self.browser.is_bookmarked(t.url()))
     }
 
-    /// Applies an action; returns a window action for the event loop if one is needed.
+    pub fn edit_bookmarks(&mut self, edit: oxide_core::bookmarks::Edit) -> bool {
+        self.bookmarks_page.changed();
+        self.browser.edit_bookmarks(edit)
+    }
+
+    /// Whether the search field of the window's own page in `tab` is to get the keyboard now.
+    pub fn takes_search(&mut self, tab: TabId) -> bool {
+        self.browser.workspace().active == Some(tab) && std::mem::take(&mut self.focus_search)
+    }
+
     /// The navigation and page shown in a tab or frame.
     pub fn page_of(&self, id: TabId) -> Option<(u64, std::sync::Arc<oxide_core::page::Page>)> {
         if let Some(f) = self.frames.get(id) {
@@ -460,6 +491,7 @@ impl Shell {
         Some(f(&self.layouts.get(&id)?.list, &s))
     }
 
+    /// Applies an action; returns a window action for the event loop if one is needed.
     pub fn apply(&mut self, action: Action, now: Instant) -> Option<WindowAction> {
         let active = self.browser.workspace().active;
         match action {
@@ -507,6 +539,7 @@ impl Shell {
             | Action::ClearData(_)
             | Action::SelectOption { .. }
             | Action::Download(_)
+            | Action::MarkFile(_)
             | Action::Shield(_)
             | Action::Update(_)
             | Action::Settings(_)
@@ -534,6 +567,36 @@ impl Shell {
                 }
             }
             Action::OpenSettings(section) => self.open_settings(section),
+            Action::Go { url, new_tab } => {
+                self.bar_menu = None;
+                match active.filter(|_| !new_tab) {
+                    Some(id) => {
+                        self.browser.navigate(id, &url);
+                        self.page_scroll.remove(&id);
+                    }
+                    None => drop(self.browser.open_tab(&url)),
+                }
+            }
+            Action::ForgetVisits(urls) => {
+                self.browser.forget_visits(urls);
+                self.history_page.changed();
+            }
+            Action::ForgetDay(day) => {
+                // (With a profile, that says what is left.)
+                if self.history_page.finder.is_none() {
+                    let wanted = oxide_core::past::Wanted { most: usize::MAX, ..Default::default() };
+                    let found = oxide_core::past::in_memory(&self.browser.history, &wanted);
+                    let of_day = found.visits.into_iter().filter(|v| v.day == day).map(|v| v.url);
+                    self.browser.forget_visits(of_day.collect());
+                }
+                self.browser.forget_day(day);
+                self.history_page.changed();
+            }
+            Action::Marks(edit) => drop(self.edit_bookmarks(edit)),
+            Action::EditMark(id) => {
+                self.bookmarks_page.edit(&self.browser.bookmarks, id);
+                self.open_internal("oxide://bookmarks");
+            }
             Action::SidebarWidth(w) => {
                 let s = crate::tokens::Sizes::DEFAULT;
                 let w = Spacing::snap(w.clamp(s.sidebar_min, s.sidebar_max));
@@ -653,8 +716,10 @@ impl Shell {
                     self.find.step(id, if cmd == Command::FindNext { 1 } else { -1 }, self.settings.bool("find.case"));
                 }
             }
-            Command::History => self.open_internal("oxide://history"),
-            Command::Bookmarks => self.open_internal("oxide://bookmarks"),
+            Command::History | Command::Bookmarks => {
+                self.open_internal(if cmd == Command::History { "oxide://history" } else { "oxide://bookmarks" });
+                self.focus_search = true;
+            }
             Command::ToggleBookmarksBar => {
                 let on = self.settings.bool("layout.bookmarks");
                 self.settings.set("layout.bookmarks", if on { "0" } else { "1" });

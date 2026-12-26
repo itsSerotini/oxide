@@ -20,6 +20,7 @@ pub mod fuzzy;
 pub mod gradient;
 pub mod icons;
 pub mod layout;
+pub mod library;
 pub mod motion;
 pub mod page_menu;
 pub mod pages;

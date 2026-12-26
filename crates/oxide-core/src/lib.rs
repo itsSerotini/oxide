@@ -367,6 +367,8 @@ pub fn title_for_url(url: &str) -> String {
         "oxide://blank" => return "Empty Page".into(),
         "oxide://settings" => return "Settings".into(),
         u if u.starts_with("oxide://settings/") => return "Settings".into(),
+        "oxide://history" => return "History".into(),
+        "oxide://bookmarks" => return "Bookmarks".into(),
         _ => {}
     }
     site_name(url)
@@ -1164,7 +1166,7 @@ mod tests {
     fn no_page_opens_a_page_of_the_browser() {
         let mut b = Browser::with_demo_session();
         let tab = b.open_tab("https://a.test/");
-        for url in ["oxide://settings", " OXIDE://settings/privacy", "oxide:settings"] {
+        for url in ["oxide://settings", " OXIDE://settings/privacy", "oxide:settings", "oxide://history", "\toxide://bookmarks"] {
             b.navigate_with(tab, url, None, Some("a.test".into()));
             assert_eq!(b.tab(tab).unwrap().url(), "https://a.test/");
             let new = b.open_tab_for(url, Some("a.test".into()));

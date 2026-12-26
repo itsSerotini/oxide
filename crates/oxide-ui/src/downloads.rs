@@ -51,19 +51,59 @@ pub struct DownloadsPanel {
     pub misplaced: Option<DownloadId>,
 }
 
+impl DownloadAction {
+    /// The download it is about.
+    pub fn id(&self) -> Option<DownloadId> {
+        match self {
+            Self::Allow(id) | Self::AllowAs(id, _) | Self::Cancel(id) | Self::Retry(id) | Self::Forget(id) => Some(*id),
+            Self::Open(id) | Self::Run(id) | Self::Reveal(id) => Some(*id),
+            Self::ForgetAll | Self::Quit => None,
+        }
+    }
+
+    /// The same about another one.
+    pub fn with(self, id: DownloadId) -> Self {
+        match self {
+            Self::Allow(_) => Self::Allow(id),
+            Self::AllowAs(_, to) => Self::AllowAs(id, to),
+            Self::Cancel(_) => Self::Cancel(id),
+            Self::Retry(_) => Self::Retry(id),
+            Self::Forget(_) => Self::Forget(id),
+            Self::Open(_) => Self::Open(id),
+            Self::Run(_) => Self::Run(id),
+            Self::Reveal(_) => Self::Reveal(id),
+            Self::ForgetAll | Self::Quit => self,
+        }
+    }
+}
+
+/// One list of what this window has and what others do: those on their way first, then the
+/// newest.
+pub fn together(own: Vec<Item>, others: &[Item]) -> Vec<Item> {
+    if others.is_empty() {
+        return own;
+    }
+    let mut all = own;
+    all.extend(others.iter().cloned());
+    all.sort_by_key(|i| std::cmp::Reverse((matches!(i.state, State::Asking | State::Running), i.finished)));
+    all
+}
+
 impl DownloadsPanel {
     /// Takes over the list. It opens for new downloads.
     pub fn set(&mut self, items: Vec<Item>) {
         let known: HashSet<DownloadId> = self.items.iter().map(|i| i.id).collect();
-        self.open |= items.iter().any(|i| matches!(i.state, State::Asking | State::Running) && !known.contains(&i.id));
+        let new = |i: &Item| matches!(i.state, State::Asking | State::Running) && !known.contains(&i.id) && i.id.elsewhere().is_none();
+        self.open |= items.iter().any(new);
         self.confirm = self.confirm.filter(|c| items.iter().any(|i| i.id == *c));
-        self.quitting &= items.iter().any(Item::is_active);
+        self.quitting &= items.iter().any(|i| i.is_active() && i.id.elsewhere().is_none());
         self.places.retain(|id, _| items.iter().any(|i| i.id == *id && i.state == State::Asking));
         self.items = items;
     }
 
+    /// How many are on their way to this window, which can't close without stopping them.
     pub fn active(&self) -> usize {
-        self.items.iter().filter(|i| i.is_active()).count()
+        self.items.iter().filter(|i| i.is_active() && i.id.elsewhere().is_none()).count()
     }
 
     /// How far the running ones are, together (`None`: none is running, or nobody knows).

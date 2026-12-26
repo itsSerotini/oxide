@@ -28,6 +28,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         && !shell.arrange.is_open()
         && shell.select.is_none()
         && shell.picker.is_none()
+        && shell.bar_menu.is_none()
         && let Some(m) = ui.input.mouse.filter(|m| frame.contains(*m))
         && !shell.over.iter().any(|r| r.contains(m))
         && !(tab.url().starts_with("oxide://settings") && shell.settings_page.takes_wheel(m))
@@ -98,6 +99,8 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
             url if url == "oxide://settings" || url.starts_with("oxide://settings/") => {
                 crate::settings_page::draw(ui, shell, (tab.id, url), frame, scroll, actions)
             }
+            "oxide://history" => crate::library::history::draw(ui, shell, tab.id, frame, scroll, actions),
+            "oxide://bookmarks" => crate::library::bookmarks::draw(ui, shell, tab.id, frame, scroll, actions),
             _ if matches!(tab.load, LoadState::Loaded(_)) => {
                 let before = ui.begin_zoom(zoom);
                 ui.begin_page(crate::chrome::LAYER_BASE);

@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use oxide_core::TabId;
 use oxide_core::downloads::DownloadId;
-use oxide_core::profile::Profile;
+use oxide_core::profile::{News, Profile};
 use oxide_css::media::MediaContext;
 use oxide_net::filter::Lists;
 use oxide_net::{Autoplay, CookiePolicy, HttpsMode, Policy, SitePolicy};
 use winit::event_loop::EventLoopProxy;
 
 use crate::clear_data::ClearData;
+use crate::library::bookmarks::FileAction;
 use crate::popups::PopupAction;
 use crate::settings::{Change, Settings, file, look};
 use crate::settings_page::{SettingsAction, What};
@@ -42,6 +43,9 @@ pub(super) enum Done {
     Files((TabId, u64, oxide_html::NodeId), Option<Vec<PathBuf>>),
     Standing(oxide_core::default_browser::Standing),
     Chose(Result<(), String>),
+    /// Bookmarks of a file.
+    Marks(Result<oxide_core::bookmark_file::Read, String>),
+    WroteMarks(Result<PathBuf, String>),
 }
 
 pub(super) struct Prefs {
@@ -52,6 +56,10 @@ pub(super) struct Prefs {
     news: Arc<AtomicBool>,
     /// Another window or program has told this one something.
     pub(super) words: Arc<AtomicBool>,
+    /// The bookmarks, the history or the downloads aren't what they were.
+    others: Arc<[AtomicBool; 3]>,
+    /// The downloads of other windows.
+    pub(super) elsewhere: Vec<oxide_core::downloads::Item>,
     done: (Sender<Done>, Receiver<Done>),
     /// A window of the system is open.
     pub(super) asking: bool,
@@ -81,10 +89,20 @@ impl Prefs {
 
     pub(super) fn new(proxy: EventLoopProxy<Wake>, profile: Option<&Profile>, open: Option<std::fs::File>) -> Self {
         let (news, words) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        // (What others have in their lists is looked up at the start.)
+        let others = Arc::new([const { AtomicBool::new(false) }; 3]);
+        others[2].store(profile.is_some(), Ordering::SeqCst);
         if let Some(p) = profile {
-            let (news, words, proxy) = (news.clone(), words.clone(), proxy.clone());
-            p.watch(move |settings| {
-                if settings { &news } else { &words }.store(true, Ordering::SeqCst);
+            let (news, words, others, proxy) = (news.clone(), words.clone(), others.clone(), proxy.clone());
+            p.watch(move |what| {
+                let of = match what {
+                    News::Settings => &*news,
+                    News::Words => &*words,
+                    News::Bookmarks => &others[0],
+                    News::History => &others[1],
+                    News::Downloads => &others[2],
+                };
+                of.store(true, Ordering::SeqCst);
                 proxy.send_event(Wake).is_ok()
             });
         }
@@ -93,6 +111,8 @@ impl Prefs {
             stored: Instant::now(),
             news,
             words,
+            others,
+            elsewhere: Vec::new(),
             done: std::sync::mpsc::channel(),
             asking: false,
             open,
@@ -204,7 +224,7 @@ fn ending(name: &str) -> Option<&str> {
 
 fn write_new(path: &Path, text: &str, replace: bool) -> Result<(), String> {
     // Whole or not at all: what is there goes only once the new one is written.
-    let file = if replace { path.with_extension("json.part") } else { path.to_path_buf() };
+    let file = if replace { path.with_added_extension("part") } else { path.to_path_buf() };
     let mut how = std::fs::OpenOptions::new();
     let how = if replace { how.create(true).truncate(true) } else { how.create_new(true) };
     let put = how.write(true).open(&file).and_then(|mut f| {
@@ -306,6 +326,7 @@ impl WindowState {
                 }
             }
         }
+        changed |= self.other_news();
         while let Ok(done) = self.prefs.done.1.try_recv() {
             changed = true;
             // (Those have no window of the system that is waited for.)
@@ -322,9 +343,16 @@ impl WindowState {
                 Done::Standing(s) => page.standing = Some(s),
                 Done::Chose(r) => page.unopened = r.err(),
                 Done::Files(to, paths) => self.give_files(to, paths),
+                Done::Marks(Err(e)) | Done::WroteMarks(Err(e)) => self.shell.bookmarks_page.note = Some(e),
+                Done::WroteMarks(Ok(path)) => self.shell.bookmarks_page.note = Some(format!("Written to {}", path.display())),
+                Done::Marks(Ok(read)) => {
+                    self.shell.bookmarks_page.imported(&read);
+                    let title = "Imported".into();
+                    self.shell.edit_bookmarks(oxide_core::bookmarks::Edit::Import { title, items: read.items });
+                }
                 Done::Place(id, None) => {
                     self.loader.downloads().cancel(id);
-                    self.shell.downloads.set(self.loader.downloads().items());
+                    self.show_downloads();
                 }
                 Done::Place(id, Some(path)) => {
                     // (The system has asked about a file that is there.)
@@ -333,11 +361,87 @@ impl WindowState {
                         remember_place(&mut self.shell.settings, &path);
                     }
                     self.shell.downloads.misplaced = (!good).then_some(id);
-                    self.shell.downloads.set(self.loader.downloads().items());
+                    self.show_downloads();
                 }
             }
         }
         changed
+    }
+
+    /// Takes over what other windows did to the bookmarks, the history and their downloads.
+    fn other_news(&mut self) -> bool {
+        let [marks, past, downloads] = [0, 1, 2].map(|i| self.prefs.others[i].swap(false, Ordering::SeqCst));
+        let Some(p) = &self.profile else { return false };
+        // (If something can't be read now, what there is stays.)
+        if marks && let Ok(b) = p.bookmarks() {
+            self.shell.browser.bookmarks = b;
+            self.shell.bookmarks_page.changed();
+        }
+        if past && let Ok(h) = p.history() {
+            self.shell.browser.history = h;
+            self.shell.history_page.changed();
+        }
+        if downloads && let Ok(d) = p.other_downloads() {
+            self.prefs.elsewhere = d;
+            self.show_downloads();
+        }
+        if marks || past {
+            self.shell.palette.invalidate();
+        }
+        marks || past || downloads
+    }
+
+    /// The list of downloads, with those of other windows.
+    pub(super) fn show_downloads(&mut self) {
+        self.shell.downloads.set(crate::downloads::together(self.loader.downloads().items(), &self.prefs.elsewhere));
+    }
+
+    pub(super) fn mark_file(&mut self, a: FileAction) {
+        use oxide_core::bookmark_file;
+        // Off the screen nobody can choose one: a test says which.
+        let chosen =
+            |p: Option<PathBuf>| p.or_else(|| std::env::var_os("OXIDE_CHOOSE").filter(|_| self.capture.is_some()).map(PathBuf::from));
+        let read = |path: &Path| {
+            let mut bytes = Vec::new();
+            let f = std::fs::File::open(path).map_err(|e| format!("The file couldn't be read: {e}"))?;
+            f.take(bookmark_file::MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("The file couldn't be read: {e}"))?;
+            if bytes.len() > bookmark_file::MAX_BYTES {
+                return Err("The file is too large.".into());
+            }
+            bookmark_file::read(&bytes)
+                .ok_or_else(|| "This isn't a file with bookmarks: a browser writes one as it exports them.".to_string())
+        };
+        match a {
+            FileAction::Import(path) => match chosen(path) {
+                Some(path) => self.prefs.background(move || Done::Marks(read(&path))),
+                #[cfg(windows)]
+                None => self.ask_path(
+                    |d| d.add_filter("Bookmarks", &["html", "htm"]).add_filter("All files", &["*"]),
+                    |d| d.pick_file(),
+                    move |path| Done::Marks(read(&path)),
+                    Done::Nothing,
+                ),
+                #[cfg(not(windows))]
+                None => {}
+            },
+            FileAction::Export(path) => {
+                let marks = self.shell.browser.bookmarks.clone();
+                match path {
+                    Some(path) => {
+                        self.prefs.background(move || Done::WroteMarks(write_new(&path, &marks.to_file(), false).map(|()| path)));
+                    }
+                    #[cfg(windows)]
+                    None => self.ask_path(
+                        |d| d.set_file_name("Bookmarks.html").add_filter("Bookmarks", &["html"]),
+                        |d| d.save_file(),
+                        move |path| Done::WroteMarks(write_new(&path, &marks.to_file(), true).map(|()| path)),
+                        Done::Nothing,
+                    ),
+                    #[cfg(not(windows))]
+                    None => {}
+                }
+            }
+        }
     }
 
     /// Has the user choose a file or folder in a window of the system.
@@ -431,6 +535,7 @@ impl WindowState {
             || s.picker.is_some()
             || s.select.is_some()
             || s.page_menu.is_some()
+            || s.bar_menu.is_some()
             || s.over.iter().any(|r| r.contains(at));
         let Some((tab, node, at)) = crate::scrolling::page_at(&self.shell, at).filter(|_| !covered) else { return };
         files.truncate(oxide_core::files::MAX_CHOSEN);
