@@ -22,9 +22,9 @@ What it is not: a way around bot checks. Oxide doesn't hide from a site that it 
 | Group | What is in it |
 |---|---|
 | See | The page as text and structure, a picture of it, the tabs it was given |
-| Inspect | HTML, styles and computed values, boxes, scripts, console, network with headers and bodies, times |
+| Inspect | The live DOM with frames and shadow trees, what changes in it, HTML, styles and computed values, boxes, scripts, console, network with headers and bodies, times |
 | Stored data | Cookies, `localStorage`, `sessionStorage`, IndexedDB, caches: read, change, delete |
-| Act | Click, type, choose, keys, scroll, go to addresses, forms, files up and down, run JavaScript in the page |
+| Act | Change the DOM (attributes, text, HTML), click, type, choose, keys, scroll, go to addresses, forms, files up and down, run JavaScript in the page |
 | Browser | Open and close tabs, workspaces, history, bookmarks, downloads, settings |
 | Computer | A project folder, commands, Python scripts (built-in agent only: others have their own) |
 | Secrets | Saved passwords, API keys |
@@ -41,10 +41,10 @@ Nobody wants to begin with a hundred switches, so there are levels:
 | See, inspect | allow | allow | allow |
 | Read stored data, and the headers and form contents that hold it | off | ask | allow |
 | Change stored data | off | ask | allow |
-| Own tabs: click, type, run JavaScript | off | allow | allow |
+| Own tabs: click, type, change the DOM, run JavaScript | off | allow | allow |
 | Own tabs: send a form with the user's data in it | off | ask | allow |
 | Lent tabs: click, type | off | allow | allow |
-| Lent tabs: send, change something, run JavaScript | off | ask | allow |
+| Lent tabs: send, change something, change the DOM, run JavaScript | off | ask | allow |
 | Lent tabs: go to another site | off | ask | allow |
 | Hand over and save files | off | ask | allow |
 | Tabs, workspaces, downloads of the user: see | off | ask | allow |
@@ -139,6 +139,13 @@ The panel ── agent loop ── provider (HTTPS) ──────┤
 **The way in from outside.** Agents start their MCP servers themselves and talk over stdin and stdout, so `oxide --mcp` is a small bridge that passes messages on through a pipe which only the same Windows user can open. No network port, so websites can't reach it. The Rust SDK for MCP (`rmcp`, Apache-2.0) is a candidate; to be weighed against writing the little that is needed.
 
 **The snapshot.** The page as people would describe it: headings, links, buttons, fields with names and states, and text, each with a short reference to act on. It is the accessibility tree that screen readers need too (29-1), built once for both. Only what can be seen, with a note when something was left out; frames marked with their site; short, with parts on demand and "what changed since last time". An old reference gives an error, never a click on something else. The full HTML is there too, as its own tool, and so is the network. Cookies, `Authorization` headers and what was typed into password and card fields are blacked out everywhere, unless the rule for stored data or secrets lets them through.
+
+**The DOM.** The page as it is now, after its scripts have run, not the HTML that came from the server (that can be had too).
+
+- *Reading:* find elements by CSS selector, role or text, then ask for their attributes, text, HTML, styles, box and listeners. Frames and shadow trees belong to it, closed ones too, each marked as what it is. Long answers come in parts.
+- *Changing:* attributes, text, HTML, adding, moving and removing elements, without writing JavaScript. That is quicker, and the rules see what is meant. A change goes through the page's own process like one of its scripts, so the page reacts as usual, and may notice it.
+- *Watching:* an agent names a part of the page and is told when it changes: what, and how. Many changes come as one message, with a limit for each second, so that a page that never rests costs neither time nor tokens. The browser compares its own states of the page; nothing is put into the page, so it can't notice.
+- What is found carries the same references as the snapshot. Password and card fields are blacked out here too, also in attributes and in what is reported as changed.
 
 **The hand.** Actions take the way of the user's own input, so pages react as usual, but are marked inside as the agent's. They don't count as the user's click for files, new windows, fullscreen and the clipboard, unless these are allowed. The agent works in tabs that are not in front and never takes the keyboard from the user.
 

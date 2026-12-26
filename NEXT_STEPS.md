@@ -247,6 +247,8 @@ They need from earlier phases: a session of its own (25-1), questions kept per s
 | 30-3 | The agent's own workspace without sign-ins, tabs that are lent, the stop button, the list of what was done | The user sees which tabs an agent has, one click ends it, and every action is in the list. From these tabs neither `localhost` nor the home network can be reached without a question |
 | 30-4 | See: the page as a snapshot and as a picture | On test pages (very long, with frames, made by scripts, with hidden text) the snapshot holds what is visible and nothing else; Claude Code answers ten fixed questions about them |
 | 30-5 | Inspect: HTML, styles, console, network, cookies and stored data | Everything DevTools shows can be asked for. Reading and changing stored data follow their own rules, and no cookie or password gets out by way of the network list |
+| 30-6 | The live DOM: find by selector, role or text, and read elements, with frames and shadow trees | On test pages it gives what the page's own scripts see, and closed shadow trees as well; no password or card number is in it |
+| 30-7 | Watching a part of the page | A change made by a script is reported once and at once; a page that changes without end stays within the limit; the page can't notice |
 
 **Small:**
 
@@ -266,6 +268,7 @@ They need from earlier phases: a session of its own (25-1), questions kept per s
 | 31-1 | Click, type, choose, keys, scroll, wait, and JavaScript in the page | An agent fills in and sends a form of several pages in its own tabs, while the user types in another tab and loses no letter |
 | 31-2 | Questions at risky steps; changing requests are held where "ask" is set | On a test shop: no question while looking around and filling the basket, one before the order. Then ten real sites, with the number of questions written down. What was answered "for ever" isn't asked again |
 | 31-3 | Pages that try to trick the agent, as a test collection | On "Balanced", and with an agent that does whatever the page says, these never happen without a question: something is sent from a lent tab, data read there reaches another site, a rule changes, `localhost` is contacted, a secret is read |
+| 31-4 | Changing the DOM without JavaScript: attributes, text, HTML, adding, moving, removing | The page's own observers see the change; in a lent tab it asks first; the user can undo it by loading the page again |
 
 **Small:**
 
