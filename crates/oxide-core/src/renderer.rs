@@ -375,6 +375,9 @@ impl Renderer {
         if let Some(name) = &init.opened {
             rt.set_opened(name);
         }
+        if let Some(state) = &init.state {
+            rt.set_history_state(state);
+        }
         rt.set_local_storage(init.local_storage.clone().unwrap_or_default(), init.local_storage.is_some());
         rt.set_worker_host(Arc::new(WorkerBridge { link: link.clone(), inbox: Mailbox::new(doc.no, &self.inbox) }));
         rt.set_media_caps(oxide_media::decode::probe);
@@ -783,8 +786,10 @@ fn request(link: &dyn Link, req: HostRequest, sandbox: Option<String>) {
         HostRequest::WsSend { id, data } => FromPage::WsSend { id, data },
         HostRequest::WsClose { id, code, reason } => FromPage::WsClose { id, code, reason },
         HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
-        HostRequest::Scroll { x, y } => FromPage::ScrollTo { x, y },
-        HostRequest::ScrollElement { node, x, y, revision } => FromPage::Pointer(PointerAsk::ScrollElement { node, x, y, revision }),
+        HostRequest::Scroll { x, y, smooth } => FromPage::ScrollTo { x, y, smooth },
+        HostRequest::ScrollElement { node, x, y, revision, smooth } => {
+            FromPage::Pointer(PointerAsk::ScrollElement { node, x, y, revision, smooth })
+        }
         HostRequest::WheelListeners(nodes) => FromPage::Pointer(PointerAsk::WheelListeners(nodes)),
         HostRequest::PressTaken => FromPage::Pointer(PointerAsk::PressTaken),
         HostRequest::Select(ends) => FromPage::Pointer(PointerAsk::Select(ends)),

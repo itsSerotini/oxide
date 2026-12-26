@@ -63,10 +63,13 @@ impl Session {
 }
 
 fn snapshot_tab(t: &Tab, groups: &[TabGroup]) -> SessionTab {
+    // Steps of frames are the page's own address again.
+    let own = |i: &usize| *i == 0 || t.places.get(*i).is_none_or(|p| p.step.is_none());
+    let history: Vec<String> = (0..t.history.len()).filter(own).map(|i| t.history[i].clone()).collect();
     SessionTab {
         title: t.title.clone(),
-        history: t.history.clone(),
-        cursor: t.cursor.min(t.history.len().saturating_sub(1)),
+        cursor: (0..=t.cursor.min(t.history.len().saturating_sub(1))).filter(own).count().saturating_sub(1),
+        history,
         group: t.group.and_then(|g| groups.iter().position(|x| x.id == g)),
         muted: t.muted,
     }
@@ -105,6 +108,7 @@ impl Browser {
         }
         self.pending.clear();
         self.traversals.clear();
+        self.frame_moves.clear();
         for t in self.essentials.iter_mut().filter(|t| matches!(t.load, LoadState::Loading { .. })) {
             t.load = LoadState::Unloaded;
         }
@@ -134,6 +138,8 @@ impl Browser {
             next_nav: 1,
             pending: Vec::new(),
             traversals: Vec::new(),
+            frame_moves: Vec::new(),
+            has_steps: false,
             changes: Vec::new(),
             unresponsive: Default::default(),
         };

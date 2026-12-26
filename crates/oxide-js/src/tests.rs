@@ -244,13 +244,17 @@ fn history_entries_of_the_page() {
          history.pushState({ a: 1 }, '', 'one'); history.replaceState({ a: 2 }, '', 'two');",
         "t",
     );
-    assert_eq!(changes(&mut r), [Push { url: url("one"), entry: 1 }, Replace { url: url("two"), entry: 1 }]);
+    let made = changes(&mut r);
+    assert!(
+        matches!(&made[..], [Push { url: a, entry: 1, state: Some(_) }, Replace { url: b, entry: 1, state: Some(_) }] if *a == url("one") && *b == url("two")),
+        "{made:?}"
+    );
     assert_eq!(r.eval("[history.length, history.state.a, location.pathname, seen.length].join()").unwrap(), "2,2,/dir/two,0");
     // A link to a place in the page is an entry too, and says so.
     let link = find(&r, "l");
     r.click(link);
     settle(&mut r);
-    assert_eq!(changes(&mut r), [Push { url: url("two#b"), entry: 2 }]);
+    assert_eq!(changes(&mut r), [Push { url: url("two#b"), entry: 2, state: None }]);
     assert_eq!(r.eval("seen.splice(0).join()").unwrap(), "pop null#b,hash undefined b");
     // Back by script to its own entries, then past them.
     r.eval("history.back()").unwrap();
@@ -264,7 +268,7 @@ fn history_entries_of_the_page() {
     r.traverse_history(0);
     assert_eq!(r.eval("seen.splice(0).join() + location.pathname").unwrap(), "pop null/dir/page.html");
     r.eval("location.hash = 'c'").unwrap();
-    assert_eq!(changes(&mut r), [Push { url: url("page.html#c"), entry: 3 }]);
+    assert_eq!(changes(&mut r), [Push { url: url("page.html#c"), entry: 3, state: None }]);
     assert_eq!(
         r.eval("history.length + (() => { try { history.pushState(null, '', 'https://other.test/') } catch (e) { return e.name } })()")
             .unwrap(),
@@ -653,10 +657,48 @@ fn geometry_comes_from_the_browsers_layout() {
     // scrollTo / scrollIntoView ask the browser to scroll.
     r.run_script(None, "document.getElementById('far').scrollIntoView()", "t.js");
     let scroll = r.take_requests().into_iter().find_map(|q| match q {
-        HostRequest::Scroll { x, y } => Some((x, y)),
+        HostRequest::Scroll { x, y, .. } => Some((x, y)),
         _ => None,
     });
     assert_eq!(scroll, Some((0.0, 2000.0)));
+}
+
+#[test]
+fn smooth_scrolling_moves_as_the_browser_says() {
+    let mut r = rt("<body><p style='height:3000px'>x</body>");
+    r.set_layout(std::iter::empty(), (1024.0, 3000.0));
+    let asked = |r: &mut Runtime| {
+        let of = |q| if let HostRequest::Scroll { y, smooth, .. } = q { Some((y, smooth)) } else { None };
+        r.take_requests().into_iter().filter_map(of).collect::<Vec<_>>()
+    };
+    r.eval("scrollTo({ top: 500, behavior: 'smooth' })").unwrap();
+    assert_eq!((asked(&mut r), r.eval("scrollY").unwrap()), (vec![(500.0, true)], "0".into()));
+    r.set_scroll(0.0, 120.0);
+    assert_eq!(r.eval("scrollY").unwrap(), "120");
+    r.eval("document.documentElement.style.scrollBehavior = 'smooth'; scrollBy(0, 100)").unwrap();
+    assert_eq!(asked(&mut r), [(220.0, true)]);
+    r.eval("scrollTo({ top: 10, behavior: 'instant' })").unwrap();
+    assert_eq!((asked(&mut r), r.eval("scrollY").unwrap()), (vec![(10.0, false)], "10".into()));
+    assert_eq!(r.eval("try { scrollTo({ top: 1, behavior: 'x' }) } catch (e) { e.name }").unwrap(), "TypeError");
+}
+
+#[test]
+fn a_state_outlives_its_document() {
+    use crate::HistoryChange::Push;
+    let mut r = rt("<body>x</body>");
+    r.eval("history.pushState({ a: [1, new Date(5)], m: new Map([[1, 2]]) }, '', 'one'); history.pushState(null, '', 'two')").unwrap();
+    let states: Vec<_> = r
+        .take_requests()
+        .into_iter()
+        .filter_map(|q| if let HostRequest::History(Push { state, .. }) = q { Some(state) } else { None })
+        .collect();
+    assert_eq!(states[1], None);
+    let mut r = rt("<body>x</body>");
+    r.set_history_state(states[0].as_deref().unwrap());
+    let got = "[history.state.a[0], history.state.a[1].getTime(), history.state.m.get(1), history.state === history.state].join()";
+    assert_eq!(r.eval(got).unwrap(), "1,5,2,true");
+    r.set_history_state("{nonsense");
+    assert_eq!(r.eval("typeof history.state").unwrap(), "object");
 }
 
 // ---------------------------------------------------------------------------------------

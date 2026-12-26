@@ -20,6 +20,16 @@ use crate::shell::Shell;
 const PATIENCE: Duration = Duration::from_millis(200);
 /// Scrolled elements remembered per page (what a page asks for is untrusted).
 const MAX_ELEMENTS: usize = 10_000;
+/// How long a smooth scroll takes, in seconds.
+pub const GLIDE: f32 = 0.35;
+
+/// An element on its way to where a script wants it, smoothly.
+#[derive(Debug, Clone, Copy)]
+struct Glide {
+    from: (f32, f32),
+    to: (f32, f32),
+    since: Instant,
+}
 
 /// One page's scrolled elements.
 #[derive(Debug, Default)]
@@ -29,6 +39,7 @@ struct Positions {
     /// Positions scripts asked for, with the document revision they are meant for: they
     /// keep until the layout of that one says how far it can scroll.
     asked: HashMap<NodeId, u64>,
+    glides: HashMap<NodeId, Glide>,
     /// Nodes whose `wheel` listeners may cancel scrolling.
     listeners: HashSet<NodeId>,
 }
@@ -58,6 +69,8 @@ pub struct WheelEvent {
 #[derive(Debug, Default)]
 pub struct Scrolling {
     pages: HashMap<TabId, Positions>,
+    /// Nothing moves smoothly.
+    pub still: bool,
     waiting: Vec<Waiting>,
     next_id: u32,
     /// Elements the browser scrolled, for the page to hear.
@@ -82,10 +95,17 @@ impl Scrolling {
     /// What the page `nav` shown in `page` says. Returns whether anything may look different.
     pub fn ask(&mut self, page: TabId, nav: u64, ask: PointerAsk) -> bool {
         match ask {
-            PointerAsk::ScrollElement { node, x, y, revision } => {
+            PointerAsk::ScrollElement { node, x, y, revision, smooth } => {
+                let smooth = smooth && !self.still;
                 let p = self.page(page, nav);
-                if p.at.len() >= MAX_ELEMENTS && !p.at.contains_key(&node) {
+                if p.at.len().max(p.glides.len()) >= MAX_ELEMENTS && !p.at.contains_key(&node) {
                     return false;
+                }
+                p.glides.remove(&node);
+                if smooth {
+                    let from = p.at.get(&node).copied().unwrap_or_default();
+                    p.glides.insert(node, Glide { from, to: (x, y), since: Instant::now() });
+                    return true;
                 }
                 p.at.insert(node, (x, y));
                 p.asked.insert(node, revision);
@@ -137,8 +157,32 @@ impl Scrolling {
 
     /// The browser scrolls an element.
     pub fn put(&mut self, page: TabId, nav: u64, node: NodeId, to: (f32, f32)) {
-        self.page(page, nav).at.insert(node, to);
+        let p = self.page(page, nav);
+        p.glides.remove(&node);
+        p.at.insert(node, to);
         self.changed.push((page, node, to));
+    }
+
+    /// Moves what is on its way.
+    fn glide(&mut self, now: Instant) {
+        for (page, p) in &mut self.pages {
+            let at = &mut p.at;
+            let changed = &mut self.changed;
+            p.glides.retain(|node, g| {
+                let t = (now.saturating_duration_since(g.since).as_secs_f32() / GLIDE).min(1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                let on = |a: f32, b: f32| if t >= 1.0 { b } else { (a + (b - a) * eased).round() };
+                let to = (on(g.from.0, g.to.0), on(g.from.1, g.to.1));
+                if at.insert(*node, to) != Some(to) {
+                    changed.push((*page, *node, to));
+                }
+                t < 1.0
+            });
+        }
+    }
+
+    pub fn gliding(&self) -> bool {
+        self.pages.values().any(|p| !p.glides.is_empty())
     }
 
     /// Forgets pages that are gone.
@@ -246,6 +290,8 @@ pub fn wheel(shell: &mut Shell, tab: TabId, m: Point, delta: (f32, f32)) {
 
 /// Scrolls for the wheel turns that needn't wait any longer.
 pub fn settle(shell: &mut Shell) {
+    shell.scrolling.still = shell.reduced_motion;
+    shell.scrolling.glide(Instant::now());
     if shell.scrolling.waiting.is_empty() {
         return;
     }
@@ -271,6 +317,7 @@ fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
             let p = shell.scrolling.page(page, nav);
             p.at.insert(node, to);
             p.asked.remove(&node);
+            p.glides.remove(&node);
             shell.scrolling.changed.push((page, node, to));
         }
         delta = left;
@@ -279,6 +326,7 @@ fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
             let cur = shell.page_scroll.get(&page).copied().unwrap_or(0.0).clamp(0.0, max);
             let next = (cur + delta.1).clamp(0.0, max);
             if (next - cur).abs() > 0.01 {
+                shell.scroll_glides.remove(&page);
                 shell.page_scroll.insert(page, next);
                 delta.1 = 0.0;
             }
@@ -288,6 +336,7 @@ fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
             let cur = shell.page_scroll_x.get(&page).copied().unwrap_or(0.0).clamp(0.0, max);
             let next = (cur + delta.0).clamp(0.0, max);
             if (next - cur).abs() > 0.01 {
+                shell.scroll_glides.remove(&page);
                 shell.page_scroll_x.insert(page, next);
                 delta.0 = 0.0;
             }
@@ -337,7 +386,7 @@ mod tests {
     fn positions_scripts_ask_for_wait_for_their_layout() {
         let mut s = Scrolling::default();
         let (tab, node) = (TabId(1), NodeId(1));
-        s.ask(tab, 7, PointerAsk::ScrollElement { node, x: 0.0, y: 1e8, revision: 5 });
+        s.ask(tab, 7, PointerAsk::ScrollElement { node, x: 0.0, y: 1e8, revision: 5, smooth: false });
         s.limit(tab, 7, 4, &two(true));
         assert_eq!(s.positions(tab, 7)[&node], (0.0, 1e8), "that layout is of an older document");
         assert!(s.take_changed().is_empty());

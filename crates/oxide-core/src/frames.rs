@@ -60,6 +60,62 @@ pub fn is_frame(id: TabId) -> bool {
     id.0 >= FRAME_ID_BASE
 }
 
+/// Where a frame is: an entry of the document in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FramePlace {
+    pub url: String,
+    pub nav: u64,
+    pub entry: u32,
+    asked_by: String,
+    state: Option<crate::HeldState>,
+}
+
+impl FramePlace {
+    #[cfg(test)]
+    pub fn test(url: &str, nav: u64, entry: u32) -> Self {
+        Self { url: url.into(), nav, entry, asked_by: String::new(), state: None }
+    }
+
+    pub fn is(&self, other: &Self) -> bool {
+        (self.nav, self.entry) == (other.nav, other.entry)
+    }
+}
+
+/// A step in a tab's history that one of its frames took.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameStep {
+    pub frame: TabId,
+    pub from: FramePlace,
+    pub to: FramePlace,
+}
+
+/// What a frame does to its tab's history ([`crate::Browser::frame_changed`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameChange {
+    Step(FrameStep),
+    /// What it shows is in the place of what it showed.
+    Replace {
+        frame: TabId,
+        old: FramePlace,
+        new: FramePlace,
+    },
+    /// The page in it went to another entry of its own.
+    At {
+        frame: TabId,
+        at: FramePlace,
+    },
+    /// `history.go()` past its own entries.
+    Go {
+        frame: TabId,
+        by: i32,
+    },
+}
+
+/// Changes that wait for the window, which takes them after every event.
+const MAX_CHANGES: usize = 1000;
+/// Entries of its own that a frame's document may have.
+const MAX_ENTRIES: usize = 100;
+
 #[derive(Debug, Clone)]
 pub enum FrameLoad {
     Loading,
@@ -91,6 +147,13 @@ pub struct Frame {
     /// The document it showed when its load began, and that one's navigation: it is back if
     /// the load turns out to be a file.
     before: Option<(u64, Arc<Page>)>,
+    /// Where it is, and the entries its document has made.
+    at: FramePlace,
+    own: Vec<FramePlace>,
+    /// Its load is a step from there.
+    step_from: Option<FramePlace>,
+    /// The site that asked for its load.
+    asked_by: String,
     depth: u8,
 }
 
@@ -131,6 +194,7 @@ pub struct FrameTree {
     /// Frames whose load a page around them began, and that page.
     started: Vec<(TabId, TabId)>,
     opened: Vec<Opened>,
+    changes: Vec<(TabId, FrameChange)>,
 }
 
 /// A tab that a page opened, and has a hold on.
@@ -216,6 +280,108 @@ impl FrameTree {
         self.frames.get(&id).map_or(id, |f| f.root)
     }
 
+    /// What frames did to their tabs' histories since the last call.
+    pub fn take_changes(&mut self) -> Vec<(TabId, FrameChange)> {
+        std::mem::take(&mut self.changes)
+    }
+
+    fn changed(&mut self, root: TabId, change: FrameChange) {
+        if self.changes.len() < MAX_CHANGES {
+            self.changes.push((root, change));
+        }
+    }
+
+    /// The document of `id` is there, as load `nav`: a step, or in place of what was.
+    fn arrived(&mut self, id: TabId, nav: u64, url: Option<&Url>) {
+        let Some(f) = self.frames.get_mut(&id) else { return };
+        let url = url.map_or_else(|| f.at.url.clone(), |u| u.to_string());
+        let state = f.at.state.clone().filter(|_| f.step_from.is_none() && f.at.url == url);
+        let new = FramePlace { url, nav, entry: 0, asked_by: f.asked_by.clone(), state };
+        let old = std::mem::replace(&mut f.at, new.clone());
+        f.own = vec![new.clone()];
+        let change = match f.step_from.take() {
+            Some(from) => FrameChange::Step(FrameStep { frame: id, from, to: new }),
+            None => FrameChange::Replace { frame: id, old, new },
+        };
+        let root = f.root;
+        self.changed(root, change);
+    }
+
+    /// The document of a frame did something to its own entries.
+    fn own_history(&mut self, id: TabId, change: oxide_js::HistoryChange) {
+        use oxide_js::HistoryChange as C;
+        let Some(f) = self.frames.get_mut(&id) else { return };
+        let (root, nav, asked_by) = (f.root, f.nav, f.asked_by.clone());
+        let place = |f: &Frame, url: String, entry, state| {
+            let state = crate::HeldState::of(f.page(), &url, state);
+            FramePlace { url, nav, entry, asked_by: asked_by.clone(), state }
+        };
+        let change = match change {
+            C::Push { url, entry, state } => {
+                let to = place(f, url, entry, state);
+                if f.own.len() >= MAX_ENTRIES {
+                    f.own.remove(0);
+                }
+                f.own.push(to.clone());
+                let from = std::mem::replace(&mut f.at, to.clone());
+                FrameChange::Step(FrameStep { frame: id, from, to })
+            }
+            C::Replace { url, entry, state } => {
+                let new = place(f, url, entry, state);
+                let Some(own) = f.own.iter_mut().find(|p| p.is(&new)) else { return };
+                let old = std::mem::replace(own, new.clone());
+                if f.at.is(&new) {
+                    f.at = new.clone();
+                }
+                FrameChange::Replace { frame: id, old, new }
+            }
+            C::At(entry) => {
+                let Some(at) = f.own.iter().find(|p| p.entry == entry).cloned() else { return };
+                f.at = at.clone();
+                FrameChange::At { frame: id, at }
+            }
+            C::Go(by) => FrameChange::Go { frame: id, by },
+        };
+        self.changed(root, change);
+    }
+
+    /// A step in the tab's history takes a frame to `place`: its document goes there itself,
+    /// or the one that was there is loaded again.
+    pub fn go_to(&mut self, id: TabId, place: FramePlace, loader: &mut Loader, page_of: PageOf) {
+        let Some(f) = self.frames.get(&id) else { return };
+        if f.nav == place.nav && f.page().is_some() {
+            loader.send(id, HostMsg::Traverse(place.entry));
+            self.frames.get_mut(&id).expect("checked").at = place;
+            return;
+        }
+        let Some((_, page)) = self.page_at(f.parent, page_of).filter(|(nav, _)| *nav == f.parent_nav) else { return };
+        let Ok(url) = Url::parse(&place.url) else { return };
+        // What only its element or another page can say is not asked for by its address alone.
+        let first = url == f.src.url;
+        if !matches!(url.scheme(), "http" | "https" | "data") && !first {
+            return;
+        }
+        self.next_nav += 1;
+        let nav = self.next_nav;
+        let f = self.frames.get_mut(&id).expect("checked");
+        f.begin(nav);
+        f.step_from = None;
+        f.sandbox = f.next_sandbox;
+        f.asked_by = place.asked_by.clone();
+        let load = crate::page::FrameLoad {
+            around: f.around.clone(),
+            asked_by: place.asked_by.clone(),
+            creator: (page.principal.clone(), page.base.clone()),
+            sandbox: f.sandbox,
+            html: f.src.html.clone().filter(|_| first),
+        };
+        let state = place.state.clone();
+        f.at = place;
+        let media = MediaContext { width: 300.0, height: 150.0, ..page.media };
+        loader.start_frame(id, nav, url, None, load, (f.parent, f.node), media);
+        loader.with_state(id, nav, state);
+    }
+
     /// Brings `parent`'s frames in line with its page: starts loads for new iframes,
     /// navigates ones whose source changed and closes ones that are gone.
     pub fn sync(&mut self, parent: TabId, parent_nav: u64, page: &Page, loader: &mut Loader) {
@@ -268,6 +434,8 @@ impl FrameTree {
                         f.begin(self.next_nav);
                         let load = load(node, &src);
                         f.sandbox = load.sandbox;
+                        f.step_from = None;
+                        f.asked_by = load.asked_by.clone();
                         loader.start_frame(id, f.nav, src.url, None, load, (parent, node), media(node));
                         self.note_started(id, parent);
                     }
@@ -283,7 +451,8 @@ impl FrameTree {
                     let nav = self.next_nav;
                     tracing::debug!(frame = id.0, src = %src.url, "frame load");
                     let load = load(node, &src);
-                    let sandbox = load.sandbox;
+                    let (sandbox, asked_by) = (load.sandbox, load.asked_by.clone());
+                    let at = FramePlace { url: src.url.to_string(), nav, entry: 0, asked_by: asked_by.clone(), state: None };
                     loader.start_frame(id, nav, src.url.clone(), None, load, (parent, node), media(node));
                     let load = FrameLoad::Loading;
                     self.frames.insert(
@@ -301,6 +470,10 @@ impl FrameTree {
                             nav,
                             load,
                             before: None,
+                            own: vec![at.clone()],
+                            at,
+                            step_from: None,
+                            asked_by,
                             depth,
                         },
                     );
@@ -349,12 +522,12 @@ impl FrameTree {
 
     /// Loads `url` in a frame (a link or script in it navigated).
     pub fn navigate(&mut self, id: TabId, url: Url, loader: &mut Loader) {
-        self.navigate_within(id, url, None, Sandbox::default(), None, loader);
+        self.navigate_within(id, url, None, Sandbox::default(), None, false, loader);
     }
 
     /// The page of `by` shows `url` in a frame that isn't its own (see [`Self::may_lead`]).
     pub fn navigate_by(&mut self, id: TabId, url: Url, post: Option<PostBody>, (by, page): (TabId, &Page), loader: &mut Loader) {
-        self.navigate_within(id, url, post, Sandbox::default(), Some(page), loader);
+        self.navigate_within(id, url, post, Sandbox::default(), Some(page), false, loader);
         self.note_started(id, by);
     }
 
@@ -482,8 +655,18 @@ impl FrameTree {
 
     /// `sandbox`: what the renderer says the element has, which may be newer than the page
     /// known here. It can only take more away.
-    /// `by`: the page that asks, if it isn't the one in the frame.
-    fn navigate_within(&mut self, id: TabId, url: Url, post: Option<PostBody>, sandbox: Sandbox, by: Option<&Page>, loader: &mut Loader) {
+    /// `by`: the page that asks, if it isn't the one in the frame. `replace`: it is no step.
+    #[allow(clippy::too_many_arguments)]
+    fn navigate_within(
+        &mut self,
+        id: TabId,
+        url: Url,
+        post: Option<PostBody>,
+        sandbox: Sandbox,
+        by: Option<&Page>,
+        replace: bool,
+        loader: &mut Loader,
+    ) {
         let Some(f) = self.frames.get_mut(&id) else { return };
         let own = f.page().cloned();
         let Some(page) = by.or(own.as_deref()) else { return };
@@ -495,6 +678,14 @@ impl FrameTree {
         }
         self.next_nav += 1;
         f.begin(self.next_nav);
+        // (The empty document a frame starts with is no place to go back to.)
+        let empty = f.at.url == "about:blank" && f.at.entry == 0;
+        if !replace && !empty && f.step_from.is_none() {
+            f.step_from = Some(f.at.clone());
+        }
+        f.asked_by = page.asker.site.clone();
+        // (Loading it again.)
+        let state = f.at.state.clone().filter(|_| replace && post.is_none());
         f.sandbox = sandbox.within(f.next_sandbox);
         let media = MediaContext { width: 300.0, height: 150.0, ..page.media };
         let load = crate::page::FrameLoad {
@@ -506,6 +697,7 @@ impl FrameTree {
             html,
         };
         loader.start_frame(id, f.nav, url, post, load, (f.parent, f.node), media);
+        loader.with_state(id, f.nav, state);
     }
 
     /// Applies a loader event if it's about a frame. Events for tabs (and frame scroll
@@ -550,6 +742,7 @@ impl FrameTree {
                     // It goes on as it was, or stays empty. The page around it hears of
                     // no load, as elsewhere, but its own `load` must not wait.
                     Err(PageError::File(file)) => {
+                        f.step_from = None;
                         let first = before.is_none();
                         match before {
                             Some((nav, page)) => (f.nav, f.load) = (nav, FrameLoad::Loaded(page)),
@@ -562,11 +755,13 @@ impl FrameTree {
                     Ok(page) => {
                         f.load = FrameLoad::Loaded(page.clone());
                         loader.send(parent, HostMsg::FrameLoaded { node, remote: !loader.is_attached(tab) });
+                        self.arrived(tab, nav, Some(&page.url));
                         self.sync(tab, nav, &page, loader);
                     }
                     Err(e) => {
                         f.load = FrameLoad::Failed(e);
                         loader.send(parent, HostMsg::FrameLoaded { node, remote: true });
+                        self.arrived(tab, nav, None);
                     }
                 }
                 None
@@ -577,11 +772,11 @@ impl FrameTree {
                 self.sync(tab, nav, &page, loader);
                 None
             }
-            LoadEvent::Navigate { url, post, sandbox, .. } => {
+            LoadEvent::Navigate { url, post, sandbox, replace, .. } => {
                 let base = self.frames.get(&tab).and_then(|f| f.page().map(|p| p.url.clone()));
                 if let Some(u) = base.and_then(|b| b.join(&url).ok()).or_else(|| Url::parse(&url).ok()) {
                     let sandbox = sandbox.map_or_else(Sandbox::default, |s| Sandbox::parse(Some(&s)));
-                    self.navigate_within(tab, u, post, sandbox, None, loader);
+                    self.navigate_within(tab, u, post, sandbox, None, replace, loader);
                 }
                 None
             }
@@ -610,8 +805,10 @@ impl FrameTree {
             | LoadEvent::SaveData { .. }
             | LoadEvent::Menu { .. }
             | LoadEvent::Fullscreen { .. }) => Some(e),
-            // Frames keep their own entries: they are no steps of the tab's history.
-            LoadEvent::History { .. } => None,
+            LoadEvent::History { change, .. } => {
+                self.own_history(tab, change);
+                None
+            }
             LoadEvent::Progress { .. } | LoadEvent::ImagesUpdated { .. } | LoadEvent::Unresponsive { .. } => None,
         }
     }

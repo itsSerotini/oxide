@@ -135,7 +135,8 @@ impl State {
     }
 
     /// A script scrolls `id`. Returns whether that moved it.
-    pub fn scroll_element(&mut self, id: NodeId, x: f32, y: f32) -> bool {
+    /// (Smoothly: it moves as the browser says.)
+    pub fn scroll_element(&mut self, id: NodeId, x: f32, y: f32, smooth: bool) -> bool {
         self.bring_up_to_date(id, true);
         let old = self.scroll_of(id);
         let mut at = (x.clamp(0.0, FAR), y.clamp(0.0, FAR));
@@ -153,15 +154,20 @@ impl State {
             None if id.index() < self.laid_now().nodes => return false,
             None => {}
         }
-        if at == old {
+        let on_its_way = self.gliding.remove(&id);
+        if at == old && !on_its_way {
             return false;
         }
         let revision = self.revision_now();
+        self.requests.retain(|r| !matches!(r, HostRequest::ScrollElement { node, .. } if *node == id));
+        self.requests.push(HostRequest::ScrollElement { node: id, x: ask.0, y: ask.1, revision, smooth });
+        if smooth {
+            self.gliding.insert(id);
+            return false;
+        }
         self.element_scroll.insert(id, ElementScroll { at, revision });
         self.moved();
-        self.requests.retain(|r| !matches!(r, HostRequest::ScrollElement { node, .. } if *node == id));
-        self.requests.push(HostRequest::ScrollElement { node: id, x: ask.0, y: ask.1, revision });
-        true
+        at != old
     }
 
     /// The page can only scroll so far.
@@ -171,7 +177,7 @@ impl State {
     }
 
     /// A script scrolls the page. Returns whether that moved it.
-    pub fn scroll_page(&mut self, x: f32, y: f32) -> bool {
+    pub fn scroll_page(&mut self, x: f32, y: f32, smooth: bool) -> bool {
         self.bring_up_to_date(oxide_html::Document::ROOT, true);
         let ask = (x.clamp(0.0, FAR), y.clamp(0.0, FAR));
         let mut at = ask;
@@ -180,7 +186,10 @@ impl State {
             at = (at.0.min(max.0), at.1.min(max.1));
         }
         self.requests.retain(|r| !matches!(r, HostRequest::Scroll { .. }));
-        self.requests.push(HostRequest::Scroll { x: ask.0, y: ask.1 });
+        self.requests.push(HostRequest::Scroll { x: ask.0, y: ask.1, smooth });
+        if smooth {
+            return false;
+        }
         self.moved();
         std::mem::replace(&mut self.scroll, at) != at
     }
@@ -329,10 +338,19 @@ fn finite(c: &mut Call, i: usize) -> Result<f32> {
     Ok(if v.is_nan() { 0.0 } else { v.clamp(-FAR, FAR) })
 }
 
-/// `scrollTo(x, y)`: scrolls the page; whether that moved it.
+/// Whether a script's scrolling is smooth: 1 yes, 2 no, 0 as the style of `id` says.
+fn is_smooth(st: &mut State, how: f64, id: NodeId) -> bool {
+    how == 1.0 || how != 2.0 && st.computed(id, "", "scroll-behavior").as_deref() == Some("smooth")
+}
+
+/// `scrollTo(x, y, how, root)`: scrolls the page; whether that moved it.
 fn scroll_to(c: &mut Call) -> Result<Value> {
-    let (x, y) = (finite(c, 0)?, finite(c, 1)?);
-    Ok(with(|st| st.scroll_page(x, y)).into())
+    let (x, y, how, root) = (finite(c, 0)?, finite(c, 1)?, c.num(2).unwrap_or(0.0), node(c, 3));
+    Ok(with(|st| {
+        let smooth = root.is_some_and(|r| is_smooth(st, how, r));
+        st.scroll_page(x, y, smooth)
+    })
+    .into())
 }
 
 /// `elScroll(id)`: `[scrollLeft, scrollTop]`.
@@ -347,11 +365,16 @@ fn el_scroll(c: &mut Call) -> Result<Value> {
     Ok(numbers([x, y]))
 }
 
-/// `setElScroll(id, x, y)`: scrolls an element; whether that moved it.
+/// `setElScroll(id, x, y, how)`: scrolls an element; whether that moved it.
 fn set_el_scroll(c: &mut Call) -> Result<Value> {
     let (x, y) = (finite(c, 1)?, finite(c, 2)?);
     let Some(id) = node(c, 0) else { return Ok(Value::from(false)) };
-    Ok(with(|st| st.scroll_element(id, x, y)).into())
+    let how = c.num(3).unwrap_or(0.0);
+    Ok(with(|st| {
+        let smooth = is_smooth(st, how, id);
+        st.scroll_element(id, x, y, smooth)
+    })
+    .into())
 }
 
 /// `wheelListeners([id, …])`: the nodes whose `wheel` listeners aren't passive.
@@ -378,9 +401,9 @@ pub(crate) const NATIVES: &[(&str, Native, usize)] = &[
     ("hitTest", hit_test, 2),
     ("scrollers", scrollers, 1),
     ("scrollState", scroll_state, 1),
-    ("scrollTo", scroll_to, 2),
+    ("scrollTo", scroll_to, 4),
     ("elScroll", el_scroll, 1),
-    ("setElScroll", set_el_scroll, 3),
+    ("setElScroll", set_el_scroll, 4),
     ("wheelListeners", wheel_listeners, 1),
     ("pressTaken", press_taken, 0),
 ];

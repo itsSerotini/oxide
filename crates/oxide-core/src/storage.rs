@@ -26,13 +26,20 @@ use url::Url;
 /// Per-origin quota, in UTF-16 code units of keys plus values.
 pub const QUOTA: usize = 5 * 1024 * 1024;
 
-const MIGRATIONS: &[Migration] = &[Migration::Sql(
-    "CREATE TABLE items (
+const MIGRATIONS: &[Migration] = &[
+    Migration::Sql(
+        "CREATE TABLE items (
          partition TEXT NOT NULL, origin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
          seq INTEGER NOT NULL,
          PRIMARY KEY (partition, origin, key)
      );",
-)];
+    ),
+    // v2: when each was set. Of the ones there were nobody knows: they count as from now on.
+    Migration::Sql(
+        "ALTER TABLE items ADD COLUMN set_at INTEGER NOT NULL DEFAULT 0;
+         UPDATE items SET set_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000;",
+    ),
+];
 
 /// Whose storage: an origin, inside a top-level site.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -85,6 +92,8 @@ struct Inner {
     cache: HashMap<StorageKey, Vec<(String, String)>>,
     listeners: Vec<(u64, StorageKey, Listener)>,
     next_seq: i64,
+    /// When each changed last, if there is no store to say so.
+    set_at: HashMap<StorageKey, i64>,
 }
 
 /// Every origin's `localStorage`. Shared by the loader and all brokers.
@@ -149,10 +158,12 @@ impl LocalStorage {
                 };
                 if let Some(c) = &inner.conn {
                     let _ = c.execute(
-                        "INSERT INTO items (partition, origin, key, value, seq) VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT (partition, origin, key) DO UPDATE SET value = excluded.value",
-                        rusqlite::params![key.partition, key.origin, k, v, seq],
+                        "INSERT INTO items (partition, origin, key, value, seq, set_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT (partition, origin, key) DO UPDATE SET value = excluded.value, set_at = excluded.set_at",
+                        rusqlite::params![key.partition, key.origin, k, v, seq, crate::profile::now_ms()],
                     );
+                } else {
+                    inner.set_at.insert(key.clone(), crate::profile::now_ms());
                 }
                 StorageChange { key: Some(k), old: old_value, new: Some(v), url: url.to_string() }
             }
@@ -205,6 +216,28 @@ impl LocalStorage {
             let _ = c.execute("DELETE FROM items", []);
         }
     }
+
+    /// Deletes the storage of every origin that set something in it at or after `since`: all
+    /// of it, as half of what a site keeps may be worse than nothing.
+    pub fn clear_since(&self, since: std::time::SystemTime) {
+        let since = since.duration_since(std::time::SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        match &inner.conn {
+            Some(c) => {
+                let _ = c.execute(
+                    "DELETE FROM items WHERE (partition, origin) IN (SELECT partition, origin FROM items WHERE set_at >= ?1)",
+                    [since],
+                );
+                // Read again as it is needed.
+                inner.cache.clear();
+            }
+            None => {
+                let set_at = &inner.set_at;
+                inner.cache.retain(|k, _| set_at.get(k).is_none_or(|&t| t < since));
+            }
+        }
+    }
 }
 
 fn load<'a>(inner: &'a mut Inner, key: &StorageKey) -> &'a mut Vec<(String, String)> {
@@ -251,6 +284,28 @@ mod tests {
         assert_eq!(StorageKey::for_page(&Url::parse("data:text/html,x").unwrap(), &Url::parse("https://a.test/").unwrap()), None);
         s.clear_all();
         assert!(LocalStorage::open(Some(&path)).items(&a).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_of_a_time_can_be_cleared() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!("oxide-storage-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Local Storage.db");
+        let (a, b) = (key("https://a.test/", "https://a.test/"), key("https://b.test/", "https://b.test/"));
+        for path in [Some(path.as_path()), None] {
+            let s = LocalStorage::open(path);
+            for (k, name) in [(&a, "one"), (&a, "two"), (&b, "one")] {
+                s.apply(k, StorageOp::Set(name.into(), "1".into()), 0, "");
+            }
+            if let Some(c) = &s.lock().conn {
+                c.execute("UPDATE items SET set_at = 5 WHERE partition = 'b.test' OR key = 'one'", []).unwrap();
+            }
+            s.lock().set_at.insert(b.clone(), 5);
+            s.clear_since(SystemTime::now() - Duration::from_secs(60));
+            assert_eq!((s.items(&a).len(), s.items(&b).len()), (0, 1));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

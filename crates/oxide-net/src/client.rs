@@ -493,6 +493,11 @@ impl NetClient {
         self.inner.cookies.lock().clear();
     }
 
+    /// Removes the cookies that were set at or after `since` (memory and disk).
+    pub fn clear_cookies_since(&self, since: std::time::SystemTime) {
+        self.inner.cookies.lock().clear_since(since);
+    }
+
     /// `document.cookie` for the document `by` at `url`.
     pub fn document_cookie(&self, url: &Url, by: &Asker) -> String {
         if !self.policy().takes_cookies(url, &by.top) {

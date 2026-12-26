@@ -215,9 +215,11 @@ enum Kind {
 
 fn kind(c: char) -> Kind {
     match c {
-        '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}' => {
-            Kind::Single
-        }
+        '\u{3040}'..='\u{30ff}'
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{3ffff}' => Kind::Single,
         _ if c.is_alphanumeric() || c == '_' || is_mark(c) => Kind::Word,
         _ if c.is_whitespace() => Kind::Space,
         _ => Kind::Other,
@@ -240,7 +242,8 @@ pub fn word_at(list: &DisplayList, item: usize, chars: usize) -> Option<(Point, 
         i -= 1;
     }
     let k = kind(b.get(i)?.c);
-    let quote = |i: usize| matches!(b[i].c, '\'' | '’') && i > 0 && [i - 1, i + 1].iter().all(|&j| b.get(j).is_some_and(|s| s.c.is_alphabetic()));
+    let quote =
+        |i: usize| matches!(b[i].c, '\'' | '’') && i > 0 && [i - 1, i + 1].iter().all(|&j| b.get(j).is_some_and(|s| s.c.is_alphabetic()));
     let same = |j: usize| (kind(b[j].c) == k && b[j].item != NOWHERE) || k == Kind::Word && quote(j);
     let (mut from, mut to) = (i, i + 1);
     if matches!(k, Kind::Word | Kind::Space) {

@@ -818,9 +818,16 @@
     return Math.round(r[axis] - (p ? p[axis] : 0) - (m ? m[axis ? 0 : 3] : 0));
   };
   const scrollPosition = (el) => (el === document.documentElement ? O.scrollState() : O.elScroll(el.__oxideId));
-  const scrollElement = (el, x, y) => {
+  // `behavior`: "smooth", "instant", or as the element's style says.
+  const scrollElement = (el, x, y, behavior) => {
     const page = el === document.documentElement;
-    if (page ? O.scrollTo(Number(x) || 0, Number(y) || 0) : O.setElScroll(el.__oxideId, Number(x) || 0, Number(y) || 0)) queueScroll(page ? document : el);
+    const how = behavior === 'smooth' ? 1 : behavior === 'instant' ? 2 : 0;
+    if (page ? O.scrollTo(Number(x) || 0, Number(y) || 0, how, el.__oxideId) : O.setElScroll(el.__oxideId, Number(x) || 0, Number(y) || 0, how)) queueScroll(page ? document : el);
+  };
+  const scrollBehavior = (o) => {
+    const b = o !== null && typeof o === 'object' ? o.behavior : undefined;
+    if (b === undefined || b === 'auto' || b === 'smooth' || b === 'instant') return b;
+    throw new TypeError(`Failed to scroll: The provided value '${b}' is not a valid enum value of type ScrollBehavior.`);
   };
   const scrollArguments = (x, y, rest) => (x !== null && typeof x === 'object' ? [x.left ?? rest[0], x.top ?? rest[1]] : [x ?? rest[0], y ?? rest[1]]);
   // An element's padding box, in the viewport.
@@ -1199,12 +1206,12 @@
         const dx = alignBy(o.inline || 'nearest', r.left, r.right, view.left, view.right);
         const dy = alignBy(o.block || 'start', r.top, r.bottom, view.top, view.bottom);
         const [x, y] = scrollPosition(id < 0 ? document.documentElement : wrap(id));
-        if (dx || dy || id < 0) scrollElement(id < 0 ? document.documentElement : wrap(id), x + dx, y + dy);
+        if (dx || dy || id < 0) scrollElement(id < 0 ? document.documentElement : wrap(id), x + dx, y + dy, scrollBehavior(o));
       }
     }
-    scrollTo(x, y) { const at = scrollPosition(this); scrollElement(this, ...scrollArguments(x, y, at)); }
+    scrollTo(x, y) { const at = scrollPosition(this); scrollElement(this, ...scrollArguments(x, y, at), scrollBehavior(x)); }
     scroll(x, y) { this.scrollTo(x, y); }
-    scrollBy(x, y) { const at = scrollPosition(this), by = scrollArguments(x, y, [0, 0]); scrollElement(this, at[0] + by[0], at[1] + by[1]); }
+    scrollBy(x, y) { const at = scrollPosition(this), by = scrollArguments(x, y, [0, 0]); scrollElement(this, at[0] + by[0], at[1] + by[1], scrollBehavior(x)); }
     getBoundingClientRect() { const r = O.rect(this.__oxideId); return r ? mkRect(...r) : rect(); }
     getClientRects() { const r = O.rect(this.__oxideId); return r ? [mkRect(...r)] : []; }
     get offsetWidth() { const r = O.rect(this.__oxideId); return r ? Math.round(r[2]) : 0; }
@@ -3253,8 +3260,14 @@
       entries.push({ id: ++lastEntry, url: O.href(), state, scroll: null });
       entryAt++;
     }
-    O.history(replace ? 'replace' : 'push', entries[entryAt].id);
+    O.history(replace ? 'replace' : 'push', entries[entryAt].id, keepable(state));
   }
+  // The state as the browser keeps it: it outlives the document.
+  const keepable = (state) => {
+    if (state === null || state === undefined) return null;
+    try { return messaging.serialize(state).json; } catch (_) { return null; }
+  };
+  global.__oxide_state = (json) => { try { entries[0].state = messaging.deserialize(json, []).value; } catch (_) {} };
   const hashChanged = (oldURL) => {
     const newURL = O.href();
     if (oldURL !== newURL && bare(oldURL) === bare(newURL)) setTimeout(() => dispatch(global, trusted(new HashChangeEvent('hashchange', { oldURL, newURL }))), 0);
@@ -3278,7 +3291,7 @@
     dispatch(global, trusted(new PopStateEvent('popstate', { state: e.state })));
     hashChanged(old);
     // Once the page has put back what was there.
-    if (scrollRestoration === 'auto' && e.scroll) setTimeout(() => { if (entries[entryAt] === e) global.scrollTo(...e.scroll); }, 50);
+    if (scrollRestoration === 'auto' && e.scroll) setTimeout(() => { if (entries[entryAt] === e) scrollElement(document.documentElement, ...e.scroll, 'instant'); }, 50);
   }
   global.__oxide_traverse = (id) => { const i = entries.findIndex((e) => e.id === id); if (i >= 0 && i !== entryAt) traverse(i); };
   function goBy(by) {
@@ -3333,7 +3346,7 @@
     if (!clicked && (!raw || Math.abs(global.scrollY - fragmentAt) > 1)) return;
     if (el) {
       for (let d = el; (d = d.parentElement && d.parentElement.closest('details:not([open])'));) d.setAttribute('open', '');
-      el.scrollIntoView();
+      el.scrollIntoView(clicked ? undefined : { behavior: 'instant' });
     } else if (clicked && (!raw || name.toLowerCase() === 'top')) global.scrollTo(0, 0);
     fragmentAt = global.scrollY;
   }

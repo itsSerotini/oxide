@@ -114,6 +114,7 @@ pub enum LoadEvent {
         nav: u64,
         x: f32,
         y: f32,
+        smooth: bool,
     },
     /// What the page wants of the window that shows it (checked by the broker).
     Pointer {
@@ -199,6 +200,8 @@ pub struct Loader {
     /// tab or frame whose document that is in).
     places: HashMap<TabId, (u64, (TabId, NodeId))>,
     renderer: crate::script::RendererMode,
+    /// What loads now get as their `history.state`, if they turn out to be its origin's.
+    states: HashMap<TabId, (u64, crate::HeldState)>,
     /// Tabs that pages opened, and what those call them: their pages have an `opener`.
     pub(crate) opened: HashMap<TabId, String>,
     /// Sandbox job holding every renderer process (created on first use).
@@ -248,6 +251,7 @@ impl Loader {
             hosts: HashMap::new(),
             places: HashMap::new(),
             renderer: crate::script::RendererMode::Thread,
+            states: HashMap::new(),
             opened: HashMap::new(),
             job: None,
             watchdog: WatchdogConfig::default(),
@@ -329,6 +333,11 @@ impl Loader {
         self.storage.clear_all();
     }
 
+    /// Deletes the `localStorage` of sites that changed theirs at or after `since`.
+    pub fn clear_site_data_since(&self, since: std::time::SystemTime) {
+        self.storage.clear_since(since);
+    }
+
     /// Looks for new versions of Oxide from now on, if this one does that; by itself only
     /// if `automatic`.
     pub fn start_updates(&self, automatic: bool) -> crate::updates::Updates {
@@ -400,6 +409,14 @@ impl Loader {
     ) {
         self.start_inner(id, nav, url, post, None, Some(load), media);
         self.places.insert(id, (nav, place));
+    }
+
+    /// The entry that load `nav` is for has this state.
+    pub fn with_state(&mut self, tab: TabId, nav: u64, state: Option<crate::HeldState>) {
+        match state {
+            Some(s) => self.states.insert(tab, (nav, s)),
+            None => self.states.remove(&tab),
+        };
     }
 
     /// Whether a page opened this tab, which may then close itself.
@@ -487,6 +504,7 @@ impl Loader {
         // Dropping the handle ends the tab's script thread.
         self.hosts.remove(&tab);
         self.places.remove(&tab);
+        self.states.remove(&tab);
         self.logs.remove(&tab);
         self.old_logs.remove(&tab);
     }
@@ -558,6 +576,7 @@ impl Loader {
                     // use each other's objects. Any other gets one of its own.
                     let attach = place.and_then(|(parent, node)| Some((self.hosts.get(&parent)?, node)));
                     let attach = attach.filter(|(h, _)| h.principal().same(&page.principal));
+                    let state = self.states.remove(tab).filter(|(n, s)| n == nav && s.is_for(&page)).map(|(_, s)| s.json);
                     let log = self.logs.get(tab).cloned();
                     let net = log.as_ref().map_or_else(|| self.net.clone(), |l| self.net.with_observer(crate::devtools::observer(l)));
                     let host = crate::script::spawn(
@@ -575,6 +594,7 @@ impl Loader {
                         self.storage.clone(),
                         attach,
                         self.opened.get(tab).cloned(),
+                        state.map(|s| s.to_string()),
                     );
                     if let Some(h) = host {
                         self.hosts.insert(*tab, h);

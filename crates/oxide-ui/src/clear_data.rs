@@ -47,7 +47,7 @@ impl TimeRange {
 pub struct ClearData {
     pub range: TimeRange,
     pub history: bool,
-    /// Cookies are always cleared for all time (they carry no creation date).
+    /// And what sites keep.
     pub cookies: bool,
     pub cache: bool,
 }
@@ -127,7 +127,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
         Rect::new(x, y, inner_w, 0.0),
         &mut c.cookies,
         "Cookies",
-        "Signs you out of most sites. Always clears all cookies.",
+        "And what sites keep here. Signs you out of sites you signed in to in that time.",
     );
     y += tk.space.s3;
     widgets::checkbox(

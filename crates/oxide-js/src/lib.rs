@@ -43,10 +43,10 @@ pub use forms::{BodyPart, ChosenFile, FileId, MAX_READ};
 pub use input::FieldRow;
 pub use input::{KeyInput, Modifiers};
 pub use modules::ModuleFetcher;
-pub use ranges::Ends;
 pub use natives::{
-    CookieStore, HistoryChange, HostRequest, LogLevel, MessageSource, MessageTarget, OpenTab, WindowAsk, WsData, may_become,
+    CookieStore, HistoryChange, HostRequest, LogLevel, MAX_STATE, MessageSource, MessageTarget, OpenTab, WindowAsk, WsData, may_become,
 };
+pub use ranges::Ends;
 pub use worker::{WorkerEvent, WorkerHost};
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -364,6 +364,11 @@ impl Runtime {
     /// The user went to another history entry of this document's (Back, Forward).
     pub fn traverse_history(&mut self, entry: u32) {
         self.call_global("__oxide_traverse", &[Value::from(entry as f64)]);
+    }
+
+    /// What `history.state` was when the entry this document is loaded into was last shown.
+    pub fn set_history_state(&mut self, state: &str) {
+        self.call_global("__oxide_state", &[Value::from(state)]);
     }
 
     /// `"interactive"` fires `DOMContentLoaded`; `"complete"` fires `load`.

@@ -1474,9 +1474,31 @@ fn the_find_bar_has_the_keyboard_at_once() {
 }
 
 #[test]
+fn scripts_scroll_elements_smoothly() {
+    use oxide_core::script::PointerAsk;
+    let mut w = Window::new("<div id=s style='height:100px;overflow:auto'><div style='height:1000px'>x</div></div>");
+    let node = w.id("s");
+    let nav = w.shell.page_of(w.tab).unwrap().0;
+    let ask = |smooth| PointerAsk::ScrollElement { node, x: 0.0, y: 400.0, revision: 0, smooth };
+    let at = |w: &Window| w.shell.scrolling.positions(w.tab, nav).get(&node).map_or(0.0, |p| p.1);
+    w.shell.scrolling.ask(w.tab, nav, ask(true));
+    w.frame();
+    assert!(at(&w) < 400.0 && w.shell.scrolling.gliding());
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    w.frame();
+    assert!(at(&w) == 400.0 && !w.shell.scrolling.gliding());
+    w.shell.reduced_motion = true;
+    w.frame();
+    let back = PointerAsk::ScrollElement { node, x: 0.0, y: 0.0, revision: 0, smooth: true };
+    w.shell.scrolling.ask(w.tab, nav, back);
+    w.frame();
+    assert_eq!(at(&w), 0.0);
+}
+
+#[test]
 fn wide_pages_scroll_sideways() {
     let mut w = Window::new("<div id=w style='width:3000px;height:50px'>x</div>");
-    w.shell.settings.set("look.motion", "none");
+    w.shell.reduced_motion = true;
     w.point(20.0, 100.0);
     w.input.scroll_x = 100.0;
     w.frame();

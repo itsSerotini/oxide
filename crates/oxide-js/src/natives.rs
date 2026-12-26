@@ -24,9 +24,10 @@ use crate::forms::{self, BodyPart};
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HistoryChange {
     /// `pushState`, or a link to a fragment of the page: a new entry after the current one.
-    Push { url: String, entry: u32 },
-    /// `replaceState`: this entry's address is now another.
-    Replace { url: String, entry: u32 },
+    /// `state` is its `history.state`, serialized (`None`: null, or too much of it).
+    Push { url: String, entry: u32, state: Option<String> },
+    /// `replaceState`: this entry's address and state are now others.
+    Replace { url: String, entry: u32, state: Option<String> },
     /// The page went to another entry of its own.
     At(u32),
     /// `history.go()` to an entry that isn't this document's.
@@ -145,6 +146,7 @@ pub enum HostRequest {
     Scroll {
         x: f32,
         y: f32,
+        smooth: bool,
     },
     /// A script scrolled an element (`scrollTop = …`), in the document of `revision`.
     ScrollElement {
@@ -152,6 +154,7 @@ pub enum HostRequest {
         x: f32,
         y: f32,
         revision: u64,
+        smooth: bool,
     },
     /// The elements (or the document) whose `wheel` listeners can cancel scrolling.
     WheelListeners(Vec<NodeId>),
@@ -347,6 +350,8 @@ pub(crate) struct State {
     /// The page's scroll position, and the elements' that aren't at their start.
     pub scroll: (f32, f32),
     pub element_scroll: std::collections::HashMap<NodeId, crate::geometry::ElementScroll>,
+    /// Elements that a script has scrolled smoothly.
+    pub gliding: std::collections::HashSet<NodeId>,
     /// Counts changes of the positions and of the viewport.
     pub scroll_epoch: u64,
     /// What `canPlayType` / `isTypeSupported` can answer yes to (none in tests).
@@ -560,6 +565,7 @@ impl State {
             laid: Default::default(),
             scroll: (0.0, 0.0),
             element_scroll: Default::default(),
+            gliding: Default::default(),
             scroll_epoch: 0,
             media_caps: oxide_media::Caps::default,
             workers: None,
@@ -1501,15 +1507,19 @@ pub fn may_become(now: &Url, new: &Url) -> bool {
         || bare(now) == bare(new)
 }
 
-/// `history(kind, entry, url)`: tells the browser what [`HistoryChange`] happened.
+/// The longest `history.state` that outlives its document, serialized.
+pub const MAX_STATE: usize = 1 << 20;
+
+/// `history(kind, entry, state)`: tells the browser what [`HistoryChange`] happened.
 fn history(c: &mut Call) -> Result<Value> {
     let kind = c.str(0)?;
     let n = c.num(1).unwrap_or(0.0);
+    let state = c.opt_str(2)?.filter(|s| s.len() <= MAX_STATE);
     with(|st| {
         let (url, entry) = (st.url.to_string(), n as u32);
         st.requests.push(HostRequest::History(match kind.as_str() {
-            "push" => HistoryChange::Push { url, entry },
-            "replace" => HistoryChange::Replace { url, entry },
+            "push" => HistoryChange::Push { url, entry, state },
+            "replace" => HistoryChange::Replace { url, entry, state },
             "at" => HistoryChange::At(entry),
             _ => HistoryChange::Go(n as i32),
         }));

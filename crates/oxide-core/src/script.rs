@@ -363,6 +363,7 @@ pub fn spawn(
     storage: Arc<crate::storage::LocalStorage>,
     attach: Option<(&ScriptHandle, NodeId)>,
     opened: Option<String>,
+    state: Option<String>,
 ) -> Option<ScriptHandle> {
     // The boundary between origins: checked here too, whatever the caller says.
     if attach.is_some_and(|(h, _)| !h.principal.same(&page.principal)) {
@@ -377,6 +378,7 @@ pub fn spawn(
         no_scripts: page.no_scripts,
         framed: crate::frames::is_frame(tab),
         opened,
+        state,
         local_storage: storage_key.as_ref().map(|k| storage.items(k)),
         document: page.document.clone(),
         media: page.media,
@@ -1220,7 +1222,8 @@ impl Broker {
             FromPage::History(mut change) => {
                 use oxide_js::HistoryChange::{Push, Replace};
                 // A page may change its URL, never to another origin's.
-                if let Push { url, .. } | Replace { url, .. } = &mut change {
+                if let Push { url, state, .. } | Replace { url, state, .. } = &mut change {
+                    state.take_if(|s| s.len() > oxide_js::MAX_STATE);
                     let to = Url::parse(url).ok().filter(|u| oxide_js::may_become(&self.page.url, u) && u.as_str().len() <= MAX_URL);
                     // As parsed: what was sent may hold line breaks and such.
                     match to {
@@ -1331,11 +1334,11 @@ impl Broker {
             FromPage::ScriptsRan { count, ms } => {
                 tracing::info!(url = %self.page.url, scripts = count, ms, "scripts ran");
             }
-            FromPage::ScrollTo { x, y } => {
+            FromPage::ScrollTo { x, y, smooth } => {
                 // Untrusted: only finite, non-negative positions.
                 if x.is_finite() && y.is_finite() {
                     let (x, y) = (x.max(0.0), y.max(0.0));
-                    self.events.send(LoadEvent::ScrollTo { tab: self.tab, nav: self.nav, x, y });
+                    self.events.send(LoadEvent::ScrollTo { tab: self.tab, nav: self.nav, x, y, smooth });
                     (self.wake)();
                 }
             }
@@ -1344,8 +1347,8 @@ impl Broker {
                 let doc = &self.page.document;
                 let ask = match ask {
                     PointerAsk::ScrollElement { node, x, y, .. } if !x.is_finite() || !y.is_finite() || node.index() >= doc.len() => return,
-                    PointerAsk::ScrollElement { node, x, y, revision } => {
-                        PointerAsk::ScrollElement { node, x: x.max(0.0), y: y.max(0.0), revision }
+                    PointerAsk::ScrollElement { node, x, y, revision, smooth } => {
+                        PointerAsk::ScrollElement { node, x: x.max(0.0), y: y.max(0.0), revision, smooth }
                     }
                     PointerAsk::WheelListeners(mut nodes) => {
                         nodes.retain(|n| n.index() < doc.len());
@@ -2149,6 +2152,7 @@ mod document_tests {
                 crate::storage::LocalStorage::open(None),
                 attach,
                 None,
+                None,
             )
         };
         let page = load("data:text/html,<iframe></iframe>");
@@ -2278,8 +2282,8 @@ mod hostile_tests {
                 }
                 2 => FromPage::Navigate { url: self.url(), post: None, replace: false, sandbox: Some(self.text()) },
                 3 => FromPage::History(match self.next() % 4 {
-                    0 => HistoryChange::Push { url: self.url(), entry: id },
-                    1 => HistoryChange::Replace { url: self.url(), entry: id },
+                    0 => HistoryChange::Push { url: self.url(), entry: id, state: Some("x".repeat(oxide_js::MAX_STATE + 1)) },
+                    1 => HistoryChange::Replace { url: self.url(), entry: id, state: Some("{".into()) },
                     2 => HistoryChange::At(id),
                     _ => HistoryChange::Go(self.of(&[0, -1, i32::MAX, i32::MIN])),
                 }),
@@ -2312,9 +2316,15 @@ mod hostile_tests {
                 12 => FromPage::GetCookie(Url::parse("https://site.example/").unwrap()),
                 13 => FromPage::Log(LogLevel::Log, self.text()),
                 14 => FromPage::Pong(self.next()),
-                15 => FromPage::ScrollTo { x: self.float(), y: self.float() },
+                15 => FromPage::ScrollTo { x: self.float(), y: self.float(), smooth: self.of(&[true, false]) },
                 16 => FromPage::Pointer(match self.next() % 4 {
-                    0 => PointerAsk::ScrollElement { node, x: self.float(), y: self.float(), revision: u64::MAX },
+                    0 => PointerAsk::ScrollElement {
+                        node,
+                        x: self.float(),
+                        y: self.float(),
+                        revision: u64::MAX,
+                        smooth: self.of(&[true, false]),
+                    },
                     1 => PointerAsk::WheelListeners(vec![node; 5000]),
                     2 => PointerAsk::WheelDone { id, scroll: true },
                     3 => PointerAsk::Select(Some(((node, id), (node, u32::MAX)))),
@@ -2425,6 +2435,7 @@ mod hostile_tests {
                 Default::default(),
                 None,
                 crate::storage::LocalStorage::open(None),
+                None,
                 None,
                 None,
             )

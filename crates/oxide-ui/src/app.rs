@@ -459,7 +459,7 @@ impl ApplicationHandler<Wake> for App {
                 continue;
             }
             // A page asked to scroll (`scrollTo`, `scrollIntoView`): the window owns scrolling.
-            if let LoadEvent::ScrollTo { tab, nav, x, y } = ev {
+            if let LoadEvent::ScrollTo { tab, nav, x, y, smooth } = ev {
                 let current = match w.shell.frames.get(tab) {
                     Some(f) => f.nav == nav,
                     None => w.shell.browser.tab(tab).is_some_and(|t| t.nav == nav),
@@ -468,7 +468,12 @@ impl ApplicationHandler<Wake> for App {
                     w.shell.page_scroll.insert(tab, y);
                     w.shell.page_scroll_x.insert(tab, x);
                     w.shell.coming_back.remove(&tab);
-                    w.shell.scroll_jumps.insert(tab);
+                    if smooth {
+                        w.shell.scroll_glides.insert(tab);
+                    } else {
+                        w.shell.scroll_jumps.insert(tab);
+                        w.shell.scroll_glides.remove(&tab);
+                    }
                     changed = true;
                 }
                 continue;
@@ -845,9 +850,7 @@ impl WindowState {
         let browser = &s.browser;
         s.popups.retain(|t, nav| browser.tab_any(t).is_some_and(|t| t.nav == nav));
 
-        for (tab, entry) in self.shell.browser.take_traversals() {
-            self.loader.send(tab, oxide_core::script::HostMsg::Traverse(entry));
-        }
+        self.shell.follow_history(&mut self.loader);
         let requests = self.shell.browser.take_load_requests();
         if requests.is_empty() {
             return;
@@ -866,6 +869,7 @@ impl WindowState {
                 self.shell.frames.unlink(r.tab, &mut self.loader);
             }
             self.loader.start_with(r.tab, r.nav, r.url, r.post, r.asked_by, media);
+            self.loader.with_state(r.tab, r.nav, r.state);
         }
     }
 
@@ -1071,8 +1075,16 @@ impl WindowState {
             }
         }
         if choice.cookies {
-            net.clear_cookies();
-            self.loader.clear_site_data();
+            match since {
+                Some(t) => {
+                    net.clear_cookies_since(t);
+                    self.loader.clear_site_data_since(t);
+                }
+                None => {
+                    net.clear_cookies();
+                    self.loader.clear_site_data();
+                }
+            }
         }
         self.shell.palette.invalidate();
         tracing::info!(?choice, "browsing data cleared");

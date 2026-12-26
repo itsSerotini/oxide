@@ -203,6 +203,8 @@ pub struct Shell {
     pub page_height: HashMap<TabId, f32>,
     /// Pages that scripts scrolled: they are there at once, without the wheel's animation.
     pub scroll_jumps: std::collections::HashSet<TabId>,
+    /// Pages on their way to where a script wants them, smoothly.
+    pub scroll_glides: std::collections::HashSet<TabId>,
     /// The user wants less motion.
     pub reduced_motion: bool,
     /// When the user last changed a page's zoom: the window says how large it is for a while.
@@ -280,6 +282,7 @@ impl Shell {
             coming_back: HashMap::new(),
             page_height: HashMap::new(),
             scroll_jumps: Default::default(),
+            scroll_glides: Default::default(),
             reduced_motion: oxide_core::reduced_motion(),
             zoomed: None,
             scrolling: Default::default(),
@@ -597,8 +600,22 @@ impl Shell {
         self.picker.is_some()
     }
 
+    /// Takes pages and frames to the entries of theirs that the user went to.
+    pub fn follow_history(&mut self, loader: &mut oxide_core::loader::Loader) {
+        let frames = &self.frames;
+        self.browser.keep_frame_steps(|f| frames.get(f).is_some());
+        for (tab, entry) in self.browser.take_traversals() {
+            loader.send(tab, oxide_core::script::HostMsg::Traverse(entry));
+        }
+        for (frame, place) in self.browser.take_frame_moves() {
+            let browser = &self.browser;
+            self.frames.go_to(frame, place, loader, &|t| browser.tab_any(t).and_then(|t| Some((t.nav, t.page()?.clone()))));
+        }
+    }
+
     /// A tab starts to load a page the user was at `y` of before (0 for a new one).
     pub fn come_back_to(&mut self, tab: TabId, y: f32) {
+        self.scroll_glides.remove(&tab);
         self.page_scroll.remove(&tab);
         self.page_scroll_x.remove(&tab);
         self.scroll_jumps.insert(tab);

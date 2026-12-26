@@ -359,8 +359,9 @@ impl Clicks {
     pub fn arrive(&mut self, ev: LoadEvent, shell: &mut Shell, loader: &mut Loader) -> Option<LoadEvent> {
         // A load that turned out to be a file: it is saved, and the tab or frame goes on
         // with what it had.
+        let mut led = None;
         if let LoadEvent::Done { tab, nav, result } = &ev {
-            let led = self.arrived(*tab, *nav);
+            let led = *led.insert(self.arrived(*tab, *nav));
             if let Err(PageError::File(file)) = result {
                 self.save_file(shell, loader, (*tab, *nav), file, led);
             } else if !led.1 && shell.browser.tab_any(*tab).is_some_and(|t| t.nav == *nav && t.place(t.cursor).asked_by.is_none()) {
@@ -384,6 +385,19 @@ impl Clicks {
             self.led(shell, tab, click, false);
         }
         self.note_frames(shell);
+        for (root, change) in shell.frames.take_changes() {
+            use oxide_core::frames::{FrameChange as F, FrameStep};
+            let counts = match &change {
+                // Only what the user did in it: a frame could keep them from going back.
+                F::Step(FrameStep { frame, .. }) => led.is_some_and(|l| l.0.is_some()) || self.for_file(shell, *frame).is_some(),
+                F::Go { frame, .. } => match (shell.page_of(root), shell.page_of(*frame)) {
+                    (Some((_, a)), Some((_, b))) => a.principal.same(&b.principal),
+                    _ => false,
+                },
+                _ => true,
+            };
+            shell.browser.frame_changed(root, change, counts);
+        }
         match ev? {
             LoadEvent::Download { tab, nav, url, name } => {
                 if let Some((_, page)) = shell.page_of(tab).filter(|(n, _)| *n == nav && !self.may_not_save(shell, tab)) {
@@ -580,11 +594,13 @@ mod tests {
 
         /// As the window does it.
         fn turn(&mut self) {
+            self.shell.follow_history(&mut self.loader);
             for r in self.shell.browser.take_load_requests() {
                 if r.asked_by.is_none() {
                     self.shell.frames.unlink(r.tab, &mut self.loader);
                 }
                 self.loader.start_with(r.tab, r.nav, r.url, r.post, r.asked_by, Default::default());
+                self.loader.with_state(r.tab, r.nav, r.state);
             }
             for ev in self.loader.drain() {
                 let ev = self.clicks.arrive(ev, &mut self.shell, &mut self.loader);
@@ -595,6 +611,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
+        #[track_caller]
         fn until(&mut self, done: impl Fn(&Self) -> bool) {
             let end = Instant::now() + Duration::from_secs(20);
             while !done(self) {
@@ -711,6 +728,39 @@ mod tests {
         b.until(|b| b.shell.frames.get(b.frame()).unwrap().nav != nav);
         b.release.send(()).unwrap();
         assert!(b.saved());
+    }
+
+    /// A link in a frame is a step for Back, of whichever site the frame is, and what a page
+    /// put into `history.state` is there again after a reload.
+    #[test]
+    fn frames_go_back_and_forth_with_the_tab() {
+        const IN: &str = "<title>in</title><a id=go href=/page?1>x</a><a id=here href=#here>y</a>";
+        for (name, outer) in [("other", OTHER), ("own", OWN)] {
+            let mut b = Bench::new(&format!("steps-{name}"), outer, IN);
+            let (tab, f) = (b.tab, b.frame());
+            let steps = |b: &Bench| b.shell.browser.tab(tab).map(|t| (t.cursor, t.history.len())).unwrap();
+            let start = steps(&b);
+            // By a script alone: no step.
+            b.by_script(f, "here");
+            b.settle();
+            assert_eq!(steps(&b), start);
+            b.click(f, "go");
+            b.until(|b| b.url(f) == "/page?1" && steps(b).0 == 1);
+            b.shell.browser.go_back(tab);
+            b.until(|b| b.url(f) == "/inner");
+            assert_eq!(b.shell.page_of(f).unwrap().1.url.fragment(), Some("here"), "where it was");
+            b.shell.browser.go_forward(tab);
+            b.until(|b| b.url(f) == "/page?1");
+            assert_eq!((steps(&b), b.title(tab)), ((1, 2), "ready".into()));
+            // The page around it stays the same through all that, and takes a step of its own.
+            b.run(tab, "history.pushState({ n: 41 }, '')");
+            b.until(|b| steps(b) == (2, 3));
+            b.shell.browser.reload(tab);
+            b.until(|b| b.shell.frames.all().any(|g| g.id != f && g.page().is_some()));
+            assert_eq!(steps(&b), (1, 2), "the frame is another now");
+            b.run(tab, "document.title = 'n' + (history.state.n + 1)");
+            b.until(|b| b.title(tab) == "n42");
+        }
     }
 
     /// What a link shows in a frame comes with the click on the link.

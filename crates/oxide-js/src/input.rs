@@ -375,7 +375,7 @@ impl Runtime {
             st.scroll = (x, to);
             st.moved();
             st.requests.retain(|r| !matches!(r, crate::HostRequest::Scroll { .. }));
-            st.requests.push(crate::HostRequest::Scroll { x, y: to });
+            st.requests.push(crate::HostRequest::Scroll { x, y: to, smooth: false });
         });
     }
 

@@ -40,7 +40,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         }
     }
     crate::scrolling::settle(shell);
-    ui.wants_redraw |= shell.scrolling.waiting();
+    ui.wants_redraw |= shell.scrolling.waiting() || shell.scrolling.gliding();
     if (ui.input.scroll, ui.input.scroll_x) != (0.0, 0.0) {
         shell.coming_back.remove(&tab.id);
     }
@@ -59,7 +59,11 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     if tab.load_progress().is_none() && !shell.coming_back.contains_key(&tab.id) {
         shell.browser.note_scroll(tab.id, target);
     }
-    let took = if shell.scroll_jumps.remove(&tab.id) || shell.reduced_motion { 0.0 } else { tk.motion.scroll };
+    let took = match shell.scroll_jumps.remove(&tab.id) || shell.reduced_motion {
+        true => 0.0,
+        false if shell.scroll_glides.contains(&tab.id) => crate::scrolling::GLIDE,
+        false => tk.motion.scroll,
+    };
     let scroll = ui.animate(id(("page.scroll", tab.id)), target, took);
     // On the way there it moves by whole pixels of the screen, which most of the last
     // picture can move by too.
@@ -696,8 +700,16 @@ fn frames(
                         let max = (list.height - e.rect.h).max(0.0);
                         let max_x = (list.width - e.rect.w).max(0.0);
                         shell.page_width.insert(id, list.width);
-                        let at = |m: &std::collections::HashMap<_, f32>, max: f32| m.get(&id).copied().unwrap_or(0.0).clamp(0.0, max).round();
-                        let scroll = (at(&shell.page_scroll_x, max_x), at(&shell.page_scroll, max));
+                        let at =
+                            |m: &std::collections::HashMap<_, f32>, max: f32| m.get(&id).copied().unwrap_or(0.0).clamp(0.0, max).round();
+                        let to = (at(&shell.page_scroll_x, max_x), at(&shell.page_scroll, max));
+                        // (Only scripts move frames smoothly.)
+                        let glides = !shell.scroll_jumps.remove(&id) && !shell.reduced_motion && shell.scroll_glides.contains(&id);
+                        let took = if glides { crate::scrolling::GLIDE } else { 0.0 };
+                        let scroll = (
+                            ui.animate(crate::ui::id(("frame.scroll.x", id)), to.0, took).round(),
+                            ui.animate(crate::ui::id(("frame.scroll", id)), to.1, took).round(),
+                        );
                         actions.push(Action::PageGeometry { tab: id, nav, list: crate::shell::LayoutRef(list.clone()) });
                         actions.push(Action::PageScroll { tab: id, nav, x: scroll.0, y: scroll.1 });
                         shell.scrolling.limit(id, nav, list.revision, &list.geometry);

@@ -213,7 +213,7 @@ fn window_scrolling_stays_on_the_page_and_fires_scroll() {
     expect(&mut r, "n + ' ' + t", "1 true");
     expect(
         &mut r,
-        "scrollBy({ top: -100, behavior: 'smooth' }); scrollTo({ left: 0 }); [scrollY, document.scrollingElement.scrollTop].join()",
+        "scrollBy({ top: -100, behavior: 'instant' }); scrollTo({ left: 0 }); [scrollY, document.scrollingElement.scrollTop].join()",
         "600,600",
     );
 }

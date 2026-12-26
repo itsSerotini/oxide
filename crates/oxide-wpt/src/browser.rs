@@ -9,7 +9,7 @@ use oxide_core::TabId;
 use oxide_core::frames::FrameTree;
 use oxide_core::loader::{LoadEvent, Loader};
 use oxide_core::page::Page;
-use oxide_core::script::{HostMsg, RendererMode};
+use oxide_core::script::{HostMsg, PointerAsk, RendererMode};
 use oxide_css::media::MediaContext;
 use oxide_html::NodeId;
 use url::Url;
@@ -76,6 +76,13 @@ impl Browser {
                 let page_of = move |t: TabId| current.clone().filter(|_| t == TAB);
                 let Some(ev) = frames.dispatch(ev, &mut loader, &page_of) else { continue };
                 match ev {
+                    // (At once: how long a smooth scroll takes is the browser's to choose.)
+                    LoadEvent::ScrollTo { tab, x, y, smooth: true, .. } => {
+                        loader.send(tab, HostMsg::Scroll(x, y));
+                    }
+                    LoadEvent::Pointer { tab, ask: PointerAsk::ScrollElement { node, x, y, smooth: true, .. }, .. } => {
+                        loader.send(tab, HostMsg::ElementScroll(node, x, y));
+                    }
                     LoadEvent::Done { nav: n, result: Ok(p), .. } | LoadEvent::Updated { nav: n, page: p, .. } if n == nav => {
                         frames.sync(TAB, nav, &p, &mut loader);
                         url = p.url.clone();

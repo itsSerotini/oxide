@@ -881,6 +881,7 @@ fn local_storage_is_shared_by_an_origins_pages_and_announced() {
             storage.clone(),
             None,
             None,
+            None,
         )
         .unwrap()
     };
@@ -958,6 +959,7 @@ fn websockets_run_through_the_broker() {
         Default::default(),
         None,
         storage,
+        None,
         None,
         None,
     )

@@ -24,6 +24,12 @@ const MIGRATIONS: &[Migration] = &[
     ),
     // v2: partitions by registrable domain (public-suffix list).
     Migration::Code(repartition_with_public_suffixes),
+    // v3: when each was set, to clear those of a time. Of the ones there were nobody knows:
+    // they count as from now on.
+    Migration::Sql(
+        "ALTER TABLE cookies ADD COLUMN set_at INTEGER NOT NULL DEFAULT 0;
+         UPDATE cookies SET set_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000;",
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -44,6 +50,8 @@ pub struct StoredCookie {
     posts_until: Option<Instant>,
     /// Said nothing of `SameSite`.
     unsaid: bool,
+    /// When it got this value (Unix ms).
+    set_at: i64,
 }
 
 /// The document that asks for something, as cookies see it: `SameSite` ones go only to
@@ -275,6 +283,7 @@ impl CookieJar {
             partition: site_of(top_level),
             posts_until: c.same_site().is_none().then(|| Instant::now() + POSTS_FOR),
             unsaid: c.same_site().is_none(),
+            set_at: crate::cache::unix_ms(std::time::SystemTime::now()),
         };
         let replaced = |o: &StoredCookie| {
             o.name == stored.name && o.domain == stored.domain && o.path == stored.path && o.partition == stored.partition
@@ -282,6 +291,9 @@ impl CookieJar {
         if let Some(i) = self.cookies.iter().position(replaced) {
             let old = self.cookies.remove(i);
             // Sent again as it was, it is no newer.
+            if old.value == stored.value {
+                stored.set_at = old.set_at;
+            }
             if stored.posts_until.is_some() && old.same_site == stored.same_site && old.value == stored.value {
                 stored.posts_until = old.posts_until;
             }
@@ -321,8 +333,8 @@ impl CookieJar {
             }
         };
         let mut cookies = Vec::new();
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT name, value, domain, host_only, path, secure, http_only, same_site, expires, partition FROM cookies")
+        if let Ok(mut stmt) = conn
+            .prepare("SELECT name, value, domain, host_only, path, secure, http_only, same_site, expires, partition, set_at FROM cookies")
             && let Ok(rows) = stmt.query_map([], |r| {
                 let same_site: String = r.get(7)?;
                 Ok(StoredCookie {
@@ -342,6 +354,7 @@ impl CookieJar {
                     partition: r.get(9)?,
                     posts_until: None,
                     unsaid: same_site == UNSAID,
+                    set_at: r.get(10)?,
                 })
             })
         {
@@ -366,9 +379,21 @@ impl CookieJar {
             _ => "Lax",
         };
         let _ = conn.execute(
-            "INSERT INTO cookies (name, value, domain, host_only, path, secure, http_only, same_site, expires, partition)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            rusqlite::params![c.name, c.value, c.domain, c.host_only, c.path, c.secure, c.http_only, same_site, exp_ms, c.partition],
+            "INSERT INTO cookies (name, value, domain, host_only, path, secure, http_only, same_site, expires, partition, set_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                c.name,
+                c.value,
+                c.domain,
+                c.host_only,
+                c.path,
+                c.secure,
+                c.http_only,
+                same_site,
+                exp_ms,
+                c.partition,
+                c.set_at
+            ],
         );
     }
 
@@ -377,6 +402,15 @@ impl CookieJar {
         self.cookies.clear();
         if let Some(conn) = &self.store {
             let _ = conn.execute("DELETE FROM cookies", []);
+        }
+    }
+
+    /// Removes those that were set at or after `since` (memory and disk).
+    pub fn clear_since(&mut self, since: std::time::SystemTime) {
+        let since = crate::cache::unix_ms(since);
+        self.cookies.retain(|c| c.set_at < since);
+        if let Some(conn) = &self.store {
+            let _ = conn.execute("DELETE FROM cookies WHERE set_at >= ?1", [since]);
         }
     }
 
@@ -736,6 +770,36 @@ mod tests {
         set(&mut jar, &tracker, &u("https://news.com/"), "id=42; SameSite=None; Secure");
         assert!(sent(&mut jar, &tracker, &u("https://news.com/")).is_some());
         assert!(sent(&mut jar, &tracker, &u("https://shop.com/")).is_none());
+    }
+
+    #[test]
+    fn those_of_a_time_can_be_cleared() {
+        use std::time::SystemTime;
+        let dir = std::env::temp_dir().join(format!("oxide-cookies-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cookies.db");
+        let u = Url::parse("https://a.test/").unwrap();
+        let hour = |n: u64| SystemTime::now() - Duration::from_secs(n * 3600);
+        {
+            let mut jar = CookieJar::open(&path);
+            for c in ["old=1; Max-Age=9999", "again=1; Max-Age=9999", "other=1; Max-Age=9999", "session=1"] {
+                jar.set_from_header(&u, &u, Ask::SameSite, c);
+            }
+            let ago = crate::cache::unix_ms(hour(5));
+            jar.cookies.iter_mut().for_each(|c| c.set_at = ago);
+            jar.store.as_ref().unwrap().execute("UPDATE cookies SET set_at = ?1", [ago]).unwrap();
+            // Sent again as it was; with another value; and a new one.
+            for c in ["again=1; Max-Age=9999", "other=2; Max-Age=9999", "new=1; Max-Age=9999"] {
+                jar.set_from_header(&u, &u, Ask::SameSite, c);
+            }
+            jar.clear_since(hour(1));
+            assert_eq!(jar.header_for(&u, &u, Ask::SameSite).as_deref(), Some("old=1; session=1; again=1"));
+        }
+        let mut jar = CookieJar::open(&path);
+        assert_eq!(jar.len(), 2);
+        jar.clear_since(hour(6));
+        assert!(jar.is_empty() && CookieJar::open(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

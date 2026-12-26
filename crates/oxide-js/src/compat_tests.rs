@@ -1733,7 +1733,9 @@ fn ranges_follow_the_document() {
 fn the_selection_is_what_the_user_sees() {
     let mut r = rt("<body><p id=p>a😀b <b>two</b></p><p id=q>last</p><div id=h></div></body>");
     let text = |r: &Runtime, i: usize| {
-        r.with_document(|d| d.descendants(oxide_html::Document::ROOT).filter(|&n| matches!(d.node(n).data, oxide_html::NodeData::Text(_))).nth(i).unwrap())
+        r.with_document(|d| {
+            d.descendants(oxide_html::Document::ROOT).filter(|&n| matches!(d.node(n).data, oxide_html::NodeData::Text(_))).nth(i).unwrap()
+        })
     };
     let news = |r: &mut Runtime| {
         r.take_requests().into_iter().filter_map(|q| if let crate::HostRequest::Select(s) = q { Some(s) } else { None }).collect::<Vec<_>>()
@@ -1747,7 +1749,10 @@ fn the_selection_is_what_the_user_sees() {
     // Backwards, from the middle of “two”.
     r.text_selected(Some(((b, 1), (a, 2))));
     r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(20));
-    assert_eq!(r.eval("[s.toString(), s.anchorOffset, s.focusOffset, s.direction, s.type, log].join()").unwrap(), "b t,1,3,backward,Range,selectstart,selectionchange");
+    assert_eq!(
+        r.eval("[s.toString(), s.anchorOffset, s.focusOffset, s.direction, s.type, log].join()").unwrap(),
+        "b t,1,3,backward,Range,selectstart,selectionchange"
+    );
     assert_eq!(news(&mut r), [], "the browser knows");
     // Scripts change it, and the browser hears of that once.
     run(&mut r, "s.selectAllChildren(p.lastChild); s.extend(document.getElementById('q').firstChild, 2);");

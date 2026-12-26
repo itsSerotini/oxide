@@ -6,6 +6,7 @@
 //! loader moves into sandboxed renderer processes behind IPC.
 
 pub mod arrange;
+pub mod bookmark_file;
 pub mod default_browser;
 pub mod devtools;
 pub mod downloads;
@@ -82,7 +83,37 @@ pub struct LoadRequest {
     pub asked_by: Option<String>,
     /// How far down the page was when the user last saw this history entry.
     pub scroll: f32,
+    /// What the page there had put into `history.state`.
+    pub state: Option<HeldState>,
 }
+
+/// A `history.state` that outlives its document, for a page of the same origin at the same
+/// address only.
+#[derive(Debug, Clone)]
+pub struct HeldState {
+    origin: origin::Principal,
+    url: String,
+    json: Arc<str>,
+}
+
+impl PartialEq for HeldState {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url && self.json == other.json && self.origin.same(&other.origin)
+    }
+}
+
+impl HeldState {
+    fn of(page: Option<&Arc<Page>>, url: &str, json: Option<String>) -> Option<Self> {
+        Some(Self { origin: page?.principal.clone(), url: url.to_string(), json: json?.into() })
+    }
+
+    fn is_for(&self, page: &Page) -> bool {
+        self.origin.same(&page.principal) && self.url == page.url.as_str()
+    }
+}
+
+/// All a tab keeps of `history.state`; the oldest go first.
+const MAX_STATES: usize = 8 << 20;
 
 /// Whose a history entry is, for as long as its document is around.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -94,6 +125,9 @@ pub struct Place {
     /// The site whose page led here (`None`: the user did). Coming back to it or loading
     /// it again is asking the same way.
     pub asked_by: Option<String>,
+    pub state: Option<HeldState>,
+    /// It is a step that a frame of the page took.
+    pub step: Option<Arc<frames::FrameStep>>,
 }
 
 /// What a tab showed when a load began.
@@ -188,6 +222,48 @@ impl Tab {
             self.places.remove(0);
         }
         self.cursor = self.history.len() - 1;
+        self.limit_states();
+    }
+
+    /// The entries that document `nav` calls `entry`: more than one, if frames took steps there.
+    fn entries_of(&self, nav: u64, entry: u32) -> impl Iterator<Item = usize> + use<> {
+        let is = |p: &Place| (p.nav, p.entry) == (nav, entry);
+        self.places.iter().take(self.history.len()).enumerate().filter(|(_, p)| is(p)).map(|(i, _)| i).collect::<Vec<_>>().into_iter()
+    }
+
+    fn limit_states(&mut self) {
+        let size = |p: &Place| p.state.as_ref().map_or(0, |s| s.json.len());
+        let mut all: usize = self.places.iter().map(size).sum();
+        for i in 0..self.places.len() {
+            if all <= MAX_STATES {
+                break;
+            }
+            if i != self.cursor {
+                all -= size(&self.places[i]);
+                self.places[i].state = None;
+            }
+        }
+    }
+
+    /// Goes to an entry of the document that is showing. Returns where that takes its frames.
+    fn step_to(&mut self, to: usize) -> Vec<(TabId, frames::FramePlace)> {
+        let mut moves: Vec<(TabId, frames::FramePlace)> = Vec::new();
+        let mut put = |frame: TabId, at: &frames::FramePlace| {
+            moves.retain(|m| m.0 != frame);
+            moves.push((frame, at.clone()));
+        };
+        for i in (to + 1..=self.cursor).rev() {
+            if let Some(s) = self.place(i).step {
+                put(s.frame, &s.from);
+            }
+        }
+        for i in self.cursor + 1..=to {
+            if let Some(s) = self.place(i).step {
+                put(s.frame, &s.to);
+            }
+        }
+        self.cursor = to;
+        moves
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -260,6 +336,9 @@ pub struct Browser {
     next_nav: u64,
     pending: Vec<LoadRequest>,
     traversals: Vec<(TabId, u32)>,
+    frame_moves: Vec<(TabId, frames::FramePlace)>,
+    /// Whether any tab's history may have steps of frames.
+    has_steps: bool,
     /// History and bookmark changes for the profile store.
     changes: Vec<session::ProfileChange>,
     /// Tabs whose renderer stopped answering, with the navigation it was running.
@@ -352,6 +431,8 @@ impl Browser {
             next_nav: 1,
             pending: Vec::new(),
             traversals: Vec::new(),
+            frame_moves: Vec::new(),
+            has_steps: false,
             changes: Vec::new(),
             unresponsive: HashMap::new(),
             sleep_after: Some(HIBERNATE_AFTER),
@@ -466,9 +547,9 @@ impl Browser {
                 t.nav = nav;
                 let place = t.place_mut();
                 (place.nav, place.entry) = (nav, 0);
-                let (scroll, asked_by) = (place.scroll, place.asked_by.clone());
+                let (scroll, asked_by, state) = (place.scroll, place.asked_by.clone(), place.state.clone().filter(|_| post.is_none()));
                 self.next_nav += 1;
-                self.pending.push(LoadRequest { tab: id, nav, url, post, asked_by, scroll });
+                self.pending.push(LoadRequest { tab: id, nav, url, post, asked_by, scroll, state });
             }
             Err(e) => {
                 t.load = LoadState::Failed(PageError::Net(oxide_net::NetError::InvalidUrl(e.to_string())));
@@ -497,6 +578,89 @@ impl Browser {
     /// Navigations queued since the last call, for the UI to hand to its loader.
     pub fn take_load_requests(&mut self) -> Vec<LoadRequest> {
         std::mem::take(&mut self.pending)
+    }
+
+    /// Frames that a step in a tab's history takes elsewhere.
+    pub fn take_frame_moves(&mut self) -> Vec<(TabId, frames::FramePlace)> {
+        std::mem::take(&mut self.frame_moves)
+    }
+
+    /// A frame of tab `id` went somewhere. `counts`: that is a step for Back, if the frame
+    /// says so.
+    pub fn frame_changed(&mut self, id: TabId, change: frames::FrameChange, counts: bool) {
+        use frames::FrameChange as F;
+        let Some(t) = self.tab_mut_any(id).filter(|t| matches!(t.load, LoadState::Loaded(_))) else { return };
+        let (nav, cursor) = (t.nav, t.cursor);
+        match change {
+            F::Step(step) if counts => {
+                let (url, place) = (t.url().to_string(), t.place(cursor));
+                t.push_entry(&url, Place { step: Some(Arc::new(step)), ..place });
+                self.has_steps = true;
+            }
+            // What it shows is another now, in the same place of the list.
+            F::Step(frames::FrameStep { frame, from: old, to: new }) | F::Replace { frame, old, new } => {
+                for s in t.places.iter_mut().filter_map(|p| p.step.as_mut()).filter(|s| s.frame == frame) {
+                    for end in [s.from.is(&old), s.to.is(&old)].into_iter().enumerate().filter(|e| e.1).map(|e| e.0) {
+                        let s = Arc::make_mut(s);
+                        *(if end == 0 { &mut s.from } else { &mut s.to }) = new.clone();
+                    }
+                }
+            }
+            // It went by itself, to another place of the document in it.
+            F::At { frame, at } => {
+                let steps: Vec<usize> =
+                    (0..t.places.len()).filter(|&i| t.places[i].step.as_ref().is_some_and(|s| s.frame == frame)).collect();
+                let is = |i: usize| {
+                    let before = steps.iter().rev().find(|&&s| s <= i).map(|&s| &t.places[s].step.as_ref().expect("a step").to);
+                    let here = before.or_else(|| steps.iter().find(|&&s| s > i).map(|&s| &t.places[s].step.as_ref().expect("a step").from));
+                    t.places[i].nav == nav && here.is_some_and(|p| p.is(&at))
+                };
+                let near = (0..t.places.len().min(t.history.len())).filter(|&i| is(i)).min_by_key(|i| i.abs_diff(cursor));
+                if let Some(to) = near {
+                    self.step(id, to, false);
+                }
+            }
+            F::Go { by, .. } => {
+                // A frame of another site doesn't take the page around it elsewhere.
+                let to = cursor.checked_add_signed(by as isize).filter(|&i| i < t.history.len());
+                if to.is_some_and(|i| counts || t.place(i).nav == nav) {
+                    self.go(id, by);
+                }
+            }
+        }
+    }
+
+    /// Steps of frames that are gone are none any more.
+    pub fn keep_frame_steps(&mut self, there: impl Fn(TabId) -> bool) {
+        if !self.has_steps {
+            return;
+        }
+        self.has_steps = false;
+        for t in self.essentials.iter_mut().chain(self.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut())) {
+            let mut i = 0;
+            while i < t.places.len() {
+                match &t.places[i].step {
+                    None => i += 1,
+                    Some(s) if there(s.frame) => {
+                        self.has_steps = true;
+                        i += 1;
+                    }
+                    // Its entry is the one before, without the step.
+                    Some(_) if i == 0 => t.places[0].step = None,
+                    Some(_) => {
+                        if i == t.cursor {
+                            t.places[i].step = t.places[i - 1].step.take();
+                            t.places.remove(i - 1);
+                            t.history.remove(i - 1);
+                        } else {
+                            t.places.remove(i);
+                            t.history.remove(i);
+                        }
+                        t.cursor -= (t.cursor >= i) as usize;
+                    }
+                }
+            }
+        }
     }
 
     /// History entries the user went to that the tab's page has itself, by the page's
@@ -547,6 +711,9 @@ impl Browser {
                     t.note_before();
                     t.place_mut().asked_by = Some(by);
                     let c = t.cursor;
+                    if t.history[c] != url {
+                        t.place_mut().state = None;
+                    }
                     t.history[c] = url;
                     t.title = title_for_url(t.url());
                     self.request_load_with(tab, post);
@@ -558,21 +725,27 @@ impl Browser {
             LoadEvent::History { tab, nav, change } => {
                 use oxide_js::HistoryChange as C;
                 let Some(t) = self.tab_mut_any(tab).filter(|t| t.nav == nav) else { return false };
-                let find = |t: &Tab, entry| (0..t.history.len()).find(|&i| (t.place(i).nav, t.place(i).entry) == (nav, entry));
                 match change {
-                    C::Push { url, entry } => {
+                    C::Push { url, entry, state } => {
                         // The page's own address, so of its own site.
                         let asked_by = t.page().map(|p| p.site());
-                        t.push_entry(&url, Place { nav, entry, scroll: 0.0, asked_by });
+                        let state = HeldState::of(t.page(), &url, state);
+                        t.push_entry(&url, Place { nav, entry, asked_by, state, ..Place::default() });
                         let visit = HistoryEntry { url, title: t.title.clone() };
                         self.visited(visit);
                     }
-                    C::Replace { url, entry } => match find(t, entry) {
-                        Some(i) => t.history[i] = url,
-                        None => return false,
-                    },
-                    C::At(entry) => match find(t, entry) {
-                        Some(i) => t.cursor = i,
+                    C::Replace { url, entry, state } => {
+                        let state = HeldState::of(t.page(), &url, state);
+                        let mut any = false;
+                        for i in t.entries_of(nav, entry) {
+                            (t.history[i], t.places[i].state) = (url.clone(), state.clone());
+                            any = true;
+                        }
+                        t.limit_states();
+                        return any;
+                    }
+                    C::At(entry) => match t.entries_of(nav, entry).min_by_key(|i| i.abs_diff(t.cursor)) {
+                        Some(i) => self.step(tab, i, false),
                         None => return false,
                     },
                     C::Go(by) => self.go(tab, by),
@@ -847,12 +1020,23 @@ impl Browser {
         if place.nav != t.nav || t.nav == 0 {
             t.note_before();
         }
-        t.cursor = to;
         if place.nav == t.nav && t.nav != 0 && matches!(t.load, LoadState::Loaded(_)) {
-            self.traversals.push((id, place.entry));
+            self.step(id, to, true);
         } else {
+            t.cursor = to;
             t.title = title_for_url(t.url());
             self.request_load(id);
+        }
+    }
+
+    /// To another entry of the document that tab `id` shows. `tell`: the page doesn't know yet.
+    fn step(&mut self, id: TabId, to: usize, tell: bool) {
+        let Some(t) = self.tab_mut_any(id) else { return };
+        let (was, now) = (t.place(t.cursor).entry, t.place(to).entry);
+        let moves = t.step_to(to);
+        self.frame_moves.extend(moves);
+        if tell && was != now {
+            self.traversals.push((id, now));
         }
     }
 
@@ -1100,9 +1284,9 @@ mod load_tests {
         let nav = loaded(&mut b, id);
         let page = |b: &mut Browser, change| b.apply_load_event(LoadEvent::History { tab: id, nav, change });
         let at = |b: &Browser| b.tab(id).map(|t| (t.url()[19..].to_string(), t.cursor, t.history.len())).unwrap();
-        assert!(page(&mut b, Push { url: "https://example.org/app/1".into(), entry: 1 }));
-        assert!(page(&mut b, Push { url: "https://example.org/app/2".into(), entry: 2 }));
-        assert!(page(&mut b, Replace { url: "https://example.org/app/two".into(), entry: 2 }));
+        assert!(page(&mut b, Push { url: "https://example.org/app/1".into(), entry: 1, state: None }));
+        assert!(page(&mut b, Push { url: "https://example.org/app/2".into(), entry: 2, state: None }));
+        assert!(page(&mut b, Replace { url: "https://example.org/app/two".into(), entry: 2, state: None }));
         assert_eq!(at(&b), ("/app/two".into(), 3, 4));
 
         b.go_back(id);
@@ -1111,7 +1295,7 @@ mod load_tests {
         assert!(b.take_load_requests().is_empty());
         // The page went by itself; then on from there.
         assert!(page(&mut b, At(0)));
-        assert!(page(&mut b, Push { url: "https://example.org/app/3".into(), entry: 3 }));
+        assert!(page(&mut b, Push { url: "https://example.org/app/3".into(), entry: 3, state: None }));
         assert_eq!(at(&b), ("/app/3".into(), 2, 3));
 
         // Past its own entries: the page before is loaded, where the user had scrolled it to.
@@ -1121,6 +1305,85 @@ mod load_tests {
         let r = b.take_load_requests();
         assert_eq!((r.len(), r[0].url.path(), r[0].scroll), (1, "/", 700.0));
         assert!(!page(&mut b, Go(1)), "from the page that was left");
+    }
+
+    #[test]
+    fn steps_of_frames_are_steps_of_the_tab() {
+        use frames::{FrameChange as F, FramePlace, FrameStep};
+        use oxide_js::HistoryChange as C;
+        let mut b = Browser::with_demo_session();
+        let id = b.open_tab("https://example.org/");
+        loaded(&mut b, id);
+        b.navigate(id, "https://example.org/app");
+        let nav = loaded(&mut b, id);
+        let frame = TabId(frames::FRAME_ID_BASE + 1);
+        let place = |nav, entry| FramePlace::test(&format!("https://f.test/{nav}#{entry}"), nav, entry);
+        let step = |from, to| F::Step(FrameStep { frame, from, to });
+        let at = |b: &Browser| b.tab(id).map(|t| (t.cursor, t.history.len())).unwrap();
+        b.frame_changed(id, step(place(10, 0), place(10, 1)), true);
+        b.apply_load_event(LoadEvent::History {
+            tab: id,
+            nav,
+            change: C::Push { url: "https://example.org/app/1".into(), entry: 1, state: None },
+        });
+        b.frame_changed(id, step(place(10, 1), place(11, 0)), true);
+        // One that nobody clicked for is no step; it is where the last one led.
+        b.frame_changed(id, step(place(11, 0), place(12, 0)), false);
+        assert_eq!(at(&b), (4, 5));
+
+        b.go_back(id);
+        assert_eq!((b.take_frame_moves(), b.take_traversals().len()), (vec![(frame, place(10, 1))], 0));
+        b.go_back(id);
+        assert_eq!((b.take_frame_moves().len(), b.take_traversals()), (0, vec![(id, 0)]));
+        // The page goes back past it by itself, and forth by three.
+        b.go_back(id);
+        assert_eq!((at(&b), b.take_frame_moves()), ((1, 5), vec![(frame, place(10, 0))]));
+        b.go(id, 3);
+        assert_eq!((b.take_frame_moves(), b.take_traversals()), (vec![(frame, place(12, 0))], vec![(id, 1)]));
+        // Its document goes back by itself; then its frame can't take the tab elsewhere.
+        b.frame_changed(id, F::At { frame, at: place(10, 1) }, true);
+        assert_eq!(at(&b), (3, 5));
+        b.frame_changed(id, F::Go { frame, by: -3 }, false);
+        assert_eq!(at(&b), (3, 5));
+        b.frame_changed(id, F::Go { frame, by: 1 }, false);
+        assert_eq!(at(&b), (4, 5));
+        // The session keeps no steps of frames, and nor does the list once the frame is gone.
+        let kept = b.session().workspaces.into_iter().flat_map(|w| w.tabs).find(|t| t.history.len() == 3).unwrap();
+        assert_eq!((kept.cursor, kept.history[2].as_str()), (2, "https://example.org/app/1"));
+        b.keep_frame_steps(|_| true);
+        assert_eq!(at(&b), (4, 5));
+        b.keep_frame_steps(|_| false);
+        assert_eq!((at(&b), b.tab(id).unwrap().url()), ((2, 3), "https://example.org/app/1"));
+        b.take_frame_moves();
+        b.go_back(id);
+        assert_eq!((b.take_traversals(), b.take_frame_moves().len()), (vec![(id, 0)], 0));
+    }
+
+    #[test]
+    fn a_state_comes_back_with_its_entry_only() {
+        use oxide_js::HistoryChange as C;
+        let mut b = Browser::with_demo_session();
+        let id = b.open_tab("https://example.org/");
+        let nav = loaded(&mut b, id);
+        let set = |b: &mut Browser, nav, entry, state: Option<String>| {
+            b.apply_load_event(LoadEvent::History { tab: id, nav, change: C::Push { url: "https://example.org/x".into(), entry, state } })
+        };
+        set(&mut b, nav, 1, Some("7".into()));
+        let state = |b: &mut Browser| b.take_load_requests().pop().and_then(|r| r.state).map(|s| s.json.to_string());
+        b.reload(id);
+        assert_eq!(state(&mut b).as_deref(), Some("7"));
+        b.navigate(id, "https://example.org/x");
+        assert_eq!(state(&mut b), None);
+        b.go_back(id);
+        assert_eq!(state(&mut b).as_deref(), Some("7"));
+        // There is an end to what a tab keeps.
+        b.reload(id);
+        let nav = loaded(&mut b, id);
+        for i in 0..20 {
+            set(&mut b, nav, i + 1, Some("x".repeat(1 << 20)));
+        }
+        let kept = b.tab(id).unwrap().places.iter().filter(|p| p.state.is_some()).count();
+        assert_eq!(kept, 8);
     }
 
     #[test]

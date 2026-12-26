@@ -248,6 +248,8 @@ pub struct PageInit {
     pub framed: bool,
     /// Another page opened the tab, and calls it this.
     pub opened: Option<String>,
+    /// `history.state` of the entry it is loaded into, which its own origin once set there.
+    pub state: Option<String>,
     /// The origin's `localStorage` items (`None`: an opaque origin, which gets none).
     pub local_storage: Option<Vec<(String, String)>>,
     pub document: Arc<Document>,
@@ -338,7 +340,7 @@ impl SandboxReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PointerAsk {
     /// A script scrolled an element, in the document of `revision`.
-    ScrollElement { node: NodeId, x: f32, y: f32, revision: u64 },
+    ScrollElement { node: NodeId, x: f32, y: f32, revision: u64, smooth: bool },
     /// The elements whose `wheel` listeners may cancel scrolling: the wheel waits for the
     /// page over them, and nowhere else.
     WheelListeners(Vec<NodeId>),
@@ -498,6 +500,7 @@ pub enum FromPage {
     ScrollTo {
         x: f32,
         y: f32,
+        smooth: bool,
     },
     /// Something about scrolling and the pointer that the browser's window handles.
     Pointer(PointerAsk),
