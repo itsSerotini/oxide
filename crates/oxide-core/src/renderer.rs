@@ -61,6 +61,23 @@ impl oxide_js::SheetSource for SheetBridge {
     }
 }
 
+struct PictureBridge(Arc<dyn Link>);
+
+impl oxide_js::PictureSource for PictureBridge {
+    fn picture(&self, key: &str) -> Option<oxide_js::PicturePixels> {
+        let PicturePixels { width, height, own, pixels, clean } = self.0.read_picture(key)?;
+        Some(oxide_js::PicturePixels { width, height, own, pixels: pixels.0, clean })
+    }
+
+    fn decode(&self, file: Vec<u8>) -> Option<oxide_js::PicturePixels> {
+        // On a thread where a decoder's panic costs the picture only.
+        let decode = move || crate::picture::decode(&Arc::new(Blob(file)), crate::picture::PictureKind::Raster);
+        let p = std::thread::Builder::new().name(crate::picture::THREAD.into()).spawn(decode).ok()?.join().ok()??;
+        let (width, height, own) = (p.raster_width, p.raster_height, (p.width, p.height));
+        Some(oxide_js::PicturePixels { width, height, own, pixels: p.pixels.0, clean: true })
+    }
+}
+
 struct CookieBridge(Arc<dyn Link>);
 
 impl oxide_js::CookieStore for CookieBridge {
@@ -349,6 +366,7 @@ impl Renderer {
         rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));
         rt.set_module_fetcher(Arc::new(ModuleBridge(link.clone())));
         rt.set_sheet_source(Arc::new(SheetBridge(link.clone())));
+        rt.set_picture_source(Arc::new(PictureBridge(link.clone())));
         if init.framed {
             rt.set_framed(true);
         }

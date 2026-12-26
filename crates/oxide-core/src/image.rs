@@ -743,7 +743,7 @@ pub async fn fetch_image(net: &NetClient, key: &str, page: &Page) -> Option<(f32
     let images = &page.images;
     let source = oxide_css::srcset::Source::of_key(key);
     let fetched = match &source {
-        Some((url, None)) if url.scheme() == "data" => data_url(url.as_str()).map(|(b, m)| (b, Some(m), true)),
+        Some((url, _)) if url.scheme() == "data" => data_url(url.as_str()).map(|(b, m)| (b, Some(m), true)),
         Some((url, None)) => fetch_any(net, url, page).await,
         // With `crossorigin`: only if the server lets the page have it.
         Some((url, Some(credentials))) => {

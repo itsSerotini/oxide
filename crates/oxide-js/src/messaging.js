@@ -298,6 +298,7 @@ globalThis.__oxide_messaging = function (env) {
       if (hasOwn.call(v, '__oxideId') && typeof v.__oxideId === 'number') {
         throw dataCloneError('DOM node could not be cloned.');
       }
+      if (typeof v.__oxideBitmap === 'function') throw dataCloneError('ImageBitmap object could not be cloned.');
 
       if (v instanceof MessagePort) {
         if (!transferPorts.has(v)) {

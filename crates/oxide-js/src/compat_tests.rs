@@ -1582,3 +1582,41 @@ fn nodes_only_go_where_they_may() {
         expect(&mut r, &[(&name(src), want)]);
     }
 }
+
+#[test]
+fn pictures_with_a_choice() {
+    let mut r = rt("<body><picture id=pic><source type=image/nope srcset=/no.png><source media='(min-width: 2000px)' srcset=/wide.png>\
+        <img id=p src=/small.png srcset='/small.png 1x, /large.png 2x'></picture>\
+        <img id=w srcset='/a300.png 300w, /a900.png 900w' sizes='(min-width: 1000px) 800px, 100px'></body>");
+    let urls = |r: &mut Runtime| -> Vec<String> {
+        let asked =
+            r.take_requests().into_iter().filter_map(|q| if let crate::HostRequest::LoadImage { url } = q { Some(url) } else { None });
+        asked.map(|u| u.rsplit('/').next().unwrap().to_string()).collect()
+    };
+    assert_eq!(urls(&mut r), ["small.png", "a900.png"]);
+    r.image_loaded("https://example.test/a900.png", Some((900.0, 450.0)));
+    run(
+        &mut r,
+        "window.p = document.getElementById('p'); window.w = document.getElementById('w'); window.seen = [];
+        p.onload = () => seen.push(p.currentSrc.split('/').pop() + ':' + p.naturalWidth); p.onerror = () => seen.push('error');",
+    );
+    // 900 pixels for 800 px: the picture's own size is as if it filled them.
+    assert_eq!(r.eval("[w.currentSrc.split('/').pop(), w.naturalWidth, w.naturalHeight, w.src].join()").unwrap(), "a900.png,800,400,");
+    // A denser window takes the other one, and one that can be wide the <source>'s.
+    let mut media = oxide_css::media::MediaContext { device_pixel_ratio: 2.0, width: 1024.0, height: 768.0, ..Default::default() };
+    r.set_media(media);
+    assert_eq!(urls(&mut r), ["large.png"]);
+    r.image_loaded("https://example.test/large.png", Some((200.0, 100.0)));
+    assert_eq!(r.eval("seen.join()").unwrap(), "large.png:100");
+    media.device_pixel_ratio = 1.0;
+    r.set_media(media);
+    r.set_viewport(2500.0, 768.0);
+    r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(250));
+    assert_eq!(urls(&mut r), ["wide.png"]);
+    // Changes of the elements around it count as well.
+    run(&mut r, "document.querySelector('source[media]').remove(); p.srcset = '/other.png 1x'");
+    assert_eq!(urls(&mut r).last().unwrap(), "other.png");
+    run(&mut r, "const s = document.createElement('source'); s.srcset = '/first.png'; pic.prepend(s); w.sizes = '10px'");
+    assert_eq!(urls(&mut r), ["first.png", "a300.png"]);
+    assert_eq!(r.eval("p.currentSrc + p.complete").unwrap(), "https://example.test/first.pngfalse");
+}

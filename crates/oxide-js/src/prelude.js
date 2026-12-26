@@ -1232,6 +1232,7 @@
       if (this.tagName !== 'CANVAS') return 'data:,';
       if (!canvasContexts.has(this)) this.getContext('2d');
       const png = O.cvPng(this.__oxideId);
+      if (png === null) throw unreadable('toDataURL');
       return png.length ? 'data:image/png;base64,' + btoa(byteString(png)) : 'data:,';
     }
     toBlob(cb, type) { const u = this.toDataURL(type); setTimeout(() => cb(u === 'data:,' ? null : new Blob([Uint8Array.from(atob(u.slice(22)), (c) => c.charCodeAt(0))], { type: 'image/png' })), 0); }
@@ -3686,7 +3687,7 @@
   }
   XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.DONE = 4;
 
-  // ---------------------------------------------------------------- canvas stub
+  // ---------------------------------------------------------------- canvas
   const canvasContexts = new WeakMap();
   // <canvas> 2D. The bitmap and rasterizing are native (per element); this keeps the
   // context state and the current path, already transformed to device space.
@@ -3704,7 +3705,86 @@
       this._stops.sort((a, b) => a[0] - b[0]);
     }
   }
-  class CanvasPattern { setTransform() {} }
+  // Whether a page may read a canvas is known where its pixels are, not here (canvas.rs).
+  const unreadable = (what) => new DOMException(`Failed to execute '${what}': The canvas has been tainted by cross-origin data.`, 'SecurityError');
+  // Pictures to draw: `__oxideBitmap()` of an element or ImageBitmap gives the number of its
+  // pixels, their size, the size it is drawn in, and whether the number is only for the call
+  // that follows. `null`: nothing to draw yet. (A method, as it may be another window's.)
+  const drawn = (b, w, h) => (b ? { n: b[0], pw: b[1], ph: b[2], w: w ?? b[3], h: h ?? b[4], once: true } : null);
+  const invalidState = (why) => new DOMException(why, 'InvalidStateError');
+  const bitmapOf = (proto, get) => Object.defineProperty(proto, '__oxideBitmap', { value: get });
+  bitmapOf(H.HTMLCanvasElement.prototype, function () {
+    if (!this.width || !this.height) throw invalidState('The canvas has a width or height of 0.');
+    return drawn(O.cvTake(this.__oxideId));
+  });
+  bitmapOf(H.HTMLImageElement.prototype, function () {
+    const st = imgStates.get(this);
+    if (!st || !st.done || !st.key) return null;
+    if (!imageResult(this)) throw invalidState("The image is in the 'broken' state.");
+    return drawn(O.cvPicture(st.key), naturalSize(this, 0), naturalSize(this, 1));
+  });
+  bitmapOf(H.HTMLVideoElement.prototype, function () { return mediaState(this).ready >= 2 ? drawn(O.cvVideo(this.__oxideId)) : null; });
+  const pictureOf = (img, what) => {
+    if (img && typeof img.__oxideBitmap === 'function') return img.__oxideBitmap();
+    if (img && img.namespaceURI === 'http://www.w3.org/2000/svg') return null; // not yet
+    throw new TypeError(`Failed to execute '${what}': The provided value is not an image source.`);
+  };
+  const letGo = (b) => { if (b.once) O.cvDrop(b.n, false); };
+  const heldBitmaps = new FinalizationRegistry((n) => O.cvDrop(n, true));
+  class CanvasPattern {
+    constructor(token, n, scale, x, y) {
+      if (token !== heldBitmaps) throw new TypeError('Illegal constructor');
+      Object.defineProperties(this, { _n: { value: n }, _scale: { value: scale }, _repeat: { value: [x, y] }, _m: { value: [1, 0, 0, 1, 0, 0], writable: true } });
+      heldBitmaps.register(this, n);
+    }
+    setTransform(t = {}) { this._m = matrixOf(t); }
+  }
+  class ImageBitmap {
+    constructor(token, n, w, h) {
+      if (token !== heldBitmaps) throw new TypeError('Illegal constructor');
+      Object.defineProperty(this, '_b', { value: { n, w, h } });
+      heldBitmaps.register(this, n, this);
+    }
+    get width() { return this._b.w; }
+    get height() { return this._b.h; }
+    close() {
+      if (!this._b.n) return;
+      heldBitmaps.unregister(this);
+      O.cvDrop(this._b.n, true);
+      this._b.n = this._b.w = this._b.h = 0;
+    }
+  }
+  bitmapOf(ImageBitmap.prototype, function () {
+    const { n, w, h } = this._b;
+    if (!n) throw invalidState('The image source is detached.');
+    return { n, pw: w, ph: h, w, h, once: false };
+  });
+  async function createImageBitmap(source, ...a) {
+    if (a.length > 1 && a.length < 4) throw new TypeError("Failed to execute 'createImageBitmap': 2 to 3 arguments are not valid.");
+    const opts = (a.length >= 4 ? a[4] : a[0]) || {};
+    let b;
+    if (source instanceof Blob) b = drawn(O.cvDecode(new Uint8Array(await source.arrayBuffer())));
+    else if (source instanceof ImageData) b = drawn(O.cvData(new Uint8Array(source.data.buffer, source.data.byteOffset, source.data.byteLength), source.width, source.height));
+    else {
+      // (A canvas nothing was drawn on is transparent.)
+      b = pictureOf(source, 'createImageBitmap');
+      if (!b && source.tagName === 'CANVAS') b = drawn(O.cvData(new Uint8Array(source.width * source.height * 4), source.width, source.height));
+    }
+    if (!b) throw invalidState('The source image could not be decoded.');
+    try {
+      const from = a.length >= 4 ? a.slice(0, 4).map((v) => Math.trunc(Number(v)) || 0) : [0, 0, b.w, b.h];
+      if (!from[2] || !from[3]) throw new RangeError('The crop rect width or height is 0.');
+      for (const k of ['resizeWidth', 'resizeHeight']) if (opts[k] !== undefined && !(Math.trunc(opts[k]) > 0)) throw invalidState(`The ${k} is 0.`);
+      const [cw, ch] = [Math.abs(from[2]), Math.abs(from[3])];
+      let w = Math.trunc(opts.resizeWidth ?? 0), h = Math.trunc(opts.resizeHeight ?? 0);
+      if (w && !h) h = Math.ceil(ch * w / cw);
+      else if (h && !w) w = Math.ceil(cw * h / ch);
+      else if (!w) [w, h] = [Math.round(cw), Math.round(ch)];
+      const n = O.cvKeep(b.n, b.w, b.h, from, w, h, opts.imageOrientation === 'flipY');
+      if (n === null) throw invalidState('The ImageBitmap could not be allocated.');
+      return new ImageBitmap(heldBitmaps, n, w, h);
+    } finally { letGo(b); }
+  }
   class ImageData {
     constructor(a, b, c) {
       if (a instanceof Uint8ClampedArray) { this.data = a; this.width = b >>> 0; this.height = c === undefined ? a.length / 4 / this.width : c >>> 0; }
@@ -3725,6 +3805,10 @@
   }
   const mul = (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
     m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+  const matrixOf = (t) => {
+    const v = [t.a ?? t.m11 ?? 1, t.b ?? t.m12 ?? 0, t.c ?? t.m21 ?? 0, t.d ?? t.m22 ?? 1, t.e ?? t.m41 ?? 0, t.f ?? t.m42 ?? 0].map(Number);
+    return v.every(Number.isFinite) ? v : [1, 0, 0, 1, 0, 0];
+  };
   const ALIGN = { start: 0, left: 0, center: 1, end: 2, right: 2 };
   const BASELINE = { alphabetic: 0, ideographic: 3, top: 1, middle: 2, bottom: 3, hanging: 4 };
   class CanvasRenderingContext2D {
@@ -3759,8 +3843,17 @@
         const last = style._stops[style._stops.length - 1];
         return last ? [0, ...head, last[1], last[2], last[3], last[4]] : [0, ...head, 0, 0, 0, 0];
       }
+      if (style instanceof CanvasPattern) {
+        const [x, y] = style._scale;
+        return [3, ...head, style._n, ...style._repeat, +s.imageSmoothingEnabled, ...mul(mul(s.m, style._m), [x, 0, 0, y, 0, 0])];
+      }
       const c = O.cssColor(String(style)) || [0, 0, 0, 1];
       return [0, ...head, ...c];
+    }
+    _shadow() {
+      const s = this._s;
+      if (!s.shadowBlur && !s.shadowOffsetX && !s.shadowOffsetY) return [];
+      return [...(O.cssColor(s.shadowColor) || [0, 0, 0, 0]), s.shadowBlur, s.shadowOffsetX, s.shadowOffsetY];
     }
     // ---- state
     save() { this._stack.push({ ...this._s, m: this._s.m.slice(), dash: this._s.dash.slice() }); O.cvSave(this._id); }
@@ -3769,7 +3862,7 @@
     // ---- transforms
     transform(a, b, c, d, e, f) { const v = [a, b, c, d, e, f].map(Number); if (v.every(Number.isFinite)) this._s.m = mul(this._s.m, v); }
     setTransform(a, b, c, d, e, f) {
-      if (a && typeof a === 'object') { const t = a; this._s.m = [t.a ?? t.m11 ?? 1, t.b ?? t.m12 ?? 0, t.c ?? t.m21 ?? 0, t.d ?? t.m22 ?? 1, t.e ?? t.m41 ?? 0, t.f ?? t.m42 ?? 0]; return; }
+      if (a && typeof a === 'object') { this._s.m = matrixOf(a); return; }
       if (a === undefined) { this._s.m = [1, 0, 0, 1, 0, 0]; return; }
       const v = [a, b, c, d, e, f].map(Number); if (v.every(Number.isFinite)) this._s.m = v;
     }
@@ -3836,24 +3929,24 @@
     _rectPath(x, y, w, h) { const p = [this._pt(x, y), this._pt(x + w, y), this._pt(x + w, y + h), this._pt(x, y + h)]; return [0, ...p[0], 1, ...p[1], 1, ...p[2], 1, ...p[3], 4]; }
     _rule(r) { return r === 'evenodd'; }
     _pathArg(a) { return a instanceof Path2D ? a._toDevice(this._s.m) : this._path; }
-    fill(a, b) { const rule = typeof a === 'string' ? a : b; O.cvFill(this._id, this._pathArg(a), this._paint(this._s.fillStyle), this._rule(rule)); }
+    fill(a, b) { const rule = typeof a === 'string' ? a : b; O.cvFill(this._id, this._pathArg(a), this._paint(this._s.fillStyle), this._rule(rule), this._shadow()); }
     _strokeWith(path) {
       const s = this._s, k = Math.sqrt(Math.abs(s.m[0] * s.m[3] - s.m[1] * s.m[2]));
       O.cvStroke(this._id, path, this._paint(s.strokeStyle), s.lineWidth * k, ['butt', 'round', 'square'].indexOf(s.lineCap),
-        ['miter', 'round', 'bevel'].indexOf(s.lineJoin), s.miterLimit, s.dash.map((d) => d * k), s.dashOffset * k);
+        ['miter', 'round', 'bevel'].indexOf(s.lineJoin), s.miterLimit, s.dash.map((d) => d * k), s.dashOffset * k, this._shadow());
     }
     stroke(a) { this._strokeWith(this._pathArg(a)); }
     clip(a, b) { const rule = typeof a === 'string' ? a : b; O.cvClip(this._id, this._pathArg(a), this._rule(rule)); }
     isPointInPath() { return false; }
     isPointInStroke() { return false; }
-    fillRect(x, y, w, h) { O.cvFill(this._id, this._rectPath(+x, +y, +w, +h), this._paint(this._s.fillStyle), false); }
+    fillRect(x, y, w, h) { O.cvFill(this._id, this._rectPath(+x, +y, +w, +h), this._paint(this._s.fillStyle), false, this._shadow()); }
     strokeRect(x, y, w, h) { this._strokeWith(this._rectPath(+x, +y, +w, +h)); }
     clearRect(x, y, w, h) { O.cvClear(this._id, this._rectPath(+x, +y, +w, +h)); }
     // ---- text
     _text(t, x, y, max, stroke) {
       const s = this._s;
       O.cvText(this._id, String(t), +x, +y, s.font, ALIGN[s.textAlign] ?? 0, BASELINE[s.textBaseline] ?? 0, max === undefined ? -1 : +max,
-        s.m, this._paint(stroke ? s.strokeStyle : s.fillStyle), stroke, s.lineWidth);
+        s.m, this._paint(stroke ? s.strokeStyle : s.fillStyle), stroke, s.lineWidth, this._shadow());
     }
     fillText(t, x, y, max) { this._text(t, x, y, max, false); }
     strokeText(t, x, y, max) { this._text(t, x, y, max, true); }
@@ -3863,18 +3956,22 @@
     getImageData(x, y, w, h) {
       if (!w || !h) throw new DOMException('The source width or height is 0.', 'IndexSizeError');
       const bytes = O.cvGet(this._id, Math.floor(x), Math.floor(y), Math.abs(w), Math.abs(h));
+      if (bytes === null) throw unreadable('getImageData');
       return new ImageData(new Uint8ClampedArray(bytes.buffer), Math.abs(w), Math.abs(h));
     }
     putImageData(img, x, y) { O.cvPut(this._id, new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength), img.width, img.height, Math.floor(x), Math.floor(y)); }
     drawImage(img, ...a) {
-      // Only canvases can be drawn: other images are decoded in the browser, not here.
-      if (!img || img.tagName !== 'CANVAS') return;
-      const sw0 = img.width, sh0 = img.height;
-      let s, d;
-      if (a.length <= 2) { s = [0, 0, sw0, sh0]; d = [a[0], a[1], sw0, sh0]; }
-      else if (a.length <= 4) { s = [0, 0, sw0, sh0]; d = [a[0], a[1], a[2], a[3]]; }
-      else { s = a.slice(0, 4); d = a.slice(4, 8); }
-      O.cvDraw(this._id, img.__oxideId, s.map(Number), d.map(Number), this._s.m, this._s.globalAlpha, BLEND_OPS.indexOf(this._s.globalCompositeOperation));
+      if (![2, 4, 8].includes(a.length)) throw new TypeError("Failed to execute 'drawImage': Valid arities are: [3, 5, 9].");
+      a = a.map(Number);
+      const b = pictureOf(img, 'drawImage');
+      if (!b) return;
+      try {
+        if (!a.every(Number.isFinite)) return;
+        const from = a.length === 8 ? a.slice(0, 4) : [0, 0, b.w, b.h];
+        const to = a.length === 8 ? a.slice(4) : [a[0], a[1], a[2] ?? b.w, a[3] ?? b.h];
+        const s = this._s;
+        O.cvDraw(this._id, b.n, b.w, b.h, from, to, s.m, s.globalAlpha, BLEND_OPS.indexOf(s.globalCompositeOperation), s.imageSmoothingEnabled, this._shadow());
+      } finally { letGo(b); }
     }
     // ---- styles
     setLineDash(d) { const v = Array.from(d, Number); if (v.every((x) => isFinite(x) && x >= 0)) this._s.dash = v; }
@@ -3885,7 +3982,17 @@
       return new CanvasGradient('radial', [x0, y0, r0, x1, y1, r1].map(Number));
     }
     createConicGradient() { return new CanvasGradient('conic', []); }
-    createPattern() { return new CanvasPattern(); }
+    createPattern(img, repeat) {
+      const how = { '': [1, 1], repeat: [1, 1], 'repeat-x': [1, 0], 'repeat-y': [0, 1], 'no-repeat': [0, 0] };
+      const kind = repeat === null ? '' : String(repeat);
+      if (!Object.hasOwn(how, kind)) throw new DOMException(`The provided type ('${kind}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.`, 'SyntaxError');
+      const b = pictureOf(img, 'createPattern');
+      if (!b) return null;
+      try {
+        const n = O.cvPattern(b.n);
+        return n === null ? null : new CanvasPattern(heldBitmaps, n, [b.w / b.pw, b.h / b.ph], ...how[kind]);
+      } finally { letGo(b); }
+    }
     getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; }
     isContextLost() { return false; }
   }
@@ -3909,9 +4016,10 @@
   for (const [k, values] of Object.entries(enumProps)) {
     Object.defineProperty(CanvasRenderingContext2D.prototype, k, { get() { return this._s[k]; }, set(v) { if (values.includes(String(v))) this._s[k] = String(v); } });
   }
-  for (const k of ['font', 'shadowColor', 'imageSmoothingEnabled', 'filter', 'letterSpacing', 'imageSmoothingQuality']) {
+  for (const k of ['font', 'imageSmoothingEnabled', 'filter', 'letterSpacing', 'imageSmoothingQuality']) {
     Object.defineProperty(CanvasRenderingContext2D.prototype, k, { get() { return this._s[k]; }, set(v) { this._s[k] = k === 'imageSmoothingEnabled' ? !!v : String(v); } });
   }
+  Object.defineProperty(CanvasRenderingContext2D.prototype, 'shadowColor', { get() { return this._s.shadowColor; }, set(v) { if (O.cssColor(String(v))) this._s.shadowColor = String(v); } });
   // Path2D: commands in user space, transformed when they're used.
   class Path2D {
     constructor(p) { this._ops = p instanceof Path2D ? p._ops.slice() : []; }
@@ -4920,7 +5028,7 @@
     URL, URLSearchParams, Headers, Request, Response, XMLHttpRequest, Storage, DOMParser, XMLSerializer,
     TextEncoder, TextDecoder, Blob, File, FormData, AbortController, AbortSignal, NodeFilter, TreeWalker, NodeIterator,
     MessageChannel, MessagePort, MessageEvent, BroadcastChannel, Worker, WebSocket, CloseEvent, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
-    ImageData, Path2D, TextMetrics, Image, Audio, Option, MutationRecord, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, MediaError,
+    ImageData, ImageBitmap, createImageBitmap, Path2D, TextMetrics, Image, Audio, Option, MutationRecord, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, MediaError,
     ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, TransformStream, TextDecoderStream, TextEncoderStream,
     MutationObserver, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, PerformanceObserver, Performance, PerformanceNavigation, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, IntersectionObserver, IntersectionObserverEntry,
     localStorage: localStorageArea, sessionStorage: sessionStorageArea, StorageEvent,

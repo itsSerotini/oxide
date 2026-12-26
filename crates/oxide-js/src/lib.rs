@@ -69,6 +69,27 @@ pub fn is_classic_script(ty: Option<&str>) -> bool {
     }
 }
 
+/// A picture for a canvas: premultiplied RGBA, how large that is, and the picture's own size
+/// in CSS px.
+#[derive(Debug, Clone)]
+pub struct PicturePixels {
+    pub width: u32,
+    pub height: u32,
+    pub own: (f32, f32),
+    pub pixels: Vec<u8>,
+    /// Whether the page may read what it is.
+    pub clean: bool,
+}
+
+/// The pictures the browser loaded for this page, provided by the host, for its canvases.
+pub trait PictureSource: Send + Sync {
+    /// A picture that has loaded ([`HostRequest::LoadImage`]), or what a `<video>` shows now
+    /// ([`video_key`]).
+    fn picture(&self, key: &str) -> Option<PicturePixels>;
+    /// Decodes a file the page has.
+    fn decode(&self, file: Vec<u8>) -> Option<PicturePixels>;
+}
+
 /// What [`PictureSource::picture`] calls what a `<video>` shows.
 pub fn video_key(node: NodeId) -> String {
     format!("oxide-video:{}", node.0)
@@ -538,6 +559,11 @@ impl Runtime {
         natives::with(|st| st.set_sheet_source(source));
     }
 
+    /// Gives canvases the page's pictures and videos to draw.
+    pub fn set_picture_source(&mut self, source: Arc<dyn PictureSource>) {
+        natives::with(|st| st.picture_source = Some(source));
+    }
+
     /// What became of a stylesheet (see [`HostRequest::LoadSheet`]): the `<link>`s that
     /// asked for it get `load` or `error`.
     pub fn sheet_loaded(&mut self, url: &str, ok: bool) {
@@ -972,6 +998,8 @@ impl Drop for Runtime {
     }
 }
 
+#[cfg(test)]
+mod canvas_tests;
 #[cfg(test)]
 mod compat_tests;
 #[cfg(test)]

@@ -5,7 +5,7 @@ use url::Url;
 
 use crate::{BodyPart, FetchResponse, HostRequest, LogLevel, Runtime};
 
-fn rt(html: &str) -> Runtime {
+pub(crate) fn rt(html: &str) -> Runtime {
     Runtime::new(oxide_html::parse(html), Url::parse("https://example.test/dir/page.html").unwrap(), (1024.0, 768.0))
 }
 
@@ -31,7 +31,7 @@ fn find(r: &Runtime, id: &str) -> NodeId {
     })
 }
 
-fn errors(r: &mut Runtime) -> Vec<String> {
+pub(crate) fn errors(r: &mut Runtime) -> Vec<String> {
     r.take_console().into_iter().filter(|(l, _)| *l == LogLevel::Error).map(|(_, m)| m).collect()
 }
 

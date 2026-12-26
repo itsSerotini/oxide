@@ -1,7 +1,7 @@
 //! `<canvas>` 2D: each canvas's bitmap lives in the renderer (so `getImageData` reads
 //! it back at once), rasterized with tiny-skia. The prelude keeps the context state
 //! (styles, transform, current path) and hands this module device-space paths and
-//! paints; text is drawn from system font outlines (fontdb + ttf-parser, without
+//! paints; pictures are drawn from [`Bitmaps`], which scripts know by number only. Text is drawn from system font outlines (fontdb + ttf-parser, without
 //! shaping or font fallback). Changed bitmaps are published to the browser, which paints
 //! them at the `<canvas>` box.
 //!
@@ -9,17 +9,25 @@
 //! - path: `0 x y` move, `1 x y` line, `2 cx cy x y` quad, `3 c1x c1y c2x c2y x y` cubic,
 //!   `4` close;
 //! - paint: `kind blend alpha …`: kind 0 colour `r g b a`; 1 linear gradient
-//!   `x0 y0 x1 y1 n (offset r g b a)×n`; 2 radial `x0 y0 r0 x1 y1 r1 n stops…`. `blend`
-//!   indexes [`BLENDS`]; colours are 0–255 with alpha 0–1.
+//!   `x0 y0 x1 y1 n (offset r g b a)×n`; 2 radial `x0 y0 r0 x1 y1 r1 n stops…`; 3 pattern
+//!   `bitmap repeat-x repeat-y smooth a b c d e f`, placed by that matrix. `blend` indexes
+//!   [`BLENDS`]; colours are 0–255 with alpha 0–1;
+//! - shadow: nothing, or `r g b a blur dx dy`.
+//!
+//! What a page may not read (a picture of another origin's that didn't allow it) isn't
+//! [`Bitmap::clean`], and neither is a canvas from the moment such a picture is used on it:
+//! [`Canvas::read`] and [`Canvas::png`] have nothing for the page then. The browser says
+//! what is clean, by the addresses the picture really came from.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use oxide_html::NodeId;
 use tiny_skia::{
-    BlendMode, Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap, Point,
-    RadialGradient, Shader, SpreadMode, Stroke, StrokeDash, Transform,
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path, PathBuilder, Pattern,
+    Pixmap, PixmapPaint, Point, PremultipliedColorU8, RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 /// The largest canvas bitmap (in pixels) a page may have.
@@ -55,8 +63,334 @@ const BLENDS: [BlendMode; 26] = [
     BlendMode::Luminosity,
 ];
 
+/// Pixels to draw with: a picture's, what a video or a canvas shows, an `ImageBitmap`'s.
+pub(crate) struct Bitmap {
+    pixels: Arc<Pixmap>,
+    /// Whether the page may read what it is.
+    pub clean: bool,
+    /// Half the size, a quarter, …, as they are needed.
+    smaller: RefCell<Vec<Arc<Pixmap>>>,
+}
+
+impl Bitmap {
+    fn new(pixels: Arc<Pixmap>, clean: bool) -> Rc<Self> {
+        Rc::new(Self { pixels, clean, smaller: RefCell::default() })
+    }
+
+    /// Of premultiplied RGBA.
+    pub fn from_pixels(w: u32, h: u32, rgba: Vec<u8>, clean: bool) -> Option<Rc<Self>> {
+        let size = tiny_skia::IntSize::from_wh(w, h)?;
+        (u64::from(w) * u64::from(h) <= MAX_PIXELS).then_some(())?;
+        Some(Self::new(Arc::new(Pixmap::from_vec(rgba, size)?), clean))
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.pixels.width(), self.pixels.height())
+    }
+
+    /// The bytes it holds, with room for the smaller ones.
+    pub fn bytes(&self) -> usize {
+        self.pixels.data().len() / 3 * 4
+    }
+
+    /// These pixels halved `times` times (as often as there is something to halve).
+    fn level(&self, times: usize) -> Arc<Pixmap> {
+        let mut smaller = self.smaller.borrow_mut();
+        while smaller.len() < times {
+            let last = smaller.last().unwrap_or(&self.pixels);
+            let Some(half) = halve(last) else { break };
+            smaller.push(Arc::new(half));
+        }
+        match times.min(smaller.len()) {
+            0 => self.pixels.clone(),
+            n => smaller[n - 1].clone(),
+        }
+    }
+}
+
+fn halve(of: &Pixmap) -> Option<Pixmap> {
+    let (w, h) = (of.width(), of.height());
+    if w <= 1 && h <= 1 {
+        return None;
+    }
+    let (to_w, to_h) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = Pixmap::new(to_w, to_h)?;
+    let from = of.data();
+    let at = |x: u32, y: u32| (y.min(h - 1) as usize * w as usize + x.min(w - 1) as usize) * 4;
+    for (i, px) in out.data_mut().chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i as u32 % to_w * 2, i as u32 / to_w * 2);
+        let four = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
+        for (k, v) in px.iter_mut().enumerate() {
+            *v = ((four.iter().map(|p| u32::from(from[p + k])).sum::<u32>() + 2) / 4) as u8;
+        }
+    }
+    Some(out)
+}
+
+/// What a bitmap is for: whether it may go when there are too many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Use {
+    /// For the one call that follows.
+    Once,
+    /// A pattern. One that is let go paints nothing.
+    Pattern,
+    /// An `ImageBitmap`.
+    Kept,
+}
+
+/// Most bytes of bitmaps the documents of one renderer hold.
+const MAX_BITMAPS: usize = 256 << 20;
+
+/// The bitmaps scripts hold, by number: of every document on this thread, so that one
+/// document's canvas can be drawn on another's. Scripts never get at the pixels but through
+/// a canvas, which knows whether they may.
+#[derive(Default)]
+struct Bitmaps {
+    all: BTreeMap<u32, (Rc<Bitmap>, Use, u64)>,
+    last: u32,
+    bytes: usize,
+}
+
+thread_local! {
+    static BITMAPS: RefCell<Bitmaps> = RefCell::default();
+    static OWNERS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A document's hold on its bitmaps, which go with it.
+pub(crate) struct Owner(u64);
+
+impl Default for Owner {
+    fn default() -> Self {
+        OWNERS.set(OWNERS.get() + 1);
+        Self(OWNERS.get())
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // (At the thread's end the bitmaps may have gone first.)
+        let _ = BITMAPS.try_with(|b| {
+            let mut b = b.borrow_mut();
+            let gone: Vec<u32> = b.all.iter().filter(|(_, v)| v.2 == self.0).map(|(id, _)| *id).collect();
+            gone.into_iter().for_each(|id| drop(b.forget(id)));
+        });
+    }
+}
+
+impl Owner {
+    /// Its number, or `None` if there are too many; and the bytes that were let go for it.
+    pub fn hold(&self, bitmap: Rc<Bitmap>, what: Use) -> Option<(u32, usize)> {
+        BITMAPS.with_borrow_mut(|b| {
+            let (bytes, before) = (bitmap.bytes(), b.bytes);
+            while what != Use::Once && b.bytes + bytes > MAX_BITMAPS {
+                let oldest = b.all.iter().find(|(_, v)| v.1 == Use::Pattern).map(|(id, _)| *id)?;
+                b.forget(oldest);
+            }
+            let freed = before - b.bytes;
+            b.last = b.last.checked_add(1)?;
+            b.bytes += bytes;
+            b.all.insert(b.last, (bitmap, what, self.0));
+            Some((b.last, freed))
+        })
+    }
+}
+
+impl Bitmaps {
+    fn forget(&mut self, id: u32) -> Option<Rc<Bitmap>> {
+        let (bitmap, ..) = self.all.remove(&id)?;
+        self.bytes -= bitmap.bytes();
+        Some(bitmap)
+    }
+}
+
+pub(crate) fn bitmap(id: u32) -> Option<Rc<Bitmap>> {
+    BITMAPS.with_borrow(|b| b.all.get(&id).map(|v| v.0.clone()))
+}
+
+/// Lets go of one, and says how many bytes it had.
+pub(crate) fn forget(id: u32) -> usize {
+    BITMAPS.with_borrow_mut(|b| b.forget(id)).map_or(0, |b| b.bytes())
+}
+
+/// Pictures scripts have drawn, so that the browser is asked for them once: the most lately
+/// used, up to so many bytes (and the last one, however large).
+#[derive(Default)]
+pub(crate) struct Pictures {
+    all: Vec<(String, Rc<Bitmap>)>,
+}
+
+const MAX_PICTURES: usize = 96 << 20;
+
+impl Pictures {
+    pub fn get(&mut self, key: &str) -> Option<Rc<Bitmap>> {
+        let i = self.all.iter().position(|(k, _)| k == key)?;
+        let found = self.all.remove(i);
+        self.all.push(found);
+        self.all.last().map(|(_, b)| b.clone())
+    }
+
+    pub fn put(&mut self, key: String, bitmap: Rc<Bitmap>) {
+        self.all.push((key, bitmap));
+        let mut held: usize = self.all.iter().map(|(_, b)| b.bytes()).sum();
+        while held > MAX_PICTURES && self.all.len() > 1 {
+            held -= self.all.remove(0).1.bytes();
+        }
+    }
+}
+
+/// `shadowColor`, `shadowBlur` and the offsets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Shadow {
+    color: [f32; 4],
+    /// The standard deviation of the blur, in pixels.
+    sigma: f32,
+    dx: f32,
+    dy: f32,
+}
+
+/// The most a shadow is blurred, so that what is far outside a canvas costs little.
+const MAX_SIGMA: f32 = 100.0;
+
+impl Shadow {
+    pub fn new(v: &[f64]) -> Option<Self> {
+        let &[r, g, b, a, blur, dx, dy] = v else { return None };
+        let ok = v.iter().all(|v| v.is_finite()) && a > 0.0 && (blur > 0.0 || dx != 0.0 || dy != 0.0);
+        let part = |v: f64| (v / 255.0).clamp(0.0, 1.0) as f32;
+        ok.then(|| Self {
+            color: [part(r), part(g), part(b), a.min(1.0) as f32],
+            sigma: (blur as f32 / 2.0).clamp(0.0, MAX_SIGMA),
+            dx: dx as f32,
+            dy: dy as f32,
+        })
+    }
+}
+
+/// Blurs `w` × `h` alpha values: three runs of a box each way come close to a Gaussian, and
+/// take the same time for any `sigma`.
+fn blur(alpha: &[u8], w: usize, h: usize, sigma: f32) -> Vec<u8> {
+    let mut from: Vec<u16> = alpha.iter().map(|a| u16::from(*a) << 8).collect();
+    let mut to = vec![0u16; from.len()];
+    let width = (4.0 * sigma * sigma + 1.0).sqrt();
+    let r = ((width - 1.0) / 2.0) as usize;
+    // The box ends within a pixel.
+    let edge = (width - 1.0) / 2.0 - r as f32;
+    let (mut w, mut h) = (w, h);
+    for _ in 0..2 {
+        for _ in 0..3 {
+            for (row, out) in from.chunks_exact(w).zip(to.chunks_exact_mut(w)) {
+                let at = |i: Option<usize>| i.and_then(|i| row.get(i)).map_or(0, |v| u32::from(*v));
+                let mut sum: u32 = (0..r.min(w)).map(|i| at(Some(i))).sum();
+                for (i, out) in out.iter_mut().enumerate() {
+                    sum += at(Some(i + r));
+                    let ends = at(i.checked_sub(r + 1)) + at(Some(i + r + 1));
+                    *out = ((sum as f32 + edge * ends as f32) / width) as u16;
+                    sum -= at(i.checked_sub(r));
+                }
+            }
+            std::mem::swap(&mut from, &mut to);
+        }
+        // Rows become columns.
+        for (y, row) in from.chunks_exact(w).enumerate() {
+            row.iter().enumerate().for_each(|(x, v)| to[x * h + y] = *v);
+        }
+        std::mem::swap(&mut from, &mut to);
+        (w, h) = (h, w);
+    }
+    from.into_iter().map(|v| ((u32::from(v) + 128) >> 8).min(255) as u8).collect()
+}
+
+/// What a shape is painted with.
+pub(crate) struct Ink<'a> {
+    paint: Paint<'a>,
+    /// Only here, if it is a pattern that doesn't repeat both ways.
+    within: Option<Within>,
+    clean: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Within {
+    size: (f32, f32),
+    repeat: (bool, bool),
+    /// Where the pattern's own space is.
+    place: Transform,
+}
+
+impl Within {
+    /// The part of `w` × `h` pixels it covers, seen through `moved`, and `clip`.
+    fn mask(&self, w: u32, h: u32, moved: Transform, clip: Option<&Mask>) -> Option<Mask> {
+        let place = self.place.post_concat(moved);
+        let mut corners = [(0.0, 0.0), (w as f32, 0.0), (0.0, h as f32), (w as f32, h as f32)].map(|(x, y)| Point::from_xy(x, y));
+        place.invert()?.map_points(&mut corners);
+        let ends = |v: [f32; 4]| (v.iter().copied().fold(f32::MAX, f32::min) - 1.0, v.iter().copied().fold(f32::MIN, f32::max) + 1.0);
+        let along = |repeats: bool, size: f32, v: [f32; 4]| if repeats { ends(v) } else { (0.0, size) };
+        let (x0, x1) = along(self.repeat.0, self.size.0, corners.map(|p| p.x));
+        let (y0, y1) = along(self.repeat.1, self.size.1, corners.map(|p| p.y));
+        let area = PathBuilder::from_rect(Rect::from_ltrb(x0, y0, x1, y1)?).transform(place)?;
+        match clip {
+            Some(m) => {
+                let mut m = m.clone();
+                m.intersect_path(&area, FillRule::Winding, true, Transform::identity());
+                Some(m)
+            }
+            None => {
+                let mut m = Mask::new(w, h)?;
+                m.fill_path(&area, FillRule::Winding, true, Transform::identity());
+                Some(m)
+            }
+        }
+    }
+}
+
+/// A path to fill or stroke.
+enum Shape<'a> {
+    Fill(&'a Path, FillRule),
+    Stroke(&'a Path, &'a Stroke),
+}
+
+impl Shape<'_> {
+    fn paint(&self, on: &mut Pixmap, ink: &Ink, moved: Transform, clip: Option<&Mask>) {
+        let own;
+        let clip = match &ink.within {
+            Some(within) => {
+                let Some(m) = within.mask(on.width(), on.height(), moved, clip) else { return };
+                own = m;
+                Some(&own)
+            }
+            None => clip,
+        };
+        match self {
+            Self::Fill(path, rule) => on.fill_path(path, &ink.paint, *rule, moved, clip),
+            Self::Stroke(path, stroke) => on.stroke_path(path, &ink.paint, stroke, moved, clip),
+        }
+    }
+
+    /// Everything it paints is in here.
+    fn bounds(&self) -> [f32; 4] {
+        let (path, more) = match self {
+            Self::Fill(path, _) => (path, 1.0),
+            Self::Stroke(path, s) => (path, s.width * s.miter_limit.max(2.0) + 1.0),
+        };
+        let b = path.bounds();
+        [b.left() - more, b.top() - more, b.right() + more, b.bottom() + more]
+    }
+}
+
+/// `drawImage`: the `from` part (x, y, width, height) of a bitmap that is said to be `own`
+/// large, onto `to`, placed by `place`.
+pub(crate) struct Drawn {
+    pub own: (f32, f32),
+    pub from: [f32; 4],
+    pub to: [f32; 4],
+    pub place: Transform,
+    pub alpha: f32,
+    pub blend: usize,
+    pub smooth: bool,
+}
+
 pub(crate) struct Canvas {
-    pub pixmap: Pixmap,
+    pixmap: Arc<Pixmap>,
+    /// Whether the page may read it.
+    clean: bool,
     /// Clip masks (`clip()`), innermost last; `save()` pushes a copy, `restore()` pops.
     clips: Vec<Option<Mask>>,
     pub dirty: bool,
@@ -67,7 +401,7 @@ impl Canvas {
         if w == 0 || h == 0 || (w as u64) * (h as u64) > MAX_PIXELS {
             return None;
         }
-        Some(Canvas { pixmap: Pixmap::new(w, h)?, clips: vec![None], dirty: true })
+        Some(Canvas { pixmap: Arc::new(Pixmap::new(w, h)?), clean: true, clips: vec![None], dirty: true })
     }
 
     #[cfg(test)]
@@ -147,8 +481,13 @@ fn color(r: f64, g: f64, b: f64, a: f64, alpha: f64) -> Color {
     Color::from_rgba8(c(r), c(g), c(b), (a * 255.0).round() as u8)
 }
 
+/// The bitmap a paint takes, which has to outlive what [`paint`] makes of it.
+pub(crate) fn paint_bitmap(p: &[f64]) -> Option<Rc<Bitmap>> {
+    (*p.first()? == 3.0).then(|| bitmap(*p.get(3)? as u32)).flatten()
+}
+
 /// Decodes a paint (see the module docs).
-pub(crate) fn paint(p: &[f64]) -> Option<Paint<'static>> {
+pub(crate) fn paint<'a>(p: &[f64], bitmap: Option<&'a Bitmap>) -> Option<Ink<'a>> {
     let (&kind, rest) = p.split_first()?;
     let blend = BLENDS.get(*rest.first()? as usize).copied().unwrap_or(BlendMode::SourceOver);
     let alpha = *rest.get(1)?;
@@ -158,6 +497,7 @@ pub(crate) fn paint(p: &[f64]) -> Option<Paint<'static>> {
         let s = s.get(1..1 + n * 5)?;
         Some(s.chunks(5).map(|c| GradientStop::new(c[0].clamp(0.0, 1.0) as f32, color(c[1], c[2], c[3], c[4], alpha))).collect())
     };
+    let mut within = None;
     let shader = match kind as u8 {
         0 => Shader::SolidColor(color(*d.first()?, *d.get(1)?, *d.get(2)?, *d.get(3)?, alpha)),
         1 => {
@@ -166,6 +506,17 @@ pub(crate) fn paint(p: &[f64]) -> Option<Paint<'static>> {
             LinearGradient::new(Point::from_xy(x0, y0), Point::from_xy(x1, y1), s, SpreadMode::Pad, Transform::identity())
                 // A degenerate gradient paints nothing (HTML canvas spec).
                 .unwrap_or(Shader::SolidColor(Color::TRANSPARENT))
+        }
+        3 => {
+            // (Whoever holds none any more paints nothing.)
+            let pixels = &*bitmap?.pixels;
+            let &[_, x, y, smooth, ref m @ ..] = d else { return None };
+            let m: [f32; 6] = <[f64; 6]>::try_from(m).ok()?.map(|v| v as f32);
+            let place = matrix(m)?;
+            let repeat = (x != 0.0, y != 0.0);
+            within = (repeat != (true, true)).then(|| Within { size: (pixels.width() as f32, pixels.height() as f32), repeat, place });
+            let quality = if smooth != 0.0 { FilterQuality::Bilinear } else { FilterQuality::Nearest };
+            Pattern::new(pixels.as_ref(), SpreadMode::Repeat, quality, alpha.clamp(0.0, 1.0) as f32, place)
         }
         _ => {
             let v: Vec<f32> = d.get(..6)?.iter().map(|v| *v as f32).collect();
@@ -185,20 +536,68 @@ pub(crate) fn paint(p: &[f64]) -> Option<Paint<'static>> {
     };
     let mut paint = Paint { shader, blend_mode: blend, ..Paint::default() };
     paint.anti_alias = true;
-    Some(paint)
+    Some(Ink { paint, within, clean: bitmap.is_none_or(|b| b.clean) })
+}
+
+/// A transform, if it has an inverse.
+pub(crate) fn matrix(m: [f32; 6]) -> Option<Transform> {
+    let [a, b, c, d, e, f] = m;
+    let t = Transform::from_row(a, b, c, d, e, f);
+    (m.iter().all(|v| v.is_finite()) && t.invert().is_some()).then_some(t)
 }
 
 impl Canvas {
-    pub fn fill(&mut self, path: &Path, paint: &Paint, even_odd: bool) {
-        let rule = if even_odd { FillRule::EvenOdd } else { FillRule::Winding };
+    /// Paints a shape, and its shadow under it.
+    fn show(&mut self, shape: &Shape, ink: &Ink, shadow: Option<Shadow>) {
+        self.clean &= ink.clean;
         let mask = self.clips.last().cloned().flatten();
-        self.pixmap.fill_path(path, paint, rule, Transform::identity(), mask.as_ref());
+        if let Some(s) = shadow {
+            self.cast(shape, ink, s, mask.as_ref());
+        }
+        shape.paint(Arc::make_mut(&mut self.pixmap), ink, Transform::identity(), mask.as_ref());
         self.dirty = true;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn stroke(&mut self, path: &Path, paint: &Paint, width: f32, cap: u8, join: u8, miter: f32, dashes: &[f32], dash_offset: f32) {
-        let mut stroke = Stroke { width: width.max(0.0), miter_limit: miter.max(1.0), ..Stroke::default() };
+    fn cast(&mut self, shape: &Shape, ink: &Ink, s: Shadow, clip: Option<&Mask>) -> Option<()> {
+        // What of the shape can reach the canvas once it is moved and blurred.
+        let margin = (s.sigma * 3.0).ceil() + 1.0;
+        let (w, h) = (self.pixmap.width() as f32, self.pixmap.height() as f32);
+        let [x0, y0, x1, y1] = shape.bounds();
+        let cut = |v: f32, size: f32| v.clamp(-margin, size + margin);
+        let (x0, x1) = (cut((x0 + s.dx).floor() - margin, w), cut((x1 + s.dx).ceil() + margin, w));
+        let (y0, y1) = (cut((y0 + s.dy).floor() - margin, h), cut((y1 + s.dy).ceil() + margin, h));
+        let mut layer = Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32)?;
+        let opaque = Ink { paint: Paint { blend_mode: BlendMode::SourceOver, ..ink.paint.clone() }, ..*ink };
+        shape.paint(&mut layer, &opaque, Transform::from_translate(s.dx - x0, s.dy - y0), None);
+        let mut alpha: Vec<u8> = layer.pixels().iter().map(|p| p.alpha()).collect();
+        if s.sigma > 0.0 {
+            alpha = blur(&alpha, layer.width() as usize, layer.height() as usize, s.sigma);
+        }
+        let [r, g, b, a] = s.color;
+        for (px, alpha) in layer.pixels_mut().iter_mut().zip(alpha) {
+            let a = a * f32::from(alpha);
+            let part = |v: f32| (v * a).round() as u8;
+            *px = PremultipliedColorU8::from_rgba(part(r), part(g), part(b), a.round() as u8)?;
+        }
+        let paint = PixmapPaint { blend_mode: ink.paint.blend_mode, ..PixmapPaint::default() };
+        Arc::make_mut(&mut self.pixmap).draw_pixmap(x0 as i32, y0 as i32, layer.as_ref(), &paint, Transform::identity(), clip);
+        Some(())
+    }
+
+    pub fn fill(&mut self, path: &Path, ink: &Ink, even_odd: bool, shadow: Option<Shadow>) {
+        let rule = if even_odd { FillRule::EvenOdd } else { FillRule::Winding };
+        self.show(&Shape::Fill(path, rule), ink, shadow);
+    }
+
+    pub fn stroke(
+        &mut self,
+        path: &Path,
+        ink: &Ink,
+        (width, cap, join, miter): (f32, u8, u8, f32),
+        (dashes, dash_offset): (&[f32], f32),
+        shadow: Option<Shadow>,
+    ) {
+        let mut stroke = Stroke { width: width.clamp(0.0, 1e5), miter_limit: miter.max(1.0), ..Stroke::default() };
         stroke.line_cap = match cap {
             1 => LineCap::Round,
             2 => LineCap::Square,
@@ -217,16 +616,14 @@ impl Canvas {
             }
             stroke.dash = StrokeDash::new(d, dash_offset);
         }
-        let mask = self.clips.last().cloned().flatten();
-        self.pixmap.stroke_path(path, paint, &stroke, Transform::identity(), mask.as_ref());
-        self.dirty = true;
+        self.show(&Shape::Stroke(path, &stroke), ink, shadow);
     }
 
     /// `clearRect`: the area becomes transparent (within the clip).
     pub fn clear(&mut self, path: &Path) {
         let paint = Paint { shader: Shader::SolidColor(Color::TRANSPARENT), blend_mode: BlendMode::Clear, ..Paint::default() };
         let mask = self.clips.last().cloned().flatten();
-        self.pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), mask.as_ref());
+        Arc::make_mut(&mut self.pixmap).fill_path(path, &paint, FillRule::Winding, Transform::identity(), mask.as_ref());
         self.dirty = true;
     }
 
@@ -258,8 +655,10 @@ impl Canvas {
         }
     }
 
-    /// `getImageData`: un-premultiplied RGBA of a rectangle (outside the bitmap: 0).
-    pub fn read(&self, x: i64, y: i64, w: u32, h: u32) -> Vec<u8> {
+    /// `getImageData`: un-premultiplied RGBA of a rectangle (outside the bitmap: 0), unless
+    /// the page may not read it.
+    pub fn read(&self, x: i64, y: i64, w: u32, h: u32) -> Option<Vec<u8>> {
+        self.clean.then_some(())?;
         let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
         let (pw, ph) = (self.pixmap.width() as i64, self.pixmap.height() as i64);
         let data = self.pixmap.data();
@@ -282,13 +681,13 @@ impl Canvas {
                 out[d + 3] = a;
             }
         }
-        out
+        Some(out)
     }
 
     /// `putImageData`: writes un-premultiplied RGBA at (x, y), replacing (not blending).
     pub fn write(&mut self, rgba: &[u8], w: u32, h: u32, x: i64, y: i64) {
         let (pw, ph) = (self.pixmap.width() as i64, self.pixmap.height() as i64);
-        let data = self.pixmap.data_mut();
+        let data = Arc::make_mut(&mut self.pixmap).data_mut();
         for row in 0..h as i64 {
             let dy = y + row;
             if dy < 0 || dy >= ph {
@@ -311,40 +710,90 @@ impl Canvas {
         self.dirty = true;
     }
 
-    /// `drawImage` of another canvas: its (sx, sy, sw, sh) part into the destination
-    /// rectangle, under `xf` (the context's transform).
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, src: &Pixmap, s: [f32; 4], d: [f32; 4], xf: [f32; 6], alpha: f32, blend: usize) {
-        let [sx, sy, sw, sh] = s;
-        let [dx, dy, dw, dh] = d;
-        if sw <= 0.0 || sh <= 0.0 || dw <= 0.0 || dh <= 0.0 {
-            return;
-        }
-        let ctm = Transform::from_row(xf[0], xf[1], xf[2], xf[3], xf[4], xf[5]);
-        let place = ctm.pre_translate(dx, dy).pre_scale(dw / sw, dh / sh).pre_translate(-sx, -sy);
-        let pattern =
-            tiny_skia::Pattern::new(src.as_ref(), SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, alpha.clamp(0.0, 1.0), place);
-        let paint = Paint { shader: pattern, blend_mode: BLENDS.get(blend).copied().unwrap_or(BlendMode::SourceOver), ..Paint::default() };
-        let Some(rect) = tiny_skia::Rect::from_xywh(dx, dy, dw, dh) else { return };
-        let mask = self.clips.last().cloned().flatten();
-        let path = PathBuilder::from_rect(rect);
-        self.pixmap.fill_path(&path, &paint, FillRule::Winding, ctm, mask.as_ref());
-        self.dirty = true;
+    /// `drawImage`.
+    pub fn draw(&mut self, src: &Bitmap, d: &Drawn, shadow: Option<Shadow>) -> Option<()> {
+        // (Even if nothing of it is seen.)
+        self.clean &= src.clean;
+        let (w, h) = src.size();
+        let finite = |v: &[f32]| v.iter().all(|v| v.is_finite());
+        (finite(&d.from) && finite(&d.to) && d.own.0 > 0.0 && d.own.1 > 0.0).then_some(())?;
+        // Either may be given from another corner; the picture isn't turned around.
+        let upright = |[x, y, w, h]: [f32; 4]| [x.min(x + w), y.min(y + h), w.abs(), h.abs()];
+        let ([mut sx, mut sy, mut sw, mut sh], [mut dx, mut dy, mut dw, mut dh]) = (upright(d.from), upright(d.to));
+        let (kx, ky) = (w as f32 / d.own.0, h as f32 / d.own.1);
+        (sx, sy, sw, sh) = (sx * kx, sy * ky, sw * kx, sh * ky);
+        (sw > 0.0 && sh > 0.0).then_some(())?;
+        // Only what is there of it, and as much less of the place for it.
+        let cut = |s: &mut f32, len: &mut f32, d: &mut f32, to: &mut f32, size: f32| {
+            let (from, end) = (s.clamp(0.0, size), (*s + *len).clamp(0.0, size));
+            let k = *to / *len;
+            (*d, *to) = (*d + (from - *s) * k, (end - from) * k);
+            (*s, *len) = (from, end - from);
+        };
+        cut(&mut sx, &mut sw, &mut dx, &mut dw, w as f32);
+        cut(&mut sy, &mut sh, &mut dy, &mut dh, h as f32);
+        (sw > 0.0 && sh > 0.0 && dw > 0.0 && dh > 0.0).then_some(())?;
+        // Much smaller: from pixels that are averages already.
+        let t = d.place;
+        let grows = (t.sx.hypot(t.ky) * dw / sw).max(t.kx.hypot(t.sy) * dh / sh);
+        let times = if d.smooth && grows > 0.0 { (1.0 / grows).log2().floor().clamp(0.0, 12.0) as usize } else { 0 };
+        let level = src.level(times);
+        let (kx, ky) = (level.width() as f32 / w as f32, level.height() as f32 / h as f32);
+        (sx, sy, sw, sh) = (sx * kx, sy * ky, sw * kx, sh * ky);
+        // What is beside the part doesn't shine into it.
+        let (x0, y0) = (sx.floor() as u32, sy.floor() as u32);
+        let (x1, y1) = (((sx + sw).ceil() as u32).min(level.width()), ((sy + sh).ceil() as u32).min(level.height()));
+        let part = if (x0, y0, x1, y1) == (0, 0, level.width(), level.height()) {
+            level
+        } else {
+            let mut part = Pixmap::new(x1.checked_sub(x0)?, y1.checked_sub(y0)?)?;
+            let (row, whole) = (part.width() as usize * 4, level.width() as usize * 4);
+            for (y, to) in part.data_mut().chunks_exact_mut(row).enumerate() {
+                let at = (y0 as usize + y) * whole + x0 as usize * 4;
+                to.copy_from_slice(&level.data()[at..at + row]);
+            }
+            Arc::new(part)
+        };
+        let place = t.pre_translate(dx, dy).pre_scale(dw / sw, dh / sh).pre_translate(x0 as f32 - sx, y0 as f32 - sy);
+        let quality = if d.smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest };
+        let shader = Pattern::new((*part).as_ref(), SpreadMode::Pad, quality, d.alpha.clamp(0.0, 1.0), place);
+        let paint = Paint { shader, blend_mode: BLENDS.get(d.blend).copied().unwrap_or(BlendMode::SourceOver), ..Paint::default() };
+        let path = PathBuilder::from_rect(Rect::from_xywh(dx, dy, dw, dh)?).transform(t)?;
+        self.show(&Shape::Fill(&path, FillRule::Winding), &Ink { paint, within: None, clean: src.clean }, shadow);
+        Some(())
     }
 
+    /// Unless the page may not read it.
     pub fn png(&self) -> Option<Vec<u8>> {
-        self.pixmap.encode_png().ok()
+        self.clean.then(|| self.pixmap.encode_png().unwrap_or_default())
     }
 
-    /// A bitmap copy (for drawing one canvas onto another).
-    pub fn snapshot(&self) -> Pixmap {
-        self.pixmap.clone()
+    /// What it shows now, for drawing it elsewhere.
+    pub fn bitmap(&self) -> Rc<Bitmap> {
+        Bitmap::new(self.pixmap.clone(), self.clean)
     }
 
     #[cfg(test)]
     pub fn has_clip(&self) -> bool {
         self.mask().is_some()
     }
+}
+
+/// `createImageBitmap`: the `from` part of a bitmap that is said to be `own` large, as `w` ×
+/// `h` pixels, upside down if `flip`.
+pub(crate) fn resized(src: &Bitmap, own: (f32, f32), from: [f32; 4], (w, h): (u32, u32), flip: bool) -> Option<Rc<Bitmap>> {
+    let mut to = Canvas::new(w, h)?;
+    let place = if flip { Transform::from_row(1.0, 0.0, 0.0, -1.0, 0.0, h as f32) } else { Transform::identity() };
+    let all = [0.0, 0.0, w as f32, h as f32];
+    to.draw(src, &Drawn { own, from, to: all, place, alpha: 1.0, blend: 9, smooth: true }, None);
+    Some(Bitmap::new(to.pixmap, src.clean))
+}
+
+/// Of un-premultiplied RGBA, as in an `ImageData`.
+pub(crate) fn of_data(rgba: &[u8], w: u32, h: u32) -> Option<Rc<Bitmap>> {
+    let mut c = Canvas::new(w, h)?;
+    c.write(rgba, w, h, 0, 0);
+    Some(c.bitmap())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -555,19 +1004,19 @@ mod tests {
         let n = NodeId(1);
         cs.reset(n, 4, 4);
         let c = cs.get_mut(n).unwrap();
-        let red = paint(&[0.0, 0.0, 1.0, 255.0, 0.0, 0.0, 1.0]).unwrap();
+        let red = paint(&[0.0, 0.0, 1.0, 255.0, 0.0, 0.0, 1.0], None).unwrap();
         c.save();
         c.clip(&path(&[0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 4.0, 1.0, 0.0, 4.0, 4.0]).unwrap(), false);
-        c.fill(&path(&[0.0, 0.0, 0.0, 1.0, 4.0, 0.0, 1.0, 4.0, 4.0, 1.0, 0.0, 4.0, 4.0]).unwrap(), &red, false);
+        c.fill(&path(&[0.0, 0.0, 0.0, 1.0, 4.0, 0.0, 1.0, 4.0, 4.0, 1.0, 0.0, 4.0, 4.0]).unwrap(), &red, false, None);
         c.restore();
         assert!(!c.has_clip());
-        let px = c.read(0, 0, 4, 1);
+        let px = c.read(0, 0, 4, 1).unwrap();
         assert_eq!(&px[0..4], &[255, 0, 0, 255], "inside the clip");
         assert_eq!(&px[12..16], &[0, 0, 0, 0], "outside the clip");
         c.write(&[0, 0, 255, 128], 1, 1, 3, 3);
-        assert_eq!(c.read(3, 3, 1, 1), [0, 0, 255, 128], "put/get round-trips (premultiplication aside)");
+        assert_eq!(c.read(3, 3, 1, 1).unwrap(), [0, 0, 255, 128], "put/get round-trips (premultiplication aside)");
         c.clear(&path(&[0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 4.0]).unwrap());
-        assert_eq!(c.read(0, 0, 1, 1), [0, 0, 0, 0]);
+        assert_eq!(c.read(0, 0, 1, 1).unwrap(), [0, 0, 0, 0]);
         let frames = cs.take_frames();
         assert_eq!(frames.len(), 1);
         assert!(cs.take_frames().is_empty(), "only changed canvases are sent");

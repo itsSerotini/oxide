@@ -533,9 +533,10 @@ fn serve_with(answer: impl Fn(u16, &str, &str) -> (String, String) + Send + Sync
                 let cookie = head.lines().find_map(|l| l.strip_prefix("cookie: ")).unwrap_or_default();
                 let (headers, body) = answer(port, head.split(' ').nth(1).unwrap_or_default(), cookie);
                 let len = body.len();
+                let status = if headers.starts_with("Location: ") { "302 Found" } else { "200 OK" };
                 let _ = write!(
                     c,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {len}\r\nConnection: close\r\n{headers}\r\n{body}"
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {len}\r\nConnection: close\r\n{headers}\r\n{body}"
                 );
             });
         }
@@ -1025,6 +1026,84 @@ fn images_a_script_adds_are_fetched_and_report_load_and_error() {
         _ => None,
     });
     assert_eq!(title, "error load:1x1");
+}
+
+/// What a picture's canvas lets the page read goes by where the picture really came from.
+#[test]
+fn canvases_are_shut_by_where_their_pictures_came_from() {
+    const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><rect width='4' height='4' fill='red'/></svg>";
+    let port = serve_with(move |port, path, _| {
+        // Two origins on one server.
+        let site = |s: &str| s.replace("OWN", &format!("http://127.0.0.1:{port}")).replace("FAR", &format!("http://localhost:{port}"));
+        let to = |s: &str| (format!("Location: {}\r\n", site(s)), String::new());
+        match path {
+            "/" => (
+                String::new(),
+                site(
+                    r#"<title>-</title><iframe id=f src=/frame></iframe><script>
+                    const all = {
+                      own: ['OWN/a.svg'], far: ['FAR/a.svg'], data: ['data:image/svg+xml,SVG'], dataCors: ['data:image/svg+xml,SVG', ''],
+                      out: ['OWN/to-far'], back: ['OWN/to-far-and-back'], through: ['FAR/to-own'], ownWay: ['OWN/to-own'],
+                      refused: ['FAR/a.svg', ''], allowed: ['FAR/open.svg', ''], allowedNotAsked: ['FAR/open.svg'], set: [null, null, 'FAR/a.svg 1x'],
+                    };
+                    const draw = (img) => {
+                      const c = document.createElement('canvas'); c.width = c.height = 2;
+                      const x = c.getContext('2d'); x.drawImage(img, 0, 0);
+                      try { return x.getImageData(0, 0, 1, 1).data.join('.') } catch (e) { return e.name }
+                    };
+                    const one = ([src, cors, set]) => new Promise((done) => {
+                      const i = new Image();
+                      if (cors != null) i.crossOrigin = cors;
+                      i.onload = () => done(draw(i)); i.onerror = () => done('error');
+                      if (set) i.srcset = set; else i.src = src;
+                    });
+                    onload = async () => {
+                      const out = [];
+                      for (const [k, v] of Object.entries(all)) out.push(k + ':' + await one(v));
+                      // Another window's canvas and picture.
+                      const d = f.contentDocument;
+                      d.getElementById('c').getContext('2d').drawImage(d.getElementById('p'), 0, 0);
+                      out.push('frameCanvas:' + draw(d.getElementById('c')), 'framePicture:' + draw(d.getElementById('p')), 'frameOwn:' + draw(d.getElementById('o')));
+                      const b = await f.contentWindow.createImageBitmap(d.getElementById('p'));
+                      out.push('frameBitmap:' + draw(b));
+                      document.title = 'done ' + out.join(' ');
+                    };</script>"#,
+                )
+                .replace("SVG", &url::form_urlencoded::byte_serialize(SVG.as_bytes()).collect::<String>().replace('+', "%20")),
+            ),
+            "/frame" => (
+                String::new(),
+                site("<canvas id=c width=2 height=2></canvas><img id=p src=FAR/a.svg><img id=o src=OWN/a.svg>"),
+            ),
+            "/a.svg" => (String::new(), SVG.into()),
+            "/open.svg" => ("Access-Control-Allow-Origin: *\r\n".into(), SVG.into()),
+            "/to-far" => to("FAR/a.svg"),
+            "/to-far-and-back" => to("FAR/to-own"),
+            "/to-own" => to("OWN/a.svg"),
+            _ => (String::new(), String::new()),
+        }
+    });
+    let red = "255.0.0.255";
+    let want = [
+        ("own", red),
+        ("far", "SecurityError"),
+        ("data", red),
+        ("dataCors", red),
+        ("out", "SecurityError"),
+        ("back", "SecurityError"),
+        ("through", "SecurityError"),
+        ("ownWay", red),
+        ("refused", "error"),
+        ("allowed", red),
+        ("allowedNotAsked", "SecurityError"),
+        ("set", "SecurityError"),
+        ("frameCanvas", "SecurityError"),
+        ("framePicture", "SecurityError"),
+        ("frameOwn", red),
+        ("frameBitmap", "SecurityError"),
+    ];
+    let want: Vec<String> = want.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+    run_until_title(&format!("http://127.0.0.1:{port}/"), &format!("done {}", want.join(" ")));
 }
 
 #[test]

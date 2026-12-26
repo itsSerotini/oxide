@@ -309,6 +309,10 @@ pub(crate) struct State {
     next_socket: u32,
     /// `<canvas>` bitmaps.
     pub canvases: crate::canvas::Canvases,
+    /// What they have to draw with.
+    pub picture_source: Option<std::sync::Arc<dyn crate::PictureSource>>,
+    drawn_pictures: crate::canvas::Pictures,
+    bitmaps: crate::canvas::Owner,
     /// Hover/active/focus state for `:hover` etc. (`estate.focus` mirrors `form.focus`).
     pub estate: ElementState,
     /// Typed values, focus and caret.
@@ -524,6 +528,9 @@ impl State {
             local_storage_persists: false,
             next_socket: 1,
             canvases: Default::default(),
+            picture_source: None,
+            drawn_pictures: Default::default(),
+            bitmaps: Default::default(),
             estate: ElementState::default(),
             form: FormState::default(),
             typed: Default::default(),
@@ -1891,22 +1898,31 @@ fn cv_reset(c: &mut Call) -> Result<Value> {
     Ok(Value::Undefined)
 }
 
+/// The shadow in argument `i` (see `canvas.rs`), if there is one.
+fn shadow_arg(c: &mut Call, i: usize) -> Result<Option<crate::canvas::Shadow>> {
+    Ok(crate::canvas::Shadow::new(&c.nums(i)?))
+}
+
+/// `cvFill(id, path, paint, evenOdd, shadow)`.
 fn cv_fill(c: &mut Call) -> Result<Value> {
     let (p, paint) = (c.nums(1)?, c.nums(2)?);
-    let even_odd = c.truthy(3);
-    if let (Some(p), Some(paint)) = (crate::canvas::path(&p), crate::canvas::paint(&paint)) {
-        on_canvas(c, |cv| cv.fill(&p, &paint, even_odd));
+    let (even_odd, shadow) = (c.truthy(3), shadow_arg(c, 4)?);
+    let bitmap = crate::canvas::paint_bitmap(&paint);
+    if let (Some(p), Some(ink)) = (crate::canvas::path(&p), crate::canvas::paint(&paint, bitmap.as_deref())) {
+        on_canvas(c, |cv| cv.fill(&p, &ink, even_odd, shadow));
     }
     Ok(Value::Undefined)
 }
 
+/// `cvStroke(id, path, paint, width, cap, join, miter, dashes, dashOffset, shadow)`.
 fn cv_stroke(c: &mut Call) -> Result<Value> {
     let (p, paint) = (c.nums(1)?, c.nums(2)?);
-    let (width, cap, join, miter) = (num(c, 3)? as f32, num(c, 4)? as u8, num(c, 5)? as u8, num(c, 6)? as f32);
+    let look = (num(c, 3)? as f32, num(c, 4)? as u8, num(c, 5)? as u8, num(c, 6)? as f32);
     let dashes: Vec<f32> = c.nums(7)?.into_iter().map(|d| d as f32).collect();
-    let offset = num(c, 8)? as f32;
-    if let (Some(p), Some(paint)) = (crate::canvas::path(&p), crate::canvas::paint(&paint)) {
-        on_canvas(c, |cv| cv.stroke(&p, &paint, width, cap, join, miter, &dashes, offset));
+    let (offset, shadow) = (num(c, 8)? as f32, shadow_arg(c, 9)?);
+    let bitmap = crate::canvas::paint_bitmap(&paint);
+    if let (Some(p), Some(ink)) = (crate::canvas::path(&p), crate::canvas::paint(&paint, bitmap.as_deref())) {
+        on_canvas(c, |cv| cv.stroke(&p, &ink, look, (&dashes, offset), shadow));
     }
     Ok(Value::Undefined)
 }
@@ -1936,7 +1952,7 @@ fn cv_restore(c: &mut Call) -> Result<Value> {
     Ok(Value::Undefined)
 }
 
-/// `cvText(id, text, x, y, font, align, baseline, maxWidth, transform, paint, stroke, lineWidth)`.
+/// `cvText(id, text, x, y, font, align, baseline, maxWidth, transform, paint, stroke, lineWidth, shadow)`.
 fn cv_text(c: &mut Call) -> Result<Value> {
     let text = c.str(1)?;
     let (x, y) = (num(c, 2)? as f32, num(c, 3)? as f32);
@@ -1947,11 +1963,17 @@ fn cv_text(c: &mut Call) -> Result<Value> {
     let Ok(xf) = <[f64; 6]>::try_from(xf.as_slice()) else { return Ok(Value::Undefined) };
     let paint = c.nums(9)?;
     let stroke = c.truthy(10);
-    let width = num(c, 11)? as f32;
+    let (width, shadow) = (num(c, 11)? as f32, shadow_arg(c, 12)?);
     let max = (max > 0.0 && max.is_finite()).then_some(max as f32);
     let path = crate::canvas::text_path(&font, &text, x, y, align, baseline, max, xf.map(|v| v as f32));
-    if let (Some(p), Some(paint)) = (path, crate::canvas::paint(&paint)) {
-        on_canvas(c, |cv| if stroke { cv.stroke(&p, &paint, width, 0, 0, 10.0, &[], 0.0) } else { cv.fill(&p, &paint, false) });
+    let bitmap = crate::canvas::paint_bitmap(&paint);
+    if let (Some(p), Some(ink)) = (path, crate::canvas::paint(&paint, bitmap.as_deref())) {
+        on_canvas(
+            c,
+            |cv| {
+                if stroke { cv.stroke(&p, &ink, (width, 0, 0, 10.0), (&[], 0.0), shadow) } else { cv.fill(&p, &ink, false, shadow) }
+            },
+        );
     }
     Ok(Value::Undefined)
 }
@@ -1963,16 +1985,18 @@ fn cv_measure(c: &mut Call) -> Result<Value> {
     Ok(Value::list([w, asc, desc].map(Value::from)))
 }
 
-/// `cvGet(id, x, y, w, h)` → Uint8Array of un-premultiplied RGBA.
+/// `cvGet(id, x, y, w, h)` → Uint8Array of un-premultiplied RGBA; `null` if the page may not
+/// read it.
 fn cv_get(c: &mut Call) -> Result<Value> {
     let (x, y) = (num(c, 1)? as i64, num(c, 2)? as i64);
     let (w, h) = (num(c, 3)?.clamp(0.0, 16384.0) as u32, num(c, 4)?.clamp(0.0, 16384.0) as u32);
     if (w as u64) * (h as u64) > crate::canvas::MAX_PIXELS {
         return Err(Error::Range("getImageData: area too large".into()));
     }
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
-    on_canvas(c, |cv| out = cv.read(x, y, w, h));
-    Ok(Value::Bytes(out))
+    let mut out = None;
+    on_canvas(c, |cv| out = Some(cv.read(x, y, w, h)));
+    let blank = || Some(vec![0u8; (w as usize) * (h as usize) * 4]);
+    Ok(out.unwrap_or_else(blank).map_or(Value::Null, Value::Bytes))
 }
 
 /// `cvPut(id, rgba, w, h, x, y)`.
@@ -1984,23 +2008,127 @@ fn cv_put(c: &mut Call) -> Result<Value> {
     Ok(Value::Undefined)
 }
 
-/// `cvDraw(dst, src, [sx, sy, sw, sh], [dx, dy, dw, dh], transform, alpha, blend)`.
-fn cv_draw(c: &mut Call) -> Result<Value> {
-    let Some(src) = id_arg(c, 1) else { return Ok(Value::Undefined) };
-    let f4 = |v: Vec<f64>| <[f64; 4]>::try_from(v.as_slice()).ok().map(|a| a.map(|x| x as f32));
-    let (Some(s), Some(d)) = (f4(c.nums(2)?), f4(c.nums(3)?)) else { return Ok(Value::Undefined) };
-    let Ok(xf) = <[f64; 6]>::try_from(c.nums(4)?.as_slice()) else { return Ok(Value::Undefined) };
-    let (alpha, blend) = (num(c, 5)? as f32, num(c, 6)? as usize);
-    let Some(pixmap) = with(|st| st.canvases.get_mut(src).map(|c| c.snapshot())) else { return Ok(Value::Undefined) };
-    on_canvas(c, |cv| cv.draw(&pixmap, s, d, xf.map(|v| v as f32), alpha, blend));
+/// A bitmap's number, for the call that follows, with its pixels' size and the one it is said
+/// to have: `[number, w, h, own w, own h]`.
+fn bitmap_value(st: &State, b: std::rc::Rc<crate::canvas::Bitmap>, own: Option<(f32, f32)>) -> Value {
+    let (w, h) = b.size();
+    let own = own.unwrap_or((w as f32, h as f32));
+    let Some((n, _)) = st.bitmaps.hold(b, crate::canvas::Use::Once) else { return Value::Null };
+    Value::list([n as f64, w as f64, h as f64, own.0 as f64, own.1 as f64].map(Value::from))
+}
+
+/// `cvTake(id)`: what a canvas shows now, as [`bitmap_value`]; `null` without a bitmap.
+fn cv_take(c: &mut Call) -> Result<Value> {
+    let Some(n) = id_arg(c, 0) else { return Ok(Value::Null) };
+    Ok(with(|st| match st.canvases.get_mut(n).map(|c| c.bitmap()) {
+        Some(b) => bitmap_value(st, b, None),
+        None => Value::Null,
+    }))
+}
+
+fn pixels_bitmap(p: crate::PicturePixels) -> Option<(std::rc::Rc<crate::canvas::Bitmap>, (f32, f32))> {
+    Some((crate::canvas::Bitmap::from_pixels(p.width, p.height, p.pixels, p.clean)?, p.own))
+}
+
+/// `cvPicture(key)`: a loaded picture (the key is `imgSource`'s), as [`bitmap_value`].
+fn cv_picture(c: &mut Call) -> Result<Value> {
+    let key = c.str(0)?;
+    if let Some(b) = with(|st| st.drawn_pictures.get(&key)) {
+        return Ok(with(|st| bitmap_value(st, b, None)));
+    }
+    let source = with(|st| st.picture_source.clone());
+    let found = source.filter(|_| crate::video_of_key(&key).is_none()).and_then(|s| pixels_bitmap(s.picture(&key)?));
+    Ok(found.map_or(Value::Null, |(b, own)| {
+        with(|st| {
+            st.drawn_pictures.put(key, b.clone());
+            bitmap_value(st, b, Some(own))
+        })
+    }))
+}
+
+/// `cvVideo(id)`: what a `<video>` shows now, as [`bitmap_value`].
+fn cv_video(c: &mut Call) -> Result<Value> {
+    let Some(n) = id_arg(c, 0) else { return Ok(Value::Null) };
+    let source = with(|st| st.picture_source.clone());
+    let found = source.and_then(|s| pixels_bitmap(s.picture(&crate::video_key(n))?));
+    Ok(found.map_or(Value::Null, |(b, own)| with(|st| bitmap_value(st, b, Some(own)))))
+}
+
+/// `cvData(rgba, w, h)`: the pixels of an `ImageData`, as [`bitmap_value`].
+fn cv_data(c: &mut Call) -> Result<Value> {
+    let data = c.bytes(0)?.unwrap_or_default();
+    let (w, h) = (num(c, 1)?.clamp(0.0, 1e6) as u32, num(c, 2)?.clamp(0.0, 1e6) as u32);
+    Ok(crate::canvas::of_data(&data, w, h).map_or(Value::Null, |b| with(|st| bitmap_value(st, b, None))))
+}
+
+/// `cvDecode(bytes)`: a picture's file that the page has, as [`bitmap_value`].
+fn cv_decode(c: &mut Call) -> Result<Value> {
+    let data = c.bytes(0)?.unwrap_or_default();
+    let source = with(|st| st.picture_source.clone());
+    let found = source.and_then(|s| pixels_bitmap(s.decode(data)?));
+    Ok(found.map_or(Value::Null, |(b, own)| with(|st| bitmap_value(st, b, Some(own)))))
+}
+
+/// Number `i` of the arguments as four coordinates.
+fn four(c: &mut Call, i: usize) -> Result<Option<[f32; 4]>> {
+    Ok(<[f64; 4]>::try_from(c.nums(i)?.as_slice()).ok().map(|a| a.map(|x| x as f32)))
+}
+
+fn hold(c: &mut Call, b: std::rc::Rc<crate::canvas::Bitmap>, what: crate::canvas::Use) -> Value {
+    let bytes = b.bytes();
+    let Some((n, freed)) = with(|st| st.bitmaps.hold(b, what)) else { return Value::Null };
+    c.held_outside(bytes as i64 - freed as i64);
+    Value::from(n)
+}
+
+/// `cvKeep(bitmap, own w, own h, [sx, sy, sw, sh], w, h, flip)`: that part of it as a bitmap
+/// of its own, which stays until `cvDrop`. `null` if it is too large.
+fn cv_keep(c: &mut Call) -> Result<Value> {
+    let Some(src) = crate::canvas::bitmap(num(c, 0)? as u32) else { return Ok(Value::Null) };
+    let own = (num(c, 1)? as f32, num(c, 2)? as f32);
+    let Some(from) = four(c, 3)? else { return Ok(Value::Null) };
+    let size = (num(c, 4)?.clamp(0.0, 1e6) as u32, num(c, 5)?.clamp(0.0, 1e6) as u32);
+    let made = crate::canvas::resized(&src, own, from, size, c.truthy(6));
+    Ok(made.map_or(Value::Null, |b| hold(c, b, crate::canvas::Use::Kept)))
+}
+
+/// `cvPattern(bitmap)`: the same one, to paint with until `cvDrop`.
+fn cv_pattern(c: &mut Call) -> Result<Value> {
+    let b = crate::canvas::bitmap(num(c, 0)? as u32);
+    Ok(b.map_or(Value::Null, |b| hold(c, b, crate::canvas::Use::Pattern)))
+}
+
+/// `cvDrop(bitmap, held)`: `held` if it came from `cvKeep` or `cvPattern`.
+fn cv_drop(c: &mut Call) -> Result<Value> {
+    let bytes = crate::canvas::forget(num(c, 0)? as u32);
+    if c.truthy(1) {
+        c.held_outside(-(bytes as i64));
+    }
     Ok(Value::Undefined)
 }
 
-/// `cvPng(id)` → the bitmap as PNG bytes (empty without a bitmap).
+/// `cvDraw(dst, bitmap, own w, own h, [sx, sy, sw, sh], [dx, dy, dw, dh], transform, alpha,
+/// blend, smooth, shadow)`.
+fn cv_draw(c: &mut Call) -> Result<Value> {
+    let Some(src) = crate::canvas::bitmap(num(c, 1)? as u32) else { return Ok(Value::Undefined) };
+    let own = (num(c, 2)? as f32, num(c, 3)? as f32);
+    let (Some(from), Some(to)) = (four(c, 4)?, four(c, 5)?) else { return Ok(Value::Undefined) };
+    let place = <[f64; 6]>::try_from(c.nums(6)?.as_slice()).ok().and_then(|m| crate::canvas::matrix(m.map(|v| v as f32)));
+    let Some(place) = place else { return Ok(Value::Undefined) };
+    let (alpha, blend, smooth) = (num(c, 7)? as f32, num(c, 8)? as usize, c.truthy(9));
+    let shadow = shadow_arg(c, 10)?;
+    on_canvas(c, |cv| {
+        cv.draw(&src, &crate::canvas::Drawn { own, from, to, place, alpha, blend, smooth }, shadow);
+    });
+    Ok(Value::Undefined)
+}
+
+/// `cvPng(id)` → the bitmap as PNG bytes (empty without a bitmap); `null` if the page may not
+/// read it.
 fn cv_png(c: &mut Call) -> Result<Value> {
-    let mut png = Vec::new();
-    on_canvas(c, |cv| png = cv.png().unwrap_or_default());
-    Ok(Value::Bytes(png))
+    let mut png = Some(Vec::new());
+    on_canvas(c, |cv| png = cv.png());
+    Ok(png.map_or(Value::Null, Value::Bytes))
 }
 
 /// Registers every primitive on a global `__oxide` object.
@@ -2138,17 +2266,25 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("imgSource", img_source, 1),
         ("loadImage", load_image, 1),
         ("cvReset", cv_reset, 3),
-        ("cvFill", cv_fill, 4),
-        ("cvStroke", cv_stroke, 9),
+        ("cvFill", cv_fill, 5),
+        ("cvStroke", cv_stroke, 10),
         ("cvClear", cv_clear, 2),
         ("cvClip", cv_clip, 3),
         ("cvSave", cv_save, 1),
         ("cvRestore", cv_restore, 1),
-        ("cvText", cv_text, 12),
+        ("cvText", cv_text, 13),
         ("cvMeasure", cv_measure, 2),
         ("cvGet", cv_get, 5),
         ("cvPut", cv_put, 6),
-        ("cvDraw", cv_draw, 7),
+        ("cvDraw", cv_draw, 11),
+        ("cvTake", cv_take, 1),
+        ("cvPicture", cv_picture, 1),
+        ("cvVideo", cv_video, 1),
+        ("cvData", cv_data, 3),
+        ("cvDecode", cv_decode, 1),
+        ("cvKeep", cv_keep, 7),
+        ("cvPattern", cv_pattern, 1),
+        ("cvDrop", cv_drop, 2),
         ("cvPng", cv_png, 1),
         ("cssColor", css_color, 1),
         ("matchMedia", match_media, 1),

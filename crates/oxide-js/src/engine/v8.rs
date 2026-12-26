@@ -569,6 +569,12 @@ pub(crate) struct Call<'a, 's, 'i> {
 }
 
 impl<'s> Call<'_, 's, '_> {
+    /// So many more bytes outside the heap (or fewer) hang on objects in it, so that garbage
+    /// with much behind it is collected in time.
+    pub fn held_outside(&mut self, more: i64) {
+        self.scope.adjust_amount_of_external_allocated_memory(more);
+    }
+
     /// Whether argument `i` is missing, `undefined` or `null`.
     pub fn is_nullish(&self, i: usize) -> bool {
         self.args.get(i as i32).is_null_or_undefined()
