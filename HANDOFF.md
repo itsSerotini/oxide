@@ -16,7 +16,7 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | `cargo test --workspace` | **889 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
 | Tests per crate (after Phase 14; 889 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: @W@ of the @A@ subtests in the pages it compares pass (§6k, §6n, §6s, §6t); CI fails when one that passed stops passing |
+| `cargo run --release -p oxide-wpt` | web platform tests: 36,371 of the 50,686 subtests in the pages it compares pass (§6k, §6n, §6s, §6t); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -1801,14 +1801,15 @@ Every window is a process. `stamps` says what changed (bookmarks, history, downl
 
 ### Checked
 
-- @T@ tests, clippy, Rust 1.91, the benches once, and the web platform tests: @W@ of @A@ pass, and no page that was there before passes fewer. Two pages (`all-prop-initial-xml`, `all-prop-revert-layer`) have other numbers for the same failures, as there are more properties now.
-- In the release app, off-screen: find in light, in a page of 4,000 lines with a frame of its own origin and one of another, with a script that watches for selections, keys, focus and changes and noticed nothing; history, bookmarks, search and the import in dark; words and paragraphs; an address finished while typing; a file saved in a second window, in the list of the first; an entry deleted from the history and gone from the database.
+- 956 tests, clippy, Rust 1.91, the benches once, and the web platform tests: 36,371 of 50,686 pass, and no page that was there before passes fewer. Two pages (`all-prop-initial-xml`, `all-prop-revert-layer`) have other numbers for the same failures, as there are more properties now. 13 pages are new in the record. `layer-cssom-order-reverse` loads fonts and fails now and then (about 1 in 6 alone); its record is unchanged.
+- In the release app, off-screen: find, the bookmarks bar with its menus and the bookmarks page in light and dark, in a page of 4,000 lines with a frame of its own origin and one of another, with a script that watches for selections, keys, focus and changes and noticed nothing; the history in both; the import in dark; words and paragraphs; an address finished while typing; a file saved in a second window, in the list of the first; an entry deleted from the history and gone from the database.
 - Reviews of all of it, and of what was then changed. What they found is fixed or in `NEXT_STEPS.md`.
 
 ### Lessons
 
 - **Everything that waits has to be told apart by navigation,** not by tab alone: selections, hits and glides of one page showed up in the next.
 - **`&s[..n]` on what a user types** is a crash waiting for an accent. Use `split_once`, `strip_prefix` or `get`.
+- **Windows come back in processes of their own.** A script that tries the app must close all of them, and two windows with one `OXIDE_CAPTURE` write to the same file.
 
 ---
 
