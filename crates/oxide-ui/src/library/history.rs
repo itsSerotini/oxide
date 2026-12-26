@@ -155,7 +155,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: TabId, frame: Rect, scroll: f32
                 let label = if sure { "Yes, delete the day" } else { "Delete this day" };
                 let w = widgets::button_width(ui, label);
                 if widgets::button(ui, id(("history.day", day)), Rect::new(r.right() - w, r.y, w, r.h), label, sure, true) {
-                    st.sure = Some(Sure::Day(v.day.clone())).filter(|_| !sure);
+                    st.sure = (!sure).then(|| Sure::Day(v.day.clone()));
                     if sure {
                         actions.push(Action::ForgetDay(v.day.clone()));
                     }
@@ -163,6 +163,8 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: TabId, frame: Rect, scroll: f32
             }
             col.y += r.h + tk.space.s2;
             ui.hairline_h(col.x, col.y, col.w, p.border);
+            // (Rows have a colour, which would cover it.)
+            col.y += tk.space.s1;
         }
         let r = Rect::new(col.x, col.y, col.w, row_h);
         col.y += row_h;

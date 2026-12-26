@@ -17,7 +17,7 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **20** ✅ | Tabs you can arrange: pins, groups, workspaces | 7 | 📦 0.1.1 |
 | **21** | Forms that work: choosing files, sliders, colours, dates | 7 | |
 | **22** | Pictures as they should be: moving, sharp, right shape | 7 | 📦 0.2.0 |
-| **23** | Find in page, history and bookmarks | 7 | |
+| **23** ✅ | Find in page, history and bookmarks | 7 | |
 | **24** | Sites that keep data: IndexedDB, workers with a network | 6 | 📦 0.3.0 |
 | **25** | Private windows and permissions | 7 | |
 | **26** | Modern CSS: container queries, rotation | 8 | 📦 0.4.0 |
@@ -74,27 +74,21 @@ Done on 2026-12-26, with AVIF and all seven small fixes: [docs/history.md](docs/
 | 22-H | `revert-layer` on `width` or `height` also drops what the element's attributes say; `not (something unknown)` in a media query counts as true |
 | 22-I | A canvas that was taken off the page keeps its memory until the page is closed |
 
-## Phase 23: Find in page, history and bookmarks
+## Phase 23: Find in page, history and bookmarks ✅
 
-**Big: finding things again.**
+Done on 2026-12-26, with all seven small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6t how it works. What is left:
 
-| # | Part | Done when |
-|---|---|---|
-| 23-1 | `Ctrl+F` | It counts, marks and steps through the hits, in long pages and in frames, without scripts of the page noticing |
-| 23-2 | A history page | Search, by day, delete one or many |
-| 23-3 | Bookmarks: folders, rename, delete, a page and a bar | They can be put in order, and brought over from another browser's file |
-
-**Small:**
-
-| # | Fix |
+| # | What |
 |---|---|
-| 23-a | Double-click takes a word, triple-click a paragraph, in pages |
-| 23-b | `getSelection()` is what the user sees selected; ranges follow changes in the page (14-D) |
-| 23-c | The address bar finishes a known address while it is typed, and puts often visited ones first |
-| 23-d | A frame's steps count in Back and Forward; `history.state` survives a reload (14-E) |
-| 23-e | Pages scroll sideways; `scroll-behavior: smooth` (14-F) |
-| 23-f | One list of downloads for all windows (19-B) |
-| 23-g | "Clear browsing data" honours the time range for cookies |
+| 23-A | Finding: text typed into fields, placeholders and the marks of lists aren't found. A hit in something the user can't scroll (`overflow: hidden`) is counted, but not brought into view |
+| 23-B | Steps of a frame: one that the page makes without a click, or by changing `src`, is none, and one click counts for one. They are lost once the tab goes to another page or reloads. `history.length` counts only the document's own entries |
+| 23-C | `history.state` survives a reload, not a restart of Oxide |
+| 23-D | `Selection.modify()` and `document.execCommand()` do nothing; `Range.getBoundingClientRect()` is the box of the element around it |
+| 23-E | History: of visits before the update only the last time is known; deleting an entry forgets that address on all days; the Back lists of open tabs keep what was deleted from the history |
+| 23-F | Clearing by time: cookies and site storage from before the update count as set on the day of the update; `localStorage` goes for a whole origin if it changed in that time |
+| 23-G | A download that runs in another window shows its progress as it was last saved |
+| 23-H | Turning the wheel in a box that scrolls also stops the smooth scrolling of what is around it |
+| 23-I | Not tried by hand: shortcuts with Ctrl (tests cover them), the system's own windows for a bookmarks file, a bookmarks file made by a real browser |
 
 ## Phase 24: Sites that keep data 📦
 

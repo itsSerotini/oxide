@@ -98,12 +98,12 @@ fn complete(typed: &str, browser: &Browser) -> Option<Completion> {
     const LONGEST: usize = 200;
     let schemes = ["https", "http"];
     let after = schemes.iter().find_map(|s| {
-        let start = typed.get(..s.len() + 3).filter(|t| t[..s.len()].eq_ignore_ascii_case(s) && t.ends_with("://"))?;
-        Some((*s, &typed[start.len()..]))
+        let (scheme, rest) = typed.split_once("://")?;
+        scheme.eq_ignore_ascii_case(s).then_some((*s, rest))
     });
     let q = after.map_or(typed, |a| a.1);
-    // (What is typed of these is meant.)
-    let www = q.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("www."));
+    // (What is typed of these is meant: what is shown is what opens.)
+    let www = after.is_some() || q.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("www."));
     if q.is_empty() || q.contains(char::is_whitespace) {
         return None;
     }
@@ -448,6 +448,7 @@ mod tests {
         assert_eq!(of("EXAM."), is("test", "https://exam.test/"));
         assert_eq!(of("https://www.exampl"), is("e.org", "https://www.example.org/"));
         assert_eq!((of("http://www.exampl"), of("https://plain"), of("www.exam.t")), (None, None, None), "it says what it opens");
+        assert_eq!((of("https://exampl"), of("éééé"), of("aééé"), of("https:é/")), (None, None, None, None));
         assert_eq!(of("example.org/d"), is("ocs/Intro", "https://www.example.org/docs/Intro"));
         assert_eq!(of("example.org/D"), None, "capitals matter in a path");
         assert_eq!(of("plain"), is(".test:8080", "http://plain.test:8080/"));

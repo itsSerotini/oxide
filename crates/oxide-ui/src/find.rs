@@ -252,7 +252,7 @@ impl Bar {
     }
 
     /// The first hit at or after the place the user is at, or else after `seen`.
-    fn from_here(&self, seen: impl Fn(&View) -> Option<u32>, root: TabId) -> Option<(TabId, u32)> {
+    fn first_from_view(&self, seen: impl Fn(&View) -> Option<u32>, root: TabId) -> Option<(TabId, u32)> {
         let here = self.at.and_then(|(view, nav, p)| {
             // In another document that place means nothing.
             let v = self.views.get(&view).filter(|v| v.key.0 == nav)?;
@@ -482,7 +482,7 @@ fn update(ui: &mut Ui, shell: &mut Shell, root: TabId) {
             first.map(|f| f.1)
         };
         let bar = shell.find.bars.get(&root).expect("it was there");
-        let to = bar.from_here(seen, root);
+        let to = bar.first_from_view(seen, root);
         let bar = shell.find.bars.get_mut(&root).expect("it was there");
         bar.go_to(to);
         let steps = std::mem::take(&mut bar.steps);

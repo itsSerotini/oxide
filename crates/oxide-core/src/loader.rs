@@ -338,12 +338,10 @@ impl Loader {
         self.storage.clear_since(since);
     }
 
-    /// Another window has deleted cookies, and what sites keep.
+    /// Another window has deleted cookies, and what sites keep. (It did so on the disk, where
+    /// there may be newer ones by now.)
     pub fn site_data_was_cleared(&self, since: Option<std::time::SystemTime>) {
-        match since {
-            Some(t) => self.net.clear_cookies_since(t),
-            None => self.net.clear_cookies(),
-        }
+        self.net.cookies_were_cleared(since);
         self.storage.read_again();
     }
 
@@ -585,7 +583,7 @@ impl Loader {
                     // use each other's objects. Any other gets one of its own.
                     let attach = place.and_then(|(parent, node)| Some((self.hosts.get(&parent)?, node)));
                     let attach = attach.filter(|(h, _)| h.principal().same(&page.principal));
-                    let state = self.states.remove(tab).filter(|(n, s)| n == nav && s.is_for(&page)).map(|(_, s)| s.json);
+                    let state = self.states.remove(tab).filter(|(n, s)| n == nav && s.is_for(page)).map(|(_, s)| s.json);
                     let log = self.logs.get(tab).cloned();
                     let net = log.as_ref().map_or_else(|| self.net.clone(), |l| self.net.with_observer(crate::devtools::observer(l)));
                     let host = crate::script::spawn(

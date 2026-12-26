@@ -264,10 +264,8 @@ impl LocalStorage {
             stmt.query_map([], |r| Ok(StorageKey { partition: r.get(0)?, origin: r.get(1)? }))?.collect()
         };
         let Ok(there) = there() else { return };
-        let had: HashSet<StorageKey> =
-            inner.cache.iter().filter(|(k, v)| !v.is_empty() && !there.contains(k)).map(|(k, _)| k.clone()).collect();
         inner.cache.clear();
-        inner.cleared(|k| had.contains(k));
+        inner.cleared(|k| !there.contains(k));
     }
 }
 

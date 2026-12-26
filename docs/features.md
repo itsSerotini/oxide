@@ -54,7 +54,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 **Process isolation and persistence**
 - Each loaded tab runs its DOM and scripts in a separate renderer process (`oxide --renderer`) that talks to the browser over length-prefixed `postcard` frames, which the browser decodes as untrusted input. On Windows that process has no network and can't read your files. Networking, cookies, styling, layout and painting stay in the browser process.
 - On Windows, renderers drop their privileges, run at Low integrity and sit in a job object with memory and UI limits. A crashed renderer shows a recovery page without affecting other tabs; a hung one is flagged after 10 s (Wait / Stop page) and stopped after 30 s.
-- A SQLite profile stores history, bookmarks, the open session (workspaces, pinned tabs, tab groups with their colours, back/forward lists), persistent cookies and each site's `localStorage` (partitioned by top-level site). The tabs of every window are restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history and cached files for a time range, and cookies with site storage.
+- A SQLite profile stores history, bookmarks, the open session (workspaces, pinned tabs, tab groups with their colours, back/forward lists), persistent cookies and each site's `localStorage` (partitioned by top-level site). The tabs of every window are restored on start. Its databases are schema-versioned and migrate in place. "Clear Browsing Data" removes history, cached files, cookies and site storage, all or for a time range, in every open window.
 
 **Video and sound** (`oxide-media`)
 - MP4 (H.264, AAC) and WebM (VP8, VP9, AV1; Vorbis, Opus) files and Media Source Extensions, decoded by Windows in hardware where it can. VP9 and AV1 need Windows' decoder for them.
@@ -63,8 +63,12 @@ The details, part by part. The short version is in the [README](../README.md), a
 - Collapsible, resizable sidebar with navigation controls, omnibox and workspaces.
 - Tabs you can arrange: pin them, put them in groups with a name and a colour that fold, and in as many as 50 workspaces, which can be added, renamed, moved and removed (you are asked what happens to the tabs). By dragging, in the sidebar and along the top, or from the menu of a tab, a group or a workspace (right button, or the keyboard's menu key).
 - Floating command palette (`Ctrl+K` / `Ctrl+L`) with fuzzy search over open tabs, commands, workspaces, bookmarks and history; text that isn't a URL is searched with the engine you choose (DuckDuckGo by default), and an engine's keyword picks another for one search.
+- The address bar finishes addresses you know while you type, those you visit often first. What you typed, visited and bookmarked stays on your computer.
+- Find in page (`Ctrl+F`): counts and marks every hit, also inside frames, and goes from one to the next. The page can't tell that you search.
+- History (`Ctrl+H`): every visit by day, with a search; delete one, several or a whole day.
+- Bookmarks (`Ctrl+Shift+O`) in folders, which you can put in order by dragging, rename and search; a bookmarks bar (`Ctrl+Shift+B`); import from another browser's bookmarks file, and export.
 - Split view, zen (fullscreen) mode, dark and light themes, background-tab hibernation after 10 minutes.
-- Downloads (`Ctrl+J`): progress, cancel, open and show in folder. One that broke off goes on where it stopped, also after a restart, if the server can tell that it still has the same file; otherwise it starts over. Links, images and pages can be saved under a name you choose. No existing file is overwritten unless you say so, and a page that saves several files at once has to ask.
+- Downloads (`Ctrl+J`), one list for all windows: progress, cancel, open and show in folder. One that broke off goes on where it stopped, also after a restart, if the server can tell that it still has the same file; otherwise it starts over. Links, images and pages can be saved under a name you choose. No existing file is overwritten unless you say so, and a page that saves several files at once has to ask.
 - Several windows (`Ctrl+N`), each with its own tabs. All that were open come back on the next start, also after a crash. "Close All Windows" closes them together.
 - **Settings** (`oxide://settings`, the gear next to the star, or `Ctrl+,`), with a search. They apply at once, in every window, and one file takes them all to another profile:
   - Look: themes, every colour, fonts, sizes, corners and motion; save, export and import a theme.
@@ -76,7 +80,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 - Tabs that a page opens by itself are blocked and announced; you can let them through.
 - A context menu for links, images and the page itself.
 - Can be the default browser (Windows): the installer puts Oxide on the system's list, and *Settings → General* leads to the system's page where you choose it. Links from other programs open in the window you used last.
-- Internal pages: `oxide://newtab`, `oxide://about`, and `oxide://tokens`, a live specimen of the design system.
+- Internal pages: `oxide://newtab`, `oxide://about`, `oxide://history`, `oxide://bookmarks` and `oxide://tokens`, a live specimen of the design system.
 - Docked DevTools (`F12`): an Elements panel with the DOM tree, computed styles and an element picker; a Console that shows the page's output and runs JavaScript in it; and a Network panel with a waterfall. `oxide --devtools` opens it at startup.
 
 ## Keyboard shortcuts
@@ -96,6 +100,11 @@ These are the defaults; each can be changed under *Settings → Shortcuts*.
 | `Ctrl+J` | Downloads |
 | `Ctrl+,` | Settings |
 | `Ctrl+D` | Bookmark the page |
+| `Ctrl+F` | Find in the page |
+| `F3` / `Shift+F3`, `Ctrl+G` / `Ctrl+Shift+G` | Next / previous hit |
+| `Ctrl+H` | History |
+| `Ctrl+Shift+O` | Bookmarks |
+| `Ctrl+Shift+B` | Show or hide the bookmarks bar |
 | `Alt+Home` | Home page |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Page zoom |
 | `Ctrl+B` | Collapse or expand the sidebar |
@@ -111,6 +120,7 @@ These are the defaults; each can be changed under *Settings → Shortcuts*.
 | `Ctrl+Shift+Del` | Clear browsing data |
 | `Esc` | Leave zen mode, clear focus |
 | `Ctrl+click` on a link | Open in a new tab |
+| Double-click, triple-click in a page | Select a word, a paragraph |
 
 Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` opens it and `Esc` closes the palette. Keys not claimed by a browser shortcut go to the page that was clicked last (or the active tab): `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy, cut and paste, arrows, `Page Up`/`Page Down`, `Space` and `Home`/`End` scroll, and an open `<select>` popup takes `↑`/`↓`, `Enter` and `Esc`.
 
@@ -119,11 +129,10 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 Not everything, but what is most often noticed.
 
 - **CSS:** no rotated or skewed transforms; Grid has no `dense` packing or subgrid; no conic gradients, `image-set()` or `background-clip: text`; colours outside sRGB are brought into it; `@supports` and `@container` rules always apply.
-- **Layout:** scroll containers scroll vertically only.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements or WebGL; a tab opened by `window.open` can be spoken to, but its document can't be reached; canvas has no text shaping, no conic gradients and no `OffscreenCanvas`.
 - **Pictures:** HDR is shown like any other picture; an AVIF never moves; no `loading=lazy`, everything is fetched at once.
 - **Forms:** a form that isn't filled in as it asks is sent all the same.
-- **Browser:** tabs can't be dragged to another window; no finding of text in a page, printing, private windows, extensions, password manager or sync.
-- **Input:** no double-click word selection in pages.
+- **Browser:** tabs can't be dragged to another window; no printing, private windows, extensions, password manager or sync.
+- **Finding text:** not in what is typed into fields; editors that rely on `document.execCommand` don't work.
 - **Network:** no HTTP/3; a saved page is its HTML alone, without its images and styles; the HTTP cache keeps one `Vary` variant per URL.
 - **Platforms:** only Windows 11 is tested; see [development.md](development.md#prerequisites).

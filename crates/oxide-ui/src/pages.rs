@@ -639,6 +639,7 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: (f32, f32
             // Everything the page emits from here on is withdrawn while the picker is on.
             let first_action = actions.len();
             shell.scrolling.limit(tab.id, tab.nav, list.revision, &list.geometry);
+            ui.wants_redraw |= shell.scrolling.gliding();
             let at = shell.scrolling.positions(tab.id, tab.nav);
             let of = |n| at.get(&n).copied().unwrap_or_default();
             let scrolled = oxide_layout::Scrolled { page: scroll, viewport: (frame.w, frame.h), of: &of };
@@ -727,6 +728,7 @@ fn frames(
                         actions.push(Action::PageGeometry { tab: id, nav, list: crate::shell::LayoutRef(list.clone()) });
                         actions.push(Action::PageScroll { tab: id, nav, x: scroll.0, y: scroll.1 });
                         shell.scrolling.limit(id, nav, list.revision, &list.geometry);
+                        ui.wants_redraw |= shell.scrolling.gliding();
                         let at = shell.scrolling.positions(id, nav);
                         let of = |n| at.get(&n).copied().unwrap_or_default();
                         let scrolled = oxide_layout::Scrolled { page: scroll, viewport: (e.rect.w, e.rect.h), of: &of };

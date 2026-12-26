@@ -228,6 +228,12 @@ impl HttpCache {
         }
     }
 
+    /// Forgets what there is in memory.
+    pub fn forget(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
     /// Drops entries stored (or revalidated) at or after `since`, in memory and on disk.
     pub fn clear_since(&mut self, since: SystemTime) {
         let age = SystemTime::now().duration_since(since).unwrap_or_default();

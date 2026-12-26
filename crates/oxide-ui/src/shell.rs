@@ -862,9 +862,9 @@ impl Shell {
     /// Opens the bar that looks for text, with what is selected.
     fn find_in_page(&mut self) {
         let Some(id) = self.browser.workspace().active else { return };
-        // The window's own pages have a field for it.
-        if self.browser.tab(id).is_some_and(|t| t.is_internal()) {
-            self.focus_search = true;
+        // Those of the window's own pages that have much in them have a field for it.
+        if let Some(url) = self.browser.tab(id).filter(|t| t.is_internal()).map(|t| t.url()) {
+            self.focus_search = ["oxide://history", "oxide://bookmarks", "oxide://settings"].iter().any(|p| url.starts_with(p));
             return;
         }
         // (In one of its frames or the page itself.)

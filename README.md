@@ -33,7 +33,8 @@ Oxide looks for new versions itself (you can turn that off in the settings) and 
 ## What you get
 
 - **Tabs where you want them.** In a sidebar, or along the top. Pin the ones you always need, group others by name and colour, and drag them where they belong. Workspaces keep things apart, and split view shows two pages side by side.
-- **One box for everything.** `Ctrl+K` finds open tabs, history, bookmarks and commands, opens addresses and searches the web.
+- **One box for everything.** `Ctrl+K` finds open tabs, history, bookmarks and commands, opens addresses and searches the web. It finishes the addresses you know.
+- **Finding things again.** Find in page, a history you can search and clean up, and bookmarks in folders or on a bar. Bring them along from another browser.
 - **An ad and tracker blocker, built in.** It's on from the start. The shield shows what was blocked, and turns it off for a site.
 - **Your look.** Themes, colours, fonts, sizes, corners and a shortcut for every command, all in the settings and without a restart.
 - **Private by default.** HTTPS only, cookies kept apart for each site, and pop-ups blocked.
@@ -67,13 +68,13 @@ Oxide looks for new versions itself (you can turn that off in the settings) and 
 
 ## What works, and what doesn't
 
-Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 36,080 single checks pass there today, and none of them may stop passing. It is far from all of the web.
+Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): @W@ single checks pass there today, and none of them may stop passing. It is far from all of the web.
 
 Good to know before you try it:
 
 - **YouTube** plays, but its server may stop a video after about a minute.
 - **Google and other sites** may ask you to prove that you aren't a robot.
-- **Not there yet:** finding text in a page, extensions, a password manager, sync, private windows, printing, WebGL, HTTP/3.
+- **Not there yet:** extensions, a password manager, sync, private windows, printing, WebGL, HTTP/3.
 - **Only Windows.** On macOS and Linux it has never been tried, and pages wouldn't be locked in there.
 
 The full list is in [docs/features.md](docs/features.md). Something broken? [Open an issue](https://github.com/itsSerotini/oxide/issues) with the page's address and what you expected.

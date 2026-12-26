@@ -766,7 +766,7 @@ pub fn paint(
                         x
                     };
                     let mut last = (usize::MAX, 0.0);
-                    for (n, chars) in h.found.within(item) {
+                    for (n, chars) in h.found.within(item).filter(|(_, c)| !c.is_empty()) {
                         // (It can start where the last one ended.)
                         let x0 = if chars.start == last.0 { last.1 } else { to(ui, chars.start) };
                         if sx + x0 > clip.right() {

@@ -16,7 +16,7 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | `cargo test --workspace` | **889 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
 | Tests per crate (after Phase 14; 889 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 36,080 of the 50,578 subtests in the pages it compares pass (§6k, §6n, §6s); CI fails when one that passed stops passing |
+| `cargo run --release -p oxide-wpt` | web platform tests: @W@ of the @A@ subtests in the pages it compares pass (§6k, §6n, §6s, §6t); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -713,7 +713,7 @@ The runtime never blocks. The host fulfils requests on the loader's Tokio runtim
 
 - **`oxide-core/src/profile.rs`:** `Profile::default_dir()` (`OXIDE_PROFILE`, else `%LOCALAPPDATA%\Oxide\Profile` or the XDG data dir) and `Profile::open(dir)`, which opens `browser.db`. Tables:
   - `history(url PK, title, visits, last_visit)`
-  - `bookmarks(url PK, title, added)`
+  - *(since schema 9, §6t)* `visits` (each visit with its time) and `marks` (bookmarks and folders, in order) in place of `bookmarks`
   - *(since schema 7, §6p: all by window)* `windows`, `session_workspaces`, `session_groups`, `session_tabs(ws = -1 for essentials, history = back/forward list, newline-joined)`
 
   Methods:
@@ -1751,6 +1751,67 @@ One JSON file for all settings, another kind for a theme. A file is read like an
 
 ---
 
+## 6t. Phase 23: find in page, history and bookmarks
+
+### Text knows where it comes from (`oxide-layout/src/texts.rs`)
+
+Every run of text in a display list carries its text node and the characters it shows (`Source`), through collapsed blanks, `text-transform`, soft hyphens and hyphenation. Finding, selecting and `getSelection()` all speak in *node and character*, so a hit or a selection stays where it is when the page is laid out again.
+
+### Find in page (`oxide-ui/src/find.rs`)
+
+- It works on the display lists in the browser, for the tab and every frame in it, whichever process those run in. **The page isn't told:** no change of the DOM, no event, nothing in `getSelection()`. It hears only that it scrolled, as with the wheel. For the same reason nothing is scrolled that the user couldn't scroll: the page would learn what is looked for.
+- The search has a thread (`Searcher`), so a huge page doesn't hold the window up; a newer search ends the one before. A page that keeps changing is searched again every 250 ms at most.
+- **Where keys go** is decided in one place, `Shell::key_target`, `Find::takes_keys` and `focus_search`: between asking for a field and drawing it, typed keys already belong to the field. A page gets a `keyup` only for a key whose `keydown` it got.
+
+### Selection and ranges (`oxide-js/src/ranges.rs`, `Selection` in `prelude.js`)
+
+- The ends of live ranges are kept beside the document, in Rust, and every change of the tree moves them. The selection is one of them. Ranges in other windows' documents and in attributes stay in JavaScript.
+- The browser tells the page what the user selected (`HostMsg`), and the page tells the browser what a script selected (`PointerAsk::Select`). The browser checks that for the nodes and characters that are really there.
+
+### History (`oxide-core/src/past.rs`, `profile.rs`, `oxide-ui/src/library/history.rs`)
+
+- **Schema 9:** `visits` has every visit; `history` stays what the address bar uses (5,000 in memory). The page asks the database, on a thread, and shows the first 200.
+- **Deleted is deleted:** the databases have `secure_delete` on, and `schema::settle` empties the journal afterwards; a test looks for the address in the files. The title goes with the visit it was from. Suggestions and visited links follow at once.
+
+### Bookmarks (`oxide-core/src/bookmarks.rs`, `bookmark_file.rs`, `oxide-ui/src/library/{bookmarks,bar}.rs`)
+
+- `Bookmarks` is a flat list with parents; `Edit` is all that can be done to it, and what is saved is the edit, not the list: windows would overwrite each other's. At most 50,000, 16 folders deep.
+- **A file from another browser is hostile input:** at most 32 MiB and 20,000 entries, with no recursion, and only `http` and `https` come in. The note says how many didn't.
+
+### The window's own pages
+
+`oxide://history` and `oxide://bookmarks` are drawn by the window, like the settings: there is no document, no renderer and no message that could reach them, and pages can't open or frame `oxide:` addresses. Titles and addresses are drawn as text, on one line.
+
+### The address bar (`palette.rs`, `complete`)
+
+An address counts by its visits and by how long ago they were (`weight`). What is completed is always what opens: with a scheme or `www.` typed, only addresses that have it. A page visited once is completed only up to its site.
+
+### Steps of frames (`frames.rs`, `Browser::frame_changed`)
+
+- A step in a frame is an entry of the tab (`Place::step`). **It counts only for a click in that frame, once per click**; otherwise it takes the place of the one before, or a frame could fill the list and keep the user from leaving. `history.go()` from a frame leaves its own steps only if it has the tab's origin and its sandbox allows that.
+- `history.state` is kept by the browser (at most 8 MiB per tab, and as much for its frames), only for the same origin.
+
+### Scrolling
+
+Pages have an `x` now, like elements. A smooth scroll is a `Glide` in the window; the page hears positions as they come. The wheel stops it. `scrollIntoView` counts in how far the inner boxes have yet to go.
+
+### Between windows (`windows.rs`)
+
+Every window is a process. `stamps` says what changed (bookmarks, history, downloads), and the others read it again. New words in the `inbox`: `Download` (cancel, retry or forget one of yours) and `Cleared` (cookies or cache were deleted: forget what you have in memory; the disk is done).
+
+### Checked
+
+- @T@ tests, clippy, Rust 1.91, the benches once, and the web platform tests: @W@ of @A@ pass, and no page that was there before passes fewer. Two pages (`all-prop-initial-xml`, `all-prop-revert-layer`) have other numbers for the same failures, as there are more properties now.
+- In the release app, off-screen: find in light, in a page of 4,000 lines with a frame of its own origin and one of another, with a script that watches for selections, keys, focus and changes and noticed nothing; history, bookmarks, search and the import in dark; words and paragraphs; an address finished while typing; a file saved in a second window, in the list of the first; an entry deleted from the history and gone from the database.
+- Reviews of all of it, and of what was then changed. What they found is fixed or in `NEXT_STEPS.md`.
+
+### Lessons
+
+- **Everything that waits has to be told apart by navigation,** not by tab alone: selections, hits and glides of one page showed up in the next.
+- **`&s[..n]` on what a user types** is a crash waiting for an accent. Use `split_once`, `strip_prefix` or `get`.
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -1881,7 +1942,7 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 **Profile and persistence**
 - **Profile location.** It defaults to `%LOCALAPPDATA%\Oxide\Profile`. When launched from the Claude desktop app, `%LOCALAPPDATA%` may be virtualised to the app's private copy. Set `OXIDE_PROFILE` to a fixed folder when the session must be shared between launches.
-- **Schema versioning.** `browser.db`, `cookies.db` (v2), `Cache/http.db` (v2) and `Local Storage.db` (v1) keep their version in `PRAGMA user_version`, applied by `oxide_net::schema::migrate` from each store's `MIGRATIONS` list (`profile.rs`, `cookies.rs`, `cache.rs`, `storage.rs`). A step is SQL or Rust (`Migration::Code`).
+- **Schema versioning.** `browser.db`, `cookies.db`, `Cache/http.db` and `Local Storage.db` keep their version in `PRAGMA user_version`, applied by `oxide_net::schema::migrate` from each store's `MIGRATIONS` list (`profile.rs`, `cookies.rs`, `cache.rs`, `storage.rs`). A step is SQL or Rust (`Migration::Code`).
   - To change a table, **append** a migration. Never edit one that has shipped.
   - Migration 1 is the pre-versioning schema (`IF NOT EXISTS`), so profiles from before versioning (version 0) upgrade in place.
   - A database newer than the build is refused untouched: the profile and cookie jar fall back to memory and the disk cache is disabled for that run.

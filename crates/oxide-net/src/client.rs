@@ -488,6 +488,17 @@ impl NetClient {
         self.inner.cache.lock().clear_since(since);
     }
 
+    /// Another window has cleared the HTTP cache: this one forgets what it has of it in memory.
+    pub fn cache_was_cleared(&self) {
+        self.inner.cache.lock().forget();
+    }
+
+    /// Another window has deleted the cookies, or those set at or after `since`: this one
+    /// forgets them, too.
+    pub fn cookies_were_cleared(&self, since: Option<std::time::SystemTime>) {
+        self.inner.cookies.lock().forget(since);
+    }
+
     /// Removes every cookie (memory and disk).
     pub fn clear_cookies(&self) {
         self.inner.cookies.lock().clear();

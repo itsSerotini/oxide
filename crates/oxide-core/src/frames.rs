@@ -327,21 +327,39 @@ impl FrameTree {
         let Some(root) = self.frames.get(&id).map(|f| f.root) else { return };
         // What the frames of a tab keep of it together: their oldest go first, and what is too
         // much then is only in the page itself.
-        let more = match &change {
-            C::Push { state, .. } | C::Replace { state, .. } => state.as_ref().map_or(0, String::len),
-            _ => 0,
+        let (more, instead) = match &change {
+            C::Push { state, .. } => (state.as_ref().map_or(0, String::len), None),
+            C::Replace { state, entry, .. } => (state.as_ref().map_or(0, String::len), Some(*entry)),
+            _ => (0, None),
         };
-        let held = |f: &Frame| f.own.iter().map(FramePlace::held).sum::<usize>();
-        let mut all = more + self.frames.values().filter(|f| more > 0 && f.root == root).map(held).sum::<usize>();
-        let Some(f) = self.frames.get_mut(&id) else { return };
-        for p in f.own.iter_mut() {
-            if all <= crate::MAX_STATES {
-                break;
+        let mut all = more;
+        if more > 0 {
+            if let Some(f) = self.frames.get_mut(&id) {
+                f.own.iter_mut().filter(|p| Some(p.entry) == instead).for_each(FramePlace::forget_state);
             }
-            all -= p.held();
-            p.forget_state();
+            let held = |f: &Frame| f.own.iter().map(FramePlace::held).sum::<usize>();
+            all += self.frames.values().filter(|f| f.root == root).map(held).sum::<usize>();
+        }
+        // Its own go before those of others.
+        let mut theirs: Vec<&mut Frame> = Vec::new();
+        if all > crate::MAX_STATES {
+            theirs = self.frames.values_mut().filter(|f| f.root == root).collect();
+            theirs.sort_by_key(|f| f.id != id);
+        }
+        for f in theirs {
+            for p in f.own.iter_mut() {
+                if all <= crate::MAX_STATES {
+                    break;
+                }
+                all -= p.held();
+                p.forget_state();
+                if f.at.is(p) {
+                    f.at.forget_state();
+                }
+            }
         }
         let keep = all <= crate::MAX_STATES;
+        let Some(f) = self.frames.get_mut(&id) else { return };
         let (nav, asked_by) = (f.nav, f.asked_by.clone());
         let place = |f: &Frame, url: String, entry, state: Option<String>| {
             let state = state.filter(|_| keep);

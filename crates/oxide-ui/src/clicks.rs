@@ -48,7 +48,7 @@ pub struct Clicks {
     never: HashSet<TabId>,
     used: Option<Instant>,
     /// The click that a frame's newest step in a tab's history was for.
-    stepped: Option<Instant>,
+    stepped: HashMap<TabId, Instant>,
 }
 
 impl Clicks {
@@ -394,8 +394,13 @@ impl Clicks {
                 // One step for each thing they did, or it could fill the list.
                 F::Step(FrameStep { frame, .. }) => {
                     let click = led.map_or_else(|| self.for_file(shell, *frame), |l| l.0);
-                    let ok = click.is_some() && click > self.stepped;
-                    self.stepped = self.stepped.max(click);
+                    let ok = click.is_some() && click.as_ref() > self.stepped.get(frame);
+                    if let Some(at) = click.filter(|_| ok) {
+                        if self.stepped.len() >= Self::MANY {
+                            self.stepped.retain(|_, t| t.elapsed() < Self::FRESH * 12);
+                        }
+                        self.stepped.insert(*frame, at);
+                    }
                     ok
                 }
                 F::Go { frame, .. } => match (shell.page_of(root), shell.page_of(*frame)) {

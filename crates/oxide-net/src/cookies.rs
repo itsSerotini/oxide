@@ -408,6 +408,12 @@ impl CookieJar {
         }
     }
 
+    /// Forgets all, or those that were set at or after `since`, in memory alone.
+    pub fn forget(&mut self, since: Option<std::time::SystemTime>) {
+        let since = since.map_or(i64::MIN, crate::cache::unix_ms);
+        self.cookies.retain(|c| c.set_at < since);
+    }
+
     /// Removes those that were set at or after `since` (memory and disk).
     pub fn clear_since(&mut self, since: std::time::SystemTime) {
         let since = crate::cache::unix_ms(since);

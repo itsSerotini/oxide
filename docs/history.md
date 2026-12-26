@@ -706,6 +706,23 @@ How it is built and what was checked: HANDOFF §6s.
 | 22-f ✅ | Canvas: pictures, videos, patterns, shadows, `createImageBitmap` | Shut by what another origin's picture touches |
 | 22-g ✅ (19-H) | Lone table cells and rows | |
 
+### Phase 23 as it was done (2026-12-26) — find in page, history and bookmarks
+
+How it is built and what was checked: HANDOFF §6t. What is left: `NEXT_STEPS.md`, 23-A to 23-I.
+
+| # | Part | Result |
+|---|---|---|
+| 23-1 ✅ | `Ctrl+F` | Counts, marks and steps, in frames of other sites too, on a thread of its own. Pages aren't told |
+| 23-2 ✅ | `oxide://history` | Every visit with its time, by day; search; delete one, those chosen, or a day |
+| 23-3 ✅ | Bookmarks | Folders, `oxide://bookmarks`, a bar with menus, drag to put in order, files of other browsers in and out |
+| 23-a ✅ | Words and paragraphs by clicks | |
+| 23-b ✅ (14-D) | `getSelection()` is what the user sees; live ranges | Kept by the document, in Rust |
+| 23-c ✅ | The address bar finishes addresses | Often and lately visited first; can be turned off |
+| 23-d ✅ (14-E) | Steps of frames; `history.state` over a reload | A step needs a click, so that a frame can't trap the user |
+| 23-e ✅ (14-F) | Sideways scrolling, `scroll-behavior: smooth` | |
+| 23-f ✅ (19-B) | One list of downloads | Each window still runs its own |
+| 23-g ✅ | Cookies and site storage by time | In all windows |
+
 ## Milestone 4 — Performance (interleave with 2–3)
 
 Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low memory per tab.

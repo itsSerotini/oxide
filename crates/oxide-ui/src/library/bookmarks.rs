@@ -271,6 +271,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: TabId, frame: Rect, scroll: f32
 
     col.y += tk.space.s4;
     ui.hairline_h(col.x, col.y, col.w, p.border);
+    col.y += tk.space.s1;
     let (rows, more) = st.rows(&marks);
     if rows.is_empty() {
         col.y += tk.space.s6;

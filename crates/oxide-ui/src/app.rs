@@ -133,7 +133,7 @@ struct WindowState {
     /// write is only honoured right after one.
     copy_request: Option<(TabId, Instant)>,
     /// Keys that a page heard being pressed.
-    page_keys: std::collections::HashSet<PhysicalKey>,
+    page_keys: std::collections::HashMap<PhysicalKey, TabId>,
     /// Files dropped on the window just now.
     dropped: Vec<std::path::PathBuf>,
     /// When and where the user last pressed the secondary button in a page: it may have a
@@ -624,6 +624,7 @@ impl ApplicationHandler<Wake> for App {
                     // What the pointer does in another program isn't heard here.
                     w.shell.arrange.drag = None;
                     w.shell.bookmarks_page.let_go();
+                    w.page_keys.clear();
                 }
                 if event == WindowEvent::Focused(true) {
                     // They may come from Windows' settings.
@@ -970,8 +971,7 @@ impl WindowState {
                     use oxide_core::windows::What;
                     match (what, since) {
                         (What::SiteData, t) => self.loader.site_data_was_cleared(*t),
-                        (What::Cache, Some(t)) => self.loader.net().clear_cache_since(*t),
-                        (What::Cache, None) => self.loader.net().clear_cache(),
+                        (What::Cache, _) => self.loader.net().cache_was_cleared(),
                     }
                 }
                 Word::Download(order) => {
@@ -1214,8 +1214,10 @@ impl WindowState {
         let changes = if retry.is_some() { Vec::new() } else { self.shell.browser.take_profile_changes() };
         match profile.apply(&changes) {
             Ok(now) => {
-                if !changes.is_empty() {
+                if retry.is_none() {
                     self.save_again = None;
+                }
+                if !changes.is_empty() {
                     // (It reads what is stored, which only now has these.)
                     self.shell.history_page.changed();
                 }
@@ -1243,6 +1245,7 @@ impl WindowState {
         {
             tracing::warn!(error = %e, "couldn't save the list of downloads");
             self.downloads_saved = saved;
+            self.save_again = self.save_again.or(Some(Instant::now() + Duration::from_secs(5)));
         }
         let due = self.last_save + Duration::from_secs(2);
         let now = Instant::now();
@@ -1343,16 +1346,14 @@ impl WindowState {
     }
 
     fn page_key(&mut self, event: &KeyEvent, down: bool) -> bool {
-        // A page hears that a key was let go only if it heard that it was pressed.
-        if !down && !self.page_keys.remove(&event.physical_key) {
-            return false;
-        }
+        let heard = if down { None } else { self.page_keys.remove(&event.physical_key) };
         let Some(tab) = self.key_target() else { return false };
-        if self.shell.palette.open || self.ui_state.focus.is_some() || self.shell.arrange.is_open() || self.shell.bar_menu.is_some() {
+        // A page hears that a key was let go only if it heard that it was pressed.
+        if !down && heard != Some(tab) || self.page_covered() || self.ui_state.focus.is_some() {
             return false;
         }
         if down {
-            self.page_keys.insert(event.physical_key);
+            self.page_keys.insert(event.physical_key, tab);
         }
         // A key that is held doesn't say it again and again.
         if down && !event.repeat && acts(event) {
@@ -1596,11 +1597,14 @@ impl WindowState {
         self.ime = target;
     }
 
+    /// Something of the window is over the page that has the keyboard.
+    fn page_covered(&self) -> bool {
+        self.shell.palette.open || self.shell.arrange.is_open() || self.shell.bar_menu.is_some() || self.shell.clear_data.open
+    }
+
     /// The page whose text field has the keyboard, and where its caret is.
     fn page_ime(&self) -> Option<(TabId, oxide_gfx::Rect)> {
-        let covered =
-            self.shell.palette.open || self.shell.arrange.is_open() || self.shell.bar_menu.is_some() || self.shell.clear_data.open;
-        self.key_target().filter(|_| !covered && self.ui_state.focus.is_none()).and_then(|tab| {
+        self.key_target().filter(|_| !self.page_covered() && self.ui_state.focus.is_none()).and_then(|tab| {
             let (_, page) = self.shell.page_of(tab)?;
             let f = page
                 .form

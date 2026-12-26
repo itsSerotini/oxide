@@ -204,9 +204,13 @@ impl Browser {
     pub fn keep_profile_changes(&mut self, mut changes: Vec<ProfileChange>) {
         const MOST: usize = 10_000;
         changes.append(&mut self.changes);
-        if changes.len() > MOST {
-            changes.retain(|c| !matches!(c, ProfileChange::Visit(_)));
-        }
+        // (Of too many, the oldest visits go.)
+        let mut over = changes.len().saturating_sub(MOST);
+        changes.retain(|c| {
+            let goes = over > 0 && matches!(c, ProfileChange::Visit(_));
+            over -= usize::from(goes);
+            !goes
+        });
         self.changes = changes;
     }
 

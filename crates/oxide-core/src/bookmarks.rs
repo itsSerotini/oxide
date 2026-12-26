@@ -263,13 +263,13 @@ impl Bookmarks {
                 let parents: HashMap<i64, i64> = self.marks.iter().map(|m| (m.id, m.parent)).collect();
                 let heights = self.heights(&parents);
                 let folders: HashSet<i64> = self.marks.iter().filter(|m| m.url.is_none()).map(|m| m.id).collect();
-                let asked: HashSet<i64> = ids.iter().copied().collect();
-                // What is in a folder that moves goes with it, and stays in it.
-                let goes_along = |id: i64| std::iter::successors(parents.get(&id), |p| parents.get(p)).any(|p| asked.contains(p));
                 let fits = |id: i64| !folders.contains(&id) || depth + heights.get(&id).copied().unwrap_or(0) <= MAX_DEPTH;
+                let moves: HashSet<i64> = ids.iter().copied().filter(|&id| parents.contains_key(&id) && fits(id)).collect();
+                // What is in a folder that moves goes with it, and stays in it.
+                let goes_along = |id: i64| std::iter::successors(parents.get(&id), |p| parents.get(p)).any(|p| moves.contains(p));
                 // Which one of those that move each is.
                 let mut nth: HashMap<i64, usize> = HashMap::new();
-                for &id in ids.iter().filter(|id| parents.contains_key(id) && fits(**id) && !goes_along(**id)) {
+                for &id in ids.iter().filter(|id| moves.contains(id) && !goes_along(**id)) {
                     let n = nth.len();
                     nth.entry(id).or_insert(n);
                 }

@@ -1201,13 +1201,19 @@
     // Geometry comes from the browser's last layout, or one forced to answer (`geometry.rs`).
     scrollIntoView(arg) {
       const o = arg === false ? { block: 'end' } : arg && typeof arg === 'object' ? arg : {};
+      // How far those inside have yet to go, which move smoothly.
+      let left = 0, top = 0;
       for (const id of O.scrollers(this.__oxideId)) {
         const view = id < 0 ? mkRect(0, 0, innerWidth, innerHeight) : paddingBox(wrap(id));
-        const r = this.getBoundingClientRect();
-        const dx = alignBy(o.inline || 'nearest', r.left, r.right, view.left, view.right);
-        const dy = alignBy(o.block || 'start', r.top, r.bottom, view.top, view.bottom);
-        const [x, y] = scrollPosition(id < 0 ? document.documentElement : wrap(id));
-        if (dx || dy || id < 0) scrollElement(id < 0 ? document.documentElement : wrap(id), x + dx, y + dy, scrollBehavior(o));
+        const r = this.getBoundingClientRect(), el = id < 0 ? document.documentElement : wrap(id);
+        const dx = alignBy(o.inline || 'nearest', r.left - left, r.right - left, view.left, view.right);
+        const dy = alignBy(o.block || 'start', r.top - top, r.bottom - top, view.top, view.bottom);
+        const [x, y] = scrollPosition(el);
+        if (!dx && !dy && id >= 0) continue;
+        scrollElement(el, x + dx, y + dy, scrollBehavior(o));
+        const now = scrollPosition(el);
+        const goes = (to, i) => Math.max(0, Math.min(to, scrollSize(el, i) - clientSize(el, i))) - now[i];
+        left += goes(x + dx, 0); top += goes(y + dy, 1);
       }
     }
     scrollTo(x, y) { const at = scrollPosition(this); scrollElement(this, ...scrollArguments(x, y, at), scrollBehavior(x)); }
@@ -2736,7 +2742,9 @@
   // DOM Ranges: boundary points are (node, offset); offsets count UTF-16 units in
   // character data and children elsewhere. The document keeps those of live ranges (see
   // ranges.rs), as every change of it can move them; but not in other windows' documents.
-  const nodeLength = (n) => (foreign(n) ? (n.data === undefined ? n.childNodes : n.data).length : O.nodeLength(n.__oxideId));
+  // (And an attribute is in no tree at all.)
+  const apart = (n) => foreign(n) || n.nodeType === 2;
+  const nodeLength = (n) => (n.nodeType === 2 ? 0 : foreign(n) ? (n.data === undefined ? n.childNodes : n.data).length : O.nodeLength(n.__oxideId));
   const indexOf = (n) => {
     if (!foreign(n)) return O.indexOf(n.__oxideId);
     let i = 0;
@@ -2784,7 +2792,7 @@
     }
     _put(a, ao, b, bo) {
       this._nodes = [a, b];
-      this._x = foreign(a) || foreign(b) ? [a, ao, b, bo] : null;
+      this._x = apart(a) || apart(b) ? [a, ao, b, bo] : null;
       if (!this._x) O.rangePut(this._id, a.__oxideId, ao, b.__oxideId, bo);
       if (selection._range === this) selection._changed();
     }
@@ -2799,7 +2807,8 @@
     get endOffset() { return this._x ? this._x[3] : O.rangeAt(this._id, 1); }
     get commonAncestorContainer() {
       let a = this.startContainer;
-      while (!a.contains(this.endContainer)) a = a.parentNode;
+      const b = this.endContainer;
+      while (a !== b && !a.contains(b)) a = a.parentNode;
       return a;
     }
     _check(node, offset) {
@@ -2866,7 +2875,8 @@
     }
     intersectsNode(node) {
       const p = node.parentNode;
-      if (!p) return treeRoot(node) === treeRoot(this.startContainer);
+      if (treeRoot(node) !== treeRoot(this.startContainer)) return false;
+      if (!p) return true;
       const i = indexOf(node);
       return comparePoints(p, i, this.endContainer, this.endOffset) < 0 && comparePoints(p, i + 1, this.startContainer, this.startOffset) > 0;
     }
@@ -2920,7 +2930,7 @@
     deleteContents() { this._contents(true); }
     insertNode(node) {
       const s = this.startContainer, so = this.startOffset, text = s.nodeType === 3;
-      if (s.nodeType === 8 || s === node || (text && !s.parentNode)) throw new DOMException('A node can\'t be put there.', 'HierarchyRequestError');
+      if (s.nodeType === 8 || s.nodeType === 2 || s === node || (text && !s.parentNode)) throw new DOMException('A node can\'t be put there.', 'HierarchyRequestError');
       const p = text ? s.parentNode : s;
       let next = text ? s.splitText(so) : s.childNodes[so] || null;
       if (next === node) next = node.nextSibling;
@@ -2931,7 +2941,7 @@
     }
     surroundContents(parent) {
       const { startContainer: s, endContainer: e } = this;
-      const cut = (n, other) => { for (; n && !n.contains(other); n = n.parentNode) if (n.nodeType !== 3) return true; return false; };
+      const cut = (n, other) => { for (; n && n !== other && !n.contains(other); n = n.parentNode) if (n.nodeType !== 3) return true; return false; };
       if (cut(s, e) || cut(e, s)) throw new DOMException('The Range has partially selected a non-Text node.', 'InvalidStateError');
       if ([9, 10, 11].includes(parent.nodeType)) throw new DOMException('The node provided can\'t be around anything.', 'InvalidNodeTypeError');
       const f = this.extractContents();
@@ -2951,7 +2961,7 @@
   Object.assign(Range.prototype, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
   // The page's selection: what the user selects in the browser (`__oxide_select`), or a
   // script here, which the browser then shows.
-  const inPage = (node) => !foreign(node) && node.isConnected;
+  const inPage = (node) => !apart(node) && node.isConnected;
   class Selection {
     constructor() {
       Object.defineProperties(this, {
@@ -2967,7 +2977,8 @@
       this._changed();
     }
     _changed() {
-      const r = this._r;
+      // (One that has left the page doesn't come back with its node.)
+      const r = this._range = this._r;
       O.selection(r && !r._x ? r._id : -1, this._back);
       if (this._soon) return;
       this._soon = true;
@@ -3020,10 +3031,9 @@
     setBaseAndExtent(a, ao, f, fo) {
       const r = new Range();
       ao = Number(ao) >>> 0; fo = Number(fo) >>> 0;
-      if (a && a.nodeType === 10) r._check(a, ao);
-      if (f && f.nodeType === 10) r._check(f, fo);
       if (ao > nodeLength(a) || fo > nodeLength(f)) throw new DOMException('The offset is larger than the node\'s length.', 'IndexSizeError');
       if (!inPage(a) || !inPage(f)) return;
+      r._check(a, ao); r._check(f, fo);
       const back = treeRoot(a) === treeRoot(f) && comparePoints(a, ao, f, fo) > 0;
       if (back) r._put(f, fo, a, ao); else { r.setStart(a, ao); r.setEnd(f, fo); }
       this._use(r, back);

@@ -1773,9 +1773,15 @@ fn the_selection_is_what_the_user_sees() {
         "window.t = document.createTextNode('hello'); p.append(t);
          window.threw = (f) => { try { f(); return ''; } catch (e) { return e.name; } };",
     );
-    let odd = "[threw(() => t.splitText(-1)), t.data, t.nextSibling, threw(() => s.setBaseAndExtent(document.body, 0, document.doctype || document.implementation.createDocumentType('a', '', ''), 0)),
+    let odd = "[threw(() => t.splitText(-1)), t.data, t.nextSibling, threw(() => s.setBaseAndExtent(document.body, 0, document.implementation.createDocumentType('a', '', ''), 0)),
         threw(() => new Range().comparePoint(document, -1)), threw(() => new Range().isPointInRange(document, 99))].join()";
-    assert_eq!(r.eval(odd).unwrap(), "IndexSizeError,hello,,InvalidNodeTypeError,IndexSizeError,IndexSizeError");
+    assert_eq!(r.eval(odd).unwrap(), "IndexSizeError,hello,,,IndexSizeError,IndexSizeError");
+    // An attribute is in no tree, but a range can be in it.
+    let attr = "const e = document.createElement('i'); e.setAttribute('x', 'abc'); const at = e.getAttributeNode('x'), ra = new Range();
+        ra.setStart(at, 0); ra.deleteContents();
+        [ra.startContainer === at, ra.commonAncestorContainer === at, ra.endOffset, threw(() => ra.insertNode(e)), threw(() => ra.setEnd(at, 1)),
+         ra.intersectsNode(at), ra.intersectsNode(p)].join()";
+    assert_eq!(r.eval(attr).unwrap(), "true,true,0,HierarchyRequestError,IndexSizeError,true,false");
     // A page that takes the press keeps what is selected; one that refuses has nothing new.
     run(&mut r, "s.selectAllChildren(p); document.onselectstart = (e) => e.preventDefault(); s.collapse(p, 0);");
     r.text_selected(Some(((a, 0), (a, 1))));

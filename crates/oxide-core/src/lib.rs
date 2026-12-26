@@ -636,11 +636,11 @@ impl Browser {
                 let is = |i: usize| {
                     let before = steps.iter().rev().find(|&&s| s <= i).map(|&s| &t.places[s].step.as_ref().expect("a step").to);
                     let here = before.or_else(|| steps.iter().find(|&&s| s > i).map(|&s| &t.places[s].step.as_ref().expect("a step").from));
-                    t.places[i].nav == nav && here.is_some_and(|p| p.is(&at))
+                    // (Past what others did, only that frame went back: the tab stays where it is.)
+                    t.places[i].nav == nav && here.is_some_and(|p| p.is(&at)) && t.only_steps_of(frame, i)
                 };
                 let near = (0..t.places.len().min(t.history.len())).filter(|&i| is(i)).min_by_key(|i| i.abs_diff(cursor));
-                // (Past what others did, only that frame went back: the tab stays where it is.)
-                if let Some(to) = near.filter(|&to| t.only_steps_of(frame, to)) {
+                if let Some(to) = near {
                     self.step(id, to, false);
                 }
             }

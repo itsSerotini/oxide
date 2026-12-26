@@ -164,6 +164,17 @@ fn scroll_into_view_scrolls_every_container() {
     expect(&mut r, "$('x').scrollIntoView(); [$('s').scrollTop, scrollY, $('x').getBoundingClientRect().top].join()", "500,1000,0");
     expect(&mut r, "$('x').scrollIntoView({ block: 'nearest' }); [$('s').scrollTop, scrollY].join()", "500,1000");
     expect(&mut r, "$('x').scrollIntoView(false); [$('s').scrollTop, scrollY].join()", "420,800");
+    // Smoothly, the outer ones go where it will be once the inner ones have moved.
+    expect(
+        &mut r,
+        "$('s').scrollTop = 0; scrollTo(0, 0); $('x').scrollIntoView({ behavior: 'smooth' }); [$('s').scrollTop, scrollY].join()",
+        "0,0",
+    );
+    let to = r.take_requests().into_iter().filter_map(|q| match q {
+        crate::HostRequest::Scroll { y, .. } | crate::HostRequest::ScrollElement { y, .. } => Some(y),
+        _ => None,
+    });
+    assert_eq!(to.collect::<Vec<_>>(), [500.0, 1000.0]);
 }
 
 #[test]

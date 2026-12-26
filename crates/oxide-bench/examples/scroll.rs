@@ -102,7 +102,7 @@ impl View {
         let of = |_| (0.0, 0.0);
         let s = Scrolled { page: (0.0, scroll), viewport: self.size, of: &of };
         let frame = Rect::new(0.0, 0.0, self.size.0, self.size.1);
-        webview::paint(&mut ui, TAB, page, list, frame, &s, &mut Vec::new(), &mut Vec::new(), &mut self.selection);
+        webview::paint(&mut ui, TAB, page, list, frame, &s, &mut Vec::new(), &mut Vec::new(), &mut self.selection, None);
         ui.finish();
         let built = start.elapsed().as_secs_f64() * 1000.0;
         let stats = self.gfx.render(&self.scene, Color::WHITE);
