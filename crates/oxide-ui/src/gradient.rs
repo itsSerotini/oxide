@@ -8,21 +8,24 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use oxide_css::paint::GradientShape;
-use oxide_css::values::Rgba;
-use oxide_layout::display::GradientPaint;
+use oxide_css::paint::{ColorStop, Gradient, GradientShape, RadialSize};
+use oxide_css::values::{ColorValue, Rgba};
 
 /// Largest texture side (logical px); larger boxes are scaled up from it.
 const MAX_SIDE: u32 = 512;
+/// How many pixels are worked out in a frame before the rest is done roughly: a page can
+/// have any number of large gradients.
+const FRAME_PIXELS: usize = 24 << 20;
+const ROUGH_SIDE: u32 = 32;
 /// Rasters kept for reuse across frames.
 const CACHE_LIMIT: usize = 128;
 
 /// Stop positions as fractions of the gradient length, filled in per CSS Images §3.5:
 /// missing first/last are 0/1, missing ones in between are spread evenly, and no stop
 /// is before the previous one.
-fn stop_positions(stops: &[(Rgba, Option<oxide_css::values::LengthPercentage>)], length: f32) -> Vec<f32> {
+fn stop_positions(stops: &[ColorStop], length: f32) -> Vec<f32> {
     let n = stops.len();
-    let mut pos: Vec<Option<f32>> = stops.iter().map(|(_, p)| p.map(|p| p.resolve(length) / length.max(1e-3))).collect();
+    let mut pos: Vec<Option<f32>> = stops.iter().map(|s| s.position.map(|p| p.resolve(length) / length.max(1e-3))).collect();
     if pos[0].is_none() {
         pos[0] = Some(0.0);
     }
@@ -71,14 +74,42 @@ fn sample(colors: &[[f32; 4]], pos: &[f32], mut t: f32, repeating: bool) -> [f32
     std::array::from_fn(|k| a[k] + (b[k] - a[k]) * f)
 }
 
+/// The radii of the last ellipse (`0/0` for a middle on the edge is made harmless).
+fn radii(circle: bool, size: &RadialSize, (cx, cy): (f32, f32), (w, h): (f32, f32)) -> (f32, f32) {
+    let (l, r, t, b) = (cx.abs(), (w - cx).abs(), cy.abs(), (h - cy).abs());
+    let far = (l.max(r), t.max(b));
+    // A side is no nearer than the edge it is on, also from outside.
+    let near = (l.min(r), t.min(b));
+    let round = |r: f32| (r, r);
+    let corner = |(x, y): (f32, f32)| x.hypot(y);
+    // The ellipse to a corner has the shape of the one to the sides.
+    let through = |(x, y): (f32, f32)| (x * std::f32::consts::SQRT_2, y * std::f32::consts::SQRT_2);
+    let (rx, ry) = match (size, circle) {
+        (RadialSize::ClosestSide, true) => round(near.0.min(near.1)),
+        (RadialSize::ClosestSide, false) => near,
+        (RadialSize::FarthestSide, true) => round(far.0.max(far.1)),
+        (RadialSize::FarthestSide, false) => far,
+        (RadialSize::ClosestCorner, true) => round(corner(near)),
+        (RadialSize::ClosestCorner, false) => through(near),
+        (RadialSize::FarthestCorner, true) => round(corner(far)),
+        (RadialSize::FarthestCorner, false) => through(far),
+        (RadialSize::Radii(x, y), _) => (x.resolve(w), y.resolve(h)),
+    };
+    (rx.max(1e-3), ry.max(1e-3))
+}
+
 /// Rasterises `g` for a box of `w` × `h` (CSS px) into premultiplied RGBA8 at the
 /// given texture size.
-pub fn rasterize(g: &GradientPaint, w: f32, h: f32, tw: u32, th: u32) -> Vec<u8> {
+pub fn rasterize(g: &Gradient, current: Rgba, w: f32, h: f32, tw: u32, th: u32) -> Vec<u8> {
     let (w, h) = (w.max(1.0), h.max(1.0));
     let colors: Vec<[f32; 4]> = g
         .stops
         .iter()
-        .map(|(c, _)| {
+        .map(|s| {
+            let c = match s.color {
+                ColorValue::Rgba(c) => c,
+                ColorValue::CurrentColor => current,
+            };
             let a = c.a as f32 / 255.0;
             [c.r as f32 / 255.0 * a, c.g as f32 / 255.0 * a, c.b as f32 / 255.0 * a, a]
         })
@@ -91,19 +122,13 @@ pub fn rasterize(g: &GradientPaint, w: f32, h: f32, tw: u32, th: u32) -> Vec<u8>
             let (cx, cy) = (w / 2.0, h / 2.0);
             (len, Box::new(move |x, y| ((x - cx) * s - (y - cy) * c) / len.max(1e-3) + 0.5))
         }
-        GradientShape::Radial { circle, center } => {
+        GradientShape::Radial { circle, size, center } => {
             let (cx, cy) = (center.0.resolve(w), center.1.resolve(h));
-            let (dx, dy) = (cx.max(w - cx), cy.max(h - cy));
-            if *circle {
-                let r = (dx * dx + dy * dy).sqrt().max(1e-3);
-                (r, Box::new(move |x, y| ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() / r))
-            } else {
-                // The farthest-corner ellipse keeps the farthest side's aspect ratio.
-                let (rx, ry) = ((dx * std::f32::consts::SQRT_2).max(1e-3), (dy * std::f32::consts::SQRT_2).max(1e-3));
-                (rx, Box::new(move |x, y| (((x - cx) / rx).powi(2) + ((y - cy) / ry).powi(2)).sqrt()))
-            }
+            let (rx, ry) = radii(*circle, size, (cx, cy), (w, h));
+            (rx, Box::new(move |x, y| ((x - cx) / rx).hypot((y - cy) / ry)))
         }
     };
+
     let pos = stop_positions(&g.stops, length);
     let mut out = vec![0u8; (tw * th * 4) as usize];
     for j in 0..th {
@@ -128,14 +153,21 @@ struct Cached {
 
 thread_local! {
     static CACHE: RefCell<(HashMap<u64, Cached>, u64)> = RefCell::new((HashMap::new(), 0));
+    static SPENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Another frame begins.
+pub fn begin_frame() {
+    SPENT.set(0);
 }
 
 /// A cached raster of `g` for a `w` × `h` box: (texture id, pixels, texture size).
-pub fn texture(g: &GradientPaint, w: f32, h: f32) -> (u64, Arc<[u8]>, (u32, u32)) {
-    let side = |v: f32| (v.ceil().max(1.0) as u32).min(MAX_SIDE);
+pub fn texture(g: &Gradient, current: Rgba, w: f32, h: f32) -> (u64, Arc<[u8]>, (u32, u32)) {
+    let most = if SPENT.get() > FRAME_PIXELS { ROUGH_SIDE } else { MAX_SIDE };
+    let side = |v: f32| (v.ceil().max(1.0) as u32).min(most);
     let size = (side(w), side(h));
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    format!("{g:?}").hash(&mut hasher);
+    format!("{g:?} {current:?}").hash(&mut hasher);
     (w.to_bits(), h.to_bits()).hash(&mut hasher);
     // High bit set: never collides with decoded image ids.
     let id = hasher.finish() | (1 << 63);
@@ -151,7 +183,8 @@ pub fn texture(g: &GradientPaint, w: f32, h: f32) -> (u64, Arc<[u8]>, (u32, u32)
         {
             map.remove(&old);
         }
-        let pixels: Arc<[u8]> = Arc::from(rasterize(g, w, h, size.0, size.1));
+        let pixels: Arc<[u8]> = Arc::from(rasterize(g, current, w, h, size.0, size.1));
+        SPENT.set(SPENT.get().saturating_add((size.0 * size.1) as usize));
         map.insert(id, Cached { pixels: pixels.clone(), size, used: now });
         (id, pixels, size)
     })
@@ -162,8 +195,20 @@ mod tests {
     use super::*;
     use oxide_css::values::LengthPercentage as LP;
 
-    fn paint(shape: GradientShape, stops: Vec<(Rgba, Option<LP>)>, repeating: bool) -> GradientPaint {
-        GradientPaint { shape, stops, repeating, radius: [0.0; 4] }
+    fn stop((c, position): (Rgba, Option<LP>)) -> ColorStop {
+        ColorStop { color: ColorValue::Rgba(c), position }
+    }
+
+    fn paint(shape: GradientShape, stops: Vec<(Rgba, Option<LP>)>, repeating: bool) -> Gradient {
+        Gradient { shape, stops: stops.into_iter().map(stop).collect(), repeating }
+    }
+
+    fn rasterize(g: &Gradient, w: f32, h: f32, tw: u32, th: u32) -> Vec<u8> {
+        super::rasterize(g, Rgba::BLACK, w, h, tw, th)
+    }
+
+    fn stop_positions(stops: &[(Rgba, Option<LP>)], length: f32) -> Vec<f32> {
+        super::stop_positions(&stops.iter().copied().map(stop).collect::<Vec<_>>(), length)
     }
 
     fn px(img: &[u8], tw: u32, x: u32, y: u32) -> [u8; 4] {
@@ -206,15 +251,46 @@ mod tests {
     #[test]
     fn radial_gradients_spread_from_the_centre() {
         let g = paint(
-            GradientShape::Radial { circle: true, center: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }) },
+            GradientShape::Radial {
+                circle: true,
+                size: Default::default(),
+                center: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }),
+            },
             vec![(Rgba::rgb(0xffffff), None), (Rgba::BLACK, None)],
             false,
         );
         let img = rasterize(&g, 100.0, 100.0, 100, 100);
         assert!(px(&img, 100, 50, 50)[0] > 240, "white in the middle");
         assert!(px(&img, 100, 0, 0)[0] < 15, "black in the corners");
-        let (_, a, _) = texture(&g, 100.0, 100.0);
-        let (_, b, _) = texture(&g, 100.0, 100.0);
+        let (_, a, _) = texture(&g, Rgba::BLACK, 100.0, 100.0);
+        let (_, b, _) = texture(&g, Rgba::BLACK, 100.0, 100.0);
         assert!(Arc::ptr_eq(&a, &b), "rasters are cached");
+    }
+
+    #[test]
+    fn radial_sizes() {
+        // From (20, 30) in 100 x 200.
+        let at = |circle, size| {
+            let r = radii(circle, &size, (20.0, 30.0), (100.0, 200.0));
+            (r.0.round(), r.1.round())
+        };
+        assert_eq!((at(true, RadialSize::ClosestSide), at(false, RadialSize::ClosestSide)), ((20.0, 20.0), (20.0, 30.0)));
+        assert_eq!((at(true, RadialSize::FarthestSide), at(false, RadialSize::FarthestSide)), ((170.0, 170.0), (80.0, 170.0)));
+        assert_eq!((at(true, RadialSize::ClosestCorner), at(false, RadialSize::ClosestCorner)), ((36.0, 36.0), (28.0, 42.0)));
+        assert_eq!((at(true, RadialSize::FarthestCorner), at(false, RadialSize::FarthestCorner)), ((188.0, 188.0), (113.0, 240.0)));
+        assert_eq!(at(false, RadialSize::Radii(LP::px(7.0), LP { px: 0.0, percent: 50.0 })), (7.0, 100.0));
+        assert_eq!(radii(true, &RadialSize::ClosestSide, (0.0, 0.0), (1.0, 1.0)), (1e-3, 1e-3));
+    }
+
+    #[test]
+    fn any_number_of_large_gradients_is_soon_done() {
+        begin_frame();
+        let t = std::time::Instant::now();
+        for i in 0..4000 {
+            let g = paint(GradientShape::Linear { angle: 3.0 }, vec![(Rgba::BLACK, None), (Rgba::rgb(i), None)], false);
+            texture(&g, Rgba::BLACK, 3000.0, 2000.0);
+        }
+        assert!(SPENT.get() < FRAME_PIXELS + (5 << 20) && t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+        begin_frame();
     }
 }

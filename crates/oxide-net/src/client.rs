@@ -56,7 +56,7 @@ impl Destination {
         match self {
             Destination::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             Destination::Style => "text/css,*/*;q=0.1",
-            Destination::Image => "image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+            Destination::Image => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
             _ => "*/*",
         }
     }
@@ -195,6 +195,8 @@ pub struct Response {
     pub body: Bytes,
     pub from_cache: bool,
     pub redirects: usize,
+    /// The addresses asked before, that redirected here.
+    pub way: Vec<Url>,
     pub version: http::Version,
     pub elapsed: Duration,
 }
@@ -213,6 +215,7 @@ impl Response {
             body: Bytes::from(body),
             from_cache: false,
             redirects: 0,
+            way: Vec::new(),
             version: http::Version::HTTP_11,
             elapsed: Duration::ZERO,
         }
@@ -739,6 +742,7 @@ impl NetClient {
                     body: c.body.clone(),
                     from_cache: true,
                     redirects,
+                    way: way.clone(),
                     version: http::Version::HTTP_11,
                     elapsed: start.elapsed(),
                 }));
@@ -836,6 +840,7 @@ impl NetClient {
                     body: c.body,
                     from_cache: true,
                     redirects,
+                    way: way.clone(),
                     version: parts.version,
                     elapsed: start.elapsed(),
                 }));
@@ -848,6 +853,7 @@ impl NetClient {
                 body: Bytes::new(),
                 from_cache: false,
                 redirects,
+                way: way.clone(),
                 version: parts.version,
                 elapsed: start.elapsed(),
             };
@@ -903,6 +909,7 @@ impl NetClient {
                 body,
                 from_cache: false,
                 redirects,
+                way: way.clone(),
                 version: parts.version,
                 elapsed: start.elapsed(),
             }));
@@ -1141,7 +1148,7 @@ mod tests {
 
     #[test]
     fn servers_hear_only_of_pictures_that_can_be_shown() {
-        assert!(!Destination::Image.accept().contains("avif"));
+        assert!(Destination::Image.accept().starts_with("image/avif,"));
     }
 
     #[test]

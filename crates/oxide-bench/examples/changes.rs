@@ -99,8 +99,9 @@ fn measure(page: &Page) {
     let mut text = oxide_gfx::TextSystem::new();
     let mut measurer = oxide_ui::webview::PageMeasurer::new(&mut text);
     let sizes = |n: NodeId| {
-        let i = page.images.get(oxide_core::image::img_source(&page.document, n, &page.base)?.as_str())?;
-        Some((i.width, i.height))
+        let c = page.sources.shown(n, &page.images)?;
+        let i = page.images.get(&c.key)?;
+        Some((i.width / c.density, i.height / c.density))
     };
     let mut stats = Default::default();
     let mut boxes = Vec::new();

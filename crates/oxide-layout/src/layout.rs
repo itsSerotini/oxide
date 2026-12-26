@@ -18,7 +18,7 @@ use oxide_html::{Document, FormState, NodeId};
 
 use crate::Rect;
 use crate::boxes::{self, BoxKind, InlineItem, LayoutBox, Replaced};
-use crate::display::{self, Background, BgImage, BorderPaint, DisplayList, Fragment, Hit, Item, StaticPosition};
+use crate::display::{self, Background, BorderPaint, DisplayList, Fit, Fragment, Hit, Item, Layer, StaticPosition};
 use crate::geometry::{Region, RegionKind};
 use crate::text::{FontSpec, TextMeasurer};
 
@@ -161,7 +161,31 @@ fn lay_out(
     // What was cut short isn't worth keeping.
     let whole = !ctx.late && ctx.may_redo();
     let memos = ctx.memos;
+    // So are its images: the root's, else the body's. They are placed in the root's box.
+    let lent = if !frag.layers.is_empty() || root.style.background().a > 0 {
+        std::mem::take(&mut frag.layers)
+    } else if let Some(n) = body.and_then(|b| b.node)
+        && let Some(i) = frag.children().iter().position(|c| c.node == Some(n) && !c.layers.is_empty())
+    {
+        let body = &mut frag.inside().children[i];
+        body.background = None;
+        std::mem::take(&mut body.layers)
+    } else {
+        Vec::new()
+    };
+    let area = frag.rect;
     let mut list = display::flatten(&frag, viewport_w, content_h, canvas);
+    list.dark = root.style.dark;
+    let all = Rect::new(0.0, 0.0, list.width, list.height.max(viewport_h));
+    let on_canvas = lent.into_iter().rev().map(|layer| display::PaintItem::BackgroundImage {
+        rect: all,
+        radius: [0.0; 4],
+        area: display::inset(area, layer.origin),
+        layer,
+        opacity: 1.0,
+        scale: (1.0, 1.0),
+    });
+    list.items.splice(0..0, on_canvas);
     list.revision = doc.revision;
     (list.content_height, list.follows_height) = (list.height, follows_height);
     list.height = list.height.max(viewport_h);
@@ -275,6 +299,43 @@ fn clamp_intrinsic_width(s: &ComputedStyle, w: f32) -> f32 {
         w = w.max(border_box_width(s, min, 0.0));
     }
     w
+}
+
+/// The ratio a box that isn't replaced has, and the edges around what has it: its own px
+/// around the content, or none (`box-sizing: border-box`).
+fn ratio(b: &LayoutBox, cb_w: f32) -> Option<(f32, (f32, f32))> {
+    if matches!(b.kind, BoxKind::Replaced(_) | BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell) {
+        return None;
+    }
+    let s = &*b.style;
+    let (bd, pd) = (border(s), padding(s, cb_w));
+    let around = match s.box_sizing {
+        BoxSizing::BorderBox if !s.aspect_ratio.auto => (0.0, 0.0),
+        _ => (bd.h() + pd.h(), bd.v() + pd.v()),
+    };
+    Some((s.aspect_ratio.value()?, around))
+}
+
+/// The width of a box `h` high, by its `aspect-ratio` (both of the border box).
+fn width_by_ratio(b: &LayoutBox, h: f32, cb_w: f32) -> Option<f32> {
+    let (r, (x, y)) = ratio(b, cb_w)?;
+    Some(clamp_length((h - y).max(0.0) * r) + x)
+}
+
+/// The height of one `w` wide.
+fn height_by_ratio(b: &LayoutBox, w: f32, cb_w: f32) -> Option<f32> {
+    let (r, (x, y)) = ratio(b, cb_w)?;
+    Some(clamp_length((w - x).max(0.0) / r) + y)
+}
+
+/// The width a box gets from the height it says it has, if it says nothing of its width.
+fn width_by_height(b: &LayoutBox, cb_w: f32, cb_h: Option<f32>) -> Option<f32> {
+    let s = &*b.style;
+    if !s.width.is_auto() || s.aspect_ratio.ratio.is_none() {
+        return None;
+    }
+    let h = border_box_height(s, definite(s.height, cb_h)?, cb_w);
+    width_by_ratio(b, clamp_height(s, h, cb_w, cb_h), cb_w)
 }
 
 /// A definite length if it doesn't depend on an unknown percentage base.
@@ -509,11 +570,12 @@ fn radii(s: &ComputedStyle, w: f32) -> crate::display::Radii {
     s.border_radius.map(|r| r.resolve(w).max(0.0))
 }
 
-fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
+fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     let radius = radii(s, w);
+    f.radius = radius;
     let bg = s.background();
     if bg.a > 0 {
-        f.background = Some(Background { color: bg, radius });
+        f.background = Some(Background { color: bg, radius, inset: [0.0; 4] });
     }
     let e = border(s);
     let bw = [e.t, e.r, e.b, e.l];
@@ -548,47 +610,55 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32) {
     // What the painter fades is opaque here.
     f.opacity = if s.composited.is_some_and(|c| c.fades) { 1.0 } else { s.opacity };
     f.effect = s.composited;
-    use oxide_css::paint::ImageSource;
-    // Outer shadows (inset ones aren't painted).
-    f.shadows = s
-        .box_shadow
-        .iter()
-        .filter(|sh| !sh.inset)
-        .map(|sh| crate::display::ShadowPaint { x: sh.x, y: sh.y, blur: sh.blur, spread: sh.spread, color: s.resolve_color(sh.color) })
-        .collect();
-    f.transform = s.whole_transform().filter(|t| *t != oxide_css::paint::Transform::IDENTITY).map(|t| (t, s.transform_origin));
-    if let Some(ImageSource::Gradient(g)) = &s.background_image {
-        f.gradient = Some(Arc::new(crate::display::GradientPaint {
-            shape: g.shape.clone(),
-            stops: g.stops.iter().map(|st| (s.resolve_color(st.color), st.position)).collect(),
-            repeating: g.repeating,
-            radius,
-        }));
+    if !s.box_shadow.is_empty() {
+        f.shadows = Some((s.box_shadow.clone(), s.color));
     }
-    if let Some(ImageSource::Url(url)) = &s.mask_image {
+    f.transform = s.whole_transform().filter(|t| *t != oxide_css::paint::Transform::IDENTITY).map(|t| (t, s.transform_origin));
+    use oxide_css::paint::ImageSource;
+    use oxide_css::style::{BgAttachment, BgBox};
+    let boxes = |b: BgBox| match b {
+        BgBox::Border => [0.0; 4],
+        BgBox::Padding => bw,
+        BgBox::Content => std::array::from_fn(|i| bw[i] + pd[i]),
+    };
+    if let Some(bg) = &mut f.background {
+        bg.inset = boxes(*s.background_clip.get(s.background_image.iter().count() - 1));
+    }
+    if let Some(image) = &s.mask_image
+        && image.url().is_some()
+    {
         // Masked boxes show their background colour only through the mask.
         let color = f.background.take().map(|b| b.color).unwrap_or(s.color);
-        f.background_image = Some(BgImage {
-            url: url.clone(),
+        f.layers = vec![Arc::new(Layer {
+            image: image.clone(),
+            current: s.color,
             size: s.mask_size,
             position: s.mask_position,
             repeat: s.mask_repeat,
+            fixed: false,
             mask: Some(color),
-            radius,
-        });
-    } else if let Some(ImageSource::Url(url)) = &s.background_image {
-        f.background_image = Some(BgImage {
-            url: url.clone(),
-            size: s.background_size,
-            position: s.background_position,
-            repeat: s.background_repeat,
-            mask: None,
-            radius,
-        });
+            origin: [0.0; 4],
+            clip: [0.0; 4],
+        })];
+        return;
     }
+    let layer = |(i, image): (usize, &Option<ImageSource>)| {
+        Some(Arc::new(Layer {
+            image: image.clone()?,
+            current: s.color,
+            size: *s.background_size.get(i),
+            position: *s.background_position.get(i),
+            repeat: *s.background_repeat.get(i),
+            fixed: *s.background_attachment.get(i) == BgAttachment::Fixed,
+            mask: None,
+            origin: boxes(*s.background_origin.get(i)),
+            clip: boxes(*s.background_clip.get(i)),
+        }))
+    };
+    f.layers = s.background_image.iter().enumerate().filter_map(layer).collect();
 }
 
-// ---------------------------------------------------------------------------------------
+// ----------------------------------------------------------------------------------
 // Floats
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -864,7 +934,7 @@ impl<'t> Ctx<'t, '_> {
                 (Some(w), _) => border_box_width(s, w, cb_w),
                 (None, Some((rw, _))) => rw + bd.h() + pd.h(),
                 (None, None) if matches!(s.width, LPA::Content(_)) => self.shrink_to_fit(b, (cb_w - mg.l - mg.r).max(0.0), cb_w),
-                (None, None) => (cb_w - mg.l - mg.r).max(0.0),
+                (None, None) => width_by_height(b, cb_w, cb_h).unwrap_or((cb_w - mg.l - mg.r).max(0.0)),
             },
         };
         if forced_w.is_none() {
@@ -886,6 +956,12 @@ impl<'t> Ctx<'t, '_> {
             Some(h) => Some((h - bd.v() - pd.v()).max(0.0)),
             None => definite(s.height, cb_h).map(content_of),
         };
+        // `aspect-ratio` says how high it is, unless there is more in it.
+        let by_ratio = (spec_h.is_none() && s.height.is_auto() && s.aspect_ratio.ratio.is_some())
+            .then(|| height_by_ratio(b, bb_w, cb_w))
+            .flatten()
+            .map(|h| (clamp_height(s, h, cb_w, cb_h) - bd.v() - pd.v()).max(0.0));
+        let spec_h = spec_h.or(by_ratio);
 
         // What is transformed, or moved by the painter, is a containing block too.
         let transformed = s.transform.is_some() || s.translate.is_some() || s.scale.is_some() || s.composited.is_some_and(|c| c.moves);
@@ -936,11 +1012,21 @@ impl<'t> Ctx<'t, '_> {
             BoxKind::Replaced(r) => {
                 let (rw, rh) = replaced_size.unwrap_or((0.0, 0.0));
                 // Keep the aspect ratio when the width was constrained (e.g. `max-width: 100%`).
-                let scaled = matches!(r, Replaced::Image { .. }) && rw > 0.0 && (content_w - rw).abs() > 0.5;
-                let h = spec_h.unwrap_or(if scaled { clamp_length(rh * content_w / rw) } else { rh });
+                let h = spec_h.unwrap_or(match r {
+                    Replaced::Image { ratio: Some(r), .. } if (content_w - rw).abs() > 0.5 => clamp_length(content_w / r),
+                    _ => rh,
+                });
                 match r {
                     Replaced::Image { by_node: true, node, .. } => {
-                        frag.inside().items.push(Item::Image { rect: Rect::new(off.0, off.1, content_w, h), node: *node });
+                        frag.inside().items.push(Item::Image {
+                            rect: Rect::new(off.0, off.1, content_w, h),
+                            node: *node,
+                            fit: Fit {
+                                fit: s.object_fit,
+                                position: s.object_position,
+                                radius: display::inner_radii(radii(s, bb_w), [bd.t + pd.t, bd.r + pd.r, bd.b + pd.b, bd.l + pd.l]),
+                            },
+                        });
                     }
                     Replaced::Image { .. } if content_w >= 8.0 && h >= 8.0 => {
                         frag.inside().items.push(Item::Placeholder { rect: Rect::new(off.0, off.1, content_w, h) });
@@ -982,7 +1068,14 @@ impl<'t> Ctx<'t, '_> {
             // Formatting-context roots contain their floats.
             content_h = content_h.max(own_bfc.bottom() - (bd.t + pd.t));
         }
-        let mut h = spec_h.unwrap_or(content_h);
+        if by_ratio.is_some() && matches!(b.kind, BoxKind::Flex) {
+            let ends = frag.children().iter().filter(|c| !c.absolute).map(|c| c.rect.bottom() - off.1);
+            content_h = ends.fold(0.0, f32::max);
+        }
+        let mut h = match by_ratio {
+            Some(h) if s.min_height.is_auto() && !scrolls(s.overflow_y) => h.max(content_h),
+            _ => spec_h.unwrap_or(content_h),
+        };
         if forced_h.is_none() {
             if let Some(max) = definite(s.max_height.map_or(LPA::Auto, LPA::Lp), cb_h) {
                 h = h.min(content_of(max));
@@ -998,7 +1091,7 @@ impl<'t> Ctx<'t, '_> {
         bb_w = content_w + bd.h() + pd.h();
         frag.rect.w = bb_w;
         frag.rect.h = h + bd.v() + pd.v();
-        box_paint(&mut frag, s, bb_w);
+        box_paint(&mut frag, s, bb_w, [pd.t, pd.r, pd.b, pd.l]);
 
         frag.border_widths = [bd.t, bd.r, bd.b, bd.l];
         frag.padding = [pd.t, pd.r, pd.b, pd.l];
@@ -1229,6 +1322,9 @@ impl<'t> Ctx<'t, '_> {
         if let Some(w) = b.style.width.lp() {
             return clamp_width(&b.style, border_box_width(&b.style, w, cb_w), cb_w);
         }
+        if let Some(w) = width_by_height(b, cb_w, None) {
+            return clamp_width(&b.style, w, cb_w);
+        }
         let (min, max) = self.intrinsic(b);
         let w = match b.style.width {
             LPA::Content(ContentSize::Min) => min,
@@ -1281,17 +1377,26 @@ impl<'t> Ctx<'t, '_> {
         let r = s.inset.right.lp().map(|v| v.resolve(cb.w));
         let t = definite(s.inset.top, Some(cb.h));
         let bo = definite(s.inset.bottom, Some(cb.h));
+        let between = match (t, bo) {
+            (Some(t), Some(bo)) if s.height.is_auto() => Some(cb.h - t - bo - mg.t - mg.b),
+            _ => None,
+        };
+        // With an `aspect-ratio`, one of the two sizes makes the other.
+        let has_ratio = s.width.is_auto() && ratio(b, cb.w).is_some();
+        let high = match between {
+            Some(h) => Some(clamp_height(s, h.max(0.0), cb.w, Some(cb.h))),
+            None => definite(s.height, Some(cb.h)).map(|h| clamp_height(s, border_box_height(s, h, cb.w), cb.w, Some(cb.h))),
+        };
+        let wide = high.filter(|_| has_ratio && (l.is_none() || r.is_none())).and_then(|h| width_by_ratio(b, h, cb.w));
+        let between = between.filter(|_| wide.is_some() || ratio(b, cb.w).is_none());
         let w = match (s.width.lp(), l, r) {
+            _ if let Some(w) = wide => clamp_width(s, w, cb.w),
             (Some(w), _, _) => clamp_width(s, border_box_width(s, w, cb.w), cb.w),
             (None, Some(l), Some(r)) if s.width.is_auto() => clamp_width(s, (cb.w - l - r - mg.l - mg.r).max(0.0), cb.w),
             _ => {
                 let avail = (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - mg.l - mg.r).max(0.0);
                 self.shrink_to_fit(b, avail, cb.w)
             }
-        };
-        let between = match (t, bo) {
-            (Some(t), Some(bo)) if s.height.is_auto() => Some(cb.h - t - bo - mg.t - mg.b),
-            _ => None,
         };
         let mut f = match between {
             Some(h) if takes_height(b) => {
@@ -1960,6 +2065,15 @@ impl<'t> Ctx<'t, '_> {
                 max: f32,
                 target: f32,
             }
+            let by_line = |c: &LayoutBox, mg: &Margins| {
+                let align = match c.style.align_self {
+                    Alignment::Auto => s.align_items,
+                    a => a,
+                };
+                let h = spec_h.filter(|_| !wrap && c.style.height.is_auto() && !mg.auto_t && !mg.auto_b)?;
+                let stretched = matches!(align, Alignment::Normal | Alignment::Stretch);
+                stretched.then(|| width_by_ratio(c, clamp_height(&c.style, h - mg.t - mg.b, content_w, spec_h), content_w))?
+            };
             let mut its: Vec<It> = Vec::new();
             for c in items {
                 let mg = margins(&c.style, content_w);
@@ -1968,7 +2082,8 @@ impl<'t> Ctx<'t, '_> {
                     Some(l) => border_box_width(&c.style, l, content_w),
                     None => match c.style.width.lp() {
                         Some(w) => border_box_width(&c.style, w, content_w),
-                        None => imax,
+                        // By its `aspect-ratio`, from the height it has or will be stretched to.
+                        None => width_by_height(c, content_w, spec_h).or_else(|| by_line(c, &mg)).unwrap_or(imax),
                     },
                 };
                 let min = match c.style.min_width.lp() {
@@ -1976,7 +2091,7 @@ impl<'t> Ctx<'t, '_> {
                     None if !scrolls(c.style.overflow_x) => {
                         // Automatic minimum size: the smaller of the specified width and the
                         // min-content width of the contents (not the item's own width).
-                        let fixed = c.style.width.lp().is_some_and(|w| w.percent == 0.0);
+                        let fixed = c.style.width.lp().is_some_and(|w| w.percent == 0.0) || c.style.aspect_ratio.ratio.is_some();
                         let content = if fixed { self.content_intrinsic(c).0 } else { imin };
                         content.min(c.style.width.lp().map_or(f32::MAX, |w| border_box_width(&c.style, w, content_w)))
                     }
@@ -2469,7 +2584,13 @@ impl<'t> Ctx<'t, '_> {
         }
         for (sl, mut f) in slots.iter().zip(cell_frags) {
             let h = row_h[sl.row..sl.row + sl.rowspan].iter().sum::<f32>() + spacing * (sl.rowspan - 1) as f32;
-            let extra = h - f.rect.h;
+            // A cell with a height of its own can have less in it.
+            let mut within = f.rect.h;
+            if definite(sl.cell.style.height, None).is_some() {
+                let ends = f.children().iter().filter(|c| !c.absolute).map(|c| c.rect.bottom());
+                within = (ends.fold(0.0, f32::max) + f.border_widths[2] + padding(&sl.cell.style, content_w).b).min(within);
+            }
+            let extra = h - within;
             let dy = match sl.cell.style.vertical_align {
                 VerticalAlign::Top | VerticalAlign::TextTop | VerticalAlign::Baseline => 0.0,
                 VerticalAlign::Bottom | VerticalAlign::TextBottom => extra,
@@ -2509,6 +2630,7 @@ impl<'t> Ctx<'t, '_> {
         }
         let s = &*b.style;
         let fixed = s.width.lp().filter(|w| w.percent == 0.0).map(|w| border_box_width(s, w, 0.0));
+        let fixed = fixed.or_else(|| width_by_height(b, 0.0, None));
         let result = match fixed {
             Some(w) => (w, w),
             None => {
@@ -2743,10 +2865,10 @@ mod tests {
         });
         assert_eq!(shadow.map(|(r, b)| (r.y, r.h, b)), Some((28.0, 100.0, 16.0)), "offset, size and blur scale too");
         let grad = d.items.iter().find_map(|i| match i {
-            PaintItem::Gradient { rect, paint, .. } => Some((*rect, paint.radius)),
+            PaintItem::BackgroundImage { rect, radius, .. } => Some((*rect, *radius)),
             _ => None,
         });
-        assert_eq!(grad.map(|(r, rad)| (r.w, rad)), Some((200.0, [1.0, 2.0, 3.0, 4.0])));
+        assert_eq!(grad.map(|(r, rad)| (r.w, rad)), Some((200.0, [2.0, 4.0, 6.0, 8.0])));
     }
 
     #[test]
@@ -3633,7 +3755,7 @@ mod tests {
             .items
             .iter()
             .find_map(|i| match i {
-                PaintItem::BackgroundImage { image, .. } => Some(image.clone()),
+                PaintItem::BackgroundImage { layer, .. } => Some(layer.clone()),
                 _ => None,
             })
             .unwrap();
@@ -3642,6 +3764,200 @@ mod tests {
             !d.items.iter().any(|i| matches!(i, PaintItem::Rect { rect, .. } if rect.w == 16.0)),
             "masked colour is not painted directly"
         );
+    }
+
+    #[test]
+    fn an_aspect_ratio_makes_one_size_from_the_other() {
+        let box_of = |html: &str| {
+            let css = format!("{RESET} .b {{ background: rgb(1,0,0) }}");
+            let r = by_red(&lay(html, &css, 400.0))[&1];
+            (r.w, r.h)
+        };
+        assert_eq!(box_of("<div class=b style='aspect-ratio:2'></div>"), (400.0, 200.0));
+        assert_eq!(box_of("<div class=b style='aspect-ratio:2;height:50px'></div>"), (100.0, 50.0));
+        assert_eq!(box_of("<div class=b style='aspect-ratio:2;width:80px;height:50px'></div>"), (80.0, 50.0));
+        // `box-sizing`: the ratio is the border box's or the content's.
+        let padded = "width:100px;padding:10px;aspect-ratio:1";
+        assert_eq!(box_of(&format!("<div class=b style='{padded}'></div>")), (120.0, 120.0));
+        assert_eq!(box_of("<div class=b style='width:100px;padding:10px 20px;aspect-ratio:1'></div>"), (140.0, 120.0));
+        assert_eq!(
+            box_of("<div class=b style='width:100px;padding:10px 20px;aspect-ratio:1;box-sizing:border-box'></div>"),
+            (100.0, 100.0)
+        );
+        // More in it than fits: it grows, unless told not to.
+        let tall = "<div style='height:90px'></div></div>";
+        assert_eq!(box_of(&format!("<div class=b style='width:100px;aspect-ratio:2'>{tall}")), (100.0, 90.0));
+        assert_eq!(box_of(&format!("<div class=b style='width:100px;aspect-ratio:2;min-height:0'>{tall}")), (100.0, 50.0));
+        assert_eq!(box_of(&format!("<div class=b style='width:100px;aspect-ratio:2;overflow:hidden'>{tall}")), (100.0, 50.0));
+        assert_eq!(box_of(&format!("<div class=b style='display:flex;width:100px;aspect-ratio:2'>{tall}")), (100.0, 90.0));
+        assert_eq!(box_of("<div class=b style='width:200px;aspect-ratio:1;max-height:60px'></div>"), (200.0, 60.0));
+        // Inline blocks, floats and absolutely positioned boxes.
+        assert_eq!(box_of("<div class=b style='display:inline-block;height:40px;aspect-ratio:3/2'></div>"), (60.0, 40.0));
+        assert_eq!(box_of("<div class=b style='float:left;height:40px;aspect-ratio:3/2'></div>"), (60.0, 40.0));
+        assert_eq!(box_of("<div class=b style='position:absolute;left:0;height:40px;aspect-ratio:3/2'></div>"), (60.0, 40.0));
+        let inside = |s: &str| {
+            box_of(&format!(
+                "<div style='position:relative;width:100px;height:50px'><div class=b style='position:absolute;{s}'></div></div>"
+            ))
+        };
+        assert_eq!(inside("top:0;bottom:0;left:0;aspect-ratio:1"), (50.0, 50.0));
+        assert_eq!(inside("inset:0;aspect-ratio:1"), (100.0, 100.0));
+        // What is in it can take a share of its height.
+        assert_eq!(box_of("<div style='width:100px;aspect-ratio:1/2'><div class=b style='height:50%'></div></div>"), (100.0, 100.0));
+        // Ratios that say nothing, and absurd ones.
+        for r in ["0/0", "0", "1/0", "auto", "nonsense"] {
+            assert_eq!(box_of(&format!("<div class=b style='aspect-ratio:{r}'>x</div>")), (400.0, 20.0), "{r}");
+        }
+        for r in ["1e30", "1/1e30", "1e-30", "1e30/1e-30"] {
+            let (w, h) = box_of(&format!("<div class=b style='width:100px;aspect-ratio:{r}'>x</div>"));
+            assert!(w.is_finite() && h.is_finite() && h >= 20.0, "{r}: {w} x {h}");
+            let (w, h) = box_of(&format!("<div class=b style='height:100px;float:left;aspect-ratio:{r}'>x</div>"));
+            assert!(w.is_finite() && h.is_finite(), "{r}: {w} x {h}");
+        }
+    }
+
+    #[test]
+    fn an_aspect_ratio_holds_in_flex_and_grid() {
+        let boxes = |html: &str| {
+            let css = format!("{RESET} .b {{ background: rgb(1,0,0) }} .c {{ background: rgb(2,0,0) }}");
+            let r = by_red(&lay(html, &css, 400.0));
+            r.get(&1).map(|r| (r.w, r.h))
+        };
+        let b = |s: &str| format!("<div class=b style='{s}'></div>");
+        let flex = |of: &str, s: &str| boxes(&format!("<div style='display:flex;{of}'>{}</div>", b(s)));
+        assert_eq!(flex("height:50px", "aspect-ratio:2"), Some((100.0, 50.0)), "stretched, then as wide as that says");
+        assert_eq!(flex("", "aspect-ratio:2;flex:1"), Some((400.0, 200.0)));
+        assert_eq!(flex("align-items:flex-start", "aspect-ratio:2;height:30px"), Some((60.0, 30.0)));
+        assert_eq!(flex("flex-direction:column", "aspect-ratio:2"), Some((400.0, 200.0)));
+        assert_eq!(flex("flex-direction:column;align-items:center", "aspect-ratio:2;height:30px"), Some((60.0, 30.0)));
+        let grid = |of: &str, s: &str| boxes(&format!("<div style='display:grid;{of}'>{}<p></p><p></p></div>", b(s)));
+        assert_eq!(grid("grid-template-columns:repeat(4,1fr)", "aspect-ratio:1"), Some((100.0, 100.0)));
+        assert_eq!(grid("grid-template-columns:repeat(4,1fr)", "aspect-ratio:1;height:20px"), Some((20.0, 20.0)));
+    }
+
+    #[test]
+    fn pictures_keep_their_shape_or_take_the_one_they_are_told() {
+        let at = |img: &str, own: Option<(f32, f32)>| {
+            let doc = oxide_html::parse(&format!("<body style='margin:0;line-height:0'>{img}</body>"));
+            let styles = compute_styles(&doc, &[], &StyleContext::default());
+            let d = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| own).0;
+            d.items
+                .iter()
+                .find_map(|i| match i {
+                    PaintItem::Image { rect, fit, .. } => Some(((rect.w, rect.h), *fit)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let own = Some((200.0, 100.0));
+        assert_eq!(at("<img src=a style='width:50px'>", own).0, (50.0, 25.0));
+        assert_eq!(at("<img src=a style='height:50px'>", own).0, (100.0, 50.0));
+        assert_eq!(at("<img src=a style='width:50px;aspect-ratio:1'>", own).0, (50.0, 50.0));
+        assert_eq!(at("<img src=a style='width:50px;aspect-ratio:auto 1'>", own).0, (50.0, 25.0));
+        assert_eq!(at("<img src=a style='width:50px;aspect-ratio:auto 1'>", None).0, (50.0, 50.0));
+        // The attributes keep its place until it is there.
+        assert_eq!(at("<img src=a width=300 height=100 style='max-width:150px;height:auto'>", None).0, (150.0, 50.0));
+        assert_eq!(at("<canvas width=60 height=20></canvas>", None).0, (60.0, 20.0));
+        assert_eq!(at("<canvas width=60 height=20 style='width:120px'></canvas>", None).0, (120.0, 40.0));
+        let (size, fit) =
+            at("<img src=a style='width:50px;height:50px;object-fit:cover;object-position:right 3px;border-radius:9px'>", own);
+        assert_eq!((size, fit.fit, fit.radius), ((50.0, 50.0), oxide_css::style::ObjectFit::Cover, [9.0; 4]));
+        assert_eq!((fit.position.0.percent, fit.position.1.px), (100.0, 3.0));
+        for r in ["0/0", "1e30", "1/1e30"] {
+            let ((w, h), _) = at(&format!("<img src=a style='width:50px;aspect-ratio:{r}'>"), own);
+            assert!(w.is_finite() && h.is_finite());
+        }
+    }
+
+    /// The backgrounds and shadows painted, in order.
+    fn painted(d: &DisplayList) -> Vec<String> {
+        let show = |r: &Rect| format!("{},{} {}x{}", r.x, r.y, r.w, r.h);
+        let name = |i: &PaintItem| match i {
+            PaintItem::Rect { rect, .. } => Some(format!("colour {}", show(rect))),
+            PaintItem::BackgroundImage { rect, area, layer, .. } => {
+                let url = layer.image.url().map_or("gradient".into(), |u| format!("{u:?}").replace('"', ""));
+                Some(format!("{url} {} in {}", show(rect), show(area)))
+            }
+            PaintItem::Shadow { rect, .. } => Some(format!("shadow {}", show(rect))),
+            PaintItem::Inset { rect, around, .. } => Some(format!("inset {} in {}", show(rect), show(&around.0))),
+            PaintItem::Border { .. } => Some("border".into()),
+            _ => None,
+        };
+        d.items.iter().filter_map(name).collect()
+    }
+
+    #[test]
+    fn backgrounds_and_shadows_are_painted_in_layers() {
+        let d = lay(
+            "<div style='width:100px;height:50px;padding:5px;border:2px solid blue;box-shadow:0 0 0 3px red, inset 1px 2px 4px 6px red;\
+             background:url(a),url(b) content-box,padding-box linear-gradient(red,blue) red'></div>",
+            RESET,
+            400.0,
+        );
+        assert_eq!(
+            painted(&d),
+            [
+                "shadow -3,-3 120x70",
+                "colour 2,2 110x60",
+                "gradient 2,2 110x60 in 2,2 110x60",
+                "b 7,7 100x50 in 7,7 100x50",
+                "a 0,0 114x64 in 2,2 110x60",
+                "inset 9,10 98x48 in 2,2 110x60",
+                "border",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_canvas_takes_the_images_of_the_root_or_the_body() {
+        let d = lay("<body><div style='height:700px'></div></body>", "body { margin: 10px; background: url(a), url(b) red }", 400.0);
+        assert_eq!(painted(&d), ["b 0,0 400x710 in 0,0 400x710", "a 0,0 400x710 in 0,0 400x710"]);
+        assert_eq!(d.background, Some(Rgba::rgb(0xff0000)));
+        // The root's come first; then the body keeps its own.
+        let css = "html { background: url(r) } body { margin: 10px; height: 30px; background: url(a) }";
+        assert_eq!(painted(&lay("<body></body>", css, 400.0)), ["r 0,0 400x600 in 0,0 400x40", "a 10,10 380x30 in 10,10 380x30"]);
+    }
+
+    #[test]
+    fn many_shadows_on_many_boxes_end() {
+        let shadows = vec!["0 0 1px red"; 4000].join(",");
+        let html = "<i></i>".repeat(4000);
+        let t = Instant::now();
+        let d = lay(&html, &format!("i {{ display: block; height: 1px; box-shadow: {shadows} }}"), 400.0);
+        assert!(d.items.len() < 5_000_000 && t.elapsed().as_secs() < 20, "{} in {:?}", d.items.len(), t.elapsed());
+    }
+
+    #[test]
+    fn a_dark_page_says_so() {
+        let dark = |css: &str, dark: bool| {
+            let doc = oxide_html::parse("<body>x</body>");
+            let sheet = parse_stylesheet(css);
+            let mut cx = StyleContext::default();
+            cx.media.dark = dark;
+            layout_document(&doc, &compute_styles(&doc, &[&sheet], &cx), 400.0, 600.0, &mut FixedMeasurer, &|_| None).0.dark
+        };
+        assert!(dark(":root { color-scheme: light dark }", true));
+        assert!(!dark(":root { color-scheme: light dark }", false) && !dark("", true));
+    }
+
+    #[test]
+    fn lone_cells_and_rows_get_a_table() {
+        let css = format!("{RESET} b {{ display: table-cell; font-weight: 400 }} .r {{ display: table-row }}");
+        // Side by side, as wide as their text, whatever white space is between them.
+        let d = lay("<div>one<b>aa</b> <b>bb</b>\n<b>cc</b>two</div>", &css, 300.0);
+        let t: Vec<(String, f32)> = texts(&d).into_iter().map(|t| (t.0, t.2)).collect();
+        let y: Vec<f32> = t.iter().map(|t| t.1).collect();
+        assert_eq!((t.len(), y[0] < y[1], y[1] == y[2], y[2] == y[3], y[3] < y[4]), (5, true, true, true, true), "{t:?}");
+        // Rows share columns.
+        let d = lay("<div><div class=r><b>a</b><b>b</b></div><div class=r><b>long</b><b>c</b></div></div>", &css, 300.0);
+        let x: Vec<f32> = texts(&d).iter().map(|t| t.1).collect();
+        assert_eq!((x[0], x[1]), (x[2], x[3]));
+        // The old way to centre something.
+        let d = lay("<div style='display:table-cell;height:100px;vertical-align:middle'>mid</div>", &css, 300.0);
+        assert_eq!(texts(&d)[0].2, 40.0);
+        // A real table's parts stay in it.
+        let d = lay("<table><tr><td>a<td>b</table>", &css, 300.0);
+        assert_eq!(texts(&d)[0].2, texts(&d)[1].2);
     }
 
     #[test]

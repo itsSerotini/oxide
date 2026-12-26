@@ -9,6 +9,7 @@
 //!   origin/importance ordering, inheritance, custom properties, computed values.
 
 pub mod animate;
+pub mod color;
 pub mod cssom;
 pub mod dependence;
 pub mod easing;
@@ -20,6 +21,7 @@ pub mod parser;
 pub mod selector;
 pub mod serialize;
 pub mod sheets;
+pub mod srcset;
 pub mod style;
 pub mod tokenizer;
 pub mod values;

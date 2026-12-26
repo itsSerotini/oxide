@@ -14,17 +14,21 @@ struct Inst {
     @location(1) uv: vec4<f32>,
     @location(2) clip: vec4<f32>,
     @location(3) tint: vec4<f32>,
-    // radius, opacity, mode (0 image, 1 mask), unused
+    // opacity, mode (0 image, 1 mask), how much it is shrunk (log2: the mipmap), tiled
     @location(4) params: vec4<f32>,
+    // A rounded rect that cuts it off, and its corners.
+    @location(5) round: vec4<f32>,
+    @location(6) radii: vec4<f32>,
 };
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) @interpolate(flat) rect: vec4<f32>,
+    @location(2) @interpolate(flat) round: vec4<f32>,
     @location(3) @interpolate(flat) clip: vec4<f32>,
     @location(4) @interpolate(flat) tint: vec4<f32>,
     @location(5) @interpolate(flat) params: vec4<f32>,
+    @location(6) @interpolate(flat) radii: vec4<f32>,
 };
 
 @vertex
@@ -36,11 +40,12 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     var out: VOut;
     out.pos = vec4<f32>(p.x / g.screen.x * 2.0 - 1.0, 1.0 - p.y / g.screen.y * 2.0, 0.0, 1.0);
     out.uv = mix(inst.uv.xy, inst.uv.zw, corner);
-    out.rect = r;
+    out.round = inst.round * s;
+    out.radii = inst.radii * s;
     // Clips that end in the middle of a pixel do so wherever they are scrolled to.
     out.clip = inst.clip * s - vec4<f32>(1.0 / 1024.0);
     out.tint = inst.tint;
-    out.params = vec4<f32>(inst.params.x * s, inst.params.y, inst.params.z, 0.0);
+    out.params = inst.params;
     return out;
 }
 
@@ -57,17 +62,27 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         discard;
     }
     var cov = 1.0;
-    if (in.params.x > 0.0) {
-        let half = in.rect.zw * 0.5;
-        let d = sd_rrect(in.pos.xy, in.rect.xy + half, half, min(in.params.x, min(half.x, half.y)));
-        cov = clamp(0.5 - d, 0.0, 1.0);
+    if (any(in.radii > vec4<f32>(0.0))) {
+        let half = in.round.zw * 0.5;
+        let c = in.round.xy + half;
+        // The corner this is nearest to.
+        let right = in.pos.x >= c.x;
+        let r = select(select(in.radii.x, in.radii.y, right), select(in.radii.w, in.radii.z, right), in.pos.y >= c.y);
+        cov = clamp(0.5 - sd_rrect(in.pos.xy, c, half, min(r, min(half.x, half.y))), 0.0, 1.0);
     }
-    let texel = textureSample(tex, samp, in.uv);
-    if (in.params.z > 0.5) {
+    var uv = in.uv;
+    let lod = in.params.z;
+    if (in.params.w < 0.5) {
+        // Not tiled: the other side doesn't show at the edges.
+        let edge = min(0.5 * exp2(ceil(lod)) / vec2<f32>(textureDimensions(tex)), vec2<f32>(0.5));
+        uv = clamp(uv, edge, 1.0 - edge);
+    }
+    let texel = textureSampleLevel(tex, samp, uv, lod);
+    if (in.params.y > 0.5) {
         // Mask: the texture's alpha cuts out the (straight-alpha) tint colour.
-        let a = texel.a * in.tint.a * in.params.y * cov;
+        let a = texel.a * in.tint.a * in.params.x * cov;
         return vec4<f32>(in.tint.rgb * a, a);
     }
     // Texels are premultiplied.
-    return texel * (in.params.y * cov);
+    return texel * (in.params.x * cov);
 }

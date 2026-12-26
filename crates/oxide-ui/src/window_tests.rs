@@ -1101,3 +1101,243 @@ fn keys_go_to_the_tab_in_front() {
     let gone = TabId(oxide_core::frames::FRAME_ID_BASE + 7);
     assert_eq!(s.key_target(Some(gone)), Some(second));
 }
+
+mod pictures {
+    use super::*;
+    use oxide_core::ipc::Blob;
+    use oxide_core::page::Page;
+    use oxide_core::picture::{Movement, Picture, PictureJob, PictureKind};
+    use oxide_gfx::ImageDraw;
+
+    /// Every picture is 40 by 20 and has three frames of 0.1 s.
+    fn answers(w: &Window) {
+        let page = w.shell.page_of(w.tab).unwrap().1.clone();
+        let store = Arc::downgrade(&page.images);
+        page.images.open(move |job| {
+            let Some(store) = store.upgrade() else { return };
+            match job {
+                PictureJob::Decode { id, .. } => {
+                    let (width, height, pixels) = (40.0, 20.0, Blob(vec![200; 40 * 20 * 4]));
+                    let moving = Some(Movement { plays: None, delay: 100 });
+                    store.answer(id, Some(Picture { width, height, raster_width: 40, raster_height: 20, pixels, moving }));
+                }
+                PictureJob::Frames { id, from, count } => {
+                    // (Not while the store asks.)
+                    std::thread::spawn(move || {
+                        for index in from..from + count {
+                            if index == 3 {
+                                store.frame_end(id, 3);
+                                return;
+                            }
+                            store.frame(id, index, 100, vec![index as u8; 40 * 20 * 4]);
+                        }
+                    });
+                }
+                PictureJob::Forget(_) => {}
+            }
+        });
+    }
+
+    /// A page whose pictures are all there.
+    fn window(html: &str) -> Window {
+        let mut w = Window::new(html);
+        answers(&w);
+        let page = w.shell.page_of(w.tab).unwrap().1.clone();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for url in oxide_core::image::image_urls(&page) {
+            // (Answered at once.)
+            let there = std::pin::pin!(page.images.decode(url, vec![0], PictureKind::Raster, true)).poll(&mut cx);
+            assert_eq!(there, std::task::Poll::Ready(Some((40.0, 20.0))));
+        }
+        w.frame();
+        w.frame();
+        w
+    }
+
+    /// The page's pictures as painted: places in the page, and which part of the texture.
+    fn painted(w: &Window) -> Vec<(ImageDraw, (f32, f32, f32, f32))> {
+        let v = w.view();
+        let all = w.scene.layers().iter().flat_map(|l| &l.images).map(|(_, d)| d.clone());
+        let pages = all.filter(|d| (d.width, d.height) == (40, 20) || d.id >> 63 == 1);
+        pages.map(|d| (d.clone(), (d.rect.x - v.x, d.rect.y - v.y, d.rect.w, d.rect.h))).collect()
+    }
+
+    fn places(w: &Window) -> Vec<(f32, f32, f32, f32)> {
+        painted(w).into_iter().map(|d| d.1).collect()
+    }
+
+    const PIC: &str = "https://p.test/a.gif";
+
+    fn update(w: &mut Window, change: impl FnOnce(&mut Page)) {
+        let mut page = (*w.shell.page_of(w.tab).unwrap().1).clone();
+        change(&mut page);
+        let nav = w.shell.browser.tab(w.tab).unwrap().nav;
+        w.shell.browser.apply_load_event(LoadEvent::Updated { tab: w.tab, nav, page: Arc::new(page) });
+    }
+
+    #[test]
+    fn moving_ones_take_a_frame_each_time_they_change() {
+        for html in [format!("<img src={PIC}>"), format!("<div style='width:40px;height:20px;background:url({PIC})'></div>")] {
+            let mut w = window(&html);
+            let layout = w.shell.layouts[&w.tab].list.clone();
+            let version = |w: &Window| painted(w)[0].0.version;
+            let mut seen = vec![version(&w)];
+            for _ in 0..12 {
+                // Between two of its frames there is nothing to paint.
+                let next = w.wake.expect("another frame is due");
+                assert!(!w.animates && !w.acted && next <= Instant::now() + std::time::Duration::from_millis(101));
+                std::thread::sleep(next.saturating_duration_since(Instant::now()) + std::time::Duration::from_millis(3));
+                w.frame();
+                if w.wake.is_none() {
+                    // The frame wasn't there yet: its coming wakes the window.
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    w.frame();
+                }
+                seen.push(version(&w));
+            }
+            assert!(seen.windows(2).all(|v| v[1] == (v[0] + 1) % 3), "{seen:?}");
+            assert_eq!(painted(&w).iter().map(|d| d.0.id).collect::<std::collections::HashSet<_>>().len(), 1, "one texture");
+            assert!(Arc::ptr_eq(&layout, &w.shell.layouts[&w.tab].list), "no layout was needed");
+            // Someone who wants less motion: it stands still.
+            update(&mut w, |p| p.media.reduced_motion = true);
+            w.frame();
+            w.frame();
+            assert!(w.wake.is_none() && !w.animates && version(&w) == 0);
+        }
+    }
+
+    #[test]
+    fn out_of_view_they_cost_nothing() {
+        let far = "<p style='height:3000px'></p>";
+        for html in [
+            format!("{far}<img src={PIC}>"),
+            format!("{far}<div style='width:40px;height:20px;background:url({PIC})'></div>"),
+            // Beside the page, cut off, and scrolled away in a box.
+            format!("<img src={PIC} style='position:absolute;left:-100px'>"),
+            format!("<div style='overflow:hidden;height:30px'><p style='height:90px'></p><img src={PIC}></div>"),
+            format!(
+                "<div style='overflow:hidden;width:30px'><div style='margin-left:50px;width:40px;height:20px;background:url({PIC})'></div></div>"
+            ),
+        ] {
+            let w = window(&html);
+            assert!(w.wake.is_none() && !w.animates && !w.acted, "{html}");
+        }
+        // In a tab that isn't shown.
+        let mut w = window(&format!("<img src={PIC}>"));
+        assert!(w.wake.is_some());
+        let first = w.tab;
+        Window::add(&mut w.shell, "<p>other</p>");
+        w.frame();
+        w.frame();
+        w.frame();
+        assert!(w.wake.is_none() && !w.animates, "{first:?}");
+    }
+
+    #[test]
+    fn pictures_fit_their_box() {
+        let at = |css: &str| {
+            let w = window(&format!("<img src={PIC} style='display:block;width:100px;height:100px;{css}'>"));
+            let (d, place) = painted(&w).remove(0);
+            (place, d.clip.w.min(d.round.w), d.radii)
+        };
+        assert_eq!(at("").0, (0.0, 0.0, 100.0, 100.0));
+        assert_eq!(at("object-fit:contain").0, (0.0, 25.0, 100.0, 50.0));
+        assert_eq!(at("object-fit:cover").0, (-50.0, 0.0, 200.0, 100.0));
+        assert_eq!(at("object-fit:cover").1, 100.0, "cut off at its box");
+        assert_eq!(at("object-fit:none").0, (30.0, 40.0, 40.0, 20.0));
+        assert_eq!(at("object-fit:scale-down").0, (30.0, 40.0, 40.0, 20.0));
+        assert_eq!(at("object-fit:none;object-position:right 5px").0, (60.0, 5.0, 40.0, 20.0));
+        let (place, _, radii) = at("object-fit:contain;border-radius:8px;padding:3px;box-sizing:border-box;background:none");
+        assert_eq!((place, radii), ((3.0, 26.5, 94.0, 47.0), [5.0; 4]));
+    }
+
+    #[test]
+    fn dense_pictures_are_smaller() {
+        // (Through a window of one pixel to the px.)
+        let w = window("<img srcset='https://p.test/a.gif 0.5x'><img src=https://p.test/b.gif>");
+        let sizes: Vec<(f32, f32)> = places(&w).iter().map(|p| (p.2, p.3)).collect();
+        assert_eq!(sizes, [(80.0, 40.0), (40.0, 20.0)]);
+    }
+
+    #[test]
+    fn backgrounds_repeat_as_they_say() {
+        let at = |css: &str| {
+            let w = window(&format!("<div style='width:100px;height:50px;{css}'></div>"));
+            painted(&w).into_iter().map(|(d, p)| (p, d.uv)).collect::<Vec<_>>()
+        };
+        let one = [0.0, 0.0, 1.0, 1.0];
+        let bg = |s: &str| at(&format!("background:url({PIC}) {s}"));
+        assert_eq!(bg(""), [((0.0, 0.0, 100.0, 50.0), [0.0, 0.0, 2.5, 2.5])]);
+        assert_eq!(bg("no-repeat 10px 5px"), [((10.0, 5.0, 40.0, 20.0), one)]);
+        assert_eq!(bg("no-repeat right bottom / 20px"), [((80.0, 40.0, 20.0, 10.0), one)]);
+        assert_eq!(bg("no-repeat 50% / cover"), [((0.0, 0.0, 100.0, 50.0), one)]);
+        // Two fit, with room between them; and three, a little smaller.
+        assert_eq!(
+            bg("space"),
+            [
+                ((0.0, 0.0, 40.0, 20.0), one),
+                ((60.0, 0.0, 40.0, 20.0), one),
+                ((0.0, 30.0, 40.0, 20.0), one),
+                ((60.0, 30.0, 40.0, 20.0), one)
+            ]
+        );
+        let (_, uv) = bg("round")[0];
+        assert!((uv[2] - 3.0).abs() < 1e-4 && (uv[3] - 3.0).abs() < 1e-4, "{uv:?}");
+        // Several, the first in front; and a gradient of a size of its own.
+        let all = at(&format!("background:url({PIC}) no-repeat,linear-gradient(red,blue) 0 0 / 10px 10px"));
+        assert_eq!(all, [((0.0, 0.0, 100.0, 50.0), [0.0, 0.0, 10.0, 5.0]), ((0.0, 0.0, 40.0, 20.0), one)]);
+        // Any number of tiles, and none at all.
+        assert_eq!(bg("space 0 0 / 1px 1px;width:3000px;height:3000px").len(), 4096);
+        assert_eq!(bg("0 0 / 0 0").len() + bg("0 0 / 1e-30px 1e30px").len(), 0);
+        for odd in ["1e30px 1e30px / 1px", "0 0 / 1e30px", "round 0 0 / 1e30px", "space 0 0 / 1e30px 1px", "-1e30px 0"] {
+            for (p, _) in bg(odd) {
+                assert!([p.0, p.1, p.2, p.3].iter().all(|v| v.is_finite()), "{odd}: {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fixed_background_stays_where_the_window_is() {
+        let mut w = window(&format!("<div style='height:3000px;background:url({PIC}) no-repeat fixed 10px 20px'></div>"));
+        assert_eq!(places(&w), [(10.0, 20.0, 40.0, 20.0)]);
+        w.wheel(20.0, 50.0, 48.0);
+        (0..30).for_each(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            w.frame();
+        });
+        assert!(w.page_at() > 0.0);
+        assert_eq!(places(&w), [(10.0, 20.0, 40.0, 20.0)]);
+        // One of the page's scrolls with it.
+        let mut w = window(&format!("<body style='height:3000px;background:url({PIC}) no-repeat'>"));
+        w.wheel(20.0, 50.0, 10.0);
+        (0..30).for_each(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            w.frame();
+        });
+        assert_eq!((w.page_at(), places(&w)), (10.0, vec![(0.0, -10.0, 40.0, 20.0)]));
+    }
+
+    #[test]
+    fn what_is_behind_a_dark_page_is_dark() {
+        let behind = |css: &str, dark: bool| {
+            let mut w = Window::new(&format!("<style>:root{{{css}}}</style><p>x</p>"));
+            let media = oxide_css::media::MediaContext { dark, ..Default::default() };
+            update(&mut w, |p| {
+                p.media = media;
+                let sheets: Vec<&oxide_css::Stylesheet> = p.sheets.iter().collect();
+                let cx = oxide_css::StyleContext { media, ..Default::default() };
+                p.styles = Arc::new(oxide_css::compute_styles(&p.document, &sheets, &cx));
+            });
+            w.frame();
+            w.frame();
+            let v = w.view();
+            let quads = w.scene.layers().iter().flat_map(|l| &l.under).map(|q| q.looks());
+            let c = quads.filter(|(r, _)| r.x == v.x && r.w == v.w && r.h == v.h).last().unwrap().1;
+            c.map(|v| (v * 255.0).round() as u8)
+        };
+        assert_eq!(behind("color-scheme:light dark", true), [0x12, 0x12, 0x12, 255]);
+        assert_eq!(behind("color-scheme:light dark", false), [255; 4]);
+        assert_eq!(behind("", true), [255; 4]);
+        assert_eq!(behind("color-scheme:dark;background:rgb(1,2,3)", true), [1, 2, 3, 255]);
+    }
+}

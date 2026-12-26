@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use oxide_core::image::{DecodedImage, rasterize_svg};
+use oxide_core::image::{DecodedImage, own_svg};
 use oxide_gfx::{ImageDraw, Rect};
 
 use crate::ui::Ui;
@@ -49,7 +49,7 @@ thread_local! {
 
 /// The asset rasterised with its longer side `px` pixels, cached per thread.
 pub fn raster(brand: Brand, px: u32) -> Option<Arc<DecodedImage>> {
-    CACHE.with(|c| c.borrow_mut().entry((brand, px)).or_insert_with(|| rasterize_svg(brand.svg(), px).map(Arc::new)).clone())
+    CACHE.with(|c| c.borrow_mut().entry((brand, px)).or_insert_with(|| own_svg(brand.svg(), px).map(Arc::new)).clone())
 }
 
 /// Draws `brand` fitted into `rect` (aspect preserved, centred).
@@ -70,7 +70,8 @@ pub fn draw(ui: &mut Ui, brand: Brand, rect: Rect, opacity: f32) {
         rect: dst,
         uv: [0.0, 0.0, 1.0, 1.0],
         clip: Rect::EVERYTHING,
-        radius: 0.0,
+        round: dst,
+        radii: [0.0; 4],
         opacity,
         mask: None,
     });
@@ -78,7 +79,7 @@ pub fn draw(ui: &mut Ui, brand: Brand, rect: Rect, opacity: f32) {
 
 /// The window and taskbar icon (straight-alpha RGBA, as winit expects).
 pub fn window_icon() -> Option<winit::window::Icon> {
-    let img = rasterize_svg(ICON_SVG, 256)?;
+    let img = own_svg(ICON_SVG, 256)?;
     let mut rgba = img.pixels.to_vec();
     for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;

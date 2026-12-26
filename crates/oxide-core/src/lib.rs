@@ -20,6 +20,7 @@ pub mod loader;
 pub mod media;
 pub mod origin;
 pub mod page;
+pub mod picture;
 pub mod profile;
 pub mod renderer;
 pub mod sampler;

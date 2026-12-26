@@ -408,13 +408,13 @@ pub fn color_from(c: &CV) -> Option<ColorValue> {
             "rgb" | "rgba" => rgb_fn(args).map(ColorValue::Rgba),
             "hsl" | "hsla" => hsl_fn(args).map(ColorValue::Rgba),
             "hwb" => hwb_fn(args).map(ColorValue::Rgba),
-            // `light-dark(a, b)`: pages render in their light scheme until
-            // `color-scheme` is wired to the browser appearance.
+            // Which side it is depends on the element: the cascade puts that one in
+            // (`crate::color::settle`), and this is for what isn't one's.
             "light-dark" => {
                 let first = args.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
                 color(first)
             }
-            _ => None, // lab(), oklch(), color-mix(): invalid → declaration ignored
+            _ => crate::color::function(c).map(ColorValue::Rgba),
         },
         _ => None,
     }
@@ -480,7 +480,7 @@ fn rgb_fn(args: &[CV]) -> Option<Rgba> {
     Some(Rgba { r: channel(v[0])?, g: channel(v[1])?, b: channel(v[2])?, a: alpha(a)? })
 }
 
-fn hue(c: &CV) -> Option<f32> {
+pub(crate) fn hue(c: &CV) -> Option<f32> {
     Some(match c {
         CV::Token(Token::Number(n)) => *n,
         CV::Token(Token::Dimension(n, u)) => match u.as_str() {
@@ -726,7 +726,7 @@ mod tests {
         assert_eq!(c("hsl(120deg 100% 25%)"), Some(Rgba::rgb(0x008000)));
         assert_eq!(c("hsl(0, 100%, 50%)"), Some(Rgba::rgb(0xff0000)));
         assert_eq!(c("#12345"), None);
-        assert_eq!(c("oklch(0.5 0.1 20)"), None);
+        assert_eq!(c("frobnicate(0.5 0.1 20)"), None);
         assert_eq!(c("light-dark(#eee, #222)"), Some(Rgba::rgb(0xeeeeee)));
     }
 

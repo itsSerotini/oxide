@@ -37,7 +37,9 @@ use crate::devtools::{ConsoleSource, SharedLog};
 use crate::files::Files;
 pub use crate::guard::Queued;
 use crate::guard::{Budget, Events, INBOUND, MAX_URL, Outbox, REQUESTS, Rate, Ticket};
-use crate::ipc::{FetchRequest, FormPost, FromPage, MAX_FROM_PAGE, MotionUpdate, PageInit, ToPage, frame, read_sized, write_frame};
+use crate::ipc::{
+    FetchRequest, FormPost, FromPage, MAX_FROM_PAGE, MotionUpdate, PageInit, PicturePixels, ToPage, frame, read_sized, write_frame,
+};
 pub use crate::ipc::{HostMsg, PointerAsk};
 use crate::loader::{LoadEvent, Waker};
 use crate::origin::Principal;
@@ -85,7 +87,12 @@ impl PageSender {
         match &self.to {
             Sink::Thread(tx) => match msg {
                 // Thread renderers read cookies and sync modules directly.
-                ToPage::Cookie(_) | ToPage::Module(..) | ToPage::Script(..) | ToPage::FileRead(..) | ToPage::Sheet(..) => true,
+                ToPage::Cookie(_)
+                | ToPage::Module(..)
+                | ToPage::Script(..)
+                | ToPage::FileRead(..)
+                | ToPage::PictureRead(..)
+                | ToPage::Sheet(..) => true,
                 msg => tx.send((self.doc, msg)).is_ok(),
             },
             Sink::Process(out) => frame(&(self.doc, msg)).is_ok_and(|f| out.send(f)),
@@ -167,6 +174,8 @@ pub struct ScriptHandle {
     child: Option<crate::sandbox::Child>,
     closing: Arc<AtomicBool>,
     documents: Arc<Documents>,
+    /// Its pictures, which its renderer decodes.
+    images: Arc<crate::image::ImageStore>,
     principal: Principal,
     /// The page the user is on.
     top: Url,
@@ -236,6 +245,7 @@ impl Drop for ScriptHandle {
     fn drop(&mut self) {
         // An exit we caused isn't a crash.
         self.closing.store(true, Ordering::SeqCst);
+        self.images.close();
         self.documents.routes().remove(&self.to_page.doc);
         self.documents.files.forget(self.to_page.doc);
         if self.is_attached() {
@@ -286,6 +296,8 @@ struct ThreadLink {
     page: Principal,
     asker: Asker,
     sheets: Arc<oxide_css::sheets::SheetStore>,
+    images: Arc<crate::image::ImageStore>,
+    players: Arc<crate::media::MediaHub>,
 }
 
 impl Link for ThreadLink {
@@ -307,6 +319,10 @@ impl Link for ThreadLink {
 
     fn read_file(&self, file: oxide_js::FileId, start: u64, len: u64) -> Option<Vec<u8>> {
         self.documents.upgrade()?.files.read(file, start, len)
+    }
+
+    fn read_picture(&self, url: &str) -> Option<PicturePixels> {
+        self.images.pixels(&self.players, url)
     }
 
     fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<SheetPart>>> {
@@ -380,6 +396,8 @@ pub fn spawn(
             page: page.principal.clone(),
             asker: page.asker.clone(),
             sheets: page.sheet_store.clone(),
+            images: page.images.clone(),
+            players: page.players.clone(),
         })
     });
     documents.routes().insert(doc, Route { broker: broker_tx.clone(), link: link.clone() });
@@ -408,7 +426,13 @@ pub fn spawn(
             (sender, Some(child))
         }
     };
-    let (principal, top) = (page.principal.clone(), page.asker.top.clone());
+    let (principal, top, images) = (page.principal.clone(), page.asker.top.clone(), page.images.clone());
+    images.open({
+        let to_page = to_page.clone();
+        move |job| {
+            to_page.send(ToPage::Picture(job));
+        }
+    });
     let page_for_images = page.clone();
     let broker = Broker {
         files: documents.files.clone(),
@@ -440,7 +464,7 @@ pub fn spawn(
         sockets: Default::default(),
         restyler: Restyler::default(),
         svgs: Default::default(),
-        initial_images: crate::image::image_urls(&page_for_images).into_iter().map(String::from).collect(),
+        initial_images: crate::image::image_urls(&page_for_images).into_iter().collect(),
         images_requested: Default::default(),
         images_awaited: Default::default(),
         media_fetches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -472,7 +496,7 @@ pub fn spawn(
             }
         })
         .ok()?;
-    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing, documents, principal, top })
+    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing, documents, images, principal, top })
 }
 
 /// Starts `exe --renderer`, sends it the page and pumps its messages to the broker.
@@ -619,10 +643,7 @@ impl Broker {
         if self.move_on(None, &p.styles, &p.document, MotionUpdate::default()) {
             self.publish_motion();
         }
-        if crate::svg::rasterize_inline(&p.document, &p.styles, &p.images, &mut self.svgs) {
-            self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
-            (self.wake)();
-        }
+        self.draw_svgs(&p);
         loop {
             // Wake up at least every watchdog tick, messages or not, and more often while
             // media plays (the renderer hears its clocks from here).
@@ -649,6 +670,7 @@ impl Broker {
                 return;
             }
             self.settle_awaited_images();
+            self.page.images.tidy(clock());
             self.send_motion_events();
             for (player, epoch, time, playing) in self.page.players.due_reports() {
                 self.to_page.send(ToPage::Host(HostMsg::MediaClock { player, epoch, time, playing }));
@@ -681,14 +703,15 @@ impl Broker {
     /// The page shows image `url` (untrusted: any string). Answers at once if the image
     /// is settled, waits for the page loader if it's fetching it, else fetches it.
     fn load_image(&mut self, url: String) {
-        let parsed = Url::parse(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "data"));
-        let Some(u) = parsed else {
+        // (As the browser itself would write it.)
+        let parsed = oxide_css::srcset::Source::of_key(&url).filter(|(u, _)| matches!(u.scheme(), "http" | "https" | "data"));
+        let Some(u) = parsed.map(|(u, cors)| oxide_css::srcset::Source::key(&u, cors)) else {
             self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size: None }));
             return;
         };
-        if let Some(size) = self.page.images.outcome(u.as_str()) {
+        if let Some(size) = self.page.images.outcome(&u) {
             self.to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size }));
-        } else if self.initial_images.contains(u.as_str()) {
+        } else if self.initial_images.contains(&u) {
             // Answered when the page loader settles it (`settle_awaited_images`).
             if self.images_awaited.len() < MAX_PAGE_IMAGES {
                 self.images_awaited.insert(url);
@@ -722,7 +745,7 @@ impl Broker {
     /// `<img>`s scripts added).
     fn fetch_new_images(&mut self, snapshot: &Page) {
         for u in crate::image::image_urls(snapshot) {
-            if !self.initial_images.contains(u.as_str()) && snapshot.images.outcome(u.as_str()).is_none() {
+            if !self.initial_images.contains(&u) && snapshot.images.outcome(&u).is_none() {
                 self.fetch_image(u);
             }
         }
@@ -730,20 +753,31 @@ impl Broker {
 
     /// Fetches and decodes an image into the page's store (once), then repaints and
     /// tells the page what became of it.
-    fn fetch_image(&mut self, url: Url) {
-        if self.images_requested.len() >= MAX_PAGE_IMAGES || !self.images_requested.insert(url.to_string()) {
+    fn fetch_image(&mut self, url: String) {
+        if self.images_requested.len() >= MAX_PAGE_IMAGES || !self.images_requested.insert(url.clone()) {
             return;
         }
-        let (net, asker, images) = (self.net.clone(), self.page.asker.clone(), self.page.images.clone());
+        let (net, page) = (self.net.clone(), self.page.clone());
         let (events, wake, to_page, tab, nav) = (self.events.clone(), self.wake.clone(), self.to_page.clone(), self.tab, self.nav);
         self.rt.spawn(async move {
-            let size = crate::image::fetch_image(&net, &url, &asker, &images).await;
+            let size = crate::image::fetch_image(&net, &url, &page).await;
+            drop(page);
             if size.is_some() {
                 events.send_now(LoadEvent::ImagesUpdated { tab, nav });
                 wake();
             }
-            to_page.send(ToPage::Host(HostMsg::ImageLoaded { url: url.into(), size }));
+            to_page.send(ToPage::Host(HostMsg::ImageLoaded { url, size }));
         });
+    }
+
+    /// Has the inline SVGs drawn that look different than they did.
+    fn draw_svgs(&mut self, page: &Page) {
+        let (events, wake, tab, nav) = (self.events.clone(), self.wake.clone(), self.tab, self.nav);
+        let drawn = move || {
+            events.send_now(LoadEvent::ImagesUpdated { tab, nav });
+            wake();
+        };
+        crate::svg::rasterize_inline(&page.document, &page.styles, &page.images, &mut self.svgs, &(Arc::new(drawn) as Arc<_>));
     }
 
     /// Fetches a stylesheet into the page's store (once).
@@ -801,7 +835,7 @@ impl Broker {
         let animations = self.motion.animations().clone();
         let snapshot = Arc::new(Page { styles, animations, sheets: Arc::new(sheets), scripts: Arc::new(Vec::new()), ..(*p).clone() });
         self.page = snapshot.clone();
-        crate::svg::rasterize_inline(&snapshot.document, &snapshot.styles, &snapshot.images, &mut self.svgs);
+        self.draw_svgs(&snapshot);
         self.fetch_new_images(&snapshot);
         self.fetch_new_fonts(&snapshot);
         tracing::debug!(tab = self.tab.0, ms = t.elapsed().as_secs_f32() * 1000.0, "restyled for a stylesheet");
@@ -877,6 +911,18 @@ impl Broker {
                         self.report_unresponsive(false);
                     }
                 }
+                // What came of pictures: nothing the updates before it have a part in.
+                BrokerMsg::Page(FromPage::Picture(id, picture), _) => self.page.images.answer(id, picture.map(|p| *p)),
+                BrokerMsg::Page(FromPage::Frame { id, index, delay, pixels }, _) => {
+                    if self.page.images.frame(id, index, delay, pixels.0) {
+                        self.show_images();
+                    }
+                }
+                BrokerMsg::Page(FromPage::FrameEnd { id, total }, _) => {
+                    if self.page.images.frame_end(id, total) {
+                        self.show_images();
+                    }
+                }
                 BrokerMsg::Page(FromPage::OutOfMemory, _) => {
                     let reason = "the page ran out of memory".to_string();
                     tracing::warn!(tab = self.tab.0, url = %self.page.url, "{reason}");
@@ -927,6 +973,12 @@ impl Broker {
             self.resize(m);
         }
         true
+    }
+
+    /// The page's pictures look different.
+    fn show_images(&self) {
+        self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
+        (self.wake)();
     }
 
     /// Opens a page's WebSocket on the shared runtime. At most 255 per page; ids are
@@ -997,6 +1049,7 @@ impl Broker {
             return;
         }
         let end = end.min(start.saturating_add(MAX_MEDIA_FETCH));
+        let players = self.page.players.clone();
         let prev = self.media_fetches.fetch_add(1, Ordering::Relaxed);
         if prev >= MAX_MEDIA_CONCURRENT {
             self.media_fetches.fetch_sub(1, Ordering::Relaxed);
@@ -1006,7 +1059,12 @@ impl Broker {
         let (net, page, asker, counter) =
             (self.net.clone(), self.page.principal.url().clone(), self.page.asker.clone(), self.media_fetches.clone());
         self.rt.spawn(async move {
-            let result = fetch_media_range(&net, parsed, &page, &asker, start, end).await;
+            let result = fetch_media_range(&net, parsed, &page, &asker, start, end).await.map(|(chunk, own)| {
+                if !own {
+                    players.taint(player);
+                }
+                chunk
+            });
             counter.fetch_sub(1, Ordering::Relaxed);
             to_page.send(ToPage::Host(HostMsg::MediaData { player, id, result }));
         });
@@ -1085,6 +1143,7 @@ impl Broker {
                 );
             }
             FromPage::Update { .. } => unreachable!("updates are batched in run()"),
+            FromPage::Picture(..) | FromPage::Frame { .. } | FromPage::FrameEnd { .. } => {} // `run_batch` has these
             FromPage::Navigate { url, post, replace, sandbox } => {
                 // Where a page may lead, and nothing of the browser's own.
                 let to = Url::parse(&url).or_else(|_| self.page.url.join(&url)).ok();
@@ -1209,6 +1268,9 @@ impl Broker {
                 });
             }
             FromPage::LoadImage(url) => self.load_image(url),
+            FromPage::ReadPictureSync { id, url } => {
+                self.to_page.send(ToPage::PictureRead(id, self.page.images.pixels(&self.page.players, &url)));
+            }
             FromPage::LoadSheet(url) => self.load_sheet(url),
             FromPage::GetSheetSync(url) => {
                 let parts = self.page.sheet_store.parts(&url);
@@ -1380,6 +1442,7 @@ impl Broker {
                 // Untrusted: a canvas of this page, with exactly the pixels its size needs.
                 let p = &self.page;
                 let is_canvas = p.document.get_element(node).is_some_and(|e| &*e.name == "canvas");
+                let pixels = pixels.0;
                 let area = width as u64 * height as u64;
                 if is_canvas && area > 0 && area <= 4096 * 4096 && width.max(height) <= 8192 && pixels.len() as u64 == area * 4 {
                     let img = crate::image::DecodedImage {
@@ -1390,6 +1453,7 @@ impl Broker {
                         raster_width: width,
                         raster_height: height,
                         pixels: pixels.into(),
+                        clean: false,
                     };
                     p.images.insert_quiet(crate::image::canvas_key(node), Arc::new(img));
                     self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
@@ -1433,11 +1497,22 @@ impl Broker {
         let size_changed = (p.media.width, p.media.height) != (media.width, media.height);
         let text = |m: &oxide_css::media::MediaContext| (m.font_size, m.min_font_size);
         let restyle = (size_changed && sized.units)
+            // (`light-dark()`, `color-scheme` and system colours need no media query.)
+            || p.media.dark != media.dark
             || text(&p.media) != text(&media)
             || oxide_css::dependence::media_results(&all, &p.media) != oxide_css::dependence::media_results(&all, &media);
         if !restyle {
-            // Nothing visible changes; later restyles use the new media.
-            self.page = Arc::new(Page { media, styles: Arc::new(p.styles.same_for(media)), ..(*p).clone() });
+            // Later restyles use the new media, and now perhaps some pictures.
+            let sources = self.sources(&p, &p.document, &p.url, media);
+            let page = Arc::new(Page { media, styles: Arc::new(p.styles.same_for(media)), sources, ..(*p).clone() });
+            self.page = page.clone();
+            // (Moving pictures stop or go on.)
+            if page.sources != p.sources || p.media.reduced_motion != media.reduced_motion {
+                let page = Arc::new(Page { scripts: Arc::new(Vec::new()), ..(*page).clone() });
+                self.fetch_new_images(&page);
+                self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page });
+                (self.wake)();
+            }
             return;
         }
         let t = Instant::now();
@@ -1445,11 +1520,26 @@ impl Broker {
         let styles = Arc::new(self.restyler.style(&p.document, &refs, &ctx));
         self.move_on(Some(&p.styles), &styles, &p.document, MotionUpdate::default());
         let animations = self.motion.animations().clone();
-        let snapshot = Arc::new(Page { media, styles, animations, scripts: Arc::new(Vec::new()), ..(*p).clone() });
+        let sources = self.sources(&p, &p.document, &p.url, media);
+        let snapshot = Arc::new(Page { media, styles, animations, sources, scripts: Arc::new(Vec::new()), ..(*p).clone() });
         self.page = snapshot.clone();
+        self.fetch_new_images(&snapshot);
         tracing::debug!(tab = self.tab.0, width = media.width, ms = t.elapsed().as_secs_f32() * 1000.0, "restyled for the viewport");
         self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
         (self.wake)();
+    }
+
+    /// What the `<img>`s of a document that follows on `p` show.
+    fn sources(
+        &self,
+        p: &Page,
+        doc: &oxide_html::Document,
+        url: &Url,
+        media: oxide_css::media::MediaContext,
+    ) -> Arc<crate::image::Sources> {
+        // (`about:` pages have their creator's base.)
+        let base = oxide_css::sheets::base_url(doc, if url.scheme() == "about" { &p.loaded_from } else { url });
+        Arc::new(crate::image::Sources::of(doc, &base, &media, Some((&p.sources, &p.media)), &p.images))
     }
 
     /// Starts and stops the animations a restyle does, and tells the page's process. True if
@@ -1529,6 +1619,7 @@ impl Broker {
         let moved = self.move_on(Some(&p.styles), &styles, &document, motion);
         // Hovering things no rule styles changes nothing on screen.
         let visible = dom || moved || restyled != 0 || form != *p.form || url != p.url;
+        let sources = if dom { self.sources(&p, &document, &url, p.media) } else { p.sources.clone() };
         let snapshot = Arc::new(Page {
             url,
             principal: p.principal.clone(),
@@ -1545,6 +1636,7 @@ impl Broker {
             animations: self.motion.animations().clone(),
             form: if form == *p.form { p.form.clone() } else { Arc::new(form) },
             stats: p.stats.clone(),
+            sources,
             images: p.images.clone(),
             fonts: p.fonts.clone(),
             players: p.players.clone(),
@@ -1557,16 +1649,12 @@ impl Broker {
             scripts: Arc::new(Vec::new()),
         });
         self.page = snapshot.clone();
-        let svgs = crate::svg::rasterize_inline(&snapshot.document, &snapshot.styles, &snapshot.images, &mut self.svgs);
+        self.draw_svgs(&snapshot);
         self.fetch_new_images(&snapshot);
         if !Arc::ptr_eq(&snapshot.sheets, &p.sheets) {
             self.fetch_new_fonts(&snapshot);
         }
         if !visible {
-            if svgs {
-                self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
-                (self.wake)();
-            }
             return;
         }
         tracing::debug!(tab = self.tab.0, dom, restyled, ms = t.elapsed().as_secs_f32() * 1000.0, "page snapshot");
@@ -1831,8 +1919,34 @@ async fn js_fetch(
     })
 }
 
+/// An `<img crossorigin>`'s file and its media type, if the page may read it: from its own
+/// origin, or from one that lets it.
+pub(crate) async fn fetch_cors_image(
+    net: &NetClient,
+    url: &Url,
+    credentials: bool,
+    page: &Url,
+    asker: &Asker,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    let req = JsFetch {
+        url: url.to_string(),
+        method: "GET".into(),
+        body: None,
+        headers: Vec::new(),
+        mode: "cors".into(),
+        credentials: if credentials { "include" } else { "same-origin" }.into(),
+    };
+    let r = js_fetch(net, req, None, Destination::Image, page, asker).await?;
+    if !(200..300).contains(&r.status) {
+        return Err(format!("HTTP {}", r.status));
+    }
+    let mime = r.headers.into_iter().find(|(k, _)| k == "content-type").map(|(_, v)| v);
+    Ok((r.body, mime))
+}
+
 /// Fetches byte range `[start, end)` (`end` exclusive, already capped) for progressive
-/// media playback using `Range` headers (or slices a `data:` URL).
+/// media playback using `Range` headers (or slices a `data:` URL), and whether it is all of the
+/// page's own origin.
 async fn fetch_media_range(
     net: &NetClient,
     url: Url,
@@ -1840,17 +1954,17 @@ async fn fetch_media_range(
     asker: &Asker,
     start: u64,
     end: u64,
-) -> Result<oxide_media::engine::MediaChunk, String> {
+) -> Result<(oxide_media::engine::MediaChunk, bool), String> {
     use oxide_media::engine::MediaChunk;
     if url.scheme() == "data" {
         let (b, _) = crate::image::data_url(url.as_str()).ok_or("invalid data: URL")?;
         let total = b.len() as u64;
         if start >= total {
-            return Ok(MediaChunk { offset: start, total: Some(total), data: Vec::new() });
+            return Ok((MediaChunk { offset: start, total: Some(total), data: Vec::new() }, true));
         }
         let s = start as usize;
         let e = (end as usize).min(b.len());
-        return Ok(MediaChunk { offset: start, total: Some(total), data: b[s..e].to_vec() });
+        return Ok((MediaChunk { offset: start, total: Some(total), data: b[s..e].to_vec() }, true));
     }
     let mut req = Request::subresource(url, Destination::Media, asker);
     req.browser_headers.push(("range".into(), format!("bytes={start}-{}", end - 1)));
@@ -1861,6 +1975,7 @@ async fn fetch_media_range(
     if !crate::guard::may_play(&resp, page) {
         return Err(format!("{} is no media", resp.url));
     }
+    let own = resp.way.iter().chain([&resp.url]).all(|u| u.origin() == page.origin());
     let status = resp.status.as_u16();
     match status {
         206 => {
@@ -1869,24 +1984,24 @@ async fn fetch_media_range(
             }
             let (offset, total) =
                 header(&resp, "content-range").and_then(parse_content_range).map(|(s, t)| (s.unwrap_or(start), t)).unwrap_or((start, None));
-            Ok(MediaChunk { offset, total, data: resp.body.to_vec() })
+            Ok((MediaChunk { offset, total, data: resp.body.to_vec() }, own))
         }
         200 => {
             // The server ignored `Range` and returned the whole resource.
             let total = resp.body.len() as u64;
             if start >= total {
-                return Ok(MediaChunk { offset: start, total: Some(total), data: Vec::new() });
+                return Ok((MediaChunk { offset: start, total: Some(total), data: Vec::new() }, own));
             }
             if start == 0 && total <= MAX_MEDIA_FETCH {
-                return Ok(MediaChunk { offset: 0, total: Some(total), data: resp.body.to_vec() });
+                return Ok((MediaChunk { offset: 0, total: Some(total), data: resp.body.to_vec() }, own));
             }
             let s = start as usize;
             let e = (end as usize).min(resp.body.len());
-            Ok(MediaChunk { offset: start, total: Some(total), data: resp.body[s..e].to_vec() })
+            Ok((MediaChunk { offset: start, total: Some(total), data: resp.body[s..e].to_vec() }, own))
         }
         416 => {
             let total = header(&resp, "content-range").and_then(parse_content_range).and_then(|(_, t)| t);
-            Ok(MediaChunk { offset: start, total, data: Vec::new() })
+            Ok((MediaChunk { offset: start, total, data: Vec::new() }, own))
         }
         _ => Err(format!("HTTP {status}")),
     }
@@ -2128,7 +2243,7 @@ mod hostile_tests {
 
         fn message(&mut self) -> FromPage {
             let (node, id) = (self.node(), self.of(&[0u32, 1, 2, u32::MAX]));
-            match self.next() % 37 {
+            match self.next() % 41 {
                 0 | 1 => {
                     // The state below names more nodes than an empty page has, which ends the
                     // browser's trust: rare, so that most pages live to send the rest.
@@ -2236,10 +2351,29 @@ mod hostile_tests {
                 29 => FromPage::MediaFetch { player: id, id, url: self.url(), start: self.next(), end: self.next() },
                 30 => {
                     let (width, height) = self.of(&[(1, 1), (0, 1), (1 << 16, 1 << 16), (8193, 1), (u32::MAX, 1)]);
-                    FromPage::Canvas { node, width, height, pixels: vec![1; 4] }
+                    FromPage::Canvas { node, width, height, pixels: crate::ipc::Blob(vec![1; 4]) }
                 }
                 31 => FromPage::Download { url: self.url(), name: self.text() },
                 32 => FromPage::SaveData { name: self.text(), mime: self.text(), data: vec![7; 9] },
+                36 => FromPage::Picture(
+                    id.into(),
+                    Some(Box::new(crate::picture::Picture {
+                        width: self.float(),
+                        height: self.float(),
+                        raster_width: self.next() as u32,
+                        raster_height: 1,
+                        pixels: crate::ipc::Blob(vec![1; 4]),
+                        moving: Some(crate::picture::Movement { plays: Some(self.next() as u32), delay: self.next() as u32 }),
+                    })),
+                ),
+                37 => FromPage::Frame {
+                    id: id.into(),
+                    index: self.next() as u32,
+                    delay: self.next() as u32,
+                    pixels: crate::ipc::Blob(vec![1; 4]),
+                },
+                38 => FromPage::FrameEnd { id: id.into(), total: self.next() as u32 },
+                39 => FromPage::ReadPictureSync { id: id.into(), url: self.url() },
                 33 => FromPage::Menu { link: Some(self.url()), image: (id == 1).then(|| self.url()) },
                 _ => {
                     let target = self.of(&[MessageTarget::Parent, MessageTarget::Top, MessageTarget::Child(node)]);

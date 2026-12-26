@@ -1,5 +1,5 @@
 //! Inline `<svg>`: each rendered SVG element is serialised from the DOM as an SVG
-//! document and rasterised with `resvg` into the page's [`ImageStore`] under
+//! document and drawn by the page's process ([`crate::picture`]) into the page's [`ImageStore`] under
 //! [`key`]. Layout treats `<svg>` as a replaced element painted by node, so the UI
 //! draws the bitmap in the box layout gave it.
 //!
@@ -17,7 +17,7 @@ use oxide_html::{Document, NodeData, NodeId};
 
 use resvg::usvg::{self, roxmltree};
 
-use crate::image::{ImageStore, rasterize_svg};
+use crate::image::ImageStore;
 
 /// The image-store key of an inline `<svg>` element's bitmap.
 pub fn key(node: NodeId) -> String {
@@ -38,9 +38,14 @@ const MAX_BYTES: usize = 32 << 20;
 const MAX_EXPANDED: usize = 1_000_000;
 
 /// Rasterises the document's outermost `<svg>` elements whose markup changed since
-/// `cache` last saw them. Returns whether any bitmap changed.
-pub fn rasterize_inline(doc: &Document, styles: &Styles, images: &ImageStore, cache: &mut SvgCache) -> bool {
-    let mut changed = false;
+/// `cache` last saw them. `drawn` is called when a bitmap is there.
+pub fn rasterize_inline(
+    doc: &Document,
+    styles: &Styles,
+    images: &Arc<ImageStore>,
+    cache: &mut SvgCache,
+    drawn: &Arc<dyn Fn() + Send + Sync>,
+) {
     let mut seen = 0;
     let mut stack = vec![Document::ROOT];
     while let Some(n) = stack.pop() {
@@ -61,10 +66,7 @@ pub fn rasterize_inline(doc: &Document, styles: &Styles, images: &ImageStore, ca
                 cache.insert(n, hash);
                 // Icons are drawn small: rasterise at twice the SVG's size, at least 48 px.
                 let px = intrinsic_px(doc, n).map_or(48, |s| (s * 2.0).clamp(48.0, 1024.0) as u32);
-                if let Some(img) = rasterize_svg(markup.as_bytes(), px) {
-                    images.insert_quiet(key(n), Arc::new(img));
-                    changed = true;
-                }
+                images.draw(key(n), markup, px, drawn.clone());
             }
             // Nested <svg>s are part of this one's markup.
             continue;
@@ -72,7 +74,6 @@ pub fn rasterize_inline(doc: &Document, styles: &Styles, images: &ImageStore, ca
         let kids: Vec<NodeId> = doc.children(n).collect();
         stack.extend(kids.into_iter().rev());
     }
-    changed
 }
 
 /// The longer side of an `<svg>`'s own size (`width`/`height` in px, else its viewBox).
@@ -195,8 +196,8 @@ fn write_node(doc: &Document, n: NodeId, depth: usize, color: Option<(u8, u8, u8
 /// elements in each other thousands deep, or a few that refer to each other so that they
 /// stand for millions.
 ///
-/// Pictures inside it come from `data:` addresses only: this runs in the browser process,
-/// where the library would open any file or network share an `<image>` names.
+/// Pictures inside it come from `data:` addresses only: the library would open any file
+/// or network share an `<image>` names, if the sandbox let it.
 pub(crate) fn tree(bytes: &[u8]) -> Option<usvg::Tree> {
     tree_within(bytes, MAX_EXPANDED, true)
 }
@@ -540,9 +541,14 @@ mod tests {
         let html = r#"<body style="color: rgb(0, 0, 255)"><svg viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></svg></body>"#;
         let doc = oxide_html::parse(html);
         let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
-        let images = ImageStore::default();
+        let images = crate::image::tests::with_process();
         let mut cache = SvgCache::new();
-        assert!(rasterize_inline(&doc, &styles, &images, &mut cache));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let drawn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        rasterize_inline(&doc, &styles, &images, &mut cache, &drawn);
+        rx.recv().unwrap();
         let n = doc.find_element("svg").unwrap();
         let img = images.get(&key(n)).expect("rasterised");
         // 10×10 at the 48 px minimum; the middle pixel is the inherited colour.
@@ -550,7 +556,8 @@ mod tests {
         let mid = ((24 * 48 + 24) * 4) as usize;
         assert_eq!(&img.pixels[mid..mid + 4], &[0, 0, 255, 255]);
         // Unchanged markup isn't drawn again.
-        assert!(!rasterize_inline(&doc, &styles, &images, &mut cache));
+        rasterize_inline(&doc, &styles, &images, &mut cache, &drawn);
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err());
     }
 
     #[test]
@@ -560,8 +567,13 @@ mod tests {
         let html = r#"<body style="color: rgb(170, 170, 170)"><div style="fill: currentcolor"><svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg></div><svg id=own viewBox="0 0 10 10" fill="red" style="fill: blue"><rect width="10" height="10"/></svg></body>"#;
         let doc = oxide_html::parse(html);
         let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
-        let images = ImageStore::default();
-        assert!(rasterize_inline(&doc, &styles, &images, &mut SvgCache::new()));
+        let images = crate::image::tests::with_process();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let drawn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        rasterize_inline(&doc, &styles, &images, &mut SvgCache::new(), &drawn);
+        rx.recv().and_then(|()| rx.recv()).unwrap();
         let n = doc.find_element("svg").unwrap();
         let img = images.get(&key(n)).expect("rasterised");
         let mid = ((24 * 48 + 24) * 4) as usize;
@@ -572,13 +584,13 @@ mod tests {
     }
 
     /// An SVG of 50 by 50 with `defs` (style sheets too) and `body`.
-    fn drawn(defs: &str, body: &str) -> Option<crate::image::DecodedImage> {
+    fn drawn(defs: &str, body: &str) -> Option<crate::picture::Picture> {
         let s = format!("<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'><defs>{defs}</defs>{body}</svg>");
-        rasterize_svg(s.as_bytes(), 50)
+        crate::picture::decode(&Arc::new(crate::ipc::Blob(s.into_bytes())), crate::picture::PictureKind::SvgAt(50))
     }
 
-    fn red(img: &crate::image::DecodedImage) -> bool {
-        img.pixels.chunks(4).any(|p| p[0] > 200 && p[1] < 50)
+    fn red(img: &crate::picture::Picture) -> bool {
+        img.pixels.0.chunks(4).any(|p| p[0] > 200 && p[1] < 50)
     }
 
     /// Patterns that each paint with the one before, twice.
@@ -611,7 +623,7 @@ mod tests {
         }
     }
 
-    /// The browser process draws these: a page must not have it open what it names.
+    /// A page's process has no way to them either, but may share its memory with others: a page must not have it open what it names.
     #[test]
     fn pictures_in_a_picture_never_come_from_the_disk() {
         let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'><rect width='50' height='50' fill='red'/></svg>";

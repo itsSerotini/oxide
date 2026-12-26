@@ -20,7 +20,9 @@ use oxide_js::{HostRequest, Runtime};
 use oxide_media::engine::{Engine, Event as MediaEvent};
 use url::Url;
 
-use crate::ipc::{FetchRequest, FormPost, FromPage, HostMsg, MotionUpdate, PageInit, PointerAsk, ToPage, read_frame, write_frame};
+use crate::ipc::{
+    Blob, FetchRequest, FormPost, FromPage, HostMsg, MotionUpdate, PageInit, PicturePixels, PointerAsk, ToPage, read_frame, write_frame,
+};
 
 /// The renderer's connection to the browser.
 pub trait Link: Send + Sync {
@@ -34,6 +36,8 @@ pub trait Link: Send + Sync {
     fn load_script(&self, url: &Url) -> Result<String, String>;
     /// A piece of a file the user gave to a document here (blocks likewise).
     fn read_file(&self, file: oxide_js::FileId, start: u64, len: u64) -> Option<Vec<u8>>;
+    /// A picture the page shows, for a canvas (blocks likewise).
+    fn read_picture(&self, url: &str) -> Option<PicturePixels>;
     /// The files of a stylesheet the browser has loaded for the page (blocks until the
     /// browser answers).
     fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<oxide_css::sheets::SheetPart>>>;
@@ -160,6 +164,7 @@ impl oxide_media::engine::Output for MediaOut {
 /// (seconds for a big bundle, but it always ends). A script stuck in a loop does none of
 /// these, so its ping goes unanswered and the browser's watchdog takes over.
 fn answer_and_forward(rx: Receiver<(u64, ToPage)>, tx: Sender<(u64, Inbox)>, progress: &oxide_js::Progress, link: &dyn Link) {
+    let mut pictures = crate::picture::Pictures::default();
     let mut ping: Option<(u64, u64)> = None; // (seq, tasks when it arrived)
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -168,13 +173,24 @@ fn answer_and_forward(rx: Receiver<(u64, ToPage)>, tx: Sender<(u64, Inbox)>, pro
                 let m = match m {
                     ToPage::Host(m) => Inbox::Host(m),
                     ToPage::Open { parent, node, init } => Inbox::Open { parent, node, init: Box::new(init) },
-                    ToPage::Close => Inbox::Close,
+                    ToPage::Close => {
+                        pictures.close(doc);
+                        Inbox::Close
+                    }
+                    // Whatever the page is busy with.
+                    ToPage::Picture(job) => {
+                        if let Some(link) = link.for_document(doc) {
+                            pictures.take(doc, link, job);
+                        }
+                        continue;
+                    }
                     // Answers to blocking requests go to who asked (`pump_stdin`).
                     ToPage::Init(_)
                     | ToPage::Cookie(_)
                     | ToPage::Module(..)
                     | ToPage::Script(..)
                     | ToPage::FileRead(..)
+                    | ToPage::PictureRead(..)
                     | ToPage::Sheet(..) => continue,
                 };
                 if tx.send((doc, m)).is_err() {
@@ -599,7 +615,7 @@ impl Renderer {
         }
         // After the DOM: the browser only accepts frames for canvases its copy has.
         for (node, width, height, pixels) in rt.take_canvas_frames() {
-            link.send(FromPage::Canvas { node, width, height, pixels });
+            link.send(FromPage::Canvas { node, width, height, pixels: Blob(pixels) });
         }
     }
 }
@@ -762,6 +778,8 @@ struct Stdio {
     scripts: Arc<Waiters<Result<String, String>>>,
     /// And for a [`FromPage::ReadFileSync`] answer.
     files: Arc<Waiters<Option<Vec<u8>>>>,
+    /// And for a [`FromPage::ReadPictureSync`] answer.
+    pictures: Arc<Waiters<Option<PicturePixels>>>,
     next_id: std::sync::atomic::AtomicU64,
 }
 
@@ -845,6 +863,11 @@ impl Link for StdioLink {
         self.io.files.ask(id, Duration::from_secs(30), || self.send(FromPage::ReadFileSync { id, file, start, len }))?
     }
 
+    fn read_picture(&self, url: &str) -> Option<PicturePixels> {
+        let id = self.next_id();
+        self.io.pictures.ask(id, Duration::from_secs(30), || self.send(FromPage::ReadPictureSync { id, url: url.to_string() }))?
+    }
+
     fn sheet_parts(&self, url: &str) -> Option<Arc<Vec<oxide_css::sheets::SheetPart>>> {
         let rx = self.io.sheets.lock().unwrap_or_else(|e| e.into_inner());
         self.send(FromPage::GetSheetSync(url.to_string()));
@@ -866,12 +889,15 @@ impl Link for StdioLink {
 
 /// Entry point of `oxide --renderer`: sandbox, read the page, run it.
 pub fn main() -> i32 {
-    // A panic on any thread ends the process (the tab shows a crash page): nothing goes on
+    // A panic on any thread but those that decode pictures ends the process (the tab shows a crash page): nothing goes on
     // with a page in an unknown state.
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         print(info);
-        std::process::abort();
+        // (A decoder has nothing of the page: its picture is broken, and that is all.)
+        if !std::thread::current().name().is_some_and(|n| n.starts_with(crate::picture::THREAD)) {
+            std::process::abort();
+        }
     }));
     // Confine the process before it sees any page content.
     let report = crate::sandbox::lower_current_process();
@@ -895,6 +921,7 @@ pub fn main() -> i32 {
         sheets: std::sync::Mutex::new(sheet_rx),
         scripts: Arc::default(),
         files: Arc::default(),
+        pictures: Arc::default(),
         next_id: std::sync::atomic::AtomicU64::new(1),
     });
     let link = Arc::new(StdioLink { doc: 0, io: io.clone() });
@@ -904,8 +931,8 @@ pub fn main() -> i32 {
     std::thread::Builder::new()
         .name("oxide-renderer-in".into())
         .spawn({
-            let (scripts, files) = (io.scripts.clone(), io.files.clone());
-            move || pump_stdin(host_tx, cookie_tx, module_tx, sheet_tx, &scripts, &files)
+            let io = io.clone();
+            move || pump_stdin(host_tx, cookie_tx, module_tx, sheet_tx, &io)
         })
         .expect("spawning the input thread");
     // Run the page on a thread with a large stack (deeply recursive scripts).
@@ -923,8 +950,7 @@ fn pump_stdin(
     cookies: Sender<String>,
     modules: Sender<(Url, Result<String, String>)>,
     sheets: Sender<SheetAnswer>,
-    scripts: &Waiters<Result<String, String>>,
-    files: &Waiters<Option<Vec<u8>>>,
+    io: &Stdio,
 ) {
     let mut stdin = std::io::stdin().lock();
     while let Ok(Some((doc, msg))) = read_frame::<(u64, ToPage)>(&mut stdin) {
@@ -933,11 +959,15 @@ fn pump_stdin(
             ToPage::Module(u, m) => modules.send((u, m)).is_ok(),
             ToPage::Sheet(u, parts) => sheets.send((u, parts)).is_ok(),
             ToPage::Script(id, r) => {
-                scripts.answer(id, r);
+                io.scripts.answer(id, r);
                 true
             }
             ToPage::FileRead(id, r) => {
-                files.answer(id, r);
+                io.files.answer(id, r);
+                true
+            }
+            ToPage::PictureRead(id, r) => {
+                io.pictures.answer(id, r);
                 true
             }
             msg => page.send((doc, msg)).is_ok(),

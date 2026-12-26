@@ -1665,68 +1665,98 @@
       function () { const r = O.rect(this.__oxideId); if (r) return Math.round(r[k === 'width' ? 2 : 3]); const v = parseInt(O.getAttr(this.__oxideId, k), 10); return v >= 0 ? v : 0; },
       function (v) { O.setAttr(this.__oxideId, k, String(Math.max(0, Math.trunc(Number(v)) || 0))); }));
   }
-  // Image loading. The browser fetches and decodes images; an <img> asks for the URL it
-  // shows when that changes (its src or srcset is set, or it's created with one by the
-  // parser, innerHTML or a clone) and gets `load` or `error` when the answer comes.
+  // Image loading. The browser fetches images; an <img> asks for the one it shows when that
+  // changes (its src or srcset is set, a <source> beside it or the window changes, or it's
+  // created with one by the parser, innerHTML or a clone). `O.imgSource` chooses, as the
+  // browser does: a key, which also says how it is fetched, the address and the density. An <img>
+  // asks once and gets `load` or `error` when the answer comes.
   // Elements in documents without a browsing context (template contents) load nothing.
-  const imageResults = new Map(); // url -> [width, height] | null (failed)
-  const imageWaiting = new Map(); // url -> Set(img)
+  const imageResults = new Map(); // key -> [width, height] | null (failed)
+  const imageWaiting = new Map(); // key -> Set(img)
   const imageRequested = new Set();
-  const imgStates = new WeakMap(); // img -> { url, done, waiters }
-  function imgSourceUrl(img) {
-    let s = (O.getAttr(img.__oxideId, 'src') || '').trim();
-    if (!s) s = ((O.getAttr(img.__oxideId, 'srcset') || '').split(',')[0] || '').trim().split(/\s+/)[0] || '';
-    if (!s) return null;
-    try { return new URL(s, document.baseURI).href; } catch (_) { return null; }
-  }
-  function settleImage(img, url) {
+  const imgStates = new WeakMap(); // img -> { key, url, density, done, waiters }
+  function settleImage(img, key) {
     const st = imgStates.get(img);
-    if (!st || st.url !== url || st.done) return;
+    if (!st || st.key !== key || st.done) return;
     st.done = true;
-    const ok = imageResults.get(url) !== null;
+    const ok = imageResults.get(key) !== null;
     for (const w of st.waiters.splice(0)) w(ok);
     dispatch(img, trusted(new Event(ok ? 'load' : 'error')));
   }
   function updateImage(img) {
-    const url = imgSourceUrl(img);
+    const [key, url, density] = O.imgSource(img.__oxideId) || [null, null, 1];
     const prev = imgStates.get(img);
-    if (prev && prev.url === url) return;
-    if (prev && prev.url) { const w = imageWaiting.get(prev.url); if (w) w.delete(img); }
-    const st = { url, done: !url, waiters: prev ? prev.waiters : [] };
+    if (prev && prev.key === key) { prev.density = density; return; }
+    if (prev && prev.key) { const w = imageWaiting.get(prev.key); if (w) w.delete(img); }
+    const st = { key, url, density, done: !key, waiters: prev ? prev.waiters : [] };
     imgStates.set(img, st);
-    if (!url) { for (const w of st.waiters.splice(0)) w(false); return; }
+    if (!key) { for (const w of st.waiters.splice(0)) w(false); return; }
     if (nodeDocument(img.__oxideId) !== document) return;
-    if (imageResults.has(url)) { setTimeout(() => settleImage(img, url), 0); return; }
-    let w = imageWaiting.get(url);
-    if (!w) imageWaiting.set(url, (w = new Set()));
+    if (imageResults.has(key)) { setTimeout(() => settleImage(img, key), 0); return; }
+    let w = imageWaiting.get(key);
+    if (!w) imageWaiting.set(key, (w = new Set()));
     w.add(img);
-    if (!imageRequested.has(url)) { imageRequested.add(url); O.loadImage(url); }
+    if (!imageRequested.has(key)) { imageRequested.add(key); O.loadImage(key); }
   }
   const updateImagesIn = (root) => {
     if (root === null || root === undefined || nodeDocument(root) !== document) return;
     if (O.nodeName(root) === 'IMG') updateImage(wrap(root));
     for (const id of O.elementsNamed('img', root)) updateImage(wrap(id));
   };
-  global.__oxide_imageLoaded = (url, ok, w, h) => {
-    imageResults.set(url, ok ? [w, h] : null);
-    const waiting = imageWaiting.get(url);
-    imageWaiting.delete(url);
-    if (waiting) for (const img of waiting) settleImage(img, url);
+  // The window is another size or density: those with a choice may take another picture.
+  const updateChoices = () => {
+    for (const id of O.elementsNamed('img', 0)) {
+      if (O.getAttr(id, 'srcset') !== null || O.nodeName(O.parent(id)) === 'PICTURE') updateImage(wrap(id));
+    }
+  };
+  global.__oxide_imageLoaded = (key, ok, w, h) => {
+    imageResults.set(key, ok ? [w, h] : null);
+    const waiting = imageWaiting.get(key);
+    imageWaiting.delete(key);
+    if (waiting) for (const img of waiting) settleImage(img, key);
   };
   {
     const setAttr = O.setAttr, removeAttr = O.removeAttr, setInnerHTML = O.setInnerHTML, cloneNode = O.cloneNode;
-    const isSource = (id, name) => { const n = String(name).toLowerCase(); return (n === 'src' || n === 'srcset') && O.nodeName(id) === 'IMG'; };
-    O.setAttr = function (id, name, value) { const r = setAttr.call(O, id, name, value); if (isSource(id, name)) updateImage(wrap(id)); return r; };
-    O.removeAttr = function (id, name) { const r = removeAttr.call(O, id, name); if (isSource(id, name)) updateImage(wrap(id)); return r; };
+    const insertBefore = O.insertBefore, remove = O.remove;
+    const ofImages = new Set(['src', 'srcset', 'sizes', 'crossorigin', 'media', 'type']);
+    const attrChanged = (id, name) => {
+      if (!ofImages.has(String(name).toLowerCase())) return;
+      const el = O.nodeName(id);
+      if (el === 'IMG') updateImage(wrap(id));
+      else if (el === 'SOURCE') pictureChanged(O.parent(id));
+    };
+    const pictureChanged = (id) => { if (id !== null && O.nodeName(id) === 'PICTURE') updateImagesIn(id); };
+    O.setAttr = function (id, name, value) { const r = setAttr.call(O, id, name, value); attrChanged(id, name); return r; };
+    O.removeAttr = function (id, name) { const r = removeAttr.call(O, id, name); attrChanged(id, name); return r; };
+    O.insertBefore = function (parent, child, ref) {
+      const name = O.nodeName(child);
+      const was = name === 'SOURCE' || name === 'IMG' ? O.parent(child) : null;
+      const r = insertBefore.call(O, parent, child, ref);
+      pictureChanged(parent);
+      if (was !== null && was !== parent && O.nodeName(was) === 'PICTURE') {
+        pictureChanged(was);
+        if (name === 'IMG') updateImage(wrap(child));
+      }
+      return r;
+    };
+    O.remove = function (id) {
+      const was = O.parent(id), img = O.nodeName(id) === 'IMG';
+      const r = remove.call(O, id);
+      pictureChanged(was);
+      if (img && was !== null && O.nodeName(was) === 'PICTURE') updateImage(wrap(id));
+      return r;
+    };
     O.setInnerHTML = function (id, html) { const r = setInnerHTML.call(O, id, html); updateImagesIn(id); return r; };
     O.cloneNode = function (id, deep) { const c = cloneNode.call(O, id, deep); if (deep) updateImagesIn(c); else if (O.nodeName(c) === 'IMG') updateImage(wrap(c)); return c; };
   }
-  const imageResult = (img) => { const st = imgStates.get(img); return st && st.done && st.url ? imageResults.get(st.url) : undefined; };
+  const imageResult = (img) => { const st = imgStates.get(img); return st && st.done && st.key ? imageResults.get(st.key) : undefined; };
+  // Its own size in CSS px.
+  const naturalSize = (img, i) => { const r = imageResult(img); return r ? Math.max(1, Math.round(r[i] / imgStates.get(img).density)) : 0; };
   Object.defineProperties(H.HTMLImageElement.prototype, {
     complete: accessor(function () { const st = imgStates.get(this); return !st || st.done; }),
     currentSrc: accessor(function () { const st = imgStates.get(this); return (st && st.url) || ''; }),
-    naturalWidth: accessor(function () { const r = imageResult(this); return r ? r[0] : 0; }),
-    naturalHeight: accessor(function () { const r = imageResult(this); return r ? r[1] : 0; }),
+    naturalWidth: accessor(function () { return naturalSize(this, 0); }),
+    naturalHeight: accessor(function () { return naturalSize(this, 1); }),
   });
   H.HTMLImageElement.prototype.decode = function () {
     const st = imgStates.get(this);
@@ -5843,9 +5873,9 @@
   const fireResize = () => {
     if (!resizeDue) return;
     clearTimeout(resizeDue); resizeDue = 0;
-    dispatch(global, new Event('resize')); mediaChanged();
+    dispatch(global, new Event('resize')); mediaChanged(); updateChoices();
   };
-  global.__oxide_media = mediaChanged;
+  global.__oxide_media = () => { mediaChanged(); updateChoices(); };
   global.__oxide_resize = () => { clearTimeout(resizeDue); resizeDue = setTimeout(fireResize, 200); };
   // Images the parser created load like any other.
   updateImagesIn(0);

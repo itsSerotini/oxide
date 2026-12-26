@@ -578,6 +578,9 @@ impl Loader {
                     );
                     if let Some(h) = host {
                         self.hosts.insert(*tab, h);
+                    } else {
+                        // Nobody decodes its pictures.
+                        page.images.close();
                     }
                 }
             }

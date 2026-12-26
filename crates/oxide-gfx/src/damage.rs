@@ -198,11 +198,13 @@ pub(crate) fn items(scene: &Scene, text: &mut TextSystem, scale: f32, seed: u64,
                 rest.add(d.id);
                 rest.add(d.version);
                 rest.floats(&d.uv);
-                rest.floats(&[d.radius, d.opacity]);
+                rest.floats(&d.radii);
+                rest.floats(&[d.opacity]);
                 rest.floats(&d.mask.map_or([-1.0; 4], Color::to_array));
                 let (edges, clip) = (box_of(d.rect, scale), box_of(d.clip, scale));
                 let ink = cut([edges[0] - PX, edges[1] - PX, edges[2] + PX, edges[3] + PX], clip);
-                out.push(Item { edges, clip, more: edges, rest: rest.0, ink, plain: false });
+                let more = if d.radii == [0.0; 4] { edges } else { box_of(d.round, scale) };
+                out.push(Item { edges, clip, more, rest: rest.0, ink, plain: false });
             }
             if let Some(q) = layer.under.get(i) {
                 out.push(Item::quad(q, scale, seed));

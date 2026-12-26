@@ -554,16 +554,15 @@ pub fn computed_rows(s: &ComputedStyle) -> Vec<(String, String)> {
         ("visibility", kebab(&s.visibility)),
         ("z-index", s.z_index.map_or_else(|| "auto".into(), |z| z.to_string())),
     ];
-    if s.background_image.is_some() {
-        rows.push((
-            "background-image",
-            match &s.background_image {
-                Some(oxide_css::paint::ImageSource::Url(u)) => format!("url({u})"),
-                Some(oxide_css::paint::ImageSource::Gradient(_)) => "gradient".into(),
-                None => String::new(),
-            },
-        ));
+    if s.background_image.iter().any(Option::is_some) {
+        let show = |i: &Option<oxide_css::paint::ImageSource>| match i {
+            Some(oxide_css::paint::ImageSource::Url(u)) => format!("url({u})"),
+            Some(oxide_css::paint::ImageSource::Gradient(_)) => "gradient".into(),
+            None => "none".into(),
+        };
+        rows.push(("background-image", s.background_image.iter().map(show).collect::<Vec<_>>().join(", ")));
     }
+
     if matches!(format!("{:?}", s.display).as_str(), "Flex" | "InlineFlex" | "Grid" | "InlineGrid") {
         rows.push(("flex-direction", kebab(&s.flex_direction)));
         rows.push(("flex-wrap", kebab(&s.flex_wrap)));

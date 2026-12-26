@@ -23,6 +23,42 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::page::PageScript;
+use crate::picture::{Picture, PictureJob};
+
+/// Bytes that go in one piece: a `Vec<u8>` goes number by number.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Blob(pub Vec<u8>);
+
+impl std::fmt::Debug for Blob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Blob({} bytes)", self.0.len())
+    }
+}
+
+impl Serialize for Blob {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Blob {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Bytes;
+        impl serde::de::Visitor<'_> for Bytes {
+            type Value = Blob;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bytes")
+            }
+            fn visit_bytes<E>(self, b: &[u8]) -> Result<Blob, E> {
+                Ok(Blob(b.to_vec()))
+            }
+            fn visit_byte_buf<E>(self, b: Vec<u8>) -> Result<Blob, E> {
+                Ok(Blob(b))
+            }
+        }
+        d.deserialize_byte_buf(Bytes)
+    }
+}
 
 /// Input and replies for a page (browser → renderer).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +273,21 @@ pub enum ToPage {
     FileRead(u64, Option<Vec<u8>>),
     /// The answer to [`FromPage::GetSheetSync`]: the sheet's files, if it has loaded.
     Sheet(String, Option<Arc<Vec<oxide_css::sheets::SheetPart>>>),
+    /// Something to do with a picture the browser fetched for the document.
+    Picture(PictureJob),
+    /// The answer to [`FromPage::ReadPictureSync`] with the same id.
+    PictureRead(u64, Option<PicturePixels>),
+}
+
+/// A picture as a canvas draws it: premultiplied RGBA, the size of these, and the picture's
+/// own in CSS px. `clean`: the page may read what it is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PicturePixels {
+    pub width: u32,
+    pub height: u32,
+    pub own: (f32, f32),
+    pub pixels: Blob,
+    pub clean: bool,
 }
 
 /// The body of a form a page submits.
@@ -511,7 +562,28 @@ pub enum FromPage {
         node: NodeId,
         width: u32,
         height: u32,
-        pixels: Vec<u8>,
+        pixels: Blob,
+    },
+    /// The answer to [`PictureJob::Decode`] with the same number (`None`: it is no picture).
+    Picture(u64, Option<Box<Picture>>),
+    /// A frame of a moving picture (the answer to [`PictureJob::Frames`]): premultiplied RGBA
+    /// of the picture's size, shown for `delay` ms.
+    Frame {
+        id: u64,
+        index: u32,
+        delay: u32,
+        pixels: Blob,
+    },
+    /// There are only so many (0: it is gone).
+    FrameEnd {
+        id: u64,
+        total: u32,
+    },
+    /// The pixels of a picture the page shows, for a canvas (`url` as in
+    /// [`FromPage::LoadImage`]): the asking thread blocks until [`ToPage::PictureRead`].
+    ReadPictureSync {
+        id: u64,
+        url: String,
     },
     /// `postMessage` to another window: routed (and origin-checked) by the browser.
     PostMessage {

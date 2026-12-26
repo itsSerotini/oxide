@@ -23,37 +23,74 @@ pub struct ImageDraw {
     /// Texture coordinates at the rect's corners; values outside 0..1 tile.
     pub uv: [f32; 4],
     pub clip: Rect,
-    /// Corner radius of the destination.
-    pub radius: f32,
+    /// A rounded rectangle that cuts it off too, unless its corners (top left, top right,
+    /// bottom right, bottom left) are all square.
+    pub round: Rect,
+    pub radii: [f32; 4],
     pub opacity: f32,
     /// Mask mode: the image's alpha cuts out this colour.
     pub mask: Option<Color>,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct Instance {
     rect: [f32; 4],
     uv: [f32; 4],
     clip: [f32; 4],
     tint: [f32; 4],
     params: [f32; 4],
+    round: [f32; 4],
+    radii: [f32; 4],
 }
+
+/// Pictures drawn at less than one over this of their size are read from smaller copies
+/// (mipmaps): otherwise some of their pixels would be left out, others as they move.
+const SHRUNK: f32 = 1.5;
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// How many bytes of images stay on the GPU (more only while that much is on the screen).
 const TEXTURES_MOST: u64 = 256 << 20;
+
+impl ImageDraw {
+    /// How many of its pixels go on one of the screen's, as a power of two: which mipmap
+    /// it is read from. 0 for none.
+    fn level(&self, scale: f32) -> f32 {
+        let [u0, v0, u1, v1] = self.uv;
+        let x = (u1 - u0).abs() * self.width as f32 / (self.rect.w * scale);
+        let y = (v1 - v0).abs() * self.height as f32 / (self.rect.h * scale);
+        let by = x.max(y);
+        if by > SHRUNK && by.is_finite() { by.log2() } else { 0.0 }
+    }
+
+    /// Whether all its pixels are there, and it isn't larger than a texture can be.
+    fn is_whole(&self, side: u32) -> bool {
+        let bytes = self.width as u64 * self.height as u64 * 4;
+        bytes > 0 && self.width.max(self.height) <= side && self.pixels.len() as u64 >= bytes
+    }
+}
 
 struct GpuTexture {
     bind_group: wgpu::BindGroup,
     texture: wgpu::Texture,
     size: (u32, u32),
+    /// How many sizes of it there are.
+    levels: u32,
     version: u64,
     /// The frame it was last on the screen.
     last_used: u64,
 }
 
+/// What a texture takes. (All the smaller copies are a third of it.)
+fn bytes(t: &GpuTexture) -> u64 {
+    t.size.0 as u64 * t.size.1 as u64 * if t.levels > 1 { 16 } else { 12 } / 3
+}
+
 pub(crate) struct ImagePipeline {
     pipeline: wgpu::RenderPipeline,
+    /// Makes a mipmap from the next larger one.
+    halve: wgpu::RenderPipeline,
     tex_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     instances: wgpu::Buffer,
@@ -64,8 +101,7 @@ pub(crate) struct ImagePipeline {
     frame: u64,
 }
 
-const ATTRS: [wgpu::VertexAttribute; 5] =
-    wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
+const ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
 
 impl ImagePipeline {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout) -> Self {
@@ -128,17 +164,43 @@ impl ImagePipeline {
             cache: None,
             multiview_mask: None,
         });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("oxide mipmap shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("mip.wgsl").into()),
+        });
+        let halve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("oxide mipmap pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(FORMAT.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            cache: None,
+            multiview_mask: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("oxide image sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let capacity = 64;
         let instances = Self::alloc(device, capacity);
-        Self { pipeline, tex_layout, sampler, instances, capacity, count: 0, textures: HashMap::new(), frame: 0 }
+        Self { pipeline, halve, tex_layout, sampler, instances, capacity, count: 0, textures: HashMap::new(), frame: 0 }
     }
 
     fn alloc(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -158,31 +220,38 @@ impl ImagePipeline {
     }
 
     /// Uploads instance data and any textures not yet on the GPU.
-    pub fn prepare<'a>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: impl Iterator<Item = &'a ImageDraw>) -> usize {
+    pub fn prepare<'a>(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        draws: impl Iterator<Item = &'a ImageDraw>,
+        scale: f32,
+        globals: &wgpu::BindGroup,
+    ) -> usize {
         self.frame += 1;
         let side = device.limits().max_texture_dimension_2d;
         let most = device.limits().max_buffer_size as usize / std::mem::size_of::<Instance>();
         let mut inst = Vec::new();
         for d in draws {
-            let stale = self.textures.get(&d.id).is_some_and(|t| t.version != d.version);
-            if stale
-                && let Some(t) = self.textures.get_mut(&d.id)
-                && t.size == (d.width, d.height)
-                && d.pixels.len() >= (d.width * d.height * 4) as usize
-            {
-                // Same size: write the new content into the texture we have.
-                write(queue, &t.texture, d);
-                t.version = d.version;
-            } else if stale {
-                self.textures.remove(&d.id);
+            let level = d.level(scale);
+            let whole = d.is_whole(side);
+            if let Some(t) = self.textures.get(&d.id) {
+                let changed = t.version != d.version;
+                if t.size != (d.width, d.height) || (level > 0.0 && t.levels < 2 && t.size != (1, 1)) || (changed && !whole) {
+                    self.textures.remove(&d.id);
+                } else if changed {
+                    // Same size: write the new content into the texture we have.
+                    write(queue, &t.texture, d);
+                    self.halve(device, queue, &t.texture, globals);
+                    self.textures.entry(d.id).and_modify(|t| t.version = d.version);
+                }
             }
             if !self.textures.contains_key(&d.id) {
-                if d.width == 0 || d.height == 0 || d.width.max(d.height) > side || d.pixels.len() < (d.width * d.height * 4) as usize {
+                if !whole {
                     // Keep indices aligned with a fully transparent draw.
-                    inst.push(Instance { rect: [0.0; 4], uv: [0.0; 4], clip: [0.0; 4], tint: [0.0; 4], params: [0.0, 0.0, 0.0, 0.0] });
+                    inst.push(Instance::default());
                     continue;
                 }
-                self.upload(device, queue, d);
+                self.upload(device, queue, d, level > 0.0, globals);
             }
             if let Some(t) = self.textures.get_mut(&d.id) {
                 t.last_used = self.frame;
@@ -196,7 +265,9 @@ impl ImagePipeline {
                 uv: d.uv,
                 clip: [d.clip.x, d.clip.y, d.clip.right(), d.clip.bottom()],
                 tint,
-                params: [d.radius, d.opacity, mode, 0.0],
+                params: [d.opacity, mode, level, f32::from(d.uv.iter().any(|v| !(0.0..=1.0).contains(v)))],
+                round: [d.round.x, d.round.y, d.round.w, d.round.h],
+                radii: d.radii,
             });
         }
         // Pages say how many there are: past the most a buffer holds, the last are left out.
@@ -213,10 +284,26 @@ impl ImagePipeline {
         inst.len()
     }
 
+    /// Drops what the last frame didn't show.
+    pub fn trim(&mut self) {
+        let frame = self.frame;
+        self.textures.retain(|_, t| t.last_used >= frame);
+    }
+
+    /// How many bytes the textures take.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> u64 {
+        self.textures.values().map(bytes).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.textures.len()
+    }
+
     /// Drops the textures that were off the screen the longest when all of them are too
     /// much. Those come from the decoded images again when they are back.
     fn make_room(&mut self) {
-        let bytes = |t: &GpuTexture| t.size.0 as u64 * t.size.1 as u64 * 4;
         let mut all: u64 = self.textures.values().map(bytes).sum();
         if all <= TEXTURES_MOST && self.textures.len() <= 4096 {
             return;
@@ -232,30 +319,70 @@ impl ImagePipeline {
         }
     }
 
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, d: &ImageDraw) {
+    /// Makes the smaller copies of `texture` from its first.
+    fn halve(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, globals: &wgpu::BindGroup) {
+        if texture.mip_level_count() < 2 {
+            return;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("oxide mipmaps") });
+        let view = |level| {
+            texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: level, mip_level_count: Some(1), ..Default::default() })
+        };
+        for level in 1..texture.mip_level_count() {
+            let from = self.bind(device, &view(level - 1));
+            let to = view(level);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("oxide mipmap"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &to,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.halve);
+            pass.set_bind_group(0, globals, &[]);
+            pass.set_bind_group(1, &from, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+    }
+
+    fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("oxide image bind group"),
+            layout: &self.tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        })
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, d: &ImageDraw, small: bool, globals: &wgpu::BindGroup) {
+        let levels = if small { d.width.max(d.height).ilog2() + 1 } else { 1 };
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if levels > 1 {
+            usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+        }
         let size = wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: 1 };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("oxide image"),
             size,
-            mip_level_count: 1,
+            mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            format: FORMAT,
+            usage,
             view_formats: &[],
         });
         write(queue, &texture, d);
+        self.halve(device, queue, &texture, globals);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("oxide image bind group"),
-            layout: &self.tex_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
+        let bind_group = self.bind(device, &view);
         self.textures
-            .insert(d.id, GpuTexture { bind_group, texture, size: (d.width, d.height), version: d.version, last_used: self.frame });
+            .insert(d.id, GpuTexture { bind_group, texture, size: (d.width, d.height), levels, version: d.version, last_used: self.frame });
     }
 
     /// Draws instance `index` (as uploaded by `prepare`) for image `id`.

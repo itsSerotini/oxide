@@ -30,7 +30,7 @@ pub struct Field {
 pub enum Replaced {
     /// `<img>`, `<video>`, `<canvas>`, `<iframe>`…. With `by_node`, the browser paints the
     /// element's content (an image, a frame); the others are placeholders.
-    Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, by_node: bool },
+    Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, by_node: bool, ratio: Option<f32> },
     /// Form controls showing text: buttons, selects and text fields. `rows` is a
     /// `<textarea>`'s visible line count (0 for single-line controls).
     Control { text: String, placeholder: bool, width: f32, rows: u32, field: Option<Field>, picker: Option<Picker> },
@@ -384,23 +384,29 @@ impl<'a> Builder<'a> {
         let px = |l: oxide_css::values::LengthPercentageAuto| l.lp().filter(|l| l.percent == 0.0).map(|l| l.px);
         let sane = |v: &f32| v.is_finite();
         let attr_px = |a: &str| e.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(sane);
-        let size = |dw: f32, dh: f32| {
-            let w = px(style.width).or_else(|| attr_px("width"));
-            let h = px(style.height).or_else(|| attr_px("height"));
-            let (w, h) = match (w, h) {
-                (Some(w), Some(h)) => (w, h),
-                (Some(w), None) => (w, if dw > 0.0 { w * dh / dw } else { 0.0 }),
-                (None, Some(h)) => (if dh > 0.0 { h * dw / dh } else { 0.0 }, h),
-                (None, None) => (dw, dh),
+        // `own`: the size it has by itself, if that has a shape to keep.
+        let size = |own: Option<(f32, f32)>, (dw, dh): (f32, f32)| {
+            let shape = own.map(|(w, h)| w / h).filter(|r| r.is_finite() && *r > 0.0);
+            let said = style.aspect_ratio.value();
+            let ratio =
+                if style.aspect_ratio.auto { shape.or(said) } else { said.or(shape.filter(|_| style.aspect_ratio.ratio.is_some())) };
+            let (dw, dh) = match ratio {
+                Some(r) if Some(r) != shape && dw > 0.0 => (dw, dw / r),
+                _ => (dw, dh),
             };
-            (clamp_length(w), clamp_length(h))
+            let (w, h) = match (px(style.width), px(style.height), ratio) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, Some(r)) => (w, w / r),
+                (None, Some(h), Some(r)) => (h * r, h),
+                (w, h, _) => (w.unwrap_or(dw), h.unwrap_or(dh)),
+            };
+            (clamp_length(w), clamp_length(h), ratio)
         };
         Some(match &*e.name {
             "img" => {
                 let intrinsic = (self.sizes)(n);
-                let (iw, ih) = intrinsic.unwrap_or((0.0, 0.0));
-                let (width, height) = size(iw, ih);
-                Replaced::Image { width, height, intrinsic, node: n, by_node: true }
+                let (width, height, ratio) = size(intrinsic, intrinsic.unwrap_or((0.0, 0.0)));
+                Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio }
             }
             "svg" => {
                 // Painted by node (the browser rasterises it). Without a size of its own an
@@ -410,22 +416,26 @@ impl<'a> Builder<'a> {
                         v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|s| s.parse().ok()).filter(sane).collect();
                     (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| (n[2], n[3]))
                 });
-                let (dw, dh) = vb.unwrap_or((300.0, 150.0));
-                let (width, height) = size(dw, dh);
-                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true }
+                let own = vb.unwrap_or((300.0, 150.0));
+                let (width, height, ratio) = size(Some(own), own);
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio }
             }
             "video" => {
                 // Painted by node (the browser shows the current picture); sized by its
                 // pictures once known, else the 300×150 default.
                 let intrinsic = (self.sizes)(n);
-                let (dw, dh) = intrinsic.unwrap_or((300.0, 150.0));
-                let (width, height) = size(dw, dh);
-                Replaced::Image { width, height, intrinsic, node: n, by_node: true }
+                let (width, height, ratio) = size(intrinsic, intrinsic.unwrap_or((300.0, 150.0)));
+                Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio }
             }
-            "canvas" | "iframe" | "embed" | "object" => {
-                let (width, height) = size(300.0, 150.0);
-                let by_node = matches!(&*e.name, "iframe" | "canvas");
-                Replaced::Image { width, height, intrinsic: None, node: n, by_node }
+            "canvas" => {
+                // Its attributes are the size of its bitmap.
+                let own = (attr_px("width").unwrap_or(300.0).max(0.0), attr_px("height").unwrap_or(150.0).max(0.0));
+                let (width, height, ratio) = size(Some(own), own);
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio }
+            }
+            "iframe" | "embed" | "object" => {
+                let (width, height, ratio) = size(None, (300.0, 150.0));
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: &*e.name == "iframe", ratio }
             }
             "input" => {
                 let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
@@ -685,18 +695,55 @@ impl<'a> Builder<'a> {
         // Boxes out of flow don't end the lines around them: absolutely positioned ones
         // wait for the end of the run (below its last line), floats go before it.
         let mut absolute: Vec<LayoutBox> = Vec::new();
+        // Cells, rows and row groups outside a table get one of their own, together with
+        // the ones next to them (CSS 2.2 §17.2.1).
+        let in_table = matches!(style.display, Display::Table | Display::InlineTable | Display::TableRow) || is_row_group(style.display);
+        let loose = |b: &LayoutBox| {
+            !in_table
+                && !flex_container
+                && (matches!(b.kind, BoxKind::TableCell | BoxKind::TableRow)
+                    || matches!(b.kind, BoxKind::Block) && is_row_group(b.style.display))
+        };
+        // The boxes of such a table, and the white space after them.
+        let mut table: (Vec<LayoutBox>, Vec<InlineItem>) = Default::default();
+        let end_table = |table: &mut (Vec<LayoutBox>, Vec<InlineItem>), run: &mut Vec<InlineItem>, out: &mut Vec<LayoutBox>| {
+            if !table.0.is_empty() {
+                let mut s = ComputedStyle::inherit(style);
+                s.display = Display::Table;
+                let children = in_cells(std::mem::take(&mut table.0), &s);
+                let (style, kind) = (Arc::new(s), BoxKind::Table);
+                out.push(LayoutBox { node: None, attrs: Attrs::NONE, style, kind, children, link: None, order: 0 });
+            }
+            run.append(&mut table.1);
+        };
         for c in children {
             match c {
-                Child::Inline(i) => run.push(i),
+                Child::Inline(i) => {
+                    let blank = matches!(&i, InlineItem::Text { text, .. } if text.chars().all(char::is_whitespace));
+                    if blank && !table.0.is_empty() {
+                        table.1.push(i);
+                        continue;
+                    }
+                    end_table(&mut table, &mut run, &mut out);
+                    run.push(i);
+                }
                 Child::Block(b) if b.is_out_of_flow() => absolute.push(b),
                 Child::Block(b) if b.is_float() && !flex_container => out.push(b),
+                Child::Block(b) if loose(&b) => {
+                    flush(&mut run, &mut out);
+                    out.append(&mut absolute);
+                    table.1.clear();
+                    table.0.push(b);
+                }
                 Child::Block(b) => {
+                    end_table(&mut table, &mut run, &mut out);
                     flush(&mut run, &mut out);
                     out.append(&mut absolute);
                     out.push(b);
                 }
             }
         }
+        end_table(&mut table, &mut run, &mut out);
         flush(&mut run, &mut out);
         out.append(&mut absolute);
         out

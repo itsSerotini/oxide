@@ -170,6 +170,11 @@ impl Gfx {
         self.captured.take()
     }
 
+    /// Lets go of the pictures that the last frame didn't show.
+    pub fn trim_images(&mut self) {
+        self.painter.images.trim();
+    }
+
     /// Paints `scene` and presents it.
     pub fn render(&mut self, scene: &Scene, clear: Color) -> FrameStats {
         let start = Instant::now();
@@ -422,7 +427,7 @@ impl Painter {
             steps.push(Step::Quads(start..self.scratch.len() as u32));
         }
         self.quads.upload(&self.device, &self.queue, &self.scratch, size, scale);
-        self.images.prepare(&self.device, &self.queue, images.into_iter());
+        self.images.prepare((&self.device, &self.queue), images.into_iter(), scale, self.quads.globals());
         drop(prepare);
 
         let _encode = tracing::trace_span!("gfx.encode").entered();
@@ -505,6 +510,11 @@ impl Offscreen {
         stats
     }
 
+    /// Lets go of the pictures that the last frame didn't show.
+    pub fn trim_images(&mut self) {
+        self.painter.images.trim();
+    }
+
     /// Paints the next frame from nothing.
     pub fn forget(&mut self) {
         self.painter.kept = None;
@@ -560,7 +570,11 @@ mod tests {
         let (w, h) = (4.0 + r.below(120) as f32 + part(r), 2.0 + r.below(90) as f32 + part(r));
         let rect = Rect::new(0.0, 0.0, w, h);
         let (c, c2, corner) = (r.color(), r.color(), r.below(12) as f32);
-        let what = match r.below(9) {
+        let what = match r.below(10) {
+            9 => {
+                let hole = (rect.translate(r.below(9) as f32 - 4.0, 3.0), [corner + 1.0; 4]);
+                What::Quad(Quad::inset(rect, [corner; 4], hole, r.below(9) as f32, c))
+            }
             0 | 1 => What::Quad(Quad::rect(rect, c)),
             2 => What::Quad(Quad::rect(rect, c).radius(corner).border(1.0 + r.below(3) as f32 * 0.5, c2)),
             3 => What::Quad(Quad::rect(rect, c).radius(corner).gradient_v(c2)),
@@ -574,7 +588,8 @@ mod tests {
                 rect,
                 uv: [0.0, 0.0, 1.0 + r.below(3) as f32, 1.0],
                 clip: Rect::EVERYTHING,
-                radius: corner,
+                round: rect,
+                radii: [corner; 4],
                 opacity: 1.0,
                 mask: (r.below(3) == 0).then_some(c),
             }),
@@ -600,13 +615,88 @@ mod tests {
             let layer = scene.layer(i * 4 / things.len());
             match &t.what {
                 What::Quad(q) => layer.under.push(q.at(x, y).clip(clip)),
-                What::Image(d) => layer.images.push((layer.under.len(), ImageDraw { rect: d.rect.translate(x, y), clip, ..d.clone() })),
+                What::Image(d) => layer.images.push((
+                    layer.under.len(),
+                    ImageDraw { rect: d.rect.translate(x, y), round: d.round.translate(x, y), clip, ..d.clone() },
+                )),
                 What::Text(style, words, color) => {
                     let key = text.layout(style, words).0;
                     layer.text.push(TextItem { key, x, y, clip, color: *color });
                 }
             }
         }
+    }
+
+    /// The colours of a 64 x 64 window with `scene` in it.
+    fn paint(gfx: &mut Offscreen, scene: &Scene) -> impl Fn(usize, usize) -> [u8; 4] + use<> {
+        gfx.render(scene, Color::WHITE);
+        let p = gfx.pixels().unwrap();
+        move |x, y| p[(y * 64 + x) * 4..][..4].try_into().unwrap()
+    }
+
+    fn picture(id: u64, side: u32, at: impl Fn(u32, u32) -> [u8; 4], rect: Rect) -> ImageDraw {
+        let pixels: Vec<u8> = (0..side * side).flat_map(|i| at(i % side, i / side)).collect();
+        let (uv, clip) = ([0.0, 0.0, 1.0, 1.0], Rect::EVERYTHING);
+        let pixels = pixels.into();
+        ImageDraw {
+            id,
+            version: 0,
+            width: side,
+            height: side,
+            pixels,
+            rect,
+            uv,
+            clip,
+            round: rect,
+            radii: [0.0; 4],
+            opacity: 1.0,
+            mask: None,
+        }
+    }
+
+    #[test]
+    fn shrunk_pictures_corners_and_inner_shadows() {
+        let Some(mut gfx) = pollster::block_on(Offscreen::new(64, 64, 1.0, true)) else { return };
+        let all = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let mut scene = Scene::default();
+        // One white line in sixteen: read by a few pixels only, it would come and go.
+        let lines = |x: u32, _| if x.is_multiple_of(16) { [255; 4] } else { [0, 0, 0, 255] };
+        let mut lined = picture(1, 1024, lines, all);
+        scene.layer(0).images.push((0, lined.clone()));
+        let at = paint(&mut gfx, &scene);
+        for x in 1..63 {
+            assert!((12..20).contains(&at(x, 9)[0]), "{x}: {:?}", at(x, 9));
+        }
+        let full = 1024 * 1024 * 4;
+        assert_eq!(gfx.painter.images.held(), full * 4 / 3);
+        // Another frame of it goes in the same texture, small copies and all.
+        lined.version = 1;
+        lined.pixels = [200, 200, 200, 255].repeat(full as usize / 4).into();
+        scene.clear();
+        scene.layer(0).images.push((0, lined));
+        assert_eq!(paint(&mut gfx, &scene)(30, 30)[0], 200);
+        assert_eq!((gfx.painter.images.held(), gfx.painter.images.count()), (full * 4 / 3, 1));
+
+        // The other side doesn't show at the edges, and corners are cut off where they are.
+        let two = |x: u32, _| if x == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+        let mut two = picture(2, 2, two, all);
+        two.radii = [32.0, 0.0, 0.0, 0.0];
+        scene.clear();
+        scene.layer(0).images.push((0, two));
+        let at = paint(&mut gfx, &scene);
+        assert_eq!((at(0, 40), at(63, 40)), ([255, 0, 0, 255], [0, 0, 255, 255]));
+        assert_eq!((at(1, 1), at(62, 1), at(1, 62)), ([255; 4], [0, 0, 255, 255], [255, 0, 0, 255]));
+        // What isn't shown any more is let go.
+        gfx.trim_images();
+        assert_eq!(gfx.painter.images.count(), 1);
+
+        // An inner shadow: dark at the edges, nothing in the middle or outside.
+        scene.clear();
+        let hole = (Rect::new(14.0, 14.0, 36.0, 36.0), [0.0; 4]);
+        scene.layer(0).under.push(Quad::inset(Rect::new(4.0, 4.0, 56.0, 56.0), [0.0; 4], hole, 4.0, Color::BLACK));
+        let at = paint(&mut gfx, &scene);
+        assert_eq!((at(5, 32)[0], at(32, 32)[0], at(2, 32)[0]), (0, 255, 255));
+        assert!((100..156).contains(&at(14, 32)[0]), "{:?}", at(14, 32));
     }
 
     /// Scrolls and changes random scenes; each picture made from the last one has to be

@@ -8,15 +8,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxide_core::TabId;
-use oxide_core::image::{DecodedImage, img_source};
+use oxide_core::image::DecodedImage;
 use oxide_core::page::Page;
-use oxide_css::paint::Transform;
-use oxide_css::style::{BgSize, Cursor};
+use oxide_css::paint::{ImageSource, Transform};
+use oxide_css::style::{BgRepeat, BgSize, Cursor};
 use oxide_css::values::LengthPercentage as LP;
 use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_gfx::{ImageDraw, PageFonts};
 use oxide_html::NodeId;
-use oxide_layout::display::{BgImage, Xf};
+use oxide_layout::display::{Fit, Layer, Radii, Xf};
 use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, Scrolled, TextMeasurer};
 
 use crate::shell::{Action, PageEvent};
@@ -299,9 +299,8 @@ fn lay_out_with(
     let styles = page.animations.laid_out(&page.document, &page.styles, now);
     let mut m = PageMeasurer::new(text);
     let sizes = |n: NodeId| match page.document.element(n).is_some_and(|e| &*e.name == "video") {
-        // Not `node_image`: that advances the video to the current picture.
         true => page.players.size_of(n),
-        false => node_image(page, n).map(|i| (i.width, i.height)),
+        false => node_image(page, n).map(|(i, by)| (i.width / by, i.height / by)),
     };
     layouter.layout(&page.document, &styles, &page.form, width, height, &mut m, &sizes)
 }
@@ -547,8 +546,11 @@ pub fn paint(
     embeds: &mut Vec<Embed>,
     selection: &mut TextSelection,
 ) -> f32 {
-    let canvas = list.background.map_or(Color::WHITE, color);
-    ui.fill(frame, Color::rgba(canvas.r, canvas.g, canvas.b, 1.0), 0.0);
+    // What is behind a page that is shown dark is dark, too.
+    let behind = if list.dark { oxide_css::color::DARK_CANVAS } else { 0xffffff };
+    let behind = color(oxide_css::values::Rgba::rgb(behind));
+    let canvas = list.background.map_or(behind, |c| over(color(c), behind));
+    ui.fill(frame, canvas, 0.0);
     let resp = ui.interact(id(("page", tab)), frame, false);
     let list_key = list as *const DisplayList as usize;
     if selection.list.is_some_and(|l| l != list_key) {
@@ -674,11 +676,9 @@ pub fn paint(
                 let r = Rect::new(x, y, rect.w, rect.h);
                 ui.quad(Quad::rect(r, Color::rgba(0.5, 0.5, 0.5, 0.12)).border(1.0, Color::rgba(0.5, 0.5, 0.5, 0.25)));
             }
-            PaintItem::Image { rect, node, opacity } => {
+            PaintItem::Image { rect, node, opacity, fit, scale } => {
                 let (x, y) = to_screen(rect.x, rect.y);
                 let r = Rect::new(x, y, rect.w, rect.h);
-                let draw =
-                    |img: &DecodedImage, rect: Rect| ImageDraw { opacity: *opacity, ..draw(img, rect, [0.0, 0.0, 1.0, 1.0], 0.0, None) };
                 if page.document.element(*node).is_some_and(|e| &*e.name == "iframe") {
                     // Its page isn't laid out again while something scales it.
                     let r = if let PaintItem::Image { rect, .. } = &list.items[index] { Rect::new(x, y, rect.w, rect.h) } else { r };
@@ -688,26 +688,32 @@ pub fn paint(
                     continue;
                 }
                 if page.document.element(*node).is_some_and(|e| &*e.name == "video") {
-                    // The picture due now, letterboxed (`object-fit: contain`, the default).
+                    // The picture due now.
                     if let Some(img) = page.players.frame_for(*node) {
-                        let s = (r.w / img.width).min(r.h / img.height);
-                        let (w, h) = (img.width * s, img.height * s);
-                        let fit = Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h);
-                        ui.image(draw(&img, fit));
+                        let at = place_in(fit, (img.width, img.height), r, *scale);
+                        image(ui, &img, at, (r, fit.radius), *opacity);
                     }
                     if page.players.animating() {
                         ui.wants_redraw = true;
                     }
                     continue;
                 }
+                // (What nobody sees stands still.)
+                let seen = !is_empty(r.intersect(&ui.clip()));
                 match node_image(page, *node) {
-                    Some(img) if page.document.element(*node).is_some_and(|e| &*e.name == "svg") => {
+                    Some(_) if !seen => {}
+                    Some((img, _)) if page.document.element(*node).is_some_and(|e| &*e.name == "svg") => {
                         let (dx, dy, w, h) = oxide_core::svg::fit(&page.document, *node, (img.width, img.height), (r.w, r.h));
-                        let prev = ui.push_clip(r);
-                        ui.image(draw(&img, Rect::new(r.x + dx, r.y + dy, w, h)));
-                        ui.restore_clip(prev);
+                        image(ui, &img, Rect::new(r.x + dx, r.y + dy, w, h), (r, fit.radius), *opacity);
                     }
-                    Some(img) => ui.image(draw(&img, r)),
+                    Some((img, by)) => {
+                        let img = match page.sources.shown(*node, &page.images) {
+                            Some(c) => moving(ui, page, &c.key).unwrap_or(img),
+                            None => img,
+                        };
+                        let at = place_in(fit, (img.width / by, img.height / by), r, *scale);
+                        image(ui, &img, at, (r, fit.radius), *opacity);
+                    }
                     // An SVG with nothing to draw draws nothing.
                     None if page.document.element(*node).is_some_and(|e| &*e.name == "svg") => {}
                     // Still loading (or broken): a quiet placeholder of the right size.
@@ -717,12 +723,19 @@ pub fn paint(
                     None => {}
                 }
             }
-            PaintItem::BackgroundImage { rect, image, opacity } => {
+            PaintItem::BackgroundImage { rect, radius, area, layer, opacity, scale } => {
                 let (x, y) = to_screen(rect.x, rect.y);
-                let r = Rect::new(x, y, rect.w, rect.h);
-                if let Some(img) = page.base.join(&image.url).ok().and_then(|u| page.images.get(u.as_str())) {
-                    paint_background(ui, &img, r, image, *opacity);
-                }
+                let cut = Rect::new(x, y, rect.w, rect.h);
+                let (x, y) = to_screen(area.x, area.y);
+                let area = if layer.fixed { frame } else { Rect::new(x, y, area.w, area.h) };
+                paint_background(ui, page, (cut, *radius), area, layer, *opacity, *scale);
+            }
+            PaintItem::Inset { rect, radius, blur, color: c, around: (inner, corners) } => {
+                let (x, y) = to_screen(inner.x, inner.y);
+                let inner = Rect::new(x, y, inner.w, inner.h);
+                let (x, y) = to_screen(rect.x, rect.y);
+                let hole = (Rect::new(x, y, rect.w, rect.h), *radius);
+                ui.quad(Quad::inset(inner, *corners, hole, blur.max(0.5), color(*c)));
             }
             PaintItem::Shadow { rect, radius, blur, color: c, around: (inner, corners) } => {
                 let (ix, iy) = to_screen(inner.x, inner.y);
@@ -731,23 +744,6 @@ pub fn paint(
                 ui.quad(
                     Quad::shadow(Rect::new(x, y, rect.w, rect.h), 0.0, blur.max(0.5), color(*c)).radii(*radius).except(inner, *corners),
                 );
-            }
-            PaintItem::Gradient { rect, paint, opacity } => {
-                let (x, y) = to_screen(rect.x, rect.y);
-                let (id, pixels, (tw, th)) = crate::gradient::texture(paint, rect.w, rect.h);
-                ui.image(ImageDraw {
-                    id,
-                    version: 0,
-                    width: tw,
-                    height: th,
-                    pixels,
-                    rect: Rect::new(x, y, rect.w, rect.h),
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    clip: Rect::EVERYTHING,
-                    radius: paint.radius[0],
-                    opacity: *opacity,
-                    mask: None,
-                });
             }
             PaintItem::PushSpace { space, own } => {
                 let (sp, p) = (&list.geometry.spaces[*space], placed[*space]);
@@ -1022,19 +1018,37 @@ fn status_pill(ui: &mut Ui, frame: Rect, url: &str) {
     ui.label(&style, url, r.inset_xy(tk.space.s2, 0.0), p.text_secondary, Align::Start, Some(p.bg_elevated));
 }
 
-/// The decoded image an `<img>` element shows, once loaded.
-fn node_image(page: &Page, n: NodeId) -> Option<Arc<DecodedImage>> {
-    if page.document.element(n).is_some_and(|e| &*e.name == "canvas") {
-        return page.images.get(&oxide_core::image::canvas_key(n));
+/// The decoded image an `<img>`, a `<canvas>` or an `<svg>` shows, once it is there (of a
+/// moving one, the first frame), and how many of its px go on one of the page's.
+fn node_image(page: &Page, n: NodeId) -> Option<(Arc<DecodedImage>, f32)> {
+    match &*page.document.element(n)?.name {
+        "canvas" => Some((page.images.get(&oxide_core::image::canvas_key(n))?, 1.0)),
+        "svg" => Some((page.images.get(&oxide_core::svg::key(n))?, 1.0)),
+        _ => {
+            let c = page.sources.shown(n, &page.images)?;
+            Some((page.images.get(&c.key)?, c.density))
+        }
     }
-    if page.document.element(n).is_some_and(|e| &*e.name == "svg") {
-        return page.images.get(&oxide_core::svg::key(n));
-    }
-    let url = img_source(&page.document, n, &page.base)?;
-    page.images.get(url.as_str())
 }
 
-fn draw(img: &DecodedImage, rect: Rect, uv: [f32; 4], radius: f32, mask: Option<Color>) -> ImageDraw {
+fn is_empty(r: Rect) -> bool {
+    !(r.w > 0.0 && r.h > 0.0)
+}
+
+/// What the image `key` shows now. If it moves, there is another frame when that changes.
+fn moving(ui: &mut Ui, page: &Page, key: &str) -> Option<Arc<DecodedImage>> {
+    let (img, due) = page.images.show(key, ui.clock, page.media.reduced_motion)?;
+    ui.animate_at(due);
+    Some(img)
+}
+
+/// `c` in front of `behind`, which is opaque.
+fn over(c: Color, behind: Color) -> Color {
+    let mix = |a: f32, b: f32| a * c.a + b * (1.0 - c.a);
+    Color::rgba(mix(c.r, behind.r), mix(c.g, behind.g), mix(c.b, behind.b), 1.0)
+}
+
+fn draw(img: &DecodedImage, rect: Rect) -> ImageDraw {
     ImageDraw {
         id: img.id,
         version: img.version,
@@ -1042,57 +1056,156 @@ fn draw(img: &DecodedImage, rect: Rect, uv: [f32; 4], radius: f32, mask: Option<
         height: img.raster_height,
         pixels: img.pixels.clone(),
         rect,
-        uv,
+        uv: [0.0, 0.0, 1.0, 1.0],
         clip: Rect::EVERYTHING,
-        radius,
+        round: rect,
+        radii: [0.0; 4],
         opacity: 1.0,
-        mask,
+        mask: None,
     }
 }
 
-/// Tile size, position and repetition for a CSS background or mask layer (CSS
-/// Backgrounds §3.6–3.9), drawn as one quad with repeating texture coordinates.
-fn paint_background(ui: &mut Ui, img: &DecodedImage, area: Rect, layer: &BgImage, opacity: f32) {
-    let (iw, ih) = (img.width.max(1.0), img.height.max(1.0));
-    let (tw, th) = match layer.size {
-        BgSize::Auto => (iw, ih),
-        BgSize::Cover => {
-            let k = (area.w / iw).max(area.h / ih);
-            (iw * k, ih * k)
-        }
-        BgSize::Contain => {
-            let k = (area.w / iw).min(area.h / ih);
-            (iw * k, ih * k)
-        }
-        BgSize::Explicit(w, h) => match (w.lp(), h.lp()) {
-            (Some(w), Some(h)) => (w.resolve(area.w), h.resolve(area.h)),
-            (Some(w), None) => {
-                let w = w.resolve(area.w);
-                (w, ih * w / iw)
-            }
-            (None, Some(h)) => {
-                let h = h.resolve(area.h);
-                (iw * h / ih, h)
-            }
-            (None, None) => (iw, ih),
-        },
-    };
-    if tw < 0.5 || th < 0.5 {
+/// A length whose px are `scale` times as large.
+fn scaled(l: LP, scale: f32) -> LP {
+    LP { px: l.px * scale, ..l }
+}
+
+/// Where a picture of size `own` goes in the content box `r` (`object-fit`,
+/// `object-position`).
+fn place_in(fit: &Fit, own: (f32, f32), r: Rect, scale: (f32, f32)) -> Rect {
+    let (w, h) = fit.fit.size((own.0 * scale.0, own.1 * scale.1), (r.w, r.h));
+    let (x, y) = (scaled(fit.position.0, scale.0), scaled(fit.position.1, scale.1));
+    Rect::new(r.x + x.resolve(r.w - w), r.y + y.resolve(r.h - h), w, h)
+}
+
+/// Paints a picture at `at`, as far as that is in the (rounded) box `cut`.
+fn image(ui: &mut Ui, img: &DecodedImage, at: Rect, cut: (Rect, Radii), opacity: f32) {
+    if !(at.w > 0.0 && at.h > 0.0) {
         return;
     }
+    let sticks_out = at.x < cut.0.x || at.y < cut.0.y || at.right() > cut.0.right() || at.bottom() > cut.0.bottom();
+    let before = sticks_out.then(|| ui.push_clip(cut.0));
+    ui.image(ImageDraw { opacity, round: cut.0, radii: cut.1, ..draw(img, at) });
+    if let Some(before) = before {
+        ui.restore_clip(before);
+    }
+}
+
+/// Tiles of one background that are drawn one by one: only those with room around them are.
+const MAX_TILES: usize = 4096;
+
+/// Where a background's tiles are on one axis: each one's start and length, and the texture
+/// coordinates there.
+fn tiles(repeat: BgRepeat, (start, room): (f32, f32), tile: f32, at: LP, (from, to): (f32, f32)) -> Vec<(f32, f32, f32, f32)> {
     // Percentages position the tile's own point at the box's point.
-    let ox = area.x + layer.position.0.resolve(area.w - tw);
-    let oy = area.y + layer.position.1.resolve(area.h - th);
-    let (x0, x1, u0, u1) =
-        if layer.repeat.0 { (area.x, area.right(), (area.x - ox) / tw, (area.right() - ox) / tw) } else { (ox, ox + tw, 0.0, 1.0) };
-    let (y0, y1, v0, v1) =
-        if layer.repeat.1 { (area.y, area.bottom(), (area.y - oy) / th, (area.bottom() - oy) / th) } else { (oy, oy + th, 0.0, 1.0) };
-    let dest = Rect::new(x0, y0, x1 - x0, y1 - y0);
-    let prev = ui.push_clip(area);
-    let mask = layer.mask.map(color);
-    let radius = if layer.repeat == (true, true) { layer.radius[0] } else { 0.0 };
-    ui.image(ImageDraw { opacity, ..draw(img, dest, [u0, v0, u1, v1], radius, mask) });
-    ui.restore_clip(prev);
+    let first = start + at.resolve(room - tile);
+    let fit = (room / tile + 1e-3).floor();
+    match repeat {
+        BgRepeat::No => vec![(first, tile, 0.0, 1.0)],
+        BgRepeat::Space if fit < 2.0 => vec![(first, tile, 0.0, 1.0)],
+        BgRepeat::Space => {
+            let step = tile + (room - fit * tile).max(0.0) / (fit - 1.0);
+            let n = ((from - start - tile) / step).ceil();
+            let starts = (0..MAX_TILES).map(|i| start + (n + i as f32) * step);
+            starts.take_while(|x| *x < to).map(|x| (x, tile, 0.0, 1.0)).collect()
+        }
+        BgRepeat::Repeat | BgRepeat::Round => {
+            let first = if repeat == BgRepeat::Round { start } else { first };
+            vec![(from, to - from, (from - first) / tile, (to - first) / tile)]
+        }
+    }
+}
+
+/// Paints a layer of a background, or a mask, placed in `area` and cut off at `cut` (CSS
+/// Backgrounds §3.6–3.9). Tiles without room between them are one quad with repeating
+/// texture coordinates.
+fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, layer: &Layer, opacity: f32, scale: (f32, f32)) {
+    let seen = cut.0.intersect(&ui.clip());
+    if is_empty(seen) || is_empty(area) {
+        return;
+    }
+    // A gradient has no size of its own, and no shape.
+    let (img, own) = match &layer.image {
+        ImageSource::Url(url) => {
+            let Some(img) = page.base.join(url).ok().and_then(|u| moving(ui, page, u.as_str())) else { return };
+            let own = (img.width.max(1.0) * scale.0, img.height.max(1.0) * scale.1);
+            (Some(img), Some(own))
+        }
+        ImageSource::Gradient(_) => (None, None),
+    };
+    let covering = |k: fn(f32, f32) -> f32| match own {
+        Some((w, h)) => {
+            let k = k(area.w / w, area.h / h);
+            (w * k, h * k)
+        }
+        None => (area.w, area.h),
+    };
+    let (mut tw, mut th) = match layer.size {
+        BgSize::Auto => own.unwrap_or((area.w, area.h)),
+        BgSize::Cover => covering(f32::max),
+        BgSize::Contain => covering(f32::min),
+        BgSize::Explicit(w, h) => {
+            let w = w.lp().map(|w| scaled(w, scale.0).resolve(area.w));
+            let h = h.lp().map(|h| scaled(h, scale.1).resolve(area.h));
+            match (w, h, own) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, Some(own)) => (w, own.1 * w / own.0),
+                (None, Some(h), Some(own)) => (own.0 * h / own.1, h),
+                (w, h, own) => {
+                    let own = own.unwrap_or((area.w, area.h));
+                    (w.unwrap_or(own.0), h.unwrap_or(own.1))
+                }
+            }
+        }
+    };
+    if !(tw >= 0.5 && th >= 0.5) {
+        return;
+    }
+    // `round`: as many as nearly fit, a little larger or smaller. The other side follows,
+    // unless something is said about it.
+    let whole = |room: f32, tile: f32| room / (room / tile).round().max(1.0);
+    let (before, follows) =
+        ((tw, th), |of: fn(oxide_css::values::LengthPercentageAuto, oxide_css::values::LengthPercentageAuto) -> bool| match layer.size {
+            BgSize::Auto => own.is_some(),
+            BgSize::Explicit(w, h) => own.is_some() && of(w, h),
+            _ => false,
+        });
+    if layer.repeat.0 == BgRepeat::Round {
+        tw = whole(area.w, tw);
+        if layer.repeat.1 != BgRepeat::Round && follows(|_, h| h.is_auto()) {
+            th *= tw / before.0;
+        }
+    }
+    if layer.repeat.1 == BgRepeat::Round {
+        th = whole(area.h, before.1);
+        if layer.repeat.0 != BgRepeat::Round && follows(|w, _| w.is_auto()) {
+            tw *= th / before.1;
+        }
+    }
+    let base = match (&img, &layer.image) {
+        (Some(img), _) => draw(img, area),
+        (None, ImageSource::Gradient(g)) => {
+            let (id, pixels, (width, height)) = crate::gradient::texture(g, layer.current, tw, th);
+            let (uv, clip) = ([0.0, 0.0, 1.0, 1.0], Rect::EVERYTHING);
+            let mask = None;
+            ImageDraw { id, version: 0, width, height, pixels, rect: area, uv, clip, round: area, radii: [0.0; 4], opacity, mask }
+        }
+        _ => return,
+    };
+    let base = ImageDraw { round: cut.0, radii: cut.1, opacity, mask: layer.mask.map(color), ..base };
+    let position = (scaled(layer.position.0, scale.0), scaled(layer.position.1, scale.1));
+    // (Only what is seen of it: there can be very many. Tiled in one piece it covers all of
+    // the box, so that it stays the same while that scrolls.)
+    let along = |r: BgRepeat, all: (f32, f32), seen: (f32, f32)| if r == BgRepeat::Space { seen } else { all };
+    let (x, y) = layer.repeat;
+    let columns = tiles(x, (area.x, area.w), tw, position.0, along(x, (cut.0.x, cut.0.right()), (seen.x, seen.right())));
+    let rows = tiles(y, (area.y, area.h), th, position.1, along(y, (cut.0.y, cut.0.bottom()), (seen.y, seen.bottom())));
+    let before = ui.push_clip(cut.0);
+    let all = rows.iter().flat_map(|r| columns.iter().map(move |c| (c, r)));
+    for ((x, w, u0, u1), (y, h, v0, v1)) in all.take(MAX_TILES) {
+        ui.image(ImageDraw { rect: Rect::new(*x, *y, *w, *h), uv: [*u0, *v0, *u1, *v1], ..base.clone() });
+    }
+    ui.restore_clip(before);
 }
 
 #[cfg(test)]

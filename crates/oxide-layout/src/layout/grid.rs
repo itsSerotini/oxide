@@ -578,7 +578,12 @@ impl<'t> Ctx<'t, '_> {
                 Alignment::Auto => s.justify_items,
                 j => j,
             };
-            let stretch = matches!(justify, Alignment::Normal | Alignment::Stretch) && st.width.is_auto() && !m.auto_l && !m.auto_r;
+            let by_height = super::width_by_height(it, area_w, None);
+            let stretch = matches!(justify, Alignment::Normal | Alignment::Stretch)
+                && st.width.is_auto()
+                && !m.auto_l
+                && !m.auto_r
+                && by_height.is_none();
             let forced = if stretch {
                 Some((area_w - m.l - m.r).max(0.0))
             } else if st.width.is_auto() {
@@ -640,6 +645,8 @@ impl<'t> Ctx<'t, '_> {
             let dy = match align {
                 Alignment::Center => (area_h - h) / 2.0,
                 Alignment::End | Alignment::FlexEnd | Alignment::SelfEnd => area_h - h,
+                // (Its width says how high something with a ratio is.)
+                Alignment::Normal if st.height.is_auto() && super::ratio(it, area_w).is_some() => 0.0,
                 Alignment::Normal | Alignment::Stretch if st.height.is_auto() && !m.auto_t && !m.auto_b => {
                     let h = super::clamp_height(st, area_h - m.t - m.b, area_w, Some(area_h));
                     let w = Some(f.rect.w);

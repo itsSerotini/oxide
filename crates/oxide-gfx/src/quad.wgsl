@@ -41,11 +41,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     let kind = inst.params.z;
     var r = inst.rect * s;
     var bw = 0.0;
-    if (kind < 1.5) {
+    if (kind < 1.5 || kind > 3.5) {
         // Snap rect edges to the device pixel grid so hairlines stay crisp.
         let at = on_pixel(r.xy);
         r = vec4<f32>(at, on_pixel(r.xy + r.zw) - at);
-        if (inst.params.y > 0.0) {
+        if (kind < 1.5 && inst.params.y > 0.0) {
             bw = max(1.0, round(inst.params.y * s));
         }
     }
@@ -68,6 +68,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
         let h = inst.border_color * s;
         let at = on_pixel(h.xy);
         out.border_color = vec4<f32>(at, on_pixel(h.xy + h.zw) - at);
+        out.color2 = inst.color2 * s;
+    }
+    if (kind > 3.5) {
+        // The hole in an inner shadow, and its corners.
+        out.border_color = inst.border_color * s;
         out.color2 = inst.color2 * s;
     }
     out.clip = inst.clip * s - vec4<f32>(NUDGE);
@@ -135,6 +140,15 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             let hc = in.border_color.xy + h;
             a *= clamp(0.5 + sd_rrect(in.pos.xy, hc, h, corner_radius(in.pos.xy, hc, in.color2, h)), 0.0, 1.0);
         }
+        return vec4<f32>(in.color.rgb * a, a);
+    } else if (kind > 3.5) {
+        // An inner shadow: the box, but for a hole.
+        let blur = max(in.params.w, 1.0);
+        let h = in.border_color.zw * 0.5;
+        let hc = in.border_color.xy + h;
+        let d = sd_rrect(in.pos.xy, hc, h, corner_radius(in.pos.xy, hc, in.color2, h));
+        let cov = clamp(0.5 - sd_rrect(in.pos.xy, c, half, radius), 0.0, 1.0);
+        let a = in.color.a * smoothstep(-blur, blur, d) * cov;
         return vec4<f32>(in.color.rgb * a, a);
     } else {
         let a = in.line.xy;

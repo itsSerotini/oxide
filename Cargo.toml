@@ -112,6 +112,8 @@ adblock = { version = "0.13", default-features = false, features = ["embedded-do
 # --- Phase 2/3: parsing, style, layout ---
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico", "bmp"] }
 resvg = { version = "0.51", default-features = false }
+# AV1 for AVIF pictures: dav1d in Rust (BSD-2-Clause), without its assembly. Pinned exactly: read what changed before raising it.
+rusty_av1d = { version = "=1.3.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 simplecss = "0.2.2"         # the style sheet parser usvg uses: SVGs are measured before they are drawn
 base64 = "0.22"
 percent-encoding = "2.3"
@@ -136,6 +138,10 @@ opt-level = 3             # dependencies fully optimized, our crates fast to reb
 
 [profile.dev.package.oxide-media]
 opt-level = 3             # demuxing and colour conversion run per frame
+
+[profile.dev.package.rusty_av1d]
+opt-level = 3
+debug-assertions = false # with them it ends the process at a broken file, as it never does in a release
 
 [profile.release]
 lto = "thin"

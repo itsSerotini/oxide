@@ -25,13 +25,67 @@ impl ImageSource {
     }
 }
 
+/// How many layers of backgrounds a box has at most: the ones on top. (There are thousands
+/// of boxes to paint them on.)
+pub const MAX_LAYERS: usize = 64;
+
+/// A property with a value for each layer. Mostly there is one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layers<T> {
+    pub first: T,
+    rest: Option<Arc<[T]>>,
+}
+
+impl<T> Layers<T> {
+    pub const fn one(first: T) -> Self {
+        Self { first, rest: None }
+    }
+
+    /// `None` without any.
+    pub fn of(values: Vec<T>) -> Option<Self> {
+        let mut values = values.into_iter().take(MAX_LAYERS);
+        let first = values.next()?;
+        let rest: Arc<[T]> = values.collect();
+        Some(Self { first, rest: (!rest.is_empty()).then_some(rest) })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        std::iter::once(&self.first).chain(self.rest.iter().flat_map(|r| r.iter()))
+    }
+
+    /// The value for layer `i`: they repeat when there are too few.
+    pub fn get(&self, i: usize) -> &T {
+        let rest = self.rest.as_deref().unwrap_or_default();
+        match i % (rest.len() + 1) {
+            0 => &self.first,
+            i => &rest[i - 1],
+        }
+    }
+
+    /// Reads a comma-separated list.
+    pub(crate) fn parse(v: &[CV], one: impl Fn(&[CV]) -> Option<T>) -> Option<Self> {
+        Self::of(v.split(|c| matches!(c, CV::Token(Token::Comma))).take(MAX_LAYERS).map(one).collect::<Option<_>>()?)
+    }
+}
+
+/// How far a radial gradient reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum RadialSize {
+    ClosestSide,
+    FarthestSide,
+    ClosestCorner,
+    #[default]
+    FarthestCorner,
+    /// Its radii, across and down (the same for a circle).
+    Radii(LP, LP),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum GradientShape {
     /// The gradient line's direction in degrees, clockwise from "to top".
     Linear { angle: f32 },
-    /// Centre (percentages of the box) and whether it's a circle (else an ellipse);
-    /// both reach the farthest corner.
-    Radial { circle: bool, center: (LP, LP) },
+    /// Centre (percentages of the box) and whether it's a circle (else an ellipse).
+    Radial { circle: bool, size: RadialSize, center: (LP, LP) },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,6 +190,59 @@ fn position_keyword(w: &str) -> Option<LP> {
     })
 }
 
+/// `<position>`: keywords, lengths and edge offsets (`right 10px top`).
+pub(crate) fn position(parts: &[&CV], ctx: &LengthContext) -> Option<(LP, LP)> {
+    let pct = |p: f32| LP { px: 0.0, percent: p };
+    let kw = |c: &CV| c.ident().map(str::to_ascii_lowercase);
+    let horizontal = |k: &str| matches!(k, "left" | "right");
+    let vertical = |k: &str| matches!(k, "top" | "bottom");
+    let val = |c: &CV| match kw(c) {
+        Some(k) => position_keyword(&k),
+        None => values::lp_from(c, ctx),
+    };
+    match parts {
+        [] => None,
+        [a] => {
+            let k = kw(a);
+            match k.as_deref() {
+                Some(k) if vertical(k) => Some((pct(50.0), position_keyword(k)?)),
+                _ => Some((val(a)?, pct(50.0))),
+            }
+        }
+        [a, b] => {
+            let (ka, kb) = (kw(a), kw(b));
+            if ka.as_deref().is_some_and(vertical) || kb.as_deref().is_some_and(horizontal) {
+                Some((val(b)?, val(a)?))
+            } else {
+                Some((val(a)?, val(b)?))
+            }
+        }
+        // Edge offsets: `right 10px bottom 20px`, `right 10px top`, `left top 5px`.
+        _ if parts.len() <= 4 => {
+            let (mut x, mut y) = (pct(50.0), pct(50.0));
+            let mut i = 0;
+            while i < parts.len() {
+                let k = kw(parts[i])?;
+                let off = parts.get(i + 1).filter(|c| kw(c).is_none()).and_then(|c| values::lp_from(c, ctx));
+                let from_end = matches!(k.as_str(), "right" | "bottom");
+                let pos = match off {
+                    Some(o) if from_end => LP { px: -o.px, percent: 100.0 - o.percent },
+                    Some(o) => o,
+                    None => position_keyword(&k)?,
+                };
+                if horizontal(&k) {
+                    x = pos;
+                } else {
+                    y = pos;
+                }
+                i += if off.is_some() { 2 } else { 1 };
+            }
+            Some((x, y))
+        }
+        _ => None,
+    }
+}
+
 /// `linear-gradient()`, `radial-gradient()` and their `repeating-` forms.
 pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
     let CV::Function { name, args } = c else { return None };
@@ -144,7 +251,16 @@ pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
         Some(b) => (true, b),
         None => (false, name.as_str()),
     };
-    let groups = split_commas(args);
+    let mut groups = split_commas(args);
+    // `in <space>`: where its colours are mixed. That is sRGB here, whatever it says.
+    if let Some(i) = groups.first()?.iter().position(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("in"))) {
+        let hue = groups[0].get(i + 3).is_some_and(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("hue")));
+        let end = (i + if hue { 4 } else { 2 }).min(groups[0].len());
+        groups[0].drain(i..end);
+        if groups[0].is_empty() {
+            groups.remove(0);
+        }
+    }
     let first = groups.first()?;
     match base {
         "linear-gradient" => {
@@ -162,48 +278,57 @@ pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
             Some(Gradient { shape: GradientShape::Linear { angle }, stops: color_stops(rest, ctx)?, repeating })
         }
         "radial-gradient" => {
-            // An optional first group of shape / size keywords and `at <position>`.
+            // An optional first group: a shape, a size and `at <position>`.
             let is_stop = first.iter().any(|c| values::color_from(c).is_some());
-            let (mut circle, mut center) = (false, (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }));
+            let half = LP { px: 0.0, percent: 50.0 };
+            let (mut circle, mut size, mut center) = (None, None, (half, half));
             let rest = if is_stop {
                 &groups[..]
             } else {
-                let mut at = false;
-                let mut pos: Vec<LP> = Vec::new();
-                // `at top right`: a vertical keyword first means the pair is (y, x).
-                let mut swapped = false;
-                for c in first {
-                    match c.ident().map(str::to_ascii_lowercase).as_deref() {
-                        Some("at") => at = true,
-                        Some("circle") => circle = true,
-                        Some(w) if at => {
-                            if pos.is_empty() && matches!(w, "top" | "bottom") {
-                                swapped = true;
-                            }
-                            pos.push(position_keyword(w)?)
+                let at = first.iter().position(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("at")));
+                if let Some(at) = at {
+                    center = position(&first[at + 1..], ctx)?;
+                }
+                let mut radii = Vec::new();
+                for c in &first[..at.unwrap_or(first.len())] {
+                    let named = match c.ident().map(str::to_ascii_lowercase).as_deref() {
+                        Some(shape @ ("circle" | "ellipse")) if circle.is_none() => {
+                            circle = Some(shape == "circle");
+                            continue;
                         }
-                        Some(_) => {} // ellipse and size keywords: farthest-corner is used
-                        None if at => pos.push(values::lp_from(c, ctx)?),
-                        None => {} // explicit sizes: not supported, farthest-corner is used
+                        Some("closest-side") => RadialSize::ClosestSide,
+                        Some("farthest-side") => RadialSize::FarthestSide,
+                        Some("closest-corner") => RadialSize::ClosestCorner,
+                        Some("farthest-corner") => RadialSize::FarthestCorner,
+                        Some(_) => return None,
+                        None => {
+                            radii.push(values::lp_from(c, ctx).filter(|l| l.px >= 0.0 && l.percent >= 0.0)?);
+                            continue;
+                        }
+                    };
+                    if size.replace(named).is_some() {
+                        return None;
                     }
                 }
-                match pos.as_slice() {
-                    [x] => {
-                        if swapped {
-                            center.1 = *x
-                        } else {
-                            center.0 = *x
-                        }
-                    }
-                    [x, y] => center = if swapped { (*y, *x) } else { (*x, *y) },
-                    _ => {}
+                match (radii.as_slice(), size, circle) {
+                    ([], ..) => {}
+                    // One length is a circle's, two are an ellipse's.
+                    ([r], None, None | Some(true)) if r.percent == 0.0 => (circle, size) = (Some(true), Some(RadialSize::Radii(*r, *r))),
+                    ([x, y], None, None | Some(false)) => size = Some(RadialSize::Radii(*x, *y)),
+                    _ => return None,
                 }
                 &groups[1..]
             };
-            Some(Gradient { shape: GradientShape::Radial { circle, center }, stops: color_stops(rest, ctx)?, repeating })
+            let (circle, size) = (circle.unwrap_or(false), size.unwrap_or_default());
+            Some(Gradient { shape: GradientShape::Radial { circle, size, center }, stops: color_stops(rest, ctx)?, repeating })
         }
         _ => None,
     }
+}
+
+/// `background-image`: an image for each layer.
+pub fn image_sources(v: &[CV], ctx: &LengthContext) -> Option<Layers<Option<ImageSource>>> {
+    Layers::parse(v, |v| image_source(v, ctx))
 }
 
 /// The first layer of a `background-image` / `mask-image` value: `Some(None)` for
@@ -418,6 +543,35 @@ mod tests {
     }
 
     #[test]
+    fn radial_gradients_have_sizes() {
+        let size = |s: &str| match grad(&format!("radial-gradient({s}, red, blue)")).shape {
+            GradientShape::Radial { circle, size, center } => (circle, size, center),
+            s => panic!("{s:?}"),
+        };
+        let half = LP { px: 0.0, percent: 50.0 };
+        assert_eq!(size("closest-side"), (false, RadialSize::ClosestSide, (half, half)));
+        assert_eq!(size("circle farthest-side at 10px 20px"), (true, RadialSize::FarthestSide, (LP::px(10.0), LP::px(20.0))));
+        assert_eq!(size("20px"), (true, RadialSize::Radii(LP::px(20.0), LP::px(20.0)), (half, half)));
+        assert_eq!(
+            size("20px 50% at right 5px top"),
+            (false, RadialSize::Radii(LP::px(20.0), half), (LP { px: -5.0, percent: 100.0 }, LP::ZERO))
+        );
+        assert_eq!(size("ellipse in oklch longer hue").0, false);
+        for bad in ["circle 10%", "circle 1px 2px", "ellipse 3px", "-1px", "circle circle", "1px 2px 3px", "closest-side 4px"] {
+            assert_eq!(image_source(&parse_values(&format!("radial-gradient({bad}, red, blue)")), &ctx()), Some(None), "{bad}");
+        }
+    }
+
+    #[test]
+    fn layers_have_an_end_and_repeat() {
+        let l = Layers::parse(&parse_values("1, 2, 3"), values::number).unwrap();
+        assert_eq!((0..5).map(|i| *l.get(i)).collect::<Vec<_>>(), [1.0, 2.0, 3.0, 1.0, 2.0]);
+        assert_eq!(Layers::parse(&parse_values("1, x"), values::number), None);
+        let many = parse_values(&vec!["1"; 100_000].join(","));
+        assert_eq!(Layers::parse(&many, values::number).unwrap().iter().count(), MAX_LAYERS);
+    }
+
+    #[test]
     fn gradients_parse() {
         let g = grad("linear-gradient(red, blue)");
         assert_eq!(g.shape, GradientShape::Linear { angle: 180.0 });
@@ -431,7 +585,10 @@ mod tests {
         assert_eq!(g.stops.len(), 4, "two-position stops expand");
         assert_eq!(g.stops[1].position, Some(LP::px(10.0)));
         let r = grad("radial-gradient(circle at top right, red 10%, transparent)");
-        assert_eq!(r.shape, GradientShape::Radial { circle: true, center: (LP { px: 0.0, percent: 100.0 }, LP::ZERO) });
+        assert_eq!(
+            r.shape,
+            GradientShape::Radial { circle: true, size: RadialSize::FarthestCorner, center: (LP { px: 0.0, percent: 100.0 }, LP::ZERO) }
+        );
         assert_eq!(r.stops[0].position, Some(LP { px: 0.0, percent: 10.0 }));
         assert!(image_source(&parse_values("linear-gradient(red)"), &ctx()) == Some(None), "one stop is invalid");
         assert_eq!(

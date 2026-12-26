@@ -69,6 +69,16 @@ pub fn is_classic_script(ty: Option<&str>) -> bool {
     }
 }
 
+/// What [`PictureSource::picture`] calls what a `<video>` shows.
+pub fn video_key(node: NodeId) -> String {
+    format!("oxide-video:{}", node.0)
+}
+
+/// The `<video>` of such a key.
+pub fn video_of_key(key: &str) -> Option<NodeId> {
+    key.strip_prefix("oxide-video:")?.parse().ok().map(NodeId)
+}
+
 /// A completed network response for `fetch()`/XHR.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FetchResponse {

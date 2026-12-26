@@ -1584,7 +1584,16 @@ fn ws_send(c: &mut Call) -> Result<Value> {
     Ok(Value::Undefined)
 }
 
-/// `loadImage(url)`: an `<img>` shows this (absolute) URL; the host fetches it and
+/// `imgSource(id)`: what an `<img>` shows, as [`oxide_css::srcset`] chooses it: `[key, url,
+/// density]`, or `null`.
+fn img_source(c: &mut Call) -> Result<Value> {
+    let Some(id) = id_arg(c, 0) else { return Ok(Value::Null) };
+    let base = with(|st| st.base());
+    let chosen = with(|st| oxide_css::srcset::choose(&st.doc, id, &base, &st.media()));
+    Ok(chosen.map_or(Value::Null, |c| Value::list([s(&c.key), s(c.url.as_str()), Value::from(c.density as f64)])))
+}
+
+/// `loadImage(key)`: an `<img>` shows this ([`oxide_css::srcset::Chosen::key`]); the host fetches it and
 /// answers with [`crate::Runtime::image_loaded`].
 fn load_image(c: &mut Call) -> Result<Value> {
     let url = c.str(0)?;
@@ -2126,6 +2135,7 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("wsOpen", ws_open, 2),
         ("wsSend", ws_send, 2),
         ("wsClose", ws_close, 3),
+        ("imgSource", img_source, 1),
         ("loadImage", load_image, 1),
         ("cvReset", cv_reset, 3),
         ("cvFill", cv_fill, 4),

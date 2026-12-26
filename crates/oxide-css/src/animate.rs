@@ -153,7 +153,7 @@ props! {
     TransformOrigin "transform-origin" transform_origin;
     Color "color" color;
     BackgroundColor "background-color" background_color;
-    BackgroundPosition "background-position" background_position;
+    BackgroundPosition "background-position" background_position.first;
     Width "width" width;
     Height "height" height;
     MinWidth "min-width" min_width;

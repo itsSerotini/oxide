@@ -20,6 +20,8 @@ use std::sync::{Arc, OnceLock};
 use oxide_html::{Atom, Document, NodeId};
 use smallvec::SmallVec;
 
+use crate::color::ColorScheme;
+use crate::paint::Layers;
 use crate::parser::{Block, ComponentValue as CV, Declaration, Rule, Stylesheet, parse_style_attribute, parse_stylesheet};
 use crate::selector::{Ancestors, ElementState, PseudoElement, Selector};
 use crate::tokenizer::Token;
@@ -130,6 +132,66 @@ keyword_enum!(BorderStyle {
     None = "none", Hidden = "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted", Double = "double",
     Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset",
 } default None);
+keyword_enum!(BgRepeat { Repeat = "repeat", No = "no-repeat", Space = "space", Round = "round" } default Repeat);
+keyword_enum!(BgBox { Border = "border-box", Padding = "padding-box", Content = "content-box" } default Border);
+keyword_enum!(BgAttachment { Scroll = "scroll", Fixed = "fixed", Local = "local" } default Scroll);
+keyword_enum!(ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" } default Fill);
+
+impl ObjectFit {
+    /// The size at which a picture of size `own` is shown in a box of size `room`.
+    pub fn size(self, own: (f32, f32), room: (f32, f32)) -> (f32, f32) {
+        if !(own.0 > 0.0 && own.1 > 0.0) {
+            return room;
+        }
+        let (x, y) = (room.0 / own.0, room.1 / own.1);
+        let k = match self {
+            ObjectFit::Fill => return room,
+            ObjectFit::Contain => x.min(y),
+            ObjectFit::Cover => x.max(y),
+            ObjectFit::None => 1.0,
+            ObjectFit::ScaleDown => x.min(y).min(1.0),
+        };
+        (own.0 * k, own.1 * k)
+    }
+}
+
+/// `aspect-ratio`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AspectRatio {
+    /// What has a ratio of its own (a picture) keeps that.
+    pub auto: bool,
+    pub ratio: Option<(f32, f32)>,
+}
+
+impl AspectRatio {
+    pub const AUTO: Self = Self { auto: true, ratio: None };
+
+    /// Width over height. A ratio of or to nothing is none.
+    pub fn value(&self) -> Option<f32> {
+        let (w, h) = self.ratio?;
+        Some(w / h).filter(|r| r.is_finite() && *r > 1e-6 && w > 0.0 && h > 0.0)
+    }
+
+    fn parse(v: &[CV]) -> Option<Self> {
+        let mut parts: Vec<&CV> = significant(v).collect();
+        let is_auto = |c: Option<&&CV>| c.is_some_and(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("auto")));
+        let auto = if is_auto(parts.first()) {
+            parts.remove(0);
+            true
+        } else {
+            is_auto(parts.last()) && parts.pop().is_some()
+        };
+        let number = |c: &CV| values::number(std::slice::from_ref(c)).filter(|n| *n >= 0.0);
+        let ratio = match parts.as_slice() {
+            [] if auto => None,
+            [w] => Some((number(w)?, 1.0)),
+            [w, CV::Token(Token::Delim('/')), h] => Some((number(w)?, number(h)?)),
+            _ => return None,
+        };
+        Some(Self { auto, ratio })
+    }
+}
+
 keyword_enum!(Overflow { Visible = "visible", Hidden = "hidden", Clip = "clip", Scroll = "scroll", Auto = "auto" } default Visible);
 keyword_enum!(Cursor {
     Auto = "auto", Default = "default", None = "none", Pointer = "pointer", Text = "text", VerticalText = "vertical-text",
@@ -357,17 +419,29 @@ pub struct ComputedStyle {
 
     pub color: Rgba,
     pub background_color: ColorValue,
-    pub background_image: Option<crate::paint::ImageSource>,
-    pub background_size: BgSize,
+    /// There are as many layers as images; the first is on top.
+    pub background_image: Layers<Option<crate::paint::ImageSource>>,
+    pub background_size: Layers<BgSize>,
     /// (x, y) offsets of the image within the box.
-    pub background_position: (LP, LP),
-    /// (repeat-x, repeat-y)
-    pub background_repeat: (bool, bool),
+    pub background_position: Layers<(LP, LP)>,
+    /// Across and down.
+    pub background_repeat: Layers<(BgRepeat, BgRepeat)>,
+    /// What the images are placed in, and what cuts them off (and the colour, for the last).
+    pub background_origin: Layers<BgBox>,
+    pub background_clip: Layers<BgBox>,
+    pub background_attachment: Layers<BgAttachment>,
+    /// How a picture sits in its box.
+    pub object_fit: ObjectFit,
+    pub object_position: (LP, LP),
+    pub aspect_ratio: AspectRatio,
+    pub color_scheme: ColorScheme,
+    /// It is shown dark: its scheme, and what the user wants.
+    pub dark: bool,
     /// `mask-image`: the image's alpha masks the element's background colour.
     pub mask_image: Option<crate::paint::ImageSource>,
     pub mask_size: BgSize,
     pub mask_position: (LP, LP),
-    pub mask_repeat: (bool, bool),
+    pub mask_repeat: (BgRepeat, BgRepeat),
     /// `box-shadow` layers, outermost first (empty: none).
     pub box_shadow: Arc<[crate::paint::Shadow]>,
     /// `transform`, reduced to scale and translation; and its origin.
@@ -454,6 +528,11 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// The addresses of its background and mask images.
+    pub fn image_urls(&self) -> impl Iterator<Item = &str> {
+        self.background_image.iter().chain([&self.mask_image]).flatten().filter_map(|i| i.url().map(|u| &**u))
+    }
+
     /// `translate`, then `scale`, then `transform`, as one.
     pub fn whole_transform(&self) -> Option<crate::paint::Transform> {
         use crate::paint::Transform;
@@ -502,14 +581,22 @@ impl ComputedStyle {
             motion: default_motion(),
             color: Rgba::BLACK,
             background_color: ColorValue::Rgba(Rgba::TRANSPARENT),
-            background_image: None,
-            background_size: BgSize::Auto,
-            background_position: (LP::ZERO, LP::ZERO),
-            background_repeat: (true, true),
+            background_image: Layers::one(None),
+            background_size: Layers::one(BgSize::Auto),
+            background_position: Layers::one((LP::ZERO, LP::ZERO)),
+            background_repeat: Layers::one((BgRepeat::Repeat, BgRepeat::Repeat)),
+            background_origin: Layers::one(BgBox::Padding),
+            background_clip: Layers::one(BgBox::Border),
+            background_attachment: Layers::one(BgAttachment::Scroll),
+            object_fit: ObjectFit::Fill,
+            object_position: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }),
+            aspect_ratio: AspectRatio::AUTO,
+            color_scheme: ColorScheme::default(),
+            dark: false,
             mask_image: None,
             mask_size: BgSize::Auto,
             mask_position: (LP::ZERO, LP::ZERO),
-            mask_repeat: (true, true),
+            mask_repeat: (BgRepeat::Repeat, BgRepeat::Repeat),
             box_shadow: Arc::from([]),
             transform: None,
             translate: None,
@@ -599,6 +686,8 @@ impl ComputedStyle {
             border_spacing: parent.border_spacing,
             border_collapse: parent.border_collapse,
             caption_bottom: parent.caption_bottom,
+            color_scheme: parent.color_scheme,
+            dark: parent.dark,
             custom: parent.custom.clone(),
             ..Self::initial()
         }
@@ -646,7 +735,10 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "overflow-x" => overflow_x, "overflow-y" => overflow_y, "opacity" => opacity, "visibility" => visibility, "pointer-events" => pointer_events, "fill" => fill,
         "color" => color, "background-color" => background_color, "background-image" => background_image,
         "background-size" => background_size, "background-position" => background_position,
-        "background-repeat" => background_repeat, "mask-image" => mask_image, "mask-size" => mask_size,
+        "background-repeat" => background_repeat, "background-origin" => background_origin,
+        "background-clip" => background_clip, "background-attachment" => background_attachment,
+        "object-fit" => object_fit, "object-position" => object_position, "aspect-ratio" => aspect_ratio,
+        "color-scheme" => color_scheme, "mask-image" => mask_image, "mask-size" => mask_size,
         "mask-position" => mask_position, "mask-repeat" => mask_repeat,
         "box-shadow" => box_shadow, "transform" => transform, "translate" => translate, "scale" => scale, "transform-origin" => transform_origin,
         "transition" => motion, "transition-property" => motion, "transition-duration" => motion, "transition-delay" => motion,
@@ -694,6 +786,7 @@ fn is_inherited(name: &str) -> bool {
             | "border-spacing"
             | "border-collapse"
             | "caption-side"
+            | "color-scheme"
             | "cursor"
     )
 }
@@ -719,6 +812,99 @@ const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 const GRID: &[&str] =
     &["grid-template-rows", "grid-template-columns", "grid-template-areas", "grid-auto-rows", "grid-auto-columns", "grid-auto-flow"];
 
+/// `background` and `mask`. `Some` without anything: not valid.
+fn background_shorthand(v: &[CV], is_mask: bool) -> Option<Vec<(String, Vec<CV>)>> {
+    let mut color = ident_cv("transparent");
+    // The image, position, size, repeat, origin, clip and attachment of each layer.
+    let mut lists: [Vec<CV>; 7] = Default::default();
+    let mut layers = v.split(|c| matches!(c, CV::Token(Token::Comma))).peekable();
+    let mut count = 0;
+    while let Some(layer) = layers.next() {
+        let mut parts: [Vec<CV>; 7] = Default::default();
+        let [image, position, size, repeat, origin, clip, attachment] = &mut parts;
+        let mut after_slash = false;
+        for c in significant(layer) {
+            let word = c.ident().map(str::to_ascii_lowercase);
+            let is_length = match c {
+                CV::Token(Token::Dimension(..) | Token::Percentage(_) | Token::Number(_)) => true,
+                CV::Function { name, .. } => matches!(name.as_str(), "calc" | "min" | "max" | "clamp"),
+                _ => false,
+            };
+            let is_image = match c {
+                CV::Token(Token::Url(_)) => true,
+                // (`image-set()` is valid but not shown.)
+                CV::Function { name, .. } => name == "url" || name == "image-set" || name.ends_with("gradient"),
+                _ => false,
+            };
+            match word.as_deref() {
+                None if is_image => image.push(c.clone()),
+                None if matches!(c, CV::Token(Token::Delim('/'))) => after_slash = true,
+                None if is_length && after_slash => size.push(c.clone()),
+                None if is_length => position.push(c.clone()),
+                Some("repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round") => repeat.push(c.clone()),
+                Some("cover" | "contain" | "auto") if after_slash => size.push(c.clone()),
+                Some("left" | "right" | "top" | "bottom" | "center") => position.push(c.clone()),
+                Some("scroll" | "fixed" | "local") => attachment.push(c.clone()),
+                // One box is for both, of two the first is the origin.
+                Some("border-box" | "padding-box" | "content-box") => match origin.is_empty() {
+                    true => (*origin, *clip) = (vec![c.clone()], vec![c.clone()]),
+                    false => *clip = vec![c.clone()],
+                },
+                // (Cutting it out of the text isn't drawn.)
+                Some("none" | "text") => {}
+                Some("alpha" | "luminance" | "match-source" | "add" | "subtract" | "intersect" | "exclude" | "no-clip") if is_mask => {}
+                // Only the last layer has a colour.
+                _ if !is_mask && layers.peek().is_none() && values::color_from(c).is_some() => color = vec![c.clone()],
+                // Unknown component: the whole declaration is invalid.
+                _ => return Some(Vec::new()),
+            }
+        }
+        if image.len() > 1 {
+            return Some(Vec::new());
+        }
+        count += 1;
+        if count > crate::paint::MAX_LAYERS {
+            // (The rest is only read for the colour.)
+            continue;
+        }
+        let or = ["none", "left", "auto", "repeat", "padding-box", "border-box", "scroll"];
+        for ((list, part), or) in lists.iter_mut().zip(parts).zip(or) {
+            if count > 1 {
+                list.push(CV::Token(Token::Comma));
+            }
+            // (A space between: some of them are read as text again.)
+            for (i, c) in if part.is_empty() { initial_part(or) } else { part }.into_iter().enumerate() {
+                if i > 0 {
+                    list.push(CV::Token(Token::Whitespace));
+                }
+                list.push(c);
+            }
+        }
+    }
+    let [image, position, size, repeat, origin, clip, attachment] = lists;
+    let named = |list: Vec<(&str, Vec<CV>)>| list.into_iter().map(|(n, v)| (n.to_owned(), v)).collect();
+    Some(if is_mask {
+        named(vec![("mask-image", image), ("mask-position", position), ("mask-size", size), ("mask-repeat", repeat)])
+    } else {
+        named(vec![
+            ("background-color", color),
+            ("background-image", image),
+            ("background-position", position),
+            ("background-size", size),
+            ("background-repeat", repeat),
+            ("background-origin", origin),
+            ("background-clip", clip),
+            ("background-attachment", attachment),
+        ])
+    })
+}
+
+/// What a part of `background` is when it isn't said. (`left` alone would be in the middle
+/// of the height.)
+fn initial_part(word: &str) -> Vec<CV> {
+    if word == "left" { [ident_cv("left"), ident_cv("top")].concat() } else { ident_cv(word) }
+}
+
 /// Expands a shorthand into longhands; `None` if `name` is not a shorthand.
 fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<CV>)>> {
     let longhands: &[&str] = match name {
@@ -742,7 +928,16 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "flex-flow" => &["flex-direction", "flex-wrap"],
         "list-style" => &["list-style-type", "list-style-position"],
         "text-decoration" => &["text-decoration-line", "text-decoration-color"],
-        "background" => &["background-color", "background-image", "background-position", "background-size", "background-repeat"],
+        "background" => &[
+            "background-color",
+            "background-image",
+            "background-position",
+            "background-size",
+            "background-repeat",
+            "background-origin",
+            "background-clip",
+            "background-attachment",
+        ],
         "mask" => &["mask-image", "mask-position", "mask-size", "mask-repeat"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
         "font" => &["font-style", "font-weight", "font-size", "line-height", "font-family"],
@@ -876,110 +1071,7 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             out.push(("text-decoration-line".into(), if lines.is_empty() { vec![CV::Token(Token::Ident("none".into()))] } else { lines }));
             out
         }
-        "background" | "mask" => {
-            let is_mask = name == "mask";
-            let mut color = vec![CV::Token(Token::Ident("transparent".into()))];
-            let mut image: Option<Vec<CV>> = None;
-            let mut position: Vec<CV> = Vec::new();
-            let mut size: Vec<CV> = Vec::new();
-            let mut repeat: Vec<CV> = Vec::new();
-            let mut after_slash = false;
-            let mut layer_has_image = false;
-            for c in sig {
-                // Later layers only contribute their colour once the first image is taken.
-                let take = image.is_none() || !layer_has_image;
-                match c {
-                    CV::Token(Token::Comma) => {
-                        color = vec![CV::Token(Token::Ident("transparent".into()))];
-                        after_slash = false;
-                        if image.is_some() {
-                            layer_has_image = true;
-                        }
-                    }
-                    CV::Token(Token::Url(_)) => {
-                        if image.is_none() {
-                            image = Some(pair(c));
-                        }
-                    }
-                    CV::Function { name, .. } if name == "url" => {
-                        if image.is_none() {
-                            image = Some(pair(c));
-                        }
-                    }
-                    CV::Function { name, .. } if name.ends_with("gradient") => {
-                        if image.is_none() {
-                            image = Some(pair(c));
-                        }
-                    }
-                    // image-set() is valid but not shown.
-                    CV::Function { name, .. } if name == "image-set" => {}
-                    CV::Token(Token::Delim('/')) => after_slash = true,
-                    CV::Token(Token::Dimension(..) | Token::Percentage(_) | Token::Number(_)) if take => {
-                        if after_slash {
-                            size.push(c.clone())
-                        } else {
-                            position.push(c.clone())
-                        }
-                    }
-                    CV::Function { name, .. } if take && matches!(name.as_str(), "calc" | "min" | "max" | "clamp") => {
-                        if after_slash {
-                            size.push(c.clone())
-                        } else {
-                            position.push(c.clone())
-                        }
-                    }
-                    _ if c.ident().is_some_and(|k| {
-                        matches!(k.to_ascii_lowercase().as_str(), "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round")
-                    }) =>
-                    {
-                        if take {
-                            repeat.push(c.clone());
-                        }
-                    }
-                    _ if c.ident().is_some_and(|k| matches!(k.to_ascii_lowercase().as_str(), "cover" | "contain")) => {
-                        if take {
-                            size.push(c.clone());
-                        }
-                    }
-                    _ if c
-                        .ident()
-                        .is_some_and(|k| matches!(k.to_ascii_lowercase().as_str(), "left" | "right" | "top" | "bottom" | "center")) =>
-                    {
-                        if take {
-                            if after_slash { size.push(c.clone()) } else { position.push(c.clone()) }
-                        }
-                    }
-                    _ if c.ident().is_some_and(|k| k.eq_ignore_ascii_case("auto") && after_slash) => size.push(c.clone()),
-                    _ if c.ident().is_some_and(is_background_keyword) => {}
-                    _ => {
-                        if !is_mask && values::color_from(c).is_some() {
-                            color = pair(c);
-                        } else {
-                            // Unknown component: the whole declaration is invalid.
-                            return Some(Vec::new());
-                        }
-                    }
-                }
-            }
-            let or = |v: Vec<CV>, default: &str| if v.is_empty() { ident_cv(default) } else { v };
-            let image = image.unwrap_or_else(|| ident_cv("none"));
-            if is_mask {
-                vec![
-                    ("mask-image".into(), image),
-                    ("mask-position".into(), or(position, "left")),
-                    ("mask-size".into(), or(size, "auto")),
-                    ("mask-repeat".into(), or(repeat, "repeat")),
-                ]
-            } else {
-                vec![
-                    ("background-color".into(), color),
-                    ("background-image".into(), image),
-                    ("background-position".into(), or(position, "left")),
-                    ("background-size".into(), or(size, "auto")),
-                    ("background-repeat".into(), or(repeat, "repeat")),
-                ]
-            }
-        }
+        "background" | "mask" => background_shorthand(v, name == "mask")?,
         "flex" => {
             let num = |c: &CV| matches!(c, CV::Token(Token::Number(_)));
             let (g, s, b): (Vec<CV>, Vec<CV>, Vec<CV>) = match sig.as_slice() {
@@ -1323,10 +1415,18 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             })
         ),
         "background-color" => set!(s.background_color, values::color(v)),
-        "background-image" => set!(s.background_image, crate::paint::image_source(v, ctx)),
-        "background-size" => set!(s.background_size, bg_size(v, ctx)),
-        "background-position" => set!(s.background_position, bg_position(v, ctx)),
-        "background-repeat" => set!(s.background_repeat, bg_repeat(v)),
+        "background-image" => set!(s.background_image, crate::paint::image_sources(v, ctx)),
+        "background-size" => set!(s.background_size, Layers::parse(v, |v| bg_size(v, ctx))),
+        "background-position" => set!(s.background_position, Layers::parse(v, |v| bg_position(v, ctx))),
+        "background-repeat" => set!(s.background_repeat, Layers::parse(v, bg_repeat)),
+        "background-origin" => set!(s.background_origin, Layers::parse(v, |v| kw_enum(v, BgBox::parse))),
+        "background-clip" => set!(s.background_clip, Layers::parse(v, |v| kw_enum(v, BgBox::parse))),
+        "background-attachment" => set!(s.background_attachment, Layers::parse(v, |v| kw_enum(v, BgAttachment::parse))),
+        "object-fit" => set!(s.object_fit, kw_enum(v, ObjectFit::parse)),
+        "object-position" => set!(s.object_position, crate::paint::position(&significant(v).collect::<Vec<_>>(), ctx)),
+        "aspect-ratio" => set!(s.aspect_ratio, AspectRatio::parse(v)),
+        // (What it does is in `cascade_one`: other values depend on it.)
+        "color-scheme" => set!(s.color_scheme, ColorScheme::parse(v)),
         "mask-image" => set!(s.mask_image, crate::paint::image_source(v, ctx)),
         "box-shadow" => set!(s.box_shadow, crate::paint::box_shadow(v, ctx)),
         "transform" => set!(s.transform, crate::paint::transform(v, ctx)),
@@ -1912,7 +2012,7 @@ summary { display: list-item; list-style-type: disclosure-closed; }
 details[open] > summary { list-style-type: disclosure-open; }
 :focus-visible { outline: auto 2px #D96B43; outline-offset: 1px; }
 input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offset: 0; }
-dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 1em; background-color: white; color: black; }
+dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 1em; background-color: canvas; color: canvastext; }
 dialog:not([open]) { display: none; }
 [inert] { -oxide-inert: 1; }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 0.25em; overflow: auto; background-color: canvas; color: canvastext; }
@@ -1923,6 +2023,7 @@ dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: ca
 :popover-open::backdrop { pointer-events: none !important; background-color: transparent !important; }
 :fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; z-index: 2147483647 !important; object-fit: contain; transform: none !important; }
 video:fullscreen { background: black; }
+video { object-fit: contain; }
 a:any-link, summary, label[for] { cursor: pointer; }
 input, textarea { cursor: text; }
 button, select, input[type=submit i], input[type=button i], input[type=reset i], input[type=checkbox i], input[type=radio i], input[type=image i], input[type=file i], input[type=range i], input[type=color i] { cursor: default; }
@@ -2430,6 +2531,23 @@ fn cascade_one(
         viewport_width: ctx.media.width,
         viewport_height: ctx.media.height,
     };
+    // Which side its colours are on, before there are any.
+    for d in decls.iter().map(|d| d.4).filter(|d| d.name == "color-scheme") {
+        let value = match has_var(&d.value) {
+            true => substitute(&d.value, &s.custom, &mut MAX_SUBSTITUTED.clone()),
+            false => Some(d.value.clone()),
+        };
+        s.color_scheme = match value.as_deref().map(|v| (keyword(v), v)) {
+            Some((Some(k), _)) if k == "initial" => ColorScheme::default(),
+            Some((Some(k), _)) if matches!(k.as_str(), "inherit" | "unset" | "revert" | "revert-layer") => parent.color_scheme,
+            Some((_, v)) => ColorScheme::parse(v).unwrap_or(s.color_scheme),
+            None => parent.color_scheme,
+        };
+    }
+    s.dark = s.color_scheme.is_dark(ctx.media.dark);
+    if is_root && s.dark {
+        s.color = Rgba::WHITE;
+    }
     declare(&mut s, decls.iter().map(|d| d.4), parent, (units, &ctx.media), None, |_| {});
 
     // Computed-value fixups.
@@ -2482,7 +2600,8 @@ fn declare<'a>(
     mut set_name: impl FnMut(&str),
 ) {
     let initial = ComputedStyle::initial();
-    // Two passes: font properties first, so em units elsewhere see the final font-size.
+    // Two passes: font properties first, so em units elsewhere see the final font-size, and
+    // `color`, so that others see that.
     for pass in 0..2 {
         if pass == 1 && s.font_size > 0.0 {
             s.font_size = s.font_size.max(media.min_font_size);
@@ -2491,8 +2610,8 @@ fn declare<'a>(
             if d.name.starts_with("--") {
                 continue;
             }
-            let font_prop = matches!(d.name.as_str(), "font-size" | "font");
-            if (pass == 0) != font_prop {
+            let early = matches!(d.name.as_str(), "font-size" | "font" | "color");
+            if (pass == 0) != early {
                 continue;
             }
             if let Some(w) = &mut work {
@@ -2514,6 +2633,15 @@ fn declare<'a>(
             let dname = unprefix(&d.name);
             let mut set = |name: &str, v: &[CV]| {
                 set_name(name);
+                let settled;
+                let v = if (name.contains("color") || matches!(name, "background-image" | "mask-image" | "box-shadow" | "fill"))
+                    && crate::color::unsettled(v, s.dark)
+                {
+                    settled = crate::color::settle(v, s.dark, if name == "color" { parent.color } else { s.color });
+                    &settled
+                } else {
+                    v
+                };
                 if name == "font-size" {
                     if pass == 1 {
                         return; // already applied in pass 0 via the `font` shorthand
@@ -2533,6 +2661,7 @@ fn declare<'a>(
                         copy_longhand(name, s, parent);
                         s.inherits_more |= !is_inherited(name);
                     }
+                    Some("initial") if name == "color" && s.dark => s.color = Rgba::WHITE,
                     Some("initial") => {
                         copy_longhand(name, s, &initial);
                     }
@@ -2557,6 +2686,15 @@ fn declare<'a>(
             }
         }
     }
+}
+
+/// What `<meta name=color-scheme>` in the head of document element `html` says.
+fn meta_color_scheme(doc: &Document, html: NodeId) -> Option<&str> {
+    let is = |n: &NodeId, name: &str| doc.element(*n).is_some_and(|e| &*e.name == name);
+    let head = doc.children(html).find(|n| is(n, "head"))?;
+    let metas = doc.children(head).filter(|n| is(n, "meta")).filter_map(|n| doc.element(n));
+    let said = metas.filter(|e| e.attr("name").is_some_and(|n| n.trim().eq_ignore_ascii_case("color-scheme")));
+    said.filter_map(|e| e.attr("content")).find(|c| ColorScheme::parse(&crate::parser::parse_values(c)).is_some())
 }
 
 /// HTML's "presentational hints": legacy attributes mapped to CSS (HTML §15.3).
@@ -2590,7 +2728,7 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Declaration> {
     {
         add("background-color", &color(v));
     }
-    if matches!(name, "table" | "td" | "th" | "img" | "col" | "hr" | "iframe" | "canvas" | "video" | "object" | "embed" | "svg" | "input") {
+    if matches!(name, "table" | "td" | "th" | "img" | "col" | "hr" | "iframe" | "video" | "object" | "embed" | "svg" | "input") {
         if let Some(w) = e.attr("width").and_then(dim) {
             add("width", &w);
         }
@@ -2675,6 +2813,11 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Declaration> {
                 }
             }
         }
+        "html" => {
+            if let Some(s) = meta_color_scheme(doc, id) {
+                add("color-scheme", s);
+            }
+        }
         "body" => {
             if let Some(c) = e.attr("text") {
                 add("color", &color(c));
@@ -2703,6 +2846,16 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Declaration> {
         }
         _ => {}
     }
+    // The shape a picture will have, before it is there.
+    if matches!(name, "img" | "video")
+        && let (Some(w), Some(h)) = (e.attr("width"), e.attr("height"))
+        && let [Ok(w), Ok(h)] = [w, h].map(|v| v.trim().trim_end_matches("px").parse::<f32>())
+        && w > 0.0
+        && h > 0.0
+        && (w / h).is_finite()
+    {
+        add("aspect-ratio", &format!("auto {w} / {h}"));
+    }
     if css.is_empty() { Vec::new() } else { parse_style_attribute(&css) }
 }
 
@@ -2726,6 +2879,8 @@ fn unprefix(name: &str) -> &str {
         "-webkit-mask-position" => "mask-position",
         "-webkit-mask-repeat" => "mask-repeat",
         "-webkit-background-size" => "background-size",
+        "-webkit-background-clip" => "background-clip",
+        "-webkit-background-origin" => "background-origin",
         // Logical properties, for text that runs from left to right and top to bottom.
         "inline-size" => "width",
         "block-size" => "height",
@@ -2783,19 +2938,14 @@ fn bg_size(v: &[CV], ctx: &LengthContext) -> Option<BgSize> {
     }
 }
 
-fn bg_repeat(v: &[CV]) -> Option<(bool, bool)> {
+fn bg_repeat(v: &[CV]) -> Option<(BgRepeat, BgRepeat)> {
     let first = v.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
     let kws: Vec<String> = significant(first).map(|c| c.ident().map(str::to_ascii_lowercase)).collect::<Option<_>>()?;
-    let one = |k: &str| match k {
-        "repeat" | "space" | "round" => Some(true),
-        "no-repeat" => Some(false),
-        _ => None,
-    };
     match kws.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["repeat-x"] => Some((true, false)),
-        ["repeat-y"] => Some((false, true)),
-        [k] => one(k).map(|r| (r, r)),
-        [x, y] => Some((one(x)?, one(y)?)),
+        ["repeat-x"] => Some((BgRepeat::Repeat, BgRepeat::No)),
+        ["repeat-y"] => Some((BgRepeat::No, BgRepeat::Repeat)),
+        [k] => BgRepeat::parse(k).map(|r| (r, r)),
+        [x, y] => Some((BgRepeat::parse(x)?, BgRepeat::parse(y)?)),
         _ => None,
     }
 }
@@ -2803,88 +2953,7 @@ fn bg_repeat(v: &[CV]) -> Option<(bool, bool)> {
 /// `<bg-position>`: keywords, lengths and edge offsets (`right 10px top`).
 fn bg_position(v: &[CV], ctx: &LengthContext) -> Option<(LP, LP)> {
     let first = v.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
-    let parts: Vec<&CV> = significant(first).collect();
-    let pct = |p: f32| LP { px: 0.0, percent: p };
-    let kw = |c: &CV| c.ident().map(str::to_ascii_lowercase);
-    let horizontal = |k: &str| matches!(k, "left" | "right");
-    let vertical = |k: &str| matches!(k, "top" | "bottom");
-    let edge = |k: &str| match k {
-        "left" | "top" => Some(pct(0.0)),
-        "right" | "bottom" => Some(pct(100.0)),
-        "center" => Some(pct(50.0)),
-        _ => None,
-    };
-    let val = |c: &CV| match kw(c) {
-        Some(k) => edge(&k),
-        None => values::lp_from(c, ctx),
-    };
-    match parts.as_slice() {
-        [a] => {
-            let k = kw(a);
-            match k.as_deref() {
-                Some(k) if vertical(k) => Some((pct(50.0), edge(k)?)),
-                _ => Some((val(a)?, pct(50.0))),
-            }
-        }
-        [a, b] => {
-            let (ka, kb) = (kw(a), kw(b));
-            if ka.as_deref().is_some_and(vertical) || kb.as_deref().is_some_and(horizontal) {
-                Some((val(b)?, val(a)?))
-            } else {
-                Some((val(a)?, val(b)?))
-            }
-        }
-        // Edge offsets: `right 10px bottom 20px`, `right 10px top`, `left top 5px`.
-        _ => {
-            let (mut x, mut y) = (pct(50.0), pct(50.0));
-            let mut i = 0;
-            while i < parts.len() {
-                let k = kw(parts[i])?;
-                let off = parts.get(i + 1).filter(|c| kw(c).is_none()).and_then(|c| values::lp_from(c, ctx));
-                let from_end = matches!(k.as_str(), "right" | "bottom");
-                let pos = match off {
-                    Some(o) if from_end => LP { px: -o.px, percent: 100.0 - o.percent },
-                    Some(o) => o,
-                    None => edge(&k)?,
-                };
-                if horizontal(&k) {
-                    x = pos;
-                } else {
-                    y = pos;
-                }
-                i += if off.is_some() { 2 } else { 1 };
-            }
-            Some((x, y))
-        }
-    }
-}
-
-fn is_background_keyword(k: &str) -> bool {
-    matches!(
-        k.to_ascii_lowercase().as_str(),
-        "none"
-            | "repeat"
-            | "no-repeat"
-            | "repeat-x"
-            | "repeat-y"
-            | "space"
-            | "round"
-            | "top"
-            | "bottom"
-            | "left"
-            | "right"
-            | "center"
-            | "cover"
-            | "contain"
-            | "auto"
-            | "fixed"
-            | "scroll"
-            | "local"
-            | "border-box"
-            | "padding-box"
-            | "content-box"
-            | "text"
-    )
+    crate::paint::position(&significant(first).collect::<Vec<_>>(), ctx)
 }
 
 #[cfg(test)]
@@ -3008,7 +3077,7 @@ mod tests {
         assert_eq!(a.border_width.left, 0.0);
         assert_eq!(a.resolve_color(a.border_color.top), Rgba::rgb(0xff0000));
         assert_eq!(a.background(), Rgba::rgb(0x0000ff));
-        assert_eq!(a.background_image.as_ref().and_then(|i| i.url()).map(|u| &**u), Some("x.png"));
+        assert_eq!(a.background_image.first.as_ref().and_then(|i| i.url()).map(|u| &**u), Some("x.png"));
         assert_eq!(a.font_size, 12.0);
         assert_eq!(a.font_weight, 700);
         assert_eq!(a.font_style, FontStyle::Italic);
@@ -3116,6 +3185,109 @@ mod tests {
     }
 
     #[test]
+    fn backgrounds_have_layers() {
+        let (d, s) = styles(
+            "<div id=a>x</div><div id=b>x</div><div id=c>x</div>",
+            "#a { background: url(1.png) no-repeat fixed, linear-gradient(red, blue) right 2px top / 10px content-box, url(3.png) padding-box border-box green }
+             #b { background: red; background: url(1.png) red, url(2.png) }
+             #c { background-image: url(1.png), none; background-clip: content-box; background-repeat: space, round no-repeat, repeat }",
+        );
+        let a = by_id(&d, &s, "a");
+        let images: Vec<Option<&str>> = a.background_image.iter().map(|i| i.as_ref().and_then(|i| i.url()).map(|u| &**u)).collect();
+        assert_eq!(images, [Some("1.png"), None, Some("3.png")]);
+        assert_eq!(a.background(), Rgba::rgb(0x008000), "the last layer's colour");
+        assert_eq!(*a.background_attachment.get(0), BgAttachment::Fixed);
+        assert_eq!(*a.background_position.get(0), (LP::ZERO, LP::ZERO));
+        assert_eq!(*a.background_position.get(1), (LP { px: -2.0, percent: 100.0 }, LP::ZERO));
+        assert_eq!((*a.background_origin.get(1), *a.background_clip.get(1)), (BgBox::Content, BgBox::Content));
+        assert_eq!((*a.background_origin.get(2), *a.background_clip.get(2)), (BgBox::Padding, BgBox::Border));
+        assert_eq!(a.image_urls().collect::<Vec<_>>(), ["1.png", "3.png"]);
+        assert_eq!(by_id(&d, &s, "b").background(), Rgba::rgb(0xff0000), "a colour before the last layer isn't valid");
+        let c = by_id(&d, &s, "c");
+        assert_eq!(*c.background_repeat.get(1), (BgRepeat::Round, BgRepeat::No));
+        assert_eq!(crate::serialize::property(c, "background-repeat", &Default::default()).unwrap(), "space, round no-repeat, repeat");
+        // However many there are, it takes no time to speak of.
+        let t = std::time::Instant::now();
+        let many = vec!["linear-gradient(red, blue)"; 20_000].join(",");
+        let (d, s) = styles(
+            "<div id=a>x</div>",
+            &format!("#a {{ background: {many}, green; box-shadow: {} }}", vec!["1px 1px red"; 20_000].join(",")),
+        );
+        let a = by_id(&d, &s, "a");
+        assert_eq!((a.background_image.iter().count(), a.background()), (crate::paint::MAX_LAYERS, Rgba::rgb(0x008000)));
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn pictures_fit_and_boxes_have_ratios() {
+        let (d, s) = styles(
+            "<video id=v></video><div id=a>x</div><div id=b>x</div><img id=i width=40 height=20>",
+            "#a { object-fit: cover; object-position: right 10px bottom; aspect-ratio: 16 / 9 }
+             #b { aspect-ratio: 0/0 }",
+        );
+        assert_eq!(by_id(&d, &s, "v").object_fit, ObjectFit::Contain);
+        let a = by_id(&d, &s, "a");
+        assert_eq!(
+            (a.object_fit, a.object_position),
+            (ObjectFit::Cover, (LP { px: -10.0, percent: 100.0 }, LP { px: 0.0, percent: 100.0 }))
+        );
+        assert_eq!(a.aspect_ratio.value(), Some(16.0 / 9.0));
+        assert_eq!(by_id(&d, &s, "b").aspect_ratio.value(), None);
+        let i = by_id(&d, &s, "i").aspect_ratio;
+        assert_eq!((i.auto, i.value()), (true, Some(2.0)), "from the attributes, until the picture is there");
+        let of = |v: &str| AspectRatio::parse(&crate::parser::parse_values(v)).map(|r| (r.auto, r.value()));
+        assert_eq!(of("auto"), Some((true, None)));
+        assert_eq!(of("auto 2"), Some((true, Some(2.0))));
+        assert_eq!(of("3 / 2 auto"), Some((true, Some(1.5))));
+        for (v, want) in [("0", None), ("1/0", None), ("0/1", None), ("1e30", Some(1e12)), ("1/1e30", None)] {
+            assert_eq!(of(v).unwrap().1, want, "{v}");
+        }
+        for bad in ["-1", "1/-1", "1 2", "none", "1/", "auto auto", "/2"] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
+        for (fit, want) in [
+            (ObjectFit::Fill, (100.0, 100.0)),
+            (ObjectFit::Contain, (100.0, 50.0)),
+            (ObjectFit::Cover, (200.0, 100.0)),
+            (ObjectFit::None, (40.0, 20.0)),
+            (ObjectFit::ScaleDown, (40.0, 20.0)),
+        ] {
+            assert_eq!(fit.size((40.0, 20.0), (100.0, 100.0)), want, "{fit:?}");
+        }
+        assert_eq!(ObjectFit::Cover.size((0.0, 0.0), (10.0, 10.0)), (10.0, 10.0));
+    }
+
+    #[test]
+    fn colour_schemes_follow_the_theme() {
+        let of = |html: &str, css: &str, dark: bool| {
+            let doc = oxide_html::parse(html);
+            let sheet = parse_stylesheet(css);
+            let ctx = StyleContext { media: MediaContext { dark, ..Default::default() }, ..Default::default() };
+            let s = compute_styles(&doc, &[&sheet], &ctx);
+            let a = by_id(&doc, &s, "a").clone();
+            (a.dark, a.color, a.background())
+        };
+        let (white, black) = (Rgba::WHITE, Rgba::BLACK);
+        let page = "<body><p id=a>x";
+        let css = "p { background: light-dark(red, blue) }";
+        let (red, blue) = (Rgba::rgb(0xff0000), Rgba::rgb(0x0000ff));
+        assert_eq!(of(page, css, true), (false, black, red), "a page that says nothing is light");
+        let both = format!(":root {{ color-scheme: light dark }} {css}");
+        assert_eq!(of(page, &both, true), (true, white, blue));
+        assert_eq!(of(page, &both, false), (false, black, red));
+        let var = format!(":root {{ --s: dark; color-scheme: var(--s) }} {css}");
+        assert_eq!(of(page, &var, false), (true, white, blue), "only made for the dark");
+        let meta = "<head><meta name=color-scheme content='light dark'></head><body><p id=a>x";
+        assert_eq!(of(meta, css, true), (true, white, blue));
+        assert_eq!(of(meta, &format!(":root {{ color-scheme: light }} {css}"), true), (false, black, red), "the page's sheets win");
+        let part = "p { color-scheme: dark; background: Canvas; color: CanvasText }";
+        assert_eq!(of(page, part, false), (true, white, Rgba::rgb(crate::color::DARK_CANVAS)));
+        // `currentcolor` in a mix is the element's, wherever its colour is said.
+        let mixed = "p { background-color: color-mix(in srgb, currentColor 50%, transparent); color: #0000ff }";
+        assert_eq!(of(page, mixed, false).2, Rgba { a: 128, ..blue });
+    }
+
+    #[test]
     fn background_and_mask_longhands() {
         let (d, s) = styles(
             "<div id=a>x</div><span id=b>y</span>",
@@ -3123,16 +3295,16 @@ mod tests {
              #b { -webkit-mask-image: url(m.svg); mask-size: contain; mask-position: center; mask-repeat: no-repeat }",
         );
         let a = by_id(&d, &s, "a");
-        assert_eq!(a.background_image.as_ref().and_then(|i| i.url()).map(|u| &**u), Some("i.png"));
-        assert_eq!(a.background_repeat, (false, false));
-        assert_eq!(a.background_position.0, LP { px: -4.0, percent: 100.0 });
-        assert_eq!(a.background_position.1, LP { px: 0.0, percent: 50.0 });
-        assert_eq!(a.background_size, BgSize::Explicit(LPA::Lp(LP::px(16.0)), LPA::Auto));
+        assert_eq!(a.background_image.first.as_ref().and_then(|i| i.url()).map(|u| &**u), Some("i.png"));
+        assert_eq!(a.background_repeat.first, (BgRepeat::No, BgRepeat::No));
+        assert_eq!(a.background_position.first.0, LP { px: -4.0, percent: 100.0 });
+        assert_eq!(a.background_position.first.1, LP { px: 0.0, percent: 50.0 });
+        assert_eq!(a.background_size.first, BgSize::Explicit(LPA::Lp(LP::px(16.0)), LPA::Auto));
         assert_eq!(a.background(), Rgba::rgb(0xeeeeee));
         let b = by_id(&d, &s, "b");
         assert_eq!(b.mask_image.as_ref().and_then(|i| i.url()).map(|u| &**u), Some("m.svg"));
         assert_eq!(b.mask_size, BgSize::Contain);
-        assert_eq!(b.mask_repeat, (false, false));
+        assert_eq!(b.mask_repeat, (BgRepeat::No, BgRepeat::No));
     }
 
     #[test]

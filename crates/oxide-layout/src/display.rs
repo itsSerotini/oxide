@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use oxide_css::animate::Composited;
-use oxide_css::paint::Transform;
-use oxide_css::style::BgSize;
-use oxide_css::values::{LengthPercentage as LP, Rgba};
+use oxide_css::paint::{ImageSource, Shadow, Transform};
+use oxide_css::style::{BgRepeat, BgSize, ObjectFit};
+use oxide_css::values::{ColorValue, LengthPercentage as LP, Rgba};
 use oxide_html::NodeId;
 
 use crate::Rect;
@@ -22,38 +22,47 @@ pub type Radii = [f32; 4];
 pub struct Background {
     pub color: Rgba,
     pub radius: Radii,
+    /// How far inside the border box it ends (`background-clip`), on each side.
+    pub inset: [f32; 4],
 }
 
-/// A background or mask image layer.
-#[derive(Debug, Clone)]
-pub struct BgImage {
-    /// Absolute URL (stylesheet URLs are resolved when sheets load).
-    pub url: Arc<str>,
+/// One layer of a box's background, or its mask.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub image: ImageSource,
+    /// What `currentcolor` is in it.
+    pub current: Rgba,
     pub size: BgSize,
     pub position: (LP, LP),
-    pub repeat: (bool, bool),
+    pub repeat: (BgRepeat, BgRepeat),
+    /// `background-attachment: fixed`: placed in the viewport, whatever `area` is.
+    pub fixed: bool,
     /// `Some(colour)` for `mask-image`: the image's alpha cuts out this colour.
     pub mask: Option<Rgba>,
+    /// How far inside the border box it is placed, and is cut off.
+    pub origin: [f32; 4],
+    pub clip: [f32; 4],
+}
+
+/// How a picture sits in its box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fit {
+    pub fit: ObjectFit,
+    pub position: (LP, LP),
+    /// The corners of the box.
     pub radius: Radii,
 }
 
-/// An outer `box-shadow` layer, resolved.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShadowPaint {
-    pub x: f32,
-    pub y: f32,
-    pub blur: f32,
-    pub spread: f32,
-    pub color: Rgba,
+/// `r` without `by` on each side (top, right, bottom, left).
+pub fn inset(r: Rect, by: [f32; 4]) -> Rect {
+    let [t, rt, b, l] = by;
+    Rect::new(r.x + l.min(r.w), r.y + t.min(r.h), (r.w - l - rt).max(0.0), (r.h - t - b).max(0.0))
 }
 
-/// A gradient background with its colours resolved.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GradientPaint {
-    pub shape: oxide_css::paint::GradientShape,
-    pub stops: Vec<(Rgba, Option<LP>)>,
-    pub repeating: bool,
-    pub radius: Radii,
+/// The corners of a box, `by` inside it.
+pub fn inner_radii(radius: Radii, [t, r, b, l]: [f32; 4]) -> Radii {
+    let [tl, tr, br, bl] = radius;
+    [(tl, t, l), (tr, t, r), (br, b, r), (bl, b, l)].map(|(v, x, y)| (v - x.max(y)).max(0.0))
 }
 
 /// Scale and translation in page coordinates: `p ' = p * s + t`.
@@ -113,7 +122,7 @@ impl Xf {
                 paint.widths = paint.widths.map(|w| w * s);
                 paint.radius = paint.radius.map(|r| r * s);
             }
-            PaintItem::Shadow { rect, radius, blur, around, .. } => {
+            PaintItem::Shadow { rect, radius, blur, around, .. } | PaintItem::Inset { rect, radius, blur, around, .. } => {
                 *around = (self.rect(around.0), around.1.map(|r| r * s));
                 *rect = self.rect(*rect);
                 *radius = radius.map(|r| r * s);
@@ -132,10 +141,18 @@ impl Xf {
                     *baseline *= self.sy.abs();
                 }
             }
-            PaintItem::Placeholder { rect } | PaintItem::Image { rect, .. } | PaintItem::BackgroundImage { rect, .. } => {
-                *rect = self.rect(*rect)
+            PaintItem::Placeholder { rect } => *rect = self.rect(*rect),
+            PaintItem::Image { rect, fit, scale, .. } => {
+                *rect = self.rect(*rect);
+                fit.radius = fit.radius.map(|r| r * s);
+                *scale = (scale.0 * self.sx.abs(), scale.1 * self.sy.abs());
             }
-            PaintItem::Gradient { rect, .. } => *rect = self.rect(*rect),
+            PaintItem::BackgroundImage { rect, area, radius, scale, .. } => {
+                *rect = self.rect(*rect);
+                *area = self.rect(*area);
+                *radius = radius.map(|r| r * s);
+                *scale = (scale.0 * self.sx.abs(), scale.1 * self.sy.abs());
+            }
             // The space itself is transformed (`Flattener::transform_since`).
             PaintItem::PushSpace { .. } | PaintItem::PopSpace => {}
             PaintItem::PushEffect(_) | PaintItem::PopEffect => {}
@@ -208,6 +225,7 @@ pub enum Item {
     Image {
         rect: Rect,
         node: NodeId,
+        fit: Fit,
     },
     /// An embedded object that isn't rendered (video, iframe…).
     Placeholder {
@@ -313,9 +331,10 @@ pub struct Fragment {
     pub border: Option<BorderPaint>,
     /// `outline`, drawn outside the border box (offset by `.1`) after the content.
     pub outline: Option<(BorderPaint, f32)>,
-    pub background_image: Option<BgImage>,
-    pub gradient: Option<Arc<GradientPaint>>,
-    pub shadows: Vec<ShadowPaint>,
+    /// The first is on top.
+    pub layers: Vec<Arc<Layer>>,
+    /// `box-shadow`, and its `currentcolor`.
+    pub shadows: Option<(Arc<[Shadow]>, Rgba)>,
     /// `transform` and its origin, resolved against the border box when painting.
     pub transform: Option<(Transform, (LP, LP))>,
     /// The painter moves or fades it.
@@ -325,6 +344,8 @@ pub struct Fragment {
     /// The clip can scroll its content (`overflow` other than `clip`): whether the user
     /// may, horizontally and vertically (`auto | scroll`, not `hidden`).
     pub scrolls: Option<(bool, bool)>,
+    /// Its corners.
+    pub radius: Radii,
     /// Border and padding widths: top, right, bottom, left.
     pub border_widths: [f32; 4],
     pub padding: [f32; 4],
@@ -495,18 +516,27 @@ pub enum PaintItem {
         rect: Rect,
         node: NodeId,
         opacity: f32,
+        fit: Fit,
+        /// How large its own px are.
+        scale: (f32, f32),
     },
-    /// A background (or mask) image painted over `rect`, the box's border box.
+    /// A background (or mask) image, placed in `area` and cut off at `rect`.
     BackgroundImage {
         rect: Rect,
-        image: BgImage,
+        radius: Radii,
+        area: Rect,
+        layer: Arc<Layer>,
         opacity: f32,
+        /// How large its own px are.
+        scale: (f32, f32),
     },
-    /// A gradient background over `rect` (the border box).
-    Gradient {
+    /// An inner box shadow: `around` is painted, but for a blurred hole at `rect`.
+    Inset {
         rect: Rect,
-        paint: Arc<GradientPaint>,
-        opacity: f32,
+        radius: Radii,
+        blur: f32,
+        color: Rgba,
+        around: (Rect, Radii),
     },
     /// A blurred outer box shadow (drawn under the box).
     Shadow {
@@ -533,11 +563,12 @@ pub enum PaintItem {
 impl PaintItem {
     fn fade(&mut self, by: f32) {
         match self {
-            PaintItem::Rect { color, .. } | PaintItem::Text { color, .. } | PaintItem::Shadow { color, .. } => *color = fade(*color, by),
+            PaintItem::Rect { color, .. }
+            | PaintItem::Text { color, .. }
+            | PaintItem::Shadow { color, .. }
+            | PaintItem::Inset { color, .. } => *color = fade(*color, by),
             PaintItem::Border { paint, .. } => paint.colors = paint.colors.map(|c| fade(c, by)),
-            PaintItem::Image { opacity, .. } | PaintItem::BackgroundImage { opacity, .. } | PaintItem::Gradient { opacity, .. } => {
-                *opacity *= by
-            }
+            PaintItem::Image { opacity, .. } | PaintItem::BackgroundImage { opacity, .. } => *opacity *= by,
             _ => {}
         }
     }
@@ -551,8 +582,8 @@ impl PaintItem {
             | PaintItem::Border { rect, .. }
             | PaintItem::Placeholder { rect }
             | PaintItem::Image { rect, .. }
-            | PaintItem::BackgroundImage { rect, .. }
-            | PaintItem::Gradient { rect, .. } => Some(*rect),
+            | PaintItem::Inset { around: (rect, _), .. }
+            | PaintItem::BackgroundImage { rect, .. } => Some(*rect),
             _ => None,
         }
     }
@@ -564,8 +595,8 @@ impl PaintItem {
             | PaintItem::Border { rect, .. }
             | PaintItem::Placeholder { rect }
             | PaintItem::Image { rect, .. }
-            | PaintItem::BackgroundImage { rect, .. }
-            | PaintItem::Gradient { rect, .. } => Some((rect.y, rect.bottom())),
+            | PaintItem::Inset { around: (rect, _), .. }
+            | PaintItem::BackgroundImage { rect, .. } => Some((rect.y, rect.bottom())),
             PaintItem::Shadow { rect, blur, .. } => Some((rect.y - blur, rect.bottom() + blur)),
             PaintItem::Text { y, font, .. } => Some((*y, y + font.line_height.max(font.size * 1.3))),
             _ => None,
@@ -589,6 +620,8 @@ pub struct DisplayList {
     pub follows_height: bool,
     /// The canvas background (propagated from the root or body element).
     pub background: Option<Rgba>,
+    /// The page is shown dark: so is what is behind it.
+    pub dark: bool,
     /// Text fields' character geometry.
     pub fields: Vec<TextField>,
     /// What the painter moves or fades.
@@ -833,21 +866,23 @@ impl Flattener {
         }
         if painted {
             // The first shadow is on top.
-            for s in f.shadows.iter().rev() {
-                let rect = Rect::new(r.x + s.x - s.spread, r.y + s.y - s.spread, r.w + 2.0 * s.spread, r.h + 2.0 * s.spread);
-                let base = f.background.as_ref().map_or_else(|| f.border.as_ref().map_or([0.0; 4], |b| b.radius), |b| b.radius);
-                let radius = base.map(|v| if v > 0.0 { (v + s.spread).max(0.0) } else { 0.0 });
-                self.out.items.push(PaintItem::Shadow { rect, radius, blur: s.blur, color: fade(s.color, opacity), around: (r, base) });
-            }
+            self.shadows(f, r, opacity, false);
             if let Some(bg) = &f.background {
-                self.out.items.push(PaintItem::Rect { rect: r, color: fade(bg.color, opacity), radius: bg.radius });
+                let (rect, radius) = (inset(r, bg.inset), inner_radii(bg.radius, bg.inset));
+                self.out.items.push(PaintItem::Rect { rect, color: fade(bg.color, opacity), radius });
             }
-            if let Some(g) = &f.gradient {
-                self.out.items.push(PaintItem::Gradient { rect: r, paint: g.clone(), opacity });
+            self.work += f.layers.len();
+            for layer in f.layers.iter().rev() {
+                self.out.items.push(PaintItem::BackgroundImage {
+                    rect: inset(r, layer.clip),
+                    radius: inner_radii(f.radius, layer.clip),
+                    area: inset(r, layer.origin),
+                    layer: layer.clone(),
+                    opacity,
+                    scale: (1.0, 1.0),
+                });
             }
-            if let Some(img) = &f.background_image {
-                self.out.items.push(PaintItem::BackgroundImage { rect: r, image: img.clone(), opacity });
-            }
+            self.shadows(f, r, opacity, true);
             if let Some(b) = &f.border {
                 let mut paint = b.clone();
                 for c in &mut paint.colors {
@@ -943,6 +978,39 @@ impl Flattener {
         }
     }
 
+    /// Paints the outer or the inner shadows of `f`, a box at `r`.
+    fn shadows(&mut self, f: &Fragment, r: Rect, opacity: f32, inner: bool) {
+        let Some((shadows, current)) = &f.shadows else { return };
+        // (Boxes share the list: there can be many of both.)
+        self.work += shadows.len();
+        // The first is on top.
+        for s in shadows.iter().rev().filter(|s| s.inset == inner) {
+            if self.full() {
+                return;
+            }
+            let color = match s.color {
+                ColorValue::Rgba(c) => c,
+                ColorValue::CurrentColor => *current,
+            };
+            let color = fade(color, opacity);
+            let grown = |radius: Radii, by: f32| radius.map(|v| if v > 0.0 { (v + by).max(0.0) } else { 0.0 });
+            if inner {
+                let around = (inset(r, f.border_widths), inner_radii(f.radius, f.border_widths));
+                let rect = inset(around.0, [s.spread; 4]).translate(s.x, s.y);
+                self.out.items.push(PaintItem::Inset { rect, radius: grown(around.1, -s.spread), blur: s.blur, color, around });
+            } else {
+                let rect = Rect::new(r.x + s.x - s.spread, r.y + s.y - s.spread, r.w + 2.0 * s.spread, r.h + 2.0 * s.spread);
+                self.out.items.push(PaintItem::Shadow {
+                    rect,
+                    radius: grown(f.radius, s.spread),
+                    blur: s.blur,
+                    color,
+                    around: (r, f.radius),
+                });
+            }
+        }
+    }
+
     /// Starts a space: what is painted until `PopSpace` is in it.
     fn open(&mut self, s: Space, bars: f32) -> usize {
         let space = self.geo.spaces.len();
@@ -994,7 +1062,9 @@ impl Flattener {
             }
             Item::Border { rect, paint } => self.out.items.push(PaintItem::Border { rect: rect.translate(x, y), paint: paint.clone() }),
             Item::Placeholder { rect } => self.out.items.push(PaintItem::Placeholder { rect: rect.translate(x, y) }),
-            Item::Image { rect, node } => self.out.items.push(PaintItem::Image { rect: rect.translate(x, y), node: *node, opacity }),
+            Item::Image { rect, node, fit } => {
+                self.out.items.push(PaintItem::Image { rect: rect.translate(x, y), node: *node, opacity, fit: *fit, scale: (1.0, 1.0) })
+            }
             Item::Field(f) => {
                 let mut f = (**f).clone();
                 f.translate(x, y);

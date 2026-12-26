@@ -594,6 +594,10 @@ impl Restyler {
             return None;
         }
         let changes = doc.changes_since(old_doc)?;
+        let scheme = |d: &Document| d.document_element().and_then(|r| meta_color_scheme(d, r).map(str::to_owned));
+        if scheme(old_doc) != scheme(doc) {
+            return None;
+        }
         let [removed, added] = match Arc::ptr_eq(&old.sheets, &index.sheets) {
             true => Default::default(),
             false => sheet_changes(&old.sheets, &index.sheets)?,
@@ -856,6 +860,8 @@ fn inherited_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.fill != b.fill
         || a.cursor != b.cursor
         || a.color != b.color
+        || a.color_scheme != b.color_scheme
+        || a.dark != b.dark
         || a.font_family != b.font_family
         || a.font_size != b.font_size
         || a.font_weight != b.font_weight

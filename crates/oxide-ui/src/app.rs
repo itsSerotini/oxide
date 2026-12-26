@@ -118,6 +118,12 @@ struct WindowState {
     shown: bool,
     clicks_near: crate::ui::DoubleClick,
     next_blink: Option<Instant>,
+    /// When to look for moving pictures nobody sees any more.
+    tidy_at: Option<Instant>,
+    /// The pages that were open, and whether some of them have closed: their pictures go
+    /// once a frame was painted without them.
+    open: std::collections::HashSet<oxide_core::TabId>,
+    closed: bool,
     loader: Loader,
     /// Last element reported under the pointer, per tab (for `:hover` and mouseover).
     page_hover: Option<(TabId, Option<oxide_html::NodeId>)>,
@@ -331,6 +337,9 @@ impl App {
             comes_forward,
             quitting: false,
             next_blink: None,
+            tidy_at: None,
+            open: Default::default(),
+            closed: false,
             loader,
         });
         // The other windows of last time.
@@ -500,6 +509,11 @@ impl ApplicationHandler<Wake> for App {
             w.next_blink = None;
             w.window.request_redraw();
         }
+        if let Some(w) = &mut self.win
+            && w.tidy_at.is_some_and(|t| Instant::now() >= t)
+        {
+            w.tidy_at = w.tidy();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -591,7 +605,8 @@ impl ApplicationHandler<Wake> for App {
                 w.drop_files(at, files);
             }
         }
-        let mut next = self.win.as_ref().and_then(|w| w.next_blink);
+        let next_of = |w: &WindowState| w.next_blink.into_iter().chain(w.tidy_at).min();
+        let mut next = self.win.as_ref().and_then(next_of);
         // Windows may not ask a window outside the desktop to paint, so a captured one also
         // paints when its picture is wanted, and every second.
         if let Some(w) = self.win.as_mut()
@@ -601,7 +616,7 @@ impl ApplicationHandler<Wake> for App {
             if c.is_wanted() || w.capture_frame_at.is_none_or(|t| now >= t) {
                 w.capture_frame_at = Some(now + Duration::from_secs(1));
                 w.frame(event_loop);
-                next = w.next_blink;
+                next = next_of(w);
             }
             let look = now + Duration::from_millis(30);
             next = Some(next.map_or(look, |t| t.min(look)));
@@ -681,6 +696,9 @@ impl WindowState {
             c.before_frame(&mut self.gfx);
         }
         let stats = self.gfx.render(&self.scene, theme.p().bg_sidebar);
+        if std::mem::take(&mut self.closed) {
+            self.gfx.trim_images();
+        }
         if let Some(c) = &self.capture {
             c.after_frame(&mut self.gfx);
         }
@@ -739,13 +757,33 @@ impl WindowState {
             let next = ((since / half).floor() + 1.0) * half;
             from + Duration::from_secs_f32(next)
         });
-        self.next_blink = [blink, outcome.wake, self.geometry_due.take(), save, store].into_iter().flatten().min();
         // Nobody sees pages move in a window that is put away.
         let seen = self.window.is_minimized() != Some(true);
+        let wake = outcome.wake.filter(|_| seen);
+        self.next_blink = [blink, wake, self.geometry_due.take(), save, store].into_iter().flatten().min();
+        if self.tidy_at.is_none() {
+            self.tidy_at = self.tidy();
+        }
         let settings = self.shell.settings.revision() != revision;
         if outcome.redraw || busy || had_actions || settings || seen && (outcome.animates || !stats.presented) {
             self.window.request_redraw();
         }
+    }
+
+    /// Lets go of the frames of moving pictures out of view. Returns when to look again.
+    fn tidy(&self) -> Option<Instant> {
+        let now = oxide_css::animate::clock();
+        let b = &self.shell.browser;
+        let tabs = b.essentials.iter().chain(b.workspaces.iter().flat_map(|w| w.tabs.iter()));
+        let pages = tabs.filter_map(|t| match &t.load {
+            oxide_core::LoadState::Loaded(p) => Some(p),
+            _ => None,
+        });
+        let mut held = false;
+        for page in pages.chain(self.shell.frames.all().filter_map(|f| f.page())) {
+            held |= page.images.tidy(now);
+        }
+        held.then(|| Instant::now() + Duration::from_secs(5))
     }
 
     /// Hands navigations queued by the model to the loader.
@@ -768,10 +806,13 @@ impl WindowState {
         let frames = &self.shell.frames;
         self.loader.retain(|t| live.contains(&t) || frames.get(t).is_some());
         self.shell.scrolling.retain(|t| live.contains(&t) || frames.get(t).is_some());
+        self.closed |= self.open.iter().any(|t| !live.contains(t));
+        self.open.clone_from(&live);
         // Frames come and go as long as their page is open.
         let s = &mut self.shell;
         let gone = |t: &TabId| oxide_core::frames::is_frame(*t) && s.frames.get(*t).is_none();
-        s.layouts.retain(|t, _| !gone(t));
+        // (These hold on to a page and its pictures.)
+        s.layouts.retain(|t, _| live.contains(t) || s.frames.get(*t).is_some());
         s.page_scroll.retain(|t, _| !gone(t));
         s.page_height.retain(|t, _| !gone(t));
         s.frame_rects.retain(|t, _| !gone(t));

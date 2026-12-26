@@ -31,8 +31,12 @@ pub const PROPERTIES: &[&str] = &[
     "animation-name",
     "animation-play-state",
     "animation-timing-function",
+    "aspect-ratio",
+    "background-attachment",
+    "background-clip",
     "background-color",
     "background-image",
+    "background-origin",
     "background-position",
     "background-repeat",
     "background-size",
@@ -59,6 +63,7 @@ pub const PROPERTIES: &[&str] = &[
     "caption-side",
     "clear",
     "color",
+    "color-scheme",
     "column-gap",
     "content",
     "cursor",
@@ -96,6 +101,8 @@ pub const PROPERTIES: &[&str] = &[
     "max-width",
     "min-height",
     "min-width",
+    "object-fit",
+    "object-position",
     "opacity",
     "order",
     "outline-color",
@@ -200,6 +207,10 @@ fn seconds(list: &[f32]) -> String {
 }
 
 fn list<T>(list: &[T], one: impl Fn(&T) -> String) -> String {
+    list.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+fn layers<T>(list: &crate::paint::Layers<T>, one: impl Fn(&T) -> String) -> String {
     list.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
@@ -328,25 +339,36 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         },
         "color" => rgba(s.color),
         "background-color" => color(s.background_color),
-        "background-image" => image(&s.background_image)?,
-        "background-size" => match s.background_size {
+        "background-image" => s.background_image.iter().map(image).collect::<Option<Vec<_>>>()?.join(", "),
+        "background-size" => layers(&s.background_size, |b| match *b {
             BgSize::Auto => "auto".into(),
             BgSize::Cover => "cover".into(),
             BgSize::Contain => "contain".into(),
             BgSize::Explicit(w, LPA::Auto) => lpa(w),
             BgSize::Explicit(w, h) => format!("{} {}", lpa(w), lpa(h)),
-        },
+        }),
         "background-position" => {
             // Always as percentages when zero, as browsers write the initial value.
             let one = |v: LP| if v.is_zero() { "0%".into() } else { lp(v) };
-            format!("{} {}", one(s.background_position.0), one(s.background_position.1))
+            layers(&s.background_position, |p| format!("{} {}", one(p.0), one(p.1)))
         }
-        "background-repeat" => match s.background_repeat {
-            (true, true) => "repeat".into(),
-            (true, false) => "repeat-x".into(),
-            (false, true) => "repeat-y".into(),
-            (false, false) => "no-repeat".into(),
-        },
+        "background-repeat" => layers(&s.background_repeat, |r| match *r {
+            (BgRepeat::Repeat, BgRepeat::No) => "repeat-x".into(),
+            (BgRepeat::No, BgRepeat::Repeat) => "repeat-y".into(),
+            (x, y) if x == y => x.as_str().into(),
+            (x, y) => format!("{} {}", x.as_str(), y.as_str()),
+        }),
+        "background-origin" => layers(&s.background_origin, |b| b.as_str().into()),
+        "background-clip" => layers(&s.background_clip, |b| b.as_str().into()),
+        "background-attachment" => layers(&s.background_attachment, |a| a.as_str().into()),
+        "object-fit" => s.object_fit.as_str().into(),
+        "object-position" => format!("{} {}", lp(s.object_position.0), lp(s.object_position.1)),
+        "aspect-ratio" => {
+            let ratio = s.aspect_ratio.ratio.map(|(w, h)| format!("{} / {}", num(w), num(h)));
+            let auto = s.aspect_ratio.auto.then(|| "auto".to_owned());
+            auto.into_iter().chain(ratio).collect::<Vec<_>>().join(" ")
+        }
+        "color-scheme" => s.color_scheme.to_css(),
         "box-shadow" => {
             if s.box_shadow.is_empty() {
                 return Some("none".into());

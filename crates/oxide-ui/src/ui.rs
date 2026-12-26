@@ -247,6 +247,7 @@ pub struct Ui<'a> {
 impl<'a> Ui<'a> {
     pub fn new(scene: &'a mut Scene, text: &'a mut TextSystem, theme: Theme, input: &Input, state: &'a mut UiState, now: Instant) -> Self {
         scene.clear();
+        crate::gradient::begin_frame();
         (state.editing, state.arrows, state.focus_rect) = (None, None, None);
         let focus_order = std::mem::take(&mut state.focus_order);
         Ui {
@@ -471,7 +472,8 @@ impl<'a> Ui<'a> {
         }
         self.cover(d.rect.intersect(&d.clip));
         if self.zoom != 1.0 {
-            (d.rect, d.clip, d.radius) = (d.rect.zoomed(self.zoom), d.clip.zoomed(self.zoom), d.radius * self.zoom);
+            (d.rect, d.clip, d.round) = (d.rect.zoomed(self.zoom), d.clip.zoomed(self.zoom), d.round.zoomed(self.zoom));
+            d.radii = d.radii.map(|r| r * self.zoom);
         }
         let layer = self.scene.layer(self.layer);
         let mark = layer.under.len();

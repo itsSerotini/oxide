@@ -92,6 +92,9 @@ struct Sink {
 #[derive(Default)]
 pub struct MediaHub {
     sinks: Mutex<HashMap<u32, Sink>>,
+    /// Players that got something of another origin's: the page mustn't read their pictures.
+    /// Too many: all of them.
+    foreign: Mutex<std::collections::HashSet<u32>>,
     /// Sound streams opened lately.
     opened: Mutex<Option<Rate>>,
     /// The user muted the tab. The page isn't told, and plays on.
@@ -103,6 +106,9 @@ impl std::fmt::Debug for MediaHub {
         write!(f, "MediaHub({} sinks)", self.sinks.lock().len())
     }
 }
+
+/// Most players told apart in [`MediaHub::foreign`].
+const MAX_FOREIGN: usize = 4096;
 
 impl MediaHub {
     /// Whether the page is heard at all, whatever volume it asks for.
@@ -123,6 +129,14 @@ impl MediaHub {
     /// How loud a sound stream plays for the volume its page gave it.
     fn loudness(&self, volume: f32) -> f32 {
         if self.is_muted() { 0.0 } else { volume }
+    }
+
+    /// Player `player` is about to get something of another origin's.
+    pub fn taint(&self, player: u32) {
+        let mut foreign = self.foreign.lock();
+        if foreign.len() < MAX_FOREIGN {
+            foreign.insert(player);
+        }
     }
 
     /// A sink command from the renderer. `is_media` says whether a node is a `<video>` or
@@ -311,7 +325,11 @@ impl MediaHub {
     pub fn frame_for(&self, node: NodeId) -> Option<Arc<DecodedImage>> {
         let now = Instant::now();
         let mut sinks = self.sinks.lock();
-        let s = sinks.values_mut().find(|s| s.node == node)?;
+        let (player, s) = sinks.iter_mut().find(|(_, s)| s.node == node)?;
+        let clean = {
+            let foreign = self.foreign.lock();
+            foreign.len() < MAX_FOREIGN && !foreign.contains(player)
+        };
         let t = s.time(now);
         // The newest picture that is due; keep the first one even before it is due, so a
         // paused element shows its first frame.
@@ -335,6 +353,7 @@ impl MediaHub {
                     raster_width: f.width,
                     raster_height: f.height,
                     pixels: rgba.into(),
+                    clean,
                 };
                 s.shown = Some((f.pts, Arc::new(img)));
             }

@@ -68,6 +68,8 @@ pub struct Page {
     /// Typed values, focus and caret (owned by the page thread; empty at load).
     pub form: Arc<oxide_html::FormState>,
     pub stats: PageStats,
+    /// What its `<img>`s show at this size.
+    pub sources: Arc<crate::image::Sources>,
     /// Decoded images, filled in after the page is shown. Shared by script snapshots.
     pub images: Arc<ImageStore>,
     /// Web fonts (`@font-face`), loaded after the page is shown like images.
@@ -637,6 +639,8 @@ pub async fn load_page_with(
         "page loaded"
     );
 
+    let images = Arc::new(ImageStore::default());
+    let sources = Arc::new(crate::image::Sources::of(&document, &base, &media, None, &images));
     Ok(Page {
         url: final_url,
         principal,
@@ -644,7 +648,8 @@ pub async fn load_page_with(
         no_downloads: sandbox.no_downloads,
         asker,
         base,
-        images: Arc::new(ImageStore::default()),
+        sources,
+        images,
         fonts: Default::default(),
         players: Default::default(),
         hiding,

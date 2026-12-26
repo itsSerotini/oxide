@@ -5,6 +5,7 @@ const KIND_RECT_H: f32 = 0.0;
 const KIND_RECT_V: f32 = 1.0;
 const KIND_SHADOW: f32 = 2.0;
 const KIND_SEGMENT: f32 = 3.0;
+const KIND_INSET: f32 = 4.0;
 
 /// One GPU instance: a rounded rect, soft shadow or capsule stroke, evaluated as an SDF.
 #[repr(C)]
@@ -40,7 +41,7 @@ pub(crate) struct Parts {
 impl Quad {
     pub(crate) fn parts(&self) -> Parts {
         let [x, y, w, h] = self.rect;
-        let (shadow, segment) = (self.params[2] == KIND_SHADOW, self.params[2] == KIND_SEGMENT);
+        let (shadow, segment) = (self.is_shadow(), self.params[2] == KIND_SEGMENT);
         let [bx, by, bw, bh] = self.border_color;
         let (more, border, line) = match (shadow && self.params[1] > 0.0, segment) {
             (true, _) => ([bx, by, bx + bw, by + bh], [0.0; 4], self.line),
@@ -53,14 +54,19 @@ impl Quad {
         }
         let mut parts = Parts { rect: Rect::new(x, y, w, h), clip: self.clip, more, style, reach: 0.0, plain: false };
         parts.plain = !shadow && !segment && self.color == self.color2 && self.params[1] == 0.0 && self.line == [0.0; 4];
-        parts.reach = if shadow { self.params[3] } else { 0.0 };
+        parts.reach = if self.params[2] == KIND_SHADOW { self.params[3] } else { 0.0 };
         parts
+    }
+
+    /// An outer or an inner one.
+    fn is_shadow(&self) -> bool {
+        self.params[2] == KIND_SHADOW || self.params[2] == KIND_INSET
     }
 
     /// The same thing `z` times as large, from the window's corner. (Its clip isn't: it is
     /// set last.)
     pub fn zoomed(mut self, z: f32) -> Self {
-        let shadow = self.params[2] == KIND_SHADOW;
+        let shadow = self.is_shadow();
         let all = |v: &mut [f32; 4]| v.iter_mut().for_each(|v| *v *= z);
         all(&mut self.rect);
         all(&mut self.line);
@@ -99,7 +105,7 @@ impl Quad {
     pub fn covers(&self) -> Option<Rect> {
         // A shadow keeps what it leaves out in the other colours.
         let others = self.color2[3] > 0.0 || (self.border_color[3] > 0.0 && self.params[1] > 0.0);
-        let visible = self.color[3] > 0.0 || (self.params[2] != KIND_SHADOW && others);
+        let visible = self.color[3] > 0.0 || (!self.is_shadow() && others);
         let [x, y, w, h] = self.rect;
         let [cx, cy, cw, ch] = self.clip;
         visible.then(|| Rect::new(x, y, w, h).intersect(&Rect::new(cx, cy, cw, ch)))
@@ -139,6 +145,14 @@ impl Quad {
         self.color2 = radii;
         self.params[1] = 1.0;
         self
+    }
+
+    /// An inner shadow: `rect` is painted but for a hole, blurred at its edges. Corners as
+    /// in [`Self::radii`].
+    pub fn inset(rect: Rect, radii: [f32; 4], hole: (Rect, [f32; 4]), blur: f32, color: Color) -> Self {
+        let mut q = Self::base(rect, color, KIND_INSET).radii(radii).except(hole.0, hole.1);
+        q.params[3] = blur;
+        q
     }
 
     /// A round-capped stroke from `a` to `b`.
