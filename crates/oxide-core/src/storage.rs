@@ -14,7 +14,7 @@
 //! - **Other tabs** of the same origin and partition learn about each change (the page
 //!   gets a `storage` event) through the subscriptions brokers register.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -111,7 +111,7 @@ impl LocalStorage {
                     let _ = std::fs::create_dir_all(dir);
                 }
                 let mut conn = Connection::open(path)?;
-                conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+                conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON;")?;
                 schema::migrate(&mut conn, "Local Storage.db", MIGRATIONS)?;
                 Ok(conn)
             })();
@@ -213,8 +213,12 @@ impl LocalStorage {
         let mut inner = self.lock();
         inner.cache.clear();
         if let Some(c) = &inner.conn {
-            let _ = c.execute("DELETE FROM items", []);
+            if let Err(e) = c.execute("DELETE FROM items", []) {
+                tracing::warn!(error = %e, "couldn't clear the local storage");
+            }
+            schema::settle(c);
         }
+        inner.cleared(|_| true);
     }
 
     /// Deletes the storage of every origin that set something in it at or after `since`: all
@@ -225,17 +229,53 @@ impl LocalStorage {
         let inner = &mut *inner;
         match &inner.conn {
             Some(c) => {
-                let _ = c.execute(
-                    "DELETE FROM items WHERE (partition, origin) IN (SELECT partition, origin FROM items WHERE set_at >= ?1)",
-                    [since],
-                );
+                let clear = || -> rusqlite::Result<HashSet<StorageKey>> {
+                    let mut stmt = c.prepare("SELECT DISTINCT partition, origin FROM items WHERE set_at >= ?1")?;
+                    let keys = stmt.query_map([since], |r| Ok(StorageKey { partition: r.get(0)?, origin: r.get(1)? }))?;
+                    let keys = keys.collect::<rusqlite::Result<HashSet<_>>>()?;
+                    for k in &keys {
+                        c.execute("DELETE FROM items WHERE partition = ?1 AND origin = ?2", [&k.partition, &k.origin])?;
+                    }
+                    Ok(keys)
+                };
+                let keys = clear().inspect_err(|e| tracing::warn!(error = %e, "couldn't clear the local storage")).unwrap_or_default();
+                schema::settle(c);
                 // Read again as it is needed.
                 inner.cache.clear();
+                inner.cleared(|k| keys.contains(k));
             }
             None => {
-                let set_at = &inner.set_at;
-                inner.cache.retain(|k, _| set_at.get(k).is_none_or(|&t| t < since));
+                let set_at = std::mem::take(&mut inner.set_at);
+                let gone = |k: &StorageKey| set_at.get(k).is_some_and(|&t| t >= since);
+                inner.cache.retain(|k, _| !gone(k));
+                inner.cleared(gone);
+                inner.set_at = set_at;
             }
+        }
+    }
+
+    /// Another window has deleted some of it: what is there is read again.
+    pub fn read_again(&self) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let Some(c) = &inner.conn else { return };
+        let there = || -> rusqlite::Result<HashSet<StorageKey>> {
+            let mut stmt = c.prepare("SELECT DISTINCT partition, origin FROM items")?;
+            stmt.query_map([], |r| Ok(StorageKey { partition: r.get(0)?, origin: r.get(1)? }))?.collect()
+        };
+        let Ok(there) = there() else { return };
+        let had: HashSet<StorageKey> =
+            inner.cache.iter().filter(|(k, v)| !v.is_empty() && !there.contains(k)).map(|(k, _)| k.clone()).collect();
+        inner.cache.clear();
+        inner.cleared(|k| had.contains(k));
+    }
+}
+
+impl Inner {
+    /// Pages that are open hear that their storage is empty now.
+    fn cleared(&self, which: impl Fn(&StorageKey) -> bool) {
+        for (_, _, tell) in self.listeners.iter().filter(|(_, k, _)| which(k)) {
+            tell(StorageChange { key: None, old: None, new: None, url: String::new() });
         }
     }
 }
@@ -303,8 +343,21 @@ mod tests {
                 c.execute("UPDATE items SET set_at = 5 WHERE partition = 'b.test' OR key = 'one'", []).unwrap();
             }
             s.lock().set_at.insert(b.clone(), 5);
+            // Pages that are open hear of theirs.
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            for (id, k) in [(1, &a), (2, &b)] {
+                let heard = heard.clone();
+                s.subscribe(id, k.clone(), Box::new(move |c| heard.lock().unwrap().push((id, c.key))));
+            }
             s.clear_since(SystemTime::now() - Duration::from_secs(60));
             assert_eq!((s.items(&a).len(), s.items(&b).len()), (0, 1));
+            assert_eq!(*heard.lock().unwrap(), [(1, None)]);
+            // And if it was another window that did it.
+            if let Some(path) = path {
+                LocalStorage::open(Some(path)).clear_all();
+                s.read_again();
+                assert_eq!((s.items(&b).len(), heard.lock().unwrap().last()), (0, Some(&(2, None))));
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

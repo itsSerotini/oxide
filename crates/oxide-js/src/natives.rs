@@ -1195,6 +1195,7 @@ fn attach_shadow(c: &mut Call) -> Result<Value> {
             st.doc.element(r)?.attr(oxide_html::DECLARED_SHADOW)?;
             st.touch();
             st.doc.remove_attr(r, oxide_html::DECLARED_SHADOW);
+            st.ranges.emptied(&st.doc, r);
             while let Some(c) = st.doc.node(r).first_child {
                 st.doc.detach(c);
             }
@@ -1413,6 +1414,7 @@ fn set_title(c: &mut Call) -> Result<Value> {
                 e
             }
         };
+        st.ranges.emptied(&st.doc, el);
         st.doc.set_text_content(el, &t);
         st.touch();
     });

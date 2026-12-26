@@ -319,7 +319,7 @@ impl CookieJar {
                 let _ = std::fs::create_dir_all(dir);
             }
             let mut conn = rusqlite::Connection::open(path)?;
-            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON;")?;
             schema::migrate(&mut conn, "cookies.db", MIGRATIONS)?;
             let now = crate::cache::unix_ms(std::time::SystemTime::now());
             conn.execute("DELETE FROM cookies WHERE expires <= ?1", [now])?;
@@ -401,7 +401,10 @@ impl CookieJar {
     pub fn clear(&mut self) {
         self.cookies.clear();
         if let Some(conn) = &self.store {
-            let _ = conn.execute("DELETE FROM cookies", []);
+            if let Err(e) = conn.execute("DELETE FROM cookies", []) {
+                tracing::warn!(error = %e, "couldn't delete the cookies");
+            }
+            crate::schema::settle(conn);
         }
     }
 
@@ -410,7 +413,10 @@ impl CookieJar {
         let since = crate::cache::unix_ms(since);
         self.cookies.retain(|c| c.set_at < since);
         if let Some(conn) = &self.store {
-            let _ = conn.execute("DELETE FROM cookies WHERE set_at >= ?1", [since]);
+            if let Err(e) = conn.execute("DELETE FROM cookies WHERE set_at >= ?1", [since]) {
+                tracing::warn!(error = %e, "couldn't delete the cookies");
+            }
+            crate::schema::settle(conn);
         }
     }
 

@@ -96,10 +96,14 @@ fn bare(url: &str) -> Option<(&str, &str)> {
 /// its pages. Of several, the one that counts most.
 fn complete(typed: &str, browser: &Browser) -> Option<Completion> {
     const LONGEST: usize = 200;
-    let after =
-        ["https://", "http://"].iter().find_map(|s| typed.get(..s.len()).filter(|t| t.eq_ignore_ascii_case(s)).map(|t| &typed[t.len()..]));
-    let q = after.unwrap_or(typed);
-    let q = q.get(..4).filter(|w| w.eq_ignore_ascii_case("www.")).map_or(q, |_| &q[4..]);
+    let schemes = ["https", "http"];
+    let after = schemes.iter().find_map(|s| {
+        let start = typed.get(..s.len() + 3).filter(|t| t[..s.len()].eq_ignore_ascii_case(s) && t.ends_with("://"))?;
+        Some((*s, &typed[start.len()..]))
+    });
+    let q = after.map_or(typed, |a| a.1);
+    // (What is typed of these is meant.)
+    let www = q.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("www."));
     if q.is_empty() || q.contains(char::is_whitespace) {
         return None;
     }
@@ -110,7 +114,8 @@ fn complete(typed: &str, browser: &Browser) -> Option<Completion> {
     // Of each site, or address: how much it counts together, and the best way to write it.
     let mut sums: std::collections::HashMap<&str, (f32, f32, &str)> = Default::default();
     for (url, counts, often) in visited.chain(marked) {
-        let Some((_, rest)) = bare(url) else { continue };
+        let Some((scheme, rest)) = bare(url).filter(|(s, _)| after.is_none_or(|a| a.0 == *s)) else { continue };
+        let rest = if www { &url[scheme.len() + 3..] } else { rest };
         let known = match host_end {
             None => &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())],
             // (A page the user was at once may be one that never comes again.)
@@ -207,7 +212,7 @@ impl Palette {
 
     pub fn backspace(&mut self, word: bool) {
         self.shortened = true;
-        if self.completion.take().is_some() {
+        if self.completion.take().is_some() && self.selected == 0 {
             // What was only proposed goes first.
         } else if self.selected_all {
             self.query.clear();
@@ -362,27 +367,34 @@ impl Palette {
         let often = |w: f32| (w.ln_1p() * 5.0).min(24.0) as i32;
         let visits: std::collections::HashMap<&str, f32> =
             browser.history.iter().map(|h| (h.url.as_str(), weight(h.visits, h.last, now))).collect();
-        let mut place = |url: &str, title: &str, bias: i32, kind: &'static str, icon: Icon| {
+        // (There may be very many: only those that can be shown are made into items.)
+        let mut known: Vec<(i32, &str, &str, bool)> = Vec::new();
+        let mut place = |url, title, bias: i32, marked: bool| {
             let (a, b) = (fuzzy::score(q, title), fuzzy::score(q, url).map(|s| s - 12));
-            let Some(s) = a.into_iter().chain(b).max() else { return };
-            self.items.push(Item {
-                icon,
-                title: title.to_string(),
-                detail: oxide_core::shown_url(url).into_owned(),
-                detail_is_url: true,
-                kind,
-                action: PaletteAction::Open(url.to_string()),
-                score: s + bias,
-            });
+            if let Some(s) = a.into_iter().chain(b).max() {
+                known.push((s + bias, url, title, marked));
+            }
         };
         let mut marked = std::collections::HashSet::new();
         for (url, m) in browser.bookmarks.links() {
             if marked.insert(url) {
-                place(url, &m.title, 4 + often(visits.get(url).copied().unwrap_or(0.0)), "Bookmark", Icon::Bookmark);
+                place(url, &m.title, 4 + often(visits.get(url).copied().unwrap_or(0.0)), true);
             }
         }
         for h in browser.history.iter().filter(|h| !marked.contains(h.url.as_str())) {
-            place(&h.url, &h.title, often(weight(h.visits, h.last, now)), "History", Icon::History);
+            place(&h.url, &h.title, often(weight(h.visits, h.last, now)), false);
+        }
+        known.sort_by_key(|k| std::cmp::Reverse(k.0));
+        for (score, url, title, marked) in known.into_iter().take(100) {
+            self.items.push(Item {
+                icon: if marked { Icon::Bookmark } else { Icon::History },
+                title: title.to_string(),
+                detail: oxide_core::shown_url(url).into_owned(),
+                detail_is_url: true,
+                kind: if marked { "Bookmark" } else { "History" },
+                action: PaletteAction::Open(url.to_string()),
+                score,
+            });
         }
         // Stable sort keeps category order for ties.
         self.items.sort_by_key(|i| std::cmp::Reverse(i.score));
@@ -435,6 +447,7 @@ mod tests {
         assert_eq!(of("ex"), is("ample.org", "https://www.example.org/"), "what was visited lately counts more");
         assert_eq!(of("EXAM."), is("test", "https://exam.test/"));
         assert_eq!(of("https://www.exampl"), is("e.org", "https://www.example.org/"));
+        assert_eq!((of("http://www.exampl"), of("https://plain"), of("www.exam.t")), (None, None, None), "it says what it opens");
         assert_eq!(of("example.org/d"), is("ocs/Intro", "https://www.example.org/docs/Intro"));
         assert_eq!(of("example.org/D"), None, "capitals matter in a path");
         assert_eq!(of("plain"), is(".test:8080", "http://plain.test:8080/"));

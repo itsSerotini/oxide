@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use oxide_core::TabId;
 use oxide_core::bookmarks::{BAR, Bookmarks, Edit, FIRST, Mark, OTHER};
-use oxide_core::{TabId, bookmark_file};
 use oxide_gfx::{Color, Point, Quad, Rect};
 
 use super::{BEYOND, Column, draw_link, go, keep_in_view, opens, wants_menu};
@@ -68,6 +68,10 @@ pub struct BookmarksPage {
     drag: Option<Drag>,
     /// What came of a file.
     pub note: Option<String>,
+    /// Some may be gone.
+    stale: bool,
+    /// How many bookmarks those are that were chosen as it was counted.
+    counted: Option<(BTreeSet<i64>, usize)>,
     focus: Option<Id>,
 }
 
@@ -84,6 +88,8 @@ impl Default for BookmarksPage {
             new_folder: None,
             drag: None,
             note: None,
+            stale: false,
+            counted: None,
             focus: None,
         }
     }
@@ -92,7 +98,12 @@ impl Default for BookmarksPage {
 impl BookmarksPage {
     /// The bookmarks aren't what they were.
     pub fn changed(&mut self) {
-        self.found = None;
+        (self.found, self.counted, self.stale) = (None, None, true);
+    }
+
+    /// What was being dragged stays where it was.
+    pub fn let_go(&mut self) {
+        self.drag = None;
     }
 
     fn show(&mut self, folder: i64) {
@@ -111,16 +122,16 @@ impl BookmarksPage {
         self.edit = Some(Editor { id: m.id, title: m.title.clone(), url, refused: false, start: true });
     }
 
-    /// What was in a file came in.
-    pub fn imported(&mut self, read: &bookmark_file::Read) {
+    /// So many bookmarks of a file came in, and others didn't.
+    pub fn imported(&mut self, came: usize, left_out: usize) {
         let of = |n: usize| if n == 1 { "1 bookmark".to_string() } else { format!("{n} bookmarks") };
-        let left_out = match read.skipped {
+        let left_out = match left_out {
             0 => String::new(),
             n => format!(" {} left out: no address of the web, or too much.", if n == 1 { "1 was".into() } else { format!("{n} were") }),
         };
         self.show(OTHER);
-        self.note = Some(match read.links {
-            0 => format!("There is no bookmark in this file.{left_out}"),
+        self.note = Some(match came {
+            0 => format!("No bookmark of this file came in.{left_out}"),
             n => format!("{} came in, in the folder “Imported”.{left_out}", of(n)),
         });
     }
@@ -160,8 +171,15 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: TabId, frame: Rect, scroll: f32
         st.new_folder = None;
         st.begin(m);
     }
-    st.chosen.retain(|id| marks.get(*id).is_some());
-    st.moving.retain(|id| marks.get(*id).is_some());
+    if std::mem::take(&mut st.stale) && !(st.chosen.is_empty() && st.moving.is_empty()) {
+        let there: std::collections::HashSet<i64> = marks.all().iter().map(|m| m.id).collect();
+        st.chosen.retain(|id| there.contains(id));
+        st.moving.retain(|id| there.contains(id));
+    }
+    let searching = !st.query.trim().is_empty();
+    if let (Some(d), Some(at)) = (&mut st.drag, ui.input.mouse) {
+        d.moving |= !searching && ((at.x - d.from.x).abs() > DRAG || (at.y - d.from.y).abs() > DRAG);
+    }
     let before = (st.folder, st.query.clone());
 
     let mut col = Column::of(ui, frame, scroll);
@@ -302,7 +320,6 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: TabId, frame: Rect, scroll: f32
     // Letting it go.
     if let Some(d) = &mut st.drag {
         let at = ui.input.mouse.unwrap_or(d.from);
-        d.moving |= !searching && ((at.x - d.from.x).abs() > DRAG || (at.y - d.from.y).abs() > DRAG);
         if d.moving {
             ui.cursor = CursorKind::Grabbing;
             if let (Some(y), Some(Goal::Before(_))) = (line, goal) {
@@ -325,7 +342,12 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: TabId, frame: Rect, scroll: f32
         }
         if !ui.input.down {
             let ids = if st.chosen.contains(&d.id) { rows.iter().copied().filter(|r| st.chosen.contains(r)).collect() } else { vec![d.id] };
-            match goal.filter(|_| d.moving) {
+            // (If the button went up while the page was out of sight, it is over.)
+            let goal = goal.filter(|_| d.moving && ui.input.released);
+            if goal.is_some() {
+                st.chosen.clear();
+            }
+            match goal {
                 Some(Goal::Before(at)) => actions.push(Action::Marks(Edit::Move { ids, parent: st.folder, at: Some(at) })),
                 Some(Goal::Into(parent)) => actions.push(Action::Marks(Edit::Move { ids, parent, at: None })),
                 None => {}
@@ -337,7 +359,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: TabId, frame: Rect, scroll: f32
 
     if before != (st.folder, st.query.clone()) {
         if before.1 != st.query {
-            (st.edit, st.sure) = (None, false);
+            (st.edit, st.sure, st.drag) = (None, false, None);
             st.chosen.clear();
         }
         shell.page_scroll.insert(tab, 0.0);
@@ -370,7 +392,10 @@ fn chosen_bar(ui: &mut Ui, st: &mut BookmarksPage, marks: &Bookmarks, col: &mut 
     } else if !st.chosen.is_empty() {
         col.y += s.s4;
         let ids: Vec<i64> = st.chosen.iter().copied().collect();
-        let n = marks.count_in(&ids);
+        if st.counted.as_ref().is_none_or(|c| c.0 != st.chosen) {
+            st.counted = Some((st.chosen.clone(), marks.count_in(&ids)));
+        }
+        let n = st.counted.as_ref().map_or(0, |c| c.1);
         let delete = match (st.sure, n) {
             (true, _) => "Yes, delete them".to_string(),
             (_, 0 | 1) => "Delete".into(),

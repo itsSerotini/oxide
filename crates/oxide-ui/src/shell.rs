@@ -464,6 +464,16 @@ impl Shell {
         self.browser.edit_bookmarks(edit)
     }
 
+    /// Takes in the bookmarks of a file.
+    pub fn import_bookmarks(&mut self, read: oxide_core::bookmark_file::Read) {
+        let before = self.browser.bookmarks.links().count();
+        if read.links > 0 {
+            self.edit_bookmarks(oxide_core::bookmarks::Edit::Import { title: "Imported".into(), items: read.items });
+        }
+        let came = self.browser.bookmarks.links().count() - before;
+        self.bookmarks_page.imported(came, read.skipped + (read.links - read.links.min(came)));
+    }
+
     /// Whether the search field of the window's own page in `tab` is to get the keyboard now.
     pub fn takes_search(&mut self, tab: TabId) -> bool {
         self.browser.workspace().active == Some(tab) && std::mem::take(&mut self.focus_search)
@@ -681,6 +691,7 @@ impl Shell {
         self.scroll_glides.remove(&tab);
         self.page_scroll.remove(&tab);
         self.page_scroll_x.remove(&tab);
+        self.page_width.remove(&tab);
         self.scroll_jumps.insert(tab);
         if y > 0.0 {
             self.coming_back.insert(tab, (y, Instant::now()));
@@ -857,7 +868,7 @@ impl Shell {
             return;
         }
         // (In one of its frames or the page itself.)
-        let of = |t: &TabId| self.selections.get(t)?.text(&self.layouts.get(t)?.list);
+        let of = |t: &TabId| self.selections.get(t)?.text(&self.layouts.get(t)?.list, &self.page_of(*t)?.1);
         let inside = self.frames.all().map(|f| f.id).filter(|f| self.frames.within(*f, id));
         let selected = std::iter::once(id).chain(inside).find_map(|t| of(&t));
         let selected = selected.map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && t.chars().count() <= 200 && !t.contains('\n'));

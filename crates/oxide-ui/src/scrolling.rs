@@ -29,6 +29,9 @@ struct Glide {
     from: (f32, f32),
     to: (f32, f32),
     since: Instant,
+    /// The document revision it is meant for: it starts once that is laid out, which says how
+    /// far it can go (`None`: it has started).
+    revision: Option<u64>,
 }
 
 /// One page's scrolled elements.
@@ -104,7 +107,7 @@ impl Scrolling {
                 p.glides.remove(&node);
                 if smooth {
                     let from = p.at.get(&node).copied().unwrap_or_default();
-                    p.glides.insert(node, Glide { from, to: (x, y), since: Instant::now() });
+                    p.glides.insert(node, Glide { from, to: (x, y), since: Instant::now(), revision: Some(revision) });
                     return true;
                 }
                 p.at.insert(node, (x, y));
@@ -133,10 +136,21 @@ impl Scrolling {
     /// Keeps a page's positions to what its layout of `revision` can scroll to.
     pub fn limit(&mut self, page: TabId, nav: u64, revision: u64, geometry: &Geometry) {
         let p = self.page(page, nav);
-        if p.at.is_empty() {
+        if p.at.is_empty() && p.glides.is_empty() {
             return;
         }
         let max: HashMap<NodeId, (f32, f32)> = geometry.spaces.iter().filter_map(|s| Some((s.scroller()?, s.max))).collect();
+        p.glides.retain(|node, g| {
+            if g.revision.is_some_and(|r| r > revision) {
+                return true;
+            }
+            let Some(max) = max.get(node) else { return false };
+            g.to = (g.to.0.min(max.0), g.to.1.min(max.1));
+            if g.revision.take().is_some() {
+                g.since = Instant::now();
+            }
+            true
+        });
         let mut changed = Vec::new();
         let asked = &mut p.asked;
         p.at.retain(|node, at| {
@@ -169,6 +183,9 @@ impl Scrolling {
             let at = &mut p.at;
             let changed = &mut self.changed;
             p.glides.retain(|node, g| {
+                if g.revision.is_some() {
+                    return true;
+                }
                 let t = (now.saturating_duration_since(g.since).as_secs_f32() / GLIDE).min(1.0);
                 let eased = 1.0 - (1.0 - t).powi(3);
                 let on = |a: f32, b: f32| if t >= 1.0 { b } else { (a + (b - a) * eased).round() };
@@ -182,7 +199,7 @@ impl Scrolling {
     }
 
     pub fn gliding(&self) -> bool {
-        self.pages.values().any(|p| !p.glides.is_empty())
+        self.pages.values().any(|p| p.glides.values().any(|g| g.revision.is_none()))
     }
 
     /// Forgets pages that are gone.
@@ -312,7 +329,19 @@ fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
         let at = shell.scrolling.positions(page, nav);
         let of = |n: NodeId| at.get(&n).copied().unwrap_or_default();
         let s = Scrolled { page: scroll, viewport: (view.w, view.h), of: &of };
-        let (targets, left) = wheel_targets(&list.geometry, m.x - view.x + scroll.0, m.y - view.y + scroll.1, delta, &s);
+        let (x, y) = (m.x - view.x + scroll.0, m.y - view.y + scroll.1);
+        // What moves by itself stops where it is once the user turns the wheel over it.
+        for space in list.geometry.scrollers_at(x, y, &s) {
+            if let Some(node) = space.scroller().filter(|_| space.user_scrolls() != (false, false)) {
+                shell.scrolling.page(page, nav).glides.remove(&node);
+            }
+        }
+        let g = &list.geometry;
+        if (delta.0 != 0.0 && !g.locked_x || delta.1 != 0.0 && !g.locked) && shell.scroll_glides.remove(&page) {
+            shell.page_scroll_x.insert(page, scroll.0);
+            shell.page_scroll.insert(page, scroll.1);
+        }
+        let (targets, left) = wheel_targets(&list.geometry, x, y, delta, &s);
         for (node, to) in targets {
             let p = shell.scrolling.page(page, nav);
             p.at.insert(node, to);
@@ -326,7 +355,6 @@ fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
             let cur = shell.page_scroll.get(&page).copied().unwrap_or(0.0).clamp(0.0, max);
             let next = (cur + delta.1).clamp(0.0, max);
             if (next - cur).abs() > 0.01 {
-                shell.scroll_glides.remove(&page);
                 shell.page_scroll.insert(page, next);
                 delta.1 = 0.0;
             }
@@ -336,7 +364,6 @@ fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
             let cur = shell.page_scroll_x.get(&page).copied().unwrap_or(0.0).clamp(0.0, max);
             let next = (cur + delta.0).clamp(0.0, max);
             if (next - cur).abs() > 0.01 {
-                shell.scroll_glides.remove(&page);
                 shell.page_scroll_x.insert(page, next);
                 delta.0 = 0.0;
             }

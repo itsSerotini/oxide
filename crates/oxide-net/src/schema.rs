@@ -26,6 +26,12 @@ pub enum SchemaError {
     TooNew { db: &'static str, found: u32, supported: u32 },
 }
 
+/// The user has deleted something: it leaves the files at once, not only what they say. (The
+/// journal still has it until it is emptied, which can wait if someone reads just now.)
+pub fn settle(conn: &Connection) {
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+}
+
 /// One step of a schema's history.
 #[derive(Clone, Copy)]
 pub enum Migration {

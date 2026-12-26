@@ -1704,8 +1704,9 @@ impl<'t> Ctx<'t, '_> {
                                     let mut word = word;
                                     let mut from = at;
                                     // Where it is longer than what it is the text of, a part of its own begins.
+                                    let end = at + length;
                                     while let Some(v) = &of_chars
-                                        && let Some(cut) = (1..word.chars().count())
+                                        && let Some(cut) = (1..(end - from) as usize)
                                             .find(|&i| v.get(from as usize + i).is_some_and(|c| *c != v[from as usize] + i as u32))
                                     {
                                         let (head, rest) = word.split_at(word.char_indices().nth(cut).map_or(word.len(), |c| c.0));

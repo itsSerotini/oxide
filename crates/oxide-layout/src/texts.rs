@@ -98,7 +98,8 @@ impl Span {
     }
 
     /// Its text, in the order of the document, with line breaks between lines of their own.
-    pub fn text(&self, list: &DisplayList, order: &Order) -> String {
+    /// `may`: whether the text of a node can be.
+    pub fn text(&self, list: &DisplayList, order: &Order, may: &dyn Fn(NodeId) -> bool) -> String {
         struct Part<'a> {
             text: &'a str,
             chars: Range<usize>,
@@ -111,6 +112,7 @@ impl Span {
         for item in &list.items {
             if let Some(chars) = self.of(item, order)
                 && let PaintItem::Text { x, y, width, font, text, before, block, source: Some(source), .. } = item
+                && may(source.node)
             {
                 let whole = text.chars().count();
                 let at = (*x, *y, x + width, font.line_height);
@@ -522,7 +524,7 @@ mod tests {
 
     fn selected(list: &DisplayList, doc: &Document, (a, b): (Point, Point)) -> String {
         let order = Order::new(doc);
-        order.between(a, b).map_or(String::new(), |s| s.text(list, &order))
+        order.between(a, b).map_or(String::new(), |s| s.text(list, &order, &|_| true))
     }
 
     fn item(list: &DisplayList, with: &str) -> usize {

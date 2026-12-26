@@ -1764,6 +1764,18 @@ fn the_selection_is_what_the_user_sees() {
     assert_eq!(news(&mut r), [Some(((q, 0), (q, 2)))], "it follows the page");
     run(&mut r, "s.removeAllRanges()");
     assert_eq!(news(&mut r), [None]);
+    // Where there is no text, none is selected; and nothing is where it can't be seen.
+    run(&mut r, "s.selectAllChildren(document.getElementById('h'));");
+    run(&mut r, "s.selectAllChildren(document.body); s.getRangeAt(0).selectNodeContents(document.createElement('p'));");
+    assert_eq!((news(&mut r), r.eval("s.rangeCount").unwrap().as_str()), (vec![], "0"), "it knew of none before");
+    run(
+        &mut r,
+        "window.t = document.createTextNode('hello'); p.append(t);
+         window.threw = (f) => { try { f(); return ''; } catch (e) { return e.name; } };",
+    );
+    let odd = "[threw(() => t.splitText(-1)), t.data, t.nextSibling, threw(() => s.setBaseAndExtent(document.body, 0, document.doctype || document.implementation.createDocumentType('a', '', ''), 0)),
+        threw(() => new Range().comparePoint(document, -1)), threw(() => new Range().isPointInRange(document, 99))].join()";
+    assert_eq!(r.eval(odd).unwrap(), "IndexSizeError,hello,,InvalidNodeTypeError,IndexSizeError,IndexSizeError");
     // A page that takes the press keeps what is selected; one that refuses has nothing new.
     run(&mut r, "s.selectAllChildren(p); document.onselectstart = (e) => e.preventDefault(); s.collapse(p, 0);");
     r.text_selected(Some(((a, 0), (a, 1))));

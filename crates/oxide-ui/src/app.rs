@@ -132,6 +132,8 @@ struct WindowState {
     /// The page the user last asked to copy or cut in, and when: a page's clipboard
     /// write is only honoured right after one.
     copy_request: Option<(TabId, Instant)>,
+    /// Keys that a page heard being pressed.
+    page_keys: std::collections::HashSet<PhysicalKey>,
     /// Files dropped on the window just now.
     dropped: Vec<std::path::PathBuf>,
     /// When and where the user last pressed the secondary button in a page: it may have a
@@ -155,6 +157,8 @@ struct WindowState {
     profile: Option<Profile>,
     prefs: prefs::Prefs,
     last_save: Instant,
+    /// Something couldn't be saved: when to try again.
+    save_again: Option<Instant>,
     /// The user has just started it, so it is what they want to see. (Windows leaves it behind
     /// others if the setup program did that for them, or if starting took a moment.)
     comes_forward: bool,
@@ -331,6 +335,7 @@ impl App {
             page_hover: None,
             page_focus: None,
             copy_request: None,
+            page_keys: Default::default(),
             dropped: Vec::new(),
             version: None,
             page_menu_at: None,
@@ -349,6 +354,7 @@ impl App {
             geometry_due: None,
             scroll_sent: Default::default(),
             last_save: Instant::now(),
+            save_again: None,
             comes_forward,
             quitting: false,
             next_blink: None,
@@ -376,7 +382,7 @@ impl ApplicationHandler<Wake> for App {
             }
             w.window.request_redraw();
         }
-        if w.shell.find.is_searching() {
+        if w.shell.find.hear() {
             w.window.request_redraw();
         }
         if w.loader.downloads().take_news() {
@@ -492,7 +498,7 @@ impl ApplicationHandler<Wake> for App {
                 if w.shell.page_of(tab).is_some_and(|(n, _)| n == nav) {
                     use oxide_core::script::PointerAsk;
                     use oxide_layout::texts::Point;
-                    let selection = w.shell.selections.entry(tab).or_default();
+                    let selection = w.shell.selections.entry(tab).or_default().of_page(nav);
                     match ask {
                         PointerAsk::PressTaken => selection.press_taken(),
                         PointerAsk::Select(ends) => {
@@ -617,6 +623,7 @@ impl ApplicationHandler<Wake> for App {
                 if event == WindowEvent::Focused(false) {
                     // What the pointer does in another program isn't heard here.
                     w.shell.arrange.drag = None;
+                    w.shell.bookmarks_page.let_go();
                 }
                 if event == WindowEvent::Focused(true) {
                     // They may come from Windows' settings.
@@ -845,12 +852,17 @@ impl WindowState {
         self.open.clone_from(&live);
         // Frames come and go as long as their page is open.
         let s = &mut self.shell;
-        let gone = |t: &TabId| oxide_core::frames::is_frame(*t) && s.frames.get(*t).is_none();
+        let gone = |t: &TabId| match oxide_core::frames::is_frame(*t) {
+            true => s.frames.get(*t).is_none(),
+            false => s.browser.tab_any(*t).is_none(),
+        };
         // (These hold on to a page and its pictures.)
         s.layouts.retain(|t, _| live.contains(t) || s.frames.get(*t).is_some());
         s.page_scroll.retain(|t, _| !gone(t));
         s.page_scroll_x.retain(|t, _| !gone(t));
         s.page_width.retain(|t, _| !gone(t));
+        s.scroll_glides.retain(|t| !gone(t));
+        s.scroll_jumps.retain(|t| !gone(t));
         s.find.retain(|t| !gone(&t));
         s.page_height.retain(|t, _| !gone(t));
         s.frame_rects.retain(|t, _| !gone(t));
@@ -953,6 +965,14 @@ impl WindowState {
                 Word::Close => {
                     self.quitting = true;
                     self.close(event_loop, false);
+                }
+                Word::Cleared(what, since) => {
+                    use oxide_core::windows::What;
+                    match (what, since) {
+                        (What::SiteData, t) => self.loader.site_data_was_cleared(*t),
+                        (What::Cache, Some(t)) => self.loader.net().clear_cache_since(*t),
+                        (What::Cache, None) => self.loader.net().clear_cache(),
+                    }
                 }
                 Word::Download(order) => {
                     use oxide_core::windows::Order;
@@ -1136,6 +1156,7 @@ impl WindowState {
                     changes.push(oxide_core::ProfileChange::ClearHistory { since });
                     if let Err(e) = profile.apply(&changes) {
                         tracing::warn!(error = %e, "couldn't clear history");
+                        self.shell.browser.keep_profile_changes(changes);
                     }
                     self.shell.browser.history = profile.history().unwrap_or_default();
                     self.shell.browser.bookmarks = profile.bookmarks().unwrap_or_else(|_| self.shell.browser.bookmarks.clone());
@@ -1171,6 +1192,15 @@ impl WindowState {
                 }
             }
         }
+        // Other windows have some of it in memory.
+        if let Some(p) = self.profile.as_mut() {
+            use oxide_core::windows::What;
+            for (what, _) in [(What::Cache, choice.cache), (What::SiteData, choice.cookies)].into_iter().filter(|w| w.1) {
+                if let Err(e) = p.tell_cleared(what, since) {
+                    tracing::warn!(error = %e, "couldn't tell other windows what was cleared");
+                }
+            }
+        }
         self.shell.palette.invalidate();
         tracing::info!(?choice, "browsing data cleared");
     }
@@ -1180,9 +1210,15 @@ impl WindowState {
     /// Returns when to save what is left for later.
     fn persist(&mut self, force: bool) -> Option<Instant> {
         let profile = self.profile.as_mut()?;
-        let changes = self.shell.browser.take_profile_changes();
+        let retry = self.save_again.filter(|t| !force && Instant::now() < *t);
+        let changes = if retry.is_some() { Vec::new() } else { self.shell.browser.take_profile_changes() };
         match profile.apply(&changes) {
             Ok(now) => {
+                if !changes.is_empty() {
+                    self.save_again = None;
+                    // (It reads what is stored, which only now has these.)
+                    self.shell.history_page.changed();
+                }
                 // As they are with what other windows did.
                 if let Some(b) = now.bookmarks {
                     self.shell.browser.bookmarks = b;
@@ -1195,12 +1231,18 @@ impl WindowState {
                     self.window.request_redraw();
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "couldn't save history or bookmarks"),
+            Err(e) => {
+                tracing::warn!(error = %e, "couldn't save history or bookmarks");
+                self.shell.browser.keep_profile_changes(changes);
+                self.save_again = Some(Instant::now() + Duration::from_secs(5));
+            }
         }
+        let saved = self.downloads_saved;
         if let Some(items) = self.loader.downloads().changed_since(&mut self.downloads_saved)
             && let Err(e) = profile.save_downloads(&items)
         {
             tracing::warn!(error = %e, "couldn't save the list of downloads");
+            self.downloads_saved = saved;
         }
         let due = self.last_save + Duration::from_secs(2);
         let now = Instant::now();
@@ -1215,7 +1257,7 @@ impl WindowState {
         if let Err(e) = profile.save_session(&session) {
             tracing::warn!(error = %e, "couldn't save the session");
         }
-        None
+        self.save_again
     }
 
     /// Tells pages about the wheel, and about their elements that scrolled.
@@ -1301,9 +1343,16 @@ impl WindowState {
     }
 
     fn page_key(&mut self, event: &KeyEvent, down: bool) -> bool {
-        let Some(tab) = self.key_target() else { return false };
-        if self.shell.palette.open || self.ui_state.focus.is_some() || self.shell.arrange.is_open() {
+        // A page hears that a key was let go only if it heard that it was pressed.
+        if !down && !self.page_keys.remove(&event.physical_key) {
             return false;
+        }
+        let Some(tab) = self.key_target() else { return false };
+        if self.shell.palette.open || self.ui_state.focus.is_some() || self.shell.arrange.is_open() || self.shell.bar_menu.is_some() {
+            return false;
+        }
+        if down {
+            self.page_keys.insert(event.physical_key);
         }
         // A key that is held doesn't say it again and again.
         if down && !event.repeat && acts(event) {
@@ -1349,7 +1398,7 @@ impl WindowState {
     fn page_selection_text(&self) -> Option<String> {
         let tab = self.key_target()?;
         let list = &self.shell.layouts.get(&tab)?.list;
-        self.shell.selections.get(&tab)?.text(list)
+        self.shell.selections.get(&tab)?.text(list, &self.shell.page_of(tab)?.1)
     }
 
     fn apply(&mut self, action: Action, event_loop: &ActiveEventLoop) {
@@ -1549,24 +1598,24 @@ impl WindowState {
 
     /// The page whose text field has the keyboard, and where its caret is.
     fn page_ime(&self) -> Option<(TabId, oxide_gfx::Rect)> {
-        self.key_target().filter(|_| !self.shell.palette.open && !self.shell.arrange.is_open() && self.ui_state.focus.is_none()).and_then(
-            |tab| {
-                let (_, page) = self.shell.page_of(tab)?;
-                let f = page
-                    .form
-                    .focus
-                    .filter(|&f| oxide_html::form::is_text_field(&page.document, f) && !oxide_html::form::is_password(&page.document, f))?;
-                let (frame, scroll) = *self.shell.views.get(&tab)?;
-                let (left, scroll) = scroll;
-                let field = self.shell.layouts.get(&tab)?.list.field(f).cloned()?;
-                // (The page's process says where the caret is: any number.)
-                let caret = page.form.caret.saturating_add(page.form.preedit.as_ref().map_or(0, |p| p.chars().count()));
-                let r = field.caret_rect(caret).unwrap_or(field.rect);
-                let (dx, dy) = self.shell.with_scrolled(tab, |list, s| list.geometry.shift(field.space, s))?;
-                let at = oxide_gfx::Rect::new(frame.x + r.x + dx - left, frame.y + r.y + dy - scroll, 1.0, r.h);
-                Some((tab, at.zoomed(self.shell.zoom_of(tab))))
-            },
-        )
+        let covered =
+            self.shell.palette.open || self.shell.arrange.is_open() || self.shell.bar_menu.is_some() || self.shell.clear_data.open;
+        self.key_target().filter(|_| !covered && self.ui_state.focus.is_none()).and_then(|tab| {
+            let (_, page) = self.shell.page_of(tab)?;
+            let f = page
+                .form
+                .focus
+                .filter(|&f| oxide_html::form::is_text_field(&page.document, f) && !oxide_html::form::is_password(&page.document, f))?;
+            let (frame, scroll) = *self.shell.views.get(&tab)?;
+            let (left, scroll) = scroll;
+            let field = self.shell.layouts.get(&tab)?.list.field(f).cloned()?;
+            // (The page's process says where the caret is: any number.)
+            let caret = page.form.caret.saturating_add(page.form.preedit.as_ref().map_or(0, |p| p.chars().count()));
+            let r = field.caret_rect(caret).unwrap_or(field.rect);
+            let (dx, dy) = self.shell.with_scrolled(tab, |list, s| list.geometry.shift(field.space, s))?;
+            let at = oxide_gfx::Rect::new(frame.x + r.x + dx - left, frame.y + r.y + dy - scroll, 1.0, r.h);
+            Some((tab, at.zoomed(self.shell.zoom_of(tab))))
+        })
     }
 
     /// Input method events go to the page that has the keyboard: the composition shows
@@ -1720,9 +1769,15 @@ impl WindowState {
                 Key::Named(NamedKey::ArrowDown) => pal.move_selection(1, rows),
                 Key::Named(NamedKey::ArrowUp) => pal.move_selection(-1, rows),
                 Key::Named(NamedKey::Tab) => pal.move_selection(if shift { -1 } else { 1 }, rows),
-                Key::Named(NamedKey::Backspace) => pal.backspace(ctrl),
-                Key::Named(NamedKey::Delete) if pal.completion.is_some() => pal.backspace(false),
-                Key::Named(NamedKey::ArrowRight | NamedKey::End) => drop(pal.accept()),
+                Key::Named(k @ (NamedKey::Backspace | NamedKey::Delete | NamedKey::ArrowRight | NamedKey::End)) => {
+                    pal.refresh(&self.shell.browser, &self.shell.settings);
+                    match k {
+                        NamedKey::Backspace => pal.backspace(ctrl),
+                        NamedKey::Delete if pal.completion.is_some() && pal.selected == 0 => pal.backspace(false),
+                        NamedKey::Delete => {}
+                        _ => drop(pal.accept()),
+                    }
+                }
                 _ if ctrl && char_key == "a" => pal.select_all(),
                 _ if matches!(cmd, Some(Command::Palette | Command::OpenAddress)) => pal.hide(),
                 _ if !ctrl && !alt || (ctrl && alt) => {
@@ -1799,8 +1854,10 @@ impl WindowState {
                         self.apply(a, event_loop);
                     }
                 }
+                Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super) => {}
                 _ => self.shell.bar_menu = None,
             }
+            self.window.request_redraw();
             return;
         }
 
@@ -1831,7 +1888,7 @@ impl WindowState {
 
         // A text field of the window has the keyboard, or a slider that wants the arrows.
         // (Or the bar that looks for text will: it was just asked for.)
-        if self.ui_state.editing.is_some() || self.shell.find.takes_keys() {
+        if self.ui_state.editing.is_some() || self.shell.find.takes_keys() || self.shell.focus_search {
             if let Some(k) = self.edit_key(event, &char_key) {
                 self.input.keys.push(k);
                 return;

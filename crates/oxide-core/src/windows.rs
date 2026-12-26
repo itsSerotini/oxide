@@ -56,6 +56,15 @@ pub enum Word {
     Close,
     /// The user does something to its downloads, in the list that all windows show.
     Download(Order),
+    /// Cookies and what sites keep were deleted, those since then or all (`None`), or what
+    /// is kept of pages to show them faster.
+    Cleared(What, Option<SystemTime>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum What {
+    SiteData,
+    Cache,
 }
 
 /// What is to happen to a download in the window that has it.
@@ -323,16 +332,28 @@ impl Profile {
     /// Has another window do something with one of its downloads. If that window doesn't run,
     /// what it had comes back, for this one to go on with.
     pub fn order(&mut self, win: i64, order: Order) -> Result<Vec<Item>, ProfileError> {
-        if self.others()?.iter().any(|r| r.id == win) {
+        let (dir, me) = (self.dir.clone(), self.me().ok_or(ProfileError::NoWindow)?);
+        // (All at once: a third window may be asked the same.)
+        let tx = self.writing()?;
+        if rows(&tx, &dir, Some(me))?.iter().any(|r| r.live && r.id == win) {
+            tx.commit()?;
             self.say(win, &Word::Download(order))?;
             return Ok(Vec::new());
         }
-        let me = self.me().ok_or(ProfileError::NoWindow)?;
-        let items = self.downloads_where("win = ?1", win)?;
+        let items = Self::downloads_in(&tx, "win = ?1", win)?;
         // (Until this window saves its list, they stay in it under other places.)
         let sql = "UPDATE downloads SET win = ?1, pos = pos + (win + 1) * 1000000 WHERE win = ?2";
-        self.conn.execute(sql, [me, win])?;
+        tx.execute(sql, [me, win])?;
+        tx.commit()?;
         Ok(items)
+    }
+
+    /// Tells all other windows that something was deleted, of which they may have some.
+    pub fn tell_cleared(&mut self, what: What, since: Option<SystemTime>) -> Result<(), ProfileError> {
+        for r in self.others()? {
+            self.say(r.id, &Word::Cleared(what, since))?;
+        }
+        Ok(())
     }
 
     /// Takes the downloads that finished since then off the lists of all other windows.
@@ -367,6 +388,8 @@ impl Profile {
             Word::Open(u) => ("open", Some(u.to_string())),
             Word::Close => ("close", None),
             Word::Download(order) => ("download", Some(order.text())),
+            Word::Cleared(What::SiteData, t) => ("site data", Some(since_ms(*t).max(0).to_string())),
+            Word::Cleared(What::Cache, t) => ("cache", Some(since_ms(*t).max(0).to_string())),
         };
         self.conn.execute("INSERT INTO inbox (win, what, url) VALUES (?1, ?2, ?3)", params![to, what, url])?;
         let id = self.conn.last_insert_rowid();
@@ -404,6 +427,11 @@ impl Profile {
                     "open" => link_from_outside(&url?).map(Word::Open),
                     "close" => Some(Word::Close),
                     "download" => Order::read(&url?).map(Word::Download),
+                    "site data" | "cache" => {
+                        let n: u64 = url?.parse().ok()?;
+                        let since = SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(n)).filter(|_| n > 0);
+                        Some(Word::Cleared(if what == "cache" { What::Cache } else { What::SiteData }, since))
+                    }
                     _ => None,
                 })
                 .collect()

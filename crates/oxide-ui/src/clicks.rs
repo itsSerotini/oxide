@@ -47,6 +47,8 @@ pub struct Clicks {
     /// Tabs that frames opened which may not save files.
     never: HashSet<TabId>,
     used: Option<Instant>,
+    /// The click that a frame's newest step in a tab's history was for.
+    stepped: Option<Instant>,
 }
 
 impl Clicks {
@@ -389,9 +391,15 @@ impl Clicks {
             use oxide_core::frames::{FrameChange as F, FrameStep};
             let counts = match &change {
                 // Only what the user did in it: a frame could keep them from going back.
-                F::Step(FrameStep { frame, .. }) => led.is_some_and(|l| l.0.is_some()) || self.for_file(shell, *frame).is_some(),
+                // One step for each thing they did, or it could fill the list.
+                F::Step(FrameStep { frame, .. }) => {
+                    let click = led.map_or_else(|| self.for_file(shell, *frame), |l| l.0);
+                    let ok = click.is_some() && click > self.stepped;
+                    self.stepped = self.stepped.max(click);
+                    ok
+                }
                 F::Go { frame, .. } => match (shell.page_of(root), shell.page_of(*frame)) {
-                    (Some((_, a)), Some((_, b))) => a.principal.same(&b.principal),
+                    (Some((_, a)), Some((_, b))) => a.principal.same(&b.principal) && shell.frames.may_leave(*frame),
                     _ => false,
                 },
                 _ => true,

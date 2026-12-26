@@ -151,6 +151,20 @@ fn text_before(doc: &Document, b: Bound) -> Option<NodeId> {
     None
 }
 
+/// Whether `a` comes before `b`, which is neither in it nor around it.
+fn precedes(doc: &Document, a: NodeId, b: NodeId) -> bool {
+    let path = |n| {
+        let mut p: Vec<NodeId> = std::iter::successors(Some(n), |n| doc.node(*n).parent).collect();
+        p.reverse();
+        p
+    };
+    let (a, b) = (path(a), path(b));
+    match a.iter().zip(&b).find(|(a, b)| a != b) {
+        Some((a, b)) => index_of(doc, *a) < index_of(doc, *b),
+        None => a.len() < b.len(),
+    }
+}
+
 impl State {
     /// The first or the last (`end`) character of what a range has.
     fn char_at(&self, b: Bound, end: bool) -> Option<(NodeId, u32)> {
@@ -175,7 +189,9 @@ impl State {
         self.ranges.told = now;
         let ends = now.filter(|(b, _)| b[0] != b[1]).and_then(|([from, to], back)| {
             let (from, to) = (self.char_at(from, false)?, self.char_at(to, true)?);
-            Some(if back { (to, from) } else { (from, to) })
+            // (There may be no text in it: then these are those around it.)
+            let some = if from.0 == to.0 { from.1 < to.1 } else { precedes(&self.doc, from.0, to.0) };
+            some.then_some(if back { (to, from) } else { (from, to) })
         });
         self.requests.retain(|r| !matches!(r, HostRequest::Select(_)));
         self.requests.push(HostRequest::Select(ends));

@@ -129,7 +129,7 @@ struct Bar {
     all: Vec<Stretch>,
     /// The one the user is at, and where that is: the next search goes on from there.
     current: Option<(TabId, u32)>,
-    at: Option<(TabId, Point)>,
+    at: Option<(TabId, u64, Point)>,
     /// It is to be brought into view.
     reveal: bool,
     /// Steps the user has taken since the search began, which has no hits yet.
@@ -199,9 +199,10 @@ impl Bar {
     fn go_to(&mut self, hit: Option<(TabId, u32)>) {
         self.current = hit;
         if let Some((view, n)) = hit
-            && let Some(p) = self.views.get(&view).and_then(|v| v.found.hit(n as usize).first())
+            && let Some(v) = self.views.get(&view)
+            && let Some(p) = v.found.hit(n as usize).first()
         {
-            self.at = Some((view, Point { node: p.node, at: p.from }));
+            self.at = Some((view, v.key.0, Point { node: p.node, at: p.from }));
         }
     }
 
@@ -252,8 +253,9 @@ impl Bar {
 
     /// The first hit at or after the place the user is at, or else after `seen`.
     fn from_here(&self, seen: impl Fn(&View) -> Option<u32>, root: TabId) -> Option<(TabId, u32)> {
-        let here = self.at.and_then(|(view, p)| {
-            let v = self.views.get(&view)?;
+        let here = self.at.and_then(|(view, nav, p)| {
+            // In another document that place means nothing.
+            let v = self.views.get(&view).filter(|v| v.key.0 == nav)?;
             let place = |n: u32| v.found.hit(n as usize).first().map(|h| Point { node: h.node, at: h.from });
             let (mut lo, mut hi) = (0, v.found.len() as u32);
             while lo < hi {
@@ -283,9 +285,12 @@ impl Find {
         self.bars.contains_key(&tab)
     }
 
-    /// Whether an answer is still to come.
-    pub fn is_searching(&self) -> bool {
-        self.bars.values().any(|b| !b.pending.is_empty())
+    /// Takes what was found, also for tabs that are out of sight. Returns whether anything was.
+    pub fn hear(&mut self) -> bool {
+        let done: Vec<Done> = self.searcher.iter().flat_map(|s| s.done.try_iter()).collect();
+        let any = !done.is_empty();
+        done.into_iter().for_each(|d| self.take(d));
+        any
     }
 
     /// Whether what is typed is for the bar, though it doesn't show yet.
@@ -340,10 +345,6 @@ impl Find {
         let Some(bar) = self.bars.get_mut(&d.root).filter(|b| b.search == d.search) else { return };
         bar.pending.remove(&d.view);
         bar.last.insert(d.view, Instant::now());
-        // In another document that place means nothing.
-        if bar.views.get(&d.view).is_some_and(|v| v.key.0 != d.key.0) {
-            bar.at.take_if(|at| at.0 == d.view);
-        }
         let (found, order) = d.found.unwrap_or_default();
         bar.views.insert(d.view, View { key: d.key, found, order });
     }
@@ -384,8 +385,7 @@ fn walk(list: &DisplayList, mut f: impl FnMut(&PaintItem, Option<usize>) -> bool
 
 /// Searches what has to be searched, and takes what was found.
 fn update(ui: &mut Ui, shell: &mut Shell, root: TabId) {
-    let done: Vec<Done> = shell.find.searcher.iter().flat_map(|s| s.done.try_iter()).collect();
-    done.into_iter().for_each(|d| shell.find.take(d));
+    shell.find.hear();
     let case = shell.settings.bool("find.case");
     let Some(bar) = shell.find.bars.get_mut(&root) else { return };
     if bar.case != case {
@@ -427,6 +427,7 @@ fn update(ui: &mut Ui, shell: &mut Shell, root: TabId) {
         changed |= !there;
         there
     });
+    bar.last.retain(|v, _| views.iter().any(|w| w.0 == *v));
     let mut now = Vec::new();
     if let Some(query) = &bar.query {
         for (view, nav, page, list) in &views {
@@ -434,8 +435,8 @@ fn update(ui: &mut Ui, shell: &mut Shell, root: TabId) {
             if bar.pending.contains(view) || bar.views.get(view).is_some_and(|v| v.key == key) {
                 continue;
             }
-            if bar.last.get(view).is_some_and(|t| t.elapsed() < PACE) && searcher.is_some() {
-                ui.wants_redraw = true;
+            if let Some(wait) = bar.last.get(view).and_then(|t| PACE.checked_sub(t.elapsed())).filter(|_| searcher.is_some()) {
+                ui.animate_at(Some(ui.clock + wait.as_secs_f64().max(0.01)));
                 continue;
             }
             let job = Job {
@@ -549,6 +550,8 @@ fn reveal(shell: &mut Shell, root: TabId, mut view: TabId, node: NodeId, at: u32
 }
 
 /// Scrolls a page, and what scrolls in it, until `rect` (in `space`, as laid out) is in view.
+/// Only what the user could scroll as well: a page that sees anything else move would know
+/// that it is being searched, and for what.
 /// Returns where in the page's viewport it is then.
 fn bring_into_view(
     shell: &mut Shell,
@@ -569,14 +572,15 @@ fn bring_into_view(
         let s = &g.spaces[i];
         match s.kind {
             SpaceKind::Fixed => return r,
-            SpaceKind::Scroll { .. } if let Some(node) = s.scroller() => {
+            SpaceKind::Scroll { user } if let Some(node) = s.scroller() => {
                 let at = positions.get(&node).copied().unwrap_or_default();
                 let scale = (s.scale.0.abs().max(0.001), s.scale.1.abs().max(0.001));
                 let c = s.clip;
-                let to = (
-                    (axis(r.x, r.right(), c.x, c.right(), at.0 * scale.0) / scale.0).clamp(0.0, s.max.0),
-                    (axis(r.y, r.bottom(), c.y, c.bottom(), at.1 * scale.1) / scale.1).clamp(0.0, s.max.1),
+                let mut to = (
+                    (axis(r.x, r.right(), c.x, c.right(), at.0 * scale.0) / scale.0).clamp(0.0, s.max.0.max(0.0)),
+                    (axis(r.y, r.bottom(), c.y, c.bottom(), at.1 * scale.1) / scale.1).clamp(0.0, s.max.1.max(0.0)),
                 );
+                to = (if user.0 { to.0 } else { at.0 }, if user.1 { to.1 } else { at.1 });
                 if to != at {
                     shell.scrolling.put(view, nav, node, to);
                 }
@@ -589,7 +593,9 @@ fn bring_into_view(
     let at = (now(&shell.page_scroll_x), now(&shell.page_scroll));
     let max = ((list.width - size.0).max(0.0), (list.height - size.1).max(0.0));
     let to = (axis(r.x, r.right(), 0.0, size.0, at.0).clamp(0.0, max.0), axis(r.y, r.bottom(), margin, size.1, at.1).clamp(0.0, max.1));
+    let to = (if g.locked_x { at.0 } else { to.0 }, if g.locked { at.1 } else { to.1 });
     if to != at {
+        shell.scroll_glides.remove(&view);
         shell.page_scroll_x.insert(view, to.0);
         shell.page_scroll.insert(view, to.1);
         shell.scroll_jumps.insert(view);

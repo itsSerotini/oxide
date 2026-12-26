@@ -338,6 +338,15 @@ impl Loader {
         self.storage.clear_since(since);
     }
 
+    /// Another window has deleted cookies, and what sites keep.
+    pub fn site_data_was_cleared(&self, since: Option<std::time::SystemTime>) {
+        match since {
+            Some(t) => self.net.clear_cookies_since(t),
+            None => self.net.clear_cookies(),
+        }
+        self.storage.read_again();
+    }
+
     /// Looks for new versions of Oxide from now on, if this one does that; by itself only
     /// if `automatic`.
     pub fn start_updates(&self, automatic: bool) -> crate::updates::Updates {

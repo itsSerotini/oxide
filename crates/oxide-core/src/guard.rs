@@ -11,6 +11,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use oxide_js::HistoryChange;
 use oxide_net::Response;
 use url::Url;
 
@@ -87,6 +88,10 @@ impl Events {
     pub fn send(&self, e: LoadEvent) {
         let bytes = match &e {
             LoadEvent::PostMessage { data, .. } => data.len(),
+            LoadEvent::History {
+                change: HistoryChange::Push { state: Some(s), .. } | HistoryChange::Replace { state: Some(s), .. },
+                ..
+            } => s.len(),
             LoadEvent::Copy { text, .. } => text.len(),
             LoadEvent::SaveData { data, .. } => data.len(),
             LoadEvent::Navigate { post: Some(p), .. } | LoadEvent::OpenTab { post: Some(p), .. } => p.body.held(),

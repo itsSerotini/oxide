@@ -138,6 +138,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
          DROP TABLE bookmarks;
 
          ALTER TABLE downloads ADD COLUMN no INTEGER NOT NULL DEFAULT 0;
+         UPDATE downloads SET no = rowid;
          CREATE TABLE stamps (what TEXT PRIMARY KEY, n INTEGER NOT NULL);",
     ),
 ];
@@ -222,7 +223,8 @@ fn save_marks(conn: &Connection, before: &Bookmarks, now: &Bookmarks) -> rusqlit
     stamp(conn, News::Bookmarks)
 }
 
-/// Deletes visits, and counts again what is left of their addresses.
+/// Deletes visits, and counts again what is left of their addresses. (The title is that of
+/// the newest one, and goes with it.)
 fn forget_visits(conn: &Connection, which: &str, by: &dyn rusqlite::ToSql) -> rusqlite::Result<()> {
     conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS gone (url TEXT PRIMARY KEY, n INTEGER NOT NULL); DELETE FROM gone;")?;
     conn.execute(&format!("INSERT INTO gone SELECT url, COUNT(*) FROM visits WHERE {which} GROUP BY url"), [by])?;
@@ -230,6 +232,7 @@ fn forget_visits(conn: &Connection, which: &str, by: &dyn rusqlite::ToSql) -> ru
     conn.execute_batch(
         "DELETE FROM history WHERE url IN (SELECT url FROM gone) AND NOT EXISTS (SELECT 1 FROM visits v WHERE v.url = history.url);
          UPDATE history SET visits = MAX(1, visits - (SELECT n FROM gone g WHERE g.url = history.url)),
+                            title = CASE WHEN last_visit > (SELECT MAX(at) FROM visits v WHERE v.url = history.url) THEN '' ELSE title END,
                             last_visit = (SELECT MAX(at) FROM visits v WHERE v.url = history.url)
              WHERE url IN (SELECT url FROM gone);
          DELETE FROM gone;",
@@ -310,8 +313,10 @@ impl Profile {
     }
 
     fn init(dir: &Path, mut conn: Connection) -> Result<Self, ProfileError> {
-        // (What is deleted is overwritten, too, where that costs nothing.)
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = FAST;")?;
+        // (What is deleted is overwritten, too.)
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;",
+        )?;
         schema::migrate(&mut conn, "browser.db", MIGRATIONS)?;
         Ok(Self { dir: dir.to_path_buf(), conn, window: None, saved: None })
     }
@@ -396,6 +401,7 @@ impl Profile {
         }
         tx.commit()?;
         if forgot {
+            schema::settle(&self.conn);
             out.history = Some(self.history()?);
         }
         Ok(out)
@@ -552,7 +558,11 @@ impl Profile {
     }
 
     pub(crate) fn downloads_where(&self, which: &str, by: i64) -> Result<Vec<Item>, ProfileError> {
-        let mut stmt = self.conn.prepare(&format!(
+        Self::downloads_in(&self.conn, which, by)
+    }
+
+    pub(crate) fn downloads_in(conn: &Connection, which: &str, by: i64) -> Result<Vec<Item>, ProfileError> {
+        let mut stmt = conn.prepare(&format!(
             "SELECT name, origin, url, path, received, total, state, finished, who, site, top, validator, place, have, win, no
              FROM downloads WHERE {which} ORDER BY win, pos"
         ))?;
@@ -724,7 +734,8 @@ mod tests {
              INSERT INTO bookmarks VALUES ('https://a.test/', 'A', 10), ('https://c.test/', 'C', 30), ('https://b.test/', 'B', 20);
              INSERT INTO settings VALUES ('page.zoom', '120');
              INSERT INTO site_settings VALUES ('a.test', 'zoom', '150');
-             INSERT INTO downloads (win, pos, name, origin, url, received, state) VALUES (1, 0, 'a.zip', 'a.test', 'https://a.test/a.zip', 7, 'done');",
+             INSERT INTO downloads (win, pos, name, origin, url, received, state) VALUES
+                 (1, 0, 'a.zip', 'a.test', 'https://a.test/a.zip', 7, 'done'), (1, 1, 'b.zip', 'a.test', 'https://a.test/b.zip', 7, 'done');",
         )
         .unwrap();
         drop(c);
@@ -737,7 +748,31 @@ mod tests {
         assert_eq!((p.settings().unwrap().len(), p.site_settings().unwrap().len()), (1, 1));
         let found = past::find(&p.conn, &past::Wanted { most: 9, ..Default::default() }, || false).unwrap().unwrap();
         assert_eq!(found.visits.iter().map(|v| v.title.as_str()).collect::<Vec<_>>(), ["B", "A"]);
-        assert_eq!(p.downloads_where("win = ?1", 1).unwrap()[0].name, "a.zip");
+        let files = p.downloads_where("win = ?1", 1).unwrap();
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a.zip", "b.zip"]);
+        assert_ne!(files[0].id, files[1].id, "each can be told from the others");
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nor is it in the files any more.
+    #[test]
+    fn what_is_deleted_leaves_the_disk() {
+        let dir = std::env::temp_dir().join(format!("oxide-profile-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut p = Profile::open(&dir).unwrap();
+        let secret = "https://very-secret.test/";
+        let entry = HistoryEntry { url: secret.into(), title: "S".into(), ..Default::default() };
+        p.apply(&[ProfileChange::Visit(entry)]).unwrap();
+        let there = || {
+            std::fs::read_dir(&dir).unwrap().flatten().any(|f| {
+                let bytes = std::fs::read(f.path()).unwrap_or_default();
+                bytes.windows(secret.len()).any(|w| w == secret.as_bytes())
+            })
+        };
+        assert!(there());
+        p.apply(&[ProfileChange::Forget(vec![secret.into()])]).unwrap();
+        assert!(!there());
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -780,6 +815,7 @@ mod tests {
         let since = Some(SystemTime::now() - std::time::Duration::from_secs(3600));
         let left = p.apply(&[ProfileChange::ClearHistory { since }]).unwrap().history.unwrap();
         assert_eq!((left.len(), left[0].url.as_str(), left[0].visits), (1, a, 1));
+        assert_eq!(left[0].title, "", "what it was called then is forgotten, too");
         assert!(left[0].last < now_ms() - 3_600_000);
         let left = p.apply(&[ProfileChange::ClearHistory { since: None }]).unwrap().history.unwrap();
         assert!(left.is_empty() && find(&p, "", 9).visits.is_empty());

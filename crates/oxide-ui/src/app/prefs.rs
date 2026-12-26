@@ -345,11 +345,7 @@ impl WindowState {
                 Done::Files(to, paths) => self.give_files(to, paths),
                 Done::Marks(Err(e)) | Done::WroteMarks(Err(e)) => self.shell.bookmarks_page.note = Some(e),
                 Done::WroteMarks(Ok(path)) => self.shell.bookmarks_page.note = Some(format!("Written to {}", path.display())),
-                Done::Marks(Ok(read)) => {
-                    self.shell.bookmarks_page.imported(&read);
-                    let title = "Imported".into();
-                    self.shell.edit_bookmarks(oxide_core::bookmarks::Edit::Import { title, items: read.items });
-                }
+                Done::Marks(Ok(read)) => self.shell.import_bookmarks(read),
                 Done::Place(id, None) => {
                     self.loader.downloads().cancel(id);
                     self.show_downloads();
@@ -372,17 +368,27 @@ impl WindowState {
     fn other_news(&mut self) -> bool {
         let [marks, past, downloads] = [0, 1, 2].map(|i| self.prefs.others[i].swap(false, Ordering::SeqCst));
         let Some(p) = &self.profile else { return false };
-        // (If something can't be read now, what there is stays.)
-        if marks && let Ok(b) = p.bookmarks() {
-            self.shell.browser.bookmarks = b;
+        // (What can't be read now is read the next time something happens.)
+        let later = |i: usize| self.prefs.others[i].store(true, Ordering::SeqCst);
+        if marks {
+            match p.bookmarks() {
+                Ok(b) => self.shell.browser.bookmarks = b,
+                Err(_) => later(0),
+            }
             self.shell.bookmarks_page.changed();
         }
-        if past && let Ok(h) = p.history() {
-            self.shell.browser.history = h;
+        if past {
+            match p.history() {
+                Ok(h) => self.shell.browser.history = h,
+                Err(_) => later(1),
+            }
             self.shell.history_page.changed();
         }
-        if downloads && let Ok(d) = p.other_downloads() {
-            self.prefs.elsewhere = d;
+        if downloads {
+            match p.other_downloads() {
+                Ok(d) => self.prefs.elsewhere = d,
+                Err(_) => later(2),
+            }
             self.show_downloads();
         }
         if marks || past {

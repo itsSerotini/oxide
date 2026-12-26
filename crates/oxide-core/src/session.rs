@@ -200,6 +200,16 @@ impl Browser {
         b
     }
 
+    /// Changes that couldn't be saved now: they are the first the next time.
+    pub fn keep_profile_changes(&mut self, mut changes: Vec<ProfileChange>) {
+        const MOST: usize = 10_000;
+        changes.append(&mut self.changes);
+        if changes.len() > MOST {
+            changes.retain(|c| !matches!(c, ProfileChange::Visit(_)));
+        }
+        self.changes = changes;
+    }
+
     /// Changes for the profile store since the last call.
     pub fn take_profile_changes(&mut self) -> Vec<ProfileChange> {
         std::mem::take(&mut self.changes)

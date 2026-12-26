@@ -447,6 +447,8 @@ enum Unit {
 /// by the user with the pointer, or by a script. And the press or drag in progress.
 #[derive(Debug, Default, Clone)]
 pub struct TextSelection {
+    /// The document it is in: another one has nothing selected.
+    nav: u64,
     /// Where it starts and where the user went from there (the same: just a place).
     ends: Option<(Point, Point)>,
     /// The page doesn't know yet.
@@ -467,6 +469,14 @@ pub struct TextSelection {
 }
 
 impl TextSelection {
+    /// The selection of the document that load `nav` brought.
+    pub fn of_page(&mut self, nav: u64) -> &mut Self {
+        if self.nav != nav {
+            *self = Self { nav, ..Self::default() };
+        }
+        self
+    }
+
     /// What is selected, and the order of the texts it counts on.
     fn span(&self) -> Option<(Span, &Arc<Order>)> {
         let ((a, b), (_, order)) = (self.ends?, self.order.as_ref()?);
@@ -482,9 +492,9 @@ impl TextSelection {
     }
 
     /// The selected text as the page shows it.
-    pub fn text(&self, list: &DisplayList) -> Option<String> {
+    pub fn text(&self, list: &DisplayList, page: &Page) -> Option<String> {
         let (span, order) = self.span()?;
-        Some(span.text(list, order)).filter(|t| !t.is_empty())
+        Some(span.text(list, order, &|n| selectable(page, n))).filter(|t| !t.is_empty())
     }
 
     /// Selects what a script of the page does (`None`: nothing).
@@ -739,15 +749,35 @@ pub fn paint(
                     mark(ui, chars, highlight);
                 }
                 if let Some(h) = &found_text {
-                    // (Of a long line only what can be seen: there may be very many.)
+                    // (There may be very many: each is measured from the one before, and only
+                    // up to the end of what can be seen.)
                     let clip = ui.clip();
-                    let long = text.len() > 2000;
-                    for (n, chars) in h.found.within(item).take(if long { 2000 } else { usize::MAX }) {
-                        let current = h.current == Some(n);
-                        if sx > clip.right() {
+                    let short = text.len() <= 256;
+                    let mut ends = text.char_indices().map(|(b, _)| b).chain([text.len()]).enumerate();
+                    let (mut byte, mut x) = (0, 0.0);
+                    let mut to = |ui: &mut Ui, char: usize| {
+                        let b = ends.find(|(i, _)| *i == char).map_or(text.len(), |e| e.1);
+                        x = match short {
+                            _ if b <= byte => x,
+                            true => ui.text.measure_width(&style, &text[..b]).width,
+                            false => x + ui.text.measure_width(&style, &text[byte..b]).width,
+                        };
+                        byte = byte.max(b);
+                        x
+                    };
+                    let mut last = (usize::MAX, 0.0);
+                    for (n, chars) in h.found.within(item) {
+                        // (It can start where the last one ended.)
+                        let x0 = if chars.start == last.0 { last.1 } else { to(ui, chars.start) };
+                        if sx + x0 > clip.right() {
                             break;
                         }
-                        mark(ui, chars, if current { HIT_NOW } else { HIT });
+                        let x1 = to(ui, chars.end);
+                        last = (chars.end, x1);
+                        if sx + x1 >= clip.x {
+                            let color = if h.current == Some(n) { HIT_NOW } else { HIT };
+                            ui.fill(Rect::new(sx + x0, sy, x1 - x0, font.line_height), color, 0.0);
+                        }
                     }
                 }
                 if let Some(m) = seek

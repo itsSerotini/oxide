@@ -79,6 +79,15 @@ impl FramePlace {
     pub fn is(&self, other: &Self) -> bool {
         (self.nav, self.entry) == (other.nav, other.entry)
     }
+
+    /// How much its `history.state` takes.
+    pub(crate) fn held(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| s.json.len())
+    }
+
+    pub(crate) fn forget_state(&mut self) {
+        self.state = None;
+    }
 }
 
 /// A step in a tab's history that one of its frames took.
@@ -291,6 +300,11 @@ impl FrameTree {
         }
     }
 
+    /// Whether a frame may take the page around it elsewhere, as far as its sandbox goes.
+    pub fn may_leave(&self, id: TabId) -> bool {
+        self.frames.get(&id).is_some_and(|f| !f.sandbox.no_top)
+    }
+
     /// The document of `id` is there, as load `nav`: a step, or in place of what was.
     fn arrived(&mut self, id: TabId, nav: u64, url: Option<&Url>) {
         let Some(f) = self.frames.get_mut(&id) else { return };
@@ -310,9 +324,27 @@ impl FrameTree {
     /// The document of a frame did something to its own entries.
     fn own_history(&mut self, id: TabId, change: oxide_js::HistoryChange) {
         use oxide_js::HistoryChange as C;
+        let Some(root) = self.frames.get(&id).map(|f| f.root) else { return };
+        // What the frames of a tab keep of it together: their oldest go first, and what is too
+        // much then is only in the page itself.
+        let more = match &change {
+            C::Push { state, .. } | C::Replace { state, .. } => state.as_ref().map_or(0, String::len),
+            _ => 0,
+        };
+        let held = |f: &Frame| f.own.iter().map(FramePlace::held).sum::<usize>();
+        let mut all = more + self.frames.values().filter(|f| more > 0 && f.root == root).map(held).sum::<usize>();
         let Some(f) = self.frames.get_mut(&id) else { return };
-        let (root, nav, asked_by) = (f.root, f.nav, f.asked_by.clone());
-        let place = |f: &Frame, url: String, entry, state| {
+        for p in f.own.iter_mut() {
+            if all <= crate::MAX_STATES {
+                break;
+            }
+            all -= p.held();
+            p.forget_state();
+        }
+        let keep = all <= crate::MAX_STATES;
+        let (nav, asked_by) = (f.nav, f.asked_by.clone());
+        let place = |f: &Frame, url: String, entry, state: Option<String>| {
+            let state = state.filter(|_| keep);
             let state = crate::HeldState::of(f.page(), &url, state);
             FramePlace { url, nav, entry, asked_by: asked_by.clone(), state }
         };
@@ -891,6 +923,46 @@ impl FrameTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames can't fill the browser's memory with what they keep of `history.state`.
+    #[test]
+    fn states_of_frames_are_bounded() {
+        let mut tree = FrameTree::default();
+        let url = Url::parse("data:text/html,x").unwrap();
+        let page = Arc::new(crate::page::load_blocking(url.clone(), MediaContext::default()).unwrap());
+        let at = FramePlace::test("https://f.test/", 5, 0);
+        for id in (0..20).map(|n| TabId(FRAME_ID_BASE + n)) {
+            let frame = Frame {
+                id,
+                parent: TabId(1),
+                parent_nav: 1,
+                node: NodeId(1),
+                root: TabId(1),
+                around: page.asker.clone(),
+                src: Source { url: url.clone(), html: None },
+                sandbox: Sandbox::default(),
+                next_sandbox: Sandbox::default(),
+                nav: 5,
+                load: FrameLoad::Loaded(page.clone()),
+                before: None,
+                own: vec![at.clone()],
+                at: at.clone(),
+                step_from: None,
+                asked_by: String::new(),
+                depth: 1,
+            };
+            tree.frames.insert(id, frame);
+        }
+        for n in 0..60 {
+            for id in 0..20 {
+                let state = Some("x".repeat(1 << 20));
+                let push = oxide_js::HistoryChange::Push { url: "https://f.test/".into(), entry: n, state };
+                tree.own_history(TabId(FRAME_ID_BASE + id), push);
+            }
+        }
+        let held: usize = tree.frames.values().flat_map(|f| &f.own).map(FramePlace::held).sum();
+        assert!((1..=crate::MAX_STATES).contains(&held), "{held}");
+    }
 
     #[test]
     fn iframe_sources() {

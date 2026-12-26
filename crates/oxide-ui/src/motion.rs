@@ -85,7 +85,10 @@ impl Animations {
     pub fn value(&mut self, id: u64, target: f32, duration: f32, curve: CubicBezier, now: Instant) -> f32 {
         let track = self.tracks.entry(id).or_insert(Track { from: target, to: target, start: now, duration });
         let current = Self::at(track, curve, now);
-        if track.to != target {
+        if duration <= 0.0 {
+            // At once, also if it is on its way there.
+            *track = Track { from: target, to: target, start: now, duration };
+        } else if track.to != target {
             *track = Track { from: current, to: target, start: now, duration };
         }
         let v = Self::at(track, curve, now);

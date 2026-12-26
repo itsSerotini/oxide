@@ -4,6 +4,8 @@
 //! [`Edit`]: [`crate::profile::Profile::edit_bookmarks`] applies it to the tree as it is there
 //! now, whatever other windows did to it in the meantime.
 
+use std::collections::{HashMap, HashSet};
+
 use url::Url;
 
 use crate::bookmark_file::{self, Item, MAX_DEPTH, MAX_TITLE, MAX_URL};
@@ -196,17 +198,16 @@ impl Bookmarks {
         self.marks.iter().filter(|m| m.url.is_some() && all.contains(&m.id)).count()
     }
 
-    /// How deep folders go below `id` (0: there are none in it).
-    fn height(&self, id: i64) -> usize {
-        let mut most = 0;
-        let mut todo = vec![(id, 0)];
-        while let Some((at, depth)) = todo.pop() {
-            most = most.max(depth);
-            if depth <= MAX_DEPTH {
-                todo.extend(self.in_folder(at).filter(|m| m.url.is_none()).map(|m| (m.id, depth + 1)));
+    /// How deep folders go below each one that has any. (`parents`: whose each mark is.)
+    fn heights(&self, parents: &HashMap<i64, i64>) -> HashMap<i64, usize> {
+        let mut out: HashMap<i64, usize> = HashMap::new();
+        for f in self.marks.iter().filter(|m| m.url.is_none()) {
+            for (depth, up) in std::iter::successors(parents.get(&f.id), |p| parents.get(p)).take(MAX_DEPTH * 2).enumerate() {
+                let h = out.entry(*up).or_default();
+                *h = (*h).max(depth + 1);
             }
         }
-        most
+        out
     }
 
     /// Puts marks into a folder, before the one with place `at` there.
@@ -259,20 +260,30 @@ impl Bookmarks {
                     return false;
                 }
                 let depth = self.way_to(*parent).len();
-                let fits = |b: &Self, id: i64| !b.is_folder(id) || depth + b.height(id) <= MAX_DEPTH;
-                let ids: Vec<i64> = ids.iter().copied().filter(|&id| self.get(id).is_some() && fits(self, id)).collect();
-                if ids.is_empty() {
+                let parents: HashMap<i64, i64> = self.marks.iter().map(|m| (m.id, m.parent)).collect();
+                let heights = self.heights(&parents);
+                let folders: HashSet<i64> = self.marks.iter().filter(|m| m.url.is_none()).map(|m| m.id).collect();
+                let asked: HashSet<i64> = ids.iter().copied().collect();
+                // What is in a folder that moves goes with it, and stays in it.
+                let goes_along = |id: i64| std::iter::successors(parents.get(&id), |p| parents.get(p)).any(|p| asked.contains(p));
+                let fits = |id: i64| !folders.contains(&id) || depth + heights.get(&id).copied().unwrap_or(0) <= MAX_DEPTH;
+                // Which one of those that move each is.
+                let mut nth: HashMap<i64, usize> = HashMap::new();
+                for &id in ids.iter().filter(|id| parents.contains_key(id) && fits(**id) && !goes_along(**id)) {
+                    let n = nth.len();
+                    nth.entry(id).or_insert(n);
+                }
+                if nth.is_empty() {
                     return false;
                 }
                 let before = self.marks.clone();
                 // The place is meant as the folder is now, with those that move still there.
-                let goal = at.and_then(|at| self.in_folder(*parent).skip(at).find(|m| !ids.contains(&m.id))).map(|m| m.id);
-                let mut moving: Vec<Mark> = Vec::with_capacity(ids.len());
-                for id in &ids {
-                    if let Some(i) = self.marks.iter().position(|m| m.id == *id) {
-                        moving.push(Mark { parent: *parent, ..self.marks.remove(i) });
-                    }
-                }
+                let goal = at.and_then(|at| self.in_folder(*parent).skip(at).find(|m| !nth.contains_key(&m.id))).map(|m| m.id);
+                let (mut moving, stay): (Vec<Mark>, Vec<Mark>) =
+                    std::mem::take(&mut self.marks).into_iter().partition(|m| nth.contains_key(&m.id));
+                self.marks = stay;
+                moving.sort_by_key(|m| nth[&m.id]);
+                moving.iter_mut().for_each(|m| m.parent = *parent);
                 let i = goal.and_then(|g| self.marks.iter().position(|m| m.id == g)).unwrap_or(self.marks.len());
                 self.marks.splice(i..i, moving);
                 self.marks != before

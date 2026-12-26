@@ -1361,7 +1361,7 @@ impl Window {
     }
 
     fn selected(&self) -> Option<String> {
-        self.shell.selections[&self.tab].text(&self.shell.layouts[&self.tab].list)
+        self.shell.selections[&self.tab].text(&self.shell.layouts[&self.tab].list, &self.shell.page_of(self.tab).unwrap().1)
     }
 
     /// Types into what has the keyboard.
@@ -1450,7 +1450,7 @@ fn find_counts_marks_and_goes_to_hits() {
     // Escape closes it, and the keyboard is the page's.
     w.keys(vec![EditKey::Escape]);
     assert!(!w.shell.find.is_open(w.tab) && w.state.focus.is_none() && w.state.editing.is_none());
-    assert_eq!(w.shell.selections[&w.tab].text(&w.shell.layouts[&w.tab].list), None);
+    assert_eq!(w.selected(), None);
 }
 
 /// The first key after Ctrl+F is for the bar, also when no frame came between.
@@ -1493,6 +1493,83 @@ fn scripts_scroll_elements_smoothly() {
     w.shell.scrolling.ask(w.tab, nav, back);
     w.frame();
     assert_eq!(at(&w), 0.0);
+}
+
+/// The user has the last word: the wheel stops what a script has set in motion.
+#[test]
+fn the_wheel_stops_smooth_scrolling() {
+    use oxide_core::script::PointerAsk;
+    let mut w = Window::new(
+        "<div id=s style='height:100px;overflow:auto'><div style='height:1000px'>x</div></div><div style='height:9000px'></div>",
+    );
+    let (node, nav, tab) = (w.id("s"), w.shell.page_of(w.tab).unwrap().0, w.tab);
+    // Past the end is the end, and it is on its way there.
+    w.shell.scrolling.ask(tab, nav, PointerAsk::ScrollElement { node, x: 0.0, y: 1e8, revision: 0, smooth: true });
+    w.frame();
+    w.frame();
+    assert!(w.at("s") < 900.0);
+    w.wheel(20.0, 50.0, -1.0);
+    let at = w.at("s");
+    assert!(at < 900.0 && !w.shell.scrolling.gliding());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    w.frame();
+    assert_eq!(w.at("s"), at);
+    // The page itself.
+    w.shell.page_scroll.insert(tab, 5000.0);
+    w.shell.scroll_glides.insert(tab);
+    w.frame();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    w.frame();
+    let seen = w.shell.views[&tab].1.1;
+    assert!(seen < 5000.0);
+    w.wheel(20.0, 400.0, -48.0);
+    assert!(w.page_at() < seen + 1.0 && w.shell.scroll_glides.is_empty(), "{seen} {}", w.page_at());
+}
+
+/// Nothing moves that the user couldn't move: the page would know what is looked for.
+#[test]
+fn find_scrolls_only_what_the_user_can() {
+    let mut w = Window::new(
+        "<div id=l style='height:20px;overflow:hidden'><div style='height:900px'></div>needle</div>\
+         <div id=m style='height:20px;overflow:auto'><div style='height:900px'></div>needle</div>",
+    );
+    assert_eq!(w.find("needle").map(|t| t.1), Some(2));
+    w.keys(vec![EditKey::Enter { ctrl: false }]);
+    assert!(w.at("l") == 0.0 && w.at("m") > 800.0);
+}
+
+/// What was selected and found in a page isn't in the next one.
+#[test]
+fn another_page_has_nothing_selected() {
+    let mut w = Window::new("<p style='margin:0'>one two</p>");
+    w.select((10.0, 9.0), 2, (10.0, 9.0));
+    assert!(w.selected().is_some());
+    let page = w.shell.page_of(w.tab).unwrap().1;
+    w.shell.browser.navigate(w.tab, "https://other.test/");
+    let nav = w.shell.browser.tab(w.tab).unwrap().nav;
+    w.shell.browser.apply_load_event(LoadEvent::Done { tab: w.tab, nav, result: Ok(page) });
+    w.frame();
+    w.frame();
+    assert_eq!(w.selected(), None);
+}
+
+#[test]
+fn many_hits_in_a_line_are_marked_where_they_are() {
+    let line = "ab".repeat(3000);
+    let mut w = Window::new(&format!("<p style='white-space:nowrap;margin:0'>{line}</p>"));
+    let since = Instant::now();
+    assert_eq!(w.find("b").map(|t| t.1), Some(3000));
+    assert!(since.elapsed().as_secs() < 5);
+    let v = w.view();
+    let marks: Vec<Rect> = w
+        .scene
+        .layers()
+        .iter()
+        .flat_map(|l| &l.under)
+        .filter_map(|q| q.covers())
+        .filter(|r| r.w > 1.0 && r.w < 14.0 && r.y == v.y)
+        .collect();
+    assert!((20..200).contains(&marks.len()), "{}", marks.len());
 }
 
 #[test]
@@ -1815,8 +1892,7 @@ mod library {
         let file = b"<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><DT><H3>F</H3><DL><DT><A HREF=\"https://in.test/\">In</A>\
                      <DT><A HREF=\"javascript:alert(1)\">Bad</A></DL></DL>";
         let read = oxide_core::bookmark_file::read(file).unwrap();
-        w.shell.bookmarks_page.imported(&read);
-        w.shell.edit_bookmarks(Edit::Import { title: "Imported".into(), items: read.items });
+        w.shell.import_bookmarks(read);
         w.step();
         assert_eq!(w.names(OTHER), ["Imported"]);
         assert!(w.shell.browser.is_bookmarked("https://in.test/"));

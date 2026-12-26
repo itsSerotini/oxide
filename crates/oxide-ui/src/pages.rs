@@ -60,12 +60,14 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
     if tab.load_progress().is_none() && !shell.coming_back.contains_key(&tab.id) {
         shell.browser.note_scroll(tab.id, target);
     }
+    let glides = shell.scroll_glides.contains(&tab.id);
     let took = match shell.scroll_jumps.remove(&tab.id) || shell.reduced_motion {
         true => 0.0,
-        false if shell.scroll_glides.contains(&tab.id) => crate::scrolling::GLIDE,
+        false if glides => crate::scrolling::GLIDE,
         false => tk.motion.scroll,
     };
     let scroll = ui.animate(id(("page.scroll", tab.id)), target, took);
+    let arrived = scroll == target;
     // On the way there it moves by whole pixels of the screen, which most of the last
     // picture can move by too.
     let there = (scroll - target).abs() < 0.5;
@@ -76,12 +78,17 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         false => (scroll * dots).round() / dots,
     };
 
-    let max_x = (shell.page_width.get(&tab.id).copied().unwrap_or(0.0) - frame.w / zoom).max(0.0);
+    let width = shell.page_width.get(&tab.id).copied();
+    let max_x = (width.unwrap_or(0.0) - frame.w / zoom).max(0.0);
     let target = shell.page_scroll_x.get(&tab.id).copied().unwrap_or(0.0).clamp(0.0, max_x);
-    if shell.page_scroll_x.contains_key(&tab.id) {
+    // (Before it is laid out nobody knows how far it goes.)
+    if width.is_some() && shell.page_scroll_x.contains_key(&tab.id) {
         shell.page_scroll_x.insert(tab.id, target);
     }
     let across = ui.animate(id(("page.scroll.x", tab.id)), target, took);
+    if glides && arrived && across == target && width.is_some() {
+        shell.scroll_glides.remove(&tab.id);
+    }
     let across = if (across - target).abs() < 0.5 { target } else { across };
     let across = (across * dots).round() / dots;
 
@@ -637,7 +644,7 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: (f32, f32
             let scrolled = oxide_layout::Scrolled { page: scroll, viewport: (frame.w, frame.h), of: &of };
             let mut embeds = Vec::new();
             shell.views.insert(tab.id, (frame, scroll));
-            let selection = shell.selections.entry(tab.id).or_default();
+            let selection = shell.selections.entry(tab.id).or_default().of_page(tab.nav);
             let height = crate::webview::paint_safely(
                 ui,
                 (tab.id, tab.nav),
@@ -710,9 +717,13 @@ fn frames(
                         let glides = !shell.scroll_jumps.remove(&id) && !shell.reduced_motion && shell.scroll_glides.contains(&id);
                         let took = if glides { crate::scrolling::GLIDE } else { 0.0 };
                         let scroll = (
-                            ui.animate(crate::ui::id(("frame.scroll.x", id)), to.0, took).round(),
-                            ui.animate(crate::ui::id(("frame.scroll", id)), to.1, took).round(),
+                            ui.animate(crate::ui::id(("frame.scroll.x", id)), to.0, took),
+                            ui.animate(crate::ui::id(("frame.scroll", id)), to.1, took),
                         );
+                        if scroll == to {
+                            shell.scroll_glides.remove(&id);
+                        }
+                        let scroll = (scroll.0.round(), scroll.1.round());
                         actions.push(Action::PageGeometry { tab: id, nav, list: crate::shell::LayoutRef(list.clone()) });
                         actions.push(Action::PageScroll { tab: id, nav, x: scroll.0, y: scroll.1 });
                         shell.scrolling.limit(id, nav, list.revision, &list.geometry);
@@ -721,7 +732,7 @@ fn frames(
                         let scrolled = oxide_layout::Scrolled { page: scroll, viewport: (e.rect.w, e.rect.h), of: &of };
                         let mut inner = Vec::new();
                         shell.views.insert(id, (e.rect, scroll));
-                        let selection = shell.selections.entry(id).or_default();
+                        let selection = shell.selections.entry(id).or_default().of_page(nav);
                         let h = crate::webview::paint_safely(
                             ui,
                             (id, nav),

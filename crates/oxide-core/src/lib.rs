@@ -234,7 +234,10 @@ impl Tab {
     }
 
     fn limit_states(&mut self) {
-        let size = |p: &Place| p.state.as_ref().map_or(0, |s| s.json.len());
+        let size = |p: &Place| {
+            let steps = p.step.as_ref().map_or(0, |s| s.from.held() + s.to.held());
+            p.state.as_ref().map_or(0, |s| s.json.len()) + steps
+        };
         let mut all: usize = self.places.iter().map(size).sum();
         for i in 0..self.places.len() {
             if all <= MAX_STATES {
@@ -243,8 +246,20 @@ impl Tab {
             if i != self.cursor {
                 all -= size(&self.places[i]);
                 self.places[i].state = None;
+                if let Some(s) = self.places[i].step.as_mut().filter(|s| s.from.held() + s.to.held() > 0) {
+                    let s = Arc::make_mut(s);
+                    s.from.forget_state();
+                    s.to.forget_state();
+                }
             }
         }
+    }
+
+    /// Whether all there is between here and an entry of the same document are steps of `frame`.
+    fn only_steps_of(&self, frame: TabId, to: usize) -> bool {
+        let (a, b) = (self.cursor.min(to), self.cursor.max(to));
+        self.place(to).nav == self.nav
+            && (a + 1..=b).all(|i| self.places.get(i).and_then(|p| p.step.as_ref()).is_some_and(|s| s.frame == frame))
     }
 
     /// Goes to an entry of the document that is showing. Returns where that takes its frames.
@@ -612,6 +627,7 @@ impl Browser {
                         *(if end == 0 { &mut s.from } else { &mut s.to }) = new.clone();
                     }
                 }
+                t.limit_states();
             }
             // It went by itself, to another place of the document in it.
             F::At { frame, at } => {
@@ -623,14 +639,16 @@ impl Browser {
                     t.places[i].nav == nav && here.is_some_and(|p| p.is(&at))
                 };
                 let near = (0..t.places.len().min(t.history.len())).filter(|&i| is(i)).min_by_key(|i| i.abs_diff(cursor));
-                if let Some(to) = near {
+                // (Past what others did, only that frame went back: the tab stays where it is.)
+                if let Some(to) = near.filter(|&to| t.only_steps_of(frame, to)) {
                     self.step(id, to, false);
                 }
             }
-            F::Go { by, .. } => {
-                // A frame of another site doesn't take the page around it elsewhere.
+            F::Go { frame, by } => {
+                // A frame of another site doesn't take the page around it elsewhere, nor others
+                // in it.
                 let to = cursor.checked_add_signed(by as isize).filter(|&i| i < t.history.len());
-                if to.is_some_and(|i| counts || t.place(i).nav == nav) {
+                if to.is_some_and(|i| counts || t.only_steps_of(frame, i)) {
                     self.go(id, by);
                 }
             }
@@ -1349,11 +1367,17 @@ mod load_tests {
         assert_eq!((at(&b), b.take_frame_moves()), ((1, 5), vec![(frame, place(10, 0))]));
         b.go(id, 3);
         assert_eq!((b.take_frame_moves(), b.take_traversals()), (vec![(frame, place(12, 0))], vec![(id, 1)]));
-        // Its document goes back by itself; then its frame can't take the tab elsewhere.
+        // Its document goes back by itself; then its frame can't take the tab elsewhere, nor
+        // the page around it back past an entry of its own.
         b.frame_changed(id, F::At { frame, at: place(10, 1) }, true);
         assert_eq!(at(&b), (3, 5));
-        b.frame_changed(id, F::Go { frame, by: -3 }, false);
-        assert_eq!(at(&b), (3, 5));
+        for by in [-1, -2, -3] {
+            b.frame_changed(id, F::Go { frame, by }, false);
+            assert_eq!(at(&b), (3, 5));
+        }
+        let other = TabId(frames::FRAME_ID_BASE + 2);
+        b.frame_changed(id, F::Go { frame: other, by: 1 }, false);
+        assert_eq!(at(&b), (3, 5), "that is another frame's step");
         b.frame_changed(id, F::Go { frame, by: 1 }, false);
         assert_eq!(at(&b), (4, 5));
         // The session keeps no steps of frames, and nor does the list once the frame is gone.

@@ -614,6 +614,7 @@
     get wholeText() { return this.data; }
     splitText(offset) {
       const d = this.data;
+      offset = Number(offset) >>> 0;
       if (offset > d.length) throw new DOMException('The offset is greater than the length.', 'IndexSizeError');
       const rest = document.createTextNode(d.slice(offset));
       const p = this.parentNode;
@@ -2852,6 +2853,7 @@
       return comparePoints(a, ao, b, bo);
     }
     comparePoint(node, offset) {
+      offset = Number(offset) >>> 0;
       if (treeRoot(node) !== treeRoot(this.startContainer)) throw new DOMException('The node provided and the Range are not in the same tree.', 'WrongDocumentError');
       this._check(node, offset);
       if (comparePoints(node, offset, this.startContainer, this.startOffset) < 0) return -1;
@@ -2860,7 +2862,7 @@
     }
     isPointInRange(node, offset) {
       if (treeRoot(node) !== treeRoot(this.startContainer)) return false;
-      try { return this.comparePoint(node, offset) === 0; } catch (_) { return false; }
+      return this.comparePoint(node, offset) === 0;
     }
     intersectsNode(node) {
       const p = node.parentNode;
@@ -2965,7 +2967,8 @@
       this._changed();
     }
     _changed() {
-      O.selection(this._range && !this._range._x ? this._range._id : -1, this._back);
+      const r = this._r;
+      O.selection(r && !r._x ? r._id : -1, this._back);
       if (this._soon) return;
       this._soon = true;
       addTimer(() => { this._soon = false; dispatch(document, trusted(new Event('selectionchange'))); }, 0, false, [], false);
@@ -3017,6 +3020,8 @@
     setBaseAndExtent(a, ao, f, fo) {
       const r = new Range();
       ao = Number(ao) >>> 0; fo = Number(fo) >>> 0;
+      if (a && a.nodeType === 10) r._check(a, ao);
+      if (f && f.nodeType === 10) r._check(f, fo);
       if (ao > nodeLength(a) || fo > nodeLength(f)) throw new DOMException('The offset is larger than the node\'s length.', 'IndexSizeError');
       if (!inPage(a) || !inPage(f)) return;
       const back = treeRoot(a) === treeRoot(f) && comparePoints(a, ao, f, fo) > 0;
