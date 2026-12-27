@@ -5,6 +5,13 @@
 globalThis.__oxide_messaging = function (env) {
   const hasOwn = Object.prototype.hasOwnProperty;
 
+  // What an ArrayBuffer is, whichever window it comes from.
+  const lengthOf = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+  const isBuffer = (v) => { try { lengthOf.call(v); return true; } catch (_) { return false; } };
+  const isDetached = (b) => b.detached === true;
+  // One of this window.
+  const ownBuffer = (b) => (b instanceof ArrayBuffer ? b : Object.setPrototypeOf(b, ArrayBuffer.prototype));
+
   // Local port id -> MessagePort owned by this engine.
   // Same-origin windows share theirs, so a port works in whichever it was sent to.
   const portTable = env.ports || new Map();
@@ -114,11 +121,11 @@ globalThis.__oxide_messaging = function (env) {
     return proceed && !ev.defaultPrevented;
   }
 
-  function deliverNow(port, json, ports) {
+  function deliverNow(port, json, ports, buffers) {
     if (port._closed) return;
     let ev;
     try {
-      const res = deserialize(json, ports);
+      const res = deserialize(json, ports, buffers);
       ev = new env.MessageEvent('message', { data: res.value, ports: res.ports });
     } catch (_) {
       ev = new env.MessageEvent('messageerror', { data: null, ports: [] });
@@ -127,13 +134,13 @@ globalThis.__oxide_messaging = function (env) {
     dispatchToPort(port, ev);
   }
 
-  function enqueueOrDeliver(port, json, ports) {
+  function enqueueOrDeliver(port, json, ports, buffers) {
     if (port._closed) return;
     if (!port._started) {
-      port._queue.push({ json, ports });
+      port._queue.push({ json, ports, buffers });
       return;
     }
-    deliverNow(port, json, ports);
+    deliverNow(port, json, ports, buffers);
   }
 
   class MessagePort extends env.EventTarget {
@@ -168,9 +175,9 @@ globalThis.__oxide_messaging = function (env) {
           // If the local partner was transferred before this task ran, forward
           // the already-serialized payload to its new remote home.
           if (other._transferred && other._id !== null) {
-            env.portSend(other._id, payload.json, payload.ports);
+            env.portSend(other._id, payload.json, payload.ports, payload.buffers);
           } else {
-            enqueueOrDeliver(other, payload.json, payload.ports);
+            enqueueOrDeliver(other, payload.json, payload.ports, payload.buffers);
           }
         }, 0);
       } else if (typeof this._remote === 'number') {
@@ -180,13 +187,13 @@ globalThis.__oxide_messaging = function (env) {
           env.setTimeout(function () {
             const localDest = portTable.get(remoteId);
             if (localDest && !localDest._closed) {
-              enqueueOrDeliver(localDest, payload.json, payload.ports);
+              enqueueOrDeliver(localDest, payload.json, payload.ports, payload.buffers);
             } else {
-              env.portSend(remoteId, payload.json, payload.ports);
+              env.portSend(remoteId, payload.json, payload.ports, payload.buffers);
             }
           }, 0);
         } else {
-          env.portSend(remoteId, payload.json, payload.ports);
+          env.portSend(remoteId, payload.json, payload.ports, payload.buffers);
         }
       }
     }
@@ -196,7 +203,7 @@ globalThis.__oxide_messaging = function (env) {
       this._started = true;
       while (this._queue.length && !this._closed) {
         const item = this._queue.shift();
-        deliverNow(this, item.json, item.ports);
+        deliverNow(this, item.json, item.ports, item.buffers);
       }
     }
 
@@ -244,7 +251,15 @@ globalThis.__oxide_messaging = function (env) {
     }
   }
 
-  function serialize(value, transfer) {
+  // What a value is on its way: JSON, ids of ports, and buffers, which nobody else has. How
+  // far it goes (`way`):
+  // - nowhere but to engines of this process, if nothing is said;
+  // - 'far': as JSON alone;
+  // - 'store': to stay. Files the user chose are read for it. Gives the tree instead of JSON,
+  //   and its nodes by the numbers that lead to them.
+  function serialize(value, transfer, way) {
+    const far = way === 'far', store = way === 'store';
+    const buffers = [], moved = new Map(); // ArrayBuffer -> where in `buffers` it goes
     const transferPorts = new Map();
     const portOrder = [];
     const seenTransfer = new Set();
@@ -262,9 +277,9 @@ globalThis.__oxide_messaging = function (env) {
           }
           transferPorts.set(item, portOrder.length);
           portOrder.push(item);
-        } else if (item instanceof ArrayBuffer) {
-          // ArrayBuffers in the transfer list are accepted and copied for now,
-          // not detached.
+        } else if (isBuffer(item)) {
+          if (isDetached(item)) throw dataCloneError('An ArrayBuffer is detached and could not be cloned.');
+          moved.set(item, -1);
         } else {
           throw dataCloneError('Value in transfer list is not transferable and could not be cloned.');
         }
@@ -272,9 +287,38 @@ globalThis.__oxide_messaging = function (env) {
     }
 
     const seen = new Map();
+    const nodes = [];
     let nextId = 0;
 
-    function encode(v) {
+    const keep = (bytes) => buffers.push(bytes) - 1;
+    // A buffer in the message: its place among those that go along. One that is transferred
+    // has to wait until the rest is done.
+    function bufferNode(b) {
+      if (isDetached(b)) throw dataCloneError('An ArrayBuffer is detached and could not be cloned.');
+      if (far) return { $: 'AB', b: bytesToBinary(new Uint8Array(b)) };
+      const at = keep(moved.has(b) ? null : b.slice(0));
+      if (moved.has(b)) moved.set(b, at);
+      return { $: 'AB', i: at };
+    }
+    // The bytes of a blob, and where its files go between them.
+    function blobNode(v) {
+      if (far) {
+        const { text, layout } = env.files.wire(v);
+        return { b: text, p: layout };
+      }
+      if (store) {
+        const all = v._bytes;
+        return { p: all.length ? [keep(all.slice().buffer)] : [] };
+      }
+      return { p: v._parts.map((p) => (p.bytes ? keep(p.bytes.slice().buffer) : p.file + ':' + p.start + ':' + p.len)) };
+    }
+    const encode = store ? (v) => {
+      const at = nextId, node = encodeOne(v);
+      if (nextId > at && node !== null && typeof node === 'object') nodes[at] = node;
+      return node;
+    } : encodeOne;
+
+    function encodeOne(v) {
       if (v === null) return null;
       const t = typeof v;
       if (t === 'undefined') return { $: 'u' };
@@ -345,14 +389,14 @@ globalThis.__oxide_messaging = function (env) {
         return { $: 'S', v: items };
       }
 
-      if (v instanceof ArrayBuffer) {
+      if (isBuffer(v)) {
         seen.set(v, nextId++);
-        return { $: 'AB', b: bytesToBinary(new Uint8Array(v)) };
+        return bufferNode(v);
       }
 
       if (ArrayBuffer.isView(v)) {
         const name = viewTypeName(v);
-        if (!name) throw dataCloneError('Unsupported ArrayBufferView could not be cloned.');
+        if (!name || isDetached(v.buffer)) throw dataCloneError('Unsupported ArrayBufferView could not be cloned.');
         seen.set(v, nextId++);
         return {
           $: 'TA',
@@ -393,8 +437,7 @@ globalThis.__oxide_messaging = function (env) {
       if (env.files.isBlob(v)) {
         seen.set(v, nextId++);
         // Files the user chose stay where they are; only their numbers go.
-        const { text, layout } = env.files.wire(v);
-        const out = { $: 'Bl', b: text, p: layout, type: v.type };
+        const out = { $: 'Bl', ...blobNode(v), type: v.type, size: v.size };
         return '_name' in v ? { ...out, $: 'Fi', name: v.name, lm: v.lastModified } : out;
       }
 
@@ -410,7 +453,14 @@ globalThis.__oxide_messaging = function (env) {
     }
 
     const tree = encode(value);
-    const json = JSON.stringify(tree);
+    const json = store ? '' : JSON.stringify(tree);
+
+    for (const [b, at] of moved) {
+      let taken;
+      try { taken = b.transfer(); } catch (_) { throw dataCloneError('An ArrayBuffer could not be transferred.'); }
+      if (at >= 0) buffers[at] = taken;
+    }
+    if (store) return { tree, nodes, buffers };
 
     // Commit port transfers only after encoding succeeds so a DataCloneError
     // never neuters ports in the caller's transfer list.
@@ -444,16 +494,16 @@ globalThis.__oxide_messaging = function (env) {
         // port transfer first.
         env.setTimeout(function () {
           for (let j = 0; j < pending.length; j++) {
-            env.portSend(movedId, pending[j].json, pending[j].ports);
+            env.portSend(movedId, pending[j].json, pending[j].ports, pending[j].buffers);
           }
         }, 0);
       }
     }
 
-    return { json, ports };
+    return { json, ports, buffers };
   }
 
-  function deserialize(json, ports) {
+  function deserialize(json, ports, buffers) {
     const createdPorts = [];
     if (ports && ports.length) {
       for (let i = 0; i + 1 < ports.length; i += 2) {
@@ -533,7 +583,7 @@ globalThis.__oxide_messaging = function (env) {
           return s;
         }
         case 'AB': {
-          const ab = binaryToBytes(node.b).buffer;
+          const ab = node.b === undefined ? ownBuffer(buffers[node.i]) : binaryToBytes(node.b).buffer;
           seen.push(ab);
           return ab;
         }
@@ -573,7 +623,7 @@ globalThis.__oxide_messaging = function (env) {
         }
         case 'Bl':
         case 'Fi': {
-          const blob = node.$ === 'Fi' ? env.files.fileOf(partsOf(node), node.name, node.type, node.lm) : env.files.blobOf(partsOf(node), node.type);
+          const blob = node.$ === 'Fi' ? env.files.fileOf(partsOf(node, buffers), node.name, node.type, node.lm) : env.files.blobOf(partsOf(node, buffers), node.type);
           seen.push(blob);
           return blob;
         }
@@ -590,20 +640,53 @@ globalThis.__oxide_messaging = function (env) {
     return { value: decode(tree), ports: createdPorts };
   }
 
+  // A value made to stay, in one piece: how long its JSON is and how many buffers follow, how
+  // long each of those is, and then all of them.
+  function pack({ tree, buffers }) {
+    const json = new env.TextEncoder().encode(JSON.stringify(tree));
+    const head = 8 + 4 * buffers.length;
+    const out = new Uint8Array(buffers.reduce((n, b) => n + b.byteLength, head + json.length));
+    const view = new DataView(out.buffer);
+    view.setUint32(0, json.length);
+    view.setUint32(4, buffers.length);
+    out.set(json, head);
+    let at = head + json.length;
+    buffers.forEach((b, i) => {
+      view.setUint32(8 + 4 * i, b.byteLength);
+      out.set(new Uint8Array(b), at);
+      at += b.byteLength;
+    });
+    return out;
+  }
+
+  function unpack(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const length = view.getUint32(0), count = view.getUint32(4), head = 8 + 4 * count;
+    const buffers = [];
+    let at = head + length;
+    for (let i = 0; i < count; i++) {
+      const n = view.getUint32(8 + 4 * i);
+      buffers.push(bytes.slice(at, at + n).buffer);
+      at += n;
+    }
+    return deserialize(env.decodeUtf8(bytes.subarray(head, head + length)), null, buffers).value;
+  }
+
   function structuredClone(value, options) {
     if (arguments.length < 1) {
       throw new TypeError("Failed to execute 'structuredClone': 1 argument required, but only 0 present.");
     }
     const transfer = options && options.transfer !== undefined ? transferList(options) : null;
     const serialized = serialize(value, transfer);
-    return deserialize(serialized.json, serialized.ports).value;
+    return deserialize(serialized.json, serialized.ports, serialized.buffers).value;
   }
 
   // What `files.wire` made of a blob.
-  function partsOf(node) {
-    const bytes = binaryToBytes(node.b);
+  function partsOf(node, buffers) {
+    const bytes = binaryToBytes(node.b ?? '');
     let at = 0;
     return node.p.map((entry) => {
+      if (typeof entry === 'number') return { bytes: new Uint8Array(buffers[entry]) };
       const [first, start, len] = entry.split(':');
       if (start !== undefined) return { file: first, start: Number(start), len: Number(len) };
       const part = { bytes: bytes.subarray(at, at + Number(first)) };
@@ -612,15 +695,17 @@ globalThis.__oxide_messaging = function (env) {
     });
   }
 
-  function deliverPortMessage(portId, json, ports) {
+  function deliverPortMessage(portId, json, ports, buffers) {
     const port = portTable.get(portId);
     if (!port || port._closed) return;
-    enqueueOrDeliver(port, json, ports);
+    enqueueOrDeliver(port, json, ports, buffers);
   }
 
   return {
     serialize,
     deserialize,
+    pack,
+    unpack,
     structuredClone,
     MessagePort,
     MessageChannel,

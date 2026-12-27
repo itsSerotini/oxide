@@ -18,47 +18,13 @@ use std::sync::Arc;
 use oxide_css::ElementState;
 use oxide_css::animate::{Effect, MAX_EFFECTS, MAX_SCRIPT_SIZE, MAX_SEEN, MAX_SEEN_SIZE, Part, ScriptEffect, Seen, Target, Val};
 use oxide_html::{Document, FormState, NodeId};
-use oxide_js::{BodyPart, ChosenFile, FetchResponse, FileId, KeyInput, LogLevel};
+pub use oxide_js::Blob;
+use oxide_js::{BodyPart, ChosenFile, FileId, HostAnswer, KeyInput, LogLevel};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::page::PageScript;
 use crate::picture::{Picture, PictureJob};
-
-/// Bytes that go in one piece: a `Vec<u8>` goes number by number.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct Blob(pub Vec<u8>);
-
-impl std::fmt::Debug for Blob {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Blob({} bytes)", self.0.len())
-    }
-}
-
-impl Serialize for Blob {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for Blob {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Bytes;
-        impl serde::de::Visitor<'_> for Bytes {
-            type Value = Blob;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("bytes")
-            }
-            fn visit_bytes<E>(self, b: &[u8]) -> Result<Blob, E> {
-                Ok(Blob(b.to_vec()))
-            }
-            fn visit_byte_buf<E>(self, b: Vec<u8>) -> Result<Blob, E> {
-                Ok(Blob(b))
-            }
-        }
-        d.deserialize_byte_buf(Bytes)
-    }
-}
 
 /// Input and replies for a page (browser → renderer).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,24 +46,8 @@ pub enum HostMsg {
     Text(String),
     /// Another page of the origin changed `localStorage`.
     StorageChanged(crate::storage::StorageChange),
-    /// WebSocket `id` connected (the subprotocol and extensions the server agreed to).
-    WsOpened {
-        id: u32,
-        protocol: String,
-        extensions: String,
-    },
-    WsMessage {
-        id: u32,
-        data: oxide_js::WsData,
-    },
-    /// WebSocket `id` closed (`error`: it failed or broke off).
-    WsClosed {
-        id: u32,
-        code: u16,
-        reason: String,
-        clean: bool,
-        error: bool,
-    },
+    /// Something came of an [`Ask`], of the document's (0) or of this worker of its.
+    Answer(u32, HostAnswer),
     /// The input method's composition (IME pre-edit text; `None`: it ended).
     Composition(Option<String>),
     /// Clipboard text the user pasted (Ctrl+V): a `paste` event, then an insertion.
@@ -137,7 +87,6 @@ pub enum HostMsg {
     /// The size it is shown at, and what the user wants of pages.
     Resize(oxide_css::media::MediaContext),
     Wants(oxide_js::Wants),
-    FetchDone(u32, Result<FetchResponse, String>),
     ScriptLoaded(NodeId, String, Result<String, String>),
     /// The answer to [`FromPage::LoadModule`]: a module's URL and source.
     ModuleLoaded(String, Result<String, String>),
@@ -274,8 +223,6 @@ pub enum ToPage {
     Host(HostMsg),
     /// The answer to [`FromPage::GetCookie`].
     Cookie(String),
-    /// The answer to [`FromPage::LoadModuleSync`].
-    Module(Url, Result<String, String>),
     /// The answer to [`FromPage::LoadScriptSync`] with the same id.
     Script(u64, Result<String, String>),
     /// The answer to [`FromPage::ReadFileSync`] with the same id.
@@ -315,6 +262,42 @@ pub struct FetchRequest {
     pub headers: Vec<(String, String)>,
     pub mode: String,
     pub credentials: String,
+    pub redirect: String,
+    pub cache: String,
+}
+
+/// What a page or a worker asks of the network and its databases. It names what it asks for
+/// by numbers of its own, which come with the [`HostAnswer`]s.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Ask {
+    Fetch {
+        id: u32,
+        request: FetchRequest,
+    },
+    /// So much of a response has been used, and more may come.
+    FetchTook {
+        id: u32,
+        bytes: u64,
+    },
+    FetchAbort {
+        id: u32,
+    },
+    /// `new WebSocket(url, protocols)`.
+    WsOpen {
+        id: u32,
+        url: String,
+        protocols: Vec<String>,
+    },
+    WsSend {
+        id: u32,
+        data: oxide_js::WsData,
+    },
+    WsClose {
+        id: u32,
+        code: Option<u16>,
+        reason: String,
+    },
+    Idb(oxide_js::idb::IdbAsk),
 }
 
 /// How the renderer process is confined (reported once at startup).
@@ -455,10 +438,11 @@ pub enum FromPage {
         link: Option<String>,
         image: Option<String>,
     },
-    Fetch {
-        id: u32,
-        request: FetchRequest,
-    },
+    /// The document (0) or a worker of its asks for something: answered with
+    /// [`HostMsg::Answer`]s.
+    Ask(u32, Ask),
+    /// This worker has ended.
+    ClientLeft(u32),
     LoadScript {
         node: NodeId,
         url: String,
@@ -468,14 +452,13 @@ pub enum FromPage {
     LoadModule {
         url: String,
     },
-    /// A module `import()` needs now: the renderer blocks until [`ToPage::Module`].
-    LoadModuleSync(Url),
-    /// A classic script a worker needs now (its main script, `importScripts`): the
+    /// A script a worker needs now (its main script, `importScripts`, and modules): the
     /// asking thread blocks until [`ToPage::Script`] with the same id. Page and worker
     /// threads may ask at the same time, hence the ids.
     LoadScriptSync {
         id: u64,
         url: Url,
+        module: bool,
     },
     /// An `<img>` shows this URL: fetch it and answer with [`HostMsg::ImageLoaded`].
     LoadImage(String),
@@ -523,22 +506,6 @@ pub enum FromPage {
     Storage {
         key: Option<String>,
         value: Option<String>,
-    },
-    /// `new WebSocket(url, protocols)`: the browser connects and answers with
-    /// [`HostMsg::WsOpened`] or [`HostMsg::WsClosed`].
-    WsOpen {
-        id: u32,
-        url: String,
-        protocols: Vec<String>,
-    },
-    WsSend {
-        id: u32,
-        data: oxide_js::WsData,
-    },
-    WsClose {
-        id: u32,
-        code: Option<u16>,
-        reason: String,
     },
     /// Show this element fullscreen (`None`: leave fullscreen). Untrusted: the browser
     /// checks the node and requires a recent user gesture.
@@ -660,6 +627,8 @@ fn decode<T: for<'de> Deserialize<'de>>(buf: &[u8]) -> std::io::Result<T> {
 
 #[cfg(test)]
 mod tests {
+    use oxide_js::idb::{IdbAsk, IdbOp};
+
     use super::*;
 
     #[test]
@@ -719,17 +688,23 @@ mod tests {
                 state: ElementState { hover: Some(NodeId(4)), ..Default::default() },
                 form: FormState::default(),
             },
-            FromPage::Fetch {
-                id: 7,
-                request: FetchRequest {
-                    url: "https://api.example.test/".into(),
-                    method: "POST".into(),
-                    body: Some(vec![BodyPart::Bytes(vec![1, 2, 3]), BodyPart::File { id: FileId(9), start: 1, len: 2 }]),
-                    headers: vec![("x-a".into(), "b".into())],
-                    mode: "cors".into(),
-                    credentials: "include".into(),
+            FromPage::Ask(
+                2,
+                Ask::Fetch {
+                    id: 7,
+                    request: FetchRequest {
+                        url: "https://api.example.test/".into(),
+                        method: "POST".into(),
+                        body: Some(vec![BodyPart::Bytes(vec![1, 2, 3]), BodyPart::File { id: FileId(9), start: 1, len: 2 }]),
+                        headers: vec![("x-a".into(), "b".into())],
+                        mode: "cors".into(),
+                        credentials: "include".into(),
+                        redirect: "follow".into(),
+                        cache: "default".into(),
+                    },
                 },
-            },
+            ),
+            FromPage::Ask(0, Ask::Idb(IdbAsk::Do { tx: 1, req: 2, op: IdbOp::Clear { store: 3 } })),
             FromPage::Log(LogLevel::Error, "boom".into()),
             FromPage::Pong(u64::MAX),
         ];

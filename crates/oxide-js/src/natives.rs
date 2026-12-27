@@ -79,9 +79,10 @@ pub enum HostRequest {
         content_type: String,
         body: Vec<BodyPart>,
     },
-    /// `fetch()` / XHR: answer with [`crate::Runtime::complete_fetch`]. `mode` and
+    /// `fetch()` / XHR: answered by [`crate::HostAnswer::Fetch`]s. `mode` and
     /// `credentials` are the Fetch API's (`cors`/`no-cors`/`same-origin`,
-    /// `omit`/`same-origin`/`include`); the host enforces CORS.
+    /// `omit`/`same-origin`/`include`), as are `redirect` (`follow`/`error`/`manual`) and
+    /// `cache`; the host enforces CORS.
     Fetch {
         id: u32,
         url: String,
@@ -90,7 +91,19 @@ pub enum HostRequest {
         headers: Vec<(String, String)>,
         mode: String,
         credentials: String,
+        redirect: String,
+        cache: String,
     },
+    /// So many bytes of a response's body have been used.
+    FetchTook {
+        id: u32,
+        bytes: u64,
+    },
+    FetchAbort {
+        id: u32,
+    },
+    /// Something for the databases of its site: see [`crate::HostAnswer::Idb`].
+    Idb(crate::idb::IdbAsk),
     /// A `<script src>` was inserted: answer with [`crate::Runtime::run_loaded_script`].
     LoadScript {
         node: NodeId,
@@ -109,8 +122,7 @@ pub enum HostRequest {
         key: Option<String>,
         value: Option<String>,
     },
-    /// `new WebSocket(url, protocols)`: answer with [`crate::Runtime::ws_opened`], then
-    /// messages and finally [`crate::Runtime::ws_closed`].
+    /// `new WebSocket(url, protocols)`: see [`crate::HostAnswer`].
     WsOpen {
         id: u32,
         url: String,
@@ -297,7 +309,11 @@ pub(crate) struct State {
     timers: BinaryHeap<Timer>,
     cancelled: HashSet<u32>,
     next_timer: u32,
-    next_fetch: u32,
+    next_ask: u32,
+    /// `idb.js` has events to fire.
+    pub idb_due: bool,
+    /// It has transactions made in this task.
+    pub idb_fresh: bool,
     start: Instant,
     /// Script elements already executed or requested (so re-insertion doesn't rerun).
     started_scripts: HashSet<NodeId>,
@@ -311,7 +327,6 @@ pub(crate) struct State {
     /// persists them (opaque origins keep them in memory).
     pub local_storage: Vec<(String, String)>,
     pub local_storage_persists: bool,
-    next_socket: u32,
     /// `<canvas>` bitmaps.
     pub canvases: crate::canvas::Canvases,
     /// What they have to draw with.
@@ -447,7 +462,6 @@ pub(crate) fn install_frame(doc: Document, url: Url, viewport: (f32, f32), initi
         s.loaded_from = p.base();
         s.principal = p.principal.clone();
         (s.prefers, s.wants) = (p.prefers, p.wants.clone());
-        s.modules.share_fetcher(&p.modules);
     });
     let realm = LAST.get() + 1;
     LAST.set(realm);
@@ -497,6 +511,7 @@ pub(crate) fn close(realm: u32) {
             s.mutations.clear();
             s.observing = false;
             s.console.clear();
+            (s.idb_due, s.idb_fresh) = (false, false);
         });
     }
     switch(was);
@@ -535,14 +550,15 @@ impl State {
             timers: BinaryHeap::new(),
             cancelled: Default::default(),
             next_timer: 1,
-            next_fetch: 1,
+            next_ask: 1,
+            idb_due: false,
+            idb_fresh: false,
             start: Instant::now(),
             started_scripts: Default::default(),
             inserted_scripts: Vec::new(),
             ce_reactions: Vec::new(),
             local_storage: Vec::new(),
             local_storage_persists: false,
-            next_socket: 1,
             canvases: Default::default(),
             images_out: HashSet::new(),
             image_came: None,
@@ -590,6 +606,17 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 impl State {
+    /// A number for something asked of the browser.
+    pub fn next_ask(&mut self) -> u32 {
+        self.next_ask += 1;
+        self.next_ask - 1
+    }
+
+    /// Whether what the document keeps may stay.
+    pub fn may_store(&self) -> bool {
+        self.principal.is_some() && !self.wants.no_data
+    }
+
     /// Whether the document has the origin of `url`.
     pub fn same_origin(&self, url: &Url) -> bool {
         self.principal.as_ref().is_some_and(|p| p.origin() == url.origin())
@@ -601,7 +628,8 @@ impl State {
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.timers.peek().map(|t| t.due)
+        // (Events of databases wait for nothing but their turn.)
+        if self.idb_due { Some(Instant::now()) } else { self.timers.peek().map(|t| t.due) }
     }
 
     /// Timers due at `now`, re-arming intervals.
@@ -1616,29 +1644,6 @@ fn ls_clear(_: &mut Call) -> Result<Value> {
     Ok(Value::Undefined)
 }
 
-/// `wsOpen(url, protocols)` → the socket's id.
-fn ws_open(c: &mut Call) -> Result<Value> {
-    let url = c.str(0)?;
-    let protocols = c.strs(1)?;
-    Ok(Value::from(with(|st| {
-        let id = st.next_socket;
-        st.next_socket += 1;
-        st.requests.push(HostRequest::WsOpen { id, url, protocols });
-        id
-    })))
-}
-
-/// `wsSend(id, data)`: a string is a text message, a Uint8Array a binary one.
-fn ws_send(c: &mut Call) -> Result<Value> {
-    let id = c.number(0)?.unwrap_or(0.0) as u32;
-    let data = match c.bytes(1)? {
-        Some(b) => WsData::Binary(b),
-        None => WsData::Text(c.str(1)?),
-    };
-    with(|st| st.requests.push(HostRequest::WsSend { id, data }));
-    Ok(Value::Undefined)
-}
-
 /// `imgSource(id)`: what an `<img>` shows, as [`oxide_css::srcset`] chooses it: `[key, url,
 /// density]`, or `null`.
 fn img_source(c: &mut Call) -> Result<Value> {
@@ -1668,19 +1673,9 @@ fn load_image(c: &mut Call) -> Result<Value> {
 /// `data:` URLs past this length aren't sent to the host: no picture comes of them.
 const MAX_IMAGE_URL: usize = 32 << 20;
 
-/// `wsClose(id, code, reason)` (`code` -1: none).
-fn ws_close(c: &mut Call) -> Result<Value> {
-    let id = c.number(0)?.unwrap_or(0.0) as u32;
-    let code = c.number(1)?.unwrap_or(-1.0);
-    let reason = c.str(2)?;
-    let code = (0.0..=65535.0).contains(&code).then_some(code as u16);
-    with(|st| st.requests.push(HostRequest::WsClose { id, code, reason }));
-    Ok(Value::Undefined)
-}
-
 /// `decodeUtf8(bytes)`: a Uint8Array as UTF-8 text (invalid sequences become U+FFFD; a
 /// leading byte-order mark is dropped). Fast path for `Response.text()` and friends.
-fn decode_utf8(c: &mut Call) -> Result<Value> {
+pub(crate) fn decode_utf8(c: &mut Call) -> Result<Value> {
     let bytes = c.bytes(0)?.unwrap_or_default();
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     Ok(s(&String::from_utf8_lossy(bytes)))
@@ -1776,7 +1771,7 @@ fn hub() -> Option<std::sync::Arc<crate::worker::Hub>> {
     with(|st| st.workers.clone())
 }
 
-/// `workerStart(id, url, source, name, navigatorJson)`: starts a worker. `source` is the
+/// `workerStart(id, url, source, name, navigatorJson, module)`: starts a worker. `source` is the
 /// script of a `blob:` URL (else null: the worker fetches `url`). False when workers
 /// aren't available or too many are running.
 fn worker_start(c: &mut Call) -> Result<Value> {
@@ -1785,6 +1780,7 @@ fn worker_start(c: &mut Call) -> Result<Value> {
     let source = c.opt_str(2)?;
     let name = c.str(3)?;
     let navigator = c.str(4)?;
+    let module = c.truthy(5);
     let (Some(hub), Ok(url)) = (hub(), Url::parse(&href)) else { return Ok(Value::from(false)) };
     // Workers run the page's own scripts: same origin, or a blob the page made.
     let same_origin = with(|st| st.same_origin(&url));
@@ -1792,15 +1788,17 @@ fn worker_start(c: &mut Call) -> Result<Value> {
     if !allowed {
         return Ok(Value::from(false));
     }
-    Ok(Value::from(hub.start(id, url, source, name, navigator)))
+    let may_store = with(|st| st.may_store());
+    Ok(Value::from(hub.start(crate::worker::Init { id, url, source, name, navigator, module, may_store })))
 }
 
 fn worker_post(c: &mut Call) -> Result<Value> {
     let id = c.num(0).unwrap_or(0.0) as u32;
     let data = c.str(1)?;
     let ports = crate::worker::ids_arg(c, 2)?;
+    let buffers = c.memories(3)?;
     if let Some(hub) = hub() {
-        hub.page_post(id, data, ports);
+        hub.page_post(id, data, ports, buffers);
     }
     Ok(Value::Undefined)
 }
@@ -1817,8 +1815,9 @@ fn port_send(c: &mut Call) -> Result<Value> {
     let port = c.num(0).unwrap_or(0.0) as u64;
     let data = c.str(1)?;
     let ports = crate::worker::ids_arg(c, 2)?;
+    let buffers = c.memories(3)?;
     if let Some(hub) = hub() {
-        hub.page_port_send(port, data, ports);
+        hub.page_port_send(port, data, ports, buffers);
     }
     Ok(Value::Undefined)
 }
@@ -1857,32 +1856,6 @@ fn log(c: &mut Call) -> Result<Value> {
         }
     });
     Ok(Value::Undefined)
-}
-
-/// `fetch(url, method, headers[k, v, …], mode, credentials, body, binary, layout)` → id.
-fn fetch(c: &mut Call) -> Result<Value> {
-    let url = c.str(0)?;
-    let method = c.str(1)?.to_ascii_uppercase();
-    let headers = c.strs(2)?.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
-    let mode = c.opt_str(3)?.unwrap_or_else(|| "cors".into());
-    let credentials = c.opt_str(4)?.unwrap_or_else(|| "same-origin".into());
-    let body = forms::body(c, 5)?;
-    let id = with(|st| {
-        let id = st.next_fetch;
-        st.next_fetch += 1;
-        let url = st.base().join(&url).map(|u| u.to_string()).unwrap_or(url);
-        st.requests.push(HostRequest::Fetch {
-            id,
-            url,
-            method: if method.is_empty() { "GET".into() } else { method },
-            body,
-            headers,
-            mode,
-            credentials,
-        });
-        id
-    });
-    Ok(Value::from(id))
 }
 
 /// `submit(url, contentType, body, binary, layout)`: a POST form navigation.
@@ -2319,15 +2292,11 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("wants", wants, 0),
         ("pixelRatio", pixel_ratio, 0),
         ("postMessage", post_message, 4),
-        ("decodeUtf8", decode_utf8, 1),
         ("lsGet", ls_get, 1),
         ("lsKeys", ls_keys, 0),
         ("lsSet", ls_set, 2),
         ("lsRemove", ls_remove, 1),
         ("lsClear", ls_clear, 0),
-        ("wsOpen", ws_open, 2),
-        ("wsSend", ws_send, 2),
-        ("wsClose", ws_close, 3),
         ("imgSource", img_source, 1),
         ("loadImage", load_image, 2),
         ("cvReset", cv_reset, 3),
@@ -2359,12 +2328,11 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("clearTimer", clear_timer, 1),
         ("log", log, 2),
         ("randomBytes", random_bytes, 1),
-        ("workerStart", worker_start, 5),
-        ("workerPost", worker_post, 3),
+        ("workerStart", worker_start, 6),
+        ("workerPost", worker_post, 4),
         ("workerTerminate", worker_terminate, 1),
-        ("portSend", port_send, 3),
+        ("portSend", port_send, 4),
         ("newPortId", new_port_id, 0),
-        ("fetch", fetch, 8),
         ("submit", submit, 5),
         ("takeMutations", take_mutations, 0),
         ("setObserving", set_observing, 1),
@@ -2393,6 +2361,7 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
     ];
     [
         table,
+        crate::asks::NATIVES,
         crate::geometry::NATIVES,
         crate::css::NATIVES,
         crate::motion::NATIVES,

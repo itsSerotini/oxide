@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
-use crate::{BodyPart, FetchResponse, HostRequest, LogLevel, Runtime};
+use crate::{BodyPart, FetchResponse, HostAnswer, HostRequest, LogLevel, Runtime};
 
 pub(crate) fn rt(html: &str) -> Runtime {
     Runtime::new(oxide_html::parse(html), Url::parse("https://example.test/dir/page.html").unwrap(), (1024.0, 768.0))
@@ -778,35 +778,34 @@ fn import_maps_resolve_bare_specifiers() {
     assert_eq!(r.eval("got").unwrap(), "VU");
 }
 
-struct Fetcher(std::sync::Mutex<Vec<String>>);
-
-impl crate::ModuleFetcher for Fetcher {
-    fn fetch_module(&self, url: &Url) -> Result<String, String> {
-        self.0.lock().unwrap().push(url.to_string());
-        match url.path() {
-            "/dir/dyn.js" => Ok("import { k } from './k.js'; export const v = 'dyn' + k;".into()),
-            "/dir/k.js" => Ok("export const k = 'K';".into()),
-            _ => Err("HTTP 404".into()),
-        }
-    }
-}
-
 #[test]
-fn dynamic_import_fetches_through_the_host() {
+fn dynamic_imports_dont_hold_the_page_up() {
     let mut r = rt("<body></body>");
-    let f = std::sync::Arc::new(Fetcher(Default::default()));
-    r.set_module_fetcher(f.clone());
     r.run_script(
         None,
-        "import('./dyn.js').then(m => { window.got = m.v; }); import('./nope.js').catch(e => { window.err = String(e); });",
+        "import('./dyn.js').then(m => { window.got = m.v; }); import('./nope.js').catch(e => { window.err = String(e); });
+         window.went = 'on';",
         "t",
     );
+    assert_eq!(module_requests(&mut r), ["https://example.test/dir/dyn.js", "https://example.test/dir/nope.js"]);
+    r.module_loaded("https://example.test/dir/dyn.js", Ok("import { k } from './k.js'; export const v = 'dyn' + k;".into()));
+    assert_eq!(r.eval("went + typeof got").unwrap(), "onundefined");
+    assert_eq!(module_requests(&mut r), ["https://example.test/dir/k.js"]);
+    r.module_loaded("https://example.test/dir/k.js", Ok("export const k = 'K';".into()));
+    r.module_loaded("https://example.test/dir/nope.js", Err("HTTP 404".into()));
     assert_eq!(r.eval("got").unwrap(), "dynK");
     assert!(r.eval("err").unwrap().contains("HTTP 404"));
-    // Already loaded modules aren't fetched again.
-    r.run_script(None, "import('./dyn.js').then(m => { window.again = m.v; });", "t");
+    assert!(!r.modules_pending());
+    // Already loaded modules start at once, and errors of a module reach the promise.
+    r.run_script(
+        None,
+        "import('./dyn.js').then(m => { window.again = m.v; }); import('./bad.js').catch(e => { window.bad = e.message; });",
+        "t",
+    );
     assert_eq!(r.eval("again").unwrap(), "dynK");
-    assert_eq!(f.0.lock().unwrap().len(), 3);
+    r.module_loaded("https://example.test/dir/bad.js", Ok("throw new Error('at start')".into()));
+    assert_eq!(r.eval("bad").unwrap(), "at start");
+    assert_eq!(errors(&mut r), Vec::<String>::new());
 }
 
 #[test]
@@ -1205,7 +1204,7 @@ fn websockets_open_exchange_and_close() {
     );
     let reqs = r.take_requests();
     assert!(reqs.contains(&HostRequest::WsOpen { id: 1, url: "wss://chat.test/room".into(), protocols: vec!["v2".into(), "v1".into()] }));
-    r.ws_opened(1, "v1", "");
+    r.answer(HostAnswer::WsOpened { id: 1, protocol: "v1".into(), extensions: String::new() });
     let sent: Vec<HostRequest> = r.take_requests().into_iter().filter(|q| matches!(q, HostRequest::WsSend { .. })).collect();
     assert_eq!(
         sent,
@@ -1214,11 +1213,11 @@ fn websockets_open_exchange_and_close() {
             HostRequest::WsSend { id: 1, data: crate::WsData::Binary(vec![1, 2, 3]) },
         ]
     );
-    r.ws_message(1, crate::WsData::Text("hello".into()));
-    r.ws_message(1, crate::WsData::Binary(vec![9, 8]));
+    r.answer(HostAnswer::WsMessage { id: 1, data: crate::WsData::Text("hello".into()) });
+    r.answer(HostAnswer::WsMessage { id: 1, data: crate::WsData::Binary(vec![9, 8]) });
     r.eval("ws.close(4000, 'bye')").unwrap();
     assert!(r.take_requests().contains(&HostRequest::WsClose { id: 1, code: Some(4000), reason: "bye".into() }));
-    r.ws_closed(1, 4000, "bye", true, false);
+    r.answer(HostAnswer::WsClosed { id: 1, code: 4000, reason: "bye".into(), clean: true, error: false });
     assert_eq!(errors(&mut r), Vec::<String>::new());
     assert_eq!(
         r.eval("log.join('|')").unwrap(),

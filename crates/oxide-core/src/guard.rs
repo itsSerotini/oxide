@@ -135,6 +135,14 @@ impl Outbox {
         Ok(Self { tx, waiting, broken: AtomicBool::new(false), on_broken: Box::new(on_broken) })
     }
 
+    /// Waits while much waits already: for threads that others don't wait for.
+    pub fn wait_for_room(&self, most: Duration) {
+        let until = Instant::now() + most;
+        while self.waiting.load(Ordering::SeqCst) > OUTBOUND / 2 && !self.broken.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub fn send(&self, frame: Vec<u8>) -> bool {
         if self.broken.load(Ordering::SeqCst) {
             return false;

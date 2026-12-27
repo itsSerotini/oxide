@@ -1,0 +1,532 @@
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+use oxide_js::Blob;
+use oxide_js::idb::*;
+
+use super::*;
+
+/// One thread of a document.
+struct Page {
+    member: Member,
+    rx: Receiver<(u32, IdbReply)>,
+    next: std::cell::Cell<u32>,
+}
+
+fn key(partition: &str, origin: &str) -> StorageKey {
+    StorageKey { partition: partition.into(), origin: origin.into() }
+}
+
+fn text(s: &str) -> Blob {
+    let mut out = vec![0x30];
+    out.extend(s.bytes().map(|b| b + 1));
+    out.push(0);
+    Blob(out)
+}
+
+fn num(n: f64) -> Blob {
+    Blob(number_key(n))
+}
+
+/// A folder that goes with the test.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("oxide-sitedata-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const WAIT: Duration = Duration::from_secs(20);
+
+impl Page {
+    fn new(data: &Arc<SiteData>) -> Self {
+        Self::of(data, key("a.test", "https://a.test"))
+    }
+
+    fn of(data: &Arc<SiteData>, key: StorageKey) -> Self {
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let member = data.join(key, move |client, r| drop(tx.lock().unwrap().send((client, r))));
+        Self { member, rx, next: std::cell::Cell::new(1) }
+    }
+
+    fn id(&self) -> u32 {
+        self.next.replace(self.next.get() + 1)
+    }
+
+    fn ask(&self, ask: IdbAsk) {
+        self.member.ask(0, ask, None);
+    }
+
+    fn hear(&self) -> IdbReply {
+        self.rx.recv_timeout(WAIT).expect("an answer").1
+    }
+
+    fn silent(&self) {
+        let r = self.rx.recv_timeout(Duration::from_millis(150));
+        assert!(r.is_err(), "nothing was to come: {r:?}");
+    }
+
+    fn open(&self, name: &str, version: Option<u64>) -> u32 {
+        let req = self.id();
+        self.ask(IdbAsk::Open { req, kind: IdbKind::Database, name: name.into(), version });
+        req
+    }
+
+    fn act(&self, tx: u32, op: IdbOp) -> u32 {
+        let req = self.id();
+        self.ask(IdbAsk::Do { tx, req, op });
+        req
+    }
+
+    /// The operation's answer, which is the next thing to come.
+    fn done(&self, tx: u32, op: IdbOp) -> std::result::Result<IdbResult, IdbError> {
+        let req = self.act(tx, op);
+        match self.hear() {
+            IdbReply::Done { tx: t, req: r, result } if (t, r) == (tx, req) => result,
+            other => panic!("not an answer to {req}: {other:?}"),
+        }
+    }
+
+    fn begin(&self, conn: u32, stores: &[u64], write: bool) -> u32 {
+        let tx = self.id();
+        self.ask(IdbAsk::Begin { conn, tx, stores: stores.to_vec(), write, strict: false });
+        tx
+    }
+
+    /// The transaction is ended for what the page asked.
+    fn ends(&self, tx: u32, why: &str) {
+        let r = self.hear();
+        assert!(matches!(r, IdbReply::Ended { tx: t, error: Some(_) } if t == tx), "{why}: {r:?}");
+    }
+
+    fn commit(&self, tx: u32) {
+        self.ask(IdbAsk::Commit { tx });
+        assert_eq!(self.hear(), IdbReply::Ended { tx, error: None });
+    }
+
+    /// A database with a store (1, which makes up keys) and an index of it (2).
+    fn made(&self, name: &str) -> u32 {
+        let conn = self.open(name, Some(1));
+        assert_eq!(self.hear(), IdbReply::Upgrade { req: conn, schema: Schema::default(), to: 1 });
+        self.done(conn, store(1, "s", true)).unwrap();
+        self.done(conn, IdbOp::CreateIndex { store: 1, id: 2, name: "i".into(), key_path: "\"x\"".into(), unique: true, multi: false })
+            .unwrap();
+        self.commit(conn);
+        assert!(matches!(self.hear(), IdbReply::Opened { req, .. } if req == conn));
+        conn
+    }
+
+    fn opened(&self, name: &str) -> (u32, Schema) {
+        let conn = self.open(name, None);
+        match self.hear() {
+            IdbReply::Opened { req, schema } if req == conn => (conn, schema),
+            other => panic!("not open: {other:?}"),
+        }
+    }
+
+    fn all(&self, conn: u32) -> Vec<(Blob, Vec<u8>)> {
+        let tx = self.begin(conn, &[1], false);
+        let Ok(IdbResult::Records { records, .. }) = self.done(tx, IdbOp::Scan(scan(1))) else { panic!("no records") };
+        self.commit(tx);
+        records.into_iter().map(|r| (r.primary, r.value.unwrap().0)).collect()
+    }
+}
+
+fn store(id: u64, name: &str, auto: bool) -> IdbOp {
+    IdbOp::CreateStore { id, name: name.into(), key_path: "null".into(), auto }
+}
+
+fn scan(store: u64) -> IdbScan {
+    IdbScan {
+        store,
+        index: None,
+        range: IdbRange::default(),
+        back: false,
+        unique: false,
+        after: None,
+        to: None,
+        skip: 0,
+        limit: u32::MAX,
+        some: false,
+        want: IdbWant::Values,
+    }
+}
+
+fn put(key: Option<Blob>, value: &str, index: Option<Blob>) -> IdbOp {
+    let indexes = index.map(|key| (2, vec![IndexKey { key, hole: None }])).into_iter().collect();
+    IdbOp::Put { store: 1, key, value: Blob(value.as_bytes().to_vec()), add: true, indexes }
+}
+
+fn failed<T: std::fmt::Debug>(r: std::result::Result<T, IdbError>) -> String {
+    r.unwrap_err().name
+}
+
+fn files(dir: &Path) -> Vec<String> {
+    let all = std::fs::read_dir(dir.join("Site Data")).unwrap().flatten();
+    let mut all: Vec<String> = all.map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with("index.db")).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn what_is_kept_is_there_the_next_time() {
+    let dir = Scratch::new();
+    {
+        let data = SiteData::open(Some(&dir.0));
+        let page = Page::new(&data);
+        let conn = page.made("db");
+        let tx = page.begin(conn, &[1], true);
+        assert_eq!(page.done(tx, put(None, "one", Some(text("x")))), Ok(IdbResult::Key(num(1.0))));
+        assert_eq!(page.done(tx, put(Some(num(7.5)), "seven", Some(text("y")))), Ok(IdbResult::Key(num(7.5))));
+        // It goes on after the largest.
+        assert_eq!(page.done(tx, put(None, "eight", None)), Ok(IdbResult::Key(num(8.0))));
+        page.commit(tx);
+        // (Committed with nobody left to hear of it.)
+        let tx = page.begin(conn, &[1], true);
+        page.act(tx, put(Some(text("late")), "late", None));
+        page.ask(IdbAsk::Commit { tx });
+    }
+    let data = SiteData::open(Some(&dir.0));
+    let page = Page::new(&data);
+    let (conn, schema) = page.opened("db");
+    assert_eq!((schema.version, schema.stores.len(), schema.stores[0].indexes.len()), (1, 1, 1));
+    let all = page.all(conn);
+    assert_eq!(
+        all,
+        [(num(1.0), b"one".to_vec()), (num(7.5), b"seven".to_vec()), (num(8.0), b"eight".to_vec()), (text("late"), b"late".to_vec())]
+    );
+    // By the index, backwards.
+    let tx = page.begin(conn, &[1], false);
+    let by = IdbScan { index: Some(2), back: true, want: IdbWant::Keys, ..scan(1) };
+    let Ok(IdbResult::Records { records, more: false }) = page.done(tx, IdbOp::Scan(by)) else { panic!() };
+    let keys: Vec<_> = records.into_iter().map(|r| (r.key, r.primary, r.value)).collect();
+    assert_eq!(keys, [(text("y"), num(7.5), None), (text("x"), num(1.0), None)]);
+    assert_eq!(
+        page.done(tx, IdbOp::Count { store: 1, index: None, range: IdbRange { lower: Some(num(2.0)), ..Default::default() } }),
+        Ok(IdbResult::Count(3))
+    );
+    page.commit(tx);
+    page.ask(IdbAsk::List { req: 900 });
+    assert_eq!(page.hear(), IdbReply::Listed { req: 900, all: vec![("db".into(), 1)] });
+}
+
+#[test]
+fn what_is_aborted_never_was() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    let conn = page.made("db");
+    let tx = page.begin(conn, &[1], true);
+    page.done(tx, put(None, "one", Some(text("x")))).unwrap();
+    assert_eq!(failed(page.done(tx, put(Some(num(1.0)), "again", None))), "ConstraintError");
+    assert_eq!(failed(page.done(tx, put(Some(num(5.0)), "five", Some(text("x"))))), "ConstraintError");
+    // An operation that fails leaves the others.
+    assert_eq!(page.done(tx, IdbOp::Count { store: 1, index: None, range: IdbRange::default() }), Ok(IdbResult::Count(1)));
+    page.ask(IdbAsk::Abort { tx });
+    assert!(matches!(page.hear(), IdbReply::Ended { .. }));
+    assert_eq!(page.all(conn), []);
+    page.ask(IdbAsk::Close { conn });
+    // An upgrade likewise.
+    let up = page.open("db", Some(3));
+    assert!(matches!(page.hear(), IdbReply::Upgrade { to: 3, .. }));
+    page.done(up, IdbOp::DeleteStore { id: 1 }).unwrap();
+    page.ask(IdbAsk::Abort { tx: up });
+    let r = page.hear();
+    assert!(matches!(&r, IdbReply::Ended { tx, error: Some(e) } if *tx == up && e.name == "AbortError"), "{r:?}");
+    let (conn, schema) = page.opened("db");
+    assert_eq!((schema.version, schema.stores.len()), (1, 1));
+    page.ask(IdbAsk::Close { conn });
+    // One that is the database's first leaves none.
+    let up = page.open("new", Some(1));
+    page.hear();
+    page.ask(IdbAsk::Abort { tx: up });
+    page.hear();
+    page.ask(IdbAsk::List { req: 900 });
+    assert_eq!(page.hear(), IdbReply::Listed { req: 900, all: vec![("db".into(), 1)] });
+    // An older version than there is.
+    page.open("db", Some(1));
+    page.hear();
+    let up = page.open("two", Some(2));
+    page.hear();
+    page.commit(up);
+    page.hear();
+    page.open("two", Some(1));
+    assert!(matches!(page.hear(), IdbReply::Failed { error, .. } if error.name == "VersionError"));
+}
+
+#[test]
+fn transactions_take_turns() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    let conn = page.made("db");
+    let first = page.begin(conn, &[1], true);
+    let second = page.begin(conn, &[1], true);
+    let third = page.begin(conn, &[1], false);
+    let late = page.act(second, put(None, "two", None));
+    let count = page.act(third, IdbOp::Count { store: 1, index: None, range: IdbRange::default() });
+    page.silent();
+    page.done(first, put(None, "one", None)).unwrap();
+    page.commit(first);
+    assert_eq!(page.hear(), IdbReply::Done { tx: second, req: late, result: Ok(IdbResult::Key(num(2.0))) });
+    page.silent();
+    page.ask(IdbAsk::Commit { tx: second });
+    assert_eq!(page.hear(), IdbReply::Ended { tx: second, error: None });
+    assert_eq!(page.hear(), IdbReply::Done { tx: third, req: count, result: Ok(IdbResult::Count(2)) });
+}
+
+#[test]
+fn others_are_asked_to_let_go() {
+    let data = SiteData::open(None);
+    let (a, b) = (Page::new(&data), Page::new(&data));
+    let conn = a.made("db");
+    let up = b.open("db", Some(2));
+    assert_eq!(a.hear(), IdbReply::VersionChange { conn, old: 1, new: Some(2) });
+    a.ask(IdbAsk::Heard { conn });
+    assert_eq!(b.hear(), IdbReply::Blocked { req: up, old: 1, new: Some(2) });
+    a.ask(IdbAsk::Close { conn });
+    assert!(matches!(b.hear(), IdbReply::Upgrade { to: 2, .. }));
+    b.commit(up);
+    b.hear();
+    // A document that goes lets go too.
+    let req = a.id();
+    a.ask(IdbAsk::Delete { req, name: "db".into() });
+    assert_eq!(b.hear(), IdbReply::VersionChange { conn: up, old: 2, new: None });
+    drop(b);
+    let mut last = a.hear();
+    if matches!(last, IdbReply::Blocked { .. }) {
+        last = a.hear();
+    }
+    assert_eq!(last, IdbReply::Deleted { req, old: 2 });
+    a.ask(IdbAsk::Delete { req: 901, name: "none".into() });
+    assert_eq!(a.hear(), IdbReply::Deleted { req: 901, old: 0 });
+}
+
+#[test]
+fn a_site_sees_only_its_own() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    page.made("db");
+    for (partition, origin) in
+        [("b.test", "https://a.test"), ("a.test", "https://b.test"), ("a.test", "http://a.test"), ("a.test", "https://a.test:8443")]
+    {
+        let other = Page::of(&data, key(partition, origin));
+        other.ask(IdbAsk::List { req: 1 });
+        assert_eq!(other.hear(), IdbReply::Listed { req: 1, all: vec![] }, "{partition} {origin}");
+        other.made("db");
+    }
+    // Numbers of another document's mean nothing.
+    let other = Page::new(&data);
+    other.ask(IdbAsk::Begin { conn: 1, tx: 2, stores: vec![1], write: true, strict: false });
+    let r = other.hear();
+    assert!(matches!(&r, IdbReply::Ended { tx: 2, error: Some(_) }), "{r:?}");
+}
+
+#[test]
+fn a_page_cannot_do_what_it_may_not() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    let conn = page.made("db");
+    // Nothing for one that reads: it ends.
+    for op in [
+        put(None, "x", None),
+        IdbOp::Clear { store: 1 },
+        IdbOp::Delete { store: 1, range: IdbRange::default() },
+        store(9, "t", false),
+        IdbOp::DeleteStore { id: 1 },
+        IdbOp::DeleteIndex { id: 2 },
+        IdbOp::Count { store: 5, index: None, range: IdbRange::default() },
+        IdbOp::Scan(scan(u64::MAX)),
+        IdbOp::Scan(IdbScan { range: IdbRange { lower: Some(Blob(vec![1, 2, 3])), ..Default::default() }, ..scan(1) }),
+        IdbOp::FillIndex { index: 2, records: vec![(num(1.0), vec![num(1.0)])] },
+    ] {
+        let was = format!("{op:?}");
+        let tx = page.begin(conn, &[1], false);
+        page.act(tx, op);
+        page.ends(tx, &was);
+    }
+    let bad = [vec![], vec![0], vec![0x30], vec![0x30, 1], vec![0x50, 0x50], vec![0x10; 4], vec![0xff], vec![0x30, 0, 0]];
+    for b in bad {
+        for op in [put(Some(Blob(b.clone())), "x", None), put(Some(num(1.0)), "x", Some(Blob(b.clone())))] {
+            let tx = page.begin(conn, &[1], true);
+            page.act(tx, op);
+            page.ends(tx, &format!("{b:?}"));
+        }
+    }
+    // A hole that isn't in its key.
+    for hole in [0, 1, 9, 10, 500, u32::MAX] {
+        let tx = page.begin(conn, &[1], true);
+        page.act(
+            tx,
+            IdbOp::Put {
+                store: 1,
+                key: None,
+                value: Blob(vec![]),
+                add: true,
+                indexes: vec![(2, vec![IndexKey { key: text("k"), hole: Some(hole) }])],
+            },
+        );
+        page.ends(tx, &hole.to_string());
+    }
+    assert_eq!(page.all(conn), []);
+    let tx = page.begin(conn, &[1], true);
+    // Things that aren't there, and numbers that are taken.
+    page.ask(IdbAsk::Commit { tx: 5000 });
+    page.ask(IdbAsk::Abort { tx: 5000 });
+    page.ask(IdbAsk::Close { conn: 5000 });
+    page.ask(IdbAsk::Heard { conn: 5000 });
+    page.ask(IdbAsk::Do { tx: 5000, req: 1, op: IdbOp::Clear { store: 1 } });
+    page.ask(IdbAsk::Begin { conn, tx, stores: vec![1], write: true, strict: false });
+    page.ask(IdbAsk::Open { req: conn, kind: IdbKind::Database, name: "db".into(), version: None });
+    page.ask(IdbAsk::Begin { conn, tx: 6000, stores: vec![], write: true, strict: false });
+    page.ask(IdbAsk::Begin { conn, tx: 6001, stores: vec![404], write: true, strict: false });
+    page.ask(IdbAsk::Open { req: 6002, kind: IdbKind::Database, name: "z".repeat(MAX_NAME + 1), version: Some(1) });
+    page.ask(IdbAsk::Open { req: 6003, kind: IdbKind::Database, name: "z".into(), version: Some(u64::MAX) });
+    // And it all still works.
+    let after = page.act(tx, put(None, "fine", None));
+    loop {
+        if let IdbReply::Done { req, result, .. } = page.hear()
+            && req == after
+        {
+            assert!(result.is_ok(), "{result:?}");
+            break;
+        }
+    }
+}
+
+#[test]
+fn two_windows_share_databases() {
+    let dir = Scratch::new();
+    let (one, two) = (SiteData::open(Some(&dir.0)), SiteData::open(Some(&dir.0)));
+    let (a, b) = (Page::new(&one), Page::new(&two));
+    let ca = a.made("db");
+    let (cb, _) = b.opened("db");
+    // They write by turns.
+    let ta = a.begin(ca, &[1], true);
+    a.done(ta, put(None, "a", None)).unwrap();
+    let tb = b.begin(cb, &[1], true);
+    let rb = b.act(tb, put(None, "b", None));
+    b.silent();
+    a.commit(ta);
+    assert_eq!(b.hear(), IdbReply::Done { tx: tb, req: rb, result: Ok(IdbResult::Key(num(2.0))) });
+    b.commit(tb);
+    assert_eq!(a.all(ca).len(), 2);
+    // A new version waits for the other window.
+    let up = b.id();
+    b.ask(IdbAsk::Close { conn: cb });
+    b.ask(IdbAsk::Open { req: up, kind: IdbKind::Database, name: "db".into(), version: Some(2) });
+    assert_eq!(a.hear(), IdbReply::VersionChange { conn: ca, old: 1, new: Some(2) });
+    a.ask(IdbAsk::Close { conn: ca });
+    let mut r = b.hear();
+    if matches!(r, IdbReply::Blocked { .. }) {
+        r = b.hear();
+    }
+    assert!(matches!(r, IdbReply::Upgrade { to: 2, .. }), "{r:?}");
+    b.done(up, store(3, "t", false)).unwrap();
+    // Meanwhile nobody else comes in.
+    let ca = a.open("db", None);
+    a.silent();
+    b.commit(up);
+    b.hear();
+    let r = a.hear();
+    assert!(matches!(&r, IdbReply::Opened { req, schema } if *req == ca && schema.version == 2 && schema.stores.len() == 2), "{r:?}");
+    // Both have one of the same name made at once.
+    let (na, nb) = (a.open("both", Some(1)), b.open("both", Some(1)));
+    let first = |p: &Page, up: u32| loop {
+        match p.hear() {
+            IdbReply::Upgrade { .. } => {
+                p.done(up, store(1, "s", true)).unwrap();
+                p.commit(up);
+            }
+            IdbReply::Opened { schema, .. } => break schema.stores.len(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!((first(&a, na), first(&b, nb)), (1, 1));
+}
+
+#[test]
+fn what_is_cleared_leaves_the_disk() {
+    let dir = Scratch::new();
+    let (one, two) = (SiteData::open(Some(&dir.0)), SiteData::open(Some(&dir.0)));
+    let (a, b, c) = (Page::new(&one), Page::new(&two), Page::of(&one, key("c.test", "https://c.test")));
+    let ca = a.made("db");
+    let (cb, _) = b.opened("db");
+    let cc = c.made("db");
+    assert!(files(&dir.0).len() >= 4);
+    // One site, here and in the other window.
+    one.clear_site("a.test");
+    assert_eq!(a.hear(), IdbReply::Closed { conn: ca });
+    assert_eq!(b.hear(), IdbReply::Closed { conn: cb });
+    a.ask(IdbAsk::List { req: 1 });
+    assert_eq!(a.hear(), IdbReply::Listed { req: 1, all: vec![] });
+    assert_eq!(c.all(cc), []);
+    // Nothing is older than an hour.
+    one.clear_now(Some(SystemTime::now() + Duration::from_secs(3600)), WAIT);
+    c.ask(IdbAsk::List { req: 2 });
+    assert_eq!(c.hear(), IdbReply::Listed { req: 2, all: vec![("db".into(), 1)] });
+    one.clear_now(None, WAIT);
+    assert_eq!(c.hear(), IdbReply::Closed { conn: cc });
+    let until = std::time::Instant::now() + WAIT;
+    while !files(&dir.0).is_empty() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(files(&dir.0), Vec::<String>::new());
+    // And there is room for new ones.
+    a.made("db");
+}
+
+#[test]
+fn a_site_gets_no_more_than_its_share() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    let conn = page.made("db");
+    let tx = page.begin(conn, &[1], true);
+    let much = Blob(vec![7; 3 << 20]);
+    let mut kept = 0;
+    let refused = loop {
+        let r = page.done(tx, IdbOp::Put { store: 1, key: None, value: much.clone(), add: true, indexes: vec![] });
+        match r {
+            Ok(_) => kept += much.0.len() as u64,
+            Err(e) => break e,
+        }
+        assert!(kept <= SITE + much.0.len() as u64);
+    };
+    assert_eq!(refused.name, "QuotaExceededError");
+    page.ask(IdbAsk::Abort { tx });
+    page.hear();
+    let tx = page.begin(conn, &[1], true);
+    page.done(tx, put(None, "little", None)).unwrap();
+    page.commit(tx);
+    page.ask(IdbAsk::Estimate { req: 1 });
+    let r = page.hear();
+    assert!(matches!(r, IdbReply::Estimated { usage, quota, .. } if usage > 0 && usage < quota && quota <= SITE), "{r:?}");
+}
+
+#[test]
+fn many_operations_are_quick() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    let conn = page.made("db");
+    let start = std::time::Instant::now();
+    let tx = page.begin(conn, &[1], true);
+    for i in 0..20_000 {
+        page.act(tx, put(None, "a value of some length, as they are", Some(num(i as f64))));
+    }
+    for _ in 0..20_000 {
+        page.hear();
+    }
+    page.commit(tx);
+    // (A second here, on a machine with nothing else to do.)
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}

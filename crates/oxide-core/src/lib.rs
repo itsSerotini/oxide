@@ -6,6 +6,7 @@
 //! loader moves into sandboxed renderer processes behind IPC.
 
 pub mod arrange;
+mod asks;
 pub mod bookmark_file;
 pub mod bookmarks;
 pub mod default_browser;
@@ -30,6 +31,7 @@ pub mod sampler;
 pub mod sandbox;
 pub mod script;
 pub mod session;
+pub mod sitedata;
 pub mod storage;
 pub mod svg;
 pub mod updates;

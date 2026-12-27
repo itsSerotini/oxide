@@ -11,11 +11,14 @@
 //! host answers with [`Runtime::complete_fetch`] / [`Runtime::run_loaded_script`].
 //! A runtime is tied to its thread, one per page.
 
+mod asks;
+mod blob;
 mod canvas;
 mod css;
 mod engine;
 mod forms;
 mod geometry;
+pub mod idb;
 mod input;
 mod measure;
 mod modules;
@@ -38,22 +41,26 @@ use url::Url;
 
 use engine::{Engine, Options, Setup, Value};
 
+pub use asks::{FetchHead, FetchPart, HostAnswer};
+pub use blob::Blob;
 pub use css::SheetSource;
+pub use engine::Memory;
 pub use forms::{BodyPart, ChosenFile, FileId, MAX_READ};
 pub use input::FieldRow;
 pub use input::{KeyInput, Modifiers};
-pub use modules::ModuleFetcher;
 pub use natives::{
     CookieStore, HistoryChange, HostRequest, LogLevel, MAX_STATE, MessageSource, MessageTarget, OpenTab, WindowAsk, WsData, may_become,
 };
 pub use ranges::Ends;
-pub use worker::{WorkerEvent, WorkerHost};
+pub use worker::{WorkerEvent, WorkerHost, WorkerInbox};
 
 const PRELUDE: &str = include_str!("prelude.js");
 const CSSOM: &str = include_str!("cssom.js");
 const ANIMATIONS: &str = include_str!("animations.js");
 /// Scripts that take longer than this (parse, compile and run) are logged at info.
 const SLOW_SCRIPT: Duration = Duration::from_millis(100);
+/// How long the events of databases may go on before others get their turn.
+const IDB_TURN: Duration = Duration::from_millis(8);
 
 /// Script `type` values that run as classic scripts (HTML §4.12.1.1).
 pub fn is_classic_script(ty: Option<&str>) -> bool {
@@ -102,7 +109,7 @@ pub fn video_of_key(key: &str) -> Option<NodeId> {
     key.strip_prefix("oxide-video:")?.parse().ok().map(NodeId)
 }
 
-/// A completed network response for `fetch()`/XHR.
+/// A whole network response, for [`Runtime::complete_fetch`].
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FetchResponse {
     pub status: u16,
@@ -190,6 +197,9 @@ impl Runtime {
         let scripts = &[
             (worker::SHARED, "shared.js"),
             (worker::MESSAGING, "messaging.js"),
+            (worker::NET, "net.js"),
+            (worker::IDB, "idb.js"),
+            (worker::CACHES, "caches.js"),
             (CSSOM, "cssom.js"),
             (ANIMATIONS, "animations.js"),
             (forms::FORMS, "forms.js"),
@@ -215,11 +225,13 @@ impl Runtime {
     /// Something from one of this page's workers (see [`WorkerHost::to_page`]).
     pub fn worker_event(&mut self, event: WorkerEvent) {
         match event {
-            WorkerEvent::Message { worker, data, ports } => {
-                self.call_global("__oxide_workerMessage", &[Value::from(worker), Value::from(data), Value::list(ports)]);
+            WorkerEvent::Message { worker, data, ports, buffers } => {
+                let args = [Value::from(worker), Value::from(data), Value::list(ports), Value::list(buffers)];
+                self.call_global("__oxide_workerMessage", &args);
             }
-            WorkerEvent::Port { port, data, ports } => {
-                self.call_global("__oxide_portMessage", &[Value::from(port), Value::from(data), Value::list(ports)]);
+            WorkerEvent::Port { port, data, ports, buffers } => {
+                let args = [Value::from(port), Value::from(data), Value::list(ports), Value::list(buffers)];
+                self.call_global("__oxide_portMessage", &args);
             }
             WorkerEvent::Error { worker, message, filename, load } => {
                 self.call_global(
@@ -266,7 +278,43 @@ impl Runtime {
     /// Same-origin frames share the page's jobs, so it covers their documents too.
     pub(crate) fn run_jobs(&mut self) {
         self.deliver_jobs();
+        // Database transactions made in the task can't be used after it.
+        for realm in natives::realms_where(|st| st.idb_fresh) {
+            self.within(realm, |rt| {
+                natives::with(|st| st.idb_fresh = false);
+                if let Err(e) = rt.engine.call("__oxide_idbEnded", &[]) {
+                    rt.report(&format!("Uncaught {e}"));
+                }
+            });
+        }
         self.start_inserted_scripts();
+    }
+
+    /// Fires the events databases have for the documents, for a while.
+    fn run_idb(&mut self) {
+        let until = Instant::now() + IDB_TURN;
+        for realm in natives::realms_where(|st| st.idb_due) {
+            self.within(realm, |rt| {
+                while Instant::now() < until && natives::with(|st| !st.closed && std::mem::take(&mut st.idb_due)) {
+                    match rt.engine.call("__oxide_idbNext", &[]) {
+                        Ok(more) if !more.truthy() => {}
+                        r => {
+                            natives::with(|st| st.idb_due = true);
+                            r.map_or_else(|e| rt.report(&format!("Uncaught {e}")), drop);
+                        }
+                    }
+                    rt.run_jobs();
+                    rt.progress.task_done();
+                }
+            });
+        }
+    }
+
+    /// What the browser says to something this document asked: `fetch`, a WebSocket, a
+    /// database.
+    pub fn answer(&mut self, answer: HostAnswer) {
+        let (name, args) = answer.call();
+        self.call_global(name, &args);
     }
 
     fn deliver_jobs(&mut self) {
@@ -414,6 +462,7 @@ impl Runtime {
         if self.engine.run_tasks(now) {
             self.run_jobs();
         }
+        self.run_idb();
         let mut fired = 0;
         for realm in natives::realms_where(|st| st.next_deadline().is_some_and(|d| d <= now)) {
             self.within(realm, |rt| {
@@ -431,25 +480,18 @@ impl Runtime {
         fired
     }
 
+    /// All of a response at once.
     pub fn complete_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
+        let mut part = |part| self.answer(HostAnswer::Fetch { id, part });
         match result {
-            Ok(r) => {
-                let headers = Value::list(r.headers.into_iter().flat_map(|(k, v)| [k, v]));
-                self.call_global(
-                    "__oxide_fetchDone",
-                    &[
-                        Value::from(id),
-                        Value::from(true),
-                        Value::from(r.status),
-                        Value::from(r.status_text),
-                        Value::from(r.url),
-                        // Bytes cross into the page as a Uint8Array, so binary bodies stay exact.
-                        Value::Bytes(r.body),
-                        headers,
-                    ],
-                );
+            Ok(FetchResponse { status, status_text, url, body, headers }) => {
+                part(FetchPart::Head(FetchHead { status, status_text, url, headers }));
+                if !body.is_empty() {
+                    part(FetchPart::Data(Blob(body)));
+                }
+                part(FetchPart::End(None));
             }
-            Err(e) => self.call_global("__oxide_fetchDone", &[Value::from(id), Value::from(false), Value::from(e)]),
+            Err(e) => part(FetchPart::End(Some(e))),
         }
     }
 
@@ -645,28 +687,6 @@ impl Runtime {
         self.call_global("__oxide_storageEvent", &[Value::from(key), Value::from(old), Value::from(new), Value::from(url)]);
     }
 
-    /// WebSocket `id` connected: `open`, with the subprotocol and extensions agreed.
-    pub fn ws_opened(&mut self, id: u32, protocol: &str, extensions: &str) {
-        self.call_global("__oxide_ws", &[Value::from(id), Value::from("open"), Value::from(protocol), Value::from(extensions)]);
-    }
-
-    /// A message arrived on WebSocket `id`.
-    pub fn ws_message(&mut self, id: u32, data: WsData) {
-        let data = match data {
-            WsData::Text(t) => Value::Str(t),
-            WsData::Binary(b) => Value::Bytes(b),
-        };
-        self.call_global("__oxide_ws", &[Value::from(id), Value::from("message"), data]);
-    }
-
-    /// WebSocket `id` closed (`error`: it failed, or closed uncleanly).
-    pub fn ws_closed(&mut self, id: u32, code: u16, reason: &str, clean: bool, error: bool) {
-        self.call_global(
-            "__oxide_ws",
-            &[Value::from(id), Value::from("close"), Value::from(code), Value::from(reason), Value::from(clean), Value::from(error)],
-        );
-    }
-
     /// Canvas bitmaps that changed since the last call: (element, width, height,
     /// premultiplied RGBA).
     pub fn take_canvas_frames(&mut self) -> Vec<(NodeId, u32, u32, Vec<u8>)> {
@@ -688,11 +708,6 @@ impl Runtime {
         self.modules().ordered_pending()
     }
 
-    /// Fetches modules for `import()` synchronously (provided by the host).
-    pub fn set_module_fetcher(&mut self, f: std::sync::Arc<dyn ModuleFetcher>) {
-        self.modules().set_fetcher(f);
-    }
-
     fn modules(&self) -> Rc<modules::Modules> {
         natives::with(|st| st.modules.clone())
     }
@@ -700,6 +715,11 @@ impl Runtime {
     /// Loads waiting module graphs, then evaluates the roots that are ready.
     fn drive_modules(&mut self) {
         for done in self.modules().drive(&mut self.engine) {
+            if let Some(import) = done.import {
+                self.engine.finish_import(&import, done.result);
+                self.run_jobs();
+                continue;
+            }
             let ok = match done.result {
                 Ok(module) => match self.engine.evaluate_module(&module) {
                     Ok(p) => {
@@ -913,6 +933,8 @@ pub struct Wants {
     /// The languages they read, the best first (none: Oxide's own).
     pub languages: Vec<String>,
     pub autoplay: Autoplay,
+    /// Nothing the page keeps may stay (`localStorage`, databases, caches).
+    pub no_data: bool,
 }
 
 impl Wants {

@@ -236,7 +236,7 @@ fn terminate_stops_a_worker_and_cross_origin_scripts_are_refused() {
         window.w = new Worker('tick.js');
         w.onmessage = () => { n++; };
         window.refused = (() => { try { new Worker('https://evil.example/w.js'); return 'no'; } catch (e) { return e.name; } })();
-        window.moduleRefused = (() => { try { new Worker('tick.js', { type: 'module' }); return 'no'; } catch (e) { return e.name; } })();
+        window.moduleRefused = (() => { try { new Worker('tick.js', { type: "shared" }); return 'no'; } catch (e) { return e.name; } })();
     "#,
     );
     p.until("n >= 2");

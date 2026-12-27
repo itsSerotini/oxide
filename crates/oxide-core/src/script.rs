@@ -26,13 +26,14 @@ use oxide_css::animate::{Restyled, Timeline, clock};
 use oxide_css::sheets::{SheetPart, same_sheets};
 use oxide_css::{Restyler, StyleContext, Styles, Stylesheet};
 use oxide_html::NodeId;
-use oxide_js::{FetchResponse, LogLevel};
+use oxide_js::{FetchHead, FetchResponse, LogLevel};
 pub use oxide_js::{FieldRow, KeyInput, MessageTarget, Modifiers, WindowAsk};
 use oxide_net::upload::Upload;
-use oxide_net::{Asker, Destination, NetClient, Request};
+use oxide_net::{Asker, CacheUse, Destination, Download, NetClient, Request};
 use url::Url;
 
 use crate::TabId;
+use crate::asks::Asks;
 use crate::devtools::{ConsoleSource, SharedLog};
 use crate::files::Files;
 pub use crate::guard::Queued;
@@ -70,7 +71,7 @@ impl RendererMode {
 
 /// Sends input and replies to one document of a renderer.
 #[derive(Clone)]
-struct PageSender {
+pub(crate) struct PageSender {
     /// The document's number in its renderer.
     doc: u64,
     to: Sink,
@@ -83,16 +84,18 @@ enum Sink {
 }
 
 impl PageSender {
-    fn send(&self, msg: ToPage) -> bool {
+    /// Waits for a renderer that is far behind.
+    pub(crate) fn wait_for_room(&self, most: Duration) {
+        if let Sink::Process(out) = &self.to {
+            out.wait_for_room(most);
+        }
+    }
+
+    pub(crate) fn send(&self, msg: ToPage) -> bool {
         match &self.to {
             Sink::Thread(tx) => match msg {
-                // Thread renderers read cookies and sync modules directly.
-                ToPage::Cookie(_)
-                | ToPage::Module(..)
-                | ToPage::Script(..)
-                | ToPage::FileRead(..)
-                | ToPage::PictureRead(..)
-                | ToPage::Sheet(..) => true,
+                // Thread renderers read cookies and the like directly.
+                ToPage::Cookie(_) | ToPage::Script(..) | ToPage::FileRead(..) | ToPage::PictureRead(..) | ToPage::Sheet(..) => true,
                 msg => tx.send((self.doc, msg)).is_ok(),
             },
             Sink::Process(out) => frame(&(self.doc, msg)).is_ok_and(|f| out.send(f)),
@@ -152,15 +155,15 @@ impl Sized {
     }
 }
 
-/// What the user wants of documents on the page `top`.
-fn wants(net: &NetClient, top: &Url) -> oxide_js::Wants {
+/// What the user wants of documents of the origin of `url` on the page `top`.
+fn wants(net: &NetClient, url: &Url, top: &Url) -> oxide_js::Wants {
     let p = net.policy();
     let autoplay = match p.autoplay_for(top) {
         oxide_net::Autoplay::Allow => oxide_js::Autoplay::Allow,
         oxide_net::Autoplay::Muted => oxide_js::Autoplay::Muted,
         oxide_net::Autoplay::Block => oxide_js::Autoplay::Block,
     };
-    oxide_js::Wants { languages: p.languages.clone(), autoplay }
+    oxide_js::Wants { languages: p.languages.clone(), autoplay, no_data: !p.keeps_data(url, top) }
 }
 
 /// Owned by the loader; dropping it closes the page's renderer (or, for a frame that
@@ -217,7 +220,7 @@ impl ScriptHandle {
 
     /// The user may want something else of pages now.
     pub fn policy_changed(&self, net: &NetClient) {
-        self.send(HostMsg::Wants(wants(net, &self.top)));
+        self.send(HostMsg::Wants(wants(net, self.principal.url(), &self.top)));
     }
 
     /// The navigation whose page this renderer runs.
@@ -309,12 +312,8 @@ impl Link for ThreadLink {
         if self.page.has(url) { self.net.document_cookie(url, &self.asker) } else { String::new() }
     }
 
-    fn load_module(&self, url: &Url) -> Result<String, String> {
-        self.rt.block_on(fetch_module(&self.net, url, self.page.url(), &self.asker))
-    }
-
-    fn load_script(&self, url: &Url) -> Result<String, String> {
-        self.rt.block_on(fetch_script_text(&self.net, url.clone(), self.page.url(), &self.asker))
+    fn load_script(&self, url: &Url, module: bool) -> Result<String, String> {
+        self.rt.block_on(fetch_worker_script(&self.net, url, module, self.page.url(), &self.asker))
     }
 
     fn read_file(&self, file: oxide_js::FileId, start: u64, len: u64) -> Option<Vec<u8>> {
@@ -361,6 +360,7 @@ pub fn spawn(
     watchdog: WatchdogConfig,
     log: Option<SharedLog>,
     storage: Arc<crate::storage::LocalStorage>,
+    site_data: &Arc<crate::sitedata::SiteData>,
     attach: Option<(&ScriptHandle, NodeId)>,
     opened: Option<String>,
     state: Option<String>,
@@ -371,6 +371,7 @@ pub fn spawn(
     }
     // The page's `localStorage`, by the origin the browser knows it has.
     let storage_key = crate::storage::StorageKey::for_page(page.principal.url(), &page.asker.top);
+    let wants = wants(&net, page.principal.url(), &page.asker.top);
     let init = PageInit {
         url: page.url.clone(),
         principal: page.principal.named_by().cloned(),
@@ -379,10 +380,10 @@ pub fn spawn(
         framed: crate::frames::is_frame(tab),
         opened,
         state,
-        local_storage: storage_key.as_ref().map(|k| storage.items(k)),
+        local_storage: storage_key.as_ref().filter(|_| !wants.no_data).map(|k| storage.items(k)),
         document: page.document.clone(),
         media: page.media,
-        wants: wants(&net, &page.asker.top),
+        wants,
         scripts: page.scripts.clone(),
     };
     let (broker_tx, broker_rx) = channel::<BrokerMsg>();
@@ -436,6 +437,19 @@ pub fn spawn(
         }
     });
     let page_for_images = page.clone();
+    let requests = Arc::new(tokio::sync::Semaphore::new(REQUESTS));
+    let databases = storage_key.clone().map(|k| crate::asks::databases(site_data, k, to_page.clone()));
+    let asks = Asks::new(
+        to_page.clone(),
+        net.clone(),
+        rt.clone(),
+        requests.clone(),
+        documents.files.clone(),
+        log.clone(),
+        wake.clone(),
+        &page,
+        databases,
+    );
     let broker = Broker {
         files: documents.files.clone(),
         me: broker_tx.clone(),
@@ -449,7 +463,8 @@ pub fn spawn(
         wake,
         net,
         rt,
-        requests: Arc::new(tokio::sync::Semaphore::new(REQUESTS)),
+        requests,
+        asks,
         history: Rate::new(200, Duration::from_secs(10)),
         to_page: to_page.clone(),
         started: Instant::now(),
@@ -463,7 +478,6 @@ pub fn spawn(
         storage: storage.clone(),
         storage_key: storage_key.clone(),
         storage_id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
-        sockets: Default::default(),
         restyler: Restyler::default(),
         svgs: Default::default(),
         initial_images: crate::image::image_urls(&page_for_images).into_iter().collect(),
@@ -574,6 +588,8 @@ struct Broker {
     events: Events,
     /// Lets so many requests run at a time.
     requests: Arc<tokio::sync::Semaphore>,
+    /// What it and its workers ask of the network and their databases.
+    asks: Asks,
     /// Changes to the tab's history, as many as other browsers take.
     history: Rate,
     wake: Waker,
@@ -593,8 +609,6 @@ struct Broker {
     storage_key: Option<crate::storage::StorageKey>,
     /// This broker's subscription to storage changes.
     storage_id: u64,
-    /// The page's open WebSockets: what to send on each.
-    sockets: std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<(oxide_net::websocket::Outgoing, Option<Ticket>)>>,
     restyler: Restyler,
     /// What each inline <svg> was last rasterised from.
     svgs: crate::svg::SvgCache,
@@ -996,53 +1010,6 @@ impl Broker {
         (self.wake)();
     }
 
-    /// Opens a page's WebSocket on the shared runtime. At most 255 per page; ids are
-    /// the page's own and only name its sockets.
-    fn ws_open(&mut self, id: u32, url: String, protocols: Vec<String>) {
-        use oxide_net::websocket::Incoming;
-        let to_page = self.to_page.clone();
-        let closed = move |code: u16, clean: bool, error: bool| {
-            to_page.send(ToPage::Host(HostMsg::WsClosed { id, code, reason: String::new(), clean, error }));
-        };
-        self.sockets.retain(|_, tx| !tx.is_closed());
-        if self.sockets.contains_key(&id) || self.sockets.len() >= 255 || protocols.len() > 64 {
-            closed(1006, false, true);
-            return;
-        }
-        let Ok(url) = Url::parse(&url) else {
-            closed(1006, false, true);
-            return;
-        };
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.sockets.insert(id, tx);
-        let (net, to_page, asker) = (self.net.clone(), self.to_page.clone(), self.page.asker.clone());
-        let origin = self.page.principal.to_string();
-        let (log, wake) = (self.log.clone(), self.wake.clone());
-        self.rt.spawn(async move {
-            let conn = match net.websocket(&url, &protocols, &origin, &asker).await {
-                Ok(c) => c,
-                Err(e) => {
-                    if let Some(log) = &log {
-                        log.lock().console(LogLevel::Error, ConsoleSource::Browser, &format!("WebSocket connection to {url} failed: {e}"));
-                        wake();
-                    }
-                    to_page.send(ToPage::Host(HostMsg::WsClosed { id, code: 1006, reason: String::new(), clean: false, error: true }));
-                    return;
-                }
-            };
-            to_page.send(ToPage::Host(HostMsg::WsOpened { id, protocol: conn.protocol.clone(), extensions: conn.extensions.clone() }));
-            conn.pump(rx, |msg| {
-                let host = match msg {
-                    Incoming::Text(t) => HostMsg::WsMessage { id, data: oxide_js::WsData::Text(t) },
-                    Incoming::Binary(b) => HostMsg::WsMessage { id, data: oxide_js::WsData::Binary(b) },
-                    Incoming::Closed { code, reason, clean } => HostMsg::WsClosed { id, code, reason, clean, error: !clean },
-                };
-                to_page.send(ToPage::Host(host));
-            })
-            .await;
-        });
-    }
-
     /// Fetches byte range `[start, end)` of `url` for a progressive media element.
     /// Untrusted: validates the URL scheme, caps the byte range and concurrent requests.
     fn media_fetch(&mut self, player: u32, id: u32, url: String, start: u64, end: u64) {
@@ -1238,27 +1205,8 @@ impl Broker {
                 self.events.send(LoadEvent::History { tab: self.tab, nav: self.nav, change });
                 (self.wake)();
             }
-            FromPage::Fetch { id, request } => {
-                let (net, tx, page, asker) =
-                    (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.asker.clone());
-                let (log, wake) = (self.log.clone(), self.wake.clone());
-                let mut request = request;
-                let body = request.body.take().map(|b| self.files.upload(b)).transpose();
-                self.request(held, async move {
-                    let r = match body {
-                        Ok(body) => js_fetch(&net, request, body, Destination::Fetch, &page, &asker).await,
-                        Err(e) => Err(e),
-                    };
-                    // Requests the same-origin policy blocked, as browsers report them.
-                    if let (Err(e), Some(log)) = (&r, &log)
-                        && e.contains("CORS")
-                    {
-                        log.lock().console(LogLevel::Error, ConsoleSource::Browser, e);
-                        wake();
-                    }
-                    tx.send(ToPage::Host(HostMsg::FetchDone(id, r)));
-                });
-            }
+            FromPage::Ask(client, ask) => self.asks.ask(client, ask, held),
+            FromPage::ClientLeft(client) => self.asks.left(client),
             FromPage::LoadScript { node, url } => {
                 let (net, tx, page, asker) =
                     (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.asker.clone());
@@ -1292,21 +1240,12 @@ impl Broker {
                 let parts = self.page.sheet_store.parts(&url);
                 self.to_page.send(ToPage::Sheet(url, parts));
             }
-            // Classic scripts, like `<script src>`: readable cross-origin (`importScripts`).
-            FromPage::LoadScriptSync { id, url } => {
+            FromPage::LoadScriptSync { id, url, module } => {
                 let (net, tx, page, asker) =
                     (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.asker.clone());
                 self.request(held, async move {
-                    let r = fetch_script_text(&net, url, &page, &asker).await;
+                    let r = fetch_worker_script(&net, &url, module, &page, &asker).await;
                     tx.send(ToPage::Script(id, r));
-                });
-            }
-            FromPage::LoadModuleSync(url) => {
-                let (net, tx, page, asker) =
-                    (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.asker.clone());
-                self.request(held, async move {
-                    let r = fetch_module(&net, &url, &page, &asker).await;
-                    tx.send(ToPage::Module(url, r));
                 });
             }
             // A renderer only ever gets its own page's cookies.
@@ -1362,29 +1301,9 @@ impl Broker {
                 (self.wake)();
             }
             FromPage::Pong(_) | FromPage::OutOfMemory => unreachable!("handled in run_batch()"),
-            FromPage::WsOpen { id, url, protocols } => self.ws_open(id, url, protocols),
-            FromPage::WsSend { id, data } => {
-                use oxide_net::websocket::{MAX_MESSAGE, Outgoing};
-                let msg = match data {
-                    oxide_js::WsData::Text(t) if t.len() <= MAX_MESSAGE => Outgoing::Text(t),
-                    oxide_js::WsData::Binary(b) if b.len() <= MAX_MESSAGE => Outgoing::Binary(b),
-                    // Too big: close the socket with "message too big", as a server would.
-                    _ => Outgoing::Close(Some(1009), String::new()),
-                };
-                if let Some(tx) = self.sockets.get(&id) {
-                    let _ = tx.send((msg, held));
-                }
-            }
-            FromPage::WsClose { id, code, reason } => {
-                let code = code.filter(|c| *c == 1000 || (3000..=4999).contains(c));
-                let reason: String = reason.chars().take(123).collect();
-                if let Some(tx) = self.sockets.get(&id) {
-                    let _ = tx.send((oxide_net::websocket::Outgoing::Close(code, reason), held));
-                }
-            }
             FromPage::Storage { key, value } => {
                 // Untrusted: applied to the page's own origin, within its quota.
-                if let Some(sk) = &self.storage_key {
+                if let Some(sk) = self.storage_key.as_ref().filter(|_| self.asks.may_keep()) {
                     let op = match (key, value) {
                         (Some(k), Some(v)) => crate::storage::StorageOp::Set(k, v),
                         (Some(k), None) => crate::storage::StorageOp::Remove(k),
@@ -1707,6 +1626,15 @@ fn check_update(
 /// The fields `js_fetch` needs (the renderer sends them as an IPC `FetchRequest`).
 type JsFetch = FetchRequest;
 
+/// The most a response may be that nobody takes part by part.
+const MAX_WHOLE: usize = 32 << 20;
+
+/// A script for a worker: a classic one, like `<script src>`, readable from any origin
+/// (`importScripts`), or a module.
+async fn fetch_worker_script(net: &NetClient, url: &Url, module: bool, page: &Url, asker: &Asker) -> Result<String, String> {
+    if module { fetch_module(net, url, page, asker).await } else { fetch_script_text(net, url.clone(), page, asker).await }
+}
+
 /// Fetches a module script the way browsers do: in CORS mode (cookies only for the
 /// page's own origin), and only if it's served as JavaScript.
 pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: &Asker) -> Result<String, String> {
@@ -1717,6 +1645,8 @@ pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: 
         headers: Vec::new(),
         mode: "cors".into(),
         credentials: "same-origin".into(),
+        redirect: "follow".into(),
+        cache: "default".into(),
     };
     let r = js_fetch(net, req, None, Destination::Script, page, asker).await?;
     if !(200..300).contains(&r.status) {
@@ -1788,32 +1718,67 @@ fn cors_allows(r: &oxide_net::Response, origin: &str, credentials: bool) -> bool
 /// `what`: a script, or anything else the page fetches.
 async fn js_fetch(
     net: &NetClient,
+    req: JsFetch,
+    body: Option<Upload>,
+    what: Destination,
+    page: &Url,
+    asker: &Asker,
+) -> Result<FetchResponse, String> {
+    let (FetchHead { status, status_text, url, headers }, body) = js_open(net, req, body, what, page, asker).await?;
+    let body = match body {
+        Body::Whole(b) => b,
+        Body::Net(mut d) => {
+            let mut all = Vec::new();
+            while let Some(b) = d.chunk().await.map_err(|e| e.to_string())? {
+                if all.len() + b.len() > MAX_WHOLE {
+                    return Err("it is too large".into());
+                }
+                all.extend_from_slice(&b);
+            }
+            all
+        }
+    };
+    Ok(FetchResponse { status, status_text, url, body, headers })
+}
+
+/// Where the body of a response comes from.
+pub(crate) enum Body {
+    Whole(Vec<u8>),
+    Net(Box<Download>),
+}
+
+/// [`js_fetch`], which gives a response as soon as it begins.
+pub(crate) async fn js_open(
+    net: &NetClient,
     mut req: JsFetch,
     mut body: Option<Upload>,
     what: Destination,
     page: &Url,
     asker: &Asker,
-) -> Result<FetchResponse, String> {
+) -> Result<(FetchHead, Body), String> {
     let mut url = Url::parse(&req.url).map_err(|e| e.to_string())?;
     if url.scheme() == "data" {
         let (b, mime) = crate::image::data_url(url.as_str()).ok_or("invalid data: URL")?;
-        return Ok(FetchResponse {
-            status: 200,
-            status_text: "OK".into(),
-            url: url.to_string(),
-            body: b.to_vec(),
-            headers: vec![("content-type".into(), mime)],
-        });
+        let head = FetchHead { status: 200, status_text: "OK".into(), url: url.to_string(), headers: vec![("content-type".into(), mime)] };
+        return Ok((head, Body::Whole(b.to_vec())));
     }
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("{}: URL scheme is not supported", url.scheme()));
     }
+    let cache = match req.cache.as_str() {
+        "no-store" => CacheUse::NoStore,
+        "reload" => CacheUse::Reload,
+        "no-cache" => CacheUse::NoCache,
+        "force-cache" => CacheUse::Force,
+        "only-if-cached" => CacheUse::Only,
+        _ => CacheUse::Default,
+    };
     let mut method = oxide_net::Method::from_bytes(req.method.as_bytes()).map_err(|_| format!("invalid method {}", req.method))?;
     let mut origin = page.origin().ascii_serialization();
     // Each redirect is a request of its own to the policy: a page's own server may send it
     // anywhere. Once another origin was involved, the response is that origin's to share.
     let (mut crossed, mut way) = (false, Vec::new());
-    let (r, same_origin, opaque, credentials) = loop {
+    let (d, same_origin, opaque, credentials) = loop {
         let here = url.origin() == page.origin();
         crossed |= !here;
         let same_origin = !crossed;
@@ -1868,18 +1833,27 @@ async fn js_fetch(
         request.follow = false;
         request.way.clone_from(&way);
         request.credentials = credentials;
+        request.cache = cache;
         if !same_origin || !matches!(request.method.as_str(), "GET" | "HEAD") {
             request.browser_headers.push(("origin".into(), origin.clone()));
         }
         let time = Duration::from_secs(30) + body.as_ref().map_or(Duration::ZERO, Upload::time);
-        let fetch = net.fetch(request, &|_, _| {});
-        let r = tokio::time::timeout(time, fetch).await.map_err(|_| "timeout".to_string())?.map_err(|e| e.to_string())?;
+        let d = tokio::time::timeout(time, net.open(request)).await.map_err(|_| "timeout".to_string())?.map_err(|e| e.to_string())?;
+        let r = &d.head;
         // What another origin answers is only for pages it lets in, redirects too.
-        if !same_origin && !opaque && !cors_allows(&r, &origin, credentials) {
+        if !same_origin && !opaque && !cors_allows(r, &origin, credentials) {
             return Err(format!("CORS: {url} did not allow access from {origin}"));
         }
-        let next = if r.status.is_redirection() { header(&r, "location") } else { None };
-        let Some(next) = next else { break (r, same_origin, opaque, credentials) };
+        let moved = matches!(r.status.as_u16(), 301 | 302 | 303 | 307 | 308);
+        match req.redirect.as_str() {
+            "error" if moved => return Err(format!("{url} redirects, which the page doesn't want")),
+            // The page may know that there is one, not where it leads.
+            "manual" if moved => {
+                return Ok((FetchHead { url: req.url, ..FetchHead::default() }, Body::Whole(Vec::new())));
+            }
+            _ => {}
+        }
+        let Some(next) = header(r, "location").filter(|_| moved) else { break (d, same_origin, opaque, credentials) };
         way.push(url.clone());
         if way.len() > 20 {
             return Err("too many redirects".into());
@@ -1909,11 +1883,12 @@ async fn js_fetch(
         url = next;
     };
     if opaque {
-        return Ok(FetchResponse { status: 0, status_text: String::new(), url: String::new(), body: Vec::new(), headers: Vec::new() });
+        return Ok((FetchHead::default(), Body::Whole(Vec::new())));
     }
+    let r = &d.head;
     // Cross-origin responses expose only safelisted headers and those the server lists.
     let exposed: Vec<String> =
-        header(&r, "access-control-expose-headers").unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
+        header(r, "access-control-expose-headers").unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
     let visible = |k: &str| {
         same_origin
             || matches!(
@@ -1922,18 +1897,18 @@ async fn js_fetch(
             )
             || exposed.iter().any(|e| e == k || (e == "*" && !credentials))
     };
-    Ok(FetchResponse {
+    let head = FetchHead {
         status: r.status.as_u16(),
         status_text: r.status.canonical_reason().unwrap_or("").to_string(),
         url: r.url.to_string(),
-        body: r.body.to_vec(),
         headers: r
             .headers
             .iter()
             .filter(|(k, _)| k.as_str() != "set-cookie" && k.as_str() != "set-cookie2" && visible(k.as_str()))
             .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
             .collect(),
-    })
+    };
+    Ok((head, Body::Net(Box::new(d))))
 }
 
 /// An `<img crossorigin>`'s file and its media type, if the page may read it: from its own
@@ -1952,6 +1927,8 @@ pub(crate) async fn fetch_cors_image(
         headers: Vec::new(),
         mode: "cors".into(),
         credentials: if credentials { "include" } else { "same-origin" }.into(),
+        redirect: "follow".into(),
+        cache: "default".into(),
     };
     let r = js_fetch(net, req, None, Destination::Image, page, asker).await?;
     if !(200..300).contains(&r.status) {
@@ -2150,6 +2127,7 @@ mod document_tests {
                 Default::default(),
                 None,
                 crate::storage::LocalStorage::open(None),
+                &crate::sitedata::SiteData::open(None),
                 attach,
                 None,
                 None,
@@ -2168,8 +2146,11 @@ mod hostile_tests {
     use super::*;
     use oxide_css::ElementState;
     use oxide_html::FormState;
+    use oxide_js::idb::*;
     use oxide_js::{HistoryChange, MessageTarget, WsData};
     use oxide_media::engine::SinkCmd;
+
+    use crate::ipc::{Ask, Blob};
 
     fn runtime(mode: oxide_net::HttpsMode) -> (tokio::runtime::Runtime, NetClient) {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -2259,9 +2240,59 @@ mod hostile_tests {
             MotionUpdate { seen: seen.into_iter().collect(), scripts }
         }
 
+        fn database(&mut self, id: u32) -> IdbAsk {
+            let bytes = |r: &mut Self| {
+                let long = vec![0x41; 100_000];
+                Blob(r.of(&[&[][..], &[0x10], &[0x50, 0], &[0x30, b'b', 0], &[0x30, 0], &[0x50, 0x50, 0x50], &long]).to_vec())
+            };
+            let (conn, tx, req) = (self.of(&[1, 2, id]), self.of(&[1, 5, 6, id]), self.next() as u32);
+            let (store, index) = (self.of(&[0, 1, 2, u64::MAX]), self.of(&[None, Some(3), Some(u64::MAX)]));
+            let range = IdbRange { lower: Some(bytes(self)), upper: None, lower_open: true, upper_open: false };
+            let name = self.of(&["\"a\"", "", "null", r#""\ud800""#]).to_string();
+            let op = match self.next() % 9 {
+                0 | 1 => {
+                    let indexes = vec![(3, vec![IndexKey { key: bytes(self), hole: self.of(&[None, Some(0), Some(u32::MAX)]) }])];
+                    IdbOp::Put { store, key: Some(bytes(self)), value: bytes(self), add: true, indexes }
+                }
+                2 => IdbOp::Delete { store, range },
+                3 => IdbOp::Count { store, index, range },
+                4 => IdbOp::CreateStore { id: store, name: name.clone(), key_path: "\"-\"".into(), auto: true },
+                5 => IdbOp::CreateIndex { store, id: 3, name: name.clone(), key_path: String::new(), unique: true, multi: true },
+                6 => IdbOp::FillIndex { index: 3, records: vec![(bytes(self), vec![bytes(self); 3])] },
+                7 => IdbOp::DeleteIndex { id: 3 },
+                _ => IdbOp::Scan(IdbScan {
+                    store,
+                    index,
+                    range,
+                    back: self.of(&[true, false]),
+                    unique: true,
+                    after: Some((bytes(self), bytes(self))),
+                    to: Some((bytes(self), None)),
+                    skip: u32::MAX,
+                    limit: u32::MAX,
+                    some: false,
+                    want: IdbWant::Values,
+                }),
+            };
+            match self.next() % 12 {
+                0 | 1 => {
+                    let version = self.of(&[None, Some(1), Some(2), Some(0), Some(u64::MAX)]);
+                    IdbAsk::Open { req: conn, kind: self.of(&[IdbKind::Database, IdbKind::Cache]), name, version }
+                }
+                2 => IdbAsk::Delete { req, name },
+                3 => IdbAsk::List { req },
+                4 => IdbAsk::Close { conn },
+                5 => IdbAsk::Heard { conn },
+                6 => IdbAsk::Begin { conn, tx, stores: vec![store], write: true, strict: true },
+                7 => IdbAsk::Commit { tx },
+                8 => IdbAsk::Abort { tx },
+                _ => IdbAsk::Do { tx, req, op },
+            }
+        }
+
         fn message(&mut self) -> FromPage {
             let (node, id) = (self.node(), self.of(&[0u32, 1, 2, u32::MAX]));
-            match self.next() % 41 {
+            match self.next() % 56 {
                 0 | 1 => {
                     // The state below names more nodes than an empty page has, which ends the
                     // browser's trust: rare, so that most pages live to send the rest.
@@ -2296,17 +2327,19 @@ mod hostile_tests {
                     let post = self.of(&[true, false]).then(|| (self.text(), Vec::new()));
                     FromPage::OpenTab(oxide_js::OpenTab { url: self.url(), target: self.text(), window: 1, post })
                 }
-                5 => FromPage::Fetch {
-                    id,
-                    request: FetchRequest {
+                5 => {
+                    let request = FetchRequest {
                         url: self.url(),
                         method: self.text(),
                         body: None,
                         headers: vec![(self.text(), self.text())],
                         mode: self.text(),
                         credentials: self.text(),
-                    },
-                },
+                        redirect: self.text(),
+                        cache: self.text(),
+                    };
+                    FromPage::Ask(self.of(&[0, 1, u32::MAX]), Ask::Fetch { id, request })
+                }
                 6 => FromPage::LoadScript { node, url: self.url() },
                 7 => FromPage::LoadModule { url: self.url() },
                 8 => FromPage::LoadImage(self.url()),
@@ -2345,9 +2378,13 @@ mod hostile_tests {
                     len: self.next(),
                 },
                 20 => FromPage::Storage { key: Some(self.text()), value: Some(self.text()) },
-                21 => FromPage::WsOpen { id, url: self.url(), protocols: vec![self.text()] },
-                22 => FromPage::WsSend { id, data: WsData::Text(self.text()) },
-                23 => FromPage::WsClose { id, code: Some(self.next() as u16), reason: self.text() },
+                21 => FromPage::Ask(0, Ask::WsOpen { id, url: self.url(), protocols: vec![self.text()] }),
+                22 => FromPage::Ask(id, Ask::WsSend { id, data: WsData::Text(self.text()) }),
+                23 => FromPage::Ask(0, Ask::WsClose { id, code: Some(self.next() as u16), reason: self.text() }),
+                41 => FromPage::Ask(self.of(&[0, 1]), Ask::FetchTook { id, bytes: self.next() }),
+                42 => FromPage::Ask(self.of(&[0, 1]), Ask::FetchAbort { id }),
+                43 => FromPage::ClientLeft(self.of(&[0, 1, u32::MAX])),
+                44..=55 => FromPage::Ask(self.of(&[0, 1]), Ask::Idb(self.database(id))),
                 24 => FromPage::Fullscreen(Some(node)),
                 25 => FromPage::MediaSink { player: id, cmd: SinkCmd::Open { node: node.0 as _ } },
                 26 => {
@@ -2435,6 +2472,7 @@ mod hostile_tests {
                 Default::default(),
                 None,
                 crate::storage::LocalStorage::open(None),
+                &crate::sitedata::SiteData::open(None),
                 None,
                 None,
                 None,
@@ -2586,7 +2624,16 @@ mod hostile_tests {
         let get = |path: &str, headers: Vec<(String, String)>| {
             let url = page.join(path).unwrap().to_string();
             let (mode, credentials) = ("cors".into(), "same-origin".into());
-            let req = FetchRequest { url, method: "GET".into(), body: None, headers, mode, credentials };
+            let req = FetchRequest {
+                url,
+                method: "GET".into(),
+                body: None,
+                headers,
+                mode,
+                credentials,
+                redirect: "follow".into(),
+                cache: "default".into(),
+            };
             rt.block_on(js_fetch(&net, req, None, Destination::Fetch, &page, &Asker::page(&page)))
                 .map(|r| String::from_utf8(r.body).unwrap())
         };

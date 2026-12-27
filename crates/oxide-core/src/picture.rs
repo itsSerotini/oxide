@@ -418,10 +418,7 @@ pub(crate) mod tests {
         fn get_cookie(&self, _: &url::Url) -> String {
             String::new()
         }
-        fn load_module(&self, _: &url::Url) -> Result<String, String> {
-            Err(String::new())
-        }
-        fn load_script(&self, _: &url::Url) -> Result<String, String> {
+        fn load_script(&self, _: &url::Url, _: bool) -> Result<String, String> {
             Err(String::new())
         }
         fn read_file(&self, _: oxide_js::FileId, _: u64, _: u64) -> Option<Vec<u8>> {

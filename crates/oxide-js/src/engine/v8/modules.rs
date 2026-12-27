@@ -22,6 +22,9 @@ struct Data {
 #[derive(Clone)]
 pub(crate) struct Module(Rc<Data>);
 
+/// The promise an `import()` has given its script.
+pub(crate) struct Import(Global<v8::PromiseResolver>);
+
 /// A running (or finished) module: the promise of its completion.
 pub(crate) type Evaluation = Global<v8::Promise>;
 
@@ -133,8 +136,56 @@ impl Engine {
     }
 }
 
-/// `import(spec)`: loads the graph now (blocking on the network if it has to), starts
-/// it, and answers with a promise of its namespace.
+/// Starts a loaded module: a promise of its namespace, or what it is rejected with. `None`:
+/// the script was stopped.
+fn start<'s>(scope: &mut PinScope<'s, '_>, m: &Module) -> Option<Result<Local<'s, v8::Promise>, Local<'s, v8::Value>>> {
+    let started = {
+        v8::tc_scope!(let tc, scope);
+        match evaluate(tc, m) {
+            Some(p) => Ok(Global::new(tc, p)),
+            // Being stopped isn't an exception the page may see.
+            None if tc.has_terminated() => return None,
+            None => Err(tc.exception().map(|e| Global::new(tc, e))),
+        }
+    };
+    Some(match started {
+        Ok(p) => {
+            let namespace = Local::new(scope, &m.0.module).get_module_namespace();
+            let give = v8::Function::builder(|_: &mut PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue| {
+                rv.set(a.data());
+            });
+            let give = give.data(namespace).build(scope)?;
+            Ok(Local::new(scope, &p).then(scope, give)?)
+        }
+        Err(Some(e)) => Err(Local::new(scope, &e)),
+        Err(None) => Err(v8::undefined(scope).into()),
+    })
+}
+
+fn type_error<'s>(scope: &mut PinScope<'s, '_>, message: &str) -> Local<'s, v8::Value> {
+    let message = string(scope, message);
+    v8::Exception::type_error(scope, message)
+}
+
+impl Engine {
+    /// Settles an `import()`, whose modules are there now (or won't be).
+    pub fn finish_import(&mut self, import: &Import, loaded: Result<Module, String>) {
+        let _ = self.attempt(|scope| {
+            let outcome = match loaded {
+                Ok(m) => start(scope, &m)?,
+                Err(e) => Err(type_error(scope, &e)),
+            };
+            let promise = Local::new(scope, &import.0);
+            match outcome {
+                Ok(p) => promise.resolve(scope, p.into()),
+                Err(e) => promise.reject(scope, e),
+            }
+        });
+    }
+}
+
+/// `import(spec)`: starts the module at once if its graph is there (or the loader waits for
+/// it), otherwise when it is.
 pub(super) fn on_dynamic_import<'s, 'i>(
     scope: &mut PinScope<'s, 'i>,
     _: Local<'s, v8::Data>,
@@ -144,40 +195,25 @@ pub(super) fn on_dynamic_import<'s, 'i>(
 ) -> Option<Local<'s, v8::Promise>> {
     let _realm = InRealm::of(scope.get_current_context());
     let (from, spec) = (referrer.to_rust_string_lossy(scope), spec.to_rust_string_lossy(scope));
-    let loaded = match &shared(scope).loader {
-        Some(l) => l.import(&mut Cx { scope }, &from, &spec),
-        None => Err("modules can't be loaded here".into()),
-    };
-    let reason = match loaded.and_then(|m| load(scope, &m).map(|()| m)) {
-        Ok(m) => {
-            let started = {
-                v8::tc_scope!(let tc, scope);
-                match evaluate(tc, &m) {
-                    Some(p) => Ok(Global::new(tc, p)),
-                    // Being stopped isn't an exception the page may see.
-                    None if tc.has_terminated() => return None,
-                    None => Err(tc.exception().map(|e| Global::new(tc, e))),
-                }
-            };
-            match started {
-                Ok(p) => {
-                    let namespace = Local::new(scope, &m.0.module).get_module_namespace();
-                    let give = v8::Function::builder(|_: &mut PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue| {
-                        rv.set(a.data());
-                    });
-                    let give = give.data(namespace).build(scope)?;
-                    return Local::new(scope, &p).then(scope, give);
-                }
-                Err(e) => match e {
-                    Some(e) => Local::new(scope, &e),
-                    None => v8::undefined(scope).into(),
-                },
-            }
+    let mut loaded = Err("modules can't be loaded here".to_string());
+    let loader = shared(scope).loader.clone();
+    if let Some(l) = loader {
+        let missing = l.without_waiting(&mut || {
+            loaded = l.import(&mut Cx { scope }, &from, &spec).and_then(|m| load(scope, &m).map(|()| m));
+        });
+        if missing {
+            let promise = v8::PromiseResolver::new(scope)?;
+            let import = Import(Global::new(scope, promise));
+            l.later(&mut Cx { scope }, &from, &spec, import);
+            return Some(promise.get_promise(scope));
         }
-        Err(message) => {
-            let message = string(scope, &message);
-            v8::Exception::type_error(scope, message)
-        }
+    }
+    let reason = match loaded {
+        Ok(m) => match start(scope, &m)? {
+            Ok(p) => return Some(p),
+            Err(e) => e,
+        },
+        Err(message) => type_error(scope, &message),
     };
     let promise = v8::PromiseResolver::new(scope)?;
     promise.reject(scope, reason);

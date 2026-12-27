@@ -535,8 +535,8 @@ pub(crate) mod nudge {
             }
         }
 
-        pub fn wake(dir: &Path, id: i64) {
-            let Some(name) = name(dir, id) else { return };
+        pub fn wake(dir: &Path, id: i64) -> bool {
+            let Some(name) = name(dir, id) else { return false };
             // SAFETY: the name ends with a zero, and the handle is closed once.
             unsafe {
                 let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
@@ -544,6 +544,7 @@ pub(crate) mod nudge {
                     SetEvent(h);
                     CloseHandle(h);
                 }
+                !h.is_null()
             }
         }
 
@@ -571,7 +572,9 @@ pub(crate) mod nudge {
             }
         }
 
-        pub fn wake(_: &Path, _: i64) {}
+        pub fn wake(_: &Path, _: i64) -> bool {
+            true
+        }
         pub fn let_come_forward(_: Option<u32>) {}
     }
 

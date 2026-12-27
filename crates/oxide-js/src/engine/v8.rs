@@ -5,6 +5,7 @@
 
 mod display;
 mod limits;
+mod memory;
 mod modules;
 mod platform;
 mod realms;
@@ -21,7 +22,8 @@ use v8::{Global, Local, PinScope};
 
 use super::{Error, Loader, MAX_ITEMS, Native, Options, Result, Value};
 use limits::{HEAP_LIMIT, Limits, Stopped};
-pub(crate) use modules::Module;
+pub use memory::Memory;
+pub(crate) use modules::{Import, Module};
 pub(crate) use realms::Setup;
 use realms::{InRealm, PAGE};
 
@@ -447,6 +449,7 @@ fn to_js<'s>(scope: &mut PinScope<'s, '_>, v: &Value) -> Local<'s, v8::Value> {
             let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
             v8::Uint8Array::new(scope, buffer, 0, b.len()).map_or_else(|| v8::null(scope).into(), Into::into)
         }
+        Value::Memory(m) => m.buffer(scope).into(),
         Value::List(l) => {
             let items: Vec<_> = l.iter().map(|v| to_js(scope, v)).collect();
             v8::Array::new_with_elements(scope, &items).into()
@@ -631,6 +634,16 @@ impl<'s> Call<'_, 's, '_> {
             return Ok(contents(a.into()).as_chunks().0.iter().map(|b| f64::from_ne_bytes(*b)).collect());
         }
         self.items(i, |v, scope| v.number_value(scope))
+    }
+
+    /// An array of `Uint8Array`s, as [`Call::bytes`].
+    pub fn all_bytes(&mut self, i: usize) -> Result<Vec<Vec<u8>>> {
+        self.items(i, |v, _| Local::<v8::Uint8Array>::try_from(v).ok().map(|a| contents(a.into())))
+    }
+
+    /// Takes the memory of an array of `ArrayBuffer`s: they are empty afterwards.
+    pub fn memories(&mut self, i: usize) -> Result<Vec<Memory>> {
+        self.items(i, |v, _| Local::<v8::ArrayBuffer>::try_from(v).ok().map(Memory::take))
     }
 
     /// An array of strings; empty if it isn't an object.

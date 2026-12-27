@@ -215,6 +215,7 @@ pub struct Loader {
     old_logs: HashMap<TabId, SharedLog>,
     /// Every origin's `localStorage` (persisted in the profile).
     storage: Arc<crate::storage::LocalStorage>,
+    site_data: Arc<crate::sitedata::SiteData>,
     downloads: crate::downloads::Downloads,
 }
 
@@ -239,6 +240,7 @@ impl Loader {
             NetClient::with_storage(mode, profile)
         };
         let storage = crate::storage::LocalStorage::open(profile.map(|p| p.join("Local Storage.db")).as_deref());
+        let site_data = crate::sitedata::SiteData::open(profile);
         let (tx, rx) = channel();
         let downloads = crate::downloads::Downloads::new(crate::downloads::default_dir(), net.clone(), rt.handle().clone(), wake.clone());
         Ok(Self {
@@ -259,6 +261,7 @@ impl Loader {
             newest: HashMap::new(),
             old_logs: HashMap::new(),
             storage,
+            site_data,
             downloads,
         })
     }
@@ -328,14 +331,17 @@ impl Loader {
         self.hosts.get(&tab).and_then(|h| h.pid())
     }
 
-    /// Deletes every site's `localStorage` ("Clear browsing data", with cookies).
+    /// Deletes what every site keeps: `localStorage`, databases and caches ("Clear browsing
+    /// data", with cookies).
     pub fn clear_site_data(&self) {
         self.storage.clear_all();
+        self.site_data.clear_since(None);
     }
 
-    /// Deletes the `localStorage` of sites that changed theirs at or after `since`.
+    /// Deletes what sites changed at or after `since`.
     pub fn clear_site_data_since(&self, since: std::time::SystemTime) {
         self.storage.clear_since(since);
+        self.site_data.clear_since(Some(since));
     }
 
     /// Another window has deleted cookies, and what sites keep. (It did so on the disk, where
@@ -343,6 +349,7 @@ impl Loader {
     pub fn site_data_was_cleared(&self, since: Option<std::time::SystemTime>) {
         self.net.cookies_were_cleared(since);
         self.storage.read_again();
+        self.site_data.look();
     }
 
     /// Looks for new versions of Oxide from now on, if this one does that; by itself only
@@ -599,6 +606,7 @@ impl Loader {
                         self.watchdog,
                         log,
                         self.storage.clone(),
+                        &self.site_data,
                         attach,
                         self.opened.get(tab).cloned(),
                         state.map(|s| s.to_string()),

@@ -123,7 +123,7 @@ rayon = "1.12"
 # JavaScript and WebAssembly. Pinned exactly: its build script downloads the prebuilt V8
 # of this version (docs/development.md, "Updating V8"), and .cargo/config.toml holds that file's hash.
 v8 = "=158.1.0"
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 # crypto.getRandomValues: the OS CSPRNG (BCryptGenRandom on Windows).
 getrandom = "0.3"
 

@@ -7,27 +7,20 @@
 //!   ([`HostRequest::LoadModule`]) and the load fails for now. When the host answers
 //!   ([`crate::Runtime::module_loaded`]), every waiting root is loaded again. Each round
 //!   discovers one more level of the graph, and siblings are fetched in parallel.
-//! - `import()` can't be retried like that (its promise belongs to the page), so a
-//!   dynamic import of a module that isn't loaded yet fetches it synchronously through
-//!   the [`ModuleFetcher`], blocking the page until the host answers.
+//! - `import()` starts its module at once if its graph is there. Otherwise it becomes a
+//!   root like the others, and its promise is settled when that is ready.
 //!
 //! A module's name in the engine is its URL, which is how relative specifiers resolve
 //! against the importing module and what `import.meta.url` reports.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use oxide_html::{Document, NodeId};
 use url::Url;
 
-use crate::engine::{Cx, Engine, Loader, Module};
+use crate::engine::{Cx, Engine, Import, Loader, Module};
 use crate::natives::{self, HostRequest};
-
-/// Fetches a module's source synchronously, for `import()` (provided by the host).
-pub trait ModuleFetcher: Send + Sync {
-    fn fetch_module(&self, url: &Url) -> Result<String, String>;
-}
 
 enum Entry {
     /// Requested from the host; the answer arrives as [`crate::Runtime::module_loaded`].
@@ -36,8 +29,9 @@ enum Entry {
     Failed(String),
 }
 
-/// A `<script type=module>` whose graph is loading.
+/// A `<script type=module>`, or an `import()`, whose graph is loading.
 struct Root {
+    import: Option<Import>,
     node: Option<NodeId>,
     /// The map key of an external root (`None` for inline: `module` is set at once).
     url: Option<String>,
@@ -59,6 +53,7 @@ enum RootState {
 pub(crate) struct Finished {
     pub node: Option<NodeId>,
     pub events: bool,
+    pub import: Option<Import>,
     pub result: Result<Module, String>,
 }
 
@@ -67,10 +62,7 @@ struct Inner {
     map: HashMap<String, Entry>,
     /// The import map's `imports`, resolved (read once, at the first bare specifier).
     import_map: Option<Vec<(String, String)>>,
-    fetcher: Option<Arc<dyn ModuleFetcher>>,
-    /// Loading a root's graph: missing modules are requested, not fetched synchronously.
-    deferring: bool,
-    /// Modules a deferring load found missing (requested now or earlier).
+    /// Modules a load found missing (requested now or earlier).
     missing: usize,
     roots: Vec<Root>,
 }
@@ -82,15 +74,6 @@ pub(crate) struct Modules {
 }
 
 impl Modules {
-    pub fn set_fetcher(&self, f: Arc<dyn ModuleFetcher>) {
-        self.inner.borrow_mut().fetcher = Some(f);
-    }
-
-    /// Fetches the way another document's modules do.
-    pub fn share_fetcher(&self, other: &Modules) {
-        self.inner.borrow_mut().fetcher = other.inner.borrow().fetcher.clone();
-    }
-
     /// Parser-inserted roots that haven't run yet (`DOMContentLoaded` waits for them).
     pub fn ordered_pending(&self) -> bool {
         self.inner.borrow().roots.iter().any(|r| r.ordered)
@@ -111,7 +94,7 @@ impl Modules {
             Err(e) => {
                 let mut i = self.inner.borrow_mut();
                 let state = RootState::Failed(format!("Failed to load module {url}: {e}"));
-                i.roots.push(Root { node, url: None, module: None, ordered, events: true, state });
+                i.roots.push(Root { import: None, node, url: None, module: None, ordered, events: true, state });
                 return;
             }
         };
@@ -120,7 +103,8 @@ impl Modules {
         {
             let _ = self.insert(&key, src, |src, url| engine.compile_module(src, url));
         }
-        self.inner.borrow_mut().roots.push(Root { node, url: Some(key), module: None, ordered, events: true, state: RootState::Loading });
+        let root = Root { import: None, node, url: Some(key), module: None, ordered, events: true, state: RootState::Loading };
+        self.inner.borrow_mut().roots.push(root);
     }
 
     /// Adds an inline root. Its `import.meta.url` and base URL are the document's.
@@ -130,13 +114,13 @@ impl Modules {
             Ok(m) => (Some(m), RootState::Loading),
             Err(e) => (None, RootState::Failed(format!("{e} (inline module)"))),
         };
-        self.inner.borrow_mut().roots.push(Root { node, url: None, module, ordered, events: false, state });
+        self.inner.borrow_mut().roots.push(Root { import: None, node, url: None, module, ordered, events: false, state });
     }
 
     /// The host answered a [`HostRequest::LoadModule`].
     pub fn arrived(&self, url: &str, source: Result<String, String>, engine: &mut Engine) {
         let Ok(key) = Url::parse(url).map(|u| u.to_string()) else { return };
-        // Only answers to our requests (a synchronous fetch may have beaten it).
+        // Only answers to our requests.
         if matches!(self.inner.borrow().map.get(&key), Some(Entry::Fetching)) {
             let _ = self.insert(&key, source, |src, url| engine.compile_module(src, url));
         }
@@ -169,8 +153,6 @@ impl Modules {
     /// roots that can run now: unordered ones as soon as they're loaded, ordered ones
     /// only after every earlier ordered root.
     pub fn drive(&self, engine: &mut Engine) -> Vec<Finished> {
-        // Page promise jobs run first, so none runs while loads are deferring (an
-        // `import()` in one must fetch synchronously, not be deferred).
         let _ = engine.run_jobs();
         let count = self.inner.borrow().roots.len();
         for i in 0..count {
@@ -206,17 +188,9 @@ impl Modules {
                     }
                 }
             };
-            {
-                let mut inner = self.inner.borrow_mut();
-                inner.deferring = true;
-                inner.missing = 0;
-            }
+            self.inner.borrow_mut().missing = 0;
             let loaded = engine.load_module(&module);
-            let missing = {
-                let mut inner = self.inner.borrow_mut();
-                inner.deferring = false;
-                inner.missing
-            };
+            let missing = self.inner.borrow().missing;
             let state = match loaded {
                 Ok(()) => RootState::Loaded,
                 Err(_) if missing > 0 => RootState::Loading,
@@ -245,7 +219,7 @@ impl Modules {
                 RootState::Failed(e) => Err(e),
                 RootState::Loading => unreachable!("only finished roots get here"),
             };
-            out.push(Finished { node: r.node, events: r.events, result });
+            out.push(Finished { node: r.node, events: r.events, import: r.import, result });
         }
         inner.roots = keep;
         out
@@ -286,42 +260,56 @@ impl Loader for Current {
     fn import(&self, cx: &mut Cx, from: &str, spec: &str) -> Result<Module, String> {
         natives::with(|st| st.modules.clone()).import(cx, from, spec)
     }
+
+    fn without_waiting(&self, f: &mut dyn FnMut()) -> bool {
+        let modules = natives::with(|st| st.modules.clone());
+        modules.inner.borrow_mut().missing = 0;
+        f();
+        modules.inner.borrow().missing > 0
+    }
+
+    fn later(&self, cx: &mut Cx, from: &str, spec: &str, import: Import) {
+        let modules = natives::with(|st| st.modules.clone());
+        // (It was resolved before, or it wouldn't be missing.)
+        let Ok(url) = modules.locate(from, spec, cx) else { return };
+        let root = Root {
+            import: Some(import),
+            node: None,
+            url: Some(url.to_string()),
+            module: None,
+            ordered: false,
+            events: false,
+            state: RootState::Loading,
+        };
+        modules.inner.borrow_mut().roots.push(root);
+    }
 }
 
-impl Loader for Modules {
-    fn import(&self, cx: &mut Cx, from: &str, spec: &str) -> Result<Module, String> {
+impl Modules {
+    /// What `spec` is in the module or script `from`.
+    fn locate(&self, from: &str, spec: &str, cx: &mut Cx) -> Result<Url, String> {
         let base = Url::parse(from).unwrap_or_else(|_| natives::with(|st| st.base()));
-        let url = self.resolve(spec, &base, cx)?;
+        self.resolve(spec, &base, cx)
+    }
+
+    fn import(&self, cx: &mut Cx, from: &str, spec: &str) -> Result<Module, String> {
+        let url = self.locate(from, spec, cx)?;
         if !matches!(url.scheme(), "http" | "https" | "data") {
             return Err(format!("Unsupported module URL scheme: {url}"));
         }
         let key = url.to_string();
-        let (known, deferring, fetcher) = {
-            let inner = self.inner.borrow();
-            let known = match inner.map.get(&key) {
-                Some(Entry::Ready(m)) => Some(Ok(m.clone())),
-                Some(Entry::Failed(e)) => Some(Err(e.clone())),
-                Some(Entry::Fetching) | None => None,
-            };
-            (known, inner.deferring, inner.fetcher.clone())
-        };
-        if let Some(r) = known {
-            return r;
-        }
-        if deferring {
-            let mut inner = self.inner.borrow_mut();
-            inner.missing += 1;
-            if !inner.map.contains_key(&key) {
+        let mut inner = self.inner.borrow_mut();
+        match inner.map.get(&key) {
+            Some(Entry::Ready(m)) => return Ok(m.clone()),
+            Some(Entry::Failed(e)) => return Err(e.clone()),
+            Some(Entry::Fetching) => {}
+            None => {
                 inner.map.insert(key.clone(), Entry::Fetching);
                 natives::with(|st| st.requests.push(HostRequest::LoadModule { url: key.clone() }));
             }
-            return Err(format!("module {key} is still loading"));
         }
-        let source = match fetcher {
-            Some(f) => cx.blocking(|| f.fetch_module(&url)),
-            None => Err("modules can't be fetched here".to_string()),
-        };
-        self.insert(&key, source, |src, url| cx.compile_module(src, url))
+        inner.missing += 1;
+        Err(format!("module {key} is still loading"))
     }
 }
 

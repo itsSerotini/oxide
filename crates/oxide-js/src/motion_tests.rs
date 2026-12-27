@@ -214,7 +214,7 @@ fn languages_come_and_go() {
     run(&mut r, "window.heard = 0; onlanguagechange = () => heard++; addEventListener('languagechange', () => heard++)");
     let own = "navigator.language + '|' + navigator.languages + '|' + (navigator.languages === navigator.languages)";
     expect(&mut r, own, "en-US|en-US,en|true");
-    let wants = |l: &[&str], autoplay| crate::Wants { languages: l.iter().map(|l| l.to_string()).collect(), autoplay };
+    let wants = |l: &[&str], autoplay| crate::Wants { languages: l.iter().map(|l| l.to_string()).collect(), autoplay, no_data: false };
     r.set_wants(wants(&[], crate::Autoplay::Muted));
     r.set_wants(wants(&["en-US", "en"], crate::Autoplay::Muted));
     r.activate();

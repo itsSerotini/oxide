@@ -4,7 +4,7 @@
 //! worker global (`worker.js`) instead of the page's DOM prelude. Engines share no
 //! objects: a message is serialized to a JSON tree by `messaging.js` (structured clone)
 //! and moves between threads as a string, together with the ids of the `MessagePort`s
-//! it transfers.
+//! it transfers and the memory of its `ArrayBuffer`s, which isn't copied.
 //!
 //! The [`Hub`] routes everything. It knows which engine owns each port id: an id is
 //! owned by the engine that allocated it, and moves to the receiving engine when a
@@ -12,11 +12,15 @@
 //! another engine and keep talking (reCAPTCHA creates a channel inside its worker and
 //! transfers one end to the page).
 //!
-//! Limits: no `fetch`/XHR, IndexedDB or WebSockets inside workers yet; transferred
-//! `ArrayBuffer`s are copied, not detached; no shared memory.
+//! What a worker asks of the browser (`asks.rs`) goes to it directly, and so do the answers:
+//! the [`WorkerHost`] gives them to the worker's [`WorkerInbox`]. A page that is busy
+//! holds none of its workers up.
+//!
+//! Limits: no workers inside workers; no shared memory.
 
 use std::cell::RefCell;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,12 +28,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use url::Url;
 
-use crate::LogLevel;
-use crate::engine::{Call, Engine, Native, Options, Result, Stopper, Value};
+use crate::asks::{self, FetchPart, HostAnswer};
+use crate::engine::{Call, Cx, Engine, Loader, Memory, Module, Native, Options, Result, Stopper, Value};
 use crate::forms::{self, FileId};
+use crate::natives::HostRequest;
+use crate::{IDB_TURN, LogLevel};
 
 pub(crate) const MESSAGING: &str = include_str!("messaging.js");
 pub(crate) const SHARED: &str = include_str!("shared.js");
+pub(crate) const NET: &str = include_str!("net.js");
+pub(crate) const IDB: &str = include_str!("idb.js");
+pub(crate) const CACHES: &str = include_str!("caches.js");
 const WORKER_PRELUDE: &str = include_str!("worker.js");
 
 /// Workers one page may have alive at once.
@@ -40,6 +49,17 @@ pub trait WorkerHost: Send + Sync {
     /// Fetches a classic script (a worker's main script or an `importScripts` URL),
     /// blocking the calling thread.
     fn load_script(&self, url: &Url) -> Result<String, String>;
+    /// The same for a module.
+    fn load_module(&self, _url: &Url) -> Result<String, String> {
+        Err("modules can't be loaded here".into())
+    }
+    /// Worker `worker` starts: what the browser answers it goes to `inbox`.
+    fn joined(&self, _worker: u32, _inbox: WorkerInbox) {}
+    /// It has ended.
+    fn left(&self, _worker: u32) {}
+    /// It asks for something: one of the requests a page makes of the network or of
+    /// databases.
+    fn request(&self, _worker: u32, _req: HostRequest) {}
     /// Reads a piece of a file the user gave to the page, blocking the calling thread.
     fn read_file(&self, _id: FileId, _start: u64, _len: u64) -> Option<Vec<u8>> {
         None
@@ -55,23 +75,36 @@ pub trait WorkerHost: Send + Sync {
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkerEvent {
     /// The worker called `postMessage`.
-    Message { worker: u32, data: String, ports: Vec<u64> },
+    Message { worker: u32, data: String, ports: Vec<u64>, buffers: Vec<Memory> },
     /// A message for a port the page owns.
-    Port { port: u64, data: String, ports: Vec<u64> },
+    Port { port: u64, data: String, ports: Vec<u64>, buffers: Vec<Memory> },
     /// An uncaught error in the worker, or (`load`) its script couldn't be fetched.
     Error { worker: u32, message: String, filename: String, load: bool },
+}
+
+/// Where a worker hears what became of its requests.
+#[derive(Clone)]
+pub struct WorkerInbox(Sender<ToWorker>);
+
+impl WorkerInbox {
+    pub fn answer(&self, answer: HostAnswer) {
+        let _ = self.0.send(ToWorker::Answer(answer));
+    }
 }
 
 enum ToWorker {
     Message {
         data: String,
         ports: Vec<u64>,
+        buffers: Vec<Memory>,
     },
     Port {
         port: u64,
         data: String,
         ports: Vec<u64>,
+        buffers: Vec<Memory>,
     },
+    Answer(HostAnswer),
     /// The engine has tasks to run.
     Wake,
     Terminate,
@@ -117,6 +150,10 @@ impl Hub {
         Arc::new(Self { host, state: Mutex::default(), next_port: AtomicU64::new(0) })
     }
 
+    pub(crate) fn host(&self) -> &dyn WorkerHost {
+        &*self.host
+    }
+
     fn lock(&self) -> MutexGuard<'_, HubState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -148,29 +185,28 @@ impl Hub {
         }
     }
 
-    fn port_send(&self, port: u64, data: String, ports: Vec<u64>) {
+    fn port_send(&self, port: u64, data: String, ports: Vec<u64>, buffers: Vec<Memory>) {
         let Some(owner) = self.lock().ports.get(&port).copied() else { return };
         let ids = ports.clone();
         self.route(owner, &ids, move || match owner {
-            Owner::Page => Routed::Page(WorkerEvent::Port { port, data, ports }),
-            Owner::Worker(_) => Routed::Worker(ToWorker::Port { port, data, ports }),
+            Owner::Page => Routed::Page(WorkerEvent::Port { port, data, ports, buffers }),
+            Owner::Worker(_) => Routed::Worker(ToWorker::Port { port, data, ports, buffers }),
         });
     }
 
-    fn post_to_worker(&self, worker: u32, data: String, ports: Vec<u64>) {
+    fn post_to_worker(&self, worker: u32, data: String, ports: Vec<u64>, buffers: Vec<Memory>) {
         let ids = ports.clone();
-        self.route(Owner::Worker(worker), &ids, move || Routed::Worker(ToWorker::Message { data, ports }));
+        self.route(Owner::Worker(worker), &ids, move || Routed::Worker(ToWorker::Message { data, ports, buffers }));
     }
 
-    fn post_to_page(&self, worker: u32, data: String, ports: Vec<u64>) {
+    fn post_to_page(&self, worker: u32, data: String, ports: Vec<u64>, buffers: Vec<Memory>) {
         let ids = ports.clone();
-        self.route(Owner::Page, &ids, move || Routed::Page(WorkerEvent::Message { worker, data, ports }));
+        self.route(Owner::Page, &ids, move || Routed::Page(WorkerEvent::Message { worker, data, ports, buffers }));
     }
 
-    /// Starts worker `id` on a new thread. `source` is the script for `blob:` URLs (the
-    /// page resolved it); otherwise the worker fetches `url` itself. `navigator` is the
-    /// page's navigator as JSON, which the worker's `WorkerNavigator` mirrors.
-    pub(crate) fn start(self: &Arc<Self>, id: u32, url: Url, source: Option<String>, name: String, navigator: String) -> bool {
+    /// Starts a worker on a new thread.
+    pub(crate) fn start(self: &Arc<Self>, init: Init) -> bool {
+        let id = init.id;
         let (tx, rx) = channel();
         {
             let mut st = self.lock();
@@ -179,18 +215,22 @@ impl Hub {
             }
             st.workers.insert(id, Handle { tx: tx.clone(), stopper: None });
         }
+        self.host.joined(id, WorkerInbox(tx.clone()));
         let hub = self.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("oxide-worker-{id}"))
             // Deeply recursive scripts, as on the page thread.
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
-                let init = Init { id, url, name, navigator };
-                run(&hub, init, source, tx, rx);
+                run(&hub, init, tx, rx);
+                STATE.with_borrow_mut(|s| *s = None);
+                INBOX.with_borrow_mut(|i| *i = None);
                 hub.lock().workers.remove(&id);
+                hub.host.left(id);
             });
         if spawned.is_err() {
             self.lock().workers.remove(&id);
+            self.host.left(id);
             return false;
         }
         true
@@ -214,12 +254,12 @@ impl Hub {
         self.new_port(Owner::Page)
     }
 
-    pub(crate) fn page_port_send(&self, port: u64, data: String, ports: Vec<u64>) {
-        self.port_send(port, data, ports);
+    pub(crate) fn page_port_send(&self, port: u64, data: String, ports: Vec<u64>, buffers: Vec<Memory>) {
+        self.port_send(port, data, ports, buffers);
     }
 
-    pub(crate) fn page_post(&self, worker: u32, data: String, ports: Vec<u64>) {
-        self.post_to_worker(worker, data, ports);
+    pub(crate) fn page_post(&self, worker: u32, data: String, ports: Vec<u64>, buffers: Vec<Memory>) {
+        self.post_to_worker(worker, data, ports, buffers);
     }
 }
 
@@ -228,11 +268,19 @@ enum Routed {
     Worker(ToWorker),
 }
 
-struct Init {
-    id: u32,
-    url: Url,
-    name: String,
-    navigator: String,
+/// What a worker starts with.
+pub(crate) struct Init {
+    pub id: u32,
+    pub url: Url,
+    /// The script, if `url` is a `blob:` one, which the page knows; otherwise the worker
+    /// fetches it.
+    pub source: Option<String>,
+    pub name: String,
+    /// The page's navigator as JSON, which the worker's `WorkerNavigator` mirrors.
+    pub navigator: String,
+    pub module: bool,
+    /// Whether its databases and caches may keep anything.
+    pub may_store: bool,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -264,43 +312,117 @@ impl Eq for Timer {}
 
 struct State {
     hub: Arc<Hub>,
-    id: u32,
-    url: Url,
-    name: String,
-    navigator: String,
+    init: Init,
     start: Instant,
     epoch_ms: f64,
     timers: BinaryHeap<Timer>,
     cancelled: HashSet<u32>,
     closing: bool,
+    next_ask: u32,
+    /// `idb.js` has events to fire.
+    idb_due: bool,
+    /// It has transactions made in this task.
+    idb_fresh: bool,
+}
+
+/// What comes to the worker, and what a script that waited for something else has left.
+struct Inbox {
+    rx: Receiver<ToWorker>,
+    left: VecDeque<ToWorker>,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static INBOX: RefCell<Option<Inbox>> = const { RefCell::new(None) };
+}
+
+/// The worker whose thread this is.
+pub(crate) fn here() -> Option<(Arc<Hub>, u32)> {
+    STATE.with_borrow(|s| s.as_ref().map(|s| (s.hub.clone(), s.init.id)))
+}
+
+/// A number for something it asks of the browser.
+pub(crate) fn next_ask() -> u32 {
+    with(|st| {
+        st.next_ask += 1;
+        st.next_ask
+    })
+}
+
+pub(crate) fn idb_due() {
+    with(|st| st.idb_due = true);
+}
+
+pub(crate) fn idb_fresh() {
+    with(|st| st.idb_fresh = true);
+}
+
+pub(crate) fn may_store() -> bool {
+    with(|st| st.init.may_store)
+}
+
+/// The next message, by `until`.
+fn receive(until: Option<Instant>) -> Result<ToWorker, RecvTimeoutError> {
+    INBOX.with_borrow_mut(|i| {
+        let i = i.as_mut().expect("the worker's thread has its inbox");
+        match (i.left.pop_front(), until) {
+            (Some(m), _) => Ok(m),
+            (None, Some(t)) => i.rx.recv_timeout(t.saturating_duration_since(Instant::now())),
+            (None, None) => i.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        }
+    })
+}
+
+/// The worker's modules by URL. It waits for each: nothing of it goes on before they run.
+#[derive(Default)]
+struct Modules(RefCell<HashMap<String, Result<Module, String>>>);
+
+impl Loader for Modules {
+    fn import(&self, cx: &mut Cx, from: &str, spec: &str) -> Result<Module, String> {
+        let base = Url::parse(from).unwrap_or_else(|_| with(|st| st.init.url.clone()));
+        let relative = spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../");
+        let url = if relative { base.join(spec) } else { Url::parse(spec) };
+        let url = url.map_err(|e| format!("Failed to resolve module specifier \"{spec}\": {e}"))?;
+        if !matches!(url.scheme(), "http" | "https" | "data") {
+            return Err(format!("Unsupported module URL scheme: {url}"));
+        }
+        let known = self.0.borrow().get(url.as_str()).cloned();
+        known.unwrap_or_else(|| {
+            let hub = with(|st| st.hub.clone());
+            let source = cx.blocking(|| hub.host.load_module(&url));
+            let module = source
+                .map_err(|e| format!("Failed to load module {url}: {e}"))
+                .and_then(|src| cx.compile_module(&src, url.as_str()).map_err(|e| format!("{e} ({url})")));
+            self.0.borrow_mut().insert(url.into(), module.clone());
+            module
+        })
+    }
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(|s| f(s.as_mut().expect("worker state is installed on this thread")))
 }
 
-fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, tx: Sender<ToWorker>, rx: Receiver<ToWorker>) {
-    let (id, url) = (init.id, init.url.clone());
+fn run(hub: &Arc<Hub>, mut init: Init, tx: Sender<ToWorker>, rx: Receiver<ToWorker>) {
+    let (id, url, source, module) = (init.id, init.url.clone(), init.source.take(), init.module);
     let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
     STATE.with_borrow_mut(|s| {
         *s = Some(State {
             hub: hub.clone(),
-            id,
-            url: init.url,
-            name: init.name,
-            navigator: init.navigator,
+            init,
             start: Instant::now(),
             epoch_ms,
             timers: BinaryHeap::new(),
             cancelled: HashSet::new(),
             closing: false,
+            next_ask: 0,
+            idb_due: false,
+            idb_fresh: false,
         })
     });
-    let mut engine = Engine::new(Options::default());
+    INBOX.with_borrow_mut(|i| *i = Some(Inbox { rx, left: VecDeque::new() }));
+    let modules = Rc::new(Modules::default());
+    let mut engine = Engine::new(Options { loader: Some(modules.clone()), ..Options::default() });
     engine.wake_with(Arc::new(move || drop(tx.send(ToWorker::Wake))));
     match hub.lock().workers.get_mut(&id) {
         Some(h) => h.stopper = Some(engine.stopper()),
@@ -308,21 +430,28 @@ fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, tx: Sender<ToWorker>,
         None => return,
     }
     register(&mut engine);
-    if let Err(e) = [(SHARED, "shared.js"), (MESSAGING, "messaging.js"), (WORKER_PRELUDE, "worker.js")]
-        .into_iter()
-        .try_for_each(|(src, name)| eval(&mut engine, src, name))
-    {
+    let scripts = [
+        (SHARED, "shared.js"),
+        (MESSAGING, "messaging.js"),
+        (NET, "net.js"),
+        (IDB, "idb.js"),
+        (CACHES, "caches.js"),
+        (WORKER_PRELUDE, "worker.js"),
+    ];
+    if let Err(e) = scripts.into_iter().try_for_each(|(src, name)| eval(&mut engine, src, name)) {
         // A broken worker prelude is a bug in Oxide, not in the page.
         hub.host.log(LogLevel::Error, format!("worker setup failed: {e}"));
         return;
     }
     let source = match source {
         Some(s) => Ok(s),
+        None if module => hub.host.load_module(&url),
         None => hub.host.load_script(&url),
     };
     match source {
         Ok(src) => {
-            if let Err(e) = eval(&mut engine, &src, url.as_str()) {
+            let ran = if module { run_module(&mut engine, &modules, &src, &url) } else { eval(&mut engine, &src, url.as_str()) };
+            if let Err(e) = ran {
                 report(&mut engine, &e);
             }
             run_jobs(&mut engine);
@@ -337,39 +466,63 @@ fn run(hub: &Arc<Hub>, init: Init, source: Option<String>, tx: Sender<ToWorker>,
         if with(|st| st.closing) || engine.out_of_memory() {
             break;
         }
-        let timer = with(|st| st.timers.peek().map(|t| t.due));
-        let next = [timer, engine.next_task()].into_iter().flatten().min();
-        let msg = match next {
-            Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(m) => Some(m),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
-            },
-            None => match rx.recv() {
-                Ok(m) => Some(m),
-                Err(_) => break,
-            },
+        let (timer, idb) = with(|st| (st.timers.peek().map(|t| t.due), st.idb_due));
+        let next = [timer, engine.next_task(), idb.then(Instant::now)].into_iter().flatten().min();
+        let msg = match receive(next) {
+            Ok(m) => Some(m),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
         match msg {
             Some(ToWorker::Terminate) => break,
-            Some(ToWorker::Message { data, ports }) => {
-                let ports = Value::list(ports);
-                call(&mut engine, "__oxide_message", &[Value::from(data), ports]);
+            Some(ToWorker::Message { data, ports, buffers }) => {
+                call(&mut engine, "__oxide_message", &[Value::from(data), Value::list(ports), Value::list(buffers)]);
             }
-            Some(ToWorker::Port { port, data, ports }) => {
-                let ports = Value::list(ports);
-                call(&mut engine, "__oxide_portMessage", &[Value::from(port), Value::from(data), ports]);
+            Some(ToWorker::Port { port, data, ports, buffers }) => {
+                let args = [Value::from(port), Value::from(data), Value::list(ports), Value::list(buffers)];
+                call(&mut engine, "__oxide_portMessage", &args);
+            }
+            Some(ToWorker::Answer(answer)) => {
+                let (name, args) = answer.call();
+                call(&mut engine, name, &args);
             }
             Some(ToWorker::Wake) | None => {}
         }
         if engine.run_tasks(Instant::now()) {
             run_jobs(&mut engine);
         }
+        run_idb(&mut engine);
         for timer in due_timers(Instant::now()) {
-            call(&mut engine, "__oxide_fireTimer", &[Value::from(timer)]);
+            if !with(|st| st.closing) {
+                call(&mut engine, "__oxide_fireTimer", &[Value::from(timer)]);
+            }
         }
     }
-    STATE.with_borrow_mut(|s| *s = None);
+}
+
+/// Loads a module worker's modules, and runs them.
+fn run_module(engine: &mut Engine, modules: &Modules, src: &str, url: &Url) -> Result<(), String> {
+    let module = engine.compile_module(src, url.as_str())?;
+    modules.0.borrow_mut().insert(url.to_string(), Ok(module.clone()));
+    engine.load_module(&module)?;
+    let done = engine.evaluate_module(&module)?;
+    run_jobs(engine);
+    engine.rejection(&done).map_or(Ok(()), Err)
+}
+
+/// Fires the events databases have for the worker, for a while.
+fn run_idb(engine: &mut Engine) {
+    let until = Instant::now() + IDB_TURN;
+    while Instant::now() < until && with(|st| !st.closing && std::mem::take(&mut st.idb_due)) {
+        match engine.call("__oxide_idbNext", &[]) {
+            Ok(more) if !more.truthy() => {}
+            r => {
+                idb_due();
+                r.map_or_else(|e| report(engine, &e), drop);
+            }
+        }
+        run_jobs(engine);
+    }
 }
 
 /// Takes the timers due at `now` (intervals are rescheduled; cleared ones dropped).
@@ -399,6 +552,12 @@ fn run_jobs(engine: &mut Engine) {
     if let Err(e) = engine.run_jobs() {
         report(engine, &format!("(in promise) {e}"));
     }
+    // Database transactions made in the task can't be used after it.
+    if with(|st| std::mem::take(&mut st.idb_fresh))
+        && let Err(e) = engine.call("__oxide_idbEnded", &[])
+    {
+        report(engine, &e);
+    }
 }
 
 /// Calls a host entry point of the worker global, then runs promise jobs.
@@ -412,7 +571,7 @@ fn call(engine: &mut Engine, name: &str, args: &[Value]) {
 /// An uncaught error: `error` fires at the worker's global; unless a handler cancels
 /// it, it's logged and fires at the page's `Worker` object too.
 fn report(engine: &mut Engine, message: &str) {
-    let (hub, id, url) = with(|st| (st.hub.clone(), st.id, st.url.to_string()));
+    let (hub, id, url) = with(|st| (st.hub.clone(), st.init.id, st.init.url.to_string()));
     // No handler cancelled it (or there's no `__oxide_error` yet: `undefined`).
     let args = [Value::from(message), Value::from(url.as_str()), Value::from(0), Value::from(0)];
     let forward = engine.call("__oxide_error", &args).map_or(true, |v| v == Value::Undefined || v.truthy());
@@ -490,8 +649,9 @@ fn clear_timer(c: &mut Call) -> Result<Value> {
 fn post_to_parent(c: &mut Call) -> Result<Value> {
     let data = c.str(0)?;
     let ports = ids_arg(c, 1)?;
-    let (hub, id) = with(|st| (st.hub.clone(), st.id));
-    hub.post_to_page(id, data, ports);
+    let buffers = c.memories(2)?;
+    let (hub, id) = with(|st| (st.hub.clone(), st.init.id));
+    hub.post_to_page(id, data, ports, buffers);
     Ok(Value::Undefined)
 }
 
@@ -499,13 +659,14 @@ fn port_send(c: &mut Call) -> Result<Value> {
     let port = num_arg(c, 0) as u64;
     let data = c.str(1)?;
     let ports = ids_arg(c, 2)?;
+    let buffers = c.memories(3)?;
     let hub = with(|st| st.hub.clone());
-    hub.port_send(port, data, ports);
+    hub.port_send(port, data, ports, buffers);
     Ok(Value::Undefined)
 }
 
 fn new_port_id(_: &mut Call) -> Result<Value> {
-    let (hub, id) = with(|st| (st.hub.clone(), st.id));
+    let (hub, id) = with(|st| (st.hub.clone(), st.init.id));
     Ok(Value::from(hub.new_port(Owner::Worker(id)) as f64))
 }
 
@@ -516,12 +677,62 @@ fn read_file(c: &mut Call) -> Result<Value> {
     Ok(c.blocking(|| hub.host.read_file(id, start, len)).map_or(Value::Null, Value::Bytes))
 }
 
+/// `fetchSync(…as fetch, timeout)`: the script waits for all of the response: `[status, text,
+/// url, headers, body]`, or why there is none. Whatever else comes meanwhile waits too.
+fn fetch_sync(c: &mut Call) -> Result<Value> {
+    let req = asks::fetch_request(c)?;
+    let HostRequest::Fetch { id, .. } = req else { return Ok(Value::Null) };
+    let most = Duration::from_secs_f64(num_arg(c, 10).clamp(0.0, 1e9) / 1000.0);
+    let until = (most > Duration::ZERO).then(|| Instant::now() + most);
+    let (hub, me) = with(|st| (st.hub.clone(), st.init.id));
+    hub.host.request(me, req);
+    let got = c.blocking(|| {
+        let (mut head, mut body, mut others) = (None, Vec::new(), VecDeque::new());
+        let out = loop {
+            match receive(until) {
+                Ok(ToWorker::Answer(HostAnswer::Fetch { id: of, part })) if of == id => match part {
+                    FetchPart::Head(h) => head = Some(h),
+                    FetchPart::Data(b) => {
+                        hub.host.request(me, HostRequest::FetchTook { id, bytes: b.0.len() as u64 });
+                        body.extend(b.0);
+                    }
+                    FetchPart::End(None) => break head.take().map(|h| (h, body)).ok_or_else(|| "no response".to_string()),
+                    FetchPart::End(Some(e)) => break Err(e),
+                },
+                Ok(ToWorker::Terminate) => {
+                    others.push_front(ToWorker::Terminate);
+                    break Err("the worker ends".into());
+                }
+                Ok(m) => others.push_back(m),
+                Err(RecvTimeoutError::Timeout) => {
+                    hub.host.request(me, HostRequest::FetchAbort { id });
+                    break Err("timeout".into());
+                }
+                Err(RecvTimeoutError::Disconnected) => break Err("the page is gone".into()),
+            }
+        };
+        INBOX.with_borrow_mut(|i| {
+            let left = &mut i.as_mut().expect("the worker's thread has its inbox").left;
+            others.append(left);
+            *left = others;
+        });
+        out
+    });
+    Ok(match got {
+        Ok((h, body)) => {
+            let headers = Value::list(h.headers.into_iter().flat_map(|(k, v)| [k, v]));
+            Value::List(vec![h.status.into(), h.status_text.into(), h.url.into(), headers, body.into()])
+        }
+        Err(e) => e.into(),
+    })
+}
+
 /// `importScripts(url)`: fetches and runs one classic script in the worker's global
 /// scope. Returns null, or the network error as a string (worker.js throws a
 /// `NetworkError`); the script's own exceptions propagate.
 fn import_script(c: &mut Call) -> Result<Value> {
     let spec = c.str(0)?;
-    let (hub, base) = with(|st| (st.hub.clone(), st.url.clone()));
+    let (hub, base) = with(|st| (st.hub.clone(), st.init.url.clone()));
     let url = match base.join(&spec) {
         Ok(u) if matches!(u.scheme(), "http" | "https" | "data") => u,
         Ok(u) => return Ok(Value::from(format!("importScripts: unsupported URL {u}"))),
@@ -541,7 +752,7 @@ fn import_script(c: &mut Call) -> Result<Value> {
 fn uncaught(c: &mut Call) -> Result<Value> {
     let message = c.str(0)?;
     let stack = c.str(1)?;
-    let (hub, id, url) = with(|st| (st.hub.clone(), st.id, st.url.to_string()));
+    let (hub, id, url) = with(|st| (st.hub.clone(), st.init.id, st.init.url.to_string()));
     forward_uncaught(&hub, id, &url, &message, &stack);
     Ok(Value::Undefined)
 }
@@ -552,9 +763,9 @@ fn close(_: &mut Call) -> Result<Value> {
 }
 
 fn info(_: &mut Call) -> Result<Value> {
-    let (url, name, nav) = with(|st| (st.url.to_string(), st.name.clone(), st.navigator.clone()));
-    let items = [url, name, nav].map(Value::from);
-    Ok(Value::list(items))
+    let (url, name, nav) = with(|st| (st.init.url.to_string(), st.init.name.clone(), st.init.navigator.clone()));
+    let module = with(|st| st.init.module);
+    Ok(Value::list([Value::from(url), name.into(), nav.into(), module.into()]))
 }
 
 fn register(engine: &mut Engine) {
@@ -564,8 +775,9 @@ fn register(engine: &mut Engine) {
         ("timeOrigin", time_origin, 0),
         ("setTimer", set_timer, 3),
         ("clearTimer", clear_timer, 1),
-        ("postToParent", post_to_parent, 2),
-        ("portSend", port_send, 3),
+        ("postToParent", post_to_parent, 3),
+        ("portSend", port_send, 4),
+        ("fetchSync", fetch_sync, 11),
         ("newPortId", new_port_id, 0),
         ("importScript", import_script, 1),
         ("readFile", read_file, 3),
@@ -574,5 +786,5 @@ fn register(engine: &mut Engine) {
         ("uncaught", uncaught, 2),
         ("info", info, 0),
     ];
-    engine.register("__oxide", &[table, crate::text::NATIVES].concat());
+    engine.register("__oxide", &[table, crate::asks::NATIVES, crate::text::NATIVES].concat());
 }

@@ -12,7 +12,8 @@ mod v8;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub(crate) use self::v8::{Call, Cx, Engine, Module, Setup, Stopper};
+pub use self::v8::Memory;
+pub(crate) use self::v8::{Call, Cx, Engine, Import, Module, Setup, Stopper};
 
 /// A native function, called from script.
 pub(crate) type Native = fn(&mut Call) -> Result<Value>;
@@ -20,7 +21,7 @@ pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// How a new [`Engine`] is set up.
 pub(crate) struct Options {
-    /// Finds imported modules. Without one, every import fails (workers).
+    /// Finds imported modules. Without one, every import fails.
     pub loader: Option<Rc<dyn Loader>>,
     /// How long one task may run script before it's stopped (see [`crate::SCRIPT_BUDGET`]).
     pub budget: Duration,
@@ -39,6 +40,16 @@ pub(crate) trait Loader {
     /// The module `specifier` names when imported by the module or script called `from`.
     /// `Err` is the message of the `TypeError` the import fails with.
     fn import(&self, cx: &mut Cx, from: &str, specifier: &str) -> Result<Module, String>;
+
+    /// Runs `f`, which imports. Modules that aren't there yet are asked for meanwhile, not
+    /// waited for: whether there were any.
+    fn without_waiting(&self, f: &mut dyn FnMut()) -> bool {
+        f();
+        false
+    }
+
+    /// `import(specifier)` in `from`, once its modules are there.
+    fn later(&self, _cx: &mut Cx, _from: &str, _specifier: &str, _import: Import) {}
 }
 
 /// Plain data crossing between Rust and script.
@@ -51,6 +62,8 @@ pub(crate) enum Value {
     Str(String),
     /// A `Uint8Array` with its own buffer.
     Bytes(Vec<u8>),
+    /// An `ArrayBuffer` of this memory, which isn't copied.
+    Memory(Memory),
     List(Vec<Value>),
 }
 
@@ -66,7 +79,7 @@ impl Value {
             Self::Bool(b) => *b,
             Self::Num(n) => *n != 0.0 && !n.is_nan(),
             Self::Str(s) => !s.is_empty(),
-            Self::Bytes(_) | Self::List(_) => true,
+            Self::Bytes(_) | Self::Memory(_) | Self::List(_) => true,
         }
     }
 }
@@ -103,6 +116,11 @@ impl From<&String> for Value {
 impl From<String> for Value {
     fn from(v: String) -> Self {
         Self::Str(v)
+    }
+}
+impl From<Memory> for Value {
+    fn from(v: Memory) -> Self {
+        Self::Memory(v)
     }
 }
 impl From<Vec<u8>> for Value {

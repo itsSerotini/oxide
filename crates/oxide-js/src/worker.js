@@ -1,5 +1,4 @@
 // Dedicated Web Worker global environment built on the native `__oxide` host bridge.
-// Not yet available in workers: fetch, XMLHttpRequest, indexedDB, caches, WebSocket.
 (function (global) {
   'use strict';
   const O = global.__oxide;
@@ -107,6 +106,7 @@
       this.isTrusted = false;
       def(this, '_stop', false);
       def(this, '_stopNow', false);
+      def(this, '_threw', false);
     }
     preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
     stopPropagation() { this._stop = true; }
@@ -148,6 +148,18 @@
     }
   }
 
+  class ProgressEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.lengthComputable = !!init.lengthComputable;
+      this.loaded = Number(init.loaded) || 0;
+      this.total = Number(init.total) || 0;
+    }
+  }
+  class PromiseRejectionEvent extends Event {
+    constructor(type, init = {}) { super(type, init); this.promise = init.promise; this.reason = init.reason; }
+  }
+
   const listeners = new WeakMap(); // target -> Map(type -> [{fn, capture, once}])
   function listenerMap(target, create) {
     let m = listeners.get(target);
@@ -166,10 +178,13 @@
       const t = String(type);
       const capture = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
       const once = !!(opts && typeof opts === 'object' && opts.once);
+      const signal = opts && typeof opts === 'object' ? opts.signal : undefined;
+      if (signal && signal.aborted) return;
       const m = listenerMap(target, true);
       const list = m.get(t) || [];
       if (!list.some((l) => l.fn === fn && l.capture === capture)) {
         list.push({ fn, capture, once });
+        if (signal) signal.addEventListener('abort', () => EventTarget.prototype.removeEventListener.call(target, t, fn, capture), { once: true });
       }
       m.set(t, list);
     }
@@ -187,31 +202,60 @@
     }
   }
 
-  function dispatch(target, ev) {
-    ev.target = target;
+  const UP = Symbol('parent'); // of a database request: see idb.js
+  const handlerProps = new WeakMap(); // target -> Map(type -> fn) for `x.onload = …`
+  // `on…` properties.
+  function handlers(proto, types) {
+    for (const t of types) Object.defineProperty(proto, 'on' + t, {
+      get() { const m = handlerProps.get(this); return (m && m.get(t)) || null; },
+      set(fn) { let m = handlerProps.get(this); if (!m) { m = new Map(); handlerProps.set(this, m); } m.set(t, typeof fn === 'function' ? fn : null); },
+      configurable: true, enumerable: true,
+    });
+  }
+  const fire = (target, ev) => { ev.isTrusted = true; return dispatch(target, ev); };
+
+  function invoke(target, ev, phase) {
     ev.currentTarget = target;
-    ev.eventPhase = 2;
-    ev._stop = false;
-    ev._stopNow = false;
+    ev.eventPhase = phase;
     const m = listenerMap(target, false);
     const list = m && m.get(ev.type) ? m.get(ev.type).slice() : [];
     for (let i = 0; i < list.length; i++) {
       const l = list[i];
+      if ((phase === 1 && !l.capture) || (phase === 3 && l.capture)) continue;
       if (l.once) EventTarget.prototype.removeEventListener.call(target, ev.type, l.fn, l.capture);
       try {
         if (typeof l.fn === 'function') l.fn.call(target, ev);
         else if (l.fn && typeof l.fn.handleEvent === 'function') l.fn.handleEvent(ev);
       } catch (e) {
+        ev._threw = true;
         reportError(e);
       }
-      if (ev._stopNow) break;
+      if (ev._stopNow) return;
     }
+    const handler = phase !== 1 && handlerProps.get(target)?.get(ev.type);
+    if (!handler) return;
+    try {
+      if (handler.call(target, ev) === false) ev.preventDefault();
+    } catch (e) {
+      ev._threw = true;
+      reportError(e);
+    }
+  }
+
+  function dispatch(target, ev) {
+    ev.target = target;
+    const path = [];
+    for (let t = target; t; t = t[UP]) path.push(t);
+    for (let i = path.length - 1; i > 0 && !ev._stop; i--) invoke(path[i], ev, 1);
+    if (!ev._stop) invoke(target, ev, 2);
+    if (ev.bubbles) for (let i = 1; i < path.length && !ev._stop; i++) invoke(path[i], ev, 3);
+    ev._stop = false;
     ev.currentTarget = null;
     ev.eventPhase = 0;
     return !ev.defaultPrevented;
   }
 
-  const globalHandlers = { message: null, messageerror: null, error: null };
+  const globalHandlers = { message: null, messageerror: null, error: null, unhandledrejection: null, rejectionhandled: null };
 
   function dispatchGlobalEvent(ev) {
     dispatch(global, ev);
@@ -397,14 +441,6 @@
   }
 
   files.pauseWith(() => new Promise((r) => setTimeout(r, 0)));
-  class ProgressEvent extends Event {
-    constructor(type, init = {}) {
-      super(type, init);
-      this.lengthComputable = !!init.lengthComputable;
-      this.loaded = Number(init.loaded) || 0;
-      this.total = Number(init.total) || 0;
-    }
-  }
   const { FileReader, FileReaderSync } = files.readers({ EventTarget, ProgressEvent, dispatch: (t, ev) => { ev.isTrusted = true; dispatch(t, ev); }, base64: (b) => btoa(files.byteString(b)) });
 
   // ---------------------------------------------------------------- performance
@@ -544,9 +580,35 @@
     DOMException,
     files,
     setTimeout,
-    portSend(destPortId, json, portIds) { O.portSend(destPortId, json, portIds); },
+    TextEncoder,
+    decodeUtf8: (b) => O.decodeUtf8(b),
+    portSend(destPortId, json, portIds, buffers) { O.portSend(destPortId, json, portIds, buffers); },
     newPortId() { return O.newPortId(); },
   });
+  delete global.__oxide_messaging;
+
+  // ---------------------------------------------------------------- the network, and what stays
+  // Shared with pages (net.js, idb.js, caches.js).
+  const net = global.__oxide_net({
+    O, EventTarget, Event, ProgressEvent, MessageEvent, DOMException, fire, handlers, later: (fn, ms) => addTimer(fn, ms, false, []),
+    files, Blob, File, URL, URLSearchParams, TextEncoder, TextDecoder, blobStore,
+    baseUrl: () => workerHref, origin: () => location.origin,
+  });
+  const mayStore = () => O.mayStore();
+  const idb = global.__oxide_idb({ O, EventTarget, Event, DOMException, fire, handlers, messaging, UP, mayStore });
+  const cacheApi = global.__oxide_caches({ O, DOMException, net, idb, TextEncoder, mayStore });
+  delete global.__oxide_net;
+  delete global.__oxide_caches;
+  def(global, '__oxide_fetch', net.arrived);
+  def(global, '__oxide_ws', net.socketEvent);
+  def(global, '__oxide_idb', idb.heard);
+  def(global, '__oxide_idbNext', idb.next);
+  def(global, '__oxide_idbEnded', idb.ended);
+  class StorageManager {
+    async estimate() { if (!mayStore()) throw new TypeError('This worker may not keep anything.'); return idb.estimate(); }
+    async persisted() { return mayStore(); }
+  }
+  Object.defineProperty(WorkerNavigator.prototype, 'storage', { value: new StorageManager(), enumerable: true, configurable: true });
 
   function postMessage(message, transferOrOptions) {
     if (arguments.length < 1) {
@@ -554,7 +616,7 @@
     }
     const transfer = messaging.transferList(transferOrOptions);
     const res = messaging.serialize(message, transfer);
-    O.postToParent(res.json, res.ports);
+    O.postToParent(res.json, res.ports, res.buffers);
   }
 
   function close() {
@@ -562,6 +624,7 @@
   }
 
   function importScripts(...urls) {
+    if (info[3]) throw new TypeError("Failed to execute 'importScripts': module workers use import.");
     for (let i = 0; i < urls.length; i++) {
       const err = O.importScript(String(urls[i]));
       if (typeof err === 'string') {
@@ -575,6 +638,12 @@
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
 
   const globals = {
+    ...net.globals,
+    ...idb.globals,
+    ...cacheApi.globals,
+    indexedDB: idb.indexedDB,
+    StorageManager,
+    PromiseRejectionEvent,
     self: global,
     name: workerName,
     location,
@@ -623,7 +692,10 @@
     def(global, globalNames[i], globals[globalNames[i]]);
   }
 
-  for (const type of ['message', 'messageerror', 'error']) {
+  // As in pages, only where nobody can have changed the scripts on their way.
+  if (isSecureContext) def(global, 'caches', cacheApi.caches);
+
+  for (const type of Object.keys(globalHandlers)) {
     Object.defineProperty(global, 'on' + type, {
       get() { return globalHandlers[type]; },
       set(fn) { globalHandlers[type] = typeof fn === 'function' ? fn : null; },
@@ -645,10 +717,10 @@
     }
   });
 
-  def(global, '__oxide_message', function (json, ports) {
+  def(global, '__oxide_message', function (json, ports, buffers) {
     let ev;
     try {
-      const res = messaging.deserialize(json, ports);
+      const res = messaging.deserialize(json, ports, buffers);
       ev = new MessageEvent('message', { data: res.value, ports: res.ports });
     } catch (_) {
       ev = new MessageEvent('messageerror', { data: null, ports: [] });
@@ -657,8 +729,8 @@
     dispatchGlobalEvent(ev);
   });
 
-  def(global, '__oxide_portMessage', function (portId, json, ports) {
-    messaging.deliverPortMessage(portId, json, ports);
+  def(global, '__oxide_portMessage', function (portId, json, ports, buffers) {
+    messaging.deliverPortMessage(portId, json, ports, buffers);
   });
 
   def(global, '__oxide_error', function (message, filename, lineno, colno) {
