@@ -72,6 +72,8 @@ pub struct Choice {
     pub username: String,
     /// What it is called there, or for which origin it is, if that isn't the page's.
     pub about: String,
+    /// It is of another page of the same site.
+    pub other: bool,
 }
 
 impl std::fmt::Debug for Choice {
@@ -151,7 +153,7 @@ impl PasswordSource for Own<'_> {
             .store
             .find(page, self.wide)?
             .into_iter()
-            .map(|l| Choice { id: text(&l.id), about: about(&l), username: l.username })
+            .map(|l| Choice { id: text(&l.id), about: about(&l), other: l.origin != *page, username: l.username })
             .collect())
     }
 
@@ -170,11 +172,7 @@ impl PasswordSource for Own<'_> {
     }
 
     fn change(&mut self, page: &Origin, id: &str, _: &str, password: &Secret) -> Result<(), SourceError> {
-        let id = number(id)?;
-        if !self.store.get(&id)?.origin.is_for(page, self.wide) {
-            return Err(StoreError::Gone.into());
-        }
-        Ok(self.store.set_password_of(&id, password)?)
+        Ok(self.store.set_password_of(&number(id)?, password, |o| o.is_for(page, self.wide))?)
     }
 
     fn make(&mut self, rules: Rules) -> Result<Secret, SourceError> {
@@ -193,12 +191,13 @@ pub enum Offer {
 }
 
 /// Compares what was sent with what is known. Without a user name (a page that asks for the
-/// new password alone) the one entry there is is meant, if there is one.
+/// new password alone) the one entry there is is meant, if there is one. One of another page
+/// of the site is never changed from here: the question names only this page.
 pub fn offer(source: &mut dyn PasswordSource, page: &Origin, username: &str, password: &Secret) -> Result<Offer, SourceError> {
     let can = source.can();
     let all = source.find(page)?;
     let same: Vec<&Choice> = match username {
-        "" if all.len() == 1 => all.iter().collect(),
+        "" if all.len() == 1 && !all[0].other => all.iter().collect(),
         _ => all.iter().filter(|c| c.username == username).collect(),
     };
     for c in &same {
@@ -206,7 +205,7 @@ pub fn offer(source: &mut dyn PasswordSource, page: &Origin, username: &str, pas
             return Ok(Offer::Nothing);
         }
     }
-    Ok(match same.first() {
+    Ok(match same.iter().find(|c| !c.other) {
         Some(c) if can.change => Offer::Change(c.id.clone()),
         None if can.save => Offer::New,
         _ => Offer::Nothing,

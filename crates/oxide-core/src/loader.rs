@@ -406,9 +406,10 @@ impl Loader {
     }
 
     /// Filters what pages request from now on, with the lists in `dir`, which are kept up
-    /// to date there. `set` turns it off where the user did, before anything is asked for.
+    /// to date there (a private window only reads them). `set` turns it off where the user
+    /// did, before anything is asked for.
     pub fn start_filters(&mut self, dir: std::path::PathBuf, set: impl FnOnce(&oxide_net::filter::Filters)) -> oxide_net::filter::Filters {
-        let filters = oxide_net::filter::Filters::new(dir);
+        let filters = if self.private { oxide_net::filter::Filters::reader(dir) } else { oxide_net::filter::Filters::new(dir) };
         set(&filters);
         filters.start(self.rt.handle(), self.net.clone(), self.wake.clone());
         self.net = self.net.with_filters(filters.clone());

@@ -299,6 +299,8 @@ type Engines = Arc<Vec<Arc<Compiled>>>;
 
 struct Shared {
     dir: Option<PathBuf>,
+    /// The files are somebody else's: they are read, and neither changed nor got anew.
+    only_reads: bool,
     lists: Mutex<Lists>,
     /// `lists` isn't what is in use.
     changed: AtomicBool,
@@ -325,19 +327,26 @@ impl Filters {
     /// Keeps its lists in `dir`. They are read, and kept up to date, from [`Filters::start`] on.
     pub fn new(dir: PathBuf) -> Self {
         let some = Lists::default().kept().iter().any(|s| path(&dir, s).exists());
-        Self::with(Some(dir), some)
+        Self::with(Some(dir), some, false)
+    }
+
+    /// The same for a private window: it uses the lists that are there, and writes nothing.
+    pub fn reader(dir: PathBuf) -> Self {
+        let some = Lists::default().kept().iter().any(|s| path(&dir, s).exists());
+        Self::with(Some(dir), some, true)
     }
 
     /// With these rules, for good.
     pub fn of_rules(rules: &str) -> Self {
-        let me = Self::with(None, false);
+        let me = Self::with(None, false, false);
         me.put(build("test".into(), rules, (String::new(), None), false).into_iter().map(Arc::new).collect());
         me
     }
 
-    fn with(dir: Option<PathBuf>, reading: bool) -> Self {
+    fn with(dir: Option<PathBuf>, reading: bool, only_reads: bool) -> Self {
         Self(Arc::new(Shared {
             dir,
+            only_reads,
             lists: Mutex::default(),
             changed: AtomicBool::new(false),
             engines: RwLock::default(),
@@ -379,7 +388,8 @@ impl Filters {
                 let late = std::time::Instant::now() >= again;
                 let kept = me.0.lists.lock().kept();
                 // While it is off, nothing is asked of anyone.
-                let wanted: Vec<Kept> = kept.into_iter().filter(|k| asked || me.is_on() && me.wants(&dir, k, late)).collect();
+                let may = |k: &Kept| !me.0.only_reads && (asked || me.is_on() && me.wants(&dir, k, late));
+                let wanted: Vec<Kept> = kept.into_iter().filter(may).collect();
                 if !wanted.is_empty() {
                     me.0.status.lock().updating = true;
                     changed();
@@ -576,9 +586,10 @@ impl Filters {
         let (from, old) = (dir.to_path_buf(), self.0.engines.read().clone());
         let kept = lists.kept();
         let of = kept.clone();
+        let only_reads = self.0.only_reads;
         let read = tokio::task::spawn_blocking(move || {
             // Files of lists the user no longer has.
-            for f in std::fs::read_dir(&from).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(&from).into_iter().flatten().flatten().filter(|_| !only_reads) {
                 let name = f.file_name().to_string_lossy().into_owned();
                 if name.starts_with(OWN) && !of.iter().any(|k| name.starts_with(&k.file)) {
                     let _ = std::fs::remove_file(f.path());
@@ -602,7 +613,7 @@ impl Filters {
                             None
                         }
                     };
-                    if built.is_none() {
+                    if built.is_none() && !only_reads {
                         // It is asked for again as if there were none.
                         let _ = std::fs::remove_file(p);
                     }
@@ -1065,6 +1076,12 @@ mod tests {
 
         // A damaged copy isn't used, nor kept.
         std::fs::write(&to, "[Adblock Plus 2.0]\n||x^\n").unwrap();
+        // (A private window leaves everything as it is, also what it has no use for.)
+        let own = dir.join("own-0123.txt");
+        std::fs::write(&own, "||old^").unwrap();
+        let f = Filters::reader(dir.clone());
+        f.reload(&dir).await;
+        assert!(f.0.engines.read().is_empty() && to.exists() && own.exists());
         let f = Filters::new(dir.clone());
         f.reload(&dir).await;
         assert!(f.0.engines.read().is_empty() && !to.exists());

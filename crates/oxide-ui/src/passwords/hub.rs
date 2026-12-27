@@ -44,6 +44,8 @@ pub enum Do {
     Unlink,
     /// Deletes those since then, or all.
     Clear(Option<i64>),
+    /// From now on nobody has to prove who they are: whoever wants that has to, once more.
+    NoProof(Option<Secret>),
 }
 
 impl Do {
@@ -54,6 +56,7 @@ impl Do {
             Do::Copy(id, _) => Do::Copy(id, Some(p)),
             Do::SetMain(new, _) => Do::SetMain(new, Some(p)),
             Do::Export(_) => Do::Export(Some(p)),
+            Do::NoProof(_) => Do::NoProof(Some(p)),
             other => other,
         }
     }
@@ -98,6 +101,10 @@ pub enum News {
     Preview(Preview),
     /// The user may choose where the file goes.
     MayExport,
+    /// The user has proved who they are, and needn't any more.
+    NoProof,
+    /// They haven't, and why.
+    StillProof(String),
     /// Whether what the user wanted deleted is gone: a locked store has to be opened for that.
     Cleared(bool),
 }
@@ -113,7 +120,8 @@ pub enum Heard {
 
 pub enum Look {
     Nothing,
-    Ask(Offer),
+    /// (With the user name it is for, if the page had none.)
+    Ask(Offer, Option<String>),
     Locked,
     Not(String),
 }
@@ -188,12 +196,16 @@ fn look(k: &mut Keep, page: &Origin, username: &str, password: &Secret, made: bo
     let offered = match s.ready() {
         Ok(Ready::Yes) => oxide_pass::source::offer(&mut *s, page, username, password),
         Ok(Ready::NeedsPassword) => return Look::Locked,
-        Ok(Ready::Closed | Ready::Unlinked) => return Look::Ask(Offer::New),
+        Ok(Ready::Closed | Ready::Unlinked) => return Look::Ask(Offer::New, None),
         Err(e) => Err(e),
     };
     match offered {
         Ok(Offer::Nothing) => Look::Nothing,
-        Ok(o) => Look::Ask(o),
+        Ok(Offer::Change(id)) if username.is_empty() => {
+            let whose = s.get(page, &id).ok().map(|e| e.0);
+            Look::Ask(Offer::Change(id), whose)
+        }
+        Ok(o) => Look::Ask(o, None),
         Err(SourceError::Absent | SourceError::Silent) if !made => Look::Nothing,
         Err(e) => Look::Not(e.to_string()),
     }
@@ -310,8 +322,14 @@ fn page_work(k: &mut Keep, dir: &std::path::Path, what: Do, window: isize) -> (N
             }
             Do::Export(p) => {
                 k.prove(proof(p))?;
+                k.may_export = true;
                 (News::MayExport, false)
             }
+            Do::NoProof(p) => match k.prove(proof(p)) {
+                Ok(()) => (News::NoProof, false),
+                Err(ProofError::NeedsPassword) => return Err(ProofError::NeedsPassword),
+                Err(e) => (News::StillProof(e.to_string()), false),
+            },
             Do::Add(f) => {
                 k.store.add(f.clone())?;
                 (News::Nothing, true)
@@ -330,6 +348,8 @@ fn page_work(k: &mut Keep, dir: &std::path::Path, what: Do, window: isize) -> (N
                 let known = if known > 0 { format!(" {} were here already.", many(known)) } else { String::new() };
                 (News::Said(format!("{} came in.{known} Delete the file now: anyone can read it.", many(new))), true)
             }
+            // (Only right after they proved who they are, and once.)
+            Do::ExportTo(_) if !std::mem::take(&mut k.may_export) => return Err(ProofError::No),
             Do::ExportTo(path) => {
                 let rows: Vec<csv::Row> = k.store.export()?.into_iter().map(row_of).collect();
                 let n = rows.len();
@@ -555,7 +575,10 @@ impl Hub {
                     let Some(s) = shell.passwords.save(save) else { continue };
                     match look {
                         Look::Nothing => drop(shell.passwords.drop_save(save)),
-                        Look::Ask(o) => s.offer = Some(o),
+                        Look::Ask(o, whose) => {
+                            s.offer = Some(o);
+                            s.username = whose.unwrap_or_else(|| std::mem::take(&mut s.username));
+                        }
                         Look::Locked => s.locked = true,
                         Look::Not(e) => s.note = Some(e),
                     }
@@ -578,7 +601,8 @@ impl Hub {
                         News::Copied(p) => after.push(After::Copy(p.clone())),
                         News::MayExport => after.push(After::PickExport),
                         // They think it is gone: the page asks for the main password at once.
-                        News::Cleared(false) => after.push(After::Manage),
+                        News::Cleared(false) | News::StillProof(_) | News::Prove(Do::NoProof(_)) => after.push(After::Manage),
+                        News::NoProof => drop(shell.settings.set("passwords.verify", "0")),
                         _ => {}
                     }
                     shell.passwords_page.hear(news, lists);
@@ -593,8 +617,8 @@ impl Hub {
 fn fill(shell: &mut Shell, username: &str, password: &Secret, send: Tell<'_>) {
     let Some(l) = shell.passwords.list.take() else { return };
     // Looked at again now: the page may have gone, or its fields.
-    let page = shell.page_of(l.at.tab).filter(|_| is_there(shell, &l));
-    let login = page.and_then(|(_, p)| shell.passwords.fields_at(&p, l.at));
+    let page = shell.page_of(l.at.tab).filter(|_| is_there(shell, &l)).map(|(_, p)| p);
+    let login = page.as_ref().and_then(|p| shell.passwords.fields_at(p, l.at));
     shell.passwords.closed = Some(l.at);
     let Some(login) = login else { return };
     let mut to = Vec::new();
@@ -605,7 +629,11 @@ fn fill(shell: &mut Shell, username: &str, password: &Secret, send: Tell<'_>) {
         Some(n) => vec![*n],
         None => login.new.clone(),
     };
-    to.extend(into.into_iter().map(|n| (n, Hidden(password.show().into()))));
+    // (A page that shows it in clear by now doesn't get it.)
+    let hides = |n: &oxide_html::NodeId| {
+        page.as_ref().is_some_and(|p| oxide_html::form::input_type(&p.document, *n).as_deref() == Some("password"))
+    };
+    to.extend(into.into_iter().filter(hides).map(|n| (n, Hidden(password.show().into()))));
     shell.passwords.filled = Some((l.at.tab, Instant::now()));
     send((l.at.tab, l.at.nav), HostMsg::Fill(to));
 }

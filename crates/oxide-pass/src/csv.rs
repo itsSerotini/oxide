@@ -12,6 +12,7 @@ use crate::secret::Secret;
 pub const MAX_BYTES: usize = 10 << 20;
 /// Maximum number of kept rows returned by [`read`].
 pub const MAX_ROWS: usize = 20_000;
+const MAX_COLUMNS: usize = 500;
 /// Maximum characters in one kept field; a longer url, username, or password skips the row, and a longer note is cut.
 pub const MAX_FIELD: usize = 10_000;
 
@@ -341,6 +342,9 @@ struct Columns {
 }
 
 fn resolve_columns(headers: &[String]) -> Result<Columns, CsvError> {
+    if headers.len() > MAX_COLUMNS {
+        return Err(CsvError::NoColumns);
+    }
     let norm: Vec<String> = headers.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
 
     let url = find_col(&norm, URL_HEADERS).ok_or(CsvError::NoColumns)?;

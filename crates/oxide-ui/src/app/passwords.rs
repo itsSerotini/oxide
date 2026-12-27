@@ -26,7 +26,7 @@ const COPIED: Duration = Duration::from_secs(60);
 pub(super) struct Copied(Option<(Secret, Instant)>);
 
 impl Copied {
-    fn put(&mut self, s: Secret) {
+    pub(super) fn put(&mut self, s: Secret) {
         super::set_clipboard_secret(s.show());
         self.0 = Some((s, Instant::now()));
     }
@@ -205,6 +205,9 @@ impl WindowState {
             NamedKey::ArrowDown => self.shell.passwords.step(&self.shell.settings, 1),
             NamedKey::ArrowUp => self.shell.passwords.step(&self.shell.settings, -1),
             NamedKey::Enter => match self.shell.passwords.choose(&self.shell.settings) {
+                // (It has just come up: that key was meant for what was there before. Nor does
+                // the page get it, which may have made it come up.)
+                Some(_) if !self.shell.passwords.is_settled(Instant::now()) => {}
                 Some(a) => self.password_action(a),
                 None => return false,
             },

@@ -36,6 +36,11 @@ impl Shown {
         now.saturating_duration_since(*self.0.get_or_insert(now)) >= Self::SETTLES
     }
 
+    /// The same without drawing it.
+    pub fn is_ready(&self, now: Instant) -> bool {
+        self.0.is_some_and(|t| now.saturating_duration_since(t) >= Self::SETTLES)
+    }
+
     /// It can't be seen any more: the next time counts from the beginning.
     pub fn hide(&mut self) {
         self.0 = None;
@@ -66,6 +71,7 @@ pub struct Question {
     /// The page's number for it.
     ask: SiteAsk,
     shown: Shown,
+    place: Rect,
 }
 
 #[derive(Debug, Default)]
@@ -194,7 +200,7 @@ pub fn ask(shell: &mut Shell, clicks: &mut Clicks, from: (TabId, u64), ask: Site
             let q = &mut shell.questions;
             q.next += 1;
             q.asked.insert((root.0, root.1, power));
-            q.open.push(Question { number: q.next, root, from, power, site, ask, shown: Shown::default() });
+            q.open.push(Question { number: q.next, root, from, power, site, ask, shown: Shown::default(), place: Rect::default() });
             Done::Asked
         }
     }
@@ -242,12 +248,13 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action
     let mut found = None;
     for q in &mut shell.questions.open {
         if Some(q.root) == at && found.is_none() {
-            found = Some((q.number, q.power, q.site.clone(), q.shown.draw(ui.now)));
+            found = Some(q);
         } else {
             q.shown.hide();
         }
     }
-    let Some((number, power, site, ready)) = found else { return false };
+    let Some(q) = found else { return false };
+    let (number, power, site) = (q.number, q.power, q.site.clone());
     let (what, icon) = match power {
         Power::Notifications => ("wants to show notifications", Icon::Bell),
         Power::Clipboard => ("wants to read what you copied", Icon::Copy),
@@ -264,6 +271,12 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action
     let lines = 2.0 * title.line_height;
     let h = pad + lines + pad + bh + pad;
     let r = Rect::new((area.center().x - w * 0.5).round(), area.y + tk.space.s2, w, h);
+    // (A page can move it, by going fullscreen for one.)
+    if r != q.place {
+        q.shown.hide();
+        q.place = r;
+    }
+    let ready = q.shown.draw(ui.now);
     ui.quad(Quad::shadow(r.translate(0.0, 4.0), tk.radius.md, 16.0, p.shadow));
     ui.panel(r, p.bg_elevated, tk.radius.md, p.border_strong);
     ui.block(id("question.bar"), r);
@@ -286,5 +299,6 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action
         }
         x -= tk.space.s2;
     }
+    ui.settle(r, ready);
     true
 }

@@ -49,7 +49,11 @@ pub enum SyncError<E> {
 pub fn sync<T: SyncTarget>(store: &mut Store, target: &mut T) -> Result<(), SyncError<T::Error>> {
     let theirs = target.fetch().map_err(SyncError::Target)?;
     store.take(&theirs).map_err(SyncError::Store)?;
-    let known: std::collections::HashMap<Id, &Record> = theirs.iter().map(|r| (r.id, r)).collect();
+    let mut known: std::collections::HashMap<Id, &Record> = std::collections::HashMap::new();
+    for r in &theirs {
+        // (It may send one more than once.)
+        known.entry(r.id).and_modify(|k| *k = join(k, r)).or_insert(r);
+    }
     let mut mine = store.records().map_err(SyncError::Store)?;
     mine.retain(|m| known.get(&m.id) != Some(&m));
     target.put(&mine).map_err(SyncError::Target)
@@ -121,17 +125,17 @@ mod tests {
         assert_eq!(sorted(&mut b), [(one, "ann".into(), "qwolverine-1".into())]);
         // Each adds one and both change the same; then one deletes what the other has.
         let two = b.save(&origin, "bob", &p("qwolverine-2")).unwrap();
-        a.set_password_of(&one, &p("from a")).unwrap();
-        b.set_password_of(&one, &p("from b")).unwrap();
+        a.set_password_of(&one, &p("from a"), |_| true).unwrap();
+        b.set_password_of(&one, &p("from b"), |_| true).unwrap();
         round(&mut a, &mut b);
         assert_eq!(sorted(&mut a).len(), 2);
         a.delete(&two).unwrap();
         round(&mut a, &mut b);
         assert_eq!(sorted(&mut b).len(), 1);
         // The one that was changed more often counts, whoever comes first.
-        b.set_password_of(&one, &p("x")).unwrap();
-        b.set_password_of(&one, &p("newest")).unwrap();
-        a.set_password_of(&one, &p("older")).unwrap();
+        b.set_password_of(&one, &p("x"), |_| true).unwrap();
+        b.set_password_of(&one, &p("newest"), |_| true).unwrap();
+        a.set_password_of(&one, &p("older"), |_| true).unwrap();
         round(&mut a, &mut b);
         assert_eq!(sorted(&mut a)[0].2, "newest");
     }
@@ -144,7 +148,7 @@ mod tests {
         let one = a.save(&origin, "ann", &Secret::new("one")).unwrap();
         let two = a.save(&origin, "bob", &Secret::new("two")).unwrap();
         let old = a.records().unwrap();
-        a.set_password_of(&one, &Secret::new("new")).unwrap();
+        a.set_password_of(&one, &Secret::new("new"), |_| true).unwrap();
         let before = sorted(&mut a);
         let of = |id: Id| old.iter().find(|r| r.id == id).unwrap().clone();
         let bad = [
@@ -157,6 +161,15 @@ mod tests {
         ];
         assert_eq!(a.take(&bad).unwrap(), 0);
         assert_eq!(a.take(&old).unwrap(), 0, "nor bring back what was");
+        // Not even to a device that has yet to hear what became of it.
+        let mut late = a.twin(&dir.0.join("late.db"), Box::new(Fake(2))).unwrap();
+        a.delete(&two).unwrap();
+        let mut all = a.records().unwrap();
+        all.extend(old.clone());
+        late.take(&all).unwrap();
+        assert_eq!(late.records().unwrap(), a.records().unwrap());
+        let before: Vec<_> = before.into_iter().filter(|e| e.0 != two).collect();
+        assert_eq!(sorted(&mut late), before);
         assert_eq!(sorted(&mut a), before);
         // Another user's records aren't of this store.
         let mut other = open(&dir.0.join("b.db"));

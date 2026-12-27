@@ -11,7 +11,7 @@ use crate::account::OfSystem;
 use crate::keepassxc::{Dial, KeePassXc, Links};
 use crate::secret::Secret;
 use crate::source::{Kind, Own, PasswordSource, SourceError};
-use crate::store::{FILE, Store, StoreError};
+use crate::store::{FILE, State, Store, StoreError};
 use crate::verify::{Verified, Verifier};
 
 /// What the user has set.
@@ -50,6 +50,8 @@ pub struct Keep {
     pub options: Options,
     verifier: Verifier,
     proved: Option<Instant>,
+    /// They have just proved it for a file with everything.
+    pub may_export: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +75,7 @@ impl Keep {
             options,
             verifier,
             proved: None,
+            may_export: false,
         }
     }
 
@@ -89,7 +92,11 @@ impl Keep {
     pub fn prove(&mut self, proof: Proof) -> Result<(), ProofError> {
         if self.proved.is_some_and(|t| t.elapsed() < TRUSTED) || !self.options.verify {
             // (A locked store opens for nobody.)
-            return self.store.has_password().map(drop).map_err(Into::into);
+            return match (self.store.state()?, proof) {
+                (State::Locked, Proof::Main(p)) => Ok(self.store.unlock(&p)?),
+                (State::Locked, Proof::System(_)) => Err(ProofError::NeedsPassword),
+                _ => Ok(()),
+            };
         }
         match proof {
             Proof::Main(p) => self.store.unlock(&p)?,
@@ -108,7 +115,7 @@ impl Keep {
     pub fn lock(&mut self) {
         self.store.lock();
         self.xc.close();
-        self.proved = None;
+        (self.proved, self.may_export) = (None, false);
     }
 
     /// The link with KeePassXC goes.

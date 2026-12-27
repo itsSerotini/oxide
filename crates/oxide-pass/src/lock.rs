@@ -50,10 +50,10 @@ impl Cost {
     /// More than three times what OWASP asks for (19 MiB, two passes): a few tenths of a second.
     pub const USUAL: Self = Self { memory: 64 << 10, passes: 3, lanes: 1 };
 
-    /// Whether a file may ask for it. (One that wants all the memory there is was made by
-    /// somebody else.)
+    /// Whether a file may ask for it. (One that wants all the memory there is, or minutes, was
+    /// made by somebody else.)
     fn is_sane(self) -> bool {
-        (8..=1 << 20).contains(&self.memory) && (1..=32).contains(&self.passes) && (1..=8).contains(&self.lanes)
+        (8..=256 << 10).contains(&self.memory) && (1..=10).contains(&self.passes) && (1..=8).contains(&self.lanes)
     }
 
     pub fn bytes(self) -> [u8; 12] {

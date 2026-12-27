@@ -43,6 +43,8 @@ fn value(b: &Bench, tab: TabId, id: &str) -> String {
 fn press(b: &mut Bench, tab: TabId, id: &str) {
     let n = b.by_id(tab, id);
     b.clicks.button(&b.shell, tab, 0);
+    let nav = b.shell.page_of(tab).unwrap().0;
+    b.shell.passwords.came(tab, nav, Some(n));
     b.loader.send(tab, HostMsg::PointerDown(Some(n), 0));
     b.loader.send(tab, HostMsg::PointerUp(Some(n), 0));
 }
@@ -52,6 +54,8 @@ fn types(b: &mut Bench, tab: TabId, id: &str, text: &str) {
     press(b, tab, id);
     let n = b.by_id(tab, id);
     b.until(|b| b.shell.page_of(tab).is_some_and(|(_, p)| p.form.focus == Some(n)));
+    let nav = b.shell.page_of(tab).unwrap().0;
+    b.shell.passwords.typed_in(tab, nav, n);
     b.loader.send(tab, HostMsg::Paste(text.into()));
     b.until(|b| value(b, tab, id) == text);
 }
@@ -376,6 +380,63 @@ fn scripts_hear_of_it_and_start_nothing() {
     assert!(b.shell.passwords.saves.is_empty());
 }
 
+const SHOWS: &str = "<title>ready</title><form id=f method=post action=/page><input id=u name=user><input id=p type=password></form>
+    <a id=show onclick=\"document.getElementById('p').type = 'text'\">x</a>
+    <a id=puts onclick=\"document.getElementById('u').value = 'ann'; document.getElementById('p').value = 'guess';
+        document.getElementById('f').submit()\">x</a>";
+
+/// What a page puts in its fields itself is asked about nowhere: whether there is a question
+/// would tell it what is kept. And a field that shows what is in it gets no password.
+#[test]
+fn a_page_gets_and_learns_nothing_by_itself() {
+    let mut b = bench("pw-shows", SHOWS);
+    let tab = b.tab;
+    let entry = oxide_pass::store::Fields {
+        origin: Origin::of(&b.shell.page_of(tab).unwrap().1.url).unwrap(),
+        username: "ann".into(),
+        password: Secret::new("x"),
+        note: Secret::default(),
+        name: String::new(),
+    };
+    b.password(PasswordAction::Page(Do::Add(entry)));
+    press(&mut b, tab, "p");
+    b.until(|b| names(b).is_some());
+    // (It has only just come up.)
+    b.shell.passwords.step(&b.shell.settings, 1);
+    assert!(b.shell.passwords.choose(&b.shell.settings).is_some() && !b.shell.passwords.is_settled(Instant::now()));
+    let id = first(&b);
+    b.by_script(tab, "show");
+    let n = b.by_id(tab, "p");
+    b.until(|b| {
+        let doc = &b.shell.page_of(tab).unwrap().1.document;
+        oxide_html::form::input_type(doc, n).as_deref() == Some("text")
+    });
+    b.password(PasswordAction::Pick(id));
+    b.until(|b| value(b, tab, "u") == "ann");
+    settle(&mut b);
+    assert_eq!(value(&b, tab, "p"), "");
+
+    let mut b = bench("pw-puts", SHOWS);
+    let tab = b.tab;
+    b.click(tab, "puts");
+    b.until(|b| b.shell.page_of(tab).is_some_and(|(_, p)| p.title.as_deref() == Some("page")));
+    settle(&mut b);
+    assert!(b.shell.passwords.saves.is_empty() && b.shell.passwords.typed.is_empty());
+}
+
+/// Nobody turns the question who they are off without answering it.
+#[test]
+fn doing_without_proof_takes_proof() {
+    for (said, after) in [(Verified::No, "1"), (Verified::CantAsk, "1"), (Verified::Yes, "0")] {
+        let mut b = bench("pw-proof", SIGN_IN);
+        let start = move |dir: &std::path::Path, o| Keep::new(dir, o, Box::new(|| None), Box::new(move |_| said));
+        b.hub = Some(Hub::new(Some(b.dir.clone()), Box::new(start), Arc::new(|| {})));
+        b.password(PasswordAction::Page(Do::NoProof(None)));
+        settle(&mut b);
+        assert_eq!(b.shell.settings.get("passwords.verify"), after);
+    }
+}
+
 /// In from the file of another browser, and out as Google takes it.
 #[test]
 fn files_come_in_and_go_out() {
@@ -390,6 +451,11 @@ fn files_come_in_and_go_out() {
     assert!(b.shell.passwords_page.lists().is_none_or(|l| l.logins.is_empty()), "only a look so far");
     b.password(PasswordAction::Page(Do::Import(seen.all)));
     b.until(|b| b.shell.passwords_page.lists().is_some_and(|l| l.logins.len() == 1));
+    // Not without saying who one is, which is good for one file.
+    b.password(PasswordAction::Page(Do::ExportTo(to.clone())));
+    settle(&mut b);
+    assert!(!to.exists());
+    b.password(PasswordAction::Page(Do::Export(None)));
     b.password(PasswordAction::Page(Do::ExportTo(to.clone())));
     b.until(|_| to.exists());
     settle(&mut b);

@@ -205,7 +205,11 @@ impl Page<'_, '_> {
             match self.notice(&d.key, ask.why, true, &["Keep it as it is", "Change it all the same"]) {
                 Some(0) => self.st.ask = None,
                 Some(_) => {
-                    self.s.set(&ask.key, &ask.value);
+                    // (Whoever wants no proof has to give it first.)
+                    match ask.key == "passwords.verify" {
+                        true => self.st.unproven = true,
+                        false => drop(self.s.set(&ask.key, &ask.value)),
+                    }
                     self.st.ask = None;
                 }
                 None => {}

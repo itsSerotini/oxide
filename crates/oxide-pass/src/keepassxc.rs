@@ -31,7 +31,10 @@ const SOON: Duration = Duration::from_secs(3);
 const ASKED: Duration = Duration::from_secs(90);
 /// How long passwords that were found are kept for the choice.
 const KEPT: Duration = Duration::from_secs(120);
+/// It may say so many things that answer nothing before it answers.
+const ASIDES: usize = 100;
 const NONCE: usize = 24;
+const NO_LOGINS: &str = "KeePassXC has nothing for this page.";
 
 /// The way to KeePassXC.
 pub trait Wire: Send {
@@ -157,6 +160,7 @@ fn error(code: &serde_json::Value) -> SourceError {
         // (No key, the box doesn't open, no saved connection.)
         3 | 4 | 7 | 8 | 10 | 11 => SourceError::Unlinked,
         6 => SourceError::Refused,
+        15 => SourceError::Other(NO_LOGINS),
         _ => SourceError::Other("KeePassXC couldn't do that."),
     }
 }
@@ -183,12 +187,17 @@ impl Session {
     /// The next message that answers `action`.
     fn answer(&mut self, action: &str, wait: Duration) -> Result<Outer, SourceError> {
         let until = Instant::now() + wait;
+        let mut asides = 0;
         loop {
             while let Some(m) = self.message()? {
                 // (One of KeePassXC's own to everybody, and the empty one before a new password.)
                 let is_answer = m.error_code.is_some() || m.message.is_some() || m.public_key.is_some();
                 if is_answer && m.action.as_deref().is_none_or(|a| a == action) {
                     return Ok(m);
+                }
+                asides += 1;
+                if asides > ASIDES {
+                    return Err(SourceError::Other("KeePassXC's answer can't be understood."));
                 }
             }
             let more = Zeroizing::new(self.wire.receive(until).map_err(|_| SourceError::Absent)?);
@@ -399,14 +408,15 @@ impl PasswordSource for KeePassXc {
         let url = page.to_string();
         let keys = [json!({ "id": link.id, "key": link.key.show() })];
         let ask = json!({ "action": "get-logins", "url": url, "submitUrl": url, "id": link.id, "keys": keys });
-        let entries = match self.ask("get-logins", &ask, ASKED, false) {
+        let mut entries = match self.ask("get-logins", &ask, ASKED, false) {
             Ok(r) => r.entries,
-            // (Number 15: there are none.)
-            Err(SourceError::Other(_)) => Vec::new(),
+            Err(SourceError::Other(NO_LOGINS)) => Vec::new(),
             Err(e) => return Err(e),
         };
-        let all = entries.iter().take(1000).filter(|e| !e.uuid.is_empty());
-        let choices = all.map(|e| Choice { id: e.uuid.clone(), username: e.login.clone(), about: e.name.clone() }).collect();
+        entries.retain(|e| !e.uuid.is_empty());
+        entries.truncate(1000);
+        let choice = |e: &Entry| Choice { id: e.uuid.clone(), username: e.login.clone(), about: e.name.clone(), other: false };
+        let choices = entries.iter().map(choice).collect();
         self.found = Some((page.clone(), Instant::now(), entries));
         Ok(choices)
     }
@@ -424,6 +434,8 @@ impl PasswordSource for KeePassXc {
     }
 
     fn change(&mut self, page: &Origin, id: &str, username: &str, password: &Secret) -> Result<(), SourceError> {
+        // (Only one that it gave for this page.)
+        self.get(page, id)?;
         self.set(page, id, username, password)
     }
 
@@ -445,6 +457,10 @@ pub fn dial() -> Option<Box<dyn Wire>> {
     // (It learns who asks, but can't act as them.)
     const SECURITY_IDENTIFICATION: u32 = 1 << 16;
     let file = std::fs::OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(name).ok()?;
+    if !crate::verify::is_served_by_us(&file) {
+        tracing::warn!("the pipe of KeePassXC belongs to somebody else");
+        return None;
+    }
     Some(Box::new(Pipe(file)))
 }
 

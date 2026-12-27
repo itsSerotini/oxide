@@ -209,9 +209,16 @@ impl Page<'_, '_> {
             match self.notice("import", &text, !i.warnings.is_empty(), &["Leave mine as they are", "Use the file"]) {
                 Some(0) => self.st.import = None,
                 Some(_) => {
+                    let proof = self.s.bool("passwords.verify");
                     i.apply(self.s);
                     self.st.import = None;
-                    self.st.say(What::Settings, "The settings are now those of the file.");
+                    let mut said = String::from("The settings are now those of the file.");
+                    if proof && !self.s.bool("passwords.verify") {
+                        // (Only the user can do without, once they have proved who they are.)
+                        self.s.set("passwords.verify", "1");
+                        said += " Oxide still asks who you are before it shows a password: a file can't change that.";
+                    }
+                    self.st.say(What::Settings, &said);
                 }
                 None => {}
             }

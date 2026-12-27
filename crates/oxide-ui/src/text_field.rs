@@ -12,7 +12,7 @@ const MAX_TEXT: usize = 256 << 10;
 const MAX_UNDO: usize = 100;
 
 /// A text being edited. Places in it are in bytes.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Field {
     pub text: String,
     caret: usize,
@@ -31,6 +31,12 @@ pub struct Field {
     since: Option<Instant>,
     /// A password: it doesn't stay in memory.
     secret: bool,
+}
+
+impl std::fmt::Debug for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Field").field("secret", &self.secret).finish_non_exhaustive()
+    }
 }
 
 impl Drop for Field {
@@ -61,6 +67,8 @@ pub struct Options<'a> {
     pub lines: bool,
     /// A password: nobody reads it over the user's shoulder, and it isn't copied.
     pub secret: bool,
+    /// It is as secret, but the user wants to see it: what they copy leaves the clipboard again.
+    pub seen: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -113,6 +121,10 @@ fn dots(s: &str) -> String {
 }
 
 impl Field {
+    pub fn is_secret(&self) -> bool {
+        self.secret
+    }
+
     /// Puts dots in place of the text, which it returns.
     fn cover(&mut self) -> String {
         let at = |i: usize| self.text[..i].chars().count() * DOT.len();
@@ -138,7 +150,8 @@ impl Field {
     }
 
     fn remember(&mut self, run: u8) {
-        if run == 0 || run != self.run {
+        // (A secret isn't kept in all its versions.)
+        if !self.secret && (run == 0 || run != self.run) {
             self.undo.push((self.text.clone(), self.caret));
             if self.undo.len() > MAX_UNDO {
                 self.undo.remove(0);
@@ -309,14 +322,15 @@ pub fn text_field(ui: &mut Ui, key: Id, r: Rect, value: &str, o: Options<'_>) ->
     let focused = ui.state.focus == Some(key);
     let mut field = ui.state.fields.remove(&key);
     if !focused && let Some(mut f) = field.take() {
-        out.left = Some(std::mem::take(&mut f.text));
+        // (A secret stays only with whoever has taken it over.)
+        out.left = (!f.secret).then(|| std::mem::take(&mut f.text));
         ui.wants_redraw = true;
     }
     if focused {
         ui.state.focus_rect = Some(r);
         let f = field.get_or_insert_with(|| {
             let mut f = Field::new(value, ui.now);
-            f.secret = o.secret;
+            f.secret = o.secret || o.seen;
             // The keyboard's way to it: what is typed takes the old text's place.
             if ui.state.focus_visible && !o.lines {
                 f.anchor = 0;
@@ -333,6 +347,7 @@ pub fn text_field(ui: &mut Ui, key: Id, r: Rect, value: &str, o: Options<'_>) ->
                 }
                 EditKey::Enter { ctrl } if !o.lines || *ctrl => out.entered = true,
                 EditKey::Copy | EditKey::Cut if o.secret => {}
+                k if o.seen => changed |= f.key(k, o.lines, &mut ui.state.copied_secret),
                 k => changed |= f.key(k, o.lines, &mut ui.state.copied),
             }
         }
@@ -509,6 +524,29 @@ mod tests {
         assert_ne!(press(300, 51.0), "two", "a third press begins anew");
         assert_ne!(press(900, 51.0), "two", "too late");
         assert_ne!(press(1000, 60.0), "two", "too far");
+    }
+
+    #[test]
+    fn a_secret_goes_with_its_field() {
+        let (key, r) = (crate::ui::id("field"), Rect::new(0.0, 0.0, 300.0, 32.0));
+        let mut state = crate::ui::UiState { focus: Some(key), ..Default::default() };
+        let mut text = oxide_gfx::TextSystem::new();
+        let mut frame = |drawn: bool, keys: Vec<EditKey>, state: &mut crate::ui::UiState| {
+            let input = Input { keys, ..Input::default() };
+            let mut scene = oxide_gfx::Scene::default();
+            let theme = crate::tokens::Theme::new(crate::tokens::ThemeMode::Dark);
+            let mut ui = Ui::new(&mut scene, &mut text, theme, &input, state, Instant::now());
+            let o = Options { seen: true, ..Options::default() };
+            let changed = drawn.then(|| text_field(&mut ui, key, r, "", o).changed).flatten();
+            ui.finish();
+            changed
+        };
+        let keys = vec![EditKey::Insert("sesame".into()), EditKey::SelectAll, EditKey::Copy];
+        assert_eq!(frame(true, keys, &mut state).as_deref(), Some("sesame"));
+        assert_eq!((state.copied.take(), state.copied_secret.take().as_deref()), (None, Some("sesame")));
+        assert!(!format!("{state:?}").contains("sesame") && state.fields[&key].undo.is_empty());
+        frame(false, Vec::new(), &mut state);
+        assert!(state.fields.is_empty());
     }
 
     #[test]

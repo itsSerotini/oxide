@@ -24,6 +24,13 @@ pub fn with_system(window: isize) -> Verified {
     windows_impl::hello(window).unwrap_or_else(|| windows_impl::password(window))
 }
 
+/// Whether the other end of this pipe is a program of the same user, and no less trusted than
+/// programs usually are: anybody on this computer can make a pipe of any name.
+#[cfg(windows)]
+pub fn is_served_by_us(pipe: &std::fs::File) -> bool {
+    windows_impl::is_served_by_us(pipe)
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use std::ffi::c_void;
@@ -38,10 +45,12 @@ mod windows_impl {
         CredUnPackAuthenticationBufferW,
     };
     use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        EqualSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT,
+        LogonUserW, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
     };
     use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
     use zeroize::Zeroizing;
 
     use super::Verified;
@@ -185,6 +194,48 @@ mod windows_impl {
         // SAFETY: the buffer is as long as is said.
         let good = unsafe { GetTokenInformation(token, TokenUser, b.as_mut_ptr().cast(), (b.len() * 8) as u32, &mut n) };
         (good != 0).then_some(b)
+    }
+
+    pub fn is_served_by_us(pipe: &std::fs::File) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        const MEDIUM: u32 = 0x2000;
+        let mut pid = 0;
+        // SAFETY: the pipe is open for as long as this takes; what is opened here is closed here.
+        unsafe {
+            if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) == 0 {
+                return false;
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return false;
+            }
+            let (mut theirs, mut own): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let open = OpenProcessToken(process, TOKEN_QUERY, &mut theirs) != 0
+                && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own) != 0;
+            let good = open && same_user(theirs, own) && trust_of(theirs).is_some_and(|t| t >= MEDIUM);
+            for h in [theirs, own, process] {
+                if !h.is_null() {
+                    CloseHandle(h);
+                }
+            }
+            good
+        }
+    }
+
+    /// The integrity level of a token.
+    fn trust_of(token: HANDLE) -> Option<u32> {
+        let mut b = [0u64; 32];
+        let mut n = 0;
+        // SAFETY: the buffer is as long as is said, and Windows puts a `TOKEN_MANDATORY_LABEL` at
+        // its start, whose SID is in the same buffer and has at least one part.
+        unsafe {
+            if GetTokenInformation(token, TokenIntegrityLevel, b.as_mut_ptr().cast(), size_of_val(&b) as u32, &mut n) == 0 {
+                return None;
+            }
+            let sid = (*b.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let last = (*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+            Some(*GetSidSubAuthority(sid, last.into()))
+        }
     }
 
     fn same_user(a: HANDLE, b: HANDLE) -> bool {

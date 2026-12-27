@@ -91,6 +91,8 @@ pub struct SettingsPage {
     previews: Vec<(Look, ThemeMode, Palette)>,
     paths: [String; 2],
     import: Option<Import>,
+    /// The user wants to see passwords without proving who they are. (They have to, for this.)
+    pub unproven: bool,
     note: Option<(What, String)>,
     reset_all: bool,
     /// What was typed in fields that count once the user leaves them, by setting.

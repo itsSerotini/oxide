@@ -98,9 +98,48 @@ impl Wire for Noise {
     }
 }
 
+/// Never stops.
+struct Endless;
+
+impl Wire for Endless {
+    fn send(&mut self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn receive(&mut self, _: Instant) -> std::io::Result<Vec<u8>> {
+        Ok(b"{}".to_vec())
+    }
+}
+
+/// Anybody can make a pipe with that name.
+#[test]
+#[cfg(windows)]
+fn only_a_program_of_the_same_user_is_spoken_to() {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
+    let name = format!(r"\\.\pipe\oxide-test-{}", std::process::id());
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: the name ends with a zero, and the pipe is closed once, with its owner.
+    let _pipe = unsafe {
+        let h = CreateNamedPipeW(wide.as_ptr(), PIPE_ACCESS_DUPLEX, 0, 1, 512, 512, 0, std::ptr::null());
+        assert!(h as isize != -1);
+        OwnedHandle::from_raw_handle(h)
+    };
+    let ours = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+    assert!(crate::verify::is_served_by_us(&ours));
+    // One of the system's own services.
+    if let Ok(theirs) = std::fs::OpenOptions::new().read(true).write(true).open(r"\\.\pipe\lsass") {
+        assert!(!crate::verify::is_served_by_us(&theirs));
+    }
+    let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    assert!(!crate::verify::is_served_by_us(&file));
+}
+
 #[test]
 fn whatever_somebody_else_answers_does_no_harm() {
     let dir = Folder::new("xc-noise");
+    let mut s = KeePassXc::new(Links::new(&dir.0, Box::new(Fake(1))), Box::new(|| Some(Box::new(Endless) as Box<dyn Wire>)));
+    assert!(s.open(None).is_err());
     let key = B64.encode([1; 32]);
     for said in [
         "".to_string(),

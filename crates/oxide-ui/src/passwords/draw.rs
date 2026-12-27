@@ -142,10 +142,10 @@ pub fn list(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
     let y = if below + ph <= h || anchor.y - ph - 2.0 < 0.0 { below.min(h - ph).max(0.0) } else { anchor.y - ph - 2.0 };
     let panel = Rect::new(anchor.x.min(w - pw).max(0.0).round(), y.round(), pw, ph);
     // (It has just moved, or shows other things: that click was meant for what was there before.)
-    if (panel.x, panel.y) != (l.place.x, l.place.y) || all.len() != l.rows {
+    if panel != l.place || all != l.rows {
         l.shown.hide();
+        (l.place, l.rows) = (panel, all.clone());
     }
-    (l.place, l.rows) = (panel, all.len());
     let ready = l.shown.draw(ui.now);
     ui.quad(Quad::shadow(panel.translate(0.0, 6.0), tk.radius.md, 16.0, p.shadow));
     ui.panel(panel, p.bg_elevated, tk.radius.md, p.border_strong);
@@ -172,7 +172,7 @@ pub fn list(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
             let resp = ui.interact(id(("passwords.row", i)), rr, false);
             if resp.hovered {
                 ui.cursor = CursorKind::Pointer;
-                if ui.input.mouse_moved {
+                if ui.input.mouse_moved && ready {
                     hover = Some(i);
                 }
             }
@@ -240,6 +240,7 @@ pub fn list(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
         }
     }
     ui.restore_clip(prev);
+    ui.settle(panel, ready);
     l.hover = hover;
     if let Some(a) = chosen {
         actions.push(Action::Password(a));
@@ -334,6 +335,7 @@ pub fn save(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action
                 act(PasswordAction::Use(k));
             }
         }
+        ui.settle(r, ready);
         return true;
     }
     if s.locked {
@@ -367,5 +369,6 @@ pub fn save(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action
     {
         s.managers = true;
     }
+    ui.settle(r, ready);
     true
 }

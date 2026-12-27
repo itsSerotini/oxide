@@ -112,7 +112,8 @@ impl PasswordsPage {
             News::Prove(what) => self.prove = Some(what),
             News::Said(s) => self.note = Some(s),
             News::Preview(p) => (self.preview, self.note) = (Some(p), None),
-            News::MayExport | News::Cleared(true) => {}
+            News::MayExport | News::Cleared(true) | News::NoProof => {}
+            News::StillProof(s) => self.note = Some(format!("Oxide goes on asking who you are. {s}")),
             News::Cleared(false) => {
                 self.note =
                     Some("Your passwords are locked, so none was deleted. Unlock them, and clear them again; or clear all of them.".into());
@@ -233,7 +234,7 @@ fn field(ui: &mut Ui, col: &mut Column, key: crate::ui::Id, label: &str, text: &
     col.text(ui, &tk.type_.meta, label, ui.theme.p().text_secondary);
     let h = if o.lines { tk.type_.body.line_height * 3.0 + tk.space.s4 } else { tk.size.omnibox };
     let out = text_field(ui, key, Rect::new(col.x, col.y, col.w, h), text, o);
-    if let Some(t) = out.changed.or(out.left) {
+    if let Some(t) = out.changed {
         *text = t;
     }
     col.y += h + tk.space.s2;
@@ -242,7 +243,7 @@ fn field(ui: &mut Ui, col: &mut Column, key: crate::ui::Id, label: &str, text: &
 
 fn secret(ui: &mut Ui, col: &mut Column, key: crate::ui::Id, label: &str, text: &mut Secret, o: Options<'_>, start: bool) -> bool {
     let mut t = text.show().to_string();
-    let entered = field(ui, col, key, label, &mut t, o, start);
+    let entered = field(ui, col, key, label, &mut t, Options { seen: !o.secret, ..o }, start);
     *text = Secret::new(t);
     entered
 }

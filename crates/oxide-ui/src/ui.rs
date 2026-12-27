@@ -170,6 +170,8 @@ pub struct UiState {
     pub heights: std::collections::HashMap<Id, f32>,
     /// Text for the clipboard.
     pub copied: Option<String>,
+    /// The same for a secret, which leaves the clipboard again.
+    pub copied_secret: Option<String>,
     /// What an input method is composing.
     pub preedit: String,
 }
@@ -305,6 +307,8 @@ impl<'a> Ui<'a> {
         {
             self.state.focus = None;
         }
+        // What is secret goes with the field it was typed in.
+        self.state.fields.retain(|k, f| !f.is_secret() || self.focus_order.contains(k));
         self.state.focus_order = std::mem::take(&mut self.focus_order);
         let animating = self.state.anim.take_active();
         let over_drag = self.input.mouse.is_some_and(|m| self.drag_regions.iter().any(|r| r.contains(m)));
@@ -325,6 +329,13 @@ impl<'a> Ui<'a> {
             Some(at) if at <= self.clock => self.animates = true,
             Some(at) => self.wake = Some(self.wake.map_or(at, |w| w.min(at))),
             None => {}
+        }
+    }
+
+    /// A press in `r` before it was `ready` is for nothing there, whenever it is let go.
+    pub fn settle(&mut self, r: Rect, ready: bool) {
+        if !ready && self.input.pressed && self.input.mouse.is_some_and(|m| r.contains(m)) {
+            self.state.active = None;
         }
     }
 

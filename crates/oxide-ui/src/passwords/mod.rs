@@ -19,7 +19,7 @@ pub mod hub;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -108,7 +108,16 @@ pub struct List {
     shown: Shown,
     /// Where it is, and with how many rows.
     pub place: Rect,
-    rows: usize,
+    rows: Vec<draw::Row>,
+}
+
+/// How the user came to a field.
+#[derive(Debug, Clone, Copy)]
+struct Came {
+    page: (TabId, u64),
+    /// They clicked on it. (`None`: with the Tab key, to whichever is next.)
+    on: Option<NodeId>,
+    at: Instant,
 }
 
 /// What somebody typed in the fields of a page.
@@ -188,12 +197,18 @@ pub struct Passwords {
     /// The page that was given a user name and password last, and when: what is in it now is as
     /// good as typed.
     filled: Option<(TabId, Instant)>,
+    came: Option<Came>,
+    /// The fields the user has typed in, the last ones: what a page puts in a field itself is
+    /// no password of theirs.
+    typed_in: VecDeque<At>,
     wants: Vec<Want>,
     next: u64,
 }
 
 /// How long a name counts for the step after it, and a page may take to come after another.
 const SOON: Duration = Duration::from_secs(600);
+/// How long the way to a field counts: the page may put the keyboard there a little later.
+const WENT: Duration = Duration::from_secs(1);
 /// A question is gone with the next page once it was there so long.
 const READ: Duration = Duration::from_secs(10);
 
@@ -212,6 +227,27 @@ pub fn kind(s: &Settings) -> Kind {
 }
 
 impl Passwords {
+    /// The user goes to a field of a page: this one, or the next (with the keyboard).
+    pub fn came(&mut self, tab: TabId, nav: u64, on: Option<NodeId>) {
+        self.came = Some(Came { page: (tab, nav), on, at: Instant::now() });
+    }
+
+    /// The user types in a field.
+    pub fn typed_in(&mut self, tab: TabId, nav: u64, node: NodeId) {
+        let at = At { tab, nav, node };
+        if !self.typed_in.contains(&at) {
+            self.typed_in.push_back(at);
+            if self.typed_in.len() > 50 {
+                self.typed_in.pop_front();
+            }
+        }
+    }
+
+    /// Whether the list has been there long enough for the user to mean it.
+    pub fn is_settled(&self, now: Instant) -> bool {
+        self.list.as_ref().is_some_and(|l| l.shown.is_ready(now))
+    }
+
     pub fn take_wants(&mut self) -> Vec<Want> {
         std::mem::take(&mut self.wants)
     }
@@ -233,6 +269,8 @@ impl Passwords {
             }
             e => e.or_insert_with(|| Known { nav, doc: doc.clone(), logins: Arc::default(), passwords: HashSet::new() }),
         };
+        // (Those that are gone from the page don't add up.)
+        k.passwords.retain(|n| doc.is_shadow_connected(*n));
         let logins = Arc::new(fields::logins(doc, &k.passwords));
         k.passwords.extend(logins.iter().flat_map(Login::passwords));
         (k.nav, k.doc, k.logins) = (nav, doc.clone(), logins.clone());
@@ -368,9 +406,17 @@ impl Passwords {
             return false;
         }
         self.closed = None;
-        // (In a private window only as the user asks for it.)
-        let by_itself = shell.settings.bool("passwords.fill") && !shell.private && empty && clicks.in_page(shell, tab);
-        by_itself && self.open(shell, at, &page, false)
+        // Only where the user went themself: a page that moves the keyboard here could tell by
+        // what the list covers whether there is something in it. (In a private window only as
+        // they ask for it.)
+        let came = self.came.is_some_and(|c| c.page == (tab, nav) && c.on.is_none_or(|n| n == node) && c.at.elapsed() < WENT);
+        let by_itself = shell.settings.bool("passwords.fill") && !shell.private && empty && came && clicks.in_page(shell, tab);
+        if !by_itself {
+            return false;
+        }
+        // (Good for one.)
+        self.came = None;
+        self.open(shell, at, &page, false)
     }
 
     /// Opens the list at a field, if there is something to be filled in there.
@@ -394,7 +440,7 @@ impl Passwords {
             note: None,
             shown: Shown::default(),
             place: Rect::default(),
-            rows: 0,
+            rows: Vec::new(),
         });
         true
     }
@@ -406,8 +452,8 @@ impl Passwords {
 
     fn note_typed(&mut self, shell: &Shell, clicks: &Clicks, tab: TabId, sent: &dyn Fn(TabId, u64) -> Option<u64>) {
         // Of a private window nothing is kept.
-        let acts = clicks.in_page(shell, tab) || self.filled.is_some_and(|(t, at)| t == tab && at.elapsed() < READ);
-        if shell.private || !shell.settings.bool("passwords.offer") || !acts {
+        let filled = self.filled.is_some_and(|(t, at)| t == tab && at.elapsed() < READ);
+        if shell.private || !shell.settings.bool("passwords.offer") || !(clicks.in_page(shell, tab) || filled) {
             return;
         }
         let Some((nav, page)) = shell.page_of(tab) else { return };
@@ -424,6 +470,10 @@ impl Passwords {
             return;
         };
         if password.show().len() > oxide_pass::store::MAX_TEXT || username.len() > oxide_pass::store::MAX_TEXT {
+            return;
+        }
+        let theirs = login.passwords().any(|node| self.typed_in.contains(&At { tab, nav, node }));
+        if !(theirs || filled || self.made.iter().any(|(t, p)| *t == tab && *p == password)) {
             return;
         }
         if username.is_empty()

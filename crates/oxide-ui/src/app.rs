@@ -807,8 +807,14 @@ impl WindowState {
         self.shell.passwords_page.end_frame();
         self.shell.perf.build_ms = build_start.elapsed().as_secs_f32() * 1000.0;
         self.shell.settings_page.end_frame(&mut self.shell.settings);
+        if std::mem::take(&mut self.shell.settings_page.unproven) {
+            self.password_action(crate::passwords::PasswordAction::Page(crate::passwords::hub::Do::NoProof(None)));
+        }
         if let Some(text) = self.ui_state.copied.take() {
             set_clipboard(&text);
+        }
+        if let Some(text) = self.ui_state.copied_secret.take() {
+            self.copied.put(oxide_pass::Secret::new(text));
         }
 
         if let Some(c) = &self.capture {
@@ -1500,6 +1506,11 @@ impl WindowState {
                         pressed_page = Some(tab);
                     }
                     self.clicks.button(&self.shell, tab, button);
+                    if button == 0
+                        && let (Some(n), Some((nav, _))) = (n, self.shell.page_of(tab))
+                    {
+                        self.shell.passwords.came(tab, nav, Some(n));
+                    }
                     if button == 2 {
                         self.page_menu_at = self.input.mouse.map(|m| (tab, Instant::now(), m));
                     }
@@ -1528,6 +1539,15 @@ impl WindowState {
         }
     }
 
+    /// The user types in the page: what is in that field is theirs.
+    fn typed_in(&mut self, tab: TabId) {
+        if let Some((nav, page)) = self.shell.page_of(tab)
+            && let Some(node) = page.form.focus
+        {
+            self.shell.passwords.typed_in(tab, nav, node);
+        }
+    }
+
     /// Forwards a key to the focused page, if any. Returns whether it was sent.
     /// The page keys go to, see [`Shell::key_target`].
     fn key_target(&self) -> Option<TabId> {
@@ -1550,6 +1570,10 @@ impl WindowState {
             // Shortcuts are for the browser or for what is typed, not for files.
             let shortcut = (self.modifiers.control_key() || self.modifiers.alt_key() || self.modifiers.super_key()) && !types(event);
             self.clicks.key(&self.shell, tab, !shortcut);
+            if let Some((_, nav)) = page.filter(|_| event.logical_key == Key::Named(NamedKey::Tab)) {
+                self.shell.passwords.came(tab, nav, None);
+            }
+            self.typed_in(tab);
         }
         if let Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Home | NamedKey::End) = event.logical_key
             && let Some((node, rows)) = self.shell.rows_at_caret(tab)
@@ -1861,6 +1885,7 @@ impl WindowState {
                 self.loader.send(tab, HostMsg::Composition((!text.is_empty()).then_some(text)));
             }
             winit::event::Ime::Commit(text) => {
+                self.typed_in(tab);
                 self.loader.send(tab, HostMsg::Text(text));
             }
             winit::event::Ime::Disabled => {

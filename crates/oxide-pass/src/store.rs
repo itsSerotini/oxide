@@ -238,9 +238,11 @@ impl Store {
     /// The key, if it is known or the account opens it.
     fn key(&mut self) -> Result<Key> {
         let Some(db) = self.db()? else { return Err(StoreError::Gone) };
-        let m = meta(db)?;
-        let locked: Option<Vec<u8>> = kind(db, "account")?;
-        let passworded = kind(db, "password")?.is_some();
+        // (All of one moment.)
+        let (m, locked, passworded) = {
+            let tx = db.transaction()?;
+            (meta(&tx)?, kind(&tx, "account")?, kind(&tx, "password")?.is_some())
+        };
         // (Another window may have changed it.)
         if let Some((key, of)) = &self.key {
             if *of == m.key_id {
@@ -278,8 +280,10 @@ impl Store {
     /// Opens it with the main password, or says that it isn't that one.
     pub fn unlock(&mut self, password: &Secret) -> Result<()> {
         let Some(db) = self.db()? else { return Err(StoreError::Gone) };
-        let m = meta(db)?;
-        let p = kind(db, "password")?.ok_or(StoreError::Damaged)?;
+        let (m, p) = {
+            let tx = db.transaction()?;
+            (meta(&tx)?, kind(&tx, "password")?.ok_or(StoreError::Damaged)?)
+        };
         let (salt, rest) = p.split_first_chunk::<16>().ok_or(StoreError::Damaged)?;
         let (cost, sealed) = rest.split_first_chunk::<12>().ok_or(StoreError::Damaged)?;
         let with = lock::from_password(password, salt, Cost::from_bytes(cost).ok_or(StoreError::Damaged)?).ok_or(StoreError::Damaged)?;
@@ -341,14 +345,27 @@ impl Store {
         Ok(done)
     }
 
+    /// Reads something with the key that is right at that moment: another window may give the
+    /// store a new one at any time.
+    fn reading<T>(&mut self, f: impl Fn(&Connection, &Key, &Meta) -> Result<T>) -> Result<T> {
+        for _ in 0..3 {
+            let key = self.key()?;
+            let of = self.key.as_ref().map(|k| k.1);
+            let tx = self.db.as_mut().ok_or(StoreError::Gone)?.transaction()?;
+            let m = meta(&tx)?;
+            if Some(m.key_id) == of {
+                return f(&tx, &key, &m);
+            }
+        }
+        Err(StoreError::Locked)
+    }
+
     /// Everything that opens, and how many entries don't.
     fn all(&mut self) -> Result<(Vec<(Id, Inside)>, usize)> {
-        let key = match self.key() {
-            Err(StoreError::Gone) => return Ok((Vec::new(), 0)),
-            k => k?,
-        };
-        let db = self.db.as_ref().ok_or(StoreError::Gone)?;
-        read_all(db, &key, &meta(db)?)
+        if self.db()?.is_none() {
+            return Ok((Vec::new(), 0));
+        }
+        self.reading(read_all)
     }
 
     /// What there is for a page. `wide`: see [`Origin::is_for`]. The newest first.
@@ -372,9 +389,7 @@ impl Store {
 
     /// One entry with everything in it.
     pub fn get(&mut self, of: &Id) -> Result<Fields> {
-        let key = self.key()?;
-        let db = self.db.as_ref().ok_or(StoreError::Gone)?;
-        let (_, e) = read(db, &key, &meta(db)?, of)?.ok_or(StoreError::Gone)?;
+        let (_, e) = self.reading(|db, key, m| read(db, key, m, of))?.ok_or(StoreError::Gone)?;
         Ok(Fields { origin: e.origin, username: e.username, password: e.password, note: e.note, name: e.name })
     }
 
@@ -440,11 +455,17 @@ impl Store {
         })
     }
 
-    /// Changes only the password.
-    pub fn set_password_of(&mut self, id: &Id, password: &Secret) -> Result<()> {
-        let mut f = self.get(id)?;
-        f.password = password.clone();
-        self.edit(id, f)
+    /// Changes only the password, if the entry is still for an origin that is `right`.
+    pub fn set_password_of(&mut self, id: &Id, password: &Secret, right: impl Fn(&Origin) -> bool) -> Result<()> {
+        if password.show().len() > MAX_TEXT {
+            return Err(StoreError::TooLong);
+        }
+        self.change(|tx, key, m| {
+            let found = read(tx, key, m, id)?.filter(|(_, e)| !e.never && right(&e.origin));
+            let (version, mut e) = found.ok_or(StoreError::Gone)?;
+            (e.password, e.changed) = (password.clone(), now());
+            write(tx, key, m, id, version + 1, &e)
+        })
     }
 
     /// Deletes one. A mark stays, so that other devices do the same.
@@ -543,6 +564,9 @@ impl Store {
         let to =
             (1..1000).map(|n| self.path.with_file_name(format!("Passwords (old {n}).db"))).find(|p| !p.exists()).ok_or(StoreError::Full)?;
         std::fs::rename(&self.path, &to).map_err(|_| StoreError::File(rusqlite::Error::InvalidPath("it couldn't be renamed".into())))?;
+        // (What was left half done is of that file, not of the next one.)
+        let journal = |p: &Path| p.with_extension("db-journal");
+        let _ = std::fs::rename(journal(&self.path), journal(&to));
         Ok(to)
     }
 
@@ -553,7 +577,9 @@ impl Store {
             return Err(StoreError::TooLong);
         }
         if self.db()?.is_none() {
-            return self.begin(password);
+            self.begin(password)?;
+            // (Without a key another window has just made it, with a protector of its own.)
+            return if self.key.is_some() { Ok(()) } else { Err(StoreError::Locked) };
         }
         let old = self.key()?;
         let of = self.key.as_ref().map(|k| k.1);
@@ -593,7 +619,7 @@ impl Store {
     /// store's key doesn't open isn't of it, whoever sent it. Returns how many changed.
     pub fn take(&mut self, theirs: &[Record]) -> Result<usize> {
         self.change(|tx, key, m| {
-            let mine: std::collections::HashMap<Id, Record> = records(tx)?.into_iter().map(|r| (r.id, r)).collect();
+            let mut mine: std::collections::HashMap<Id, Record> = records(tx)?.into_iter().map(|r| (r.id, r)).collect();
             let mut changed = 0;
             for t in theirs {
                 let w = what(&m.vault, &t.id, t.version, &t.device, t.deleted);
@@ -602,6 +628,8 @@ impl Store {
                 }
                 if mine.get(&t.id).is_none_or(|m| crate::sync::join(m, t) != m) {
                     put_record(tx, t)?;
+                    // (The same one may come again, in an older version.)
+                    mine.insert(t.id, t.clone());
                     changed += 1;
                 }
             }
@@ -755,7 +783,8 @@ fn blank(origin: Origin, never: bool) -> Inside {
 /// Leaves only the mark that it is gone: also for one that can't be read any more.
 fn drop_one(db: &Connection, key: &Key, m: &Meta, id: &Id) -> Result<()> {
     let version: Option<i64> = db.query_row("SELECT version FROM entries WHERE id = ?1 AND deleted = 0", [id], |r| r.get(0)).optional()?;
-    let version = version.ok_or(StoreError::Gone)?.max(0) as u64 + 1;
+    // (The number may be one that somebody has put there.)
+    let version = version.ok_or(StoreError::Gone)?.clamp(0, i64::MAX - 1) as u64 + 1;
     let data = lock::seal(key, &what(&m.vault, id, version, &m.device, true), b"");
     put_record(db, &Record { id: *id, version, device: m.device, deleted: true, data })
 }

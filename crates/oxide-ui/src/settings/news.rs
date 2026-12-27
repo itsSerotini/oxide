@@ -40,12 +40,15 @@ fn loose(key: &str, value: &str) -> usize {
         "cookies" => &["none", "no-third", "all"],
         "popups" => &["ask", "allow"],
         "autoplay" => &["block", "muted", "allow"],
+        "notifications" | "clipboard" => &["block", "ask", "allow"],
         _ => &[],
     };
     order.iter().position(|v| *v == value).unwrap_or(0)
 }
 
-const LOOSER: [(&str, &str); 4] = [
+const LOOSER: [(&str, &str); 6] = [
+    ("notifications", "Notifications are shown without a question"),
+    ("clipboard", "What you copied may be read without a question"),
     ("https", "Connections to sites may be without protection"),
     ("cookies", "More cookies are taken"),
     ("popups", "Pages may open tabs by themselves"),
@@ -84,6 +87,15 @@ pub fn of(now: &Settings, then: &Settings) -> Vec<String> {
     }
     if now.bool("updates.auto") && !then.bool("updates.auto") {
         tell("Turned off", Some("looking for new versions of Oxide, which close security holes".into()));
+    }
+    for (key, value, what) in [
+        ("passwords.match", "site", "Passwords are offered"),
+        ("passwords.plain", "1", "Passwords are filled in"),
+        ("passwords.lock", "never", "Passwords stay unlocked"),
+    ] {
+        if then.get(key) == value && now.get(key) != value {
+            tell(what, some([defs::find(key).map_or(key, |d| d.title.as_str())]).map(|t| t + &because(key, value)));
+        }
     }
     let off = |s: &Settings| s.lines("blocker.off-sites").filter_map(site_named).collect::<BTreeSet<_>>();
     tell("The ad blocker is off on", some(off(then).difference(&off(now))));
