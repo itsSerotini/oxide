@@ -235,7 +235,8 @@ impl Updates {
         let (Some((package, release)), Some(c)) = (self.0.ready.lock().clone(), &self.0.config) else {
             return Err("there is no new version".into());
         };
-        // Held open, so that it can't be changed between the check and the start.
+        // Held open, so that it can't be changed between the check and the start; and the
+        // package reads what it carries from there, not from what has its name by then.
         let held = open_checked(&package, &release)?;
         let place = oxide_setup::install::Place::of(&c.dir).map_err(|e| e.to_string())?;
         let mut run = std::process::Command::new(&package);
@@ -244,9 +245,8 @@ impl Updates {
             run.arg("--root").arg(root);
         }
         // Not Oxide's folder: it would be in use.
-        run.current_dir(std::env::temp_dir()).spawn().map_err(|e| e.to_string())?;
-        drop(held);
-        Ok(())
+        run.current_dir(std::env::temp_dir());
+        hand_over(run, held).map_err(|e| e.to_string())
     }
 
     #[cfg(not(windows))]
@@ -282,6 +282,21 @@ async fn get(net: &NetClient, req: Request, release: &Release, to: &Path) -> Res
         return Err("the new version isn't what its makers signed".into());
     }
     f.sync_all().map_err(|e| e.to_string())
+}
+
+/// Starts a setup program that gets `package` as it is open here.
+#[cfg(windows)]
+fn hand_over(mut run: std::process::Command, package: std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let h = package.as_raw_handle();
+    // (A page's process that starts just now gets none of it: those are given what they get.)
+    // SAFETY: the handle is open for as long as this function runs.
+    if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    run.arg("--package").arg((h as usize).to_string()).spawn()?;
+    Ok(())
 }
 
 /// Opens a package so that nobody can change it, and checks it.
@@ -358,6 +373,42 @@ mod tests {
         assert!(!soon(Duration::ZERO).await);
         up.set_automatic(true);
         assert!(soon(Duration::ZERO).await);
+    }
+
+    /// The setup program reads what was checked, and nobody can put something else there
+    /// while it does.
+    #[cfg(windows)]
+    #[test]
+    fn what_was_checked_is_what_is_installed() {
+        let dir = std::env::temp_dir().join(format!("oxide-hand-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let [package, script, out, go] = ["package", "setup.ps1", "out", "go"].map(|n| dir.join(n));
+        std::fs::write(&package, "checked").unwrap();
+        let read = r"$h = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle([IntPtr][long]$args[1], $true)
+            $f = New-Object IO.FileStream($h, 'Read')
+            while (!(Test-Path go)) { Start-Sleep -Milliseconds 20 }
+            $f.Position = 0; $b = New-Object byte[] 99; $n = $f.Read($b, 0, 99); $f.Close()
+            [IO.File]::WriteAllBytes((Join-Path $pwd 'part'), $b[0..($n - 1)]); Rename-Item part out";
+        std::fs::write(&script, read).unwrap();
+        let size = 7;
+        let sha256 = digest::digest(&digest::SHA256, b"checked").as_ref().try_into().unwrap();
+        let held = open_checked(&package, &Release { version: Version(9, 0, 0), size, sha256, url: String::new() }).unwrap();
+        let mut run = std::process::Command::new("powershell");
+        run.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).current_dir(&dir);
+        hand_over(run, held).unwrap();
+        let other = dir.join("other");
+        std::fs::write(&other, "swapped").unwrap();
+        assert!(std::fs::rename(&other, &package).is_err() && std::fs::write(&package, "swapped").is_err());
+        std::fs::write(&go, "").unwrap();
+        for _ in 0..1000 {
+            if out.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read(&out).unwrap(), b"checked");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

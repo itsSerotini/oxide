@@ -3,7 +3,9 @@
 //!
 //! ```text
 //! OxideSetup.exe [--quiet] [--root <dir>]             installs, or updates
-//! OxideSetup.exe --update --wait <pid> [--root <dir>] updates, for the browser
+//! OxideSetup.exe --update --wait <pid> [--package <handle>] [--root <dir>]
+//!                                                     updates, for the browser, which has
+//!                                                     checked the file that is open there
 //! setup.exe --remove [--quiet [--delete-profile]] [--root <dir>]
 //! ```
 //!
@@ -41,6 +43,7 @@ mod setup {
         quiet: bool,
         delete_profile: bool,
         wait: Option<u32>,
+        package: Option<usize>,
         root: Option<PathBuf>,
     }
 
@@ -102,11 +105,29 @@ mod setup {
                 Some("--quiet") => o.quiet = true,
                 Some("--delete-profile") => o.delete_profile = true,
                 Some("--wait") => o.wait = Some(args.next().and_then(|v| v.to_str()?.parse().ok()).context("--wait needs a number")?),
+                Some("--package") => {
+                    o.package = Some(args.next().and_then(|v| v.to_str()?.parse().ok()).context("--package needs a handle")?);
+                }
                 Some("--root") => o.root = Some(args.next().context("--root needs a folder")?.into()),
                 _ => bail!("{} means nothing here", a.display()),
             }
         }
         Ok(o)
+    }
+
+    /// What to install: the file the browser has checked and held open since, so that nobody
+    /// could put another one in its place. Without a browser, it is this program's own.
+    fn package(o: &Options, me: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+        let Some(h) = o.package else { return std::fs::File::open(me) };
+        // SAFETY: the handle was made for this process, and nothing else here uses it. If it is
+        // none, reading fails.
+        let f = unsafe { std::fs::File::from_raw_handle(h as _) };
+        // The browser that is started afterwards doesn't get it.
+        // SAFETY: a plain call.
+        unsafe { SetHandleInformation(HANDLE(f.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }?;
+        Ok(f)
     }
 
     fn act(o: &Options) -> Result<()> {
@@ -119,6 +140,7 @@ mod setup {
         }
         let _alone = install::alone(&place)?;
         let me = std::env::current_exe()?;
+        let file = package(o, &me);
         // The one in Oxide's folder has nothing to install. Any other without a package was
         // damaged on its way, and must not take Oxide away for that.
         let installed =
@@ -126,7 +148,9 @@ mod setup {
         if o.remove || (installed && !o.quiet && !o.update) {
             return remove(o, &place);
         }
-        let done = Package::open(std::io::BufReader::new(std::fs::File::open(&me)?))
+        let done = file
+            .map_err(Into::into)
+            .and_then(|f| Package::open(std::io::BufReader::new(f)))
             .and_then(|p| p.context("this setup program is damaged; download it again"))
             .and_then(|p| add(o, &place, p));
         if !o.update {
