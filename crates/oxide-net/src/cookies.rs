@@ -437,6 +437,33 @@ impl CookieJar {
         }
     }
 
+    /// Removes a site's cookies, and those others have within its pages (memory and disk).
+    pub fn clear_site(&mut self, site: &str) {
+        let of = |domain: &str, partition: &str| partition == site || site_of_host(domain.trim_start_matches('.')) == site;
+        self.cookies.retain(|c| !of(&c.domain, &c.partition));
+        let Some(conn) = &self.store else { return };
+        // (Other windows may have set some that aren't in memory here.)
+        let clear = || -> rusqlite::Result<()> {
+            let tx = conn.unchecked_transaction()?;
+            let mut stmt = tx.prepare("SELECT DISTINCT domain, partition FROM cookies")?;
+            let all = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            for (domain, partition) in all.iter().filter(|(d, p)| of(d, p)) {
+                tx.execute("DELETE FROM cookies WHERE domain = ?1 AND partition = ?2", [domain, partition])?;
+            }
+            drop(stmt);
+            tx.commit()
+        };
+        if let Err(e) = clear() {
+            tracing::warn!(error = %e, "couldn't delete the cookies of a site");
+        }
+        crate::schema::settle(conn);
+    }
+
+    /// Forgets those cookies in memory alone.
+    pub fn forget_site(&mut self, site: &str) {
+        self.cookies.retain(|c| c.partition != site && site_of_host(c.domain.trim_start_matches('.')) != site);
+    }
+
     /// The `Cookie` header value for a request to `url` made while browsing `top_level`.
     pub fn header_for(&mut self, url: &Url, top_level: &Url, ask: Ask) -> Option<String> {
         self.matching(url, top_level, ask, true)
@@ -822,6 +849,31 @@ mod tests {
         assert_eq!(jar.len(), 2);
         jar.clear_since(hour(6));
         assert!(jar.is_empty() && CookieJar::open(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_site_can_be_forgotten() {
+        let dir = std::env::temp_dir().join(format!("oxide-cookies-site-{}", std::process::id()));
+        let path = dir.join("cookies.db");
+        let (a, sub, b) = (u("https://a.test/"), u("https://x.a.test/"), u("https://b.test/"));
+        let mut jar = CookieJar::open(&path);
+        let mut other = CookieJar::open(&path);
+        jar.set_from_header(&a, &a, Ask::SameSite, "own=1; Max-Age=9999");
+        jar.set_from_header(&sub, &a, Ask::SameSite, "sub=1; Domain=a.test; Max-Age=9999");
+        jar.set_from_header(&a, &b, Ask::CrossSite, "framed=1; Max-Age=9999; SameSite=None; Secure");
+        jar.set_from_header(&b, &a, Ask::CrossSite, "within=1; Max-Age=9999; SameSite=None; Secure");
+        jar.set_from_header(&b, &b, Ask::SameSite, "stays=1; Max-Age=9999");
+        // Set by another window: this one doesn't know of it.
+        other.set_from_header(&sub, &sub, Ask::SameSite, "unseen=1; Max-Age=9999");
+        other.set_from_header(&b, &b, Ask::SameSite, "too=1; Max-Age=9999");
+        jar.clear_site("a.test");
+        assert_eq!((jar.len(), CookieJar::open(&path).len()), (1, 2));
+        assert_eq!(jar.header_for(&b, &b, Ask::SameSite).as_deref(), Some("stays=1"));
+        other.forget_site("a.test");
+        assert_eq!(other.header_for(&b, &b, Ask::SameSite).as_deref(), Some("too=1"));
+        assert_eq!(other.len(), 1);
+        drop((jar, other));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

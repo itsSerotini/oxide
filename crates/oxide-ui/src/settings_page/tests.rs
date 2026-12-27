@@ -202,6 +202,25 @@ fn a_site_can_have_its_own() {
 }
 
 #[test]
+fn what_one_site_keeps_can_be_deleted() {
+    let mut b = Bench::new(Section::Privacy);
+    let wipes = |actions: Vec<Action>| {
+        let of = actions.into_iter().filter_map(|a| match a {
+            Action::Settings(SettingsAction::ClearSite(s)) => Some(s),
+            _ => None,
+        });
+        of.collect::<Vec<_>>()
+    };
+    b.write(id("settings.wipe.site"), "no site");
+    assert!(!b.state.focus_order.contains(&id("settings.wipe")));
+    b.shell.settings_page.wipe.clear();
+    b.write(id("settings.wipe.site"), "https://www.example.com/x");
+    assert_eq!(wipes(b.press(id("settings.wipe"))), ["example.com"]);
+    b.frame();
+    assert_eq!((b.shell.settings_page.wipe.as_str(), b.shell.settings_page.wiped.as_deref()), ("", Some("example.com")));
+}
+
+#[test]
 fn what_was_typed_counts_when_the_page_goes() {
     let mut b = Bench::new(Section::Blocker);
     b.write(id(("set.text", "blocker.rules")), "||ads.test^\n! a comment");

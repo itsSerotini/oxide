@@ -536,6 +536,13 @@ impl NetClient {
         self.inner.cookies.lock().clear_since(since);
     }
 
+    /// Removes a site's cookies, and those others have within its pages. `elsewhere`: another
+    /// window has done so on the disk.
+    pub fn clear_cookies_of(&self, site: &str, elsewhere: bool) {
+        let mut jar = self.inner.cookies.lock();
+        if elsewhere { jar.forget_site(site) } else { jar.clear_site(site) }
+    }
+
     /// `document.cookie` for the document `by` at `url`.
     pub fn document_cookie(&self, url: &Url, by: &Asker) -> String {
         if !self.policy().takes_cookies(url, &by.top) {
@@ -1194,6 +1201,94 @@ mod tests {
             let net = NetClient::new(mode).always_secure();
             assert!(net.is_upgraded(&url, None) && net.fetch(Request::document(url.clone()), &|_, _| {}).await.is_err());
         }
+    }
+
+    /// What scripts fetch: in parts as they come, without its coding, and into the cache once
+    /// all of it was taken.
+    #[tokio::test]
+    async fn responses_can_be_taken_in_parts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let go = Arc::new(tokio::sync::Notify::new());
+        let next = go.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = server.accept().await {
+                let (log, next) = (log.clone(), next.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0; 2048];
+                    let got = c.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..got]).to_ascii_lowercase();
+                    let line = head.split(" http").next().unwrap_or_default().to_string();
+                    log.lock().push(format!("{line}{}", if head.contains("if-none-match") { " again" } else { "" }));
+                    if head.contains("if-none-match") {
+                        let _ = c.write_all(b"HTTP/1.1 304 Same\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
+                    let (more, parts) = if line.ends_with("/gz") {
+                        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                        std::io::Write::write_all(&mut z, b"one two").unwrap();
+                        let z = z.finish().unwrap();
+                        ("Content-Encoding: gzip\r\n", [z[..9].to_vec(), z[9..].to_vec()])
+                    } else {
+                        ("", [b"one ".to_vec(), b"two".to_vec()])
+                    };
+                    let length = parts[0].len() + parts[1].len();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nETag: \"1\"\r\nConnection: close\r\n{more}Content-Length: {length}\r\n\r\n"
+                    );
+                    let _ = c.write_all(head.as_bytes()).await;
+                    if line.starts_with("head") {
+                        return;
+                    }
+                    let _ = c.write_all(&parts[0]).await;
+                    if line.ends_with("/slow") {
+                        next.notified().await;
+                    }
+                    let _ = c.write_all(&parts[1]).await;
+                });
+            }
+        });
+        let net = NetClient::new(HttpsMode::Permissive);
+        let at = |path: &str| Request::document(Url::parse(&format!("http://127.0.0.1:{port}/{path}")).unwrap());
+        let how = |path: &str, cache| Request { cache, ..at(path) };
+        let log = || std::mem::take(&mut *asked.lock());
+        let all = async |r: Request| -> Result<String, NetError> {
+            let mut d = net.open(r).await?;
+            let mut out = Vec::new();
+            while let Some(b) = d.chunk().await? {
+                out.extend_from_slice(&b);
+            }
+            Ok(String::from_utf8(out).unwrap())
+        };
+        // The first part is there before the server has sent the second.
+        let mut d = net.open(at("slow")).await.unwrap();
+        assert_eq!(d.chunk().await.unwrap().as_deref(), Some(&b"one "[..]));
+        // Who stops there has cached nothing.
+        drop(d);
+        go.notify_one();
+        assert!(all(how("slow", CacheUse::Only)).await.is_err());
+        go.notify_one();
+        assert_eq!(all(at("slow")).await.unwrap(), "one two");
+        assert_eq!(all(at("slow")).await.unwrap(), "one two");
+        assert_eq!(log(), ["get /slow", "get /slow"], "the last came from the cache");
+        assert_eq!(all(at("gz")).await.unwrap(), "one two");
+        assert_eq!(&net.fetch(at("gz"), &|_, _| {}).await.unwrap().body[..], b"one two");
+        assert_eq!(log().len(), 1);
+        // How the cache is used is up to who asks.
+        assert_eq!(all(how("gz", CacheUse::NoCache)).await.unwrap(), "one two");
+        assert_eq!(log(), ["get /gz again"]);
+        for (cache, asks) in [(CacheUse::Reload, 1), (CacheUse::NoStore, 1), (CacheUse::Force, 0), (CacheUse::Only, 0)] {
+            assert_eq!(all(how("gz", cache)).await.unwrap(), "one two");
+            assert_eq!(log().len(), asks, "{cache:?}");
+        }
+        assert_eq!(all(how("new", CacheUse::NoStore)).await.unwrap(), "one two");
+        assert!(all(how("new", CacheUse::Only)).await.is_err());
+        // An answer without a body isn't the file.
+        assert_eq!(all(Request { method: Method::HEAD, ..at("head") }).await.unwrap(), "");
+        assert!(all(how("head", CacheUse::Only)).await.is_err());
     }
 
     /// A server that ends the connections it kept as they are used again.

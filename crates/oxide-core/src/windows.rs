@@ -59,6 +59,8 @@ pub enum Word {
     /// Cookies and what sites keep were deleted, those since then or all (`None`), or what
     /// is kept of pages to show them faster.
     Cleared(What, Option<SystemTime>),
+    /// All that one site keeps was deleted.
+    ClearedSite(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,8 +362,17 @@ impl Profile {
 
     /// Tells all other windows that something was deleted, of which they may have some.
     pub fn tell_cleared(&mut self, what: What, since: Option<SystemTime>) -> Result<(), ProfileError> {
+        self.tell_all(&Word::Cleared(what, since))
+    }
+
+    /// The same of all that one site keeps.
+    pub fn tell_cleared_site(&mut self, site: &str) -> Result<(), ProfileError> {
+        self.tell_all(&Word::ClearedSite(site.to_string()))
+    }
+
+    fn tell_all(&mut self, word: &Word) -> Result<(), ProfileError> {
         for r in self.others()? {
-            self.say(r.id, &Word::Cleared(what, since))?;
+            self.say(r.id, word)?;
         }
         Ok(())
     }
@@ -400,6 +411,7 @@ impl Profile {
             Word::Close => ("close", None),
             Word::Download(order) => ("download", Some(order.text())),
             Word::Cleared(What::SiteData, t) => ("site data", Some(since_ms(*t).max(0).to_string())),
+            Word::ClearedSite(site) => ("a site's data", Some(site.clone())),
             Word::Cleared(What::Cache, t) => ("cache", Some(since_ms(*t).max(0).to_string())),
         };
         self.conn.execute("INSERT INTO inbox (win, what, url) VALUES (?1, ?2, ?3)", params![to, what, url])?;
@@ -438,6 +450,7 @@ impl Profile {
                     "open" => link_from_outside(&url?).map(Word::Open),
                     "close" => Some(Word::Close),
                     "download" => Order::read(&url?).map(Word::Download),
+                    "a site's data" => url.map(Word::ClearedSite),
                     "site data" | "cache" => {
                         let n: u64 = url?.parse().ok()?;
                         let since = SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(n)).filter(|_| n > 0);

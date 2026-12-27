@@ -429,3 +429,128 @@ fn who_may_have_no_cookies_keeps_nothing() {
     w.loader.set_policy(oxide_net::Policy { https: HttpsMode::Permissive, ..Default::default() });
     assert_eq!(w.run(&s, "/"), "may|may|may|1|opens");
 }
+
+/// A server that sends back what it gets. Its port.
+fn echo() -> u16 {
+    use futures_util::{SinkExt, StreamExt};
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap().port()).unwrap();
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    while let Some(Ok(m)) = ws.next().await {
+                        if (m.is_text() || m.is_binary()) && ws.send(m).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    });
+    rx.recv().unwrap()
+}
+
+#[test]
+fn sockets_tell_what_waits_in_pages_and_workers() {
+    const FILES: &[(&str, &str, &str)] = &[
+        LIB_JS,
+        (
+            "/talk.js",
+            "text/javascript",
+            "self.talk = (port) => new Promise((ok) => {
+                const ws = new WebSocket('ws://127.0.0.1:' + port + '/'), out = [ws.bufferedAmount];
+                ws.binaryType = 'arraybuffer';
+                ws.onopen = () => {
+                    ws.send('h\\u00e9');
+                    out.push(ws.bufferedAmount);
+                    ws.send(new Uint8Array(500000));
+                    out.push(ws.bufferedAmount);
+                };
+                ws.onmessage = (e) => {
+                    out.push(typeof e.data === 'string' ? e.data : e.data.byteLength);
+                    // All of it has left: what was sent last is back.
+                    if (typeof e.data !== 'string') { out.push(ws.bufferedAmount); ws.close(); }
+                };
+                ws.onclose = (e) => { ws.send('late'); ok(out.concat(e.code, ws.bufferedAmount).join()); };
+             });",
+        ),
+        ("/w.js", "text/javascript", "importScripts('/talk.js'); onmessage = (e) => talk(e.data).then(postMessage);"),
+        (
+            "/",
+            "text/html",
+            "<!doctype html><script src=/lib.js></script><script src=/talk.js></script><script>
+                (async () => {
+                    const port = location.search.slice(1), w = new Worker('/w.js');
+                    const there = new Promise((a, b) => { w.onmessage = (e) => a(e.data); w.onerror = (e) => b(new Error(e.message)); });
+                    w.postMessage(port);
+                    done(await talk(port) + ' ' + await there);
+                })().catch(fail);
+             </script>",
+        ),
+    ];
+    let (mut w, s) = (Window::new(None), serve(FILES));
+    let each = "0,3,500003,h\u{e9},500000,0,1005,4";
+    assert_eq!(w.run(&s, &format!("/?{}", echo())), format!("{each} {each}"));
+}
+
+/// Two windows of one profile, each with a loader of its own.
+#[test]
+fn windows_share_what_a_site_keeps_and_lose_it_together() {
+    const FILES: &[(&str, &str, &str)] = &[
+        LIB_JS,
+        page!(
+            "/holds",
+            "(async () => {
+                const db = await open('d', 1, (db) => db.createObjectStore('s').put('from the first', 1));
+                document.title = 'holds';
+                db.onversionchange = (e) => { db.close(); done('let go for ' + e.newVersion); };
+            })().catch(fail);"
+        ),
+        page!(
+            "/takes",
+            "(async () => {
+                const db = await open('d', 2, (db) => db.createObjectStore('t'));
+                done(await ask(db.transaction('s').objectStore('s').get(1)));
+            })().catch(fail);"
+        ),
+        page!(
+            "/stays",
+            "(async () => {
+                localStorage.a = 1;
+                await (await caches.open('c')).put('/x', new Response('kept'));
+                const db = await open('d');
+                document.title = 'stays ' + db.version;
+                db.onclose = async () => done('closed ' + (await indexedDB.databases()).length + ' ' + (await caches.keys()).length + ' ' + localStorage.length);
+            })().catch(fail);"
+        ),
+    ];
+    let (home, s) = (Scratch::new(), serve(FILES));
+    let (mut a, mut b) = (Window::new(Some(&home)), Window::new(Some(&home)));
+    let titled = |w: &mut Window, title: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let is = |e| matches!(e, LoadEvent::Updated { nav, page, .. } if nav == w.nav && page.title.as_deref() == Some(title));
+            if w.loader.drain().into_iter().any(is) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no {title}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    a.go(s.base.join("/holds").unwrap());
+    titled(&mut a, "holds");
+    assert_eq!(b.run(&s, "/takes"), "from the first");
+    assert_eq!(a.hear(), "let go for 2");
+    a.go(s.base.join("/stays").unwrap());
+    titled(&mut a, "stays 2");
+    // Another site's data isn't touched.
+    b.loader.clear_site("example.com");
+    a.loader.site_was_cleared("example.com");
+    b.loader.clear_site("127.0.0.1");
+    a.loader.site_was_cleared("127.0.0.1");
+    assert_eq!(a.hear(), "closed 0 0 0");
+}

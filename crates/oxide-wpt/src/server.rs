@@ -230,7 +230,10 @@ mod tests {
         assert_eq!(script_of("/a.any.html"), Some(("/a.any.js".into(), false)));
         assert_eq!(script_of("/a.html"), None);
         assert!(worker_page("/a.any.js", "").contains("Worker(\"/a.any.worker.js\""));
-        assert!(worker_script("/a.any.js", "// META: script=b.js\n").ends_with("importScripts(\"b.js\");\nimportScripts(\"/a.any.js\");\ndone();\n"));
+        assert!(
+            worker_script("/a.any.js", "// META: script=b.js\n")
+                .ends_with("importScripts(\"b.js\");\nimportScripts(\"/a.any.js\");\ndone();\n")
+        );
         assert_eq!(substitute("http://{{host}}:{{ports[http][0]}}/", 8), "http://127.0.0.1:8/");
         assert_eq!(percent_decode("/a%20b%2"), "/a b%2");
     }

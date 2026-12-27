@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 use crate::dom::{Atom, Attr, Document, ElementData, NodeData, NodeId};
 use crate::tree_builder::{Ns, TreeBuilder};
 
-fn is_void(n: &str) -> bool {
+pub fn is_void(n: &str) -> bool {
     matches!(n, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
 }
 

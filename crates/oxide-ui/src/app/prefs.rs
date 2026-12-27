@@ -569,6 +569,7 @@ impl WindowState {
 
     pub(super) fn settings_action(&mut self, a: SettingsAction) {
         match a {
+            SettingsAction::ClearSite(site) => self.clear_site(&site),
             SettingsAction::LookDefault => self.prefs.background(|| Done::Standing(oxide_core::default_browser::look())),
             // (No window of the system over one that nobody sees.)
             SettingsAction::ChooseDefault if self.capture.is_some() => {}
@@ -742,7 +743,7 @@ impl WindowState {
         let choice = to_clear(&mut self.shell.settings, self.profile.as_ref());
         if choice.history || choice.cookies || choice.cache {
             self.prefs.forget_past = choice.history;
-            self.clear_browsing_data(choice);
+            self.clear_browsing_data(choice, true);
         }
     }
 }

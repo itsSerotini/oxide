@@ -15,6 +15,9 @@
 //! - **Opening** is the user's own act. For programs it takes a second one.
 
 pub mod names;
+mod whole;
+
+pub use whole::Whole;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -140,6 +143,8 @@ enum What {
     Get(Box<Request>),
     /// Something the page made itself.
     Data(Vec<u8>),
+    /// A page as it is, with what it shows.
+    Page(Box<Whole>),
 }
 
 struct Entry {
@@ -340,7 +345,16 @@ impl Downloads {
         self.get_with(url, None, asker, in_frame, true, true)
     }
 
-    /// Saves the page the user is on, as its server sends it: `url`, in a place they choose.
+    /// Saves the page the user is on as it is now, with its pictures and styles in a folder
+    /// beside it, in a place they choose.
+    pub fn save_whole(&self, page: Whole, title: &str) -> bool {
+        // (A title is no path.)
+        let name = names::safe(&format!("{}.html", title.replace(['/', '\\'], "-")), "");
+        let url = page.url.clone();
+        self.add(What::Page(Box::new(page)), None, name, &url, None, None, true, None, true)
+    }
+
+    /// Saves what the user is on, as its server sends it: `url`, in a place they choose.
     /// `asked_by`: the site that led there, as for the page itself.
     pub fn save_page(&self, url: Url, title: &str, html: bool, asked_by: Option<String>) -> bool {
         let mut req = Request { destination: Destination::Download, asked_by, ..Request::document(url.clone()) };
@@ -642,10 +656,12 @@ impl Downloads {
                 r = run => r,
                 () = cancel.stopped() => return,
             };
+            let mut beside = None;
             let result = match result {
                 Ok(Came::Asks) => return me.tell(),
                 Ok(Came::Whole(part, name)) => {
                     let over = me.with(id, |e| e.over).unwrap_or(false);
+                    beside = part.beside.clone();
                     blocking(move || part.finish(&name, over)).await
                 }
                 Err(e) => Err(e),
@@ -666,6 +682,9 @@ impl Downloads {
                 e.item.finished = Some(SystemTime::now());
                 e.item.state = match result {
                     Ok(path) => {
+                        if let Some(b) = beside {
+                            b.keep();
+                        }
                         e.item.name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                         e.item.program = names::is_program(&e.item.name);
                         e.item.path = Some(path);
@@ -707,6 +726,38 @@ impl Downloads {
                 let n = data.len() as u64;
                 let part = blocking(move || part.write(&data).map(|()| part)).await?;
                 self.with(id, |e| e.item.received = n);
+                return Ok(Came::Whole(part, name));
+            }
+            What::Page(page) => {
+                // Nobody has to be asked for its name.
+                let waits = self.with(id, |e| {
+                    let asks = e.save_as && e.item.is_active() && !cancel.on.load(Ordering::SeqCst);
+                    if asks {
+                        (e.item.state, e.item.choose, e.what) = (State::Asking, true, Some(What::Page(page.clone())));
+                    }
+                    asks
+                });
+                if waits == Some(true) {
+                    return Ok(Came::Asks);
+                }
+                let name = own.or_else(|| self.with(id, |e| e.item.name.clone())).unwrap_or_default();
+                let from = page.url.clone();
+                let came = |n| {
+                    self.with(id, |e| e.item.received = n);
+                    self.tell();
+                };
+                let all = whole::save(*page, self.0.net.clone(), dir.clone(), name.clone(), came);
+                let (text, beside) = tokio::select! {
+                    r = all => r?,
+                    () = cancel.closes() => return Err(CLOSED.into()),
+                };
+                let mut part = Part::create(&dir, Some(&from))?;
+                part.beside = beside;
+                self.with(id, |e| {
+                    e.item.path = Some(part.path.clone());
+                    e.item.received += text.len() as u64;
+                });
+                let part = blocking(move || part.write(text.as_bytes()).map(|()| part)).await?;
                 return Ok(Came::Whole(part, name));
             }
             What::Open(d) => *d,
@@ -1005,6 +1056,8 @@ struct Part {
     path: PathBuf,
     file: Option<std::fs::File>,
     keep: bool,
+    /// What goes with it if it does.
+    beside: Option<Arc<whole::Beside>>,
 }
 
 impl Part {
@@ -1018,7 +1071,7 @@ impl Part {
             let path = dir.join(format!("Unfinished {:08x}.{PART}", (tag ^ (tag >> 32)) as u32));
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => {
-                    let part = Self { path, file: Some(file), keep: false };
+                    let part = Self { path, file: Some(file), keep: false, beside: None };
                     system::mark(&part.path, from);
                     return Ok(part);
                 }
@@ -1039,7 +1092,7 @@ impl Part {
         }
         let mut file = std::fs::OpenOptions::new().write(true).open(&path).map_err(bad)?;
         file.set_len(have).and_then(|()| file.seek(SeekFrom::End(0))).map_err(bad)?;
-        Ok(Self { path, file: Some(file), keep: true })
+        Ok(Self { path, file: Some(file), keep: true, beside: None })
     }
 
     /// Makes what was written last.

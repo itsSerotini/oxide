@@ -440,6 +440,28 @@ impl Page<'_, '_> {
         if widgets::button(self.ui, id("settings.clear"), r, "Clear…", false, true) {
             self.actions.push(Action::Run(Command::ClearBrowsingData));
         }
+        let bw = widgets::button_width(self.ui, "Delete");
+        let detail = match &self.st.wiped {
+            Some(site) => format!("What {site} kept is gone."),
+            None => "Its cookies, databases and other storage. You may be signed out of it.".into(),
+        };
+        let r = self.row("Delete what one site keeps", &detail, (240.0 + bw, tk.space.s8), None);
+        let now = self.st.wipe.clone();
+        let field = Rect::new(r.x, r.y, r.w - bw - tk.space.s2, r.h);
+        let out = text_field(self.ui, id("settings.wipe.site"), field, &now, Options { hint: "example.com", ..Options::default() });
+        if let Some(t) = out.changed {
+            self.st.wipe = t;
+            self.st.wiped = None;
+        }
+        let site = site_named(&self.st.wipe);
+        let wipe = widgets::button(self.ui, id("settings.wipe"), Rect::new(r.right() - bw, r.y, bw, r.h), "Delete", false, site.is_some());
+        // (Not with Enter: it can't be undone.)
+        if let Some(site) = site.filter(|_| wipe) {
+            self.actions.push(Action::Settings(SettingsAction::ClearSite(site.clone())));
+            self.st.wipe.clear();
+            self.st.wiped = Some(site);
+            self.ui.state.focus = None;
+        }
     }
 
     fn one_site(&mut self, site: &str) {

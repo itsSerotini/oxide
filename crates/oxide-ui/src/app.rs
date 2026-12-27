@@ -974,6 +974,7 @@ impl WindowState {
                         (What::Cache, _) => self.loader.net().cache_was_cleared(),
                     }
                 }
+                Word::ClearedSite(site) => self.loader.site_was_cleared(site),
                 Word::Download(order) => {
                     use oxide_core::windows::Order;
                     let list = self.loader.downloads();
@@ -1136,16 +1137,30 @@ impl WindowState {
         }
     }
 
-    /// Saves the page of a tab as its server sends it, where the user says.
+    /// Saves the page of a tab where the user says: with its pictures and styles, or if it is
+    /// a file of another type, as its server sends it.
     fn save_page(&mut self, tab: TabId) {
         let (Some(t), Some((_, page))) = (self.shell.browser.tab_any(tab), self.shell.page_of(tab)) else { return };
         let Some(url) = oxide_net::Url::parse(t.url()).ok().filter(|u| matches!(u.scheme(), "http" | "https")) else { return };
-        let html = page.content_type.to_ascii_lowercase().contains("html");
-        self.loader.downloads().save_page(url, &t.title, html, t.place(t.cursor).asked_by);
+        let list = self.loader.downloads();
+        if page.content_type.to_ascii_lowercase().contains("html") {
+            list.save_whole(oxide_core::downloads::Whole::of(&page), &t.title);
+        } else {
+            list.save_page(url, "", false, t.place(t.cursor).asked_by);
+        }
     }
 
-    /// Carries out the "Clear browsing data" sheet's choice.
-    fn clear_browsing_data(&mut self, choice: crate::clear_data::ClearData) {
+    /// Deletes all that one site keeps.
+    fn clear_site(&mut self, site: &str) {
+        self.loader.clear_site(site);
+        if let Some(Err(e)) = self.profile.as_mut().map(|p| p.tell_cleared_site(site)) {
+            tracing::warn!(error = %e, "couldn't tell other windows what was cleared");
+        }
+    }
+
+    /// Carries out the "Clear browsing data" sheet's choice. `last`: the browser ends, and what
+    /// goes has to be gone before.
+    fn clear_browsing_data(&mut self, choice: crate::clear_data::ClearData, last: bool) {
         let since = choice.range.since(std::time::SystemTime::now());
         if choice.history {
             self.loader.downloads().forget_since(since);
@@ -1182,14 +1197,13 @@ impl WindowState {
         }
         if choice.cookies {
             match since {
-                Some(t) => {
-                    net.clear_cookies_since(t);
-                    self.loader.clear_site_data_since(t);
-                }
-                None => {
-                    net.clear_cookies();
-                    self.loader.clear_site_data();
-                }
+                Some(t) => net.clear_cookies_since(t),
+                None => net.clear_cookies(),
+            }
+            match since {
+                _ if last => self.loader.clear_site_data_now(since),
+                Some(t) => self.loader.clear_site_data_since(t),
+                None => self.loader.clear_site_data(),
             }
         }
         // Other windows have some of it in memory.
@@ -1461,7 +1475,7 @@ impl WindowState {
             Action::Update(a) => return self.update_action(a, event_loop),
             Action::PageMenu { tab, act } => return self.menu_action(tab, act),
             Action::ClearData(choice) => {
-                self.clear_browsing_data(choice);
+                self.clear_browsing_data(choice, false);
                 return;
             }
             Action::DevTools(crate::devtools::DevToolsAction::Eval { tab, source }) => {

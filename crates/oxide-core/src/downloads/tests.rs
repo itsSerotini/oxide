@@ -569,6 +569,115 @@ fn a_part_is_only_a_file_of_ours() {
     assert!(Part::reopen(mine.clone(), 50).is_err());
 }
 
+/// What a page shows comes along, under names that are ours.
+#[test]
+fn a_page_is_saved_with_what_it_shows() {
+    let b = bench("whole");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let port = server(move |h| {
+        let path = h.split(' ').nth(1).unwrap_or_default().to_string();
+        log.lock().push(path.clone());
+        match &*path {
+            "/a.css" => reply(
+                "content-type: text/css\r\n",
+                "@import 'more/b.css' screen; @namespace url(http://ns/); /* url(no.png) */ body{background:url( bg.png )}
+                 @font-face{font-family:x;src:url(never.woff2)} i::after{content:'\u{e9} url(no.png)'}"
+                    .as_bytes(),
+            ),
+            "/more/b.css" => reply("content-type: text/css\r\n", b"@import '../a.css'; b{background:image-set('../bg.png' 1x)}"),
+            "/bg.png" | "/two.png" | "/style.png" => reply("content-type: image/png\r\n", b"\x89PNG picture"),
+            "/con.exe" => reply("content-type: image/png\r\n", b"MZ program"),
+            "/i.svg" => reply("content-type: image/svg+xml\r\n", b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+            _ => vec![b"HTTP/1.1 404 No\r\ncontent-length: 0\r\n\r\n".to_vec()],
+        }
+    });
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/dir/page")).unwrap();
+    let mut doc = oxide_html::parse(
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD HTML 4.01//EN' 'http://www.w3.org/TR/html4/strict.dtd'><html><head>
+         <base href='/'><meta charset=latin1><meta http-equiv=Content-Security-Policy content=\"img-src 'none'\">
+         <link rel=stylesheet href=a.css integrity=x crossorigin><link rel=preload href=x.js><script src=x.js></script>
+         <style>p{background:url(style.png)} </style></head><body onload='go()'>
+         <picture><source srcset=never.webp type=image/webp media='(min-width: 90000px)'><img srcset='one.png 1x, two.png 2x' alt=\"a&quot;b\"></picture>
+         <img src=con.exe><img src=gone.png><img src='data:image/png;base64,AA=='><svg><image href=i.svg#part /></svg>
+         <a href=next>next</a><a href=#here>here</a><a href='javascript:x()'>js</a><div id=host></div>\u{4e09}</body></html>",
+    );
+    let host = doc.descendants(oxide_html::Document::ROOT).find(|n| doc.element(*n).is_some_and(|e| e.attr("id") == Some("host"))).unwrap();
+    let root = doc.attach_shadow(host);
+    let text = doc.create_text("in the shadow");
+    doc.append(root, text);
+    let style = doc.find_element("style").unwrap();
+    doc.set_style_text(style, "p{background:url(style.png)} q::before{content:'</style><script>'}");
+    let page = Whole {
+        document: Arc::new(doc),
+        base: url.join("/").unwrap(),
+        asker: Asker::page(&url),
+        media: oxide_css::media::MediaContext { device_pixel_ratio: 2.0, ..Default::default() },
+        url,
+    };
+    let save = |to: &str| {
+        assert!(b.list.save_whole(page.clone(), "News: today / now"));
+        let item = b.until("asks", |i| i.iter().any(|i| i.state == State::Asking))[0].clone();
+        assert_eq!((item.name.as_str(), b.list.take_asks()), ("News_ today - now.html", vec![item.id]));
+        std::fs::create_dir_all(&b.folder.0).unwrap();
+        assert!(b.list.allow_as(item.id, &b.folder.0.join(to), false));
+        item.id
+    };
+    save("my page.html");
+    let item = b.settled()[0].clone();
+    assert_eq!((&item.state, item.name.as_str()), (&State::Done, "my page.html"));
+    let html = std::fs::read_to_string(b.folder.0.join("my page.html")).unwrap();
+    let dir = b.folder.0.join("my page_files");
+    let mut files: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    files.sort_by_key(|f| f.split_once('-').unwrap().1.to_string());
+    let named = |what: &str| files.iter().find(|f| f.ends_with(what)).unwrap_or_else(|| panic!("no {what} in {files:?}")).clone();
+    assert_eq!(files.len(), 6, "{files:?}");
+    let has = |s: &str| assert!(html.contains(s), "{s} isn't in {html}");
+    has("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">");
+    has(&format!("<link rel=\"stylesheet\" href=\"my%20page_files/{}\">", named("-a.css")));
+    has(&format!("p{{background:url(\"my%20page_files/{}\")}} q::before", named("-style.png")));
+    has(&format!("<img src=\"my%20page_files/{0}\" srcset=\"my%20page_files/{0} 2x\" alt=\"a&quot;b\">", named("-two.png")));
+    has(&format!("<image href=\"my%20page_files/{}#part\">", named("-i.svg")));
+    has(&format!(
+        "<img src=\"http://127.0.0.1:{port}/con.exe\"><img src=\"http://127.0.0.1:{port}/gone.png\"><img src=\"data:image/png;base64,AA==\">"
+    ));
+    has(&format!("<a href=\"http://127.0.0.1:{port}/next\">next</a><a href=\"#here\">here</a><a>js</a>"));
+    has("<div id=\"host\"><template shadowrootmode=\"open\">in the shadow</template></div>\u{4e09}");
+    for gone in ["onload", "x.js", "<base", "latin1", "img-src", "</style><script", "<source", "integrity", "crossorigin"] {
+        assert!(!html.contains(gone), "{gone} is in {html}");
+    }
+    let sheet = std::fs::read_to_string(dir.join(named("-a.css"))).unwrap();
+    for s in [
+        "@charset \"utf-8\";".into(),
+        format!("@import \"{}\" screen", named("-b.css")),
+        "@namespace url(http://ns/)".into(),
+        "/* url(no.png) */".into(),
+        format!("body{{background:url(\"{}\")}}", named("-bg.png")),
+        format!("src:url(\"http://127.0.0.1:{port}/never.woff2\")"),
+        "content:'\u{e9} url(no.png)'".into(),
+    ] {
+        assert!(sheet.contains(&s), "{s} isn't in {sheet}");
+    }
+    let more = std::fs::read_to_string(dir.join(named("-b.css"))).unwrap();
+    assert_eq!(more, format!("@import \"{}\"; b{{background:image-set(\"{}\" 1x)}}", named("-a.css"), named("-bg.png")));
+    if cfg!(windows) {
+        let mark = std::fs::read_to_string(format!("{}:Zone.Identifier", dir.join(named("-a.css")).display())).unwrap();
+        assert!(mark.contains("ZoneId=3"));
+    }
+    assert!(!asked.lock().iter().any(|p| p.contains("never") || p.contains("x.js") || p == "/one.png"), "{:?}", asked.lock());
+    // Again: nothing that is there is touched, and nothing stays of one that is stopped.
+    save("my page.html");
+    b.settled();
+    assert!(b.folder.0.join("my page_files (1)").is_dir() && b.folder.0.join("my page (1).html").is_file());
+    let id = save("stopped.html");
+    b.list.cancel(id);
+    let end = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_dir(&b.folder.0).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("stopped")) {
+        assert!(Instant::now() < end, "something stayed of a page that was stopped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// "Save as": the server is asked first, so that the name is the right one, and nothing is
 /// written before the user has said where.
 #[test]

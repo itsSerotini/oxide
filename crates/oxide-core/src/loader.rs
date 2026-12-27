@@ -344,6 +344,30 @@ impl Loader {
         self.site_data.clear_since(Some(since));
     }
 
+    /// [`Self::clear_site_data`] or [`Self::clear_site_data_since`], when the browser is about to
+    /// end: databases are gone when it returns, if that doesn't take too long.
+    pub fn clear_site_data_now(&self, since: Option<std::time::SystemTime>) {
+        match since {
+            Some(t) => self.storage.clear_since(t),
+            None => self.storage.clear_all(),
+        }
+        self.site_data.clear_now(since, std::time::Duration::from_secs(5));
+    }
+
+    /// Deletes all that one site keeps, cookies too, and what others keep within its pages.
+    pub fn clear_site(&self, site: &str) {
+        self.net.clear_cookies_of(site, false);
+        self.storage.clear_site(site);
+        self.site_data.clear_site(site);
+    }
+
+    /// Another window has done so.
+    pub fn site_was_cleared(&self, site: &str) {
+        self.net.clear_cookies_of(site, true);
+        self.storage.read_again();
+        self.site_data.look();
+    }
+
     /// Another window has deleted cookies, and what sites keep. (It did so on the disk, where
     /// there may be newer ones by now.)
     pub fn site_data_was_cleared(&self, since: Option<std::time::SystemTime>) {

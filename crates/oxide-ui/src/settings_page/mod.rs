@@ -39,6 +39,8 @@ pub enum SettingsAction {
     PickFolder,
     Export(What, Option<PathBuf>),
     Import(What, Option<PathBuf>),
+    /// Deletes all that this site keeps.
+    ClearSite(String),
     /// Looks which browser links open in ([`SettingsPage::standing`]).
     LookDefault,
     /// Opens the system's page where the user chooses it.
@@ -80,6 +82,9 @@ pub struct SettingsPage {
     /// The site whose own settings are shown.
     site: Option<String>,
     new_site: String,
+    /// The site whose data is to go, and the one whose data went last.
+    wipe: String,
+    wiped: Option<String>,
     theme_name: String,
     /// What the window looked like before a theme was put on.
     before: Option<Look>,
@@ -258,6 +263,7 @@ const PLACES: &[(&str, &str, Section)] = &[
     ("Sites with settings of their own", "site exceptions permissions per site allow block", Section::Privacy),
     ("Default browser", "default browser links open other programs system windows choose", Section::General),
     ("Clear browsing data", "clear delete history cookies cache", Section::Privacy),
+    ("Delete what one site keeps", "clear delete site data cookies storage databases", Section::Privacy),
 ];
 
 /// Settings a search shows at most.

@@ -156,8 +156,7 @@ impl Catalogue {
                 let mut stmt = self.conn.prepare("SELECT id, partition, origin FROM databases")?;
                 let all = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
                 for (id, partition, origin) in all.collect::<Result<Vec<_>, _>>()? {
-                    let of = url::Url::parse(&origin).map(|u| oxide_net::cookies::site_of(&u)).unwrap_or_default();
-                    if partition == *site || of == *site {
+                    if (StorageKey { partition, origin }).is_of(site) {
                         self.doom_one(id)?;
                     }
                 }

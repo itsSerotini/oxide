@@ -500,8 +500,20 @@ pub fn remove_profile(place: &Place) -> Result<bool> {
             del(&f)?;
         }
     }
+    // The databases of sites.
+    let sites = p.join("Site Data");
+    for f in files_in(&sites) {
+        let name = name_of(&f);
+        let kept = name.split_once('.').is_some_and(|(n, ending)| {
+            let ours = ["db", "db-wal", "db-shm", "db-journal", "lock", "gate"].contains(&ending);
+            ours && (n == "index" || (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        });
+        if kept {
+            del(&f)?;
+        }
+    }
     del(&p.join("open.lock"))?;
-    for dir in [&filters, &cache, &windows] {
+    for dir in [&filters, &cache, &windows, &sites] {
         if own_folder(dir) {
             remove_empty(dir);
         }
@@ -574,7 +586,14 @@ mod tests {
         fs::create_dir_all(place.profile.join("Cache")).unwrap();
         fs::create_dir_all(place.profile.join("Filters")).unwrap();
         fs::create_dir_all(place.profile.join("Windows")).unwrap();
+        fs::create_dir_all(place.profile.join("Site Data")).unwrap();
         for f in [
+            r"Site Data\index.db",
+            r"Site Data\index.db-wal",
+            r"Site Data\7.db",
+            r"Site Data\7.db-shm",
+            r"Site Data\7.lock",
+            r"Site Data\12.gate",
             "open.lock",
             r"Windows\1.lock",
             r"Windows\12.lock",

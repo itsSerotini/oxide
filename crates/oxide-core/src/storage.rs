@@ -58,6 +58,11 @@ impl StorageKey {
         }
         Some(StorageKey { partition: oxide_net::cookies::site_of(top), origin: origin.ascii_serialization() })
     }
+
+    /// Whether it goes when what `site` keeps does: it is that site's, or within its pages.
+    pub fn is_of(&self, site: &str) -> bool {
+        self.partition == site || Url::parse(&self.origin).is_ok_and(|u| oxide_net::cookies::site_of(&u) == site)
+    }
 }
 
 /// A change a page makes to its `localStorage`.
@@ -257,6 +262,30 @@ impl LocalStorage {
         }
     }
 
+    /// Deletes what a site has, and what others have within its pages.
+    pub fn clear_site(&self, site: &str) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        if let Some(c) = &inner.conn {
+            let clear = || -> rusqlite::Result<()> {
+                let tx = c.unchecked_transaction()?;
+                let mut stmt = tx.prepare("SELECT DISTINCT partition, origin FROM items")?;
+                let keys = stmt.query_map([], |r| Ok(StorageKey { partition: r.get(0)?, origin: r.get(1)? }))?;
+                for k in keys.collect::<rusqlite::Result<Vec<_>>>()?.iter().filter(|k| k.is_of(site)) {
+                    tx.execute("DELETE FROM items WHERE partition = ?1 AND origin = ?2", [&k.partition, &k.origin])?;
+                }
+                drop(stmt);
+                tx.commit()
+            };
+            if let Err(e) = clear() {
+                tracing::warn!(error = %e, "couldn't clear the local storage of a site");
+            }
+            schema::settle(c);
+        }
+        inner.cache.retain(|k, _| !k.is_of(site));
+        inner.cleared(|k| k.is_of(site));
+    }
+
     /// Another window has deleted some of it: what is there is read again.
     pub fn read_again(&self) {
         let mut inner = self.lock();
@@ -314,6 +343,26 @@ mod tests {
 
     fn key(origin: &str, top: &str) -> StorageKey {
         StorageKey::for_page(&Url::parse(origin).unwrap(), &Url::parse(top).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn one_site_can_be_cleared() {
+        let dir = std::env::temp_dir().join(format!("oxide-ls-site-{}", std::process::id()));
+        for path in [None, Some(dir.join("Local Storage.db"))] {
+            let s = LocalStorage::open(path.as_deref());
+            let of = [
+                key("https://a.test/", "https://a.test/"),
+                key("https://x.a.test/", "https://b.test/"),
+                key("https://b.test/", "https://a.test/"),
+                key("https://b.test/", "https://b.test/"),
+            ];
+            for k in &of {
+                assert!(s.apply(k, StorageOp::Set("k".into(), "1".into()), 0, "u"));
+            }
+            s.clear_site("a.test");
+            assert_eq!(of.each_ref().map(|k| s.items(k).len()), [0, 0, 0, 1]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

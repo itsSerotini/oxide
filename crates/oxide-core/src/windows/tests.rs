@@ -316,6 +316,9 @@ fn one_list_of_downloads_for_all_windows() {
         a.tell_cleared(what, t).unwrap();
         assert_eq!((b.words().unwrap(), c.words().unwrap()), (vec![Word::Cleared(what, t)], vec![Word::Cleared(what, t)]));
     }
+    a.tell_cleared_site("example.com").unwrap();
+    assert_eq!(b.words().unwrap(), [Word::ClearedSite("example.com".into())]);
+    c.words().unwrap();
     for t in [Some(since), None] {
         a.forget_downloads(t).unwrap();
         assert_eq!(
