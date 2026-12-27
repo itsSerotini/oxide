@@ -72,19 +72,20 @@ pub(super) struct Beside {
     path: PathBuf,
     files: parking_lot::Mutex<Vec<PathBuf>>,
     keep: AtomicBool,
-    /// While someone has this there is still something to tidy up.
-    _busy: Arc<()>,
+    /// While someone has this there is still something to tidy up. It says whether the window
+    /// is private.
+    busy: Arc<bool>,
 }
 
 impl Beside {
     /// The next free one for a page named `name` in `dir`.
-    fn create(dir: &Path, name: &str, busy: Arc<()>) -> Result<Self, String> {
+    fn create(dir: &Path, name: &str, busy: Arc<bool>) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("the downloads folder can't be used ({e})"))?;
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
         for n in 0..10_000 {
             let path = dir.join(if n == 0 { format!("{stem}_files") } else { format!("{stem}_files ({n})") });
             match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path, files: Default::default(), keep: AtomicBool::new(false), _busy: busy }),
+                Ok(()) => return Ok(Self { path, files: Default::default(), keep: AtomicBool::new(false), busy }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("the page's folder can't be made ({e})")),
             }
@@ -100,7 +101,7 @@ impl Beside {
         };
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(bad)?;
         self.files.lock().push(path.clone());
-        super::system::mark(&path, Some(from));
+        super::system::mark(&path, (!*self.busy).then_some(from));
         std::io::Write::write_all(&mut f, data).map_err(bad)
     }
 
@@ -142,7 +143,7 @@ pub(super) async fn save(
     net: NetClient,
     dir: PathBuf,
     name: String,
-    busy: Arc<()>,
+    busy: Arc<bool>,
     came: impl Fn(u64),
 ) -> Result<(String, Option<Arc<Beside>>), String> {
     let page = Arc::new(page);

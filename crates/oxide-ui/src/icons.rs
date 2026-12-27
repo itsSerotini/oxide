@@ -43,6 +43,10 @@ pub enum Icon {
     Minus,
     ChevronUp,
     Pin,
+    Eye,
+    EyeOff,
+    Key,
+    Bell,
     WinMinimize,
     WinMaximize,
     WinRestore,
@@ -89,6 +93,10 @@ impl Icon {
         Icon::Minus,
         Icon::ChevronUp,
         Icon::Pin,
+        Icon::Eye,
+        Icon::EyeOff,
+        Icon::Key,
+        Icon::Bell,
     ];
 
     pub fn name(self) -> &'static str {
@@ -130,6 +138,10 @@ impl Icon {
             Icon::Minus => "minus",
             Icon::ChevronUp => "chevron-up",
             Icon::Pin => "pin",
+            Icon::Eye => "eye",
+            Icon::EyeOff => "eye-off",
+            Icon::Key => "key",
+            Icon::Bell => "bell",
             Icon::CornerDownLeft => "corner-down-left",
             Icon::WinMinimize => "win-minimize",
             Icon::WinMaximize => "win-maximize",
@@ -313,6 +325,25 @@ fn strokes(icon: Icon) -> Vec<(Point, Point)> {
             p.line(&[(8.0, 3.5), (16.0, 3.5)]);
             p.line(&[(9.5, 3.5), (9.5, 10.0), (6.0, 14.5), (18.0, 14.5), (14.5, 10.0), (14.5, 3.5)]);
             p.line(&[(12.0, 14.5), (12.0, 21.0)]);
+        }
+        Icon::Eye | Icon::EyeOff => {
+            // (Two arcs that meet in its corners.)
+            p.arc(12.0, 18.0, 11.0, -147.0, -33.0);
+            p.arc(12.0, 6.0, 11.0, 33.0, 147.0);
+            p.circle(12.0, 12.0, 2.2);
+            if icon == Icon::EyeOff {
+                p.line(&[(4.0, 3.5), (20.0, 20.5)]);
+            }
+        }
+        Icon::Key => {
+            p.circle(8.0, 15.5, 4.5);
+            p.line(&[(11.2, 12.3), (20.0, 3.5)]);
+            p.line(&[(16.5, 7.0), (19.5, 10.0)]);
+        }
+        Icon::Bell => {
+            p.arc(12.0, 9.0, 6.0, 180.0, 360.0);
+            p.line(&[(6.0, 9.0), (6.0, 13.0), (4.0, 17.0), (20.0, 17.0), (18.0, 13.0), (18.0, 9.0)]);
+            p.line(&[(10.0, 20.5), (14.0, 20.5)]);
         }
         Icon::Home => {
             p.line(&[(3.0, 11.5), (12.0, 3.5), (21.0, 11.5)]);

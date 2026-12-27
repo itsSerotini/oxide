@@ -23,7 +23,7 @@ impl Capture {
     }
 
     /// Where the pictures of another window go that this one opens.
-    pub fn of_window(n: i64) -> Option<PathBuf> {
+    pub fn of_window(n: &str) -> Option<PathBuf> {
         let file = PathBuf::from(std::env::var_os("OXIDE_CAPTURE")?);
         let mut name = file.file_stem()?.to_owned();
         name.push(format!("-{n}.png"));

@@ -241,6 +241,15 @@ pub fn theme(s: &Settings, mode: ThemeMode, reduced: bool) -> Theme {
     theme
 }
 
+/// A private window is not to be taken for another one, whatever theme the user has.
+pub fn private(t: &mut Theme) {
+    let (tint, much) = if t.mode == ThemeMode::Dark { (0x6B4FA0, 0.34) } else { (0x8E6FD0, 0.24) };
+    let p = &mut t.tokens.palette;
+    for c in [&mut p.bg_sidebar, &mut p.bg_hover] {
+        *c = c.mix(Color::hex(tint), much);
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Themes
 

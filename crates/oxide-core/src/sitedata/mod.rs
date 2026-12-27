@@ -4,6 +4,8 @@
 //!   ([`file`]), so that nobody waits for another site, and what is deleted is a file that
 //!   goes. `index.db` says which there are ([`catalogue`]). Without a profile they are in
 //!   a temporary folder.
+//! - **In private windows** they are in memory, all of them ([`file::in_memory`]): no file is
+//!   ever made, and there are no other windows.
 //! - **Whose** a database is, is up to the broker that asks for its page: the page's origin,
 //!   within the top-level site it is shown in, as with `localStorage`. A renderer names
 //!   connections, transactions and requests, all of them its own, and gets errors for what
@@ -52,6 +54,8 @@ const SITE: u64 = if cfg!(test) { 32 << 20 } else { 1 << 30 };
 const TOTAL: u64 = 10 << 30;
 /// Bytes of the disk that sites leave alone.
 const FREE: u64 = 1 << 30;
+/// Bytes that all sites of a private window may take of the memory.
+const IN_MEMORY: u64 = if cfg!(test) { 48 << 20 } else { 512 << 20 };
 /// Databases within one top-level site.
 const MAX_DATABASES: i64 = 1000;
 /// Bytes of a document's operations that may wait for their transactions.
@@ -98,6 +102,8 @@ enum Folder {
     Profile(PathBuf),
     /// Made as it is needed.
     Temporary,
+    /// None.
+    Memory,
 }
 
 /// A document, as far as its databases go. They are closed when it is dropped.
@@ -181,6 +187,11 @@ impl SiteData {
         Arc::new(Self { folder, running: Mutex::new(None), next: AtomicU64::new(1) })
     }
 
+    /// For a private window: nothing is ever written to the disk, and all is gone with this.
+    pub fn in_memory() -> Arc<Self> {
+        Arc::new(Self { folder: Folder::Memory, running: Mutex::new(None), next: AtomicU64::new(1) })
+    }
+
     fn running(&self) -> MutexGuard<'_, Option<Running>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -192,6 +203,10 @@ impl SiteData {
             let dir = match &self.folder {
                 Folder::Profile(p) => Some(p.clone()),
                 Folder::Temporary => None,
+                Folder::Memory => {
+                    static NEXT: AtomicU64 = AtomicU64::new(0);
+                    Some(file::memory_folder(NEXT.fetch_add(1, Ordering::Relaxed)))
+                }
             };
             let mine = tx.clone();
             let thread = std::thread::Builder::new().name("oxide-site-data".into()).spawn(move || Service::run(dir, mine, rx));
@@ -222,7 +237,7 @@ impl SiteData {
         let (done, rx) = channel();
         let nothing = match &self.folder {
             Folder::Profile(p) => !p.exists(),
-            Folder::Temporary => true,
+            Folder::Temporary | Folder::Memory => true,
         };
         if !(nothing && self.running().is_none()) {
             self.tell(Cmd::Clear { which, done });
@@ -357,9 +372,26 @@ struct Db {
 #[derive(Default)]
 struct Locks {
     /// Held by those that are connected; alone by who changes the version.
-    shared: Option<std::fs::File>,
+    shared: Option<Latch>,
     alone: bool,
-    gate: Option<std::fs::File>,
+    gate: Option<Latch>,
+}
+
+/// A file that is locked. (`None`: what is in memory has no other window to be kept from.)
+struct Latch(Option<std::fs::File>);
+
+impl Latch {
+    fn lock(&self) -> Result<(), std::fs::TryLockError> {
+        self.0.as_ref().map_or(Ok(()), std::fs::File::try_lock)
+    }
+
+    fn share(&self) -> Result<(), std::fs::TryLockError> {
+        self.0.as_ref().map_or(Ok(()), std::fs::File::try_lock_shared)
+    }
+
+    fn unlock(&self) {
+        let _ = self.0.as_ref().map(std::fs::File::unlock);
+    }
 }
 
 struct Conn {
@@ -493,6 +525,9 @@ impl Room {
 }
 
 fn free_on_disk(dir: &Path) -> u64 {
+    if file::in_memory(dir) {
+        return FREE + IN_MEMORY;
+    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -599,12 +634,17 @@ fn temporary_folder() -> std::io::Result<(PathBuf, std::fs::File)> {
 impl Service {
     fn run(dir: Option<PathBuf>, tx: Sender<Cmd>, rx: Receiver<Cmd>) {
         static PEERS: AtomicI64 = AtomicI64::new(0);
+        let mut private = false;
         let kept = dir.and_then(|d| {
             let failed = |e: &dyn std::fmt::Display| tracing::warn!(dir = %d.display(), error = %e, "what sites keep won't last");
-            Catalogue::open(&d).map_err(|e| failed(&e)).ok()
+            let made = Catalogue::open(&d).map_err(|e| failed(&e)).ok();
+            // (What is private doesn't go to a folder instead.)
+            private = file::in_memory(&d);
+            made
         });
         let (catalogue, temporary) = match kept {
             Some(c) => (c, None),
+            None if private => return nothing_works("there is no memory for it", &rx),
             None => {
                 let made = temporary_folder()
                     .map_err(|e| e.to_string())
@@ -617,7 +657,7 @@ impl Service {
         };
         let (mut pool, jobs) = Pool::new();
         let me = i64::from(std::process::id()) << 20 | (PEERS.fetch_add(1, Ordering::Relaxed) & 0xf_ffff);
-        let lasts = temporary.is_none();
+        let lasts = temporary.is_none() && !private;
         let over = Arc::new(AtomicBool::new(false));
         if lasts {
             let (dir, tx, over) = (catalogue.dir.clone(), tx.clone(), over.clone());
@@ -663,9 +703,13 @@ impl Service {
         }
         // What runs ends, and nobody hears of it. (Commits that have begun are done.)
         let dir = s.temporary.take().map(|alive| (s.catalogue.dir.clone(), alive));
+        let memory = private.then(|| s.catalogue.dir.clone());
         drop(s);
         drop(rx);
         pool.end();
+        if let Some(dir) = memory {
+            file::forget_memory(&dir);
+        }
         if let Some((dir, alive)) = dir {
             drop(alive);
             let _ = std::fs::remove_dir_all(dir);
@@ -1211,6 +1255,8 @@ impl Service {
         let Some(d) = self.dbs.get_mut(&db) else { return };
         let now = Instant::now();
         let mut start = Vec::new();
+        // (SQLite keeps no old state for those that read in memory: who writes is alone.)
+        let one_state = file::in_memory(&self.catalogue.dir);
         let (mut reads, mut writes, mut writing, mut readers) = (HashSet::<u64>::new(), HashSet::<u64>::new(), false, 0);
         let mut waiting = 0;
         for (n, t) in d.txs.iter().enumerate() {
@@ -1224,7 +1270,7 @@ impl Service {
                     break;
                 }
                 let free = t.stores.iter().all(|s| !writes.contains(s) && !(write && reads.contains(s)));
-                let turn = if write { !writing } else { readers < READERS };
+                let turn = if write { !writing } else { readers < READERS } && !(one_state && (writing || write && n > 0));
                 if free && turn && t.again.is_none_or(|a| a <= now) && !d.dead {
                     readers += usize::from(!write);
                     start.push(n);
@@ -1412,7 +1458,7 @@ impl Service {
         self.names.remove(&d.name);
         d.locks = Locks::default();
         for e in ["lock", "gate"] {
-            let _ = std::fs::remove_file(self.catalogue.path(d.id, e));
+            let _ = file::remove(&self.catalogue.path(d.id, e));
         }
         for w in std::mem::take(&mut d.queue) {
             self.lost(w.who.0);
@@ -1584,14 +1630,14 @@ impl Service {
 
     /// False if something looks at them just now: then they go later, at the next start at last.
     fn remove_files(&self, id: i64, locks: Locks) -> bool {
-        let gone = ["db-wal", "db-shm", "db-journal", "db"].iter().all(|e| match std::fs::remove_file(self.catalogue.path(id, e)) {
+        let gone = ["db-wal", "db-shm", "db-journal", "db"].iter().all(|e| match file::remove(&self.catalogue.path(id, e)) {
             Ok(()) => true,
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         });
         drop(locks);
         if gone {
             for e in ["lock", "gate"] {
-                let _ = std::fs::remove_file(self.catalogue.path(id, e));
+                let _ = file::remove(&self.catalogue.path(id, e));
             }
             let _ = self.catalogue.forget(id);
         }
@@ -1782,9 +1828,9 @@ fn open_file(path: &Path) -> Result<(Connection, Schema), IdbError> {
         // Nothing can be read from it: the site begins anew, as after its data was deleted.
         tracing::warn!(path = %path.display(), error = %e, "a site's database is broken; it starts empty");
         // (Not if another window has it open.)
-        if std::fs::remove_file(path).is_ok() {
+        if file::remove(path).is_ok() {
             for ending in ["db-wal", "db-shm"] {
-                let _ = std::fs::remove_file(path.with_extension(ending));
+                let _ = file::remove(&path.with_extension(ending));
             }
         }
         open()
@@ -1793,13 +1839,16 @@ fn open_file(path: &Path) -> Result<(Connection, Schema), IdbError> {
 }
 
 impl Locks {
-    fn file(path: &Path) -> std::io::Result<std::fs::File> {
-        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+    fn file(path: &Path) -> std::io::Result<Latch> {
+        if file::in_memory(path) {
+            return Ok(Latch(None));
+        }
+        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map(|f| Latch(Some(f)))
     }
 
     fn take_gate(&mut self, path: &Path) -> std::io::Result<bool> {
         let f = Self::file(path)?;
-        match f.try_lock() {
+        match f.lock() {
             Ok(()) => {
                 self.gate = Some(f);
                 Ok(true)
@@ -1815,7 +1864,7 @@ impl Locks {
         if self.gate.is_none() && !self.take_gate(gate)? {
             return Ok(false);
         }
-        let locked = Self::file(lock).and_then(|f| match f.try_lock_shared() {
+        let locked = Self::file(lock).and_then(|f| match f.share() {
             Ok(()) => Ok(Some(f)),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(e),
@@ -1837,10 +1886,10 @@ impl Locks {
     fn be_alone(&mut self) -> bool {
         if !self.alone && self.gate.is_some() {
             let Some(f) = &self.shared else { return false };
-            let _ = f.unlock();
-            self.alone = f.try_lock().is_ok();
+            f.unlock();
+            self.alone = f.lock().is_ok();
             if !self.alone {
-                let _ = f.try_lock_shared();
+                let _ = f.share();
             }
         }
         self.alone
@@ -1849,8 +1898,8 @@ impl Locks {
     /// Others may come again.
     fn share(&mut self) {
         if let (true, Some(f)) = (self.alone, &self.shared) {
-            let _ = f.unlock();
-            let _ = f.try_lock_shared();
+            f.unlock();
+            let _ = f.share();
         }
         self.alone = false;
         self.gate = None;

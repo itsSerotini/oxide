@@ -255,8 +255,15 @@ struct Shared {
     net: NetClient,
     rt: tokio::runtime::Handle,
     turns: Arc<tokio::sync::Semaphore>,
-    /// Every folder of a page being saved has one.
-    folders: Arc<()>,
+    /// Every folder of a page being saved has one. It says whether the window is private.
+    folders: Arc<bool>,
+}
+
+impl Shared {
+    /// Where a file is from, for its mark. (The files of a private window don't say.)
+    fn said<'a>(&self, url: &'a Url) -> Option<&'a Url> {
+        (!*self.folders).then_some(url)
+    }
 }
 
 #[derive(Default)]
@@ -287,7 +294,8 @@ fn page_name(title: &str) -> String {
 }
 
 impl Downloads {
-    pub(crate) fn new(dir: Option<PathBuf>, net: NetClient, rt: tokio::runtime::Handle, wake: Waker) -> Self {
+    /// `private`: files don't say where they are from, and nothing unfinished stays.
+    pub(crate) fn new(dir: Option<PathBuf>, net: NetClient, rt: tokio::runtime::Handle, wake: Waker, private: bool) -> Self {
         Self(Arc::new(Shared {
             list: Mutex::default(),
             news: AtomicBool::new(false),
@@ -297,7 +305,7 @@ impl Downloads {
             net,
             rt,
             turns: Arc::new(tokio::sync::Semaphore::new(AT_A_TIME)),
-            folders: Arc::default(),
+            folders: Arc::new(private),
         }))
     }
 
@@ -530,13 +538,22 @@ impl Downloads {
     /// Stops every one, as the browser closes, and waits a moment for their files. What can
     /// go on next time is kept.
     pub fn close_all(&self) {
+        let private = *self.0.folders;
         let asking: Vec<DownloadId> = {
-            let l = self.0.list.lock();
+            let mut l = self.0.list.lock();
+            // (Nobody could go on with them.)
+            for e in l.entries.iter_mut().filter(|e| private && matches!(e.item.state, State::Failed(_))) {
+                e.drop_part();
+            }
             for e in l.entries.iter().filter(|e| e.item.is_active()) {
                 e.cancel.closing.store(true, Ordering::SeqCst);
                 e.cancel.closes.notify_one();
             }
-            l.entries.iter().filter(|e| e.item.state == State::Asking).map(|e| e.item.id).collect()
+            l.entries
+                .iter()
+                .filter(|e| e.item.state == State::Asking || private && e.item.state == State::Running)
+                .map(|e| e.item.id)
+                .collect()
         };
         asking.into_iter().for_each(|id| self.cancel(id));
         let until = Instant::now() + Duration::from_secs(3);
@@ -762,7 +779,7 @@ impl Downloads {
                     r = all => r?,
                     () = cancel.closes() => return Err(CLOSED.into()),
                 };
-                let mut part = Part::create(&dir, Some(&from))?;
+                let mut part = Part::create(&dir, self.0.said(&from))?;
                 part.beside = beside;
                 self.with(id, |e| {
                     e.item.path = Some(part.path.clone());
@@ -830,7 +847,7 @@ impl Downloads {
         let d = self.ask(partial.ask(req.clone()), cancel).await.inspect_err(|_| tracing::debug!("the rest didn't come"))?;
         if let Some(total) = partial.goes_on(&d.head).filter(|_| !d.is_encoded()) {
             tracing::info!(have, total, "a download goes on");
-            system::mark(&part.path, Some(&d.head.url));
+            system::mark(&part.path, self.0.said(&d.head.url));
             return Ok(Ok((d, part, Partial { total: Some(total), ..partial })));
         }
         match d.head.status.as_u16() {
@@ -858,7 +875,7 @@ impl Downloads {
         cancel: &Cancel,
     ) -> Result<Came, String> {
         let name = own.unwrap_or_else(|| name_for(&d.head, hint.as_ref()));
-        let part = Part::create(&dir, Some(&d.head.url))?;
+        let part = Part::create(&dir, self.0.said(&d.head.url))?;
         let partial = Partial::of(&d.head, d.total(), d.is_encoded()).filter(|_| self.with(id, |e| e.again.is_some()) == Some(true));
         self.take(id, d, part, partial, name, cancel).await
     }

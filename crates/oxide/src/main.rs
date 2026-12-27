@@ -8,7 +8,7 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "usage: oxide [--devtools] [<url>...] | oxide --open-link <url> | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--type <text>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>] [--filters <dir>]";
+const USAGE: &str = "usage: oxide [--private] [--devtools] [<url>...] | oxide --open-link <url> | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--type <text>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>] [--filters <dir>]";
 /// Marks a `--wait` among the evals (they run in order).
 const WAIT: &str = "\u{0}wait ";
 const RESIZE: &str = "\u{0}resize ";
@@ -28,10 +28,18 @@ fn main() -> anyhow::Result<()> {
             .init();
         std::process::exit(oxide_core::renderer::main());
     }
+    // A private window: nothing it does is told to a log, and neither is what its pages do.
+    // (An address from another program never opens one.)
+    let private = std::env::args_os().nth(1).is_none_or(|a| a != "--open-link") && std::env::args_os().skip(1).any(|a| a == "--private");
+    if private {
+        oxide_core::windows::leave_no_reports();
+    }
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_env("OXIDE_LOG").unwrap_or_else(|_| EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn,naga=warn")),
-        )
+        .with_env_filter(if private {
+            EnvFilter::new("off")
+        } else {
+            EnvFilter::try_from_env("OXIDE_LOG").unwrap_or_else(|_| EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"))
+        })
         .with_target(false)
         .log_internal_errors(false)
         .init();
@@ -53,10 +61,11 @@ fn main() -> anyhow::Result<()> {
         return oxide_ui::run_with_options(oxide_ui::Opening { again: Some(id.parse()?), ..Default::default() });
     }
     let devtools = args.iter().any(|a| a == "--devtools");
-    args.retain(|a| a != "--devtools");
+    args.retain(|a| a != "--devtools" && a != "--private");
     if !args.iter().any(|a| a.starts_with("--") || a == "-h") {
-        return oxide_ui::run_with_options(oxide_ui::Opening { typed: args, devtools, ..Default::default() });
+        return oxide_ui::run_with_options(oxide_ui::Opening { typed: args, devtools, private, ..Default::default() });
     }
+    anyhow::ensure!(!private, "--private is for a window\n{USAGE}");
     let mut url = None;
     let mut opts = DumpOptions::default();
     let mut it = args.iter();

@@ -53,6 +53,8 @@ pub struct Opening {
     pub again: Option<i64>,
     /// DevTools are open (`oxide --devtools`).
     pub devtools: bool,
+    /// Nothing of the window is to stay (`oxide --private`).
+    pub private: bool,
 }
 
 /// Like [`run_with`], with all there is to choose. A link of another program goes to a window
@@ -87,14 +89,33 @@ struct App {
     opening: Opening,
 }
 
-/// Starts another window: a new one, or one of last time.
-fn open_window(again: Option<i64>) {
+/// A window to start.
+enum Another {
+    New,
+    /// One of last time.
+    Again(i64),
+    Private,
+}
+
+fn open_window(which: Another) {
     let run = || {
         let mut c = std::process::Command::new(std::env::current_exe()?);
-        if let Some(id) = again {
-            c.args(["--window", &id.to_string()]);
+        let name = match which {
+            Another::New => "0".to_string(),
+            Another::Again(id) => id.to_string(),
+            Another::Private => "private".into(),
+        };
+        match which {
+            Another::New => {}
+            Another::Again(_) => drop(c.args(["--window", &name])),
+            Another::Private => drop(c.arg("--private")),
         }
-        if let Some(file) = Capture::of_window(again.unwrap_or(0)) {
+        // (That of a private window counts for it alone.)
+        c.env_remove("OXIDE_LOG");
+        if let Some(v) = std::env::var_os("OXIDE_LOG").filter(|v| v != "off") {
+            c.env("OXIDE_LOG", v);
+        }
+        if let Some(file) = Capture::of_window(&name) {
             c.env("OXIDE_CAPTURE", file);
         }
         c.spawn().map(drop)
@@ -155,6 +176,9 @@ struct WindowState {
     ime: Option<(Option<TabId>, oxide_gfx::Rect)>,
     /// Where history, bookmarks and the session are saved (`None`: memory only).
     profile: Option<Profile>,
+    /// The same for a private window, which only takes the settings and the bookmarks from it,
+    /// and gives it none but the bookmarks the user makes.
+    base: Option<Profile>,
     prefs: prefs::Prefs,
     last_save: Instant,
     /// Something couldn't be saved: when to try again.
@@ -198,9 +222,16 @@ impl App {
                 None
             }
         });
+        let private = self.opening.private;
+        let base = if private { profile.take() } else { None };
         // Before anything is read: the last window that closes may still be clearing it.
         let open = profile.as_ref().and_then(|p| prefs::held(p.dir()));
-        let settings = profile.as_ref().and_then(prefs::of_profile).map(|(values, sites)| Settings::of(values, sites)).unwrap_or_default();
+        let settings = profile
+            .as_ref()
+            .or(base.as_ref())
+            .and_then(prefs::of_profile)
+            .map(|(values, sites)| Settings::of(values, sites))
+            .unwrap_or_default();
         let how = match self.opening.again {
             Some(id) => Start::Again(id),
             None => Start::User { restore: settings.get("start.open") == "session" },
@@ -221,7 +252,7 @@ impl App {
         };
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
-            .with_title("Oxide")
+            .with_title(if private { "Oxide (private)" } else { "Oxide" })
             .with_inner_size(LogicalSize::new(1360.0, 860.0))
             .with_min_inner_size(LogicalSize::new(640.0, 420.0))
             .with_decorations(false)
@@ -253,10 +284,14 @@ impl App {
         }
         let gfx = pollster::block_on(Gfx::new(window.clone()))?;
         let (browser, new, more) = begun.map_or_else(
-            || (Browser::from_session(Default::default(), Vec::new(), Default::default()), false, Vec::new()),
+            || {
+                let marks = base.as_ref().and_then(|p| p.bookmarks().ok()).unwrap_or_default();
+                (Browser::from_session(Default::default(), Vec::new(), marks), private, Vec::new())
+            },
             |b| (b.browser, b.new, b.more),
         );
         let mut shell = Shell::with_browser(theme_from(window.theme()), browser);
+        shell.private = private;
         shell.settings = settings;
         shell.maximized = window.is_maximized();
         shell.devtools.open = self.opening.devtools;
@@ -270,20 +305,22 @@ impl App {
         if let Some(url) = self.opening.link.take() {
             shell.open_link(&url);
         }
-        let prefs = prefs::Prefs::new(self.proxy.clone(), profile.as_ref(), open);
+        let prefs = prefs::Prefs::new(self.proxy.clone(), profile.as_ref(), base.as_ref(), open);
         let proxy = std::sync::Mutex::new(self.proxy.clone());
-        let mut loader = Loader::with_profile(
-            shell.browser.https_mode,
-            Arc::new(move || {
-                if let Ok(p) = proxy.lock() {
-                    let _ = p.send_event(Wake);
-                }
-            }),
-            profile.as_ref().map(|p| p.dir()),
-        )?;
+        let wake: oxide_core::loader::Waker = Arc::new(move || {
+            if let Ok(p) = proxy.lock() {
+                let _ = p.send_event(Wake);
+            }
+        });
+        let mut loader = match private {
+            true => Loader::private(shell.browser.https_mode, wake)?,
+            false => Loader::with_profile(shell.browser.https_mode, wake, profile.as_ref().map(|p| p.dir()))?,
+        };
         if let Some(p) = &profile {
             loader.downloads().restore(p.downloads().unwrap_or_default());
             shell.downloads.items = loader.downloads().items();
+        }
+        if let Some(p) = profile.as_ref().or(base.as_ref()) {
             let filters = loader.start_filters(p.dir().join("Filters"), |f| prefs::set_filters(f, &shell.settings));
             shell.shield.filters = Some(filters);
         }
@@ -296,7 +333,9 @@ impl App {
             };
             shell.history_page.finder = oxide_core::past::Finder::new(p.dir(), Arc::new(wake));
         }
-        shell.update.updates = Some(loader.start_updates(shell.settings.bool("updates.auto")));
+        if !private {
+            shell.update.updates = Some(loader.start_updates(shell.settings.bool("updates.auto")));
+        }
         loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
         // Page layout runs on its own thread; it wakes the event loop when one is ready.
         let layout_proxy = std::sync::Mutex::new(self.proxy.clone());
@@ -345,6 +384,7 @@ impl App {
             page_pointer: None,
             ime: None,
             profile,
+            base,
             prefs,
             capture,
             capture_frame_at: None,
@@ -364,7 +404,7 @@ impl App {
             loader,
         });
         // The other windows of last time.
-        more.into_iter().for_each(|id| open_window(Some(id)));
+        more.into_iter().for_each(|id| open_window(Another::Again(id)));
         Ok(())
     }
 }
@@ -933,7 +973,7 @@ impl WindowState {
     /// Closes all windows of this profile, which then all come back next time.
     fn close_all(&mut self, event_loop: &ActiveEventLoop, sure: bool, wait: Duration) {
         self.quitting = true;
-        if let Some(p) = &mut self.profile {
+        if let Some(p) = self.profile.as_mut().or(self.base.as_mut()) {
             p.close_others(wait);
         }
         self.close(event_loop, sure);
@@ -941,6 +981,10 @@ impl WindowState {
 
     /// What other windows and programs say. True if there was anything.
     fn hear(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if self.prefs.ends.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.quitting = true;
+            self.close(event_loop, false);
+        }
         if !self.prefs.words.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return false;
         }
@@ -1223,6 +1267,9 @@ impl WindowState {
     /// every 2 seconds (`force`: now, e.g. on exit). Unchanged sessions aren't rewritten.
     /// Returns when to save what is left for later.
     fn persist(&mut self, force: bool) -> Option<Instant> {
+        if self.shell.private {
+            return self.persist_marks(force);
+        }
         let profile = self.profile.as_mut()?;
         let retry = self.save_again.filter(|t| !force && Instant::now() < *t);
         let changes = if retry.is_some() { Vec::new() } else { self.shell.browser.take_profile_changes() };
@@ -1274,6 +1321,30 @@ impl WindowState {
         }
         if let Err(e) = profile.save_session(&session) {
             tracing::warn!(error = %e, "couldn't save the session");
+        }
+        self.save_again
+    }
+
+    /// All that a private window keeps: what the user did to the bookmarks.
+    fn persist_marks(&mut self, force: bool) -> Option<Instant> {
+        if let Some(t) = self.save_again.filter(|t| !force && Instant::now() < *t) {
+            return Some(t);
+        }
+        self.save_again = None;
+        let mut changes = self.shell.browser.take_profile_changes();
+        changes.retain(|c| matches!(c, oxide_core::ProfileChange::Marks(_)));
+        match self.base.as_mut()?.apply(&changes) {
+            Ok(now) => {
+                if let Some(b) = now.bookmarks {
+                    self.shell.browser.bookmarks = b;
+                    self.shell.bookmarks_page.changed();
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "couldn't save bookmarks");
+                self.shell.browser.keep_profile_changes(changes);
+                self.save_again = Some(Instant::now() + Duration::from_secs(5));
+            }
         }
         self.save_again
     }
@@ -1573,7 +1644,8 @@ impl WindowState {
                     self.save_page(tab);
                 }
             }
-            WindowAction::New => open_window(None),
+            WindowAction::New => open_window(Another::New),
+            WindowAction::NewPrivate => open_window(Another::Private),
             WindowAction::CloseAll => self.close_all(event_loop, false, Duration::ZERO),
             WindowAction::ToggleFullscreen => {
                 let fs = self.shell.zen.then_some(Fullscreen::Borderless(None));

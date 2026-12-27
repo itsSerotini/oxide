@@ -21,6 +21,8 @@ pub enum WindowAction {
     CloseAll,
     /// Another window.
     New,
+    /// One that leaves nothing behind.
+    NewPrivate,
     ToggleFullscreen,
     /// The page of the active tab becomes a file.
     SavePage,
@@ -191,6 +193,8 @@ impl Perf {
 }
 
 pub struct Shell {
+    /// Nothing of what is done here is to stay.
+    pub private: bool,
     pub browser: Browser,
     /// What the user has set. Changes count from the next frame on.
     pub settings: Settings,
@@ -281,6 +285,7 @@ impl Shell {
     /// A shell around an existing browser (e.g. one restored from the profile).
     pub fn with_browser(system_theme: ThemeMode, browser: Browser) -> Self {
         Shell {
+            private: false,
             browser,
             settings: Settings::default(),
             settings_page: Default::default(),
@@ -341,7 +346,10 @@ impl Shell {
         match self.theme.get() {
             Some((r, m, less, t)) if (r, m, less) == (revision, mode, reduced) => t,
             _ => {
-                let t = look::theme(&self.settings, mode, reduced);
+                let mut t = look::theme(&self.settings, mode, reduced);
+                if self.private {
+                    look::private(&mut t);
+                }
                 self.theme.set(Some((revision, mode, reduced, t)));
                 t
             }
@@ -353,6 +361,8 @@ impl Shell {
     pub fn start(&mut self, more: bool, new: bool) {
         let pages: Vec<String> = match self.settings.get("start.open") {
             "session" if !new => return,
+            // (Nobody is told of a private window before the user goes there.)
+            _ if self.private => Vec::new(),
             "pages" => self.settings.lines("start.pages").filter_map(oxide_core::as_address).collect(),
             _ => Vec::new(),
         };
@@ -431,6 +441,7 @@ impl Shell {
     pub fn new_tab_url(&self) -> String {
         match self.settings.get("newtab.page") {
             "blank" => "oxide://blank".into(),
+            _ if self.private => "oxide://newtab".into(),
             "own" => oxide_core::as_address(self.settings.get("newtab.address")).unwrap_or_else(|| "oxide://newtab".into()),
             _ => "oxide://newtab".into(),
         }
@@ -738,6 +749,7 @@ impl Shell {
                 self.settings.set("layout.bookmarks", if on { "0" } else { "1" });
             }
             Command::NewWindow => return Some(WindowAction::New),
+            Command::NewPrivateWindow => return Some(WindowAction::NewPrivate),
             Command::CloseAllWindows => return Some(WindowAction::CloseAll),
             Command::OpenAddress => {
                 let url = self.browser.active_tab().map(|t| t.url().to_string());

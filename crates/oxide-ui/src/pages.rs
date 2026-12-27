@@ -273,7 +273,36 @@ fn keycap(ui: &mut Ui, key: &str, x: f32, cy: f32) -> f32 {
     r.w
 }
 
+/// What a private window is and what it isn't.
+fn private_tab(ui: &mut Ui, frame: Rect) -> f32 {
+    let tk = ui.theme.tokens;
+    let p = *ui.theme.p();
+    let c = frame.center();
+    let (heading, body) = (tk.type_.heading, tk.type_.body);
+    let lines = [
+        "When this window closes, Oxide forgets what was done in it: the pages, what sites kept,",
+        "the list of downloads and the settings that were changed.",
+        "Files you download and bookmarks you make stay.",
+        "",
+        "Sites, your employer or school and your internet provider still see what they always see.",
+    ];
+    let step = body.line_height + tk.space.s1;
+    let top = (c.y - (lines.len() as f32 * step + heading.line_height + 60.0) * 0.5).max(frame.y + tk.space.s4).round();
+    ui.icon(Icon::EyeOff, Rect::new((c.x - 20.0).round(), top, 40.0, 40.0), p.text_primary, 1.0, p.bg_canvas);
+    let mut y = top + 40.0 + tk.space.s4;
+    ui.label(&heading, "Private window", Rect::new(frame.x, y, frame.w, heading.line_height), p.text_primary, Align::Center, None);
+    y += heading.line_height + tk.space.s4;
+    for l in lines {
+        ui.label(&body, l, Rect::new(frame.x + tk.space.s4, y, frame.w - tk.space.s8, step), p.text_secondary, Align::Center, None);
+        y += step;
+    }
+    frame.h
+}
+
 fn new_tab(ui: &mut Ui, shell: &Shell, frame: Rect) -> f32 {
+    if shell.private {
+        return private_tab(ui, frame);
+    }
     let tk = ui.theme.tokens;
     let p = *ui.theme.p();
     let c = frame.center();

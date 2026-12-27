@@ -56,6 +56,8 @@ pub(super) struct Prefs {
     news: Arc<AtomicBool>,
     /// Another window or program has told this one something.
     pub(super) words: Arc<AtomicBool>,
+    /// All windows close, and this private one with them.
+    pub(super) ends: Arc<AtomicBool>,
     /// The bookmarks, the history or the downloads aren't what they were.
     others: Arc<[AtomicBool; 3]>,
     /// The downloads of other windows.
@@ -87,12 +89,20 @@ impl Prefs {
         f.unlock().is_ok() && f.try_lock().is_ok()
     }
 
-    pub(super) fn new(proxy: EventLoopProxy<Wake>, profile: Option<&Profile>, open: Option<std::fs::File>) -> Self {
-        let (news, words) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    /// `base`: the profile of a private window.
+    pub(super) fn new(proxy: EventLoopProxy<Wake>, profile: Option<&Profile>, base: Option<&Profile>, open: Option<std::fs::File>) -> Self {
+        let [news, words, ends] = [const { AtomicBool::new(false) }; 3].map(Arc::new);
+        if let Some(p) = base {
+            let (ends, proxy) = (ends.clone(), proxy.clone());
+            p.watch_private(move || {
+                ends.store(true, Ordering::SeqCst);
+                let _ = proxy.send_event(Wake);
+            });
+        }
         // (What others have in their lists is looked up at the start.)
         let others = Arc::new([const { AtomicBool::new(false) }; 3]);
         others[2].store(profile.is_some(), Ordering::SeqCst);
-        if let Some(p) = profile {
+        if let Some(p) = profile.or(base) {
             let (news, words, others, proxy) = (news.clone(), words.clone(), others.clone(), proxy.clone());
             p.watch(move |what| {
                 let of = match what {
@@ -111,6 +121,7 @@ impl Prefs {
             stored: Instant::now(),
             news,
             words,
+            ends,
             others,
             elsewhere: Vec::new(),
             done: std::sync::mpsc::channel(),
@@ -283,7 +294,8 @@ impl WindowState {
 
     /// Writes what the user changed, a little later (`force`: now). Returns when to come back.
     pub(super) fn store_settings(&mut self, force: bool) -> Option<Instant> {
-        if !self.shell.settings.has_changes() {
+        // (What is changed in a private window counts there, and until it closes.)
+        if !self.shell.settings.has_changes() || self.shell.private {
             return None;
         }
         let due = self.prefs.stored + STORE_EVERY;
@@ -310,7 +322,7 @@ impl WindowState {
     pub(super) fn settings_news(&mut self) -> bool {
         let mut changed = false;
         if self.prefs.news.swap(false, Ordering::SeqCst)
-            && let Some(p) = &self.profile
+            && let Some(p) = self.profile.as_ref().or(self.base.as_ref())
         {
             match of_profile(p) {
                 Some((values, sites)) => changed |= self.shell.settings.replace(values, sites),
@@ -366,8 +378,11 @@ impl WindowState {
 
     /// Takes over what other windows did to the bookmarks, the history and their downloads.
     fn other_news(&mut self) -> bool {
-        let [marks, past, downloads] = [0, 1, 2].map(|i| self.prefs.others[i].swap(false, Ordering::SeqCst));
-        let Some(p) = &self.profile else { return false };
+        let [marks, mut past, mut downloads] = [0, 1, 2].map(|i| self.prefs.others[i].swap(false, Ordering::SeqCst));
+        if self.shell.private {
+            (past, downloads) = (false, false);
+        }
+        let Some(p) = self.profile.as_ref().or(self.base.as_ref()) else { return false };
         // (What can't be read now is read the next time something happens.)
         let later = |i: usize| self.prefs.others[i].store(true, Ordering::SeqCst);
         if marks {
@@ -735,6 +750,9 @@ impl WindowState {
     pub(super) fn clear_on_exit(&mut self) {
         // No page writes anything any more: not after another window has cleared it all either.
         self.loader.retain(|_| false);
+        if self.shell.private {
+            return;
+        }
         // Another window may be using it all: the last one does this. (Not knowing isn't
         // being the last.)
         if (self.profile.is_some() && self.prefs.open.is_none()) || !self.prefs.is_last() {

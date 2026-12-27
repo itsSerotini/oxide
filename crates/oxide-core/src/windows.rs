@@ -127,6 +127,20 @@ pub fn link_from_outside(s: &str) -> Option<Url> {
     (matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|h| !h.is_empty())).then_some(url)
 }
 
+/// For a process with a private window, before it does anything else: what its pages log is
+/// told to nobody, and Windows keeps no picture of its memory if it crashes. Both count for its
+/// page processes as well.
+pub fn leave_no_reports() {
+    // SAFETY: the program has just started, and has no other thread.
+    unsafe { std::env::set_var("OXIDE_LOG", "off") };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
+        // SAFETY: a plain call. (Those who are started inherit it.)
+        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    }
+}
+
 fn lock_path(dir: &Path, id: i64) -> PathBuf {
     dir.join("Windows").join(format!("{id}.lock"))
 }
@@ -420,17 +434,24 @@ impl Profile {
         Ok(id)
     }
 
-    /// Asks all other windows to close, and waits up to `wait` until they have.
+    /// Asks all other windows to close, private ones too, and waits up to `wait` until they have.
     pub fn close_others(&mut self, wait: Duration) {
+        nudge::end_private(&self.dir);
         let until = Instant::now() + wait;
         let tell = |e: &ProfileError| tracing::warn!(error = %e, "couldn't ask the other windows to close");
         let others = self.others().inspect_err(tell).unwrap_or_default();
         for r in &others {
             let _ = self.say(r.id, &Word::Close).inspect_err(tell);
         }
-        while Instant::now() < until && self.others().is_ok_and(|o| !o.is_empty()) {
+        while Instant::now() < until && (self.others().is_ok_and(|o| !o.is_empty()) || nudge::any_private(&self.dir)) {
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// For a private window, of which the profile knows nothing: calls `close` once all windows
+    /// are to close.
+    pub fn watch_private(&self, close: impl FnOnce() + Send + 'static) {
+        nudge::private(&self.dir, close);
     }
 
     /// What other windows and programs have told this one since it was last asked.
@@ -561,6 +582,54 @@ pub(crate) mod nudge {
             }
         }
 
+        /// One name for all private windows of a profile. It is there as long as one of them is.
+        fn private_name(dir: &Path) -> Option<Vec<u16>> {
+            name(dir, 0)
+        }
+
+        pub fn private(dir: &Path, close: impl FnOnce() + Send + 'static) {
+            let Some(name) = private_name(dir) else { return };
+            // SAFETY: the name ends with a zero. (Once it is set it stays so, for all of them.)
+            let bell = Bell(unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) });
+            if bell.0.is_null() {
+                return;
+            }
+            let wait = move || {
+                // (The handle goes with the process.)
+                let bell = std::mem::ManuallyDrop::new(bell);
+                // SAFETY: the handle is open.
+                if unsafe { WaitForSingleObject(bell.0, u32::MAX) } == WAIT_OBJECT_0 {
+                    close();
+                }
+            };
+            let _ = std::thread::Builder::new().name("oxide-private".into()).spawn(wait);
+        }
+
+        fn with_private(dir: &Path, f: impl FnOnce(HANDLE)) -> bool {
+            let Some(name) = private_name(dir) else { return false };
+            // SAFETY: the name ends with a zero, and the handle is closed once.
+            unsafe {
+                let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+                if h.is_null() {
+                    return false;
+                }
+                f(h);
+                CloseHandle(h);
+            }
+            true
+        }
+
+        pub fn end_private(dir: &Path) {
+            // SAFETY: the handle is open as long as this runs.
+            with_private(dir, |h| unsafe {
+                SetEvent(h);
+            });
+        }
+
+        pub fn any_private(dir: &Path) -> bool {
+            with_private(dir, |_| {})
+        }
+
         pub fn let_come_forward(pid: Option<u32>) {
             if let Some(pid) = pid {
                 // SAFETY: a plain call. It fails if this process isn't in front itself.
@@ -589,9 +658,14 @@ pub(crate) mod nudge {
             true
         }
         pub fn let_come_forward(_: Option<u32>) {}
+        pub fn private(_: &Path, _: impl FnOnce() + Send + 'static) {}
+        pub fn end_private(_: &Path) {}
+        pub fn any_private(_: &Path) -> bool {
+            false
+        }
     }
 
-    pub use system::{Bell, let_come_forward, wake};
+    pub use system::{Bell, any_private, end_private, let_come_forward, private, wake};
 
     /// Waits for the bell, or just so long without one.
     pub fn pause(bell: Option<&Bell>, most: Duration) {

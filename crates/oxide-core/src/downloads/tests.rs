@@ -90,7 +90,7 @@ fn bench(name: &str) -> Bench {
         NetClient::new(HttpsMode::Permissive)
     };
     let folder = Folder::new(name);
-    let list = Downloads::new(Some(folder.0.clone()), net.clone(), rt.handle().clone(), Arc::new(|| {}));
+    let list = Downloads::new(Some(folder.0.clone()), net.clone(), rt.handle().clone(), Arc::new(|| {}), false);
     Bench { list, net, folder, rt }
 }
 
@@ -516,7 +516,7 @@ fn a_file_goes_on_after_a_restart() {
     let path = items[0].path.clone().unwrap();
     std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0; 5000]).unwrap();
 
-    let again = Downloads::new(Some(b.folder.0.clone()), b.net.clone(), b.rt.handle().clone(), Arc::new(|| {}));
+    let again = Downloads::new(Some(b.folder.0.clone()), b.net.clone(), b.rt.handle().clone(), Arc::new(|| {}), false);
     let b = Bench { list: again, ..b };
     // Another one was killed with the program: what is noted counts.
     let mut saved = p.downloads().unwrap();

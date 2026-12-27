@@ -313,6 +313,9 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, (tab, url): (TabId, &str), frame: Re
     if !wide {
         page.y = below + tk.space.s6;
     }
+    if shell.private {
+        page.notice("private", "This is a private window: what you change here counts in it, until you close it.", false, &[]);
+    }
     match page.st.query.trim().to_lowercase() {
         q if q.is_empty() => page.section(),
         q => page.found(&q),

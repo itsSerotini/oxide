@@ -64,11 +64,16 @@ fn kind(k: IdbKind) -> i64 {
 
 impl Catalogue {
     pub fn open(dir: &Path) -> Result<Self, SchemaError> {
-        let _ = std::fs::create_dir_all(dir);
-        let mut conn = Connection::open(dir.join("index.db"))?;
+        let memory = super::file::in_memory(dir);
+        if !memory {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut conn = if memory { Connection::open_in_memory()? } else { Connection::open(dir.join("index.db"))? };
         conn.busy_timeout(Duration::from_secs(5))?;
         // (It says which sites were visited: what is deleted leaves the file.)
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;",
+        )?;
         schema::migrate(&mut conn, "index.db", MIGRATIONS)?;
         Ok(Self { conn, dir: dir.to_path_buf() })
     }

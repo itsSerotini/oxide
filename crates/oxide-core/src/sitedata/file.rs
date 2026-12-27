@@ -3,9 +3,10 @@
 //! Everything here runs on the service's threads and may take its time; `stop` ends it when
 //! nobody waits for it any more.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oxide_js::Blob;
@@ -58,8 +59,58 @@ fn sql<T>(r: rusqlite::Result<T>) -> Outcome<T> {
     r.map_err(|e| error(&e))
 }
 
+/// What begins like this is no folder, but in memory.
+const MEMORY: &str = ":oxide-memory-";
+
+/// Each database there, held open: SQLite forgets it with its last connection.
+static HELD: Mutex<BTreeMap<PathBuf, Connection>> = Mutex::new(BTreeMap::new());
+
+/// The place of databases that are never written to the disk.
+pub(super) fn memory_folder(n: u64) -> PathBuf {
+    PathBuf::from(format!("{MEMORY}{n}"))
+}
+
+pub(super) fn in_memory(path: &Path) -> bool {
+    path.components().next().is_some_and(|c| c.as_os_str().to_str().is_some_and(|c| c.starts_with(MEMORY)))
+}
+
+/// Forgets every database of such a place.
+pub(super) fn forget_memory(dir: &Path) {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|p, _| !p.starts_with(dir));
+}
+
+/// Deletes a file, or what is in memory in place of one.
+pub(super) fn remove(path: &Path) -> std::io::Result<()> {
+    if !in_memory(path) {
+        return std::fs::remove_file(path);
+    }
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+    Ok(())
+}
+
+/// Every connection to one path has the same database.
+fn open_in_memory(path: &Path) -> rusqlite::Result<Connection> {
+    let name: String = path.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect();
+    let connect = || Connection::open(format!("file:/{name}?vfs=memdb"));
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.contains_key(path) {
+        held.insert(path.to_path_buf(), connect()?);
+    }
+    connect()
+}
+
 /// Opens the file, and makes it what it should be if it is new.
 pub(super) fn open(path: &Path) -> Result<Connection, SchemaError> {
+    if in_memory(path) {
+        let mut conn = open_in_memory(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        // (Nor does SQLite use files of its own beside it.)
+        conn.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY;")?;
+        schema::migrate(&mut conn, "a site's database", MIGRATIONS)?;
+        conn.set_prepared_statement_cache_capacity(64);
+        return Ok(conn);
+    }
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     // (Pages of a site's file are given back only as the file is deleted.)

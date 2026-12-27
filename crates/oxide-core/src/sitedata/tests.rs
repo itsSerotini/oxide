@@ -782,3 +782,57 @@ fn who_does_not_listen_holds_nobody_up() {
         assert!(matches!(deaf.hear(), IdbReply::Done { .. }));
     }
 }
+
+/// A private window: the same databases, and no file of them anywhere.
+#[test]
+fn what_is_private_is_in_memory_only() {
+    let folders = || {
+        let all = std::env::temp_dir().join("Oxide Site Data");
+        std::fs::read_dir(all).map_or(0, |d| d.flatten().filter(|d| d.file_name().to_string_lossy().contains("oxide-memory")).count())
+    };
+    let data = SiteData::in_memory();
+    let (page, other) = (Page::new(&data), Page::new(&data));
+    let conn = page.made("db");
+    let tx = page.begin(conn, &[1], true);
+    page.done(tx, put(None, "one", Some(text("x")))).unwrap();
+    page.commit(tx);
+    // Those that read go side by side. Who writes waits for them, and those after it for it.
+    let (theirs, _) = other.opened("db");
+    let (a, b) = (page.begin(conn, &[1], false), other.begin(theirs, &[1], false));
+    let count = IdbOp::Count { store: 1, index: None, range: IdbRange::default() };
+    assert_eq!(page.done(a, count.clone()), Ok(IdbResult::Count(1)));
+    assert_eq!(other.done(b, count.clone()), Ok(IdbResult::Count(1)));
+    let w = page.begin(conn, &[1], true);
+    let req = page.act(w, put(None, "two", None));
+    page.silent();
+    page.ask(IdbAsk::Commit { tx: a });
+    assert_eq!(page.hear(), IdbReply::Ended { tx: a, error: None });
+    other.commit(b);
+    assert_eq!(page.hear(), IdbReply::Done { tx: w, req, result: Ok(IdbResult::Key(num(2.0))) });
+    page.commit(w);
+    // It is still there when nobody has it open.
+    page.ask(IdbAsk::Close { conn });
+    other.ask(IdbAsk::Close { conn: theirs });
+    std::thread::sleep(Duration::from_millis(200));
+    let (conn, _) = page.opened("db");
+    assert_eq!(page.all(conn).len(), 2);
+    // Another private window has nothing of it.
+    let elsewhere = SiteData::in_memory();
+    let stranger = Page::new(&elsewhere);
+    stranger.ask(IdbAsk::List { req: 1 });
+    assert_eq!(stranger.hear(), IdbReply::Listed { req: 1, all: vec![] });
+    stranger.made("db");
+    assert_eq!(folders(), 0);
+    assert!(!Path::new(":oxide-memory-0").exists());
+    // It can be cleared, and too much is refused.
+    data.clear_now(None, WAIT);
+    assert_eq!(page.hear(), IdbReply::Closed { conn });
+    let conn = page.made("db");
+    assert_eq!(page.all(conn), []);
+    let tx = page.begin(conn, &[1], true);
+    let much = Blob(vec![7; 3 << 20]);
+    let refused = (0..40)
+        .find_map(|_| page.done(tx, IdbOp::Put { store: 1, key: None, value: much.clone(), add: true, indexes: vec![] }).err())
+        .expect("there is an end to it");
+    assert_eq!(refused.name, "QuotaExceededError");
+}

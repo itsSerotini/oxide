@@ -188,6 +188,7 @@ impl Drop for Unfinished {
 }
 
 pub struct Loader {
+    private: bool,
     rt: Runtime,
     net: NetClient,
     tx: Sender<Queued>,
@@ -226,6 +227,16 @@ impl Loader {
 
     /// Like [`Loader::new`]; with a profile folder, cookies and the HTTP cache persist.
     pub fn with_profile(mode: HttpsMode, wake: Waker, profile: Option<&std::path::Path>) -> std::io::Result<Self> {
+        Self::made(mode, wake, profile, false)
+    }
+
+    /// For a private window: nothing of what pages do or keep is ever written to the disk.
+    /// (Files the user saves are, without the address they came from.)
+    pub fn private(mode: HttpsMode, wake: Waker) -> std::io::Result<Self> {
+        Self::made(mode, wake, None, true)
+    }
+
+    fn made(mode: HttpsMode, wake: Waker, profile: Option<&std::path::Path>, private: bool) -> std::io::Result<Self> {
         oxide_css::style::start_threads();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -240,10 +251,12 @@ impl Loader {
             NetClient::with_storage(mode, profile)
         };
         let storage = crate::storage::LocalStorage::open(profile.map(|p| p.join("Local Storage.db")).as_deref());
-        let site_data = crate::sitedata::SiteData::open(profile);
+        let site_data = if private { crate::sitedata::SiteData::in_memory() } else { crate::sitedata::SiteData::open(profile) };
         let (tx, rx) = channel();
-        let downloads = crate::downloads::Downloads::new(crate::downloads::default_dir(), net.clone(), rt.handle().clone(), wake.clone());
+        let place = crate::downloads::default_dir();
+        let downloads = crate::downloads::Downloads::new(place, net.clone(), rt.handle().clone(), wake.clone(), private);
         Ok(Self {
+            private,
             rt,
             net,
             tx,
@@ -397,7 +410,8 @@ impl Loader {
 
     /// Where files are saved, instead of the user's folder for downloads. Before the first.
     pub fn save_downloads_in(&mut self, dir: std::path::PathBuf) {
-        self.downloads = crate::downloads::Downloads::new(Some(dir), self.net.clone(), self.rt.handle().clone(), self.wake.clone());
+        self.downloads =
+            crate::downloads::Downloads::new(Some(dir), self.net.clone(), self.rt.handle().clone(), self.wake.clone(), self.private);
     }
 
     /// The files the user saves.

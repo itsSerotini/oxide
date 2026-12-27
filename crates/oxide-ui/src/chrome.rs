@@ -640,7 +640,20 @@ fn omnibox_field(ui: &mut Ui, shell: &Shell, field: Rect, actions: &mut Vec<Acti
     };
     let ir = Rect::new(field.x + tk.space.s3, field.y, tk.icon.size, field.h);
     ui.icon(icon, ir, p.text_primary, tk.icon.rest_opacity * 0.85, fill);
-    let tr = Rect::new(ir.right() + tk.space.s2, field.y, field.right() - ir.right() - tk.space.s2 - tk.space.s3, field.h);
+    let mut end = field.right() - tk.space.s3;
+    if shell.private {
+        // (The word where there is room, or else its sign alone.)
+        let w = ui.measure(&tk.type_.badge, "Private").width;
+        let word = field.w > 180.0 + w;
+        if word {
+            let r = Rect::new(end - w - 1.0, field.y, w + 1.0, field.h);
+            ui.label(&tk.type_.badge, "Private", r, p.text_primary, Align::End, Some(fill));
+            end = r.x - tk.space.s1;
+        }
+        ui.icon(Icon::EyeOff, Rect::new(end - tk.icon.size, field.y, tk.icon.size, field.h), p.text_primary, 1.0, fill);
+        end -= tk.icon.size + tk.space.s2;
+    }
+    let tr = Rect::new(ir.right() + tk.space.s2, field.y, end - ir.right() - tk.space.s2, field.h);
     let style = tk.type_.url;
     let color = if tab.is_some() { p.text_secondary } else { p.text_tertiary };
     let text = if tab.is_some_and(|t| !t.is_internal()) { end_of(ui, &style, text, tr.w) } else { text };
