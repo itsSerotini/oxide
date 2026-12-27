@@ -1,0 +1,30 @@
+[package]
+name = "oxide-pass"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Oxide's passwords: the locked store, other password managers, import and export."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+rusqlite.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+aws-lc-rs.workspace = true
+argon2.workspace = true
+crypto_box.workspace = true
+zeroize.workspace = true
+oxide-net.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security_Cryptography", "Win32_Security_Credentials", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows = { workspace = true, features = ["Security_Credentials_UI", "Win32_System_WinRT"] }
+windows-future.workspace = true
