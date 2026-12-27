@@ -106,7 +106,7 @@ globalThis.__oxide_forms = function (env) {
   // The user chose one of their passwords for this field.
   global.__oxide_fill = (id, value) => {
     const el = wrap(id);
-    if (!el || el.tagName !== 'INPUT' || isDisabled(el) || el.hasAttribute('readonly') || el.value === value) return;
+    if (!el || el.tagName !== 'INPUT' || !/^(text|search|url|tel|email|password)$/.test(el.type) || isDisabled(el) || el.hasAttribute('readonly') || el.value === value) return;
     O.setValue(id, value);
     changed(el, 'input');
     O.valueKept(id); // no second `change` when it loses the focus

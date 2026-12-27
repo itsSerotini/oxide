@@ -140,7 +140,7 @@ fn login(all: &[&Field]) -> Login {
     out.user = texts()
         .find(|(_, f)| f.has("username"))
         // The nearest one before the password that says so, or else the nearest one.
-        .or_else(|| texts().filter(|(i, f)| *i < first && (f.has("email") || f.named || f.email)).last())
+        .or_else(|| texts().rfind(|(i, f)| *i < first && (f.has("email") || f.named || f.email)))
         .or_else(|| texts().rfind(|(i, _)| *i < first))
         .map(|(_, f)| f.node);
     out

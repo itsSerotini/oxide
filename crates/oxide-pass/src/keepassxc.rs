@@ -488,6 +488,9 @@ impl Wire for Pipe {
     }
 }
 
+#[cfg(any(test, feature = "stand-in"))]
+#[path = "keepassxc_stand_in.rs"]
+pub mod stand_in;
 #[cfg(test)]
 #[path = "keepassxc_tests.rs"]
 pub(crate) mod tests;

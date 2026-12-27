@@ -262,3 +262,138 @@ fn only_secure_pages_have_passwords() {
     assert_eq!(origin("http://localhost:8/x"), (Some("http://localhost:8".into()), true));
     assert_eq!(origin("about:blank"), (None, false));
 }
+
+const CHANGE: &str =
+    "<title>ready</title><input id=u name=user autocomplete=username><input id=old type=password autocomplete=current-password>
+    <input id=a type=password autocomplete=new-password><input id=b type=password autocomplete=new-password>
+    <a id=go onclick=\"fetch('/page', {method: 'POST', body: 'x'}).then(() => { location = '/page' })\">x</a>";
+
+const TELLS: &str = "<title>ready</title><input id=u name=user><input id=p type=password><input id=c type=checkbox>
+    <input id=fixed type=password readonly><script>
+    let heard = '';
+    for (const what of ['input', 'change']) document.addEventListener(what, (e) => {
+      heard += `${what} ${e.target.id} ${e.target.value} ${e.isTrusted};`;
+      document.title = heard;
+    });
+    </script><a id=fail onclick=\"fetch('/page', {method: 'POST', body: 'x'})\">x</a>
+    <a id=open onclick=\"document.getElementById('p').focus()\">x</a>";
+
+/// Signs in with KeePassXC, chosen in the list, and goes back to Oxide's own.
+#[test]
+fn another_manager_takes_one_choice() {
+    let mut b = bench("pw-xc", SIGN_IN);
+    let tab = b.tab;
+    let site = Origin::of(&b.shell.page_of(tab).unwrap().1.url).unwrap().to_string();
+    let program = oxide_pass::keepassxc::stand_in::Program::new();
+    program.lock().unwrap().entries.push((site.clone(), "xena".into(), "from there".into(), "u3".into()));
+    let there = program.clone();
+    let start =
+        move |dir: &std::path::Path, o| Keep::new(dir, o, oxide_pass::keepassxc::stand_in::dial_to(&there), Box::new(|_| Verified::Yes));
+    b.hub = Some(Hub::new(Some(b.dir.clone()), Box::new(start), Arc::new(|| {})));
+    let own = oxide_pass::store::Fields {
+        origin: Origin::parse(&site).unwrap(),
+        username: "ann".into(),
+        password: Secret::new("own"),
+        note: Secret::default(),
+        name: String::new(),
+    };
+    b.password(PasswordAction::Page(Do::Add(own)));
+    press(&mut b, tab, "p");
+    b.until(|b| names(b).is_some_and(|n| n == ["ann"]));
+
+    b.password(PasswordAction::Use(Kind::KeePassXc));
+    b.until(|b| matches!(stage(b), Some(Stage::There(Ready::Unlinked, _))));
+    b.password(PasswordAction::Open);
+    b.until(|b| names(b).is_some_and(|n| n == ["xena"]));
+    let id = first(&b);
+    b.password(PasswordAction::Pick(id));
+    b.until(|b| value(b, tab, "p") == "from there");
+    back(&mut b);
+    types(&mut b, tab, "u", "new one");
+    types(&mut b, tab, "p", "kept there");
+    b.click(tab, "go");
+    b.until(|b| asked(b).is_some());
+    let n = asked(&b).unwrap().0;
+    b.password(PasswordAction::Save(n, None));
+    b.until(|b| asked(b).is_none());
+    assert_eq!(program.lock().unwrap().entries.last().map(|e| (e.0.clone(), e.2.clone())), Some((site, "kept there".into())));
+
+    // Oxide's own has what it had.
+    back(&mut b);
+    b.password(PasswordAction::Use(Kind::Oxide));
+    press(&mut b, tab, "p");
+    b.until(|b| names(b).is_some_and(|n| n == ["ann"]));
+}
+
+/// A new password in place of the old one, on the page for that.
+#[test]
+fn a_changed_password_is_offered_for_its_entry() {
+    let mut b = bench("pw-change", CHANGE);
+    let tab = b.tab;
+    let origin = Origin::of(&b.shell.page_of(tab).unwrap().1.url).unwrap();
+    let entry = oxide_pass::store::Fields {
+        origin,
+        username: "ann".into(),
+        password: Secret::new("old one"),
+        note: Secret::default(),
+        name: String::new(),
+    };
+    b.password(PasswordAction::Page(Do::Add(entry)));
+    for (field, text) in [("u", "ann"), ("old", "old one"), ("a", "new one"), ("b", "new one")] {
+        types(&mut b, tab, field, text);
+    }
+    b.click(tab, "go");
+    b.until(|b| asked(b).is_some());
+    let (_, user, password) = asked(&b).unwrap();
+    assert_eq!((user.as_str(), password.as_str()), ("ann", "new one"));
+    assert!(matches!(b.shell.passwords.save_of(tab).unwrap().offer, Some(Offer::Change(_))));
+}
+
+/// A page's scripts hear of what is filled in as of typing. They open no list, and a sign-in
+/// that failed is no reason to ask.
+#[test]
+fn scripts_hear_of_it_and_start_nothing() {
+    let mut b = bench("pw-tells", TELLS);
+    let tab = b.tab;
+    // Whatever is asked for, only a text field that can be typed in takes it.
+    let all = ["c", "fixed"].map(|i| (b.by_id(tab, i), oxide_core::script::Hidden("x".into())));
+    b.loader.send(tab, HostMsg::Fill(all.to_vec()));
+    b.loader.send(tab, HostMsg::Fill(vec![(oxide_html::NodeId(999_999), oxide_core::script::Hidden("x".into()))]));
+    b.loader.send(tab, HostMsg::Fill(vec![(b.by_id(tab, "p"), oxide_core::script::Hidden("s3".into()))]));
+    b.until(|b| b.shell.page_of(tab).unwrap().1.title.as_deref().is_some_and(|t| t.contains("change p")));
+    assert_eq!(b.shell.page_of(tab).unwrap().1.title.as_deref(), Some("input p s3 true;change p s3 true;"));
+    assert_eq!(value(&b, tab, "fixed"), "");
+
+    b.by_script(tab, "open");
+    let n = b.by_id(tab, "p");
+    b.until(|b| b.shell.page_of(tab).unwrap().1.form.focus == Some(n));
+    settle(&mut b);
+    assert!(b.shell.passwords.list.is_none());
+
+    types(&mut b, tab, "u", "ann");
+    b.click(tab, "fail");
+    settle(&mut b);
+    assert!(b.shell.passwords.saves.is_empty());
+}
+
+/// In from the file of another browser, and out as Google takes it.
+#[test]
+fn files_come_in_and_go_out() {
+    let mut b = bench("pw-files", SIGN_IN);
+    let (from, to) = (b.dir.join("in.csv"), b.dir.join("out.csv"));
+    std::fs::create_dir_all(&b.dir).unwrap();
+    std::fs::write(&from, "url,username,password\nhttps://a.test/x,ann,\"o\"\"n,e\"\nftp://b.test,bob,two\nhttps://c.test,cat,\n").unwrap();
+    b.password(PasswordAction::Page(Do::Read(from)));
+    b.until(|b| b.shell.passwords_page.preview().is_some());
+    let seen = b.shell.passwords_page.preview().cloned().unwrap();
+    assert_eq!((seen.all.len(), seen.empty, seen.left_out), (1, 1, 1));
+    assert!(b.shell.passwords_page.lists().is_none_or(|l| l.logins.is_empty()), "only a look so far");
+    b.password(PasswordAction::Page(Do::Import(seen.all)));
+    b.until(|b| b.shell.passwords_page.lists().is_some_and(|l| l.logins.len() == 1));
+    b.password(PasswordAction::Page(Do::ExportTo(to.clone())));
+    b.until(|_| to.exists());
+    settle(&mut b);
+    let out = std::fs::read_to_string(&to).unwrap();
+    assert!(out.starts_with("name,url,username,password"), "{out}");
+    assert_eq!(oxide_pass::csv::read(out.as_bytes()).unwrap().rows.len(), 1);
+}

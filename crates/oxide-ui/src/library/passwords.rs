@@ -65,6 +65,16 @@ pub struct PasswordsPage {
 }
 
 impl PasswordsPage {
+    #[cfg(test)]
+    pub fn preview(&self) -> Option<&crate::passwords::hub::Preview> {
+        self.preview.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn lists(&self) -> Option<&Lists> {
+        self.lists.as_ref()
+    }
+
     /// What there is may be something else now.
     pub fn stale(&mut self) {
         self.lists = None;
