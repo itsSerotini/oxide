@@ -190,7 +190,13 @@ fn woff1_to_sfnt(d: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Whether it looks like a TrueType or OpenType file of a size that is taken.
+pub(crate) fn is_plain(data: &[u8]) -> bool {
+    data.len() <= 4 * MAX_FONT_BYTES && matches!(data.get(..4), Some([0, 1, 0, 0] | b"OTTO" | b"true"))
+}
+
 /// Decodes WOFF2, WOFF or passes TrueType/OpenType through. `None` for anything else.
+/// (In the page's process: [`crate::picture`].)
 pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() > MAX_FONT_BYTES {
         return None;
@@ -214,14 +220,17 @@ pub(crate) async fn load_faces(net: &NetClient, page: &Page, faces: Vec<FontFace
     let mut set = tokio::task::JoinSet::new();
     for face in faces.into_iter().take(MAX_FONTS) {
         let Ok(url) = page.base.join(&face.url) else { continue };
-        let (net, asker) = (net.clone(), page.asker.clone());
+        let (net, asker, images) = (net.clone(), page.asker.clone(), page.images.clone());
         set.spawn(async move {
             let resp = crate::page::fetch_style_resource(&net, &url, oxide_net::Destination::Font, &asker).await.ok()?;
             if !resp.status.is_success() {
                 return None;
             }
             let body = resp.body;
-            let data = tokio::task::spawn_blocking(move || decode(&body)).await.ok()??;
+            if body.len() > MAX_FONT_BYTES {
+                return None;
+            }
+            let data = if is_plain(&body) { body.to_vec() } else { images.font(body.to_vec()).await? };
             tracing::debug!(family = %face.family, url = %url.as_str().get(..200).unwrap_or(url.as_str()), bytes = data.len(), "web font loaded");
             Some(WebFont { family: face.family, data: Arc::new(data) })
         });

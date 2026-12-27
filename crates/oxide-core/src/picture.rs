@@ -58,6 +58,9 @@ pub enum PictureKind {
     Svg,
     /// An SVG to draw with this many pixels on its longer side.
     SvgAt(u32),
+    /// No picture, but unpacked in the same way: a web font (WOFF, WOFF2). Its pixels are the
+    /// font's file as programs take it.
+    Font,
 }
 
 /// A decoded picture (renderer → browser). Premultiplied RGBA.
@@ -323,6 +326,10 @@ pub fn decode(bytes: &Arc<Blob>, kind: PictureKind) -> Option<Picture> {
         PictureKind::Raster => decode_raster(bytes),
         PictureKind::Svg => decode_svg(&bytes.0, None),
         PictureKind::SvgAt(px) => decode_svg(&bytes.0, Some(px)),
+        PictureKind::Font => {
+            let pixels = Blob(crate::fonts::decode(&bytes.0)?);
+            Some(Picture { width: 0.0, height: 0.0, raster_width: 0, raster_height: 0, pixels, moving: None })
+        }
     }
 }
 

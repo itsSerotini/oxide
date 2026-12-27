@@ -354,6 +354,33 @@ fn modules_load_in_a_renderer_process() {
     assert_eq!(title, "m79");
 }
 
+/// A packed font is unpacked there too, and one that is none does no harm.
+#[test]
+fn web_fonts_are_unpacked_in_the_sandboxed_renderer() {
+    let table = [7u8; 54];
+    let mut woff = b"wOFF\0\x01\0\0".to_vec();
+    woff.extend([118u32.to_be_bytes(), [0, 1, 0, 0], 84u32.to_be_bytes(), [0; 4], [0; 4], [0; 4], [0; 4], [0; 4], [0; 4]].concat());
+    woff.extend([*b"head", 64u32.to_be_bytes(), 54u32.to_be_bytes(), 54u32.to_be_bytes(), [0; 4]].concat());
+    woff.extend(table);
+    let url = |b: &[u8]| b.iter().map(|b| format!("%{b:02x}")).collect::<String>();
+    let html = format!(
+        "<style>@font-face {{ font-family: Bad; src: url('data:font/woff2,{}') }} @font-face {{ font-family: Good; src: url('data:font/woff,{}') }}</style><title>t</title>x",
+        url(b"wOF2 and then nothing"),
+        url(&woff)
+    );
+    let mut loader = process_loader();
+    let tab = TabId(1);
+    loader.start(tab, 1, data_url(&html), MediaContext::default());
+    let page = wait(&mut loader, |ev| match ev {
+        LoadEvent::Done { result: Ok(p), .. } => Some(p.clone()),
+        _ => None,
+    });
+    wait(&mut loader, |_| (page.fonts.version() > 0).then_some(()));
+    let all = page.fonts.all();
+    assert_eq!(all.iter().map(|f| &*f.family).collect::<Vec<_>>(), ["Good"]);
+    assert!(all[0].data.starts_with(&[0, 1, 0, 0]) && all[0].data.windows(54).any(|w| w == table));
+}
+
 #[test]
 fn canvas_bitmaps_reach_the_browser_from_a_sandboxed_renderer() {
     let mut loader = process_loader();

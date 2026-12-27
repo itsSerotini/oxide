@@ -516,6 +516,13 @@ impl ImageStore {
         Some(size)
     }
 
+    /// Has a web font unpacked.
+    pub async fn font(&self, bytes: Vec<u8>) -> Option<Vec<u8>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.desk.decode(new_image_id(), bytes, PictureKind::Font, Box::new(move |p| drop(tx.send(p))));
+        rx.await.ok().flatten().map(|p| p.pixels.0).filter(|f| crate::fonts::is_plain(f))
+    }
+
     /// Has an SVG drawn, `px` pixels on its longer side, and keeps it as `key` in place of what
     /// is there; `drawn` is called then. While one is being drawn, only the last of those
     /// after it is.
