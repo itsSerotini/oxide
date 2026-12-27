@@ -47,7 +47,7 @@ fn build(oxide: &str, setup: &str, out: &str) -> Result<()> {
         ("setup.exe", stub.clone()),
         ("LICENSE.txt", read("LICENSE.txt")?),
         ("V8.txt", read("licenses/V8.txt")?),
-        ("THIRD-PARTY.txt", notices()?.into_bytes()),
+        ("THIRD-PARTY.txt", notices(Path::new("licenses"))?.into_bytes()),
     ];
     let mut bytes = Vec::new();
     package::write(&stub, this_version(), &files, &mut bytes)?;
@@ -61,15 +61,22 @@ fn build(oxide: &str, setup: &str, out: &str) -> Result<()> {
     Ok(())
 }
 
-/// The licences of all crates the browser is built from.
-fn notices() -> Result<String> {
+/// The licences of all crates the browser is built from. `ours`: the folder with the texts of
+/// those that some name without bringing them. None may be left.
+fn notices(ours: &Path) -> Result<String> {
+    let missing = std::fs::read_to_string(ours.join("missing.txt")).context("licenses/missing.txt")?;
+    let missing: Vec<[&str; 3]> = missing
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| <[&str; 3]>::try_from(l.split('|').map(str::trim).collect::<Vec<_>>()).ok())
+        .collect();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let o =
         Command::new(cargo).args(["metadata", "--format-version=1", "--locked", "--filter-platform=x86_64-pc-windows-msvc"]).output()?;
     ensure!(o.status.success(), "cargo metadata: {}", String::from_utf8_lossy(&o.stderr));
     let meta: serde_json::Value = serde_json::from_slice(&o.stdout)?;
     let mut out = String::from("Oxide is built from the following packages, under the licences given.\n");
-    let mut without = 0;
+    let mut without = Vec::new();
     for p in meta["packages"].as_array().context("no packages")? {
         // Those from here have no source: they are under LICENSE.txt.
         if p["source"].is_null() {
@@ -90,10 +97,37 @@ fn notices() -> Result<String> {
                 out += &String::from_utf8_lossy(&std::fs::read(&f)?);
             }
         }
-        without += usize::from(out.len() == before);
+        if out.len() > before {
+            continue;
+        }
+        let Some([_, file, whose]) = missing.iter().find(|m| m[0] == text("name")) else {
+            without.push(text("name"));
+            continue;
+        };
+        if *whose != "-" {
+            out += &format!("\n{whose}\n");
+        }
+        // (That one is large, and lies beside this file.)
+        match *file {
+            "V8.txt" => out += "\nSee V8.txt.\n",
+            file => out += &format!("\n{}", std::fs::read_to_string(ours.join(file)).context("a text of licenses/missing.txt")?),
+        }
     }
-    println!("licences: {} KB ({without} packages name theirs without its text)", out.len() >> 10);
+    ensure!(without.is_empty(), "no text of the licence of {}: see licenses/missing.txt", without.join(", "));
+    println!("licences: {} KB", out.len() >> 10);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Also of a crate that comes in later: the release would stop on it.
+    #[test]
+    fn every_package_comes_with_its_licence() {
+        let all = notices(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses")).unwrap();
+        assert!(all.contains("Copyright (c) HarfBuzz developers") && all.contains("argon2"));
+    }
 }
 
 fn keygen(file: &str, public: Option<&str>) -> Result<()> {

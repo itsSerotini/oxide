@@ -1,0 +1,16 @@
+# Packages that name their licence without bringing its text: the text here, and whose it is,
+# as their sources say. "-": they say it nowhere, and it isn't made up here.
+# package | text | copyright
+alloc-stdlib | BSD-3-Clause.txt | Copyright (c) 2016 Dropbox, Inc. All rights reserved.
+anes | Apache-2.0.txt | -
+atomig-macro | MIT.txt | Copyright (c) 2016 Project Developers
+clipboard-win | BSL-1.0.txt | -
+flatbuffers | Apache-2.0.txt | -
+gl_generator | Apache-2.0.txt | -
+harfrust | MIT.txt | Copyright (c) HarfBuzz developers. Copyright (c) 2020 Yevhenii Reizner
+khronos_api | Apache-2.0.txt | -
+profiling | MIT.txt | Copyright (c) 2020 Philip Degarmo and other contributors
+safer-bytes | MIT.txt | -
+seahash | MIT.txt | -
+spirv | Apache-2.0.txt | -
+v8 | V8.txt | -
