@@ -281,22 +281,21 @@ fn put(conn: &Connection, store: u64, key: Option<Blob>, value: Blob, add: bool,
     let (auto, next): (bool, i64) = sql(conn
         .prepare_cached("SELECT auto, next FROM stores WHERE id = ?1")
         .and_then(|mut s| s.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))))?;
-    let set_next = |n: i64| {
-        sql(conn.prepare_cached("UPDATE stores SET next = ?2 WHERE id = ?1").and_then(|mut s| s.execute(params![id, n]))).map(|_| ())
-    };
     let made = key.is_none();
+    // (Set at the end: a request that fails has used no number.)
+    let mut then = next;
     let key = match key {
         Some(k) => {
             // A number given by the page is one the store won't make up.
             if let Some(n) = key_number(&k.0).filter(|n| auto && *n >= next as f64) {
-                set_next((n.floor().min(LAST_KEY as f64) as i64) + 1)?;
+                then = (n.floor().min(LAST_KEY as f64) as i64) + 1;
             }
             k.0
         }
         None if !auto => return Err(IdbError::new("DataError", "The store needs a key.")),
         None if next > LAST_KEY => return Err(IdbError::new("ConstraintError", "The store has no more keys to give.")),
         None => {
-            set_next(next + 1)?;
+            then = next + 1;
             number_key(next as f64)
         }
     };
@@ -332,6 +331,9 @@ fn put(conn: &Connection, store: u64, key: Option<Blob>, value: Blob, add: bool,
             .and_then(|mut s| s.insert(params![id, key, value.0])))?,
     };
     add_entries(conn, record, &key, entries.iter().map(|(i, k)| (*i, &k[..])))?;
+    if then != next {
+        sql(conn.prepare_cached("UPDATE stores SET next = ?2 WHERE id = ?1").and_then(|mut s| s.execute(params![id, then])))?;
+    }
     Ok(IdbResult::Key(Blob(key)))
 }
 

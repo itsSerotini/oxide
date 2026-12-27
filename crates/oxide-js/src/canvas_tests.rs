@@ -311,8 +311,16 @@ fn odd_numbers_and_forged_ones() {
 
 #[test]
 fn workers_have_no_way_to_pictures() {
-    for (file, js) in [("worker.js", include_str!("worker.js")), ("shared.js", include_str!("shared.js"))] {
-        for name in ["ImageBitmap", "OffscreenCanvas", "cvTake", "cvPicture", "ImageData"] {
+    // (`ImageData` they have: bytes that `getImageData`, which asks, has given a page before.)
+    let scripts = [
+        ("worker.js", include_str!("worker.js")),
+        ("shared.js", include_str!("shared.js")),
+        ("net.js", include_str!("net.js")),
+        ("idb.js", include_str!("idb.js")),
+        ("caches.js", include_str!("caches.js")),
+    ];
+    for (file, js) in scripts {
+        for name in ["ImageBitmap", "OffscreenCanvas", "cvTake", "cvPicture", "getImageData"] {
             assert!(!js.contains(name), "{file} has {name}: does it keep to what a page may read?");
         }
     }

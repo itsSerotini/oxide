@@ -43,10 +43,11 @@ impl Browser {
 
     pub fn run(&mut self, path: &str) -> Outcome {
         self.server.next_test();
-        let file = path.split('?').next().unwrap_or(path).replace(".any.html", ".any.js").replace(".window.html", ".window.js");
+        let file = path.split('?').next().unwrap_or(path);
+        let file = crate::server::script_of(file).map_or(file.to_string(), |(js, _)| js);
         let source = std::fs::read(self.root.join(file)).unwrap_or_default();
         let source = String::from_utf8_lossy(&source);
-        let long = source.lines().any(|l| l.contains("timeout") && l.contains("long") && (l.contains("<meta") || l.starts_with("// META")));
+        let long = source.lines().any(|l| l.contains("timeout") && l.contains("long") && (l.contains("<meta") || l.starts_with("//")));
         let deadline = Instant::now() + if long { LIMITS.1 } else { LIMITS.0 };
 
         // A loader each: nothing (cookies, storage, cache) is left from the test before.

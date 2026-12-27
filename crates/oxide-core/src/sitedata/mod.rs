@@ -641,7 +641,7 @@ impl Service {
                 if let Some(at) = d.txs.iter().position(|t| t.serial == tx) {
                     let t = &mut d.txs[at];
                     if t.shared.stop.load(Ordering::SeqCst) {
-                        return self.gone(db, at, Some(IdbError::new("AbortError", "The transaction was aborted.")));
+                        return self.gone(db, at, Some(IdbError::new("AbortError", "The transaction was aborted.")), None);
                     }
                     t.begun = false;
                     t.again = Some(Instant::now() + AGAIN);
@@ -885,7 +885,7 @@ impl Service {
             t.shared.stop.store(true, Ordering::SeqCst);
             t.shared.queue().end = true;
             if !t.begun {
-                return self.gone(db, at, Some(e));
+                return self.gone(db, at, Some(e), None);
             }
         }
         let mut q = t.shared.queue();
@@ -899,7 +899,8 @@ impl Service {
     }
 
     /// Takes a transaction that is over off the list.
-    fn gone(&mut self, db: u64, at: usize, error: Option<IdbError>) {
+    /// `opened`: what an upgrade has made, for the page that asked for it.
+    fn gone(&mut self, db: u64, at: usize, error: Option<IdbError>, opened: Option<Schema>) {
         let Some(d) = self.dbs.get_mut(&db) else { return };
         let t = d.txs.remove(at);
         self.txs.remove(&(t.who, t.id));
@@ -912,6 +913,10 @@ impl Service {
             self.members.remove(&t.who.0);
         }
         self.reply(t.who, IdbReply::Ended { tx: t.id, error });
+        // (Before others want something of the new connection.)
+        if let Some(schema) = opened {
+            self.reply(t.who, IdbReply::Opened { req: t.id, schema });
+        }
         self.go_on(db);
     }
 
@@ -952,15 +957,10 @@ impl Service {
                     d.locks.share();
                 }
             }
-            let schema = self.dbs[&db].schema.clone();
-            let ok = error.is_none();
-            self.gone(db, at, error);
-            if ok {
-                self.reply(who, IdbReply::Opened { req: id, schema });
-            }
-            return;
+            let schema = error.is_none().then(|| self.dbs[&db].schema.clone());
+            return self.gone(db, at, error, schema);
         }
-        self.gone(db, at, error);
+        self.gone(db, at, error, None);
     }
 
     fn leave(&mut self, id: u64, client: Option<u32>) {

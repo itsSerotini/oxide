@@ -14,6 +14,18 @@ globalThis.__oxide_idb = function (env) {
 
   // ---------------------------------------------------------------- keys
   const NUMBER = 0x10, DATE = 0x20, TEXT = 0x30, BINARY = 0x40, ARRAY = 0x50;
+  // Bytes (or units) one after the other. (A list would do, but a page can change what lists
+  // do with what is put in them.)
+  class Out {
+    constructor(C = Uint8Array) { this.all = new C(32); this.length = 0; }
+    push(x, y, z) {
+      if (this.length + 3 > this.all.length) { const more = new this.all.constructor(this.length * 2); more.set(this.all); this.all = more; }
+      this.all[this.length++] = x;
+      if (y !== undefined) this.all[this.length++] = y;
+      if (z !== undefined) this.all[this.length++] = z;
+    }
+    done() { return this.all.slice(0, this.length); }
+  }
   const scratch = new DataView(new ArrayBuffer(8));
   function putNumber(out, kind, n) {
     scratch.setFloat64(0, n === 0 ? 0 : n);
@@ -68,9 +80,9 @@ globalThis.__oxide_idb = function (env) {
     return true;
   }
   function toKey(v) {
-    const out = [];
+    const out = new Out();
     if (!putKey(out, v, [])) throw fail('DataError', 'The parameter is not a valid key.');
-    return Uint8Array.from(out);
+    return out.done();
   }
   function fromKey(bytes) {
     let at = 0;
@@ -82,7 +94,7 @@ globalThis.__oxide_idb = function (env) {
       at += 2;
       return x;
     };
-    const units = () => { const l = []; while (bytes[at] !== 0) l.push(unit()); at++; return l; };
+    const units = (C) => { const l = new Out(C); while (bytes[at] !== 0) l.push(unit()); at++; return l.done(); };
     const one = () => {
       const kind = bytes[at++];
       if (kind === NUMBER || kind === DATE) {
@@ -91,10 +103,10 @@ globalThis.__oxide_idb = function (env) {
         const n = scratch.getFloat64(0);
         return kind === DATE ? new Date(n) : n;
       }
-      if (kind === TEXT) { const l = units(); let s = ''; for (let i = 0; i < l.length; i += 8192) s += String.fromCharCode.apply(null, l.slice(i, i + 8192)); return s; }
-      if (kind === BINARY) return Uint8Array.from(units()).buffer;
+      if (kind === TEXT) { const l = units(Uint16Array); let s = ''; for (let i = 0; i < l.length; i += 8192) s += String.fromCharCode.apply(null, l.subarray(i, i + 8192)); return s; }
+      if (kind === BINARY) return units(Uint8Array).buffer;
       const list = [];
-      while (bytes[at] !== 0) list.push(one());
+      for (let i = 0; bytes[at] !== 0; i++) Object.defineProperty(list, i, { value: one(), writable: true, enumerable: true, configurable: true });
       at++;
       return list;
     };
@@ -122,7 +134,7 @@ globalThis.__oxide_idb = function (env) {
     return p;
   }
   // Key paths are followed in what `serialize` has made of the value, which is the clone.
-  const real = (c, node) => (node !== null && typeof node === 'object' && node.$ === 'r' ? c.nodes[node.i] : node);
+  const real = (c, node) => (node !== null && typeof node === 'object' && node.$ === 'r' ? c.nodes.get(node.i) : node);
   function follow(c, path) {
     let node = c.tree;
     if (path !== '') for (const name of path.split('.')) {
@@ -160,7 +172,7 @@ globalThis.__oxide_idb = function (env) {
         if (within.includes(node)) return false;
         within = [...within, node];
         out.push(ARRAY);
-        for (const v of node.v) if (!putNode(c, out, v, within)) return false;
+        for (let i = 0; i < node.len; i++) if (!own(node.v, i) || !putNode(c, out, node.v[i], within)) return false;
         out.push(0);
         return true;
       }
@@ -170,10 +182,10 @@ globalThis.__oxide_idb = function (env) {
   // The key at a path: `undefined` if there is nothing, `null` if that is no key. `made` is
   // the path of the key the store will make up; `hole` is where that goes.
   function keyAt(c, path, made) {
-    const out = [];
+    const out = new Out();
     let hole = -1;
     const one = (p) => {
-      if (made !== null && p === made) { hole = out.length; putNumber(out, NUMBER, 1); return true; }
+      if (made !== null && p === made) { hole = out.length; return true; }
       const node = follow(c, p);
       return node === undefined ? undefined : putNode(c, out, node, []);
     };
@@ -185,7 +197,7 @@ globalThis.__oxide_idb = function (env) {
       for (const p of path) { const ok = one(p); if (!ok) return ok === undefined ? undefined : null; }
       out.push(0);
     }
-    return { key: Uint8Array.from(out), hole };
+    return { key: out.done(), hole };
   }
   // The keys an index has for a record.
   function indexKeys(c, index, made) {
@@ -193,10 +205,10 @@ globalThis.__oxide_idb = function (env) {
       const node = made === index.keyPath ? undefined : follow(c, index.keyPath);
       if (node !== undefined && node !== null && node.$ === 'a') {
         const all = [];
-        for (const v of node.v) {
-          const out = [];
+        for (const v of Object.values(node.v)) {
+          const out = new Out();
           if (!putNode(c, out, v, [node])) continue;
-          const key = Uint8Array.from(out);
+          const key = out.done();
           if (!all.some((k) => compare(k.key, key) === 0)) all.push({ key, hole: -1 });
         }
         return all;
@@ -322,7 +334,7 @@ globalThis.__oxide_idb = function (env) {
   // Bytes on their way to the browser before others wait here.
   const WINDOW = 4 << 20;
   function newTransaction(db, id, mode, durability, names) {
-    return { id, db, mode, durability, names, object: null, handles: new Map(), state: 'active', entries: [], held: [], flying: 0, filling: false, error: null, over: null, open: null, was: null, nextId: 0 };
+    return { id, db, mode, durability, names, object: null, handles: new Map(), state: 'active', entries: [], held: [], flying: 0, filling: false, kicked: false, error: null, over: null, open: null, was: null, nextId: 0 };
   }
   function settle(t) {
     if (t.state === 'active') t.state = 'inactive';
@@ -358,7 +370,7 @@ globalThis.__oxide_idb = function (env) {
   // A request: `convert` makes its result of the answer.
   function place(t, request, size, send, convert) {
     const q = request._q;
-    const e = { request, ready: false, error: null, answer: undefined, convert };
+    const e = { request, id: 0, ready: false, error: null, answer: undefined, convert };
     q.done = false;
     t.entries.push(e);
     if (send) submit(t, size + 64, () => {
@@ -378,11 +390,18 @@ globalThis.__oxide_idb = function (env) {
   }
   function ready(t, e) {
     e.ready = true;
-    if (t.entries[0] === e) soon(() => deliver(t));
+    kick(t);
+  }
+  // Has the first request hear, once, if its answer is there.
+  function kick(t) {
+    if (t.kicked || !t.entries.length || !t.entries[0].ready) return;
+    t.kicked = true;
+    soon(() => { t.kicked = false; deliver(t); });
   }
   function deliver(t) {
+    // (What was asked of a transaction that is over hears so: see `over`.)
+    if (t.state === 'finished' || !t.entries.length) return;
     const e = t.entries.shift();
-    if (!e) return;
     const { request } = e, q = request._q;
     q.done = true;
     let result;
@@ -394,10 +413,11 @@ globalThis.__oxide_idb = function (env) {
     const ev = e.error ? new Event('error', { bubbles: true, cancelable: true }) : new Event('success');
     const passed = fire(request, ev);
     if (t.state !== 'finished') {
-      if (ev._threw) abort(t, fail('AbortError', 'An event handler threw an exception.'));
+      // (After `commit()` it no longer matters.)
+      if (ev._threw && t.state !== 'committing') abort(t, fail('AbortError', 'An event handler threw an exception.'));
       else if (e.error && passed) abort(t, e.error);
     }
-    if (t.entries.length && t.entries[0].ready) soon(() => deliver(t));
+    kick(t);
   }
   // Ends a transaction with what it did undone. `told`: the browser has ended it.
   function abort(t, error, told) {
@@ -1016,7 +1036,7 @@ globalThis.__oxide_idb = function (env) {
     get request() { return this._c.request; }
     advance(count) {
       need(arguments, 1);
-      const n = toCount(count, MOST, 'unsigned long');
+      const n = toCount(count ?? NaN, MOST, 'unsigned long');
       if (n === 0) throw new TypeError("Failed to execute 'advance' on 'IDBCursor': A count argument with value 0 (zero) was supplied, must be greater than 0.");
       const c = movable(this);
       c.got = false;

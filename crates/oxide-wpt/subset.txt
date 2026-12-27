@@ -28,6 +28,18 @@ html/semantics/forms/constraints
 html/semantics/forms/the-input-element
 html/semantics/popovers
 xhr/formdata
+IndexedDB
+service-workers/cache-storage
+workers
+streams
+storage
+fetch/api/abort
+fetch/api/basic
+fetch/api/body
+fetch/api/headers
+fetch/api/request
+fetch/api/response
+html/webappapis/structured-clone
 + resources
 + common
 + fonts
@@ -36,4 +48,7 @@ xhr/formdata
 + css/support
 + images
 + media
++ fetch/api/resources
++ interfaces
++ service-workers/service-worker/resources
 - html/syntax/parsing/html5lib_url.html

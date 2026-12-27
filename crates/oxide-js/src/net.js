@@ -166,6 +166,7 @@ globalThis.__oxide_net = function (env) {
     p.then(() => { st.pulling = false; if (st.pullAgain) { st.pullAgain = false; rsPull(stream); } }, (e) => rsError(stream, e));
   }
   function rsCancel(stream, reason) {
+    rsState(stream).disturbed = true;
     const st = rsState(stream);
     if (st.state === 'closed') return Promise.resolve();
     if (st.state === 'errored') return Promise.reject(st.error);
@@ -513,7 +514,8 @@ globalThis.__oxide_net = function (env) {
       const bytes = b.bytes ?? encoder.encode(b.text);
       b.stream = new ReadableStream({ pull(c) { if (bytes.length) c.enqueue(bytes.slice()); c.close(); } }, { highWaterMark: 0 });
     }
-    if (b.used) rsState(b.stream).disturbed = true;
+    // (What was read as a whole stays locked.)
+    if (b.used) { rsState(b.stream).disturbed = true; b.stream.getReader(); }
     return b.stream;
   }
   async function readStream(stream) {

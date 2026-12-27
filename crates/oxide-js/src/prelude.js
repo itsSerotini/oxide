@@ -383,7 +383,11 @@
       ev._passive = l.passive;
       try {
         if (typeof l.fn === 'function') l.fn.call(target, ev);
-        else if (l.fn && typeof l.fn.handleEvent === 'function') l.fn.handleEvent(ev);
+        else if (l.fn) {
+          const f = l.fn.handleEvent;
+          if (typeof f !== 'function') throw new TypeError("The event listener's handleEvent is not a function.");
+          f.call(l.fn, ev);
+        }
       } catch (e) { reportThrown(ev, e); }
       ev._passive = false;
       if (ev._stopNow) return;
@@ -3534,6 +3538,7 @@
       this.colorSpace = 'srgb';
     }
   }
+  Object.defineProperty(ImageData.prototype, Symbol.toStringTag, { value: 'ImageData', configurable: true });
   class TextMetrics {
     constructor(w, asc, desc, align) {
       this.width = w;
@@ -4227,6 +4232,7 @@
   // Structured clone and MessagePorts come from messaging.js, shared with workers, so a
   // port can move between this engine and a worker's (reCAPTCHA hands one over).
   const messaging = global.__oxide_messaging({
+    stays: () => [net.globals.Headers, net.globals.Request, net.globals.Response, net.globals.FormData, net.globals.ReadableStream, Event].filter(Boolean), ImageData,
     EventTarget, MessageEvent, dispatch, reportError, DOMException, files, TextEncoder, decodeUtf8: (b) => O.decodeUtf8(b),
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     portSend: (port, json, ports, buffers) => O.portSend(port, json, ports, buffers),

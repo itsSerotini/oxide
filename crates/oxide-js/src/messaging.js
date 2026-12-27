@@ -32,6 +32,8 @@ globalThis.__oxide_messaging = function (env) {
   if (typeof BigInt64Array === 'function') VIEW_LIST.push(['BigInt64Array', BigInt64Array]);
   if (typeof BigUint64Array === 'function') VIEW_LIST.push(['BigUint64Array', BigUint64Array]);
 
+  if (typeof Float16Array === 'function') VIEW_LIST.push(['Float16Array', Float16Array]);
+
   const VIEW_CTORS = Object.create(null);
   for (let i = 0; i < VIEW_LIST.length; i++) {
     VIEW_CTORS[VIEW_LIST[i][0]] = VIEW_LIST[i][1];
@@ -287,7 +289,7 @@ globalThis.__oxide_messaging = function (env) {
     }
 
     const seen = new Map();
-    const nodes = [];
+    const nodes = new Map();
     let nextId = 0;
 
     const keep = (bytes) => buffers.push(bytes) - 1;
@@ -314,7 +316,7 @@ globalThis.__oxide_messaging = function (env) {
     }
     const encode = store ? (v) => {
       const at = nextId, node = encodeOne(v);
-      if (nextId > at && node !== null && typeof node === 'object') nodes[at] = node;
+      if (nextId > at && node !== null && typeof node === 'object') nodes.set(at, node);
       return node;
     } : encodeOne;
 
@@ -354,8 +356,15 @@ globalThis.__oxide_messaging = function (env) {
 
       if (Array.isArray(v)) {
         seen.set(v, nextId++);
-        const len = v.length;
-        const arr = new Array(len);
+        const len = v.length, keys = Object.keys(v);
+        // One with holes, or with more than its elements, goes by names.
+        if (keys.length !== len || (len > 0 && keys[len - 1] !== String(len - 1))) {
+          const some = Object.create(null);
+          for (const k of keys) if (hasOwn.call(v, k)) some[k] = encode(v[k]);
+          return { $: 'a', v: some, len, some: true };
+        }
+        // (A copy first: what is put where nothing is could end in a setter of the page's.)
+        const arr = Array.prototype.slice.call(v);
         for (let i = 0; i < len; i++) arr[i] = encode(v[i]);
         return { $: 'a', v: arr, len };
       }
@@ -417,6 +426,11 @@ globalThis.__oxide_messaging = function (env) {
         return { $: 'Nu', v: encode(Number.prototype.valueOf.call(v)) };
       }
 
+      if (v instanceof BigInt) {
+        seen.set(v, nextId++);
+        return { $: 'BI', v: BigInt.prototype.toString.call(v) };
+      }
+
       if (v instanceof String) {
         seen.set(v, nextId++);
         return { $: 'St', v: String.prototype.valueOf.call(v) };
@@ -425,12 +439,9 @@ globalThis.__oxide_messaging = function (env) {
       if (v instanceof Error) {
         seen.set(v, nextId++);
         const name = typeof v.name === 'string' && (v.name in ERROR_CTORS) ? v.name : 'Error';
-        return {
-          $: 'E',
-          n: name,
-          m: v.message === undefined ? '' : String(v.message),
-          s: typeof v.stack === 'string' ? v.stack : '',
-        };
+        const out = { $: 'E', n: name, m: hasOwn.call(v, 'message') ? String(v.message) : null, s: typeof v.stack === 'string' ? v.stack : '' };
+        if (hasOwn.call(v, 'cause')) out.c = encode(v.cause);
+        return out;
       }
 
       // Check File before Blob since File extends Blob.
@@ -440,6 +451,13 @@ globalThis.__oxide_messaging = function (env) {
         const out = { $: 'Bl', ...blobNode(v), type: v.type, size: v.size };
         return '_name' in v ? { ...out, $: 'Fi', name: v.name, lm: v.lastModified } : out;
       }
+
+      if (env.ImageData && v instanceof env.ImageData) {
+        seen.set(v, nextId++);
+        return { $: 'ID', w: v.width, h: v.height, d: encode(v.data) };
+      }
+      // Objects of the browser's that can't be copied.
+      if (v instanceof env.EventTarget || env.stays().some((C) => v instanceof C)) throw dataCloneError(`${v.constructor?.name ?? 'The'} object could not be cloned.`);
 
       seen.set(v, nextId++);
       // Null-prototype holder prevents an own "__proto__" key from mutating the prototype.
@@ -550,10 +568,10 @@ globalThis.__oxide_messaging = function (env) {
           return obj;
         }
         case 'a': {
-          const arr = new Array(node.len);
+          const src = node.v, arr = node.some ? new Array(node.len) : src;
           seen.push(arr);
-          const src = node.v;
-          for (let i = 0; i < src.length; i++) arr[i] = decode(src[i]);
+          if (node.some) for (const k of Object.keys(src)) Object.defineProperty(arr, k, { value: decode(src[k]), writable: true, enumerable: true, configurable: true });
+          else for (let i = 0; i < src.length; i++) arr[i] = decode(src[i]);
           return arr;
         }
         case 'D': {
@@ -609,6 +627,11 @@ globalThis.__oxide_messaging = function (env) {
           seen.push(n);
           return n;
         }
+        case 'BI': {
+          const n = Object(BigInt(node.v));
+          seen.push(n);
+          return n;
+        }
         case 'St': {
           const s = new String(node.v);
           seen.push(s);
@@ -616,10 +639,17 @@ globalThis.__oxide_messaging = function (env) {
         }
         case 'E': {
           const Ctor = (node.n in ERROR_CTORS) ? ERROR_CTORS[node.n] : Error;
-          const err = new Ctor(typeof node.m === 'string' ? node.m : '');
+          const err = typeof node.m === 'string' ? new Ctor(node.m) : new Ctor();
           if (typeof node.s === 'string' && node.s.length) err.stack = node.s;
           seen.push(err);
+          if ('c' in node) defineHidden(err, 'cause', decode(node.c));
           return err;
+        }
+        case 'ID': {
+          const at = seen.length;
+          seen.push(null);
+          const data = decode(node.d);
+          return (seen[at] = env.ImageData ? new env.ImageData(data, node.w, node.h) : { data, width: node.w, height: node.h });
         }
         case 'Bl':
         case 'Fi': {

@@ -225,7 +225,11 @@
       if (l.once) EventTarget.prototype.removeEventListener.call(target, ev.type, l.fn, l.capture);
       try {
         if (typeof l.fn === 'function') l.fn.call(target, ev);
-        else if (l.fn && typeof l.fn.handleEvent === 'function') l.fn.handleEvent(ev);
+        else if (l.fn) {
+          const f = l.fn.handleEvent;
+          if (typeof f !== 'function') throw new TypeError("The event listener's handleEvent is not a function.");
+          f.call(l.fn, ev);
+        }
       } catch (e) {
         ev._threw = true;
         reportError(e);
@@ -572,7 +576,18 @@
   };
 
   // ---------------------------------------------------------------- messaging
+  class ImageData {
+    constructor(a, b, c) {
+      if (a instanceof Uint8ClampedArray) { this.data = a; this.width = b >>> 0; this.height = c === undefined ? a.length / 4 / this.width : c >>> 0; }
+      else { this.width = a >>> 0; this.height = b >>> 0; this.data = new Uint8ClampedArray(this.width * this.height * 4); }
+      if (!this.width || !this.height) throw new DOMException('The source width is 0.', 'IndexSizeError');
+      this.colorSpace = 'srgb';
+    }
+  }
+  Object.defineProperty(ImageData.prototype, Symbol.toStringTag, { value: 'ImageData', configurable: true });
+  def(global, 'ImageData', ImageData);
   const messaging = global.__oxide_messaging({
+    stays: () => [net.globals.Headers, net.globals.Request, net.globals.Response, net.globals.FormData, net.globals.ReadableStream, Event].filter(Boolean), ImageData,
     EventTarget,
     MessageEvent,
     dispatch,

@@ -48,7 +48,7 @@ globalThis.__oxide_caches = function (env) {
   const varies = (pairs) => (valueOf(pairs, 'vary') || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 
   function matches(request, entry, options) {
-    if (options.ignoreSearch ? place(request.url) !== place(entry.url) : bare(request.url) !== entry.url) return false;
+    if (options.ignoreSearch ? place(request.url) !== place(entry.url) : bare(request.url) !== bare(entry.url)) return false;
     return !!options.ignoreVary || varies(entry.headers).every((h) => h !== '*' && valueOf(entry.sent, h) === request.headers.get(h));
   }
   // The entries of a cache for a request (all of them without one), the oldest first.
@@ -80,7 +80,7 @@ globalThis.__oxide_caches = function (env) {
       for (const { request, response, body } of items) {
         await remove(tx, (await find(tx, cache, request, {})).map((r) => r.id));
         const entry = {
-          url: bare(request.url), sent: list(request.headers), type: response.type, status: response.status, statusText: response.statusText,
+          url: request.url, sent: list(request.headers), type: response.type, status: response.status, statusText: response.statusText,
           rurl: response.url, redirected: response.redirected, headers: list(response.headers), body: body !== null,
         };
         const id = await tx.put(ENTRIES, null, toBytes(entry), [PLACES, OWNERS], [idb.toKey([cache, place(request.url)]), idb.toKey(cache)]);
@@ -122,9 +122,9 @@ globalThis.__oxide_caches = function (env) {
         if (response.type === 'error' || !(response.status >= 200 && response.status < 300) || response.status === 206 || starred(response)) throw new TypeError('The response can\'t be added.');
         return { request, response, body: response.body && await net.take(response.body) };
       })).catch((e) => { for (const s of stop) net.abortSignal(s.signal); throw e; });
+      const before = items.map((a) => ({ url: a.request.url, sent: list(a.request.headers), headers: list(a.response.headers) }));
       items.forEach((a, i) => {
-        const was = { url: bare(a.request.url), sent: list(a.request.headers), headers: list(a.response.headers) };
-        if (items.some((b, j) => j !== i && matches(b.request, was, {}))) throw new DOMException('Two of the requests are for the same.', 'InvalidStateError');
+        if (before.slice(0, i).some((was) => matches(a.request, was, {}))) throw new DOMException('Two of the requests are for the same.', 'InvalidStateError');
       });
       await keep(this._id, items);
     }

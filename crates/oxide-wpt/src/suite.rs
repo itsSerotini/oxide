@@ -115,7 +115,9 @@ fn find_tests(root: &Path, folder: &str, out: &mut Vec<String>) -> anyhow::Resul
             }
             continue;
         }
-        if name.contains(".tentative") || name.contains("-manual") || name.contains(".https.") || name.contains(".h2.") {
+        // (The server's address counts as secure, but not all that wants `https` works with it.)
+        let https = name.contains(".https.") && !folder.contains("cache-storage") && !folder.starts_with("IndexedDB");
+        if name.contains(".tentative") || name.contains("-manual") || https || name.contains(".h2.") {
             continue;
         }
         let text = |p: &Path| String::from_utf8_lossy(&std::fs::read(p).unwrap_or_default()).into_owned();
@@ -129,13 +131,62 @@ fn find_tests(root: &Path, folder: &str, out: &mut Vec<String>) -> anyhow::Resul
                     out.extend(variants.iter().map(|v| format!("{path}{v}")));
                 }
             }
-        } else if let Some(base) = path.strip_suffix(".js").filter(|b| b.ends_with(".any") || b.ends_with(".window"))
-            && !text(&entry.path()).contains("testdriver.js")
-        {
-            out.push(format!("{base}.html"));
+        } else if let Some(base) = path.strip_suffix(".js").filter(|b| [".any", ".window", ".worker"].iter().any(|e| b.ends_with(e))) {
+            let js = text(&entry.path());
+            if js.contains("testdriver.js") {
+                continue;
+            }
+            let meta = Meta::of(&js);
+            let variants = if meta.variants.is_empty() { vec![""] } else { meta.variants };
+            for page in pages(base, meta.global) {
+                out.extend(variants.iter().map(|v| format!("{page}{v}")));
+            }
         }
     }
     Ok(())
+}
+
+/// What the comments at the top of a script say about it.
+#[derive(Default)]
+pub struct Meta<'a> {
+    pub scripts: Vec<&'a str>,
+    pub variants: Vec<&'a str>,
+    pub long: bool,
+    pub title: Option<&'a str>,
+    global: Option<&'a str>,
+}
+
+impl<'a> Meta<'a> {
+    pub fn of(js: &'a str) -> Self {
+        let mut m = Self::default();
+        let lines = js.lines().map_while(|l| l.strip_prefix("//")).filter_map(|l| l.trim_start().strip_prefix("META:"));
+        for (k, v) in lines.filter_map(|l| l.split_once('=')) {
+            let v = v.trim();
+            match k.trim() {
+                "script" => m.scripts.push(v),
+                "variant" => m.variants.push(v),
+                "timeout" => m.long = v == "long",
+                "title" => m.title = Some(v),
+                "global" => m.global = Some(v),
+                _ => {}
+            }
+        }
+        m
+    }
+}
+
+/// The pages a script `x.any`, `x.window` or `x.worker` is run by.
+fn pages(base: &str, global: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let any = base.ends_with(".any");
+    let has = |names: &[&str]| global.is_none_or(|g| g.split(',').any(|g| names.contains(&g.trim())));
+    if !any || has(&["window"]) {
+        out.push(format!("{base}.html"));
+    }
+    if any && has(&["worker", "dedicatedworker"]) {
+        out.push(format!("{base}.worker.html"));
+    }
+    out
 }
 
 /// The queries a page is tested with: `<meta name=variant content="?…">`.
@@ -164,5 +215,11 @@ mod tests {
         assert_eq!(Subset::parse(SUBSET).commit.len(), 40);
         let html = "<meta charset=utf-8><meta name=\"variant\" content=\"?a=1&amp;b\">\n<meta name=variant content=?c><meta name=timeout content=long>";
         assert_eq!(variants(html), ["?a=1&b", "?c"]);
+        let m = Meta::of("// META: global=window,worker\n// META: variant=?1-9\n//META: script=/a.js\ntest();\n// META: variant=?no");
+        assert_eq!((&m.variants[..], &m.scripts[..], m.long), (&["?1-9"][..], &["/a.js"][..], false));
+        assert_eq!(pages("a.any", m.global), ["a.any.html", "a.any.worker.html"]);
+        assert_eq!(pages("a.any", Some("dedicatedworker")), ["a.any.worker.html"]);
+        assert!(pages("a.any", Some("serviceworker")).is_empty());
+        assert_eq!((pages("a.window", None), pages("a.worker", None)), (vec!["a.window.html".into()], vec!["a.worker.html".into()]));
     }
 }

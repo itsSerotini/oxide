@@ -11,6 +11,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::suite::Meta;
+
 /// Where results are sent (the current test's token follows).
 const REPORT: &str = "/.oxide/report/";
 
@@ -85,13 +87,16 @@ fn answer(stream: TcpStream, port: u16, root: &Path, reports: &Sender<Vec<u8>>, 
         return respond(&mut out, "404 Not Found", "text/plain", &[], b"");
     }
     let file = root.join(path.trim_start_matches('/'));
-    let page = [".any.html", ".window.html"].iter().find_map(|s| path.strip_suffix(s).map(|b| (b, s.replace(".html", ".js"))));
-    if let Some((base, js)) = page
+    let source = |script: &str| std::fs::read_to_string(root.join(script.trim_start_matches('/'))).unwrap_or_default();
+    if let Some((script, worker)) = script_of(&path)
         && !file.exists()
     {
-        let script = format!("{base}{js}");
-        let source = std::fs::read_to_string(root.join(script.trim_start_matches('/'))).unwrap_or_default();
-        return respond(&mut out, "200 OK", "text/html; charset=utf-8", &[], wrapper(&script, &source).as_bytes());
+        let html = if worker { worker_page(&script, &source(&script)) } else { wrapper(&script, &source(&script)) };
+        return respond(&mut out, "200 OK", "text/html; charset=utf-8", &[], html.as_bytes());
+    }
+    if let Some(base) = path.strip_suffix(".any.worker.js") {
+        let script = format!("{base}.any.js");
+        return respond(&mut out, "200 OK", "text/javascript", &[], worker_script(&script, &source(&script)).as_bytes());
     }
     let Ok(mut content) = std::fs::read(&file) else { return respond(&mut out, "404 Not Found", "text/plain", &[], b"") };
     let sub = path.contains(".sub.");
@@ -122,19 +127,50 @@ fn respond(out: &mut TcpStream, status: &str, mime: &str, headers: &[(String, St
     out.write_all(body)
 }
 
+/// The script a page of ours is around, and whether a worker runs it.
+pub fn script_of(page: &str) -> Option<(String, bool)> {
+    let of = |end: &str, js: &str| page.strip_suffix(end).map(|b| format!("{b}{js}"));
+    let worker = of(".any.worker.html", ".any.js").or_else(|| of(".worker.html", ".worker.js")).map(|s| (s, true));
+    worker.or_else(|| of(".any.html", ".any.js").or_else(|| of(".window.html", ".window.js")).map(|s| (s, false)))
+}
+
+fn head(meta: &Meta) -> String {
+    let mut html = String::from("<!doctype html><meta charset=utf-8>");
+    if meta.long {
+        html += "<meta name=timeout content=long>";
+    }
+    if let Some(t) = meta.title {
+        html += &format!("<title>{t}</title>");
+    }
+    html
+}
+
+/// The page that has a worker run a test, and hears of it.
+fn worker_page(script: &str, source: &str) -> String {
+    format!(
+        "{}<script src=/resources/testharness.js></script><script src=/resources/testharnessreport.js></script><div id=log></div>
+        <script>fetch_tests_from_worker(new Worker(\"{}\" + location.search));</script>",
+        head(&Meta::of(source)),
+        script.replace(".any.js", ".any.worker.js")
+    )
+}
+
+fn worker_script(script: &str, source: &str) -> String {
+    let mut js = String::from(
+        "self.GLOBAL = { isWindow: () => false, isWorker: () => true, isShadowRealm: () => false };
+        importScripts('/resources/testharness.js');\n",
+    );
+    for s in Meta::of(source).scripts.into_iter().chain([script]) {
+        js += &format!("importScripts(\"{s}\");\n");
+    }
+    js + "done();\n"
+}
+
 /// The page WPT's server makes for a test that is only a script.
 fn wrapper(script: &str, source: &str) -> String {
-    let mut html = String::from("<!doctype html><meta charset=utf-8>");
-    let meta = source.lines().map_while(|l| l.strip_prefix("// META: ")).filter_map(|l| l.split_once('='));
-    let mut scripts = String::new();
-    for (k, v) in meta {
-        match k.trim() {
-            "script" => scripts += &format!("<script src=\"{}\"></script>", v.trim()),
-            "timeout" => html += &format!("<meta name=timeout content={}>", v.trim()),
-            "title" => html += &format!("<title>{}</title>", v.trim()),
-            _ => {}
-        }
-    }
+    let meta = Meta::of(source);
+    let scripts: String = meta.scripts.iter().map(|s| format!("<script src=\"{s}\"></script>")).collect();
+    let mut html = head(&meta);
     html += "<script>self.GLOBAL = { isWindow: () => true, isWorker: () => false, isShadowRealm: () => false };</script>
         <script src=/resources/testharness.js></script><script src=/resources/testharnessreport.js></script>";
     format!("{html}{scripts}<div id=log></div><script src=\"{script}\"></script>")
@@ -189,6 +225,12 @@ mod tests {
         let html = wrapper("/a.any.js", "// META: script=/b.js\n// META: timeout=long\ntest();\n// META: script=/no.js");
         assert!(html.contains("<script src=\"/b.js\"></script>") && html.contains("content=long") && !html.contains("no.js"));
         assert!(html.ends_with("<script src=\"/a.any.js\"></script>"));
+        assert_eq!(script_of("/a.any.worker.html"), Some(("/a.any.js".into(), true)));
+        assert_eq!(script_of("/a.worker.html"), Some(("/a.worker.js".into(), true)));
+        assert_eq!(script_of("/a.any.html"), Some(("/a.any.js".into(), false)));
+        assert_eq!(script_of("/a.html"), None);
+        assert!(worker_page("/a.any.js", "").contains("Worker(\"/a.any.worker.js\""));
+        assert!(worker_script("/a.any.js", "// META: script=b.js\n").ends_with("importScripts(\"b.js\");\nimportScripts(\"/a.any.js\");\ndone();\n"));
         assert_eq!(substitute("http://{{host}}:{{ports[http][0]}}/", 8), "http://127.0.0.1:8/");
         assert_eq!(percent_decode("/a%20b%2"), "/a b%2");
     }
