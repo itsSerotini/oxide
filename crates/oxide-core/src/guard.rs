@@ -138,16 +138,10 @@ impl Outbox {
         Ok(Self { tx, waiting, broken, on_broken: Box::new(on_broken) })
     }
 
-    /// Waits while much waits already: for threads that others don't wait for. A renderer that
-    /// doesn't read for so long is stopped.
-    pub fn wait_for_room(&self, most: Duration) {
-        let until = Instant::now() + most;
-        while self.waiting.load(Ordering::SeqCst) > OUTBOUND / 2 && !self.broken.load(Ordering::SeqCst) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        if self.waiting.load(Ordering::SeqCst) > OUTBOUND / 2 {
-            self.stop();
-        }
+    /// Whether what waits already leaves room for a large answer. (Nobody waits for a renderer
+    /// that is gone.)
+    pub fn has_room(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) <= OUTBOUND / 2 || self.broken.load(Ordering::SeqCst)
     }
 
     fn stop(&self) {

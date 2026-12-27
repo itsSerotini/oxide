@@ -698,6 +698,9 @@ fn a_saved_page_runs_nothing() {
     add(None, "p", &[("oNclick", "go(1)"), ("a><script>", "go(2)")], "first");
     add(None, "SCRIPT", &[], "go(3)");
     add(None, "b><script", &[], "go(4)");
+    add(None, "!--a", &[], "go(6)");
+    add(None, "?a", &[], "go(7)");
+    add(None, "a", &[("HREF", "javascript:go(8)")], "");
     let evil = "</xmp></iframe></noembed></noframes><script>go(5)</script>";
     for name in ["xmp", "iframe", "noembed", "noframes", "plaintext"] {
         add(None, name, &[], evil);
@@ -710,8 +713,25 @@ fn a_saved_page_runs_nothing() {
         html.starts_with("<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><p>first"),
         "{html}"
     );
-    for gone in ["<script", "<SCRIPT", "oNclick", "<img", "<xmp", "<plaintext"] {
+    for gone in ["<script", "<SCRIPT", "oNclick", "<img", "<xmp", "<plaintext", "<!--", "<?", "javascript"] {
         assert!(!html.contains(gone), "{gone} is in {html}");
+    }
+}
+
+#[test]
+fn a_page_of_dots_is_still_a_page() {
+    for title in ["", "...", " . "] {
+        assert_eq!(names::safe(&super::page_name(title), ""), "page.html");
+    }
+    assert_eq!(names::safe(&super::page_name("a/b.exe"), ""), "a-b.exe.html");
+}
+
+#[test]
+fn pictures_that_act_are_not_taken_along() {
+    let svg = |inner: &str| whole::is_saved_picture(format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{inner}</svg>").as_bytes());
+    assert!(svg("<title>a description: on = off</title><path d=\"M0 0\" fill-opacity=\"1\"/>"));
+    for bad in ["<script>go()</script>", "<x:SCRIPT/>", "<g ONload = 'go()'/>", "<g a=''onclick='go()'/>", "<a href='javascript:go()'/>"] {
+        assert!(!svg(bad), "{bad}");
     }
 }
 

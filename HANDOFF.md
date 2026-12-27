@@ -1822,13 +1822,13 @@ Every window is a process. `stamps` says what changed (bookmarks, history, downl
 
 - `<profile>/Site Data/` has `index.db`, which says whose each database is, and one SQLite file for each (`<id>.db`). So one site's data goes by deleting files, and a damaged file costs only one database. The profile's own schema stayed at 9.
 - **The browser decides whose it is:** `StorageKey` is made of the page's `principal` and the site at the top, as for cookies and `localStorage`. A renderer names a database only by the name the page gave it. Opaque origins have none; with "Block all cookies" there is none for anybody, nor `localStorage`.
-- One thread (`Service`) orders things, four others read and write (`Pool`), 8 ms at a time for each transaction. Nothing of it runs on the window's thread. **The one thread never waits for a renderer:** a page that doesn't read its answers holds up one of the four for 10 s at most and is then ended.
+- One thread (`Service`) orders things, four others read and write (`Pool`), 8 ms at a time for each transaction. Nothing of it runs on the window's thread. **No thread waits for a renderer:** the transaction of a page that doesn't read its answers is put off and looked at again every 25 ms. One top-level site has two of the four at most, so there is always one for others.
 - **Transactions:** those that write run one after another in a database (SQLite), those that read see a state of their own and wait only for writers of the same stores that came before. Every operation is a savepoint: what fails leaves nothing behind, and the page may go on.
-- **Limits:** 1 GiB for a top-level site, 10 GiB in all (then the sites not used for the longest time go), 1 GiB left free on the disk. The log of a database counts too, as a reader can keep it from being written back.
+- **Limits:** 1 GiB for a top-level site, 10 GiB in all (then the sites not used for the longest time go), 1 GiB left free on the disk. The log of a database counts too, while it grows and also for what is undone, as a reader can keep it from being written back. What transactions add and what is in the catalogue change in one step (`Growth`), so nobody sees room in between. Operations that wait: 256 MiB for a document, 1 GiB for all.
 
 ### Several windows
 
-Every window is a process. `<id>.lock` is shared by all that have a database open and is had alone by who upgrades or deletes it; `<id>.gate` lets one in at a time, so that nobody comes in between. Wishes for another version stand in `index.db` (`asks`); the others are woken, and their pages get `versionchange`. Who can't have the lock lets go of the gate at once, or two windows wait for each other for ever.
+Every window is a process. `<id>.lock` is shared by all that have a database open and is had alone by who upgrades or deletes it; `<id>.gate` lets one in at a time, so that nobody comes in between. Wishes for another version stand in `index.db` (`asks`); the others are woken, and their pages get `versionchange`. Who can't have the lock lets go of the gate at once, or two windows wait for each other for ever. Whoever opens a database that is open here already needs the gate too: if another window is at it, they come after it.
 
 ### Deleting
 
@@ -1844,23 +1844,26 @@ Every window is a process. `<id>.lock` is shared by all that have a database ope
 
 - The page and its workers ask the same way: `FromPage::Ask(client, …)`, `HostMsg::Answer(client, …)`. The answers go straight to the worker's thread, so a busy page doesn't hold its workers up.
 - **Responses arrive in parts.** The browser sends 4 MiB ahead at most; the page says what it has used, and the server waits meanwhile. `Content-Encoding` is undone as the bytes come (`oxide-net/src/download.rs`), with the guard against bombs.
+- Only so many requests go at a time, but a response that stands still for 2 s (the page doesn't read it, or the server has nothing to say) gives up its place, and isn't kept for the cache any more.
+- The script a worker begins with must be of the page's own origin, after every redirect, and JavaScript.
 - `bufferedAmount` counts down as the socket really sends.
 - Module workers, `import()` in pages and workers without standing still, synchronous XHR in workers.
 
 ### Saving a page (`oxide-core/src/downloads/whole.rs`)
 
-What is saved is the page as it is now, with sheets, pictures and the fonts it had loaded in a folder `<name>_files` beside it. **No script comes along,** and the first thing in the file is a policy that lets none run: the file opens in another browser, with that browser's rights for files. The tree comes from a renderer, so names are checked and nothing is written that a parser would read as something else.
+What is saved is the page as it is now, with sheets, pictures and the fonts it had loaded in a folder `<name>_files` beside it. **No script comes along,** and the first thing in the file is a policy that lets none run: the file opens in another browser, with that browser's rights for files. The tree comes from a renderer, so names are checked and nothing is written that a parser would read as something else. An SVG picture with scripts in it stays on the web: opened by itself it would be a page.
 
 ### Checked
 
-- 993 tests, clippy, Rust 1.91, the benches once. Web platform tests: 42,779 of 58,251 pass (36,371 of 50,686 before; IndexedDB, the Cache API, workers, streams and most of `fetch` are new), and no page that was there before passes fewer.
+- 1,005 tests, clippy, Rust 1.91, the benches once. Web platform tests: 42,779 of 58,251 pass (36,371 of 50,686 before; IndexedDB, the Cache API, workers, streams and most of `fetch` are new), and no page that was there before passes fewer.
 - In the release app, off-screen, light and dark: a web app of its own with IndexedDB, a module worker that loads and keeps data, and the Cache API, over several restarts; its data deleted for one site and on closing, and gone from the disk; all cookies blocked; the page saved, and opened from another place. Excalidraw kept a drawing over a restart and made its three databases. tldraw kept its document, but draws lines only as dots (24-H). MDN's to-do list stops before it opens its database, for want of `Notification` (Phase 25).
 - `scrolling-quirks-vs-nonquirks` has two frames that finish in either order, and its results are numbered as they come: the record allows for both.
-- Two reviews. What they found is fixed or in `NEXT_STEPS.md`.
+- Two reviews, and three more afterwards. What they found is fixed or in `NEXT_STEPS.md`.
 
 ### Lessons
 
 - **One thread for all sites may wait for none of them.** The first version waited for a slow renderer there, which would have stopped the storage of every site and the end of the program.
+- **SQLite writes nothing for bytes that stay the same,** and a folder's listing has old sizes for open files: a test of how the log grows needs other bytes each time, and must ask the file itself.
 - **A quota on what a file holds isn't one on what it takes:** SQLite's log grows as long as someone reads.
 - **A click posted to the off-screen window** needs a move, a moment, and then move, press and release at once: Windows says that the pointer has left as soon as it can.
 

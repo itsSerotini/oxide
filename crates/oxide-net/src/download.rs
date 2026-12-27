@@ -209,13 +209,18 @@ impl Download {
         let understood = codings.len() == names.len();
         let codings = if understood { codings } else { Vec::new() };
         let keep = keep.filter(|_| understood);
-        if !all.is_empty() && understood {
+        if !codings.is_empty() {
             head.headers.remove(header::CONTENT_ENCODING);
             head.headers.remove(header::CONTENT_LENGTH);
         }
         // (A body that ends early is an error as it is, and `HEAD` announces one that never comes.)
         let kept = keep.map(|k| (k, Vec::new()));
         Self { announced: None, codings, stall: PATIENCE, kept, ..Self::whole(head) }.over(body)
+    }
+
+    /// It isn't kept for the cache any more, which can be a lot to hold for a long time.
+    pub fn forget(&mut self) {
+        self.kept = None;
     }
 
     pub(crate) fn report_to(&mut self, observer: NetObserver, record: NetRecord) {

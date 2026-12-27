@@ -84,10 +84,11 @@ enum Sink {
 }
 
 impl PageSender {
-    /// Waits for a renderer that is far behind.
-    pub(crate) fn wait_for_room(&self, most: Duration) {
-        if let Sink::Process(out) = &self.to {
-            out.wait_for_room(most);
+    /// Whether the renderer isn't far behind.
+    pub(crate) fn has_room(&self) -> bool {
+        match &self.to {
+            Sink::Process(out) => out.has_room(),
+            Sink::Thread(_) => true,
         }
     }
 
@@ -312,8 +313,8 @@ impl Link for ThreadLink {
         if self.page.has(url) { self.net.document_cookie(url, &self.asker) } else { String::new() }
     }
 
-    fn load_script(&self, url: &Url, module: bool) -> Result<String, String> {
-        self.rt.block_on(fetch_worker_script(&self.net, url, module, self.page.url(), &self.asker))
+    fn load_script(&self, url: &Url, module: bool, main: bool) -> Result<String, String> {
+        self.rt.block_on(fetch_worker_script(&self.net, url, module, main, self.page.url(), &self.asker))
     }
 
     fn read_file(&self, file: oxide_js::FileId, start: u64, len: u64) -> Option<Vec<u8>> {
@@ -1240,11 +1241,11 @@ impl Broker {
                 let parts = self.page.sheet_store.parts(&url);
                 self.to_page.send(ToPage::Sheet(url, parts));
             }
-            FromPage::LoadScriptSync { id, url, module } => {
+            FromPage::LoadScriptSync { id, url, module, main } => {
                 let (net, tx, page, asker) =
                     (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.asker.clone());
                 self.request(held, async move {
-                    let r = fetch_worker_script(&net, &url, module, &page, &asker).await;
+                    let r = fetch_worker_script(&net, &url, module, main, &page, &asker).await;
                     tx.send(ToPage::Script(id, r));
                 });
             }
@@ -1557,12 +1558,17 @@ impl Broker {
         let visible = dom || moved || restyled != 0 || form != *p.form || url != p.url;
         let sources = if dom { self.sources(&p, &document, &url, p.media) } else { p.sources.clone() };
         let snapshot = Arc::new(Page {
-            url,
+            url: url.clone(),
             principal: p.principal.clone(),
             no_scripts: p.no_scripts,
             no_downloads: p.no_downloads,
             asker: p.asker.clone(),
-            base: p.base.clone(),
+            // (`about:` pages have their creator's.)
+            base: if (dom || url != p.url) && url.scheme() != "about" {
+                oxide_css::sheets::base_url(&document, &url)
+            } else {
+                p.base.clone()
+            },
             status: p.status,
             http_version: p.http_version,
             content_type: p.content_type.clone(),
@@ -1630,20 +1636,29 @@ type JsFetch = FetchRequest;
 const MAX_WHOLE: usize = 32 << 20;
 
 /// A script for a worker: a classic one, like `<script src>`, readable from any origin
-/// (`importScripts`), or a module.
-async fn fetch_worker_script(net: &NetClient, url: &Url, module: bool, page: &Url, asker: &Asker) -> Result<String, String> {
-    if module { fetch_module(net, url, page, asker).await } else { fetch_script_text(net, url.clone(), page, asker).await }
+/// (`importScripts`), or a module. `main`: the one it begins with, which has the page's origin
+/// from then on. So it is of that origin, however often the server sends one elsewhere.
+async fn fetch_worker_script(net: &NetClient, url: &Url, module: bool, main: bool, page: &Url, asker: &Asker) -> Result<String, String> {
+    match (main, module) {
+        (true, _) => fetch_checked(net, url, "same-origin", page, asker).await,
+        (false, true) => fetch_module(net, url, page, asker).await,
+        (false, false) => fetch_script_text(net, url.clone(), page, asker).await,
+    }
 }
 
 /// Fetches a module script the way browsers do: in CORS mode (cookies only for the
 /// page's own origin), and only if it's served as JavaScript.
 pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: &Asker) -> Result<String, String> {
+    fetch_checked(net, url, "cors", page, asker).await
+}
+
+async fn fetch_checked(net: &NetClient, url: &Url, mode: &str, page: &Url, asker: &Asker) -> Result<String, String> {
     let req = FetchRequest {
         url: url.to_string(),
         method: "GET".into(),
         body: None,
         headers: Vec::new(),
-        mode: "cors".into(),
+        mode: mode.into(),
         credentials: "same-origin".into(),
         redirect: "follow".into(),
         cache: "default".into(),
@@ -1655,7 +1670,7 @@ pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: 
     let mime = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str()).unwrap_or("");
     let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if !is_javascript_mime(&essence) {
-        return Err(format!("refused to run a module served as \"{essence}\" (modules must be JavaScript)"));
+        return Err(format!("refused to run a script served as \"{essence}\" (it must be JavaScript)"));
     }
     Ok(String::from_utf8_lossy(&r.body).into_owned())
 }

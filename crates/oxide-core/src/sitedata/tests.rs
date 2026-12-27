@@ -57,7 +57,7 @@ impl Page {
     fn of(data: &Arc<SiteData>, key: StorageKey) -> Self {
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
-        let member = data.join(key, move |client, r| drop(tx.lock().unwrap().send((client, r))));
+        let member = data.join(key, || true, move |client, r| drop(tx.lock().unwrap().send((client, r))));
         Self { member, rx, next: std::cell::Cell::new(1) }
     }
 
@@ -596,17 +596,15 @@ fn what_is_written_again_and_again_has_an_end() {
     let data = SiteData::open(Some(&dir.0));
     let page = Page::new(&data);
     let conn = page.made("db");
-    let much = |n: usize| IdbOp::Put { store: 1, key: Some(num(1.0)), value: Blob(vec![7; n << 20]), add: false, indexes: vec![] };
-    for _ in 0..12 {
+    let much = |n: u8| IdbOp::Put { store: 1, key: Some(num(1.0)), value: Blob(vec![n; 8 << 20]), add: false, indexes: vec![] };
+    for n in 0..12 {
         let tx = page.begin(conn, &[1], true);
-        page.done(tx, much(8)).unwrap();
+        page.done(tx, much(n)).unwrap();
         page.commit(tx);
     }
-    let log = std::fs::read_dir(dir.0.join("Site Data"))
-        .unwrap()
-        .map(|f| f.unwrap())
-        .filter(|f| f.file_name().to_string_lossy().ends_with("db-wal"));
-    let longest = log.map(|f| f.metadata().unwrap().len()).max().unwrap();
+    let log =
+        std::fs::read_dir(dir.0.join("Site Data")).unwrap().map(|f| f.unwrap().path()).filter(|f| f.to_string_lossy().ends_with("db-wal"));
+    let longest = log.map(|f| std::fs::metadata(f).unwrap().len()).max().unwrap();
     assert!(longest <= MAX_LOG + (10 << 20), "{longest}");
 }
 
@@ -626,4 +624,161 @@ fn many_operations_are_quick() {
     page.commit(tx);
     // (A second here, on a machine with nothing else to do.)
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+/// A connection closed before its upgrade is over doesn't stay, and keeps nobody waiting.
+#[test]
+fn a_connection_can_be_closed_while_it_is_made() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    let conn = page.open("db", Some(1));
+    assert!(matches!(page.hear(), IdbReply::Upgrade { .. }));
+    page.done(conn, store(1, "s", true)).unwrap();
+    page.ask(IdbAsk::Close { conn });
+    page.commit(conn);
+    assert!(matches!(page.hear(), IdbReply::Opened { .. }));
+    let next = page.open("db", Some(2));
+    let r = page.hear();
+    assert!(matches!(&r, IdbReply::Upgrade { req, schema, to: 2 } if *req == next && schema.stores.len() == 1), "{r:?}");
+}
+
+/// Whoever comes while another window waits for the database has their turn after it.
+#[test]
+fn who_comes_later_waits_for_the_other_window() {
+    let dir = Scratch::new();
+    let (one, two) = (SiteData::open(Some(&dir.0)), SiteData::open(Some(&dir.0)));
+    let (a, late, b) = (Page::new(&one), Page::new(&one), Page::new(&two));
+    let conn = a.made("db");
+    let req = b.open("db", Some(2));
+    assert!(matches!(a.hear(), IdbReply::VersionChange { conn: c, .. } if c == conn));
+    let second = late.open("db", None);
+    late.silent();
+    a.ask(IdbAsk::Close { conn });
+    let r = loop {
+        match b.hear() {
+            IdbReply::Blocked { .. } => {}
+            r => break r,
+        }
+    };
+    assert!(matches!(r, IdbReply::Upgrade { req: r, to: 2, .. } if r == req), "{r:?}");
+    b.commit(req);
+    let r = late.hear();
+    assert!(matches!(&r, IdbReply::Opened { req, schema } if *req == second && schema.version == 2), "{r:?}");
+}
+
+/// While someone reads, what others write over and over makes the log longer: it has an end,
+/// whether it is kept or not.
+#[test]
+fn the_log_counts_while_someone_reads() {
+    let dir = Scratch::new();
+    let data = SiteData::open(Some(&dir.0));
+    let page = Page::new(&data);
+    let conn = page.open("db", Some(1));
+    page.hear();
+    for id in [1, 5] {
+        page.done(conn, store(id, &id.to_string(), true)).unwrap();
+    }
+    page.commit(conn);
+    page.hear();
+    let reads = page.begin(conn, &[5], false);
+    page.done(reads, IdbOp::Count { store: 5, index: None, range: IdbRange::default() }).unwrap();
+    let mut refused = 0;
+    for n in 0..30u8 {
+        let tx = page.begin(conn, &[1], true);
+        // (SQLite writes nothing for bytes that stay the same.)
+        let much = IdbOp::Put { store: 1, key: Some(num(1.0)), value: Blob(vec![n; 4 << 20]), add: false, indexes: vec![] };
+        if let Err(e) = page.done(tx, much) {
+            assert_eq!(e.name, "QuotaExceededError");
+            refused += 1;
+        }
+        if n % 3 == 0 {
+            page.ask(IdbAsk::Abort { tx });
+            assert!(matches!(page.hear(), IdbReply::Ended { .. }));
+        } else {
+            page.commit(tx);
+        }
+    }
+    let all = std::fs::read_dir(dir.0.join("Site Data")).unwrap().map(|f| f.unwrap().path());
+    let logs = all.filter(|f| f.to_string_lossy().ends_with("db-wal"));
+    let longest = logs.map(|f| std::fs::metadata(f).unwrap().len()).max().unwrap();
+    assert!(refused > 0 && longest <= SITE + MAX_LOG, "{refused} {longest}");
+    // Once nobody reads there is room again.
+    page.commit(reads);
+    let tx = page.begin(conn, &[1], true);
+    page.commit(tx);
+    let tx = page.begin(conn, &[1], true);
+    page.done(tx, put(None, "little", None)).unwrap();
+}
+
+/// What the page hears is why its transaction was ended.
+#[test]
+fn a_transaction_says_why_it_ended() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    let conn = page.made("db");
+    let tx = page.begin(conn, &[1], true);
+    page.done(tx, put(None, "a", None)).unwrap();
+    page.act(tx, IdbOp::Clear { store: 9 });
+    let r = page.hear();
+    assert!(matches!(&r, IdbReply::Ended { error: Some(e), .. } if e.name == "DataError"), "{r:?}");
+    // An index belongs to its store.
+    let next = page.open("db", Some(2));
+    assert!(matches!(page.hear(), IdbReply::VersionChange { .. }));
+    page.ask(IdbAsk::Close { conn });
+    assert!(matches!(page.hear(), IdbReply::Upgrade { .. }));
+    page.done(next, store(5, "t", false)).unwrap();
+    page.commit(next);
+    page.hear();
+    let tx = page.begin(next, &[5], false);
+    let of_another = IdbOp::Count { store: 5, index: Some(2), range: IdbRange::default() };
+    assert_eq!(failed(page.done(tx, of_another)), "DataError");
+    assert_eq!(failed(page.done(tx, IdbOp::Scan(IdbScan { index: Some(2), ..scan(5) }))), "DataError");
+}
+
+/// Databases that were just closed are gone, too, when it is said so.
+#[test]
+fn what_is_cleared_is_gone_when_it_is_said() {
+    let dir = Scratch::new();
+    let data = SiteData::open(Some(&dir.0));
+    for _ in 0..10 {
+        let page = Page::new(&data);
+        for name in ["a", "b", "c"] {
+            page.made(name);
+        }
+        drop(page);
+        data.clear_now(None, WAIT);
+        assert_eq!(files(&dir.0), Vec::<String>::new());
+    }
+}
+
+/// A page that takes no answers has nobody wait for it.
+#[test]
+fn who_does_not_listen_holds_nobody_up() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    let (conn, open) = (page.made("db"), Arc::new(AtomicBool::new(true)));
+    let (tx, rx) = channel();
+    let tx = Mutex::new(tx);
+    let is_open = open.clone();
+    let deaf = Page {
+        member: data.join(
+            key("b.test", "https://b.test"),
+            move || is_open.load(Ordering::SeqCst),
+            move |c, r| drop(tx.lock().unwrap().send((c, r))),
+        ),
+        rx,
+        next: std::cell::Cell::new(1),
+    };
+    let its = deaf.made("db");
+    open.store(false, Ordering::SeqCst);
+    let txs: Vec<u32> = (0..8).map(|_| deaf.begin(its, &[1], false)).collect();
+    for tx in &txs {
+        deaf.act(*tx, IdbOp::Scan(scan(1)));
+    }
+    deaf.silent();
+    assert_eq!(page.all(conn), []);
+    open.store(true, Ordering::SeqCst);
+    for _ in &txs {
+        assert!(matches!(deaf.hear(), IdbReply::Done { .. }));
+    }
 }

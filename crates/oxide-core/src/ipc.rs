@@ -459,6 +459,8 @@ pub enum FromPage {
         id: u64,
         url: Url,
         module: bool,
+        /// The one a worker begins with.
+        main: bool,
     },
     /// An `<img>` shows this URL: fetch it and answer with [`HostMsg::ImageLoaded`].
     LoadImage(String),

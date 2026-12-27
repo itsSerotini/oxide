@@ -762,6 +762,12 @@
     return true;
   });
 
+  def(global, '__oxide_unhandledRejection', function (promise, reason) {
+    const ev = new PromiseRejectionEvent('unhandledrejection', { promise, reason, cancelable: true });
+    ev.isTrusted = true;
+    if (dispatchGlobalEvent(ev)) O.log('error', 'Uncaught (in promise) ' + fmt(reason) + (reason && reason.stack ? '\n' + reason.stack : ''));
+  });
+
   def(global, '__oxide_error', function (message, filename, lineno, colno) {
     const ev = new ErrorEvent('error', {
       cancelable: true,

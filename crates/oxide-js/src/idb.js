@@ -236,7 +236,8 @@ globalThis.__oxide_idb = function (env) {
     const define = (o, k, value) => Object.defineProperty(o, k, { value, writable: true, enumerable: true, configurable: true });
     let o = v;
     for (const n of names) { if (!own(o, n)) define(o, n, {}); o = o[n]; }
-    if (o !== null && typeof o === 'object' && !own(o, last)) define(o, last, fromKey(record.primary));
+    // (One that is there and says `undefined` is none, as for the store.)
+    if (o !== null && typeof o === 'object' && (!own(o, last) || o[last] === undefined)) define(o, last, fromKey(record.primary));
     return v;
   }
 
@@ -326,9 +327,20 @@ globalThis.__oxide_idb = function (env) {
     f();
     return true;
   }
-  // Transactions made in the task that has just ended, promise jobs included.
-  let fresh = [];
-  function ended() { for (const t of fresh.splice(0)) settle(t); }
+  // Transactions made in the task that has just ended, promise jobs included, and the one
+  // whose event it was: the next event may come after other tasks.
+  let fresh = [], firing = false;
+  function ended() {
+    // (A script that a listener adds to the page has a checkpoint of its own.)
+    if (firing) return;
+    for (const t of fresh.splice(0)) settle(t);
+    if (current) { const t = current; current = null; settle(t); }
+  }
+  function fireIn(t, target, ev) {
+    current = t;
+    firing = true;
+    try { return fire(target, ev); } finally { firing = false; O.idbFresh(); }
+  }
 
   // ---------------------------------------------------------------- transactions
   // Bytes on their way to the browser before others wait here.
@@ -409,9 +421,8 @@ globalThis.__oxide_idb = function (env) {
     q.error = e.error;
     q.result = e.error ? undefined : result;
     if (t.state === 'inactive') t.state = 'active';
-    current = t;
     const ev = e.error ? new Event('error', { bubbles: true, cancelable: true }) : new Event('success');
-    const passed = fire(request, ev);
+    const passed = fireIn(t, request, ev);
     if (t.state !== 'finished') {
       // (After `commit()` it no longer matters.)
       if (ev._threw && t.state !== 'committing') abort(t, fail('AbortError', 'An event handler threw an exception.'));
@@ -598,9 +609,8 @@ globalThis.__oxide_idb = function (env) {
       if (t.state === 'finished') return;
       Object.assign(request._q, { done: true, result: db, error: null, tx: t });
       t.state = 'active';
-      current = t;
       const ev = new IDBVersionChangeEvent('upgradeneeded', { oldVersion: old, newVersion: version });
-      fire(request, ev);
+      fireIn(t, request, ev);
       if (ev._threw) abort(t, fail('AbortError', 'An event handler threw an exception.'));
       request._q.done = true;
     });

@@ -99,10 +99,10 @@ Done on 2026-12-27, with all six small fixes: [docs/history.md](docs/history.md)
 
 | # | What |
 |---|---|
-| 24-A | Workers: none inside workers, no `SharedWorker`, none from `data:` addresses, no `import` of `blob:` addresses. No `OffscreenCanvas`, and pictures (`ImageBitmap`) can't be handed to them |
+| 24-A | Workers: none inside workers, no `SharedWorker`, none from `data:` addresses, no `import` of `blob:` addresses. An `import()` that fails to compile gives a `TypeError`, and what a module throws after its first `await` at the top isn't reported. No `OffscreenCanvas`, and pictures (`ImageBitmap`) can't be handed to them |
 | 24-B | IndexedDB: in one database, two transactions that write run one after another, also when their stores differ. Kept objects of a frame that is gone can't be used. No storage buckets |
 | 24-C | Messages to a window of another site (`RemoteWindow.postMessage`) still go as plain JSON |
-| 24-D | Streams: enough for responses, but not all of the standard (its web tests are in the record). `Response.body` can't be read into the page's own buffers |
+| 24-D | Streams: enough for responses, but not all of the standard (its web tests are in the record): writers don't wait for a slow target (`ready`, `desiredSize`). `Response.body` can't be read into the page's own buffers |
 | 24-E | The cache of the network isn't kept apart by the site at the top: a site can find out by timing whether an address was loaded elsewhere |
 | 24-F | On a page without protection (`http:`), a request to its own site that Oxide moves to `https:` still counts as one to its own origin |
 | 24-G | Saved pages: what is in frames, in canvases and typed into fields isn't in them. Oxide can't open `file:` addresses, so they open in other programs only |
@@ -111,6 +111,7 @@ Done on 2026-12-27, with all six small fixes: [docs/history.md](docs/history.md)
 | 24-J | Outside of Windows, other windows hear of wishes and deleted data only when they next look |
 | 24-K | The web tests of `fetch` that need other hosts or redirects aren't run: the runner has no such servers |
 | 24-L | "Go there" in the search of the settings opens the part, but doesn't scroll to the setting |
+| 24-M | A site that is open in several windows can go over its share by what they write at the same moment |
 
 ## Phase 25: Private windows and permissions
 

@@ -46,9 +46,12 @@ const MAX_WORKERS: usize = 64;
 
 /// What workers need from the renderer that hosts them.
 pub trait WorkerHost: Send + Sync {
-    /// Fetches a classic script (a worker's main script or an `importScripts` URL),
-    /// blocking the calling thread.
+    /// Fetches a classic script (an `importScripts` URL), blocking the calling thread.
     fn load_script(&self, url: &Url) -> Result<String, String>;
+    /// The same for the script a worker begins with, which must be of the page's own origin.
+    fn load_main(&self, url: &Url, module: bool) -> Result<String, String> {
+        if module { self.load_module(url) } else { self.load_script(url) }
+    }
     /// The same for a module.
     fn load_module(&self, _url: &Url) -> Result<String, String> {
         Err("modules can't be loaded here".into())
@@ -445,8 +448,7 @@ fn run(hub: &Arc<Hub>, mut init: Init, tx: Sender<ToWorker>, rx: Receiver<ToWork
     }
     let source = match source {
         Some(s) => Ok(s),
-        None if module => hub.host.load_module(&url),
-        None => hub.host.load_script(&url),
+        None => hub.host.load_main(&url, module),
     };
     match source {
         Ok(src) => {
@@ -557,6 +559,13 @@ fn eval(engine: &mut Engine, src: &str, name: &str) -> Result<(), String> {
 fn run_jobs(engine: &mut Engine) {
     if let Err(e) = engine.run_jobs() {
         report(engine, &format!("(in promise) {e}"));
+    }
+    if let Some(errors) = engine.notify_rejections("__oxide_unhandledRejection") {
+        for e in errors {
+            report(engine, &e);
+        }
+        // (Handlers may have queued more.)
+        let _ = engine.run_jobs();
     }
     // Database transactions made in the task can't be used after it.
     if with(|st| std::mem::take(&mut st.idb_fresh))

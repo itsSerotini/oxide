@@ -54,7 +54,7 @@ pub struct CacheEntry {
     pub last_modified: Option<String>,
     /// The request headers the response's `Vary` names, as they were when it was stored
     /// (`None` for a header the request didn't have). Empty: the response doesn't vary.
-    pub vary: Vec<(String, Option<String>)>,
+    pub vary: Vary,
     last_used: u64,
 }
 
@@ -159,28 +159,13 @@ impl HttpCache {
     /// Stores the response to `request` if its headers allow it, recording the request
     /// headers its `Vary` names. `Vary: *` is never stored.
     pub fn store_for(&mut self, url: &str, status: u16, headers: &HeaderMap, body: &Bytes, request: &HeaderMap) -> bool {
-        if status != 200 {
-            return false;
-        }
-        let Some(vary) = vary_snapshot(headers, request) else { return false };
-        let cc =
-            headers.get_all(http::header::CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok()).fold(CacheControl::default(), |acc, v| {
-                let c = CacheControl::parse(v);
-                CacheControl {
-                    no_store: acc.no_store || c.no_store,
-                    no_cache: acc.no_cache || c.no_cache,
-                    max_age: acc.max_age.or(c.max_age),
-                }
-            });
-        if cc.no_store || body.len() > self.budget / 4 {
+        let Some((vary, cc)) = may_keep(status, headers, request) else { return false };
+        if body.len() > self.budget / 4 {
             return false;
         }
         let header = |h: http::header::HeaderName| headers.get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
         let etag = header(http::header::ETAG);
         let last_modified = header(http::header::LAST_MODIFIED);
-        if cc.max_age.is_none() && etag.is_none() && last_modified.is_none() {
-            return false;
-        }
         self.clock += 1;
         let entry = CacheEntry {
             status,
@@ -269,10 +254,29 @@ impl HttpCache {
     }
 }
 
+/// The request headers a response depends on, and what they were.
+type Vary = Vec<(String, Option<String>)>;
+
+/// Whether a response may be kept at all, and what decides how long.
+pub(crate) fn may_keep(status: u16, headers: &HeaderMap, request: &HeaderMap) -> Option<(Vary, CacheControl)> {
+    if status != 200 {
+        return None;
+    }
+    let vary = vary_snapshot(headers, request)?;
+    let all = headers.get_all(http::header::CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok());
+    let cc = all.map(CacheControl::parse).fold(CacheControl::default(), |acc, c| CacheControl {
+        no_store: acc.no_store || c.no_store,
+        no_cache: acc.no_cache || c.no_cache,
+        max_age: acc.max_age.or(c.max_age),
+    });
+    let dated = headers.contains_key(http::header::ETAG) || headers.contains_key(http::header::LAST_MODIFIED);
+    (!cc.no_store && (cc.max_age.is_some() || dated)).then_some((vary, cc))
+}
+
 /// The request headers a response's `Vary` names, with their values in `request`.
 /// `None` for `Vary: *` (never reusable, so never stored). Names are lower-case and
 /// sorted so equal sets compare equal.
-fn vary_snapshot(response: &HeaderMap, request: &HeaderMap) -> Option<Vec<(String, Option<String>)>> {
+fn vary_snapshot(response: &HeaderMap, request: &HeaderMap) -> Option<Vary> {
     let mut names: Vec<String> = response
         .get_all(http::header::VARY)
         .iter()
@@ -313,7 +317,7 @@ fn encode_vary(vary: &[(String, Option<String>)]) -> String {
         .join("\n")
 }
 
-fn decode_vary(s: &str) -> Vec<(String, Option<String>)> {
+fn decode_vary(s: &str) -> Vary {
     s.lines()
         .filter(|l| !l.is_empty())
         .map(|l| match l.split_once('\x1f') {

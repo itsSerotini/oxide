@@ -3,8 +3,9 @@
 //!
 //! - **What is saved** is the page as it is now, not as its server sent it: what scripts
 //!   added is in it. Its scripts aren't: they have done their work, and would do it again.
-//!   A `Content-Security-Policy`, the first thing in the file, keeps what is left of them (`onclick`, `srcdoc`) from running
-//!   wherever the file is opened.
+//!   A `Content-Security-Policy`, the first thing in the file, keeps what is left of them
+//!   (`srcdoc`) from running wherever the file is opened. A picture that has scripts of its own
+//!   stays on the web.
 //! - **What it needs** is asked for as the page itself asked: with its cookies and its ad
 //!   blocker, and from the cache where it is there. Fonts are only taken from the cache: a
 //!   sheet often names hundreds, of which a page uses three.
@@ -273,9 +274,27 @@ fn ending(b: &[u8], kind: Kind) -> Option<&'static str> {
             let text = String::from_utf8_lossy(&b[..b.len().min(4096)]);
             let text = text.trim_start_matches('\u{feff}').trim_start();
             let page = text.get(..14).is_some_and(|t| t.eq_ignore_ascii_case("<!doctype html"));
-            return (text.starts_with('<') && !page && text.contains("<svg")).then_some("svg");
+            return (text.starts_with('<') && !page && text.contains("<svg") && !acts(b)).then_some("svg");
         }
     })
+}
+
+#[cfg(test)]
+pub(super) fn is_saved_picture(b: &[u8]) -> bool {
+    ending(b, Kind::Picture).is_some()
+}
+
+/// Whether an SVG file does more than show a picture. (Opened by itself, it is a page.)
+fn acts(b: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(b).to_ascii_lowercase();
+    let handler = |rest: &str| {
+        let name = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+        name.len() < rest.len() && name.trim_start().starts_with('=')
+    };
+    ["<script", ":script", "javascript:", "<!entity", "foreignobject"].iter().any(|s| text.contains(s))
+        || text
+            .match_indices("on")
+            .any(|(at, _)| text[..at].ends_with(|c: char| c.is_whitespace() || "\"'/".contains(c)) && handler(&text[at + 2..]))
 }
 
 /// A name that says a little of what it is. (It starts with a number: no device is called so.)
@@ -408,13 +427,13 @@ pub(super) fn html(page: &Whole, names: &mut Names) -> String {
             NodeData::Comment(_) | NodeData::Document => continue,
         };
         // (A renderer may say anything.)
-        if !is_name(&e.name) || is_left_out(page, n, e) {
+        if !e.name.starts_with(|c: char| c.is_ascii_alphabetic()) || !is_name(&e.name) || is_left_out(page, n, e) {
             continue;
         }
         // A parser takes all that is in these for text, whatever it says: no `&lt;` there.
         let name = if matches!(&*e.name, "xmp" | "plaintext") { "pre" } else { &*e.name };
         // A sheet that scripts changed is what they made of it.
-        if let Some(text) = doc.changed_sheet(n).filter(|_| &*e.name == "link") {
+        if let Some(text) = doc.changed_sheet(n).filter(|_| &*e.name == "link" && !in_svg(doc, n)) {
             let from = e.attr("href").and_then(|h| page.base.join(h.trim()).ok()).unwrap_or_else(|| page.base.clone());
             style(text, e.attr("media"), &from, &mut out, names);
             continue;
@@ -514,6 +533,7 @@ fn is_left_out(page: &Whole, n: NodeId, e: &ElementData) -> bool {
 
 fn attribute(name: &str, value: &str, out: &mut String) {
     let v = value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;");
+    let v = v.replace('<', "&lt;").replace('>', "&gt;");
     let _ = write!(out, " {name}=\"{v}\"");
 }
 
@@ -543,11 +563,11 @@ fn attributes(page: &Whole, n: NodeId, e: &ElementData, out: &mut String, names:
         }
     }
     for a in &e.attrs {
-        let (key, value) = (&*a.name, &*a.value);
-        match key {
-            // (Those of SVG have capitals.)
-            _ if !is_name(&key.to_ascii_lowercase()) => continue,
-            _ if key.get(..2).is_some_and(|k| k.eq_ignore_ascii_case("on")) => continue,
+        // (Those of SVG have capitals, and a renderer may give any. A parser sees none.)
+        let (low, value) = (a.name.to_ascii_lowercase(), &*a.value);
+        let key = if in_svg(doc, n) || name == "svg" { &*a.name } else { &*low };
+        match &*low {
+            _ if !is_name(&low) || low.starts_with("on") => continue,
             "nonce" | "integrity" | "ping" => continue,
             // (A file may ask no server for it.)
             "crossorigin" if matches!(name, "img" | "link") => continue,
@@ -558,7 +578,7 @@ fn attributes(page: &Whole, n: NodeId, e: &ElementData, out: &mut String, names:
             }
             _ => {}
         }
-        let link = matches!(key, "href" | "src" | "action" | "formaction" | "data" | "poster" | "background" | "xlink:href");
+        let link = matches!(&*low, "href" | "src" | "action" | "formaction" | "data" | "poster" | "background" | "xlink:href");
         let trimmed = value.trim();
         if !link || trimmed.is_empty() || trimmed.starts_with('#') || (key == "data" && name != "object") {
             attribute(key, value, out);

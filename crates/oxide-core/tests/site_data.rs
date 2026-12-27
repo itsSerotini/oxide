@@ -91,6 +91,16 @@ fn answer(mut s: TcpStream, files: &[(&str, &str, &str)], taken: &AtomicUsize) -
                 taken.fetch_add(part.len(), Ordering::SeqCst);
             }
         }
+        // Sends whoever asks to the address that follows.
+        path if path.starts_with("/to/") => {
+            let to = &path[4..];
+            s.write_all(format!("HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).ok()
+        }
+        // More than a page gets before it takes some of it.
+        "/much" => {
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 20000000\r\nconnection: close\r\n\r\n";
+            s.write_all(head.as_bytes()).and_then(|()| s.write_all(&vec![b'x'; 20_000_000])).ok()
+        }
         path => {
             let Some((_, mime, text)) = files.iter().find(|(p, ..)| *p == path) else {
                 return s.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").ok();
@@ -553,4 +563,87 @@ fn windows_share_what_a_site_keeps_and_lose_it_together() {
     b.loader.clear_site("127.0.0.1");
     a.loader.site_was_cleared("127.0.0.1");
     assert_eq!(a.hear(), "closed 0 0 0");
+}
+
+/// Responses nobody reads don't keep the page from asking for more.
+#[test]
+fn unread_responses_block_nothing() {
+    const FILES: &[(&str, &str, &str)] = &[
+        LIB_JS,
+        ("/small", "text/plain", "small"),
+        page!(
+            "/",
+            "(async () => {
+                window.kept = [];
+                for (let i = 0; i < 40; i++) fetch('/much').then((r) => kept.push(r));
+                done(await (await fetch('/small')).text());
+            })().catch(fail);"
+        ),
+    ];
+    let mut w = Window::new(None);
+    assert_eq!(w.run(&serve(FILES), "/"), "small");
+}
+
+/// A worker has the page's origin, so its script is from there, wherever a server sends it.
+#[test]
+fn a_worker_begins_with_a_script_of_its_own_site() {
+    const FILES: &[(&str, &str, &str)] = &[
+        LIB_JS,
+        ("/w.js", "text/javascript", "postMessage('runs')"),
+        ("/late.js", "text/javascript", "addEventListener('unhandledrejection', (e) => postMessage(e.reason)); Promise.reject('no one hears');"),
+        ("/text", "text/plain", "postMessage('runs')"),
+        page!(
+            "/",
+            "(async () => {
+                const other = location.search.slice(1), out = [];
+                for (const type of ['classic', 'module'])
+                    for (const url of ['/to//w.js', '/to/' + other + 'w.js', '/text', '/late.js']) {
+                        const w = new Worker(url, { type });
+                        out.push(await new Promise((ok) => { w.onmessage = (e) => ok(e.data); w.onerror = (e) => { e.preventDefault?.(); ok('refused'); }; }));
+                    }
+                done(out.join());
+            })().catch(fail);"
+        ),
+    ];
+    let (mut w, s, other) = (Window::new(None), serve(FILES), serve(FILES));
+    let each = "runs,refused,refused,no one hears";
+    assert_eq!(w.run(&s, &format!("/?{}", other.base)), format!("{each},{each}"));
+}
+
+#[test]
+fn databases_do_what_the_standard_says_at_the_edges() {
+    const FILES: &[(&str, &str, &str)] = &[
+        LIB_JS,
+        page!(
+            "/",
+            "(async () => {
+                const out = [];
+                // Closed while it is made.
+                out.push(await open('a', 1, (db) => { db.createObjectStore('s', { keyPath: 'id', autoIncrement: true }); db.close(); }).then(() => 'open', (e) => e.name));
+                const db = await open('a', 2), one = db.transaction('s', 'readwrite').objectStore('s');
+                // `undefined` is no key: the store makes one up.
+                await ask(one.add({ id: undefined, a: 1 }));
+                out.push(JSON.stringify(await ask(db.transaction('s').objectStore('s').getAll())));
+                // A handler that takes long is still one task.
+                const t = db.transaction('s', 'readwrite'), s = t.objectStore('s');
+                const other = new Promise((ok) => {
+                    s.get(1).onsuccess = () => {
+                        setTimeout(() => { try { s.put({ a: 2 }); ok('active'); } catch (e) { ok(e.name); } }, 0);
+                        const until = performance.now() + 40;
+                        while (performance.now() < until);
+                        s.get(1); s.get(1); s.get(1);
+                    };
+                });
+                out.push(await other);
+                const r = new Response('text'), { body } = r;
+                out.push(await r.text(), body.locked);
+                const reader = new ReadableStream().getReader();
+                reader.releaseLock();
+                out.push(await reader.closed.catch((e) => e.name));
+                done(out.join('|'));
+            })().catch(fail);"
+        ),
+    ];
+    let mut w = Window::new(None);
+    assert_eq!(w.run(&serve(FILES), "/"), "AbortError|[{\"id\":1,\"a\":1}]|TransactionInactiveError|text|true|TypeError");
 }

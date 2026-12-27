@@ -254,8 +254,11 @@ globalThis.__oxide_net = function (env) {
       if (!this._stream) return;
       const e = new TypeError('The reader was released.');
       for (const p of this._reads.splice(0)) p.reject(e);
+      const { state } = rsState(this._stream);
       rsState(this._stream).reader = null;
       this._stream = null;
+      if (state === 'readable') this._closed.reject(e); else this._closed.promise = Promise.reject(e);
+      this._closed.promise.catch(() => {});
     }
   }
   class ReadableStream {
@@ -304,7 +307,7 @@ globalThis.__oxide_net = function (env) {
     values(opts = {}) {
       const reader = this.getReader();
       return {
-        next: () => reader.read().then((r) => { if (r.done) reader.releaseLock(); return r; }),
+        next: () => reader.read().then((r) => { if (r.done) reader.releaseLock(); return r; }, (e) => { reader.releaseLock(); throw e; }),
         return: (v) => { if (!opts.preventCancel) reader.cancel(v); reader.releaseLock(); return Promise.resolve({ value: v, done: true }); },
         [Symbol.asyncIterator]() { return this; },
       };
@@ -553,7 +556,7 @@ globalThis.__oxide_net = function (env) {
     async arrayBuffer() { const b = await take(of(this).body); return b.byteLength === b.buffer.byteLength ? b.buffer : b.slice().buffer; }
     async text() {
       const { body } = of(this);
-      if (body && body.text !== undefined && !unusable(body)) { body.used = true; return body.text.replace(/^\ufeff/, ''); }
+      if (body && body.text !== undefined && !body.stream && !unusable(body)) { body.used = true; return body.text.replace(/^\ufeff/, ''); }
       return O.decodeUtf8(await take(body));
     }
     async json() { return JSON.parse(await this.text()); }

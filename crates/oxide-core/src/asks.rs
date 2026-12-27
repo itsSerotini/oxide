@@ -10,12 +10,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use oxide_js::idb::{IdbAsk, IdbError, IdbReply};
+use oxide_js::idb::{IdbAsk, IdbError};
 use oxide_js::{Blob, FetchPart, HostAnswer, LogLevel, WsData};
 use oxide_net::websocket::{Incoming, MAX_MESSAGE, Outgoing};
 use oxide_net::{Asker, Destination, NetClient};
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::devtools::{ConsoleSource, SharedLog};
@@ -33,8 +33,10 @@ const WINDOW: usize = 4 << 20;
 const PART: usize = 256 << 10;
 /// Sockets of a document and its workers.
 const MAX_SOCKETS: usize = 255;
-/// How long an answer from a database waits for a renderer that is behind.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// Requests of a document and its workers that aren't over.
+const MAX_FETCHES: usize = 2000;
+/// How long a response may stand still and keep others from their turn.
+const SLOW: Duration = Duration::from_secs(2);
 
 pub(crate) struct Asks {
     pub to_page: PageSender,
@@ -71,6 +73,8 @@ struct Fetch {
 struct Window {
     room: Semaphore,
     out: AtomicUsize,
+    /// Nobody wants the rest.
+    over: Notify,
 }
 
 impl Window {
@@ -95,6 +99,7 @@ impl Window {
 impl Drop for Fetch {
     fn drop(&mut self) {
         self.window.room.close();
+        self.window.over.notify_one();
     }
 }
 
@@ -125,12 +130,10 @@ fn answer(to: &PageSender, client: u32, a: HostAnswer) -> bool {
 
 /// The databases of a document, and where their answers go.
 pub(crate) fn databases(data: &Arc<SiteData>, key: StorageKey, to: PageSender) -> Member {
-    data.join(key, move |client, reply| {
-        // Reading is faster than the way to the renderer. (Only results come from threads that
-        // may wait; all sites share the one that says the rest.)
-        if matches!(reply, IdbReply::Done { .. }) {
-            to.wait_for_room(PATIENCE);
-        }
+    // Reading is faster than the way to the renderer.
+    let page = to.clone();
+    let ready = move || page.has_room();
+    data.join(key, ready, move |client, reply| {
         answer(&to, client, HostAnswer::Idb(reply));
     })
 }
@@ -256,13 +259,17 @@ impl Asks {
         if self.fetches.get(&key).is_some_and(|f| !f.task.is_finished()) {
             return; // (Ours never asks twice with a number.)
         }
+        if self.fetches.len() >= MAX_FETCHES {
+            part(FetchPart::End(Some("too many requests at a time".into())));
+            return;
+        }
         let body = request.body.take().map(|b| self.files.upload(b)).transpose();
         let (net, page, asker, turns) = (self.net.clone(), self.page.clone(), self.asker.clone(), self.turns.clone());
         let (log, wake) = (self.log.clone(), self.wake.clone());
-        let window = Arc::new(Window { room: Semaphore::new(WINDOW), out: AtomicUsize::new(0) });
+        let window = Arc::new(Window { room: Semaphore::new(WINDOW), out: AtomicUsize::new(0), over: Notify::new() });
         let flow = window.clone();
         let task = self.rt.spawn(async move {
-            let _turn = turns.acquire_owned().await;
+            let turn = turns.acquire_owned().await.ok();
             let opened = match body {
                 Ok(body) => js_open(&net, request, body, Destination::Fetch, &page, &asker).await,
                 Err(e) => Err(e),
@@ -283,7 +290,7 @@ impl Asks {
             if !part(FetchPart::Head(head)) {
                 return;
             }
-            let end = pass_on(body, &flow, &part).await;
+            let end = pass_on(body, &flow, turn, &part).await;
             if let Some(end) = end {
                 part(FetchPart::End(end));
             }
@@ -346,7 +353,15 @@ impl Asks {
 
 /// Gives a page the body of a response, as fast as it uses it. How it ended; `None`: nobody
 /// wants the rest.
-async fn pass_on(body: Body, flow: &Window, part: &impl Fn(FetchPart) -> bool) -> Option<Option<String>> {
+///
+/// `turn`: what keeps others from asking. It is given up where the server or the page takes
+/// its time: some responses never end, and some nobody ever reads.
+async fn pass_on(
+    body: Body,
+    flow: &Window,
+    mut turn: Option<OwnedSemaphorePermit>,
+    part: &impl Fn(FetchPart) -> bool,
+) -> Option<Option<String>> {
     let mut d = match body {
         Body::Whole(b) => {
             if !b.is_empty() && !(flow.take(b.len()).await && part(FetchPart::Data(Blob(b)))) {
@@ -362,7 +377,13 @@ async fn pass_on(body: Body, flow: &Window, part: &impl Fn(FetchPart) -> bool) -
         // What is there already goes together, but never waits for more.
         loop {
             let next = if data.is_empty() {
-                d.chunk().await
+                loop {
+                    tokio::select! {
+                        next = d.chunk() => break next,
+                        () = flow.over.notified() => return None,
+                        () = tokio::time::sleep(SLOW), if turn.is_some() => turn = None,
+                    }
+                }
             } else {
                 tokio::select! {
                     biased;
@@ -381,7 +402,22 @@ async fn pass_on(body: Body, flow: &Window, part: &impl Fn(FetchPart) -> bool) -
         }
         // (Something small can stand for a lot.)
         for piece in data.chunks(WINDOW) {
-            if !(flow.take(piece.len()).await && part(FetchPart::Data(Blob(piece.to_vec())))) {
+            // (What stands for a lot stays one of a few.)
+            let taken = if turn.is_some() && data.len() <= 2 * PART {
+                let taken = tokio::time::timeout(SLOW, flow.take(piece.len())).await;
+                if taken.is_err() {
+                    turn = None;
+                    d.forget();
+                }
+                taken.ok()
+            } else {
+                None
+            };
+            let taken = match taken {
+                Some(t) => t,
+                None => flow.take(piece.len()).await,
+            };
+            if !(taken && part(FetchPart::Data(Blob(piece.to_vec())))) {
                 return None;
             }
         }

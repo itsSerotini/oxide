@@ -220,21 +220,28 @@ pub(super) fn run(conn: &Connection, op: IdbOp) -> Outcome<IdbResult> {
     done
 }
 
-/// Whether there is room for one more store or index: a page has to be told of all of them.
-fn has_room(conn: &Connection, more: usize) -> Outcome<()> {
+/// Whether there is room for `parts` more stores or indexes, and so many bytes of names: a page
+/// has to be told of all of them.
+fn has_room(conn: &Connection, parts: i64, more: usize) -> Outcome<()> {
     let (n, bytes): (i64, i64) = sql(conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(LENGTH(name) + LENGTH(key_path)), 0)
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(name AS BLOB)) + LENGTH(CAST(key_path AS BLOB))), 0)
          FROM (SELECT name, key_path FROM stores UNION ALL SELECT name, key_path FROM indexes)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     ))?;
-    if n >= MAX_PARTS || bytes as usize + more > MAX_NAMES {
+    if n + parts > MAX_PARTS || bytes as usize + more > MAX_NAMES {
         return Err(IdbError::new("QuotaExceededError", "The database has too many stores and indexes."));
     }
     Ok(())
 }
 
 fn run_all(conn: &Connection, op: IdbOp) -> Outcome<IdbResult> {
+    // (A transaction reads the stores it has said, and no index of another.)
+    if let IdbOp::Count { store, index: Some(i), .. } | IdbOp::Scan(IdbScan { store, index: Some(i), .. }) = &op
+        && sql(is_unique(conn, *store as i64, *i))?.is_none()
+    {
+        return Err(IdbError::new("DataError", "The store has no such index."));
+    }
     match op {
         IdbOp::Put { store, key, value, add, indexes } => put(conn, store, key, value, add, indexes),
         IdbOp::Delete { store, range } => {
@@ -274,7 +281,7 @@ fn run_all(conn: &Connection, op: IdbOp) -> Outcome<IdbResult> {
             Ok(IdbResult::Records { records, more })
         }
         IdbOp::CreateStore { id, name, key_path, auto } => {
-            has_room(conn, name.len() + key_path.len())?;
+            has_room(conn, 1, name.len() + key_path.len())?;
             let made = conn
                 .execute("INSERT INTO stores (id, name, key_path, auto) VALUES (?1, ?2, ?3, ?4)", params![id as i64, name, key_path, auto]);
             sql(made).map(|_| IdbResult::Nothing)
@@ -285,11 +292,11 @@ fn run_all(conn: &Connection, op: IdbOp) -> Outcome<IdbResult> {
             sql(conn.execute("DELETE FROM stores WHERE id = ?1", [id as i64])).map(|_| IdbResult::Nothing)
         }
         IdbOp::RenameStore { id, name } => {
-            has_room(conn, name.len())?;
+            has_room(conn, 0, name.len())?;
             sql(conn.execute("UPDATE stores SET name = ?2 WHERE id = ?1", params![id as i64, name])).map(|_| IdbResult::Nothing)
         }
         IdbOp::CreateIndex { store, id, name, key_path, unique, multi } => {
-            has_room(conn, name.len() + key_path.len())?;
+            has_room(conn, 1, name.len() + key_path.len())?;
             let made = conn.execute(
                 "INSERT INTO indexes (id, store, name, key_path, uniq, multi) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![id as i64, store as i64, name, key_path, unique, multi],
@@ -301,7 +308,7 @@ fn run_all(conn: &Connection, op: IdbOp) -> Outcome<IdbResult> {
             sql(conn.execute("DELETE FROM indexes WHERE id = ?1", [id as i64])).map(|_| IdbResult::Nothing)
         }
         IdbOp::RenameIndex { id, name } => {
-            has_room(conn, name.len())?;
+            has_room(conn, 0, name.len())?;
             sql(conn.execute("UPDATE indexes SET name = ?2 WHERE id = ?1", params![id as i64, name])).map(|_| IdbResult::Nothing)
         }
         IdbOp::FillIndex { index, records } => fill_index(conn, index, &records),

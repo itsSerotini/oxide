@@ -279,6 +279,13 @@ pub fn default_dir() -> Option<PathBuf> {
     system::downloads_folder()
 }
 
+/// What a page is saved as.
+fn page_name(title: &str) -> String {
+    // (Dots alone are no name, and would leave the type as one.)
+    let title = if title.trim_matches(['.', ' ']).is_empty() { "page" } else { title };
+    format!("{}.html", title.replace(['/', '\\'], "-"))
+}
+
 impl Downloads {
     pub(crate) fn new(dir: Option<PathBuf>, net: NetClient, rt: tokio::runtime::Handle, wake: Waker) -> Self {
         Self(Arc::new(Shared {
@@ -352,7 +359,7 @@ impl Downloads {
     /// beside it, in a place they choose.
     pub fn save_whole(&self, page: Whole, title: &str) -> bool {
         // (A title is no path.)
-        let name = names::safe(&format!("{}.html", title.replace(['/', '\\'], "-")), "");
+        let name = names::safe(&page_name(title), "");
         let url = page.url.clone();
         self.add(What::Page(Box::new(page)), None, name, &url, None, None, true, None, true)
     }
@@ -364,7 +371,7 @@ impl Downloads {
         // Some servers have another answer for other programs.
         req.headers.push(("accept".into(), PAGE.into()));
         // (A title is no path.)
-        let name = if html { format!("{}.html", title.replace(['/', '\\'], "-")) } else { String::new() };
+        let name = if html { page_name(title) } else { String::new() };
         let hint = html.then(|| Hint { name, origin: url.clone() });
         let name = names::safe(&hint.as_ref().map(|h| h.name.clone()).or_else(|| names::from_url(&url)).unwrap_or_default(), "");
         let again = Some(Box::new(req.clone()));

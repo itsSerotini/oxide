@@ -821,9 +821,11 @@ impl NetClient {
                 return Err(NetError::Http("it isn't in the cache".into()));
             }
             if let Some(c) = &cached
-                && (any_age || c.is_fresh(Instant::now()) && req.cache == CacheUse::Default)
-                // Then only the server's word counts (RFC 9111 §5.2.1.4).
-                && outgoing.get(header::CACHE_CONTROL).is_none_or(|v| v != "no-cache")
+                && (any_age
+                    || c.is_fresh(Instant::now())
+                        && req.cache == CacheUse::Default
+                        // Then only the server's word counts (RFC 9111 §5.2.1.4).
+                        && outgoing.get(header::CACHE_CONTROL).is_none_or(|v| v != "no-cache"))
             {
                 progress(c.body.len() as u64, Some(c.body.len() as u64));
                 return Ok(whole(Response {
@@ -950,6 +952,7 @@ impl NetClient {
             };
             let keeps = method == Method::GET && !is_range && !redirect && req.cache != CacheUse::NoStore;
             if parts_wanted {
+                let keeps = keeps && crate::cache::may_keep(parts.status.as_u16(), &parts.headers, &outgoing).is_some();
                 let keep = keeps.then(|| {
                     let (inner, status) = (self.inner.clone(), parts.status.as_u16());
                     let keep = move |headers: &HeaderMap, body: &Bytes| {

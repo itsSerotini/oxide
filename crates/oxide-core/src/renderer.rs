@@ -32,7 +32,7 @@ pub trait Link: Send + Sync {
     fn get_cookie(&self, url: &Url) -> String;
     /// A script, or a module, for a worker (blocks the calling thread until the browser
     /// answers; many threads may call it at the same time).
-    fn load_script(&self, url: &Url, module: bool) -> Result<String, String>;
+    fn load_script(&self, url: &Url, module: bool, main: bool) -> Result<String, String>;
     /// A piece of a file the user gave to a document here (blocks likewise).
     fn read_file(&self, file: oxide_js::FileId, start: u64, len: u64) -> Option<Vec<u8>>;
     /// A picture the page shows, for a canvas (blocks likewise).
@@ -101,11 +101,15 @@ struct WorkerBridge {
 
 impl oxide_js::WorkerHost for WorkerBridge {
     fn load_script(&self, url: &Url) -> Result<String, String> {
-        self.link.load_script(url, false)
+        self.link.load_script(url, false, false)
+    }
+
+    fn load_main(&self, url: &Url, module: bool) -> Result<String, String> {
+        self.link.load_script(url, module, true)
     }
 
     fn load_module(&self, url: &Url) -> Result<String, String> {
-        self.link.load_script(url, true)
+        self.link.load_script(url, true, false)
     }
 
     fn joined(&self, worker: u32, inbox: oxide_js::WorkerInbox) {
@@ -935,9 +939,9 @@ impl Link for StdioLink {
         rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
     }
 
-    fn load_script(&self, url: &Url, module: bool) -> Result<String, String> {
+    fn load_script(&self, url: &Url, module: bool, main: bool) -> Result<String, String> {
         let id = self.next_id();
-        let ask = || self.send(FromPage::LoadScriptSync { id, url: url.clone(), module });
+        let ask = || self.send(FromPage::LoadScriptSync { id, url: url.clone(), module, main });
         self.io.scripts.ask(id, Duration::from_secs(30), ask).unwrap_or_else(|| Err("timed out".into()))
     }
 
