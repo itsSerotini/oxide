@@ -10,10 +10,14 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 
 use crate::NetError;
-use crate::client::Response;
+use crate::client::{NetObserver, NetRecord, Response};
 
 /// How long a server may send nothing.
 const STALL: Duration = Duration::from_secs(60);
+/// The same for what pages fetch: some servers speak only when something happens.
+const PATIENCE: Duration = Duration::from_secs(300);
+/// The largest body that is kept to be cached.
+const MAX_KEPT: usize = 32 << 20;
 /// Compressed bytes are taken in steps of this size, and one step may give at most so
 /// much: a few bytes can stand for gigabytes, which must not come at once.
 const STEP: usize = 4 << 10;
@@ -50,6 +54,9 @@ pub enum Fetched {
     File(Download),
 }
 
+/// Puts a body that has all come into the cache, with its headers.
+pub(crate) type Keep = Box<dyn FnOnce(&http::HeaderMap, &Bytes) + Send>;
+
 pub struct Download {
     /// All but the body.
     pub head: Response,
@@ -62,6 +69,25 @@ pub struct Download {
     got: u64,
     /// Bytes that came of them.
     made: u64,
+    /// How long the server may send nothing.
+    stall: Duration,
+    /// What has come, to be cached.
+    kept: Option<(Keep, Vec<u8>)>,
+    /// Hears how it ended.
+    report: Option<Report>,
+}
+
+/// Goes to the observer when it is dropped.
+struct Report {
+    observer: NetObserver,
+    record: NetRecord,
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        self.record.elapsed = self.record.started.elapsed();
+        (self.observer)(self.record.clone());
+    }
 }
 
 enum Source {
@@ -163,7 +189,30 @@ impl Download {
         if !codings.is_empty() {
             head.headers.remove(header::CONTENT_LENGTH);
         }
-        Self { head, source: Source::Net(Box::new(body)), waiting: Bytes::new(), codings, announced, got: 0, made: 0 }
+        Self { announced, codings, ..Self::whole(head) }.over(body)
+    }
+
+    fn over(mut self, body: Incoming) -> Self {
+        self.source = Source::Net(Box::new(body));
+        self
+    }
+
+    /// What a page fetches, which gets it without its codings.
+    pub(crate) fn in_parts(mut head: Response, body: Incoming, keep: Option<Keep>) -> Self {
+        let encoding = head.headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let codings: Vec<Coding> =
+            if encoding.split(',').count() > MAX_CODINGS { Vec::new() } else { encoding.split(',').rev().filter_map(Coding::of).collect() };
+        if !encoding.is_empty() {
+            head.headers.remove(header::CONTENT_ENCODING);
+            head.headers.remove(header::CONTENT_LENGTH);
+        }
+        // (A body that ends early is an error as it is, and `HEAD` announces one that never comes.)
+        let kept = keep.map(|k| (k, Vec::new()));
+        Self { announced: None, codings, stall: PATIENCE, kept, ..Self::whole(head) }.over(body)
+    }
+
+    pub(crate) fn report_to(&mut self, observer: NetObserver, record: NetRecord) {
+        self.report = Some(Report { observer, record });
     }
 
     pub(crate) fn whole(mut head: Response) -> Self {
@@ -176,6 +225,9 @@ impl Download {
             codings: Vec::new(),
             got: 0,
             made: 0,
+            stall: STALL,
+            kept: None,
+            report: None,
         }
     }
 
@@ -199,7 +251,36 @@ impl Download {
     }
 
     /// The next bytes of the file; `None` at its end, which is an error if it came early.
+    /// (One that is dropped while it waits loses nothing.)
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, NetError> {
+        let r = self.next().await;
+        match &r {
+            Ok(Some(b)) => {
+                self.kept.take_if(|(_, all)| all.len() + b.len() > MAX_KEPT);
+                if let Some((_, all)) = &mut self.kept {
+                    all.extend_from_slice(b);
+                }
+                if let Some(r) = &mut self.report {
+                    r.record.bytes += b.len();
+                }
+            }
+            Ok(None) => {
+                if let Some((keep, all)) = self.kept.take() {
+                    keep(&self.head.headers, &all.into());
+                }
+                self.report = None;
+            }
+            Err(e) => {
+                self.kept = None;
+                if let Some(mut r) = self.report.take() {
+                    r.record.error = Some(e.to_string());
+                }
+            }
+        }
+        r
+    }
+
+    async fn next(&mut self) -> Result<Option<Bytes>, NetError> {
         let bad = |e: std::io::Error| NetError::Http(format!("the file arrived damaged: {e}"));
         loop {
             if !self.waiting.is_empty() {
@@ -221,7 +302,7 @@ impl Download {
                     self.got += b.len() as u64;
                     return Ok(Some(b));
                 }
-                Source::Net(body) => match tokio::time::timeout(STALL, body.frame()).await {
+                Source::Net(body) => match tokio::time::timeout(self.stall, body.frame()).await {
                     Err(_) => return Err(NetError::Timeout),
                     Ok(Some(Err(e))) => return Err(NetError::Http(e.to_string())),
                     Ok(Some(Ok(frame))) => match frame.into_data() {
@@ -232,6 +313,9 @@ impl Download {
                         self.source = Source::End;
                         if self.announced.is_some_and(|n| self.got != n) {
                             return Err(NetError::Http("the connection ended before the file did".into()));
+                        }
+                        if self.got == 0 {
+                            self.codings.clear();
                         }
                         // What the first decoder still holds goes through the ones after it.
                         let mut rest = Vec::new();

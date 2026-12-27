@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::cache::HttpCache;
 use crate::cookies::{Ask, Asker, CookieJar};
-use crate::download::{Download, Fetched};
+use crate::download::{Download, Fetched, Keep};
 use crate::upload::{Sending, Upload};
 use crate::{HttpsMode, NetError};
 
@@ -62,6 +62,24 @@ impl Destination {
     }
 }
 
+/// What a request has to do with the cache (Fetch's "cache mode").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheUse {
+    /// What is fresh is taken from it.
+    #[default]
+    Default,
+    /// Nothing to do.
+    NoStore,
+    /// It only gets the response.
+    Reload,
+    /// The server is asked whether it still holds.
+    NoCache,
+    /// What there is, however old.
+    Force,
+    /// The same, and nothing else.
+    Only,
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub url: Url,
@@ -83,6 +101,7 @@ pub struct Request {
     pub credentials: bool,
     /// Follow redirects (else the response is the redirect itself).
     pub follow: bool,
+    pub cache: CacheUse,
     /// The addresses that led here, if the one who asks follows redirects itself.
     pub way: Vec<Url>,
 }
@@ -101,6 +120,7 @@ impl Request {
             browser_headers: Vec::new(),
             credentials: true,
             follow: true,
+            cache: CacheUse::Default,
             way: Vec::new(),
         }
     }
@@ -118,6 +138,7 @@ impl Request {
             browser_headers: Vec::new(),
             credentials: true,
             follow: true,
+            cache: CacheUse::Default,
             way: Vec::new(),
         }
     }
@@ -331,6 +352,12 @@ impl Policy {
 
     pub fn autoplay_for(&self, page: &Url) -> Autoplay {
         self.sites.get(&crate::cookies::site_of(page)).and_then(|s| s.autoplay).unwrap_or(self.autoplay)
+    }
+
+    /// Whether pages of the origin of `url` may keep something, on the page `top`.
+    pub fn keeps_data(&self, url: &Url, top: &Url) -> bool {
+        let of = |u| self.sites.get(&crate::cookies::site_of(u)).and_then(|s| s.cookies);
+        of(url) != Some(CookiePolicy::None) && of(top).unwrap_or(self.cookies) != CookiePolicy::None
     }
 
     /// Whether what `url` is asked for on the page `top` may go with cookies, and set some.
@@ -635,11 +662,30 @@ impl NetClient {
         progress: Progress<'_>,
         is_file: &(dyn Fn(&Response) -> bool + Send + Sync),
     ) -> Result<Fetched, NetError> {
+        self.fetch_reported(req, progress, is_file, false).await
+    }
+
+    /// A response whose body is taken as it comes ([`Download::chunk`]). As with
+    /// [`Self::fetch`] it is decoded, and cached once all of it was taken.
+    pub async fn open(&self, req: Request) -> Result<Download, NetError> {
+        match self.fetch_reported(req, &|_, _| {}, &|_| true, true).await? {
+            Fetched::File(d) => Ok(d),
+            Fetched::Page(r) => Ok(Download::whole(r)),
+        }
+    }
+
+    async fn fetch_reported(
+        &self,
+        req: Request,
+        progress: Progress<'_>,
+        is_file: &(dyn Fn(&Response) -> bool + Send + Sync),
+        parts_wanted: bool,
+    ) -> Result<Fetched, NetError> {
         let asked = self.observer.as_ref().map(|_| (req.method.to_string(), req.url.to_string(), req.destination, Instant::now()));
         let blocked = Mutex::new(None);
         // What is sent takes its time.
         let wait = self.timeout.saturating_add(req.body.as_ref().map_or(Duration::ZERO, Upload::time));
-        let result = match tokio::time::timeout(wait, self.fetch_inner(req, progress, is_file, &blocked)).await {
+        let mut result = match tokio::time::timeout(wait, self.fetch_inner(req, progress, is_file, parts_wanted, &blocked)).await {
             Ok(r) => r,
             Err(_) => Err(NetError::Timeout),
         };
@@ -648,7 +694,7 @@ impl NetClient {
                 Fetched::Page(r) => r,
                 Fetched::File(d) => &d.head,
             });
-            observer(NetRecord {
+            let record = NetRecord {
                 method,
                 url: ok.map_or(url, |r| r.url.to_string()),
                 destination,
@@ -659,7 +705,12 @@ impl NetClient {
                 from_cache: ok.is_some_and(|r| r.from_cache),
                 error: result.as_ref().err().map(ToString::to_string),
                 blocked: blocked.into_inner(),
-            });
+            };
+            match &mut result {
+                // It isn't over yet.
+                Ok(Fetched::File(d)) if parts_wanted => d.report_to(observer.clone(), record),
+                _ => observer(record),
+            }
         }
         result
     }
@@ -669,9 +720,10 @@ impl NetClient {
         req: Request,
         progress: Progress<'_>,
         is_file: &(dyn Fn(&Response) -> bool + Send + Sync),
+        parts_wanted: bool,
         blocked: &Mutex<Option<crate::filter::BlockedBy>>,
     ) -> Result<Fetched, NetError> {
-        let whole = |r: Response| if is_file(&r) { Fetched::File(Download::whole(r)) } else { Fetched::Page(r) };
+        let whole = |r: Response| if parts_wanted || is_file(&r) { Fetched::File(Download::whole(r)) } else { Fetched::Page(r) };
         let start = Instant::now();
         let mut url = self.upgrade(req.url.clone(), req.top_level.as_ref())?;
         // Requests we upgraded ourselves: a failure means the site lacks HTTPS.
@@ -743,10 +795,26 @@ impl NetClient {
             {
                 outgoing.insert(header::COOKIE, value);
             }
+            match req.cache {
+                CacheUse::NoStore | CacheUse::Reload => {
+                    for name in [header::PRAGMA, header::CACHE_CONTROL] {
+                        outgoing.entry(name).or_insert(http::HeaderValue::from_static("no-cache"));
+                    }
+                }
+                CacheUse::NoCache => {
+                    outgoing.entry(header::CACHE_CONTROL).or_insert(http::HeaderValue::from_static("max-age=0"));
+                }
+                CacheUse::Default | CacheUse::Force | CacheUse::Only => {}
+            }
             // Only non-range GET is cached; other methods and byte-range requests hit the network.
-            let cached = if method == Method::GET && !is_range { self.inner.cache.lock().get_for(&key, &outgoing) } else { None };
+            let looks = method == Method::GET && !is_range && !matches!(req.cache, CacheUse::NoStore | CacheUse::Reload);
+            let cached = if looks { self.inner.cache.lock().get_for(&key, &outgoing) } else { None };
+            let any_age = matches!(req.cache, CacheUse::Force | CacheUse::Only);
+            if cached.is_none() && req.cache == CacheUse::Only {
+                return Err(NetError::Http("it isn't in the cache".into()));
+            }
             if let Some(c) = &cached
-                && c.is_fresh(Instant::now())
+                && (any_age || c.is_fresh(Instant::now()) && req.cache == CacheUse::Default)
                 // Then only the server's word counts (RFC 9111 §5.2.1.4).
                 && outgoing.get(header::CACHE_CONTROL).is_none_or(|v| v != "no-cache")
             {
@@ -873,6 +941,17 @@ impl NetClient {
                 version: parts.version,
                 elapsed: start.elapsed(),
             };
+            let keeps = method == Method::GET && !is_range && !redirect && req.cache != CacheUse::NoStore;
+            if parts_wanted {
+                let keep = keeps.then(|| {
+                    let (inner, status) = (self.inner.clone(), parts.status.as_u16());
+                    let keep = move |headers: &HeaderMap, body: &Bytes| {
+                        inner.cache.lock().store_for(&key, status, headers, body, &outgoing);
+                    };
+                    Box::new(keep) as Keep
+                });
+                return Ok(Fetched::File(Download::in_parts(head, body, keep)));
+            }
             if is_file(&head) {
                 return Ok(Fetched::File(Download::live(head, body)));
             }
@@ -908,7 +987,7 @@ impl NetClient {
                 parts.headers.remove(header::CONTENT_ENCODING);
                 parts.headers.remove(header::CONTENT_LENGTH);
             }
-            if method == Method::GET && !is_range && !redirect {
+            if keeps {
                 self.inner.cache.lock().store_for(&key, parts.status.as_u16(), &parts.headers, &body, &outgoing);
             }
             tracing::debug!(
