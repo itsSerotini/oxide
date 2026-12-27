@@ -115,7 +115,7 @@ impl Events {
 pub(crate) struct Outbox {
     tx: Sender<Vec<u8>>,
     waiting: Arc<AtomicUsize>,
-    broken: AtomicBool,
+    broken: Arc<AtomicBool>,
     on_broken: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -124,22 +124,35 @@ impl Outbox {
         let (tx, rx) = channel::<Vec<u8>>();
         let waiting = Arc::new(AtomicUsize::new(0));
         let left = waiting.clone();
+        let broken = Arc::new(AtomicBool::new(false));
+        let gone = broken.clone();
         std::thread::Builder::new().name(name).spawn(move || {
             for frame in rx {
                 if to.write_all(&frame).and_then(|()| to.flush()).is_err() {
+                    gone.store(true, Ordering::SeqCst);
                     return;
                 }
                 left.fetch_sub(frame.len(), Ordering::SeqCst);
             }
         })?;
-        Ok(Self { tx, waiting, broken: AtomicBool::new(false), on_broken: Box::new(on_broken) })
+        Ok(Self { tx, waiting, broken, on_broken: Box::new(on_broken) })
     }
 
-    /// Waits while much waits already: for threads that others don't wait for.
+    /// Waits while much waits already: for threads that others don't wait for. A renderer that
+    /// doesn't read for so long is stopped.
     pub fn wait_for_room(&self, most: Duration) {
         let until = Instant::now() + most;
         while self.waiting.load(Ordering::SeqCst) > OUTBOUND / 2 && !self.broken.load(Ordering::SeqCst) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
+        }
+        if self.waiting.load(Ordering::SeqCst) > OUTBOUND / 2 {
+            self.stop();
+        }
+    }
+
+    fn stop(&self) {
+        if !self.broken.swap(true, Ordering::SeqCst) {
+            (self.on_broken)();
         }
     }
 
@@ -149,9 +162,7 @@ impl Outbox {
         }
         let before = self.waiting.fetch_add(frame.len(), Ordering::SeqCst);
         if before > 0 && before.saturating_add(frame.len()) > OUTBOUND {
-            if !self.broken.swap(true, Ordering::SeqCst) {
-                (self.on_broken)();
-            }
+            self.stop();
             return false;
         }
         self.tx.send(frame).is_ok()

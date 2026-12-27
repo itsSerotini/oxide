@@ -33,6 +33,9 @@ const MAX_ANSWER: usize = 96 << 20;
 const SOME: usize = 1 << 20;
 /// The last number a store makes up, after which it has none left.
 const LAST_KEY: i64 = 1 << 53;
+/// Stores and indexes of a database, and how long their names and key paths are together.
+const MAX_PARTS: i64 = 2000;
+const MAX_NAMES: usize = 4 << 20;
 /// Sorts after every key.
 const AFTER_ALL: &[u8] = &[0xff];
 
@@ -138,6 +141,21 @@ pub(super) fn size(conn: &Connection) -> u64 {
 /// (SQLite's own choice, for as long as this has been called that.)
 const PAGE: u64 = 4096;
 
+/// How long the log beside the file is.
+pub(super) fn log(conn: &Connection) -> u64 {
+    let of = |p: &str| std::fs::metadata(format!("{p}-wal")).map_or(0, |m| m.len());
+    conn.path().map_or(0, of)
+}
+
+/// Writes a log that is longer than `most` back, if no transaction keeps it.
+pub(super) fn shorten_log(conn: &Connection, most: u64) {
+    if log(conn) > most {
+        let _ = conn.busy_timeout(Duration::ZERO);
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+    }
+}
+
 /// Lets the database grow to so many bytes.
 pub(super) fn limit(conn: &Connection, bytes: u64) {
     let pages = (bytes / PAGE).clamp(1, u64::from(u32::MAX - 2));
@@ -183,8 +201,40 @@ fn fill(key: &[u8], at: u32, what: &[u8]) -> Option<Vec<u8>> {
     Some([a, what, b].concat())
 }
 
-/// Does what a page asks within a transaction.
+/// Does what a page asks within a transaction. What fails leaves nothing of it behind: the
+/// page may go on, and keep the rest.
 pub(super) fn run(conn: &Connection, op: IdbOp) -> Outcome<IdbResult> {
+    if matches!(op, IdbOp::Count { .. } | IdbOp::Scan(_)) {
+        return run_all(conn, op);
+    }
+    let step = |s: &str| conn.prepare_cached(s).and_then(|mut s| s.execute([]));
+    sql(step("SAVEPOINT op"))?;
+    let done = run_all(conn, op);
+    // (Some errors have undone the whole transaction.)
+    if done.is_err() && !conn.is_autocommit() {
+        sql(step("ROLLBACK TO op"))?;
+    }
+    if !conn.is_autocommit() {
+        sql(step("RELEASE op"))?;
+    }
+    done
+}
+
+/// Whether there is room for one more store or index: a page has to be told of all of them.
+fn has_room(conn: &Connection, more: usize) -> Outcome<()> {
+    let (n, bytes): (i64, i64) = sql(conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(name) + LENGTH(key_path)), 0)
+         FROM (SELECT name, key_path FROM stores UNION ALL SELECT name, key_path FROM indexes)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ))?;
+    if n >= MAX_PARTS || bytes as usize + more > MAX_NAMES {
+        return Err(IdbError::new("QuotaExceededError", "The database has too many stores and indexes."));
+    }
+    Ok(())
+}
+
+fn run_all(conn: &Connection, op: IdbOp) -> Outcome<IdbResult> {
     match op {
         IdbOp::Put { store, key, value, add, indexes } => put(conn, store, key, value, add, indexes),
         IdbOp::Delete { store, range } => {
@@ -224,6 +274,7 @@ pub(super) fn run(conn: &Connection, op: IdbOp) -> Outcome<IdbResult> {
             Ok(IdbResult::Records { records, more })
         }
         IdbOp::CreateStore { id, name, key_path, auto } => {
+            has_room(conn, name.len() + key_path.len())?;
             let made = conn
                 .execute("INSERT INTO stores (id, name, key_path, auto) VALUES (?1, ?2, ?3, ?4)", params![id as i64, name, key_path, auto]);
             sql(made).map(|_| IdbResult::Nothing)
@@ -234,9 +285,11 @@ pub(super) fn run(conn: &Connection, op: IdbOp) -> Outcome<IdbResult> {
             sql(conn.execute("DELETE FROM stores WHERE id = ?1", [id as i64])).map(|_| IdbResult::Nothing)
         }
         IdbOp::RenameStore { id, name } => {
+            has_room(conn, name.len())?;
             sql(conn.execute("UPDATE stores SET name = ?2 WHERE id = ?1", params![id as i64, name])).map(|_| IdbResult::Nothing)
         }
         IdbOp::CreateIndex { store, id, name, key_path, unique, multi } => {
+            has_room(conn, name.len() + key_path.len())?;
             let made = conn.execute(
                 "INSERT INTO indexes (id, store, name, key_path, uniq, multi) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![id as i64, store as i64, name, key_path, unique, multi],
@@ -248,6 +301,7 @@ pub(super) fn run(conn: &Connection, op: IdbOp) -> Outcome<IdbResult> {
             sql(conn.execute("DELETE FROM indexes WHERE id = ?1", [id as i64])).map(|_| IdbResult::Nothing)
         }
         IdbOp::RenameIndex { id, name } => {
+            has_room(conn, name.len())?;
             sql(conn.execute("UPDATE indexes SET name = ?2 WHERE id = ?1", params![id as i64, name])).map(|_| IdbResult::Nothing)
         }
         IdbOp::FillIndex { index, records } => fill_index(conn, index, &records),
@@ -265,9 +319,10 @@ fn taken(what: &str) -> IdbError {
     IdbError::new("ConstraintError", format!("There is a record with this key in {what} already."))
 }
 
-fn is_unique(conn: &Connection, index: u64) -> rusqlite::Result<bool> {
-    let mut stmt = conn.prepare_cached("SELECT uniq FROM indexes WHERE id = ?1")?;
-    Ok(stmt.query_row([index as i64], |r| r.get(0)).optional()?.unwrap_or(false))
+/// Whether an index of a store wants each key once. (`None`: the store has no such index.)
+fn is_unique(conn: &Connection, store: i64, index: u64) -> rusqlite::Result<Option<bool>> {
+    let mut stmt = conn.prepare_cached("SELECT uniq FROM indexes WHERE id = ?1 AND store = ?2")?;
+    stmt.query_row([index as i64, store], |r| r.get(0)).optional()
 }
 
 /// The record that has `key` in an index, but not `mine`.
@@ -307,7 +362,9 @@ fn put(conn: &Connection, store: u64, key: Option<Blob>, value: Blob, add: bool,
     }
     let mut entries: Vec<(i64, Vec<u8>)> = Vec::new();
     for (index, keys) in indexes {
-        let unique = sql(is_unique(conn, index))?;
+        let Some(unique) = sql(is_unique(conn, id, index))? else {
+            return Err(IdbError::new("DataError", "The store has no such index."));
+        };
         for k in keys {
             let k = match k.hole {
                 None => k.key.0,
@@ -348,7 +405,7 @@ fn add_entries<'a>(conn: &Connection, record: i64, pk: &[u8], entries: impl Iter
 
 fn fill_index(conn: &Connection, index: u64, records: &[(Blob, Vec<Blob>)]) -> Outcome<IdbResult> {
     let store: i64 = sql(conn.query_row("SELECT store FROM indexes WHERE id = ?1", [index as i64], |r| r.get(0)))?;
-    let unique = sql(is_unique(conn, index))?;
+    let unique = sql(is_unique(conn, store, index))?.unwrap_or(false);
     for (pk, keys) in records {
         let record: Option<i64> = sql(conn
             .prepare_cached("SELECT id FROM records WHERE store = ?1 AND key = ?2")

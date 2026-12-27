@@ -1765,6 +1765,10 @@ pub(crate) async fn js_open(
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("{}: URL scheme is not supported", url.scheme()));
     }
+    // (Whether another site's page is in the cache is nobody's business.)
+    if req.cache == "only-if-cached" && req.mode != "same-origin" {
+        return Err("only-if-cached needs same-origin mode".into());
+    }
     let cache = match req.cache.as_str() {
         "no-store" => CacheUse::NoStore,
         "reload" => CacheUse::Reload,
@@ -1830,6 +1834,10 @@ pub(crate) async fn js_open(
 
         let mut request = Request::subresource(url.clone(), what, asker).with_body(method.clone(), body.clone(), None);
         request.headers = req.headers.clone();
+        // Nobody asks the server first whether it wants others.
+        if opaque {
+            request.headers.retain(|(k, v)| cors_safelisted(k, v));
+        }
         request.follow = false;
         request.way.clone_from(&way);
         request.credentials = credentials;
@@ -2646,8 +2654,32 @@ mod hostile_tests {
         // Headers that need asking first don't follow a redirect unasked.
         seen.lock().unwrap().clear();
         assert!(get("/private", vec![("x-secret".into(), "1".into())]).is_err());
-        let seen = seen.lock().unwrap();
-        assert!(seen.len() == 1 && seen[0].starts_with("options") && !seen[0].contains("x-secret: 1"), "{seen:?}");
+        {
+            let seen = seen.lock().unwrap();
+            assert!(seen.len() == 1 && seen[0].starts_with("options") && !seen[0].contains("x-secret: 1"), "{seen:?}");
+        }
+        // Nor does one that the page may not read the answer of have them.
+        seen.lock().unwrap().clear();
+        let ask = |mode: &str, cache: &str| {
+            let req = FetchRequest {
+                url: page.join("/private").unwrap().to_string(),
+                method: "GET".into(),
+                body: None,
+                headers: vec![("x-secret".into(), "1".into()), ("accept-language".into(), "de".into())],
+                mode: mode.into(),
+                credentials: "omit".into(),
+                redirect: "follow".into(),
+                cache: cache.into(),
+            };
+            rt.block_on(js_fetch(&net, req, None, Destination::Fetch, &page, &Asker::page(&page)))
+        };
+        assert!(ask("no-cors", "default").is_ok_and(|r| r.body.is_empty()));
+        {
+            let seen = seen.lock().unwrap();
+            assert!(seen.len() == 1 && !seen[0].contains("x-secret") && seen[0].contains("accept-language: de"), "{seen:?}");
+        }
+        // Whether something is in the cache is told of one's own origin only.
+        assert!(ask("no-cors", "only-if-cached").is_err() && ask("cors", "only-if-cached").is_err());
     }
 }
 

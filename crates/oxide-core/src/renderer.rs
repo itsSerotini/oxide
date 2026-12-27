@@ -794,6 +794,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
 }
 
 /// What a page and a worker may both ask for; anything else comes back.
+#[allow(clippy::result_large_err)] // (It is what came in, not an error.)
 fn ask(req: HostRequest) -> Result<Ask, HostRequest> {
     Ok(match req {
         HostRequest::Fetch { id, url, method, body, headers, mode, credentials, redirect, cache } => {

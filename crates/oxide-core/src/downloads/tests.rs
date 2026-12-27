@@ -678,6 +678,43 @@ fn a_page_is_saved_with_what_it_shows() {
     }
 }
 
+/// Whatever a page is made of, nothing in the file runs, or is more than text.
+#[test]
+fn a_saved_page_runs_nothing() {
+    let mut doc = oxide_html::Document::new();
+    let url = Url::parse("https://a.test/").unwrap();
+    let mut add = |to: Option<oxide_html::NodeId>, name: &str, attrs: &[(&str, &str)], text: &str| {
+        let attrs = attrs.iter().map(|(k, v)| oxide_html::Attr { name: (*k).into(), value: (*v).into() }).collect();
+        let n = doc.create_element("i");
+        doc.node_mut(n).data = oxide_html::NodeData::Element(oxide_html::ElementData::new(name.into(), attrs));
+        doc.append(to.unwrap_or(oxide_html::Document::ROOT), n);
+        if !text.is_empty() {
+            let t = doc.create_text(text);
+            doc.append(n, t);
+        }
+        n
+    };
+    // (No `<head>`, and names that no parser makes.)
+    add(None, "p", &[("oNclick", "go(1)"), ("a><script>", "go(2)")], "first");
+    add(None, "SCRIPT", &[], "go(3)");
+    add(None, "b><script", &[], "go(4)");
+    let evil = "</xmp></iframe></noembed></noframes><script>go(5)</script>";
+    for name in ["xmp", "iframe", "noembed", "noframes", "plaintext"] {
+        add(None, name, &[], evil);
+    }
+    let svg = add(None, "svg", &[], "");
+    add(Some(svg), "style", &[], "a{}<img src=x>");
+    let page = Whole { document: Arc::new(doc), base: url.clone(), asker: Asker::page(&url), media: Default::default(), url };
+    let html = whole::html(&page, &mut |_, _| None);
+    assert!(
+        html.starts_with("<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><p>first"),
+        "{html}"
+    );
+    for gone in ["<script", "<SCRIPT", "oNclick", "<img", "<xmp", "<plaintext"] {
+        assert!(!html.contains(gone), "{gone} is in {html}");
+    }
+}
+
 /// "Save as": the server is asked first, so that the name is the right one, and nothing is
 /// written before the user has said where.
 #[test]

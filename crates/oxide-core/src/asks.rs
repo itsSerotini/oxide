@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use oxide_js::idb::{IdbAsk, IdbError};
+use oxide_js::idb::{IdbAsk, IdbError, IdbReply};
 use oxide_js::{Blob, FetchPart, HostAnswer, LogLevel, WsData};
 use oxide_net::websocket::{Incoming, MAX_MESSAGE, Outgoing};
 use oxide_net::{Asker, Destination, NetClient};
@@ -52,7 +52,13 @@ pub(crate) struct Asks {
     /// The document's databases (`None`: its origin is opaque, and has none).
     pub databases: Option<Member>,
     fetches: HashMap<u64, Fetch>,
-    sockets: HashMap<u64, UnboundedSender<(Outgoing, Sent)>>,
+    sockets: HashMap<u64, Socket>,
+}
+
+/// A WebSocket. Dropping it closes it, or ends the attempt to connect.
+struct Socket {
+    tx: UnboundedSender<(Outgoing, Sent)>,
+    _wanted: tokio::sync::oneshot::Sender<()>,
 }
 
 /// A response under way. Dropping it lets go of the rest, if it has begun; a request is made
@@ -120,8 +126,11 @@ fn answer(to: &PageSender, client: u32, a: HostAnswer) -> bool {
 /// The databases of a document, and where their answers go.
 pub(crate) fn databases(data: &Arc<SiteData>, key: StorageKey, to: PageSender) -> Member {
     data.join(key, move |client, reply| {
-        // Reading is faster than the way to the renderer.
-        to.wait_for_room(PATIENCE);
+        // Reading is faster than the way to the renderer. (Only results come from threads that
+        // may wait; all sites share the one that says the rest.)
+        if matches!(reply, IdbReply::Done { .. }) {
+            to.wait_for_room(PATIENCE);
+        }
         answer(&to, client, HostAnswer::Idb(reply));
     })
 }
@@ -219,7 +228,10 @@ impl Asks {
     fn database(&self, client: u32, ask: IdbAsk, held: Option<Ticket>) {
         match &self.databases {
             // Closing and the like go on: what was begun ends.
-            Some(d) if self.may_keep() || !matches!(ask, IdbAsk::Open { .. } | IdbAsk::Begin { .. } | IdbAsk::Do { .. }) => {
+            Some(d)
+                if self.may_keep()
+                    || matches!(ask, IdbAsk::Close { .. } | IdbAsk::Heard { .. } | IdbAsk::Commit { .. } | IdbAsk::Abort { .. }) =>
+            {
                 d.ask(client, ask, held);
             }
             d => {
@@ -284,7 +296,7 @@ impl Asks {
         let to = self.to_page.clone();
         let tell = move |a| answer(&to, client, a);
         let failed = HostAnswer::WsClosed { id, code: 1006, reason: String::new(), clean: false, error: true };
-        self.sockets.retain(|_, tx| !tx.is_closed());
+        self.sockets.retain(|_, s| !s.tx.is_closed());
         let url = Url::parse(url).ok();
         let Some(url) =
             url.filter(|_| !self.sockets.contains_key(&key(client, id)) && self.sockets.len() < MAX_SOCKETS && protocols.len() <= 64)
@@ -293,11 +305,16 @@ impl Asks {
             return;
         };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.sockets.insert(key(client, id), tx);
+        let (wanted, unwanted) = tokio::sync::oneshot::channel();
+        self.sockets.insert(key(client, id), Socket { tx, _wanted: wanted });
         let (net, asker, origin) = (self.net.clone(), self.asker.clone(), self.origin.clone());
         let (log, wake) = (self.log.clone(), self.wake.clone());
         self.rt.spawn(async move {
-            let conn = match net.websocket(&url, &protocols, &origin, &asker).await {
+            let conn = tokio::select! {
+                c = net.websocket(&url, &protocols, &origin, &asker) => c,
+                _ = unwanted => return,
+            };
+            let conn = match conn {
                 Ok(c) => c,
                 Err(e) => {
                     if let Some(log) = &log {
@@ -321,8 +338,8 @@ impl Asks {
     }
 
     fn ws_send(&self, client: u32, id: u32, msg: Outgoing, bytes: usize, held: Option<Ticket>) {
-        if let Some(tx) = self.sockets.get(&key(client, id)) {
-            let _ = tx.send((msg, Sent { _held: held, bytes, id, client, to_page: self.to_page.clone() }));
+        if let Some(s) = self.sockets.get(&key(client, id)) {
+            let _ = s.tx.send((msg, Sent { _held: held, bytes, id, client, to_page: self.to_page.clone() }));
         }
     }
 }

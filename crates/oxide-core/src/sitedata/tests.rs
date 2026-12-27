@@ -513,6 +513,103 @@ fn a_site_gets_no_more_than_its_share() {
     assert!(matches!(r, IdbReply::Estimated { usage, quota, .. } if usage > 0 && usage < quota && quota <= SITE), "{r:?}");
 }
 
+/// A page may go on after an operation that failed: nothing of that one is left.
+#[test]
+fn half_an_operation_is_none() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    let conn = page.open("db", Some(1));
+    page.hear();
+    page.done(conn, store(1, "s", false)).unwrap();
+    page.done(conn, IdbOp::CreateIndex { store: 1, id: 2, name: "i".into(), key_path: "\"x\"".into(), unique: false, multi: true })
+        .unwrap();
+    page.done(conn, store(5, "other", false)).unwrap();
+    page.done(conn, put(Some(num(1.0)), "old", Some(text("a")))).unwrap();
+    // The second index isn't one of this store: the record stays as it was, in the first too.
+    let keys = |k: &str| vec![IndexKey { key: text(k), hole: None }];
+    let op = IdbOp::Put {
+        store: 1,
+        key: Some(num(1.0)),
+        value: Blob(b"new".to_vec()),
+        add: false,
+        indexes: vec![(2, keys("b")), (77, keys("b"))],
+    };
+    assert_eq!(failed(page.done(conn, op)), "DataError");
+    // An entry may not name what isn't there, and the first of two that are filled in goes again.
+    let twice = IdbOp::CreateIndex { store: 1, id: 3, name: "u".into(), key_path: "\"y\"".into(), unique: true, multi: false };
+    page.done(conn, twice).unwrap();
+    page.done(conn, put(Some(num(2.0)), "two", None)).unwrap();
+    let fill = IdbOp::FillIndex { index: 3, records: vec![(num(1.0), vec![num(7.0)]), (num(2.0), vec![num(7.0)])] };
+    assert_eq!(failed(page.done(conn, fill)), "ConstraintError");
+    let count = |index| IdbOp::Count { store: 1, index: Some(index), range: IdbRange::default() };
+    assert_eq!(page.done(conn, count(3)), Ok(IdbResult::Count(0)));
+    assert_eq!(page.done(conn, count(2)), Ok(IdbResult::Count(1)));
+    page.commit(conn);
+    page.hear();
+    assert_eq!(page.all(conn)[0], (num(1.0), b"old".to_vec()));
+}
+
+/// A schema is told to everyone who opens the database: there is an end to how long it gets.
+#[test]
+fn a_database_has_only_so_many_stores() {
+    let data = SiteData::open(None);
+    let page = Page::new(&data);
+    let conn = page.open("db", Some(1));
+    page.hear();
+    let made = (1..=5000u64).map(|i| page.done(conn, store(i, &format!("s{i}"), false))).take_while(|r| r.is_ok()).count();
+    assert_eq!(made, 2000);
+    page.done(conn, IdbOp::DeleteStore { id: 1 }).unwrap();
+    let long = |id| IdbOp::RenameStore { id, name: "n".repeat(MAX_NAME) };
+    let renamed = (2..20u64).map(|i| page.done(conn, long(i))).take_while(|r| r.is_ok()).count();
+    assert!((3..=4).contains(&renamed), "{renamed}");
+}
+
+/// An upgrade that ends before the page has heard of it is a request to open that failed.
+#[test]
+fn an_upgrade_that_never_begins_is_answered() {
+    let dir = Scratch::new();
+    let (one, two) = (SiteData::open(Some(&dir.0)), SiteData::open(Some(&dir.0)));
+    let (a, b) = (Page::new(&one), Page::new(&two));
+    let conn = a.made("db");
+    // The other window waits for this one, and its data goes meanwhile.
+    let req = b.open("db", Some(2));
+    assert!(matches!(a.hear(), IdbReply::VersionChange { conn: c, .. } if c == conn));
+    one.clear_now(None, WAIT);
+    loop {
+        match b.hear() {
+            IdbReply::Blocked { .. } | IdbReply::Closed { .. } => {}
+            // (It gets a new one.)
+            IdbReply::Upgrade { req: r, schema, to: 2 } if r == req => {
+                assert_eq!(schema, Schema::default());
+                break;
+            }
+            IdbReply::Failed { req: r, .. } if r == req => break,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// While someone reads, what others write goes to the end of the log: it counts, too.
+#[test]
+fn what_is_written_again_and_again_has_an_end() {
+    let dir = Scratch::new();
+    let data = SiteData::open(Some(&dir.0));
+    let page = Page::new(&data);
+    let conn = page.made("db");
+    let much = |n: usize| IdbOp::Put { store: 1, key: Some(num(1.0)), value: Blob(vec![7; n << 20]), add: false, indexes: vec![] };
+    for _ in 0..12 {
+        let tx = page.begin(conn, &[1], true);
+        page.done(tx, much(8)).unwrap();
+        page.commit(tx);
+    }
+    let log = std::fs::read_dir(dir.0.join("Site Data"))
+        .unwrap()
+        .map(|f| f.unwrap())
+        .filter(|f| f.file_name().to_string_lossy().ends_with("db-wal"));
+    let longest = log.map(|f| f.metadata().unwrap().len()).max().unwrap();
+    assert!(longest <= MAX_LOG + (10 << 20), "{longest}");
+}
+
 #[test]
 fn many_operations_are_quick() {
     let data = SiteData::open(None);

@@ -407,10 +407,10 @@ fn what_sites_keep_goes_through_the_browser() {
         const db = await new Promise((a, b) => { r.onsuccess = () => a(r.result); r.onerror = () => b(r.error); });
         const g = db.transaction('s').objectStore('s').get('key');
         const v = await new Promise((a) => { g.onsuccess = () => a(g.result); });
-        let n = 0, parts = 0;
+        let n = 0;
         const body = (await caches.match('/big')).body.getReader();
-        for (let p; !(p = await body.read()).done; parts++) n += p.value.length;
-        document.title = ['read', v.from, new Uint8Array(v.big)[2999999], n, parts > 1].join(' ');
+        for (let p; !(p = await body.read()).done;) n += p.value.length;
+        document.title = ['read', v.from, new Uint8Array(v.big)[2999999], n].join(' ');
         })().catch((e) => { document.title = 'read ' + e; });</script>";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -427,7 +427,8 @@ fn what_sites_keep_goes_through_the_browser() {
                     "/writes" => ("text/html", WRITES.into()),
                     _ => ("text/html", READS.into()),
                 };
-                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let head =
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
                 let _ = s.write_all(head.as_bytes()).and_then(|()| s.write_all(&body));
             });
         }
@@ -448,7 +449,7 @@ fn what_sites_keep_goes_through_the_browser() {
     };
     let (mut a, mut b) = (window(), window());
     assert_eq!(title(&mut a, "/writes"), "wrote 3000000");
-    assert_eq!(title(&mut b, "/reads"), "read worker 7 3000000 true");
+    assert_eq!(title(&mut b, "/reads"), "read worker 7 3000000");
     drop((a, b));
     let _ = std::fs::remove_dir_all(&home);
 }

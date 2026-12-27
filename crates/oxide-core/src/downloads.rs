@@ -255,6 +255,8 @@ struct Shared {
     net: NetClient,
     rt: tokio::runtime::Handle,
     turns: Arc<tokio::sync::Semaphore>,
+    /// Every folder of a page being saved has one.
+    folders: Arc<()>,
 }
 
 #[derive(Default)]
@@ -288,6 +290,7 @@ impl Downloads {
             net,
             rt,
             turns: Arc::new(tokio::sync::Semaphore::new(AT_A_TIME)),
+            folders: Arc::default(),
         }))
     }
 
@@ -530,7 +533,8 @@ impl Downloads {
         };
         asking.into_iter().for_each(|id| self.cancel(id));
         let until = Instant::now() + Duration::from_secs(3);
-        while (self.active() > 0 || self.0.turns.available_permits() < AT_A_TIME) && Instant::now() < until {
+        let busy = || self.active() > 0 || self.0.turns.available_permits() < AT_A_TIME || Arc::strong_count(&self.0.folders) > 1;
+        while busy() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -746,7 +750,7 @@ impl Downloads {
                     self.with(id, |e| e.item.received = n);
                     self.tell();
                 };
-                let all = whole::save(*page, self.0.net.clone(), dir.clone(), name.clone(), came);
+                let all = whole::save(*page, self.0.net.clone(), dir.clone(), name.clone(), self.0.folders.clone(), came);
                 let (text, beside) = tokio::select! {
                     r = all => r?,
                     () = cancel.closes() => return Err(CLOSED.into()),

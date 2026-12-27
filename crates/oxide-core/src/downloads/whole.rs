@@ -3,7 +3,7 @@
 //!
 //! - **What is saved** is the page as it is now, not as its server sent it: what scripts
 //!   added is in it. Its scripts aren't: they have done their work, and would do it again.
-//!   A `Content-Security-Policy` keeps what is left of them (`onclick`, `srcdoc`) from running
+//!   A `Content-Security-Policy`, the first thing in the file, keeps what is left of them (`onclick`, `srcdoc`) from running
 //!   wherever the file is opened.
 //! - **What it needs** is asked for as the page itself asked: with its cookies and its ad
 //!   blocker, and from the cache where it is there. Fonts are only taken from the cache: a
@@ -71,17 +71,19 @@ pub(super) struct Beside {
     path: PathBuf,
     files: parking_lot::Mutex<Vec<PathBuf>>,
     keep: AtomicBool,
+    /// While someone has this there is still something to tidy up.
+    _busy: Arc<()>,
 }
 
 impl Beside {
     /// The next free one for a page named `name` in `dir`.
-    fn create(dir: &Path, name: &str) -> Result<Self, String> {
+    fn create(dir: &Path, name: &str, busy: Arc<()>) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("the downloads folder can't be used ({e})"))?;
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
         for n in 0..10_000 {
             let path = dir.join(if n == 0 { format!("{stem}_files") } else { format!("{stem}_files ({n})") });
             match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path, files: Default::default(), keep: AtomicBool::new(false) }),
+                Ok(()) => return Ok(Self { path, files: Default::default(), keep: AtomicBool::new(false), _busy: busy }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("the page's folder can't be made ({e})")),
             }
@@ -139,6 +141,7 @@ pub(super) async fn save(
     net: NetClient,
     dir: PathBuf,
     name: String,
+    busy: Arc<()>,
     came: impl Fn(u64),
 ) -> Result<(String, Option<Arc<Beside>>), String> {
     let page = Arc::new(page);
@@ -153,7 +156,7 @@ pub(super) async fn save(
     .await?;
     let beside = match wanted.next.is_empty() {
         true => None,
-        false => Some(Arc::new(super::blocking(move || Beside::create(&dir, &name)).await?)),
+        false => Some(Arc::new(super::blocking(move || Beside::create(&dir, &name, busy)).await?)),
     };
     let (mut files, mut sheets) = (HashMap::new(), Vec::new());
     let (mut running, mut bytes, mut made) = (tokio::task::JoinSet::new(), 0u64, 0usize);
@@ -180,6 +183,8 @@ pub(super) async fn save(
             super::blocking(move || b.put(&file, &data, &from)).await?;
         }
     }
+    // (Nothing could be had: no folder.)
+    let beside = beside.filter(|_| !files.is_empty());
     super::blocking(move || {
         let named = |url: &Url, kind: Kind, folder: &str| {
             let mut plain = url.clone();
@@ -362,7 +367,12 @@ pub(super) fn html(page: &Whole, names: &mut Names) -> String {
     };
     let mut todo = Vec::new();
     children(Document::ROOT, &mut todo);
+    // Before all that a page wrote, so that it counts whatever that is.
+    let mut policy = Some("<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">");
     while let Some(step) = todo.pop() {
+        if !matches!(step, Step::Open(n) if matches!(doc.node(n).data, NodeData::Doctype { .. } | NodeData::Comment(_))) {
+            out.push_str(policy.take().unwrap_or_default());
+        }
         let n = match step {
             Step::Close(name) => {
                 let _ = write!(out, "</{name}>");
@@ -401,38 +411,38 @@ pub(super) fn html(page: &Whole, names: &mut Names) -> String {
         if !is_name(&e.name) || is_left_out(page, n, e) {
             continue;
         }
+        // A parser takes all that is in these for text, whatever it says: no `&lt;` there.
+        let name = if matches!(&*e.name, "xmp" | "plaintext") { "pre" } else { &*e.name };
         // A sheet that scripts changed is what they made of it.
         if let Some(text) = doc.changed_sheet(n).filter(|_| &*e.name == "link") {
             let from = e.attr("href").and_then(|h| page.base.join(h.trim()).ok()).unwrap_or_else(|| page.base.clone());
             style(text, e.attr("media"), &from, &mut out, names);
             continue;
         }
-        let _ = write!(out, "<{}", e.name);
+        let _ = write!(out, "<{name}");
         attributes(page, n, e, &mut out, names);
         out.push('>');
         if oxide_html::is_void(&e.name) {
             continue;
         }
-        match &*e.name {
+        match name {
             "style" => {
-                out.push_str(&inside(&css(&doc.style_text(n), &page.base, names)));
+                let css = inside(&css(&doc.style_text(n), &page.base, names));
+                out.push_str(&if in_svg(doc, n) { css.replace('&', "&amp;").replace('<', "&lt;") } else { css });
                 let _ = write!(out, "</{}>", e.name);
                 continue;
             }
-            "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => {
-                doc.children(n).filter_map(|c| doc.node(c).text()).for_each(|t| out.push_str(t));
+            // (Nobody sees it.)
+            "iframe" | "noembed" | "noframes" => {
                 let _ = write!(out, "</{}>", e.name);
                 continue;
             }
-            "head" => {
-                out.push_str("<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">");
-                sheets_of(page, Document::ROOT, &mut out, names);
-            }
+            "head" => sheets_of(page, Document::ROOT, &mut out, names),
             // (A parser drops the first line break.)
             "pre" | "textarea" | "listing" => out.push('\n'),
             _ => {}
         }
-        todo.push(Step::Close(e.name.to_string()));
+        todo.push(Step::Close(name.to_string()));
         children(n, &mut todo);
         if let Some(root) = doc.shadow_root(n) {
             todo.push(Step::Shadow(root));
@@ -441,9 +451,21 @@ pub(super) fn html(page: &Whole, names: &mut Names) -> String {
     out
 }
 
-/// Whether a parser would read it as one name.
+/// Whether a parser reads what is in it as it reads SVG.
+fn in_svg(doc: &Document, n: NodeId) -> bool {
+    let mut up = std::iter::successors(doc.node(n).parent, |p| doc.node(*p).parent).filter_map(|p| doc.element(p));
+    up.find_map(|e| match &*e.name {
+        "svg" | "math" => Some(true),
+        "foreignobject" => Some(false),
+        _ => None,
+    })
+    .unwrap_or(false)
+}
+
+/// Whether a parser would read it as one name, and not write it otherwise.
 fn is_name(s: &str) -> bool {
-    !s.is_empty() && !s.contains(|c: char| c.is_ascii_whitespace() || c.is_ascii_control() || "<>/=\"'`".contains(c))
+    !s.is_empty()
+        && !s.contains(|c: char| c.is_ascii_uppercase() || c.is_ascii_whitespace() || c.is_ascii_control() || "<>/=\"'`".contains(c))
 }
 
 /// The sheets that scripts gave a tree.
@@ -523,8 +545,9 @@ fn attributes(page: &Whole, n: NodeId, e: &ElementData, out: &mut String, names:
     for a in &e.attrs {
         let (key, value) = (&*a.name, &*a.value);
         match key {
-            _ if !is_name(key) => continue,
-            _ if key.starts_with("on") => continue,
+            // (Those of SVG have capitals.)
+            _ if !is_name(&key.to_ascii_lowercase()) => continue,
+            _ if key.get(..2).is_some_and(|k| k.eq_ignore_ascii_case("on")) => continue,
             "nonce" | "integrity" | "ping" => continue,
             // (A file may ask no server for it.)
             "crossorigin" if matches!(name, "img" | "link") => continue,

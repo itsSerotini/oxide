@@ -231,7 +231,10 @@ fn errors_reach_the_worker_object() {
 #[test]
 fn errors_say_where_they_are() {
     let mut p = page(&[
-        ("https://example.test/app/own.js", "onerror = (m, f, l, c, e) => { postMessage([f.split('/').pop(), l, e]); };\n\n  throw 'thrown';"),
+        (
+            "https://example.test/app/own.js",
+            "onerror = (m, f, l, c, e) => { postMessage([f.split('/').pop(), l, e]); };\n\n  throw 'thrown';",
+        ),
         ("https://example.test/app/lib.js", "\n\n\nnull.x;"),
         ("https://example.test/app/imports.js", "importScripts('lib.js');"),
         ("https://example.test/app/later.js", "setTimeout(() => {\n throw new Error('later'); });"),

@@ -129,6 +129,12 @@ impl Catalogue {
             .query_row([partition], |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)))
     }
 
+    /// Bytes of all that isn't about to go.
+    pub fn kept(&self) -> rusqlite::Result<u64> {
+        let sum = "SELECT COALESCE(SUM(size), 0) FROM databases WHERE doomed = 0";
+        self.conn.prepare_cached(sum)?.query_row([], |r| r.get::<_, i64>(0)).map(|n| n.max(0) as u64)
+    }
+
     /// A page is about to write to it.
     pub fn changes(&self, id: i64) -> rusqlite::Result<()> {
         self.conn.prepare_cached("UPDATE databases SET changed = ?2, used = ?2 WHERE id = ?1")?.execute(params![id, now_ms()]).map(|_| ())

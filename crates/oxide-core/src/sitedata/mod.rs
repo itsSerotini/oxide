@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use oxide_js::idb::{IdbAsk, IdbError, IdbKind, IdbOp, IdbReply, Schema};
+use oxide_js::idb::{IdbAsk, IdbError, IdbKind, IdbOp, IdbRange, IdbReply, Schema};
 use rusqlite::Connection;
 
 use self::catalogue::{Catalogue, Name, Which};
@@ -59,6 +59,9 @@ const MAX_WAITING: usize = 256 << 20;
 /// Connections, and transactions, a document may have (with its workers).
 const MAX_CONNECTIONS: usize = 1000;
 const MAX_TRANSACTIONS: usize = 50_000;
+/// How far the log of a database may grow before it is written back at once: a transaction
+/// that goes on and on keeps SQLite from starting it anew.
+const MAX_LOG: u64 = 16 << 20;
 /// Longest name or key path.
 const MAX_NAME: usize = 1 << 20;
 /// Transactions that read at the same time in one database.
@@ -351,6 +354,10 @@ struct Tx {
     stores: Vec<u64>,
     mode: Mode,
     begun: bool,
+    /// An upgrade: the page has heard that it runs.
+    told: bool,
+    /// Counted among what its document has waiting.
+    bytes: usize,
     /// When to try again to begin.
     again: Option<Instant>,
     shared: Arc<Shared>,
@@ -436,9 +443,11 @@ fn free_on_disk(dir: &Path) -> u64 {
 }
 
 fn op_size(op: &IdbOp) -> usize {
+    let range = |r: &IdbRange| [&r.lower, &r.upper].into_iter().flatten().map(|k| k.0.len()).sum::<usize>();
     let more = match op {
         IdbOp::Put { key, value, indexes, .. } => {
             value.0.len()
+                + indexes.len() * 32
                 + key.as_ref().map_or(0, |k| k.0.len())
                 + indexes.iter().flat_map(|(_, k)| k).map(|k| k.key.0.len() + 32).sum::<usize>()
         }
@@ -447,6 +456,11 @@ fn op_size(op: &IdbOp) -> usize {
         }
         IdbOp::CreateStore { name, key_path, .. } | IdbOp::CreateIndex { name, key_path, .. } => name.len() + key_path.len(),
         IdbOp::RenameStore { name, .. } | IdbOp::RenameIndex { name, .. } => name.len(),
+        IdbOp::Delete { range: r, .. } | IdbOp::Count { range: r, .. } => range(r),
+        IdbOp::Scan(s) => {
+            let after = s.after.as_ref().map_or(0, |(a, b)| a.0.len() + b.0.len());
+            range(&s.range) + after + s.to.as_ref().map_or(0, |(a, b)| a.0.len() + b.as_ref().map_or(0, |b| b.0.len()))
+        }
         _ => 0,
     };
     more + 256
@@ -528,7 +542,6 @@ impl Service {
         let lasts = temporary.is_none();
         let over = Arc::new(AtomicBool::new(false));
         if lasts {
-            let _ = catalogue.arrive(me);
             let (dir, tx, over) = (catalogue.dir.clone(), tx.clone(), over.clone());
             if let Some(bell) = Bell::new(&dir, me) {
                 let _ = std::thread::Builder::new().name("oxide-site-data-bell".into()).spawn(move || {
@@ -537,6 +550,8 @@ impl Service {
                     }
                 });
             }
+            // (Who finds no bell takes it off the list again.)
+            let _ = catalogue.arrive(me);
         }
         let mut s = Self {
             catalogue,
@@ -641,7 +656,7 @@ impl Service {
                 if let Some(at) = d.txs.iter().position(|t| t.serial == tx) {
                     let t = &mut d.txs[at];
                     if t.shared.stop.load(Ordering::SeqCst) {
-                        return self.gone(db, at, Some(IdbError::new("AbortError", "The transaction was aborted.")), None);
+                        return self.never(db, at, IdbError::new("AbortError", "The transaction was aborted."));
                     }
                     t.begun = false;
                     t.again = Some(Instant::now() + AGAIN);
@@ -650,11 +665,13 @@ impl Service {
                 self.go_on(db);
             }
             Cmd::Begun { db, tx } => {
-                let Some(d) = self.dbs.get(&db) else { return };
-                if let (Some(t), Some(want)) = (d.txs.iter().find(|t| t.serial == tx), d.queue.front())
+                let Some(d) = self.dbs.get_mut(&db) else { return };
+                if let (Some(t), Some(want)) = (d.txs.iter_mut().find(|t| t.serial == tx), d.queue.front())
                     && let Mode::Upgrade(to) = t.mode
                     && !want.gone
                 {
+                    t.told = true;
+                    let (d, want) = (&self.dbs[&db], &self.dbs[&db].queue[0]);
                     self.reply(want.who, IdbReply::Upgrade { req: want.req, schema: d.schema.clone(), to });
                 }
             }
@@ -784,7 +801,9 @@ impl Service {
         }
     }
 
-    fn begin(&mut self, who: Who, conn: u32, tx: u32, stores: Vec<u64>, write: bool, strict: bool) {
+    fn begin(&mut self, who: Who, conn: u32, tx: u32, mut stores: Vec<u64>, write: bool, strict: bool) {
+        stores.sort_unstable();
+        stores.dedup();
         let refuse = |s: &Self| {
             s.reply(
                 who,
@@ -797,12 +816,13 @@ impl Service {
         let Some(&db) = self.conns.get(&(who, conn)) else { return refuse(self) };
         let (Some(d), Some(m)) = (self.dbs.get_mut(&db), self.members.get_mut(&who.0)) else { return refuse(self) };
         let open = d.conns.iter().any(|c| c.who == who && c.id == conn && !c.closing);
-        let known = !stores.is_empty()
-            && stores.len() <= d.schema.stores.len()
-            && stores.iter().all(|s| d.schema.stores.iter().any(|k| k.id == *s));
-        if d.dead || !open || !known || m.transactions >= MAX_TRANSACTIONS {
+        let there: HashSet<u64> = d.schema.stores.iter().map(|s| s.id).collect();
+        let known = !stores.is_empty() && stores.iter().all(|s| there.contains(s));
+        let full = m.transactions >= MAX_TRANSACTIONS || m.waiting.load(Ordering::SeqCst).saturating_add(stores.len() * 8) > MAX_WAITING;
+        if d.dead || !open || !known || full {
             return refuse(self);
         }
+        m.waiting.fetch_add(stores.len() * 8, Ordering::SeqCst);
         m.transactions += 1;
         self.serial += 1;
         let mode = if write { Mode::Write { strict } } else { Mode::Read };
@@ -885,7 +905,7 @@ impl Service {
             t.shared.stop.store(true, Ordering::SeqCst);
             t.shared.queue().end = true;
             if !t.begun {
-                return self.gone(db, at, Some(e), None);
+                return self.never(db, at, e);
             }
         }
         let mut q = t.shared.queue();
@@ -898,13 +918,24 @@ impl Service {
         }
     }
 
+    /// Ends a transaction that hasn't begun.
+    fn never(&mut self, db: u64, at: usize, error: IdbError) {
+        let Some(d) = self.dbs.get(&db) else { return };
+        let t = &d.txs[at];
+        match t.mode {
+            // (The request to open it ends as well.)
+            Mode::Upgrade(_) => self.over(db, t.serial, None, Some(error), None, d.size),
+            _ => self.gone(db, at, Some(error), None),
+        }
+    }
+
     /// Takes a transaction that is over off the list.
     /// `opened`: what an upgrade has made, for the page that asked for it.
     fn gone(&mut self, db: u64, at: usize, error: Option<IdbError>, opened: Option<Schema>) {
         let Some(d) = self.dbs.get_mut(&db) else { return };
         let t = d.txs.remove(at);
         self.txs.remove(&(t.who, t.id));
-        let left: usize = t.shared.queue().ops.drain(..).map(|o| o.2).sum();
+        let left = t.bytes + t.shared.queue().ops.drain(..).map(|o| o.2).sum::<usize>();
         if let Some(m) = self.members.get_mut(&t.who.0) {
             m.waiting.fetch_sub(left, Ordering::SeqCst);
             m.transactions = m.transactions.saturating_sub(1);
@@ -912,7 +943,13 @@ impl Service {
         if self.members.get(&t.who.0).is_some_and(|m| m.left && m.transactions == 0) {
             self.members.remove(&t.who.0);
         }
-        self.reply(t.who, IdbReply::Ended { tx: t.id, error });
+        match error {
+            // The page has heard of no transaction yet, only its request to open waits.
+            Some(error) if matches!(t.mode, Mode::Upgrade(_)) && !t.told => {
+                self.reply(t.who, IdbReply::Failed { req: t.id, error });
+            }
+            error => self.reply(t.who, IdbReply::Ended { tx: t.id, error }),
+        }
         // (Before others want something of the new connection.)
         if let Some(schema) = opened {
             self.reply(t.who, IdbReply::Opened { req: t.id, schema });
@@ -926,6 +963,8 @@ impl Service {
             d.spare.extend(conn);
         }
         let Some(at) = d.txs.iter().position(|t| t.serial == serial) else { return };
+        let dead = d.dead.then(|| IdbError::new("AbortError", "What the site keeps was deleted."));
+        let error = error.or(dead);
         let (mode, who, id) = (d.txs[at].mode, d.txs[at].who, d.txs[at].id);
         let upgraded = matches!(mode, Mode::Upgrade(_));
         if let Some(s) = schema {
@@ -934,6 +973,11 @@ impl Service {
         if mode != Mode::Read && error.is_none() && (d.size != size || upgraded) {
             d.size = size;
             let _ = self.catalogue.is_now(d.id, d.schema.version, size);
+        }
+        // (It may have taken a while since it began.)
+        if mode != Mode::Read && error.is_none() && d.marked.is_none_or(|m| m.elapsed() > MARK / 2) {
+            d.marked = Some(Instant::now());
+            let _ = self.catalogue.changes(d.id);
         }
         if upgraded {
             let want = d.queue.pop_front();
@@ -1111,7 +1155,7 @@ impl Service {
     fn make_room(&mut self, db: u64) {
         let Some(d) = self.dbs.get(&db) else { return };
         let mine = d.name.key.partition.clone();
-        let Ok((_, mut total)) = self.catalogue.used(&mine) else { return };
+        let Ok(mut total) = self.catalogue.kept() else { return };
         let most = TOTAL - SITE;
         if total <= most {
             return;
@@ -1129,6 +1173,7 @@ impl Service {
             // loses it then.)
             let _ = self.catalogue.doom_partition(&site);
         }
+        self.catalogue.wake_peers(self.me);
         self.sweep = Some((Instant::now(), 3));
     }
 
@@ -1206,6 +1251,9 @@ impl Service {
                             let why = format!("The database has version {old}, which is newer than {new}.");
                             return self.refused(db, IdbError::new("VersionError", why));
                         }
+                        if self.conns.contains_key(&(who, req)) || self.txs.contains_key(&(who, req)) {
+                            return self.refused(db, IdbError::new("UnknownError", "The page mixes up its requests."));
+                        }
                         if new == old {
                             d.queue.pop_front();
                             d.locks.gate = None;
@@ -1229,7 +1277,7 @@ impl Service {
     fn refused(&mut self, db: u64, error: IdbError) -> bool {
         let Some(d) = self.dbs.get_mut(&db) else { return false };
         d.step = Step::Idle;
-        d.locks.gate = None;
+        d.locks.share();
         if let Some(w) = d.queue.pop_front() {
             self.lost(w.who.0);
             self.reply(w.who, IdbReply::Failed { req: w.req, error });
@@ -1367,7 +1415,7 @@ impl Service {
             self.close_files(db);
             return false;
         };
-        if self.txs.contains_key(&(who, req)) {
+        if self.txs.contains_key(&(who, req)) || self.conns.contains_key(&(who, req)) {
             return self.refused(db, IdbError::new("UnknownError", "The page mixes up its transactions."));
         }
         d.step = Step::Upgrading;
@@ -1400,8 +1448,10 @@ impl Service {
         let mut d = self.dbs.remove(&db).expect("it is there");
         self.names.remove(&d.name);
         self.remove_files(id, std::mem::take(&mut d.locks));
-        if let Some(w) = want.filter(|w| !w.gone) {
+        if let Some(w) = &want {
             self.lost(w.who.0);
+        }
+        if let Some(w) = want.filter(|w| !w.gone) {
             self.reply(w.who, IdbReply::Deleted { req: w.req, old });
         }
         for w in std::mem::take(&mut d.queue) {
@@ -1490,9 +1540,12 @@ impl Service {
         let Some(mut d) = self.dbs.remove(&db) else { return };
         let mut locks = std::mem::take(&mut d.locks);
         // (Whether other windows have it: the last one deletes it.)
-        let gate = self.catalogue.path(d.id, "gate");
-        let ours = locks.gate.is_some() || locks.take_gate(&gate).unwrap_or(false);
-        if ours && (locks.shared.is_none() || locks.be_alone()) {
+        let (lock, gate) = (self.catalogue.path(d.id, "lock"), self.catalogue.path(d.id, "gate"));
+        let ours = match locks.shared {
+            None => locks.enter(&lock, &gate).unwrap_or(false),
+            Some(_) => locks.gate.is_some() || locks.take_gate(&gate).unwrap_or(false),
+        };
+        if ours && locks.be_alone() {
             self.remove_files(d.id, locks);
         } else {
             self.sweep = Some((Instant::now() + Duration::from_secs(1), 10));
@@ -1584,8 +1637,11 @@ fn open_file(path: &Path) -> Result<(Connection, Schema), IdbError> {
         }
         // Nothing can be read from it: the site begins anew, as after its data was deleted.
         tracing::warn!(path = %path.display(), error = %e, "a site's database is broken; it starts empty");
-        for ending in ["db-wal", "db-shm", "db"] {
-            let _ = std::fs::remove_file(path.with_extension(ending));
+        // (Not if another window has it open.)
+        if std::fs::remove_file(path).is_ok() {
+            for ending in ["db-wal", "db-shm"] {
+                let _ = std::fs::remove_file(path.with_extension(ending));
+            }
         }
         open()
     });
@@ -1615,14 +1671,21 @@ impl Locks {
         if self.gate.is_none() && !self.take_gate(gate)? {
             return Ok(false);
         }
-        let f = Self::file(lock)?;
-        match f.try_lock_shared() {
-            Ok(()) => {
+        let locked = Self::file(lock).and_then(|f| match f.try_lock_shared() {
+            Ok(()) => Ok(Some(f)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        });
+        match locked {
+            Ok(Some(f)) => {
                 self.shared = Some(f);
                 Ok(true)
             }
-            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
-            Err(std::fs::TryLockError::Error(e)) => Err(e),
+            // (Whoever has it may need the gate to let go of it.)
+            r => {
+                self.gate = None;
+                r.map(|_| false)
+            }
         }
     }
 
@@ -1653,7 +1716,8 @@ impl Locks {
 impl Tx {
     fn new(who: Who, id: u32, serial: u64, conn: u32, stores: Vec<u64>, mode: Mode) -> Self {
         let shared = Arc::new(Shared { queue: Mutex::default(), stop: Arc::default(), grown: AtomicI64::new(0) });
-        Self { who, id, serial, conn, stores, mode, begun: false, again: None, shared }
+        let bytes = stores.len() * 8;
+        Self { who, id, serial, conn, stores, mode, begun: false, told: false, bytes, again: None, shared }
     }
 }
 
@@ -1680,7 +1744,7 @@ impl Run {
     fn begin(self, conn: Option<Connection>, path: &Path) {
         let (db, tx) = (self.db, self.serial);
         let conn = conn.map_or_else(|| file::open(path).map_err(|e| Service::sql_failed(&e)), Ok);
-        let begun = conn.and_then(|c| match file::begin(&c, self.mode) {
+        let begun = conn.and_then(|c| match self.make_ready(&c).and_then(|()| file::begin(&c, self.mode)) {
             Ok(begun) => Ok((c, begun)),
             Err(e) => Err(file::error(&e)),
         });
@@ -1705,11 +1769,24 @@ impl Run {
         }
     }
 
+    /// Before a transaction that writes: a log that is long is written back, and the
+    /// connection may have had another limit.
+    fn make_ready(&self, conn: &Connection) -> rusqlite::Result<()> {
+        if let Some(room) = &self.room {
+            file::shorten_log(conn, MAX_LOG);
+            file::limit(conn, file::size(conn).saturating_add(room.left()));
+        }
+        Ok(())
+    }
+
     /// Does what waits, for a while.
     fn go_on(self) {
         let started = Instant::now();
         let Some(conn) = self.shared.queue().conn.take() else { return };
         let (mut size, mut limit) = (file::size(&conn), 0);
+        // A log that can't start anew takes room, too. (One transaction's own is no more than
+        // it adds.)
+        let log = if self.room.is_some() { file::log(&conn).saturating_sub(MAX_LOG) } else { 0 };
         let stopped = || self.shared.stop.load(Ordering::SeqCst);
         loop {
             let next = {
@@ -1730,7 +1807,13 @@ impl Run {
                 continue;
             }
             if let Some(room) = &self.room {
-                let most = size.saturating_add(room.left());
+                let left = room.left();
+                if log > left && matches!(op, IdbOp::Put { .. } | IdbOp::FillIndex { .. }) {
+                    let full = IdbError::new("QuotaExceededError", "The site has no more room for its data.");
+                    (self.send)(self.who.1, IdbReply::Done { tx: self.tx, req, result: Err(full) });
+                    continue;
+                }
+                let most = size.saturating_add(left);
                 if most != limit {
                     file::limit(&conn, most);
                     limit = most;
@@ -1789,6 +1872,11 @@ impl Run {
                 schema = file::read_schema(c).ok();
             }
             size = file::size(c);
+            if self.mode != Mode::Read {
+                file::shorten_log(c, MAX_LOG);
+                // (What others keep from being written back counts among what the site has.)
+                size += file::log(c).saturating_sub(MAX_LOG);
+            }
         }
         if let Some(room) = &self.room {
             room.grow(-self.shared.grown.load(Ordering::SeqCst));

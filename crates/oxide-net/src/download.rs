@@ -49,6 +49,7 @@ impl Write for Sink {
 }
 
 /// What a document request came to.
+#[allow(clippy::large_enum_variant)] // (There is one for each request, and it is taken apart at once.)
 pub enum Fetched {
     Page(Response),
     File(Download),
@@ -164,7 +165,8 @@ impl Coding {
                 d.close()?;
                 Ok(std::mem::take(&mut d.get_mut().0))
             }
-            Coding::Deflate(first) => Ok(first),
+            Coding::Deflate(first) if first.is_empty() => Ok(first),
+            Coding::Deflate(_) => Err(std::io::ErrorKind::UnexpectedEof.into()),
         }
     }
 }
@@ -199,10 +201,15 @@ impl Download {
 
     /// What a page fetches, which gets it without its codings.
     pub(crate) fn in_parts(mut head: Response, body: Incoming, keep: Option<Keep>) -> Self {
-        let encoding = head.headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let all = head.headers.get_all(header::CONTENT_ENCODING).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",");
+        let names: Vec<&str> = all.split(',').map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("identity")).collect();
         let codings: Vec<Coding> =
-            if encoding.split(',').count() > MAX_CODINGS { Vec::new() } else { encoding.split(',').rev().filter_map(Coding::of).collect() };
-        if !encoding.is_empty() {
+            if names.len() > MAX_CODINGS { Vec::new() } else { names.iter().rev().filter_map(|n| Coding::of(n)).collect() };
+        // (What isn't understood stays as it is, and isn't kept.)
+        let understood = codings.len() == names.len();
+        let codings = if understood { codings } else { Vec::new() };
+        let keep = keep.filter(|_| understood);
+        if !all.is_empty() && understood {
             head.headers.remove(header::CONTENT_ENCODING);
             head.headers.remove(header::CONTENT_LENGTH);
         }
