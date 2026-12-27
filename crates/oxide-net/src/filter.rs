@@ -3,8 +3,9 @@
 //!
 //! - **Lists are data from the internet.** One is used only if it reads like a list of a
 //!   sensible size ([`check`]), and takes the place of the last good copy only then. A list
-//!   can keep requests from being made and elements from being shown, and no more: what else
-//!   the format has (scripts to inject, requests to rewrite) is left out.
+//!   can keep requests from being made, take parameters out of their addresses, and hide
+//!   elements or style them, and no more: what else the format has (scripts to inject,
+//!   requests to answer with something else) is left out.
 //! - **Nothing waits for the network.** The copies on disk are read as the browser starts;
 //!   a page that is faster waits a moment for them. Without any, nothing is blocked until
 //!   the lists have arrived.
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use adblock::cosmetic_filter_cache::ProceduralOrActionFilter;
 use adblock::lists::{ExpiresInterval, FilterSet, ParseOptions, read_list_metadata};
 use adblock::{Engine, request::Request as AdRequest};
 use parking_lot::{Mutex, RwLock};
@@ -271,6 +273,8 @@ pub const MY_RULES: &str = "My rules";
 #[derive(Debug, Default)]
 pub struct Hide {
     pub selectors: Vec<String>,
+    /// Selectors, and what is declared for them instead (`:style()`).
+    pub styles: Vec<(String, String)>,
     /// Selectors that must not be hidden there.
     exceptions: HashSet<String>,
     /// The lists hide nothing there but what they name for that site.
@@ -471,24 +475,47 @@ impl Filters {
         self.0.engines.read().clone()
     }
 
-    /// Which list keeps a request of a page from being made, if one does. `top`: the page
-    /// the user is on, whose site may be left alone. `document`: what asks, which rules go by.
-    pub(crate) async fn blocks(&self, url: &Url, destination: Destination, top: &Url, document: &Url, method: &str) -> Option<BlockedBy> {
-        let kind = kind(destination)?;
-        if !self.is_on_for(top) {
-            return None;
+    /// What the lists say about a request of a page. `top`: the page the user is on, whose
+    /// site may be left alone. `document`: what asks, which rules go by. (`None`: this is the
+    /// page itself, which is never blocked.)
+    pub(crate) async fn judge(&self, url: &Url, destination: Destination, by: Option<(&Url, &Url)>, method: &str) -> Verdict {
+        let Some(kind) = (if by.is_some() { kind(destination) } else { Some("main_frame") }) else { return Verdict::Passes };
+        let (top, document) = by.unwrap_or((url, url));
+        if !self.is_on_for(top) || by.is_none() && url.query().is_none() {
+            return Verdict::Passes;
         }
         let engines = self.engines().await;
         // Rules look at the start of an address; a page may make it megabytes long.
+        let whole = url.as_str().len() <= MAX_ADDRESS;
         let address = &url.as_str()[..url.as_str().len().min(MAX_ADDRESS)];
         // Lists and addresses are both from strangers: a fault in matching blocks nothing.
         let matched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            matching(&engines, &AdRequest::new(address, document.as_str(), kind, method).ok()?)
-        }));
-        matched.unwrap_or_else(|_| {
-            tracing::warn!(%url, "the ad blocker failed");
+            let r = AdRequest::new(address, document.as_str(), kind, method).ok()?;
+            if by.is_some()
+                && let Some(by) = matching(&engines, &r)
+            {
+                return Some(Verdict::Blocked(by));
+            }
+            // (What a form sends stays as it is.)
+            if whole && url.query().is_some() && matches!(method, "GET" | "HEAD") {
+                return without_params(&engines, url, document.as_str(), kind, method);
+            }
             None
-        })
+        }));
+        matched
+            .unwrap_or_else(|_| {
+                tracing::warn!(%url, "the ad blocker failed");
+                None
+            })
+            .unwrap_or(Verdict::Passes)
+    }
+
+    #[cfg(test)]
+    async fn blocks(&self, url: &Url, destination: Destination, top: &Url, document: &Url, method: &str) -> Option<BlockedBy> {
+        match self.judge(url, destination, Some((top, document)), method).await {
+            Verdict::Blocked(by) => Some(by),
+            _ => None,
+        }
     }
 
     /// What to hide in a document, whatever is in it. `None` if nothing is.
@@ -508,11 +535,14 @@ impl Filters {
             let only_named = all.iter().any(|(_, r)| r.generichide);
             let exceptions: HashSet<String> = all.iter().flat_map(|(_, r)| r.exceptions.iter().cloned()).collect();
             let mut selectors: Vec<String> = Vec::new();
+            let mut styles: Vec<(String, String)> = Vec::new();
             for (c, r) in all {
+                let read = |j: &String| serde_json::from_str::<ProceduralOrActionFilter>(j).ok()?.as_css();
+                styles.extend(r.procedural_actions.iter().filter_map(read).filter(|(s, _)| !exceptions.contains(s)));
                 let mine = r.hide_selectors.into_iter();
                 selectors.extend(mine.filter(|s| !(exceptions.contains(s) || only_named && c.everywhere.contains(s))));
             }
-            Hide { selectors, exceptions, only_named }
+            Hide { selectors, styles, exceptions, only_named }
         };
         tokio::task::spawn_blocking(find).await.ok()
     }
@@ -667,6 +697,31 @@ impl Filters {
             self.0.status.lock().sum_up(dir, &kept);
         }
     }
+}
+
+/// What becomes of a request.
+#[derive(Debug)]
+pub(crate) enum Verdict {
+    Passes,
+    Blocked(BlockedBy),
+    /// It is made with this address instead: the same without some of its parameters.
+    Without(Url),
+}
+
+/// The address without the parameters that lists take out (`removeparam`), if they do.
+fn without_params(engines: &[Arc<Compiled>], url: &Url, document: &str, kind: &str, method: &str) -> Option<Verdict> {
+    let mut now = url.clone();
+    for c in engines {
+        let r = AdRequest::new(now.as_str(), document, kind, method).ok()?;
+        let Some(to) = c.engine.check_network_request_subset(&r, false, false).rewritten_url else { continue };
+        let Ok(to) = Url::parse(&to) else { continue };
+        // Nothing but the query may differ, whatever was made of it.
+        let same = |u: &Url| (u.origin(), u.path().to_string(), u.fragment().map(str::to_string));
+        if same(&to) == same(url) && to.query().is_none_or(|q| q.len() < now.query().map_or(0, str::len)) {
+            now = to;
+        }
+    }
+    (now != *url).then_some(Verdict::Without(now))
 }
 
 /// The list that blocks a request. An exception in any of them lets it pass, but for rules
@@ -1101,6 +1156,31 @@ mod tests {
         f.reload(&dir).await;
         assert_eq!(f.status().problem, None, "of a list that is gone");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parameters_are_taken_out() {
+        let f = Filters::of_rules("$removeparam=utm_source\n$removeparam=fbclid\n||shop.example^$removeparam=ref\n||ads.example^\n");
+        let page = url("https://news.example/");
+        let now = async |u: &str, top: bool, method: &str| {
+            let by = (!top).then_some((&page, &page));
+            match f.judge(&url(u), if top { Destination::Document } else { Destination::Fetch }, by, method).await {
+                Verdict::Without(u) => u.to_string(),
+                Verdict::Passes => "same".into(),
+                Verdict::Blocked(_) => "blocked".into(),
+            }
+        };
+        for top in [true, false] {
+            assert_eq!(now("https://shop.example/a?utm_source=x&b=1&ref=2&fbclid=3#h", top, "GET").await, "https://shop.example/a?b=1#h");
+            assert_eq!(now("https://other.example/?ref=2", top, "GET").await, "same");
+            assert_eq!(now("https://other.example/?fbclid=2", top, "GET").await, "https://other.example/");
+            assert_eq!(now("https://other.example/?fbclid=2", top, "POST").await, "same");
+            assert_eq!(now("https://other.example/", top, "GET").await, "same");
+        }
+        assert_eq!(now("https://ads.example/?fbclid=1", false, "GET").await, "blocked");
+        assert_eq!(now("https://ads.example/?a=1", true, "GET").await, "same", "a page of a tab is never blocked");
+        f.set_on_for(&url("https://other.example/"), false);
+        assert_eq!(now("https://other.example/?fbclid=2", true, "GET").await, "same");
     }
 
     /// Rules nobody would write are read, or not, and do no harm.

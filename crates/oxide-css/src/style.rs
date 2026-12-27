@@ -2298,10 +2298,13 @@ impl<'a> Scopes<'a> {
         let mut shared = Vec::new();
         let mut by_set: HashMap<Vec<usize>, usize> = HashMap::new();
         let mut shadows = HashMap::new();
+        // The browser's own rules are for every tree. (Scripts could tell that a closed one is
+        // styled, but not by what: they never see these sheets.)
+        let of_all = || author.iter().copied().filter(|s| s.over_all);
         for (root, list) in sheets {
             let key: Vec<usize> = list.iter().map(|s| Arc::as_ptr(s) as usize).collect();
             let i = *by_set.entry(key).or_insert_with(|| {
-                let refs: Vec<&'a Stylesheet> = list.iter().map(|s| &**s).collect();
+                let refs: Vec<&'a Stylesheet> = list.iter().map(|s| &**s).chain(of_all()).collect();
                 shared.push(PSEUDOS.map(|p| build_index(doc, &refs, ctx, p)));
                 shared.len() - 1
             });

@@ -19,6 +19,7 @@ use url::Url;
 use crate::cache::HttpCache;
 use crate::cookies::{Ask, Asker, CookieJar};
 use crate::download::{Download, Fetched, Keep};
+use crate::filter::Verdict;
 use crate::upload::{Sending, Upload};
 use crate::{HttpsMode, NetError};
 
@@ -497,16 +498,17 @@ impl NetClient {
 
     /// What of the ad blocker stops a request, if anything. `top` is the page the user is on: without
     /// one, the request is for the page itself, or the browser's own. `document` asks.
-    pub(crate) async fn is_blocked(
+    pub(crate) async fn judged(
         &self,
         url: &Url,
         destination: Destination,
         (top, document): (Option<&Url>, Option<&Url>),
         method: &Method,
-    ) -> Option<crate::filter::BlockedBy> {
+    ) -> Verdict {
         match (&self.filters, top) {
-            (Some(f), Some(top)) => f.blocks(url, destination, top, document.unwrap_or(top), method.as_str()).await,
-            _ => None,
+            (Some(f), Some(top)) => f.judge(url, destination, Some((top, document.unwrap_or(top))), method.as_str()).await,
+            (Some(f), None) if destination == Destination::Document => f.judge(url, destination, None, method.as_str()).await,
+            _ => Verdict::Passes,
         }
     }
 
@@ -771,10 +773,14 @@ impl NetClient {
         }
         loop {
             // Each address on the way, or a redirect would lead past it.
-            if let Some(by) = self.is_blocked(&url, req.destination, (req.top_level.as_ref(), req.document.as_ref()), &method).await {
-                tracing::debug!(%url, list = %by.list, "blocked");
-                *blocked.lock() = Some(by);
-                return Err(NetError::Blocked);
+            match self.judged(&url, req.destination, (req.top_level.as_ref(), req.document.as_ref()), &method).await {
+                Verdict::Passes => {}
+                Verdict::Without(shorter) => url = shorter,
+                Verdict::Blocked(by) => {
+                    tracing::debug!(%url, list = %by.list, "blocked");
+                    *blocked.lock() = Some(by);
+                    return Err(NetError::Blocked);
+                }
             }
             let by = req.asked_by.clone();
             let page = req.top_level.is_none() && method.is_safe();

@@ -161,8 +161,8 @@ impl NetClient {
         let mut ws_url = http.clone();
         ws_url.set_scheme(if secure { "wss" } else { "ws" }).map_err(|_| NetError::InvalidUrl(url.to_string()))?;
         ws_url.set_fragment(None);
-        if let Some(why) =
-            self.is_blocked(&ws_url, crate::Destination::Socket, (Some(&by.top), Some(&by.document)), &http::Method::GET).await
+        if let crate::filter::Verdict::Blocked(why) =
+            self.judged(&ws_url, crate::Destination::Socket, (Some(&by.top), Some(&by.document)), &http::Method::GET).await
         {
             self.report_blocked(&ws_url, why);
             return Err(NetError::Blocked);
