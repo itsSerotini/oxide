@@ -13,10 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **@TESTS@ passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **993 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
 | Tests per crate (after Phase 14) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: @WPT@ subtests in the pages it compares pass (§6k, §6n, §6s, §6t, §6u); CI fails when one that passed stops passing |
+| `cargo run --release -p oxide-wpt` | web platform tests: 42,779 of the 58,251 subtests in the pages it compares pass (§6k, §6n, §6s, §6t, §6u); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -1853,7 +1853,7 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 
 ### Checked
 
-- @TESTS@ tests, clippy, Rust 1.91, the benches once. Web platform tests: @WPT@ pass (36,371 of 50,686 before; IndexedDB, the Cache API, workers, streams and most of `fetch` are new), and no page that was there before passes fewer.
+- 993 tests, clippy, Rust 1.91, the benches once. Web platform tests: 42,779 of 58,251 pass (36,371 of 50,686 before; IndexedDB, the Cache API, workers, streams and most of `fetch` are new), and no page that was there before passes fewer.
 - In the release app, off-screen, light and dark: a web app of its own with IndexedDB, a module worker that loads and keeps data, and the Cache API, over several restarts; its data deleted for one site and on closing, and gone from the disk; all cookies blocked; the page saved, and opened from another place. Excalidraw kept a drawing over a restart and made its three databases. tldraw kept its document, but draws lines only as dots (24-H). MDN's to-do list stops before it opens its database, for want of `Notification` (Phase 25).
 - `scrolling-quirks-vs-nonquirks` has two frames that finish in either order, and its results are numbered as they come: the record allows for both.
 - Two reviews. What they found is fixed or in `NEXT_STEPS.md`.
