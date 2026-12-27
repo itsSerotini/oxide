@@ -91,7 +91,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
 
     ui.set_layer(LAYER_OVERLAY);
     shell.over.clear();
-    if !crate::questions::draw(ui, shell, page_area, actions) {
+    if !crate::questions::draw(ui, shell, page_area, actions) && !crate::passwords::draw::save(ui, shell, page_area, actions) {
         crate::popups::draw(ui, shell, page_area, actions);
     }
     crate::find::draw(ui, shell);
@@ -101,6 +101,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     crate::downloads::draw(ui, shell, w, h, actions);
     crate::shield::draw(ui, shell, w, h, actions);
     crate::updates::draw(ui, shell, w, h, actions);
+    crate::passwords::draw::list(ui, shell, w, h, actions);
     crate::select_popup::draw(ui, shell, w, h, actions);
     crate::pickers::draw(ui, shell, w, h, actions);
     crate::page_menu::draw(ui, shell, w, h, actions);
@@ -197,6 +198,7 @@ pub fn favicon(ui: &mut Ui, url: &str, r: Rect, bg: Color, opacity: f32) {
         u if u.starts_with("oxide://settings") => Some(Icon::Settings),
         "oxide://history" => Some(Icon::History),
         "oxide://bookmarks" => Some(Icon::Bookmark),
+        "oxide://passwords" => Some(Icon::Key),
         u if u.starts_with("oxide://") => Some(Icon::Shield),
         _ => None,
     };

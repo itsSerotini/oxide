@@ -358,7 +358,7 @@ fn rules(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action>) 
     let now = shell.settings.get("blocker.rules").to_string();
     let field = Rect::new(area.x, area.y, area.w, area.h - foot - tk.space.s2);
     let hint = "||ads.example.com^";
-    let out = text_field(ui, id("shield.rules"), field, &now, Options { hint, mono: true, lines: true });
+    let out = text_field(ui, id("shield.rules"), field, &now, Options { hint, mono: true, lines: true, ..Options::default() });
     if let Some(t) = out.changed {
         shell.shield.draft = Some(t);
     }

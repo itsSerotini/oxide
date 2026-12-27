@@ -3007,12 +3007,14 @@ dependencies = [
  "oxide-html",
  "oxide-layout",
  "oxide-net",
+ "oxide-pass",
  "pollster",
  "rfd",
  "serde_json",
  "tracing",
  "windows-sys 0.61.2",
  "winit",
+ "zeroize",
 ]
 
 [[package]]

@@ -46,6 +46,8 @@ pub(super) enum Done {
     /// Bookmarks of a file.
     Marks(Result<oxide_core::bookmark_file::Read, String>),
     WroteMarks(Result<PathBuf, String>),
+    /// What to do with a file of passwords.
+    Passwords(crate::passwords::hub::Do),
 }
 
 pub(super) struct Prefs {
@@ -133,7 +135,7 @@ impl Prefs {
     }
 
     /// Does something on a thread of its own; [`WindowState::settings_news`] has the result.
-    fn background(&self, f: impl FnOnce() -> Done + Send + 'static) {
+    pub(super) fn background(&self, f: impl FnOnce() -> Done + Send + 'static) {
         let (tx, proxy) = (self.done.0.clone(), self.proxy.clone());
         let run = move || {
             let _ = tx.send(f());
@@ -165,6 +167,7 @@ fn to_clear(s: &mut Settings, p: Option<&Profile>) -> ClearData {
         history: s.bool("exit.history"),
         cookies: s.bool("exit.cookies"),
         cache: s.bool("exit.cache"),
+        passwords: false,
         range: crate::clear_data::TimeRange::AllTime,
     }
 }
@@ -258,7 +261,7 @@ fn ending(name: &str) -> Option<&str> {
     (!start.is_empty() && (1..=10).contains(&end.len()) && end.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(end)
 }
 
-fn write_new(path: &Path, text: &str, replace: bool) -> Result<(), String> {
+pub(crate) fn write_new(path: &Path, text: &str, replace: bool) -> Result<(), String> {
     // Whole or not at all: what is there goes only once the new one is written.
     let file = if replace { path.with_added_extension("part") } else { path.to_path_buf() };
     let mut how = std::fs::OpenOptions::new();
@@ -381,6 +384,9 @@ impl WindowState {
                 Done::Chose(r) => page.unopened = r.err(),
                 Done::Files(to, paths) => self.give_files(to, paths),
                 Done::Marks(Err(e)) | Done::WroteMarks(Err(e)) => self.shell.bookmarks_page.note = Some(e),
+                Done::Passwords(what) => {
+                    self.password_action(crate::passwords::PasswordAction::Page(what));
+                }
                 Done::WroteMarks(Ok(path)) => self.shell.bookmarks_page.note = Some(format!("Written to {}", path.display())),
                 Done::Marks(Ok(read)) => self.shell.import_bookmarks(read),
                 Done::Place(id, None) => {
@@ -492,7 +498,7 @@ impl WindowState {
 
     /// Has the user choose a file or folder in a window of the system.
     #[cfg(windows)]
-    fn ask_path<T: Send + 'static>(
+    pub(super) fn ask_path<T: Send + 'static>(
         &mut self,
         set: impl FnOnce(rfd::FileDialog) -> rfd::FileDialog,
         ask: impl FnOnce(rfd::FileDialog) -> Option<T> + Send + 'static,

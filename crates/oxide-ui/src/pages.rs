@@ -108,6 +108,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
             }
             "oxide://history" => crate::library::history::draw(ui, shell, tab.id, frame, scroll, actions),
             "oxide://bookmarks" => crate::library::bookmarks::draw(ui, shell, tab.id, frame, scroll, actions),
+            "oxide://passwords" => crate::library::passwords::draw(ui, shell, tab.id, frame, scroll, actions),
             _ if matches!(tab.load, LoadState::Loaded(_)) => {
                 let before = ui.begin_zoom(zoom);
                 ui.begin_page(crate::chrome::LAYER_BASE);

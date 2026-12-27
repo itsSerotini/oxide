@@ -526,7 +526,7 @@ fn editor(
             (ui.state.focus, ui.state.focus_visible) = (Some(key), true);
         }
         let fr = Rect::new(inner.x, inner.y, inner.w, tk.size.omnibox);
-        let out = text_field(ui, key, fr, text, Options { hint, mono, lines: false });
+        let out = text_field(ui, key, fr, text, Options { hint, mono, ..Options::default() });
         if let Some(t) = out.changed.or(out.left) {
             *text = t;
         }

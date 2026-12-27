@@ -166,6 +166,8 @@ pub struct UiState {
     /// Where the control with the keyboard's focus is, whether it can be seen or not.
     pub focus_rect: Option<Rect>,
     pub fields: std::collections::HashMap<Id, crate::text_field::Field>,
+    /// How high something was that is only known once it is drawn.
+    pub heights: std::collections::HashMap<Id, f32>,
     /// Text for the clipboard.
     pub copied: Option<String>,
     /// What an input method is composing.

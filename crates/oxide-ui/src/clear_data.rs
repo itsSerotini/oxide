@@ -50,17 +50,19 @@ pub struct ClearData {
     /// And what sites keep.
     pub cookies: bool,
     pub cache: bool,
+    /// Those of Oxide's own manager.
+    pub passwords: bool,
 }
 
 impl Default for ClearData {
     fn default() -> Self {
-        ClearData { range: TimeRange::LastHour, history: true, cookies: false, cache: true }
+        ClearData { range: TimeRange::LastHour, history: true, cookies: false, cache: true, passwords: false }
     }
 }
 
 impl ClearData {
     pub fn anything(&self) -> bool {
-        self.history || self.cookies || self.cache
+        self.history || self.cookies || self.cache || self.passwords
     }
 }
 
@@ -84,7 +86,8 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
     }
 
     let pw = 440.0f32.min(w - tk.space.s12);
-    let ph = 344.0;
+    // (A private window has none of its own, and doesn't delete the others'.)
+    let ph = if shell.private { 344.0 } else { 416.0 };
     let panel = Rect::new(((w - pw) * 0.5).round(), (h * 0.2).round() - (1.0 - t) * tk.space.s2, pw, ph).scale_center(0.98 + 0.02 * t);
     ui.quad(Quad::shadow(panel.translate(0.0, 16.0), tk.radius.lg, 32.0, p.shadow.fade(t)));
     ui.quad(Quad::rect(panel, p.bg_elevated.fade(t)).radius(tk.radius.lg).border(tk.size.hairline, p.border_strong.fade(t)));
@@ -111,6 +114,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
     }
     y += tk.space.s8 + tk.space.s5;
 
+    let private = shell.private;
     let c = &mut shell.clear_data.choice;
     y += widgets::checkbox(
         ui,
@@ -130,7 +134,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
         "And what sites keep here. Signs you out of sites you signed in to in that time.",
     );
     y += tk.space.s3;
-    widgets::checkbox(
+    y += widgets::checkbox(
         ui,
         id("clear.cache"),
         Rect::new(x, y, inner_w, 0.0),
@@ -138,6 +142,17 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
         "Cached files",
         "Pages load from the network again.",
     );
+    y += tk.space.s3;
+    if !private {
+        widgets::checkbox(
+            ui,
+            id("clear.passwords"),
+            Rect::new(x, y, inner_w, 0.0),
+            &mut c.passwords,
+            "Passwords",
+            "Those kept or changed in Oxide in that time. They can't be brought back.",
+        );
+    }
 
     // Actions, bottom right: Cancel, then the primary.
     let bh = tk.space.s8;
@@ -152,6 +167,8 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
     let choice = shell.clear_data.choice;
     if widgets::button(ui, id("clear.go"), clear_r, "Clear data", true, choice.anything()) {
         shell.clear_data.open = false;
+        // (That one is chosen anew each time.)
+        shell.clear_data.choice.passwords = false;
         actions.push(Action::ClearData(choice));
     }
 }
@@ -167,6 +184,7 @@ mod tests {
         assert_eq!(TimeRange::LastWeek.since(now), Some(now - Duration::from_secs(604_800)));
         assert_eq!(TimeRange::AllTime.since(now), None);
         assert!(ClearData::default().anything());
+        assert!(!ClearData::default().passwords, "never without being asked for");
         assert!(!ClearData { history: false, cookies: false, cache: false, ..Default::default() }.anything());
     }
 }

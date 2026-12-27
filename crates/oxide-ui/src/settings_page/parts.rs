@@ -245,6 +245,25 @@ impl Page<'_, '_> {
         }
     }
 
+    // ---- passwords --------------------------------------------------------------------------------
+
+    pub(super) fn passwords(&mut self) {
+        let w = widgets::button_width(self.ui, "Open");
+        let detail = "Find, change, import and export them, and set a main password.";
+        let r = self.row("All your passwords", detail, (w, self.ui.theme.tokens.space.s8), None);
+        if widgets::button(self.ui, id("settings.passwords"), r, "Open", false, true) {
+            self.actions.push(Action::Run(Command::Passwords));
+        }
+        self.hint(
+            "Oxide's own passwords are in a file of your profile, locked with your Windows account or your main password. That keeps \
+             them from other people and other computers. It doesn't keep them from a harmful program that runs under your account.",
+        );
+        self.hint(
+            "They stay on this computer: there is no syncing yet. Google's and other managers can't be used live, but most of them \
+             write a file that Oxide can import.",
+        );
+    }
+
     // ---- buttons of the window ----------------------------------------------------------------
 
     pub(super) fn buttons(&mut self, d: &'static Def) {

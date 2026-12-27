@@ -540,7 +540,7 @@ fn nav_of(shell: &Shell, tab: TabId) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::sync::{Arc, mpsc};
 
@@ -554,19 +554,21 @@ mod tests {
 
     /// Two sites: the outer page is on `127.0.0.1`, `OTHER` in it stands for `localhost`,
     /// `OWN` for the page's own. `/file` is a file; `/late` one whose headers wait.
-    struct Bench {
-        shell: Shell,
-        loader: Loader,
-        clicks: Clicks,
-        tab: TabId,
+    pub(crate) struct Bench {
+        pub shell: Shell,
+        pub loader: Loader,
+        pub clicks: Clicks,
+        pub tab: TabId,
         release: mpsc::Sender<()>,
-        dir: std::path::PathBuf,
+        pub dir: std::path::PathBuf,
+        /// Who has the passwords.
+        pub hub: Option<crate::passwords::hub::Hub>,
         /// What pages wrote to the clipboard.
         written: Vec<String>,
     }
 
     impl Bench {
-        fn new(name: &str, outer: &'static str, inner: &'static str) -> Self {
+        pub(crate) fn new(name: &str, outer: &'static str, inner: &'static str) -> Self {
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = server.local_addr().unwrap().port();
             let (release, held) = mpsc::channel::<()>();
@@ -611,7 +613,7 @@ mod tests {
             shell.browser.take_load_requests();
             let tab = shell.browser.open_tab(&format!("http://127.0.0.1:{port}/"));
             shell.browser.activate(tab);
-            let mut b = Self { shell, loader, clicks: Clicks::default(), tab, release, dir, written: Vec::new() };
+            let mut b = Self { shell, loader, clicks: Clicks::default(), tab, release, dir, hub: None, written: Vec::new() };
             let frames = outer.matches("<iframe").count();
             b.until(|b| {
                 b.shell.page_of(b.tab).is_some_and(|(_, p)| p.title.as_deref() == Some("ready"))
@@ -621,7 +623,7 @@ mod tests {
         }
 
         /// As the window does it.
-        fn turn(&mut self) {
+        pub(crate) fn turn(&mut self) {
             self.shell.follow_history(&mut self.loader);
             for r in self.shell.browser.take_load_requests() {
                 if r.asked_by.is_none() {
@@ -631,6 +633,11 @@ mod tests {
                 self.loader.with_state(r.tab, r.nav, r.state);
             }
             for ev in self.loader.drain() {
+                if let LoadEvent::Navigate { tab, nav, post, .. } = &ev {
+                    self.passwords();
+                    let sent = self.loader.host(*tab).filter(|h| h.nav() == *nav).map(|h| h.sent());
+                    self.shell.passwords.leaves(*tab, *nav, post.is_some(), sent);
+                }
                 let ev = self.clicks.arrive(ev, &mut self.shell, &mut self.loader);
                 if let Some(LoadEvent::Site { tab, nav, ask }) = ev {
                     let done = crate::questions::ask(&mut self.shell, &mut self.clicks, (tab, nav), ask);
@@ -641,7 +648,32 @@ mod tests {
                     self.clicks.apply(ev, &mut self.shell, &mut self.loader);
                 }
             }
+            self.passwords();
             std::thread::sleep(Duration::from_millis(5));
+        }
+
+        fn passwords(&mut self) {
+            let Some(hub) = &mut self.hub else { return };
+            let loader = &self.loader;
+            let sent = |t: TabId, nav: u64| loader.host(t).filter(|h| h.nav() == nav).map(|h| h.sent());
+            let target = self.clicks.input.map(|i| i.page.0).or(Some(self.tab));
+            crate::passwords::look(&mut self.shell, &self.clicks, target, &sent);
+            hub.work(&mut self.shell);
+            hub.hear(&mut self.shell, &|(t, nav), msg| {
+                if let Some(h) = loader.host(t).filter(|h| h.nav() == nav) {
+                    h.send(msg);
+                }
+            });
+        }
+
+        /// The user does something with the list or the question.
+        pub(crate) fn password(&mut self, a: crate::passwords::PasswordAction) {
+            let loader = &self.loader;
+            self.hub.as_mut().unwrap().act(&mut self.shell, a, 0, &|(t, nav), msg| {
+                if let Some(h) = loader.host(t).filter(|h| h.nav() == nav) {
+                    h.send(msg);
+                }
+            });
         }
 
         fn site_done(&mut self, done: crate::questions::Done) {
@@ -661,7 +693,7 @@ mod tests {
         }
 
         #[track_caller]
-        fn until(&mut self, done: impl Fn(&Self) -> bool) {
+        pub(crate) fn until(&mut self, done: impl Fn(&Self) -> bool) {
             let end = Instant::now() + Duration::from_secs(20);
             while !done(self) {
                 assert!(Instant::now() < end, "timed out");
@@ -669,24 +701,24 @@ mod tests {
             }
         }
 
-        fn frame(&self) -> TabId {
+        pub(crate) fn frame(&self) -> TabId {
             self.shell.frames.all().next().expect("a frame").id
         }
 
-        fn by_id(&self, tab: TabId, id: &str) -> NodeId {
+        pub(crate) fn by_id(&self, tab: TabId, id: &str) -> NodeId {
             let doc = self.shell.page_of(tab).unwrap().1.document.clone();
             doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap()
         }
 
         /// The user clicks on an element of a page.
-        fn click(&mut self, tab: TabId, id: &str) {
+        pub(crate) fn click(&mut self, tab: TabId, id: &str) {
             let n = self.by_id(tab, id);
             self.clicks.button(&self.shell, tab, 0);
             assert!(self.loader.send(tab, HostMsg::Click(n)));
         }
 
         /// A script of a page clicks on one, without the user.
-        fn by_script(&mut self, tab: TabId, id: &str) {
+        pub(crate) fn by_script(&mut self, tab: TabId, id: &str) {
             let n = self.by_id(tab, id);
             assert!(self.loader.send(tab, HostMsg::Click(n)));
         }

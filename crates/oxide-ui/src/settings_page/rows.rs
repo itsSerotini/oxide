@@ -300,7 +300,7 @@ impl Page<'_, '_> {
         let text = self.st.drafts.get(key).cloned().unwrap_or_else(|| self.s.get(key).to_string());
         let n = (text.lines().count() + 1).clamp(3, 10) as f32;
         let r = self.under(n * tk.type_.body.line_height + tk.space.s4);
-        self.typed(key, r, Options { hint, mono: true, lines: true });
+        self.typed(key, r, Options { hint, mono: true, lines: true, ..Options::default() });
         if let Some(bad) = d.kind.bad_line(&text) {
             let shown: String = bad.chars().take(80).collect();
             self.notice(key, &format!("This line can't be used and isn't kept: {shown}"), true, &[]);

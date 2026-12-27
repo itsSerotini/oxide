@@ -26,6 +26,7 @@ pub mod notices;
 pub mod page_menu;
 pub mod pages;
 pub mod palette;
+pub mod passwords;
 pub mod pickers;
 pub mod popups;
 pub mod questions;

@@ -754,6 +754,13 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
                 rt.value_picked(node, value, done);
             }
         }
+        HostMsg::Fill(all) => {
+            for (node, text) in all {
+                if known(&node) {
+                    rt.fill(node, &text.0);
+                }
+            }
+        }
         HostMsg::Caret { node, caret, extend } => {
             if known(&node) {
                 rt.set_caret(node, caret, extend);

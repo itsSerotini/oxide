@@ -55,6 +55,10 @@ pub enum Command {
     History,
     Bookmarks,
     ToggleBookmarksBar,
+    /// The page with all passwords.
+    Passwords,
+    /// The list of passwords, at the field the user is in.
+    FillPassword,
 }
 
 impl Command {
@@ -90,6 +94,8 @@ impl Command {
         Command::History,
         Command::Bookmarks,
         Command::ToggleBookmarksBar,
+        Command::Passwords,
+        Command::FillPassword,
         Command::SavePage,
         Command::NewWindow,
         Command::NewPrivateWindow,
@@ -134,6 +140,8 @@ impl Command {
         Command::Bookmarks,
         Command::ToggleBookmarksBar,
         Command::History,
+        Command::Passwords,
+        Command::FillPassword,
         Command::SavePage,
         Command::ZoomIn,
         Command::ZoomOut,
@@ -219,6 +227,8 @@ impl Command {
             Command::History => "history",
             Command::Bookmarks => "bookmarks",
             Command::ToggleBookmarksBar => "bookmarks-bar",
+            Command::Passwords => "passwords",
+            Command::FillPassword => "fill-password",
             Command::SwitchWorkspace(0) => "workspace-1",
             Command::SwitchWorkspace(1) => "workspace-2",
             Command::SwitchWorkspace(2) => "workspace-3",
@@ -333,6 +343,8 @@ impl Command {
             Command::History => "History",
             Command::Bookmarks => "Bookmarks",
             Command::ToggleBookmarksBar => "Show / Hide Bookmarks Bar",
+            Command::Passwords => "Passwords",
+            Command::FillPassword => "Fill In a Password",
         };
         title.into()
     }
@@ -386,6 +398,7 @@ impl Command {
             Command::Find | Command::FindNext | Command::FindPrev => Icon::Search,
             Command::History => Icon::History,
             Command::Bookmarks | Command::ToggleBookmarksBar => Icon::Bookmark,
+            Command::Passwords | Command::FillPassword => Icon::Key,
         }
     }
 }

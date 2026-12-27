@@ -408,6 +408,7 @@ pub fn title_for_url(url: &str) -> String {
         u if u.starts_with("oxide://settings/") => return "Settings".into(),
         "oxide://history" => return "History".into(),
         "oxide://bookmarks" => return "Bookmarks".into(),
+        "oxide://passwords" => return "Passwords".into(),
         _ => {}
     }
     site_name(url)

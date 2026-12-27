@@ -1,5 +1,5 @@
-//! What the window keeps for the user, and shows on pages of its own: `oxide://history` and
-//! `oxide://bookmarks`, and the bar with bookmarks over the page.
+//! What the window keeps for the user, and shows on pages of its own: `oxide://history`,
+//! `oxide://bookmarks` and `oxide://passwords`, and the bar with bookmarks over the page.
 //!
 //! The window draws them itself, like the settings: no web page can open them, frame them or
 //! ask for any part of them. Titles and addresses come from sites, and are only ever drawn as
@@ -8,6 +8,7 @@
 pub mod bar;
 pub mod bookmarks;
 pub mod history;
+pub mod passwords;
 
 use oxide_gfx::{Color, Rect, TextStyle};
 

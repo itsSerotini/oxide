@@ -264,6 +264,7 @@ const PLACES: &[(&str, &str, Section)] = &[
     ("Default browser", "default browser links open other programs system windows choose", Section::General),
     ("Clear browsing data", "clear delete history cookies cache", Section::Privacy),
     ("Delete what one site keeps", "clear delete site data cookies storage databases", Section::Privacy),
+    ("All your passwords", "password find show edit import export csv main master login", Section::Passwords),
 ];
 
 /// Settings a search shows at most.
@@ -417,6 +418,7 @@ impl Page<'_, '_> {
         }
         match section {
             Section::Privacy => self.sites(),
+            Section::Passwords => self.passwords(),
             Section::Blocker => self.lists_status(),
             Section::Data => self.data(),
             _ => {}

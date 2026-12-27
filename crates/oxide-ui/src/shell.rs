@@ -26,6 +26,8 @@ pub enum WindowAction {
     ToggleFullscreen,
     /// The page of the active tab becomes a file.
     SavePage,
+    /// The list of passwords, at the field the user is in.
+    FillPassword,
 }
 
 /// Pointer activity over a page, with the element under the pointer.
@@ -162,6 +164,8 @@ pub enum Action {
     Popups(crate::popups::PopupAction),
     /// The user says what a site may do (`app.rs`).
     Question(crate::questions::QuestionAction),
+    /// The list of passwords at a field, or the question whether to keep one (`app/passwords.rs`).
+    Password(crate::passwords::PasswordAction),
     /// A DevTools request that needs the page's renderer or the loader (`app.rs`).
     DevTools(crate::devtools::DevToolsAction),
 }
@@ -212,6 +216,8 @@ pub struct Shell {
     pub tip_since: Option<(String, Instant)>,
     pub popups: crate::popups::Popups,
     pub questions: crate::questions::Questions,
+    pub passwords: crate::passwords::Passwords,
+    pub passwords_page: crate::library::passwords::PasswordsPage,
     pub zen: bool,
     pub palette: Palette,
     pub page_scroll: HashMap<TabId, f32>,
@@ -301,6 +307,8 @@ impl Shell {
             tip_since: None,
             popups: Default::default(),
             questions: Default::default(),
+            passwords: Default::default(),
+            passwords_page: Default::default(),
             zen: false,
             palette: Palette::default(),
             page_scroll: HashMap::new(),
@@ -570,6 +578,7 @@ impl Shell {
             | Action::Settings(_)
             | Action::Popups(_)
             | Action::Question(_)
+            | Action::Password(_)
             | Action::AllowPlain(_)
             | Action::PageMenu { .. }
             | Action::DevTools(_) => {}
@@ -745,10 +754,15 @@ impl Shell {
                     self.find.step(id, if cmd == Command::FindNext { 1 } else { -1 }, self.settings.bool("find.case"));
                 }
             }
-            Command::History | Command::Bookmarks => {
-                self.open_internal(if cmd == Command::History { "oxide://history" } else { "oxide://bookmarks" });
+            Command::History | Command::Bookmarks | Command::Passwords => {
+                self.open_internal(match cmd {
+                    Command::History => "oxide://history",
+                    Command::Bookmarks => "oxide://bookmarks",
+                    _ => "oxide://passwords",
+                });
                 self.focus_search = true;
             }
+            Command::FillPassword => return Some(WindowAction::FillPassword),
             Command::ToggleBookmarksBar => {
                 let on = self.settings.bool("layout.bookmarks");
                 self.settings.set("layout.bookmarks", if on { "0" } else { "1" });
@@ -883,7 +897,8 @@ impl Shell {
         let Some(id) = self.browser.workspace().active else { return };
         // Those of the window's own pages that have much in them have a field for it.
         if let Some(url) = self.browser.tab(id).filter(|t| t.is_internal()).map(|t| t.url()) {
-            self.focus_search = ["oxide://history", "oxide://bookmarks", "oxide://settings"].iter().any(|p| url.starts_with(p));
+            self.focus_search =
+                ["oxide://history", "oxide://bookmarks", "oxide://passwords", "oxide://settings"].iter().any(|p| url.starts_with(p));
             return;
         }
         // (In one of its frames or the page itself.)

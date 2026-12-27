@@ -1,0 +1,264 @@
+//! With real pages of a local server, and Oxide's own store in a folder of the test.
+#![cfg(windows)]
+
+use std::sync::Arc;
+
+use oxide_core::script::HostMsg;
+use oxide_pass::keeper::Keep;
+use oxide_pass::source::{Offer, Ready};
+use oxide_pass::verify::Verified;
+
+use super::hub::{Do, Hub};
+use super::*;
+use crate::clicks::tests::Bench;
+
+const SIGN_IN: &str = "<title>ready</title><form id=f method=post action=/page>
+    <input id=u name=user><input id=p name=pass type=password><button id=go>x</button></form>
+    <a id=away href=/page2>x</a><iframe src='OTHER/inner'></iframe>";
+
+const INNER: &str = "<title>in</title><form method=post action=/page><input id=u><input id=p type=password></form>";
+
+const SIGN_UP: &str = "<title>ready</title><div id=all><input id=u type=email>
+    <input id=a type=password autocomplete=new-password maxlength=12><input id=b type=password autocomplete=new-password>
+    <a id=go onclick=\"fetch('/page', {method: 'POST', body: 'x'}).then(() => document.getElementById('all').remove())\">x</a></div>";
+
+/// Without its name it isn't the same site.
+fn hub(b: &Bench) -> Hub {
+    let start = |dir: &std::path::Path, o| Keep::new(dir, o, Box::new(|| None), Box::new(|_| Verified::Yes));
+    Hub::new(Some(b.dir.clone()), Box::new(start), Arc::new(|| {}))
+}
+
+fn bench(name: &str, outer: &'static str) -> Bench {
+    let mut b = Bench::new(name, outer, INNER);
+    b.hub = Some(hub(&b));
+    b
+}
+
+fn value(b: &Bench, tab: TabId, id: &str) -> String {
+    let (_, p) = b.shell.page_of(tab).unwrap();
+    p.form.value(&p.document, b.by_id(tab, id))
+}
+
+/// The user clicks in a field.
+fn press(b: &mut Bench, tab: TabId, id: &str) {
+    let n = b.by_id(tab, id);
+    b.clicks.button(&b.shell, tab, 0);
+    b.loader.send(tab, HostMsg::PointerDown(Some(n), 0));
+    b.loader.send(tab, HostMsg::PointerUp(Some(n), 0));
+}
+
+/// The user types in a field.
+fn types(b: &mut Bench, tab: TabId, id: &str, text: &str) {
+    press(b, tab, id);
+    let n = b.by_id(tab, id);
+    b.until(|b| b.shell.page_of(tab).is_some_and(|(_, p)| p.form.focus == Some(n)));
+    b.loader.send(tab, HostMsg::Paste(text.into()));
+    b.until(|b| value(b, tab, id) == text);
+}
+
+fn settle(b: &mut Bench) {
+    for _ in 0..60 {
+        b.turn();
+    }
+}
+
+fn stage(b: &Bench) -> Option<Stage> {
+    b.shell.passwords.list.as_ref().map(|l| l.stage.clone())
+}
+
+fn names(b: &Bench) -> Option<Vec<String>> {
+    match stage(b)? {
+        Stage::There(Ready::Yes, all) => Some(all.into_iter().map(|c| c.username).collect()),
+        _ => None,
+    }
+}
+
+fn first(b: &Bench) -> String {
+    let Some(Stage::There(_, all)) = stage(b) else { panic!("no list") };
+    all[0].id.clone()
+}
+
+fn asked(b: &Bench) -> Option<(u64, String, String)> {
+    let s = b.shell.passwords.save_of(b.tab)?;
+    Some((s.number, s.username.clone(), s.password.show().into()))
+}
+
+fn back(b: &mut Bench) {
+    let tab = b.tab;
+    let url = b.shell.browser.tab_any(tab).unwrap().url().to_string();
+    let home = oxide_net::Url::parse(&url).unwrap().join("/").unwrap();
+    b.shell.browser.navigate(tab, home.as_str());
+    b.until(|b| {
+        b.shell.page_of(tab).is_some_and(|(_, p)| p.title.as_deref() == Some("ready")) && b.shell.frames.all().any(|f| f.page().is_some())
+    });
+}
+
+/// The way it goes: signing in, keeping the password, and signing in with it after a restart.
+#[test]
+fn a_password_is_kept_and_filled_in_again() {
+    let mut b = bench("pw-in", SIGN_IN);
+    let tab = b.tab;
+    types(&mut b, tab, "u", "ann");
+    types(&mut b, tab, "p", "sesame 1");
+    assert!(asked(&b).is_none(), "nothing was sent yet");
+    b.click(tab, "go");
+    b.until(|b| asked(b).is_some());
+    let (n, user, password) = asked(&b).unwrap();
+    assert_eq!((user.as_str(), password.as_str()), ("ann", "sesame 1"));
+    assert_eq!(b.shell.passwords.save_of(tab).unwrap().offer, Some(Offer::New));
+    b.password(PasswordAction::Save(n, None));
+    b.until(|b| asked(b).is_none());
+
+    // The file has nothing of it that can be read.
+    let file = std::fs::read(b.dir.join(oxide_pass::store::FILE)).unwrap();
+    for text in ["sesame 1", "ann", "127.0.0.1"] {
+        assert!(!file.windows(text.len()).any(|w| w == text.as_bytes()), "{text}");
+    }
+
+    // Another start.
+    b.hub = Some(hub(&b));
+    back(&mut b);
+    press(&mut b, tab, "p");
+    b.until(|b| names(b).is_some());
+    assert_eq!(names(&b).unwrap(), ["ann"]);
+    assert_eq!((value(&b, tab, "u"), value(&b, tab, "p")), (String::new(), String::new()), "not before the user chooses");
+    let id = first(&b);
+    b.password(PasswordAction::Pick(id));
+    b.until(|b| value(b, tab, "p") == "sesame 1");
+    assert_eq!(value(&b, tab, "u"), "ann");
+    assert!(b.shell.passwords.list.is_none());
+    let frame = b.frame();
+    assert_eq!(value(&b, frame, "p"), "", "only where it was chosen");
+    // It is known: nobody is asked.
+    b.click(tab, "go");
+    b.until(|b| b.shell.page_of(tab).is_some_and(|(_, p)| p.title.as_deref() == Some("page")));
+    settle(&mut b);
+    assert!(asked(&b).is_none() && b.shell.passwords.saves.is_empty());
+
+    // Another one for the same name changes what is there.
+    back(&mut b);
+    types(&mut b, tab, "u", "ann");
+    types(&mut b, tab, "p", "sesame 2");
+    b.click(tab, "go");
+    b.until(|b| asked(b).is_some());
+    assert!(matches!(b.shell.passwords.save_of(tab).unwrap().offer, Some(Offer::Change(_))));
+    // Never for this site: no more questions.
+    let n = asked(&b).unwrap().0;
+    b.password(PasswordAction::Never(n));
+    b.until(|b| b.shell.passwords.saves.is_empty());
+    back(&mut b);
+    types(&mut b, tab, "p", "sesame 3");
+    b.click(tab, "go");
+    b.until(|b| b.shell.page_of(tab).is_some_and(|(_, p)| p.title.as_deref() == Some("page")));
+    settle(&mut b);
+    assert!(b.shell.passwords.saves.is_empty());
+}
+
+/// A page of another origin in a frame has its own, and gets nothing of the page around it.
+#[test]
+fn a_frame_is_asked_about_as_what_it_is() {
+    let mut b = bench("pw-frame", SIGN_IN);
+    let (tab, frame) = (b.tab, b.frame());
+    types(&mut b, tab, "u", "ann");
+    types(&mut b, tab, "p", "outer");
+    b.click(tab, "go");
+    b.until(|b| asked(b).is_some());
+    let n = asked(&b).unwrap().0;
+    b.password(PasswordAction::Save(n, None));
+    b.until(|b| asked(b).is_none());
+    back(&mut b);
+    let _ = frame;
+    let frame = b.frame();
+    press(&mut b, frame, "p");
+    b.until(|b| names(b).is_some());
+    let l = b.shell.passwords.list.as_ref().unwrap();
+    assert!(l.origin.host() == "localhost" && l.at.tab == frame && !draw::is_worth_it(l));
+    assert_eq!(names(&b).unwrap(), Vec::<String>::new());
+
+    // The page goes elsewhere between the list and the choice: nothing is filled in there.
+    press(&mut b, tab, "p");
+    b.until(|b| names(b).is_some_and(|n| n == ["ann"]));
+    let id = first(&b);
+    let list = b.shell.passwords.list.clone().unwrap();
+    b.click(tab, "away");
+    b.until(|b| b.shell.page_of(tab).is_some_and(|(_, p)| p.title.as_deref() == Some("page")));
+    assert!(b.shell.passwords.list.is_none(), "the list goes with the page");
+    b.shell.passwords.list = Some(list);
+    b.password(PasswordAction::Pick(id));
+    settle(&mut b);
+    assert!(b.shell.passwords.list.is_none() && b.shell.passwords.filled.is_none());
+}
+
+/// Signing up on a page that sends what was typed with a script, and with a password made here.
+#[test]
+fn a_new_password_is_made_and_kept() {
+    let mut b = bench("pw-up", SIGN_UP);
+    let tab = b.tab;
+    types(&mut b, tab, "u", "ann@a.test");
+    press(&mut b, tab, "a");
+    b.until(|b| b.shell.passwords.list.as_ref().is_some_and(|l| l.made.is_some()));
+    let made = b.shell.passwords.list.as_ref().unwrap().made.clone().unwrap();
+    assert_eq!(made.show().chars().count(), 12, "as many as the field takes");
+    b.password(PasswordAction::Make);
+    b.until(|b| value(b, tab, "b") == made.show());
+    assert_eq!(value(&b, tab, "a"), made.show());
+    b.click(tab, "go");
+    b.until(|b| asked(b).is_some());
+    let (_, user, password) = asked(&b).unwrap();
+    assert_eq!((user.as_str(), password.as_str()), ("ann@a.test", made.show()));
+    // Another manager answers instead, and has nothing of Oxide's own.
+    b.password(PasswordAction::Use(Kind::None));
+    b.turn();
+    assert!(b.shell.passwords.saves.is_empty() && b.shell.settings.get("passwords.manager") == "none");
+}
+
+/// Nothing of a private window is kept, and nothing is shown there until the user asks.
+#[test]
+fn a_private_window_only_fills_when_asked() {
+    let mut b = bench("pw-private", SIGN_IN);
+    let tab = b.tab;
+    let (_, page) = b.shell.page_of(tab).unwrap();
+    let origin = Origin::of(&page.url).unwrap();
+    let entry = oxide_pass::store::Fields {
+        origin,
+        username: "ann".into(),
+        password: Secret::new("x"),
+        note: Secret::default(),
+        name: String::new(),
+    };
+    b.password(PasswordAction::Page(Do::Add(entry)));
+    b.shell.private = true;
+    press(&mut b, tab, "p");
+    let n = b.by_id(tab, "p");
+    b.until(|b| b.shell.page_of(tab).unwrap().1.form.focus == Some(n));
+    settle(&mut b);
+    assert!(b.shell.passwords.list.is_none());
+    let (nav, page) = b.shell.page_of(tab).unwrap();
+    let mut st = std::mem::take(&mut b.shell.passwords);
+    assert!(st.open(&b.shell, At { tab, nav, node: n }, &page, true));
+    b.shell.passwords = st;
+    b.until(|b| names(b).is_some());
+    let id = first(&b);
+    b.password(PasswordAction::Pick(id));
+    b.until(|b| value(b, tab, "p") == "x");
+
+    b.click(tab, "go");
+    b.until(|b| b.shell.page_of(tab).is_some_and(|(_, p)| p.title.as_deref() == Some("page")));
+    settle(&mut b);
+    assert!(b.shell.passwords.saves.is_empty() && b.shell.passwords.typed.is_empty());
+}
+
+#[test]
+fn only_secure_pages_have_passwords() {
+    let origin = |url: &str| {
+        let mut s = Settings::default();
+        let url = oxide_net::Url::parse(url).unwrap();
+        let before = allowed(&url, &s).map(|o| o.to_string());
+        s.set("passwords.plain", "1");
+        (before, allowed(&url, &s).is_some())
+    };
+    assert_eq!(origin("https://a.test/x"), (Some("https://a.test".into()), true));
+    assert_eq!(origin("http://a.test/x"), (None, true));
+    assert_eq!(origin("http://localhost:8/x"), (Some("http://localhost:8".into()), true));
+    assert_eq!(origin("about:blank"), (None, false));
+}

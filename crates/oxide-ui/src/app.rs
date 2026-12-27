@@ -4,6 +4,7 @@
 //! palette caret schedule the next one; an idle browser draws nothing.
 
 mod fit;
+mod passwords;
 mod prefs;
 
 use std::sync::Arc;
@@ -22,6 +23,8 @@ use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartC
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
+
+pub(crate) use prefs::write_new;
 
 use crate::capture::Capture;
 use crate::chrome;
@@ -164,6 +167,8 @@ struct WindowState {
     clicks: crate::clicks::Clicks,
     /// The notifications of pages.
     notices: crate::notices::Notices,
+    passwords: crate::passwords::hub::Hub,
+    copied: passwords::Copied,
     /// What was last known of a new version.
     version: Option<oxide_core::updates::State>,
     /// The change of the downloads list that was saved last.
@@ -361,7 +366,10 @@ impl App {
             }),
         );
         window.request_redraw();
+        let dir = profile.as_ref().or(base.as_ref()).map(|p| p.dir().to_path_buf());
         self.win = Some(WindowState {
+            passwords: passwords::hub(dir, capture.is_some(), self.proxy.clone()),
+            copied: passwords::Copied::default(),
             gfx,
             window,
             shell,
@@ -446,6 +454,7 @@ impl ApplicationHandler<Wake> for App {
         changed |= w.settings_news();
         changed |= w.shell.history_page.hear();
         w.notices_news();
+        changed |= w.password_news();
         // (A minimized window paints no frame that would.)
         w.apply_settings();
         // The user keeps the window for its downloads.
@@ -460,6 +469,9 @@ impl ApplicationHandler<Wake> for App {
         w.version = version;
         for ev in w.loader.drain() {
             use oxide_core::loader::LoadEvent;
+            if let LoadEvent::Navigate { tab, nav, post, .. } = &ev {
+                w.password_page_leaves(*tab, *nav, post.is_some());
+            }
             let is_frame_event = matches!(&ev, LoadEvent::Done { tab, .. } | LoadEvent::Updated { tab, .. } | LoadEvent::ImagesUpdated { tab, .. } if oxide_core::frames::is_frame(*tab));
             let Some(ev) = w.clicks.arrive(ev, &mut w.shell, &mut w.loader) else {
                 changed |= is_frame_event;
@@ -576,6 +588,7 @@ impl ApplicationHandler<Wake> for App {
             changed |= w.clicks.apply(ev, &mut w.shell, &mut w.loader);
         }
         changed |= w.blocked_now() != w.shell.shield.blocked;
+        changed |= w.look_for_passwords();
         if changed {
             w.shell.palette.invalidate();
             w.window.request_redraw();
@@ -607,6 +620,9 @@ impl ApplicationHandler<Wake> for App {
             // (Once: a window that is put away may not get to paint.)
             w.next_blink = None;
             w.window.request_redraw();
+        }
+        if let Some(w) = &mut self.win {
+            w.copied.tidy();
         }
         if let Some(w) = &mut self.win
             && w.tidy_at.is_some_and(|t| Instant::now() >= t)
@@ -706,7 +722,7 @@ impl ApplicationHandler<Wake> for App {
                 w.drop_files(at, files);
             }
         }
-        let next_of = |w: &WindowState| w.next_blink.into_iter().chain(w.tidy_at).min();
+        let next_of = |w: &WindowState| w.next_blink.into_iter().chain(w.tidy_at).chain(w.copied.due()).min();
         let mut next = self.win.as_ref().and_then(next_of);
         // Windows may not ask a window outside the desktop to paint, so a captured one also
         // paints when its picture is wanted, and every second.
@@ -765,6 +781,7 @@ impl WindowState {
         self.apply_settings();
         let now = Instant::now();
         self.shell.browser.hear(&self.shell.frames);
+        self.look_for_passwords();
         let busy = self.shell.browser.tick(now);
         let theme = self.shell.theme();
         let (w, h) = self.gfx.logical_size();
@@ -787,6 +804,7 @@ impl WindowState {
             chrome::build(&mut ui, &mut self.shell, w, h, &mut actions);
             ui.finish()
         };
+        self.shell.passwords_page.end_frame();
         self.shell.perf.build_ms = build_start.elapsed().as_secs_f32() * 1000.0;
         self.shell.settings_page.end_frame(&mut self.shell.settings);
         if let Some(text) = self.ui_state.copied.take() {
@@ -938,6 +956,8 @@ impl WindowState {
         };
         s.questions.retain(there);
         self.notices.retain(there);
+        let tab = |t: TabId| frames.get(t).is_some() || browser.tab_any(t).is_some();
+        s.passwords.retain(tab);
 
         self.shell.follow_history(&mut self.loader);
         let requests = self.shell.browser.take_load_requests();
@@ -1328,6 +1348,10 @@ impl WindowState {
                 None => self.loader.clear_site_data(),
             }
         }
+        if choice.passwords && !self.shell.private {
+            let from = since.map(|t| t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64));
+            self.password_action(crate::passwords::PasswordAction::Page(crate::passwords::hub::Do::Clear(from)));
+        }
         // Other windows have some of it in memory.
         if let Some(p) = self.profile.as_mut() {
             use oxide_core::windows::What;
@@ -1493,7 +1517,8 @@ impl WindowState {
                 }
             }
         }
-        if pressed {
+        // (A press on the list of passwords leaves the page the keyboard.)
+        if pressed && !self.password_press(pressed_page) {
             self.page_focus = pressed_page;
             if pressed_page.is_some() {
                 // Typing now goes to the page, not to a chrome control.
@@ -1621,6 +1646,7 @@ impl WindowState {
                 let done = crate::questions::answer(&mut self.shell, a);
                 return self.site_done(done);
             }
+            Action::Password(a) => return self.password_action(a),
             Action::AllowPlain(tab) => return self.allow_plain(tab),
             Action::Download(a) => return self.download_action(a, event_loop),
             Action::MarkFile(a) => return self.mark_file(a),
@@ -1726,6 +1752,7 @@ impl WindowState {
                     self.save_page(tab);
                 }
             }
+            WindowAction::FillPassword => drop(self.open_passwords()),
             WindowAction::New => open_window(Another::New),
             WindowAction::NewPrivate => open_window(Another::Private),
             WindowAction::CloseAll => self.close_all(event_loop, false, Duration::ZERO),
@@ -2080,6 +2107,10 @@ impl WindowState {
             return;
         }
 
+        if self.password_key(event) {
+            return;
+        }
+
         // A text field of the window has the keyboard, or a slider that wants the arrows.
         // (Or the bar that looks for text will: it was just asked for.)
         if self.ui_state.editing.is_some() || self.shell.find.takes_keys() || self.shell.focus_search {
@@ -2335,6 +2366,34 @@ fn set_clipboard(text: &str) {
     match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())) {
         Ok(()) => tracing::debug!(chars = text.chars().count(), "copied to the clipboard"),
         Err(e) => tracing::warn!(error = %e, "couldn't write the clipboard"),
+    }
+}
+
+/// The same for a password: it stays out of the system's history of the clipboard, and isn't
+/// sent to the user's other devices.
+fn set_clipboard_secret(text: &str) {
+    if is_unseen() {
+        return set_clipboard(text);
+    }
+    let put = arboard::Clipboard::new().and_then(|mut c| {
+        let set = c.set();
+        #[cfg(windows)]
+        let set = {
+            use arboard::SetExtWindows;
+            set.exclude_from_history().exclude_from_cloud().exclude_from_monitoring()
+        };
+        set.text(text.to_string())
+    });
+    if let Err(e) = put {
+        tracing::warn!(error = %e, "couldn't write the clipboard");
+    }
+}
+
+fn clear_clipboard() {
+    if is_unseen() {
+        *UNSEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    } else if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.clear()) {
+        tracing::warn!(error = %e, "couldn't clear the clipboard");
     }
 }
 

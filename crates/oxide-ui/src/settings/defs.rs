@@ -20,13 +20,14 @@ pub enum Section {
     Search,
     Pages,
     Privacy,
+    Passwords,
     Blocker,
     Downloads,
     Data,
 }
 
 impl Section {
-    pub const ALL: [Section; 10] = [
+    pub const ALL: [Section; 11] = [
         Section::General,
         Section::Look,
         Section::Layout,
@@ -34,6 +35,7 @@ impl Section {
         Section::Search,
         Section::Pages,
         Section::Privacy,
+        Section::Passwords,
         Section::Blocker,
         Section::Downloads,
         Section::Data,
@@ -48,6 +50,7 @@ impl Section {
             Section::Search => "Search",
             Section::Pages => "Pages",
             Section::Privacy => "Privacy and sites",
+            Section::Passwords => "Passwords",
             Section::Blocker => "Ad blocker",
             Section::Downloads => "Downloads",
             Section::Data => "Export and reset",
@@ -63,6 +66,7 @@ impl Section {
             Section::Search => Icon::Search,
             Section::Pages => Icon::Globe,
             Section::Privacy => Icon::Lock,
+            Section::Passwords => Icon::Key,
             Section::Blocker => Icon::Shield,
             Section::Downloads => Icon::Download,
             Section::Data => Icon::Copy,
@@ -79,6 +83,7 @@ impl Section {
             Section::Search => "search",
             Section::Pages => "pages",
             Section::Privacy => "privacy",
+            Section::Passwords => "passwords",
             Section::Blocker => "blocker",
             Section::Downloads => "downloads",
             Section::Data => "data",
@@ -101,6 +106,21 @@ const NOTICES_WARNING: &str = "Every site you visit can then show notifications,
 
 const CLIPBOARD_WARNING: &str = "Sites can then read what you copied elsewhere, a password for example, as soon as you click in \
                                  their page.";
+
+const MANAGERS: &[(&str, &str)] = &[("oxide", "Oxide Password Manager"), ("keepassxc", "KeePassXC"), ("none", "None")];
+const MATCH: &[(&str, &str)] = &[("exact", "Only on the very same address"), ("site", "On the whole site")];
+const LOCK: &[(&str, &str)] = &[("1", "1 minute"), ("5", "5 minutes"), ("15", "15 minutes"), ("60", "1 hour"), ("never", "Never")];
+
+const MATCH_WARNING: &str = "A password for one address of a site is then offered on all others of it, also on those that \
+                             belong to somebody else: a user's page on a site that has many.";
+
+const PLAIN_WARNING: &str = "Anyone on the way can read a password that is filled in there, and change the page so that it \
+                             goes elsewhere.";
+
+const VERIFY_WARNING: &str = "Whoever sits at this computer while you are signed in can then see, copy and export all your \
+                              passwords with a few clicks.";
+
+const LOCK_WARNING: &str = "Your main password then opens your passwords until you close the window.";
 
 const FOLDER_WARNING: &str = "Files are then kept on another computer, which sees them and that you save them.";
 
@@ -495,6 +515,76 @@ fn rows() -> Vec<(Section, Vec<Row>)> {
             ],
         ),
         (
+            Section::Passwords,
+            vec![
+                (
+                    "passwords.manager",
+                    "Password manager",
+                    "Password manager",
+                    "Where Oxide looks for passwords and keeps new ones. Changing it deletes nothing: each one keeps what it has.",
+                    "keepassxc keepass google bitwarden 1password login",
+                    Choice(MANAGERS),
+                    "oxide",
+                ),
+                (
+                    "passwords.fill",
+                    "In pages",
+                    "Show your passwords at sign-in fields",
+                    "If off, only as you press the down arrow in the field. In private windows that is always so.",
+                    "autofill login fill",
+                    Bool,
+                    "1",
+                ),
+                (
+                    "passwords.offer",
+                    "In pages",
+                    "Ask to keep new passwords",
+                    "After you have signed in, signed up or changed one. Never in private windows.",
+                    "save remember login",
+                    Bool,
+                    "1",
+                ),
+                ("passwords.match", "In pages", "Offer a password", "", "origin domain subdomain site", Choice(MATCH), "exact"),
+                (
+                    "passwords.plain",
+                    "In pages",
+                    "Also without a secure connection",
+                    "Pages of this computer always count as secure.",
+                    "http https insecure",
+                    Bool,
+                    "0",
+                ),
+                (
+                    "passwords.length",
+                    "New passwords",
+                    "Length",
+                    "Of those that Oxide makes for you. A page may allow fewer.",
+                    "generator strong random",
+                    number(8.0, 64.0, 1.0, ""),
+                    "20",
+                ),
+                ("passwords.symbols", "New passwords", "With symbols like # and ?", "", "generator strong random", Bool, "1"),
+                (
+                    "passwords.verify",
+                    "Oxide Password Manager",
+                    "Ask who you are before a password is shown",
+                    "Before you see, copy or export one: with Windows Hello, your Windows password, or your main password.",
+                    "hello fingerprint pin verify",
+                    Bool,
+                    "1",
+                ),
+                (
+                    "passwords.lock",
+                    "Oxide Password Manager",
+                    "Ask for the main password again after",
+                    "If you have set one, and haven't used your passwords for that long.",
+                    "master lock timeout",
+                    Choice(LOCK),
+                    "15",
+                ),
+            ],
+        ),
+        (
             Section::Blocker,
             vec![
                 ("blocker.on", "Ad blocker", "Block ads and trackers", "", "adblock adblocker advertising tracking", Bool, "1"),
@@ -564,6 +654,10 @@ pub fn all() -> &'static [Def] {
                     "privacy.https" => |v: &str| (v != "only").then_some(HTTPS_WARNING),
                     "privacy.notifications" => |v: &str| (v == "allow").then_some(NOTICES_WARNING),
                     "privacy.clipboard" => |v: &str| (v == "allow").then_some(CLIPBOARD_WARNING),
+                    "passwords.match" => |v: &str| (v == "site").then_some(MATCH_WARNING),
+                    "passwords.plain" => |v: &str| (v == "1").then_some(PLAIN_WARNING),
+                    "passwords.verify" => |v: &str| (v == "0").then_some(VERIFY_WARNING),
+                    "passwords.lock" => |v: &str| (v == "never").then_some(LOCK_WARNING),
                     "downloads.folder" => |v: &str| v.starts_with(['\\', '/']).then_some(FOLDER_WARNING).filter(|_| cfg!(windows)),
                     _ => no_warning,
                 };

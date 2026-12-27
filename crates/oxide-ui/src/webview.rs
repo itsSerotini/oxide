@@ -106,6 +106,11 @@ pub struct CachedLayout {
 }
 
 impl CachedLayout {
+    /// Whether it is of the page as it is now.
+    pub fn is_of(&self, page: &Arc<Page>) -> bool {
+        Arc::ptr_eq(&self.page, page)
+    }
+
     fn new(job: &LayoutJob, (list, stats): (DisplayList, LayoutStats), time: Duration) -> Self {
         let LayoutJob { nav, page, width, height, images, at, fonts, .. } = job;
         tracing::debug!(

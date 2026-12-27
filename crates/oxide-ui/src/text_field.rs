@@ -29,6 +29,18 @@ pub struct Field {
     run: u8,
     /// The caret is solid from here on, then it blinks.
     since: Option<Instant>,
+    /// A password: it doesn't stay in memory.
+    secret: bool,
+}
+
+impl Drop for Field {
+    fn drop(&mut self) {
+        if self.secret {
+            use zeroize::Zeroize;
+            self.text.zeroize();
+            self.undo.iter_mut().for_each(|u| u.0.zeroize());
+        }
+    }
 }
 
 /// The field with the keyboard, for the window.
@@ -47,6 +59,8 @@ pub struct Options<'a> {
     pub mono: bool,
     /// More than one line: Enter starts another one.
     pub lines: bool,
+    /// A password: nobody reads it over the user's shoulder, and it isn't copied.
+    pub secret: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,9 +106,31 @@ fn line_end(s: &str, i: usize) -> usize {
     s[i..].find('\n').map_or(s.len(), |j| i + j)
 }
 
+const DOT: &str = "•";
+
+fn dots(s: &str) -> String {
+    DOT.repeat(s.chars().count())
+}
+
 impl Field {
+    /// Puts dots in place of the text, which it returns.
+    fn cover(&mut self) -> String {
+        let at = |i: usize| self.text[..i].chars().count() * DOT.len();
+        (self.caret, self.anchor) = (at(self.caret), at(self.anchor));
+        let covered = dots(&self.text);
+        std::mem::replace(&mut self.text, covered)
+    }
+
+    fn uncover(&mut self, real: String) {
+        let at = |i: usize| real.char_indices().nth(i / DOT.len()).map_or(real.len(), |(j, _)| j);
+        (self.caret, self.anchor) = (at(self.caret), at(self.anchor));
+        self.text = real;
+    }
+
     fn new(text: &str, now: Instant) -> Self {
-        Field { text: text.into(), caret: text.len(), anchor: text.len(), follow: true, since: Some(now), ..Self::default() }
+        let mut f = Self::default();
+        (f.text, f.caret, f.anchor, f.follow, f.since) = (text.into(), text.len(), text.len(), true, Some(now));
+        f
     }
 
     fn selected(&self) -> std::ops::Range<usize> {
@@ -272,14 +308,15 @@ pub fn text_field(ui: &mut Ui, key: Id, r: Rect, value: &str, o: Options<'_>) ->
     // (A click elsewhere takes the focus at the end of this frame.)
     let focused = ui.state.focus == Some(key);
     let mut field = ui.state.fields.remove(&key);
-    if !focused && let Some(f) = field.take() {
-        out.left = Some(f.text);
+    if !focused && let Some(mut f) = field.take() {
+        out.left = Some(std::mem::take(&mut f.text));
         ui.wants_redraw = true;
     }
     if focused {
         ui.state.focus_rect = Some(r);
         let f = field.get_or_insert_with(|| {
             let mut f = Field::new(value, ui.now);
+            f.secret = o.secret;
             // The keyboard's way to it: what is typed takes the old text's place.
             if ui.state.focus_visible && !o.lines {
                 f.anchor = 0;
@@ -295,6 +332,7 @@ pub fn text_field(ui: &mut Ui, key: Id, r: Rect, value: &str, o: Options<'_>) ->
                     break;
                 }
                 EditKey::Enter { ctrl } if !o.lines || *ctrl => out.entered = true,
+                EditKey::Copy | EditKey::Cut if o.secret => {}
                 k => changed |= f.key(k, o.lines, &mut ui.state.copied),
             }
         }
@@ -315,11 +353,18 @@ pub fn text_field(ui: &mut Ui, key: Id, r: Rect, value: &str, o: Options<'_>) ->
     }
     let pad = tk.space.s3;
     let inner = if o.lines { r.inset_xy(pad, tk.space.s2) } else { r.inset_xy(pad, ((r.h - style.line_height) * 0.5).floor()) };
-    let shown: String = field.as_ref().map_or_else(|| value.to_string(), |f| f.text.clone());
+    // (From here on it is dots, and changes no more. The places in it move with them.)
+    let real = field.as_mut().filter(|_| o.secret).map(Field::cover);
+    let shown = match &field {
+        Some(f) => f.text.clone(),
+        None if o.secret => dots(value),
+        None => value.to_string(),
+    };
     if shown.is_empty() && ui.state.preedit.is_empty() || shown.is_empty() && !out.focused {
         ui.label(&style, o.hint, Rect::new(inner.x, inner.y, inner.w, style.line_height), p.text_tertiary, Align::Start, Some(fill));
     }
     let preedit = if out.focused { ui.state.preedit.clone() } else { String::new() };
+    let preedit = if o.secret { dots(&preedit) } else { preedit };
     let prev = ui.push_clip(Rect::new(inner.x - 2.0, inner.y, inner.w + 4.0, inner.h));
     let mut scroll = (0.0, 0.0);
     if let Some(f) = &mut field {
@@ -346,7 +391,7 @@ pub fn text_field(ui: &mut Ui, key: Id, r: Rect, value: &str, o: Options<'_>) ->
             f.go(at, !resp.press_started || ui.input.shift);
             f.word = resp.press_started && ui.input.double_click;
             if f.word {
-                (f.anchor, f.caret) = f.word_at(at);
+                (f.anchor, f.caret) = if o.secret { (0, f.text.len()) } else { f.word_at(at) };
             }
             f.since = Some(ui.now);
             // (A drag past the edge scrolls.)
@@ -400,7 +445,10 @@ pub fn text_field(ui: &mut Ui, key: Id, r: Rect, value: &str, o: Options<'_>) ->
         ui.state.editing = Some(Editing { id: key, caret, since });
     }
     ui.restore_clip(prev);
-    if let Some(f) = field {
+    if let Some(mut f) = field {
+        if let Some(real) = real {
+            f.uncover(real);
+        }
         ui.state.fields.insert(key, f);
     }
     out
@@ -419,6 +467,17 @@ mod tests {
             f.key(k, true, &mut copied);
         }
         copied
+    }
+
+    #[test]
+    fn dots_have_the_same_places() {
+        let mut f = Field::new("pässwörd", Instant::now());
+        (f.caret, f.anchor) = (3, 1);
+        let real = f.cover();
+        assert_eq!((f.text.as_str(), f.caret, f.anchor), ("••••••••", 6, 3));
+        f.caret = f.text.len();
+        f.uncover(real);
+        assert_eq!((f.text.as_str(), f.caret, f.anchor), ("pässwörd", f.text.len(), 1));
     }
 
     #[test]

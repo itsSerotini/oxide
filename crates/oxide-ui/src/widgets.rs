@@ -38,6 +38,22 @@ pub fn button_width(ui: &mut Ui, label: &str) -> f32 {
     (ui.measure(&tk.type_.title, label).width + tk.space.s8).ceil()
 }
 
+/// Text in lines of at most `w`, broken between words.
+pub fn wrap(ui: &mut Ui, style: &oxide_gfx::TextStyle, s: &str, w: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in s.split_whitespace() {
+        if let Some(last) = lines.last_mut() {
+            let longer = format!("{last} {word}");
+            if ui.measure(style, &longer).width <= w {
+                *last = longer;
+                continue;
+            }
+        }
+        lines.push(word.to_string());
+    }
+    lines
+}
+
 /// The box of a checkbox alone. Returns whether it was clicked.
 pub fn tick(ui: &mut Ui, id: Id, r: Rect, on: bool) -> bool {
     let tk = ui.theme.tokens;

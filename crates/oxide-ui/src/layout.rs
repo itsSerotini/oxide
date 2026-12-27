@@ -31,6 +31,7 @@ const BUTTONS: &[Button] = &[
     Button { name: "shield", title: "Ad blocker", icon: Icon::Shield, command: Command::AdBlocker },
     Button { name: "star", title: "Bookmark", icon: Icon::Star, command: Command::ToggleBookmark },
     Button { name: "bookmarks", title: "Bookmarks", icon: Icon::Bookmark, command: Command::Bookmarks },
+    Button { name: "passwords", title: "Passwords", icon: Icon::Key, command: Command::Passwords },
     Button { name: "history", title: "History", icon: Icon::History, command: Command::History },
     Button { name: "settings", title: "Settings", icon: Icon::Settings, command: Command::Settings },
     Button { name: "split", title: "Split view", icon: Icon::Columns, command: Command::ToggleSplit },

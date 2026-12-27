@@ -26,6 +26,16 @@ use url::Url;
 use crate::page::PageScript;
 use crate::picture::{Picture, PictureJob};
 
+/// A text that no log or error shows.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Hidden(pub String);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hidden(…)")
+    }
+}
+
 /// Input and replies for a page (browser → renderer).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostMsg {
@@ -77,6 +87,8 @@ pub enum HostMsg {
         value: Option<String>,
         done: bool,
     },
+    /// What the user chose of their user names and passwords, for these fields.
+    Fill(Vec<(NodeId, Hidden)>),
     /// A click (or drag, with `extend`) in the focused text field put the caret here.
     Caret {
         node: NodeId,

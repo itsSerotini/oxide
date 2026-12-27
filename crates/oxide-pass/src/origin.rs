@@ -55,7 +55,7 @@ impl Origin {
     /// Whether it is this computer.
     fn is_here(&self) -> bool {
         let h = self.host.as_str();
-        h == "localhost" || h.ends_with(".localhost") || h == "[::1]" || h.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback())
+        h == "localhost" || h == "[::1]" || h.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback())
     }
 
     /// The site it is of.

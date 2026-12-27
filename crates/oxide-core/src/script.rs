@@ -42,7 +42,7 @@ use crate::guard::{Budget, Events, INBOUND, MAX_URL, Outbox, REQUESTS, Rate, Tic
 use crate::ipc::{
     FetchRequest, FormPost, FromPage, MAX_FROM_PAGE, MotionUpdate, PageInit, PicturePixels, ToPage, frame, read_sized, write_frame,
 };
-pub use crate::ipc::{HostMsg, PointerAsk};
+pub use crate::ipc::{Hidden, HostMsg, PointerAsk};
 use crate::loader::{LoadEvent, Waker};
 use crate::origin::Principal;
 use crate::page::{Page, fetch_script_text};
@@ -194,6 +194,8 @@ pub struct ScriptHandle {
     nav: u64,
     child: Option<crate::sandbox::Child>,
     closing: Arc<AtomicBool>,
+    /// How often its page has sent something that isn't just a question.
+    sent: Arc<AtomicU64>,
     documents: Arc<Documents>,
     /// Its pictures, which its renderer decodes.
     images: Arc<crate::image::ImageStore>,
@@ -205,6 +207,11 @@ pub struct ScriptHandle {
 impl ScriptHandle {
     pub fn send(&self, msg: HostMsg) -> bool {
         self.to_page.send(ToPage::Host(msg))
+    }
+
+    /// How often the page has sent a form or another request with contents.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
     }
 
     /// The user chose the files at `paths` for an `<input type=file>` (`None`: none, they
@@ -468,7 +475,9 @@ pub fn spawn(
         &page,
         databases,
     );
+    let sent = Arc::new(AtomicU64::new(0));
     let broker = Broker {
+        sent: sent.clone(),
         files: documents.files.clone(),
         me: broker_tx.clone(),
         sheets_requested: Default::default(),
@@ -530,7 +539,7 @@ pub fn spawn(
             }
         })
         .ok()?;
-    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing, documents, images, principal, top })
+    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing, sent, documents, images, principal, top })
 }
 
 /// Starts `exe --renderer`, sends it the page and pumps its messages to the broker.
@@ -590,6 +599,8 @@ fn launch(
 }
 
 struct Broker {
+    /// See [`ScriptHandle::sent`].
+    sent: Arc<AtomicU64>,
     tab: TabId,
     /// The files the renderer's documents were given.
     files: Arc<Files>,
@@ -1150,6 +1161,9 @@ impl Broker {
                 let to = to.filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "about") && u.as_str().len() <= MAX_URL);
                 let Some(url) = to.map(String::from) else { return };
                 let Ok(post) = self.form(post) else { return };
+                if post.is_some() {
+                    self.sent.fetch_add(1, Ordering::Relaxed);
+                }
                 self.events.send(LoadEvent::Navigate { tab: self.tab, nav: self.nav, url, post, replace, sandbox });
                 (self.wake)();
             }
@@ -1223,7 +1237,13 @@ impl Broker {
                 self.events.send(LoadEvent::History { tab: self.tab, nav: self.nav, change });
                 (self.wake)();
             }
-            FromPage::Ask(client, ask) => self.asks.ask(client, ask, held),
+            FromPage::Ask(client, ask) => {
+                if matches!(&ask, crate::ipc::Ask::Fetch { request, .. } if !matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS"))
+                {
+                    self.sent.fetch_add(1, Ordering::Relaxed);
+                }
+                self.asks.ask(client, ask, held);
+            }
             FromPage::ClientLeft(client) => self.asks.left(client),
             FromPage::LoadScript { node, url } => {
                 let (net, tx, page, asker) =

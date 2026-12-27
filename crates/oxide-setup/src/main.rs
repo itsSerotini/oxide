@@ -203,7 +203,7 @@ mod setup {
         if !o.quiet && !dialog("Remove Oxide from this computer?", MB_YESNO | MB_ICONQUESTION) {
             return Err(Cancelled.into());
         }
-        let ask = "Delete your Oxide profile too?\n\nIt has your bookmarks, history, open tabs, cookies and saved settings. This can't be undone.\n\nFiles you downloaded stay either way.";
+        let ask = "Delete your Oxide profile too?\n\nIt has your passwords, bookmarks, history, open tabs, cookies and saved settings. This can't be undone: export your passwords first if you need them.\n\nFiles you downloaded stay either way.";
         let profile =
             if o.quiet { o.delete_profile } else { place.profile.exists() && dialog(ask, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) };
         let mut clean = closed(o.quiet, || install::remove(place))?;

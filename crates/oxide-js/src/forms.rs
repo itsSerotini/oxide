@@ -258,6 +258,11 @@ impl Runtime {
         with(|st| st.user_acted(false));
         self.call_value("__oxide_picked", &[Value::from(node.0), value.into(), Value::from(done)]);
     }
+
+    /// The browser fills a text field with what the user chose there.
+    pub fn fill(&mut self, node: NodeId, value: &str) {
+        self.call_value("__oxide_fill", &[Value::from(node.0), Value::from(value)]);
+    }
 }
 
 fn flat(files: Vec<ChosenFile>) -> Vec<Value> {
