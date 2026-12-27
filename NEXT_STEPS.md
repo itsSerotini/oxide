@@ -19,7 +19,7 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **22** ✅ | Pictures as they should be: moving, sharp, right shape | 7 | 📦 0.2.0 |
 | **23** ✅ | Find in page, history and bookmarks | 7 | |
 | **24** ✅ | Sites that keep data: IndexedDB, workers with a network | 6 | 📦 0.3.0 |
-| **25** | Private windows and permissions | 7 | |
+| **25** | Private windows, permissions and passwords | 7 | |
 | **26** | Modern CSS: container queries, rotation | 8 | 📦 0.4.0 |
 | **27** | Faster starts, less memory | 8 | |
 | **28** | Video in a window of its own, tab previews | 6 | 📦 0.5.0 |
@@ -113,7 +113,7 @@ Done on 2026-12-27, with all six small fixes: [docs/history.md](docs/history.md)
 | 24-L | "Go there" in the search of the settings opens the part, but doesn't scroll to the setting |
 | 24-M | A site that is open in several windows can go over its share by what they write at the same moment |
 
-## Phase 25: Private windows and permissions
+## Phase 25: Private windows, permissions and passwords
 
 **Big: more say over what is kept and what sites may do.** All of it is security work: a review of the whole change belongs to it.
 
@@ -121,7 +121,10 @@ Done on 2026-12-27, with all six small fixes: [docs/history.md](docs/history.md)
 |---|---|---|
 | 25-1 | Private windows | Nothing of them is left on the disk, a test looks for it, and they share no cookies with other windows |
 | 25-2 | A question before a site may do more: notifications, reading the clipboard | Asked once, kept per site, changed under Privacy and sites |
-| 25-3 | Passwords | **To be decided first:** store them ourselves (locked with the Windows account), or work with a password manager the user has |
+| 25-3 | **Oxide Password Manager**, the default: save, fill, make and change passwords | On a test site a sign-up and a sign-in work with it, over a restart; no password is in the profile in plain text, and no page gets one the user didn't choose for it |
+| 25-4 | Another password manager instead, chosen in one place | Switching takes one choice in the settings or in the list at a password field. KeePassXC works for finding, filling and saving; the parts it needs are the same ones Oxide's own goes through |
+| 25-5 | Coming and going: import and export | Files of Chrome and Google, Edge, Firefox, Bitwarden, 1Password and Apple come in, with a look before anything is kept; Oxide's go out in the form Google takes |
+| 25-6 | The skeleton for syncing with an Oxide Account | Two password stores in a test become the same through a stand-in for the server that sees only locked data. Nothing in the program goes to the network, and no button promises an account |
 
 **Small:**
 
@@ -134,6 +137,27 @@ Done on 2026-12-27, with all six small fixes: [docs/history.md](docs/history.md)
 | 25-e | The update's file can't be swapped between check and start (16-H) |
 | 25-f | The ad blocker hides in shadow trees, and knows `removeparam` and `:style()` (16-D) |
 | 25-g | The texts of the 12 licences that are only named (16-I) |
+
+**How passwords work** (decided by the user on 2026-12-27: Oxide's own by default, easy to change, ready to sync later)
+
+- **Everything goes through one interface** (`PasswordSource`: what it can do, whether it is open, find for an origin, save, change, make). Oxide's own is one of them. What a manager can't do isn't offered.
+- **Oxide's own store is a file of its own**, not part of the profile's schema. Every entry is locked by itself (AES-256-GCM or XChaCha20-Poly1305, from a library that is well known) and bound to its number, so that entries can't be swapped. The names and addresses of sites are locked too.
+- **One random key locks the store, and is itself kept in locked form by *protectors*:** the Windows account (DPAPI) from the start, a main password (Argon2id) for who wants one, and later the Oxide Account. A new protector never means that the store is written anew.
+- **What it doesn't protect from is said in the settings:** a harmful program that runs under the same Windows account can open what the Windows account opens. The main password is there for that.
+- **Showing, copying and exporting** ask for Windows Hello or the Windows password (or the main password).
+- **Only the browser process decides.** A page process says "here is a password field"; it never hears which accounts there are. The list belongs to the browser and is drawn by it. The origin is the one the browser knows (scheme, host and port), never one the page names. Nothing is filled before the user has chosen, nothing over `http:` except to this computer, and in frames of another origin only after the origin was shown.
+- **Private windows** save nothing and fill only when asked. **Agents** never get a password (`docs/ai.md`, "Secrets stay secret").
+- **For syncing:** an entry has a random number of its own, a version that counts up, the device that changed it, and a mark when it is deleted. Joining two stores is one function without a network or a clock it has to trust. The server will only ever get locked entries. There is a `SyncTarget` interface and, in tests, one that keeps things in memory.
+
+| Manager | Can another browser use it? | In Phase 25 |
+|---|---|---|
+| Oxide | It is ours | Default |
+| KeePassXC | Yes: an open protocol over a pipe of the computer, and the user says yes in KeePassXC | Yes |
+| Google | **No.** Google closed the way in to other browsers in 2021 and offers none for programs on Windows. If that changes, it is one more source | Import and export by file |
+| 1Password | Yes, through its command-line tool, with Windows Hello | Later (25-A) |
+| Bitwarden | Through its command-line tool, with the main password each time. Its local server is out: any program on the computer could ask it | Later (25-A) |
+| Proton Pass, Dashlane | Through their tools; Dashlane's only reads | Later (25-A) |
+| Windows | No common interface for passwords, only for passkeys | No |
 
 ## Phase 26: Modern CSS 📦
 
@@ -296,7 +320,7 @@ They need from earlier phases: a session of its own (25-1), questions kept per s
 | 32-b | Selected text and several tabs are given along; translate, explain, summarise in the menu, which can be changed |
 | 32-c | MCP servers of the user give it more tools, behind the rules |
 | 32-d | OpenAI's Responses format |
-| 32-e | Saved passwords as a tool, if Phase 25 brings them; off, with its warning |
+| 32-e | Saved passwords as a tool: an agent may have one filled in and never sees it; off, with its warning |
 
 ## Phase 33: Project folder, commands and scripts
 
@@ -375,5 +399,6 @@ Taken along when someone works nearby: XML documents, `moveBefore` and attribute
 
 - **Around bot checks and YouTube's 48 seconds** (13-1, 12-7): Oxide says what it is and doesn't work around such checks.
 - **Linux and macOS** (1.6): not a priority, decided by the user on 2026-12-24.
-- **Extensions, sync and WebGL:** each is as large as several phases. Worth a decision once Phase 25 is done.
+- **The Oxide Account:** passwords are made ready for it in Phase 25. It needs a server that somebody runs and pays for, so it is a decision of its own.
+- **Extensions, sync of everything else and WebGL:** each is as large as several phases. Worth a decision once Phase 25 is done.
 - **Accepted as they are:** no downloads over plain HTTP in HTTPS-only mode (16-C); a window closed more than a minute before the last one doesn't come back (19-D).
