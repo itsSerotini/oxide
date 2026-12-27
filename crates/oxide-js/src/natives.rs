@@ -176,6 +176,8 @@ pub enum HostRequest {
     Select(Option<crate::Ends>),
     /// A media element, MediaSource or SourceBuffer call for the renderer's media engine.
     Media(oxide_media::engine::Command),
+    /// Something that takes a click, or the user's yes.
+    Site(crate::permits::SiteAsk),
     /// The page wants this element shown fullscreen (`None`: it left fullscreen). The
     /// browser decides (it needs a recent user gesture) and answers a refusal with
     /// [`crate::Runtime::fullscreen_exited`].
@@ -2369,6 +2371,7 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         crate::text::NATIVES,
         crate::write::NATIVES,
         forms::NATIVES,
+        crate::permits::NATIVES,
     ]
     .concat()
 }

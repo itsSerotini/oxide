@@ -162,6 +162,8 @@ struct WindowState {
     page_menu_at: Option<(TabId, Instant, Point)>,
     /// What the user did in pages lately, and what it is good for.
     clicks: crate::clicks::Clicks,
+    /// The notifications of pages.
+    notices: crate::notices::Notices,
     /// What was last known of a new version.
     version: Option<oxide_core::updates::State>,
     /// The change of the downloads list that was saved last.
@@ -230,6 +232,7 @@ impl App {
             .as_ref()
             .or(base.as_ref())
             .and_then(prefs::of_profile)
+            .map(|rows| if private { prefs::in_private(rows) } else { rows })
             .map(|(values, sites)| Settings::of(values, sites))
             .unwrap_or_default();
         let how = match self.opening.again {
@@ -350,6 +353,13 @@ impl App {
                 let _ = p.send_event(Wake);
             }
         })));
+        let proxy = self.proxy.clone();
+        let notices = crate::notices::screen(
+            capture.is_none(),
+            Arc::new(move || {
+                let _ = proxy.send_event(Wake);
+            }),
+        );
         window.request_redraw();
         self.win = Some(WindowState {
             gfx,
@@ -379,6 +389,7 @@ impl App {
             version: None,
             page_menu_at: None,
             clicks: Default::default(),
+            notices: crate::notices::Notices::new(notices),
             downloads_saved: 0,
             page_fullscreen: None,
             page_pointer: None,
@@ -434,6 +445,7 @@ impl ApplicationHandler<Wake> for App {
         }
         changed |= w.settings_news();
         changed |= w.shell.history_page.hear();
+        w.notices_news();
         // (A minimized window paints no frame that would.)
         w.apply_settings();
         // The user keeps the window for its downloads.
@@ -465,6 +477,13 @@ impl ApplicationHandler<Wake> for App {
                     w.shell.page_menu = Some(crate::page_menu::PageMenu::new(tab, nav, link, image, at));
                     changed = true;
                 }
+                continue;
+            }
+            // Something that takes a click, or the user's yes.
+            if let LoadEvent::Site { tab, nav, ask } = ev {
+                let done = crate::questions::ask(&mut w.shell, &mut w.clicks, (tab, nav), ask);
+                changed |= done == crate::questions::Done::Asked;
+                w.site_done(done);
                 continue;
             }
             // The picker of a control: right after the user did something in that very page.
@@ -912,6 +931,13 @@ impl WindowState {
         s.drawn.retain(|t, _| !gone(t));
         let browser = &s.browser;
         s.popups.retain(|t, nav| browser.tab_any(t).is_some_and(|t| t.nav == nav));
+        let frames = &s.frames;
+        let there = |t: TabId, nav: u64| match frames.get(t) {
+            Some(f) => f.nav == nav,
+            None => browser.tab_any(t).is_some_and(|t| t.nav == nav),
+        };
+        s.questions.retain(there);
+        self.notices.retain(there);
 
         self.shell.follow_history(&mut self.loader);
         let requests = self.shell.browser.take_load_requests();
@@ -934,6 +960,58 @@ impl WindowState {
             self.loader.start_with(r.tab, r.nav, r.url, r.post, r.asked_by, media);
             self.loader.with_state(r.tab, r.nav, r.state);
         }
+    }
+
+    /// Does what came of something a page asked for, or of the user's answer.
+    fn site_done(&mut self, done: crate::questions::Done) {
+        use crate::questions::{Done, message};
+        use oxide_core::script::SiteSaid;
+        match done {
+            Done::Say(to, said) => {
+                // The page's copy of the answers is new before it hears of this one.
+                self.apply_settings();
+                self.tell_page(to, message(said));
+            }
+            Done::Read(to, id) => {
+                self.apply_settings();
+                let text = clipboard_text().filter(|t| t.len() <= oxide_core::script::MAX_CLIP).unwrap_or_default();
+                self.tell_page(to, message(SiteSaid::Clip(id, Some(text))));
+            }
+            Done::Write(to, id, text) => {
+                set_clipboard(&text);
+                self.tell_page(to, message(SiteSaid::Wrote(id, true)));
+            }
+            Done::Notify(to, id, notice, site) => {
+                let told = self.notices.show((to, id), &site, &notice, Instant::now());
+                self.tell_noticed(told);
+            }
+            Done::CloseNotice(to, id) => {
+                let told = self.notices.close((to, id));
+                self.tell_noticed(told);
+            }
+            Done::Asked | Done::Nothing => {}
+        }
+    }
+
+    fn tell_noticed(&self, told: Vec<(crate::notices::Whose, oxide_core::script::NoticeEvent)>) {
+        for ((to, id), event) in told {
+            self.tell_page(to, crate::questions::message(oxide_core::script::SiteSaid::Notice(id, event)));
+        }
+    }
+
+    /// What happened to the notification that is shown.
+    fn notices_news(&mut self) {
+        let told = self.notices.heard();
+        // The user clicked on it: they want to see its page.
+        if let Some((((tab, _), _), _)) = told.iter().find(|(_, e)| *e == oxide_core::script::NoticeEvent::Click) {
+            self.shell.browser.activate(self.shell.frames.root_of(*tab));
+            if self.window.is_minimized() == Some(true) {
+                self.window.set_minimized(false);
+            }
+            self.window.focus_window();
+            self.window.request_redraw();
+        }
+        self.tell_noticed(told);
     }
 
     /// Tells a page something, unless another is in its place by now.
@@ -1539,6 +1617,10 @@ impl WindowState {
             }
             Action::Settings(a) => return self.settings_action(a),
             Action::Popups(a) => return self.popup_action(a),
+            Action::Question(a) => {
+                let done = crate::questions::answer(&mut self.shell, a);
+                return self.site_done(done);
+            }
             Action::AllowPlain(tab) => return self.allow_plain(tab),
             Action::Download(a) => return self.download_action(a, event_loop),
             Action::MarkFile(a) => return self.mark_file(a),
@@ -2238,7 +2320,18 @@ fn is_way(k: &EditKey) -> bool {
 }
 
 /// Puts text on the system clipboard (logging, not failing, when it's unavailable).
+/// The clipboard of a window nobody sees: the real one is the user's, who is working.
+static UNSEEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn is_unseen() -> bool {
+    std::env::var_os("OXIDE_CAPTURE").is_some()
+}
+
 fn set_clipboard(text: &str) {
+    if is_unseen() {
+        *UNSEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text.into());
+        return;
+    }
     match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())) {
         Ok(()) => tracing::debug!(chars = text.chars().count(), "copied to the clipboard"),
         Err(e) => tracing::warn!(error = %e, "couldn't write the clipboard"),
@@ -2247,5 +2340,8 @@ fn set_clipboard(text: &str) {
 
 /// The system clipboard's text, if any.
 fn clipboard_text() -> Option<String> {
+    if is_unseen() {
+        return UNSEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    }
     arboard::Clipboard::new().and_then(|mut c| c.get_text()).map_err(|e| tracing::debug!(error = %e, "no clipboard text")).ok()
 }

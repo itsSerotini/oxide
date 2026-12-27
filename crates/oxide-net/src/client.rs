@@ -321,6 +321,9 @@ pub struct Policy {
     pub https: HttpsMode,
     pub cookies: CookiePolicy,
     pub autoplay: Autoplay,
+    pub notifications: Permit,
+    /// Reading it.
+    pub clipboard: Permit,
     /// Those the user reads, the best first (none: Oxide's own).
     pub languages: Vec<String>,
     /// Sites whose pages are treated otherwise ([`crate::cookies::site_of`]).
@@ -333,6 +336,8 @@ pub struct SitePolicy {
     pub https: Option<HttpsMode>,
     pub cookies: Option<CookiePolicy>,
     pub autoplay: Option<Autoplay>,
+    pub notifications: Option<Permit>,
+    pub clipboard: Option<Permit>,
 }
 
 /// What sound and video a page may start before the user does something in it.
@@ -345,9 +350,26 @@ pub enum Autoplay {
     Block,
 }
 
+/// What the user has said to something sites ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Permit {
+    /// Nothing: a page that wants it has the user asked.
+    #[default]
+    Ask,
+    Allow,
+    Block,
+}
+
 impl Policy {
     fn https_for(&self, page: &Url) -> HttpsMode {
         self.sites.get(&crate::cookies::site_of(page)).and_then(|s| s.https).unwrap_or(self.https)
+    }
+
+    /// What pages of `page`'s site may do with notifications and the clipboard.
+    pub fn permits_for(&self, page: &Url) -> (Permit, Permit) {
+        let own = self.sites.get(&crate::cookies::site_of(page));
+        let of = |site: Option<Permit>, all| site.unwrap_or(all);
+        (of(own.and_then(|s| s.notifications), self.notifications), of(own.and_then(|s| s.clipboard), self.clipboard))
     }
 
     pub fn autoplay_for(&self, page: &Url) -> Autoplay {

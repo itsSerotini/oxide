@@ -24,6 +24,7 @@ mod measure;
 mod modules;
 mod motion;
 mod natives;
+mod permits;
 mod ranges;
 mod text;
 mod worker;
@@ -51,6 +52,7 @@ pub use input::{KeyInput, Modifiers};
 pub use natives::{
     CookieStore, HistoryChange, HostRequest, LogLevel, MAX_STATE, MessageSource, MessageTarget, OpenTab, WindowAsk, WsData, may_become,
 };
+pub use permits::{MAX_CLIP, Notice, NoticeEvent, Permit, Power, SiteAsk, SiteSaid, is_secure};
 pub use ranges::Ends;
 pub use worker::{WorkerEvent, WorkerHost, WorkerInbox};
 
@@ -203,6 +205,7 @@ impl Runtime {
             (CSSOM, "cssom.js"),
             (ANIMATIONS, "animations.js"),
             (forms::FORMS, "forms.js"),
+            (permits::PERMITS, "permits.js"),
             (PRELUDE, "prelude.js"),
         ];
         if let Err(e) = engine.set_up(Setup { object: "__oxide", natives: natives::natives(), scripts }) {
@@ -935,6 +938,9 @@ pub struct Wants {
     pub autoplay: Autoplay,
     /// Nothing the page keeps may stay (`localStorage`, databases, caches).
     pub no_data: bool,
+    pub notifications: Permit,
+    /// Reading it.
+    pub clipboard: Permit,
 }
 
 impl Wants {

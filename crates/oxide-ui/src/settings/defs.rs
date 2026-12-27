@@ -90,10 +90,17 @@ const PAGE: &[(&str, &str)] = &[("newtab", "New tab page"), ("blank", "Empty pag
 const COOKIES: &[(&str, &str)] = &[("all", "Allow all"), ("no-third", "Not from other sites"), ("none", "Block all")];
 const AUTOPLAY: &[(&str, &str)] = &[("allow", "Play"), ("muted", "Play without sound"), ("block", "Don't play")];
 const POPUPS: &[(&str, &str)] = &[("ask", "Block and tell me"), ("allow", "Allow")];
+const ASKED: &[(&str, &str)] = &[("ask", "Ask me"), ("allow", "Allow"), ("block", "Never")];
 const HTTPS: &[(&str, &str)] = &[("only", "Only secure"), ("first", "Secure if possible"), ("off", "As the link says")];
 
 const HTTPS_WARNING: &str = "Pages can then come over connections that anyone on the way can read and change: \
                              passwords, messages, and what the page itself does.";
+
+const NOTICES_WARNING: &str = "Every site you visit can then show notifications, with any text in them, also those that \
+                               pretend to be something else.";
+
+const CLIPBOARD_WARNING: &str = "Sites can then read what you copied elsewhere, a password for example, as soon as you click in \
+                                 their page.";
 
 const FOLDER_WARNING: &str = "Files are then kept on another computer, which sees them and that you save them.";
 
@@ -467,6 +474,24 @@ fn rows() -> Vec<(Section, Vec<Row>)> {
                     Choice(POPUPS),
                     "ask",
                 ),
+                (
+                    "privacy.notifications",
+                    "What pages may do",
+                    "Show notifications",
+                    "Only while the page is open. Never in private windows, since Windows keeps them.",
+                    "permission notify alerts messages",
+                    Choice(ASKED),
+                    "ask",
+                ),
+                (
+                    "privacy.clipboard",
+                    "What pages may do",
+                    "Read what you copied",
+                    "And only right after you click in the page. Pasting with Ctrl+V always works.",
+                    "permission clipboard paste copy",
+                    Choice(ASKED),
+                    "ask",
+                ),
             ],
         ),
         (
@@ -537,6 +562,8 @@ pub fn all() -> &'static [Def] {
             for (key, group, title, detail, words, kind, default) in rows {
                 let warn = match key {
                     "privacy.https" => |v: &str| (v != "only").then_some(HTTPS_WARNING),
+                    "privacy.notifications" => |v: &str| (v == "allow").then_some(NOTICES_WARNING),
+                    "privacy.clipboard" => |v: &str| (v == "allow").then_some(CLIPBOARD_WARNING),
                     "downloads.folder" => |v: &str| v.starts_with(['\\', '/']).then_some(FOLDER_WARNING).filter(|_| cfg!(windows)),
                     _ => no_warning,
                 };
@@ -588,6 +615,8 @@ pub const SITE: &[(&str, &str, &str)] = &[
     ("https", "Connections", "privacy.https"),
     ("autoplay", "Sound and video", "privacy.autoplay"),
     ("popups", "Pop-ups", "privacy.popups"),
+    ("notifications", "Notifications", "privacy.notifications"),
+    ("clipboard", "Reading what you copied", "privacy.clipboard"),
 ];
 
 /// The setting for all sites that `key` differs from.

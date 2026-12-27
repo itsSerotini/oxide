@@ -14,7 +14,7 @@ use oxide_core::downloads::DownloadId;
 use oxide_core::profile::{News, Profile};
 use oxide_css::media::MediaContext;
 use oxide_net::filter::Lists;
-use oxide_net::{Autoplay, CookiePolicy, HttpsMode, Policy, SitePolicy};
+use oxide_net::{Autoplay, CookiePolicy, HttpsMode, Permit, Policy, SitePolicy};
 use winit::event_loop::EventLoopProxy;
 
 use crate::clear_data::ClearData;
@@ -146,9 +146,11 @@ impl Prefs {
     }
 }
 
+/// Settings and those of sites, as a profile has them.
+type Rows = (Vec<(String, String)>, Vec<(String, String, String)>);
+
 /// The settings a profile has, if they can be read.
-#[allow(clippy::type_complexity)]
-pub(super) fn of_profile(p: &Profile) -> Option<(Vec<(String, String)>, Vec<(String, String, String)>)> {
+pub(super) fn of_profile(p: &Profile) -> Option<Rows> {
     let told = |e: &oxide_core::profile::ProfileError| tracing::warn!(error = %e, "couldn't read the settings");
     Some((p.settings().inspect_err(told).ok()?, p.site_settings().inspect_err(told).ok()?))
 }
@@ -191,17 +193,38 @@ fn autoplay(v: &str) -> Autoplay {
     }
 }
 
+fn permit(v: &str) -> Permit {
+    match v {
+        "allow" => Permit::Allow,
+        "block" => Permit::Block,
+        _ => Permit::Ask,
+    }
+}
+
+/// The settings of a private window: what the user has allowed sites elsewhere doesn't
+/// count, what they refused does.
+pub(super) fn in_private((values, sites): Rows) -> Rows {
+    let allows = |key: &str, value: &str| value == "allow" && matches!(key, "notifications" | "clipboard");
+    (
+        values.into_iter().filter(|(k, v)| !allows(k.strip_prefix("privacy.").unwrap_or(""), v)).collect(),
+        sites.into_iter().filter(|(_, k, v)| !allows(k, v)).collect(),
+    )
+}
+
 /// What the network and the pages have to keep to.
-pub(super) fn policy(s: &Settings) -> Policy {
+pub(super) fn policy(s: &Settings, private: bool) -> Policy {
     let mut sites: std::collections::HashMap<String, SitePolicy> = Default::default();
     for (site, key, value) in s.sites() {
         let of = match key {
-            "https" | "cookies" | "autoplay" => sites.entry(site.to_string()).or_default(),
+            "https" | "cookies" | "autoplay" | "notifications" | "clipboard" => sites.entry(site.to_string()).or_default(),
             _ => continue,
         };
         match key {
             "https" => of.https = Some(https(value)),
             "cookies" => of.cookies = Some(cookies(value)),
+            // (Windows would keep them on the disk.)
+            "notifications" => of.notifications = Some(if private { Permit::Block } else { permit(value) }),
+            "clipboard" => of.clipboard = Some(permit(value)),
             _ => of.autoplay = Some(autoplay(value)),
         }
     }
@@ -209,6 +232,8 @@ pub(super) fn policy(s: &Settings) -> Policy {
         https: https(s.get("privacy.https")),
         cookies: cookies(s.get("privacy.cookies")),
         autoplay: autoplay(s.get("privacy.autoplay")),
+        notifications: if private { Permit::Block } else { permit(s.get("privacy.notifications")) },
+        clipboard: permit(s.get("privacy.clipboard")),
         languages: s.lines("page.languages").map(str::to_string).collect(),
         sites,
     }
@@ -273,7 +298,7 @@ impl WindowState {
             return;
         }
         self.prefs.applied = Some(s.revision());
-        self.loader.set_policy(policy(s));
+        self.loader.set_policy(policy(s, self.shell.private));
         if let Some(f) = &self.shell.shield.filters {
             set_filters(f, s);
         }
@@ -324,7 +349,7 @@ impl WindowState {
         if self.prefs.news.swap(false, Ordering::SeqCst)
             && let Some(p) = self.profile.as_ref().or(self.base.as_ref())
         {
-            match of_profile(p) {
+            match of_profile(p).map(|rows| if self.shell.private { in_private(rows) } else { rows }) {
                 Some((values, sites)) => changed |= self.shell.settings.replace(values, sites),
                 // What is known stays, and it tries again soon.
                 None => {
@@ -818,7 +843,7 @@ mod tests {
     #[test]
     fn settings_become_the_policy_of_the_network() {
         let mut s = Settings::default();
-        assert_eq!(policy(&s).https, HttpsMode::HttpsOnly);
+        assert_eq!(policy(&s, false).https, HttpsMode::HttpsOnly);
         for (k, v) in
             [("privacy.cookies", "no-third"), ("privacy.autoplay", "block"), ("page.languages", "pt-BR\nen"), ("privacy.https", "first")]
         {
@@ -827,7 +852,7 @@ mod tests {
         s.set_site("a.test", "https", Some("off"));
         s.set_site("a.test", "zoom", Some("150"));
         s.set_site("b.test", "zoom", Some("150"));
-        let p = policy(&s);
+        let p = policy(&s, false);
         assert_eq!((p.https, p.cookies, p.autoplay), (HttpsMode::HttpsFirst, CookiePolicy::NoThirdParty, Autoplay::Block));
         assert_eq!(p.languages, ["pt-BR", "en"]);
         assert_eq!(p.sites.len(), 1, "zoom is no matter of the network's");

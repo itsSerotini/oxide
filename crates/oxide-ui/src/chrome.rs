@@ -91,7 +91,9 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
 
     ui.set_layer(LAYER_OVERLAY);
     shell.over.clear();
-    crate::popups::draw(ui, shell, page_area, actions);
+    if !crate::questions::draw(ui, shell, page_area, actions) {
+        crate::popups::draw(ui, shell, page_area, actions);
+    }
     crate::find::draw(ui, shell);
     zoom_note(ui, shell, page_area);
     // (Text is over all else of its layer: what covers it needs one of its own.)

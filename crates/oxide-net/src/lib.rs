@@ -21,8 +21,8 @@ pub mod upload;
 pub mod websocket;
 
 pub use client::{
-    Autoplay, CacheUse, CookiePolicy, Destination, NetClient, NetObserver, NetRecord, Policy, Progress, Request, Response, SitePolicy,
-    USER_AGENT, accept_language,
+    Autoplay, CacheUse, CookiePolicy, Destination, NetClient, NetObserver, NetRecord, Permit, Policy, Progress, Request, Response,
+    SitePolicy, USER_AGENT, accept_language,
 };
 pub use cookies::Asker;
 pub use download::{Download, Fetched};

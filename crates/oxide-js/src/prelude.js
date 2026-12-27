@@ -2416,6 +2416,7 @@
   global.__oxide_wants = (languages) => {
     for (const el of mediaPlayers.values()) { const s = mediaState(el); if (s.player) mediaVolume(el, s); }
     if (languages) dispatch(global, new Event('languagechange'));
+    permits.changed();
   };
   // Elements the parser created with a source (or `autoplay`) load once scripts run.
   global.__oxide_mediaParsed = () => {
@@ -4697,6 +4698,7 @@
   };
   global.CSS = CSS;
 
+  let permits; // (`permits.js`, once all it needs is there.)
   let languageList = Object.freeze([]);
   const userLanguages = () => {
     const l = O.wants().slice(1);
@@ -4731,11 +4733,13 @@
       pdfViewerEnabled: false,
       storage: new StorageManager(),
       sendBeacon: (url, data) => { startFetch(url, { method: 'POST', body: data, mode: 'no-cors', credentials: 'include' }).catch(() => {}); return true; },
-      clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve('') },
+      get clipboard() { return permits.clipboard(); }, get permissions() { return permits.permissions; },
+      userActivation: { get isActive() { return O.recentlyUsed(); }, get hasBeenActive() { return O.wasUsed(); } },
     },
     // Whole CSS pixels, like the platform (`long`): servers reject fractional sizes.
     screen: { get width() { return viewportPx(0); }, get height() { return viewportPx(1); }, get availWidth() { return viewportPx(0); }, get availHeight() { return viewportPx(1); }, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, orientation: { type: "landscape-primary", angle: 0, addEventListener() {}, removeEventListener() {} } },
-    isSecureContext: true,
+    // (`Object.assign` would only take over what it is now.)
+    isSecureContext: undefined,
     performance,
     crypto: {
       // Every byte of the array from the OS CSPRNG (Math.random is neither secure nor
@@ -5769,6 +5773,9 @@
     },
   });
   delete global.__oxide_forms;
+  permits = global.__oxide_permits({ O, global, EventTarget, Event, DOMException, Blob, dispatch, trusted, eventHandler });
+  delete global.__oxide_permits;
+  Object.defineProperty(global, 'isSecureContext', { get: () => O.isSecure(), enumerable: true, configurable: true });
 
   // ---------------------------------------------------------------- fullscreen
   // One fullscreen element per page (no nesting). The browser shows it over the whole

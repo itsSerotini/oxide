@@ -93,6 +93,7 @@ impl Events {
                 ..
             } => s.len(),
             LoadEvent::Copy { text, .. } => text.len(),
+            LoadEvent::Site { ask: oxide_js::SiteAsk::WriteClip(_, text), .. } => text.len(),
             LoadEvent::SaveData { data, .. } => data.len(),
             LoadEvent::Navigate { post: Some(p), .. } | LoadEvent::OpenTab { post: Some(p), .. } => p.body.held(),
             // Holds a document of its own.

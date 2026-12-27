@@ -160,6 +160,8 @@ pub enum Action {
     Settings(crate::settings_page::SettingsAction),
     /// What to do about tabs a page wanted to open (`app.rs`).
     Popups(crate::popups::PopupAction),
+    /// The user says what a site may do (`app.rs`).
+    Question(crate::questions::QuestionAction),
     /// A DevTools request that needs the page's renderer or the loader (`app.rs`).
     DevTools(crate::devtools::DevToolsAction),
 }
@@ -209,6 +211,7 @@ pub struct Shell {
     pub tip: Option<(String, Option<Command>, oxide_gfx::Rect)>,
     pub tip_since: Option<(String, Instant)>,
     pub popups: crate::popups::Popups,
+    pub questions: crate::questions::Questions,
     pub zen: bool,
     pub palette: Palette,
     pub page_scroll: HashMap<TabId, f32>,
@@ -297,6 +300,7 @@ impl Shell {
             tip: None,
             tip_since: None,
             popups: Default::default(),
+            questions: Default::default(),
             zen: false,
             palette: Palette::default(),
             page_scroll: HashMap::new(),
@@ -565,6 +569,7 @@ impl Shell {
             | Action::Update(_)
             | Action::Settings(_)
             | Action::Popups(_)
+            | Action::Question(_)
             | Action::AllowPlain(_)
             | Action::PageMenu { .. }
             | Action::DevTools(_) => {}

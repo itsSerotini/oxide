@@ -52,6 +52,8 @@ pub enum HostMsg {
     Composition(Option<String>),
     /// Clipboard text the user pasted (Ctrl+V): a `paste` event, then an insertion.
     Paste(String),
+    /// The answer to [`FromPage::Site`], and what the user does with a notification.
+    Site(oxide_js::SiteSaid),
     /// The user picked option `index` (among all its options) in a `<select>`'s popup.
     SelectOption {
         node: NodeId,
@@ -493,6 +495,8 @@ pub enum FromPage {
     EvalResult(Result<String, String>),
     /// The user copied or cut text in the page: put it on the clipboard.
     Copy(String),
+    /// Something that takes a click, or the user's yes.
+    Site(oxide_js::SiteAsk),
     /// Show the picker of this control: a `<select>`'s options, a colour, a date, or the
     /// file window.
     OpenPicker(NodeId),

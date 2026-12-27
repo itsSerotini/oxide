@@ -737,6 +737,7 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
         // (Workers' go to them: see `answer_and_forward`.)
         HostMsg::Answer(_, a) => rt.answer(a),
         HostMsg::Paste(t) => rt.paste(&t),
+        HostMsg::Site(said) => rt.site_said(said),
         HostMsg::SelectOption { node, index } => {
             if known(&node) {
                 rt.select_option(node, index);
@@ -837,6 +838,7 @@ fn request(link: &dyn Link, req: HostRequest, sandbox: Option<String>) {
         HostRequest::LoadSheet { url } => FromPage::LoadSheet(url),
         HostRequest::LoadImage { url } => FromPage::LoadImage(url),
         HostRequest::Copy(text) => FromPage::Copy(text),
+        HostRequest::Site(ask) => FromPage::Site(ask),
         HostRequest::Storage { key, value } => FromPage::Storage { key, value },
         HostRequest::PostMessage { target, data, target_origin } => FromPage::PostMessage { target, data, target_origin },
         HostRequest::Scroll { x, y, smooth } => FromPage::ScrollTo { x, y, smooth },

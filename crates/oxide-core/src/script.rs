@@ -28,6 +28,7 @@ use oxide_css::{Restyler, StyleContext, Styles, Stylesheet};
 use oxide_html::NodeId;
 use oxide_js::{FetchHead, FetchResponse, LogLevel};
 pub use oxide_js::{FieldRow, KeyInput, MessageTarget, Modifiers, WindowAsk};
+pub use oxide_js::{MAX_CLIP, Notice, NoticeEvent, Permit, Power, SiteAsk, SiteSaid, is_secure};
 use oxide_net::upload::Upload;
 use oxide_net::{Asker, CacheUse, Destination, Download, NetClient, Request};
 use url::Url;
@@ -164,7 +165,23 @@ fn wants(net: &NetClient, url: &Url, top: &Url) -> oxide_js::Wants {
         oxide_net::Autoplay::Muted => oxide_js::Autoplay::Muted,
         oxide_net::Autoplay::Block => oxide_js::Autoplay::Block,
     };
-    oxide_js::Wants { languages: p.languages.clone(), autoplay, no_data: !p.keeps_data(url, top) }
+    // (A frame of another site has the page's say in nothing: the user is asked for the site
+    // they are on. The window looks at all the pages between them too.)
+    let own = url.origin().is_tuple() && url.origin() == top.origin() && oxide_js::is_secure(url);
+    let permit = |v: oxide_net::Permit| match v {
+        _ if !own => oxide_js::Permit::Block,
+        oxide_net::Permit::Ask => oxide_js::Permit::Ask,
+        oxide_net::Permit::Allow => oxide_js::Permit::Allow,
+        oxide_net::Permit::Block => oxide_js::Permit::Block,
+    };
+    let (notifications, clipboard) = p.permits_for(url);
+    oxide_js::Wants {
+        languages: p.languages.clone(),
+        autoplay,
+        no_data: !p.keeps_data(url, top),
+        notifications: permit(notifications),
+        clipboard: permit(clipboard),
+    }
 }
 
 /// Owned by the loader; dropping it closes the page's renderer (or, for a frame that
@@ -1345,6 +1362,19 @@ impl Broker {
                     (self.wake)();
                 }
             }
+            FromPage::Site(ask) => {
+                use oxide_js::SiteAsk;
+                let short = |s: &str| s.len() <= 4096;
+                let ok = match &ask {
+                    SiteAsk::WriteClip(_, text) => text.len() <= oxide_js::MAX_CLIP,
+                    SiteAsk::Notify(_, n) => [&n.title, &n.body, &n.tag].iter().all(|s| short(s)),
+                    _ => true,
+                };
+                if ok {
+                    self.events.send(LoadEvent::Site { tab: self.tab, nav: self.nav, ask });
+                    (self.wake)();
+                }
+            }
             FromPage::Fullscreen(node) => {
                 // Untrusted: only an element of this page.
                 let ok = node.is_none_or(|n| self.page.document.get_element(n).is_some());
@@ -2315,7 +2345,7 @@ mod hostile_tests {
 
         fn message(&mut self) -> FromPage {
             let (node, id) = (self.node(), self.of(&[0u32, 1, 2, u32::MAX]));
-            match self.next() % 56 {
+            match self.next() % 57 {
                 0 | 1 => {
                     // The state below names more nodes than an empty page has, which ends the
                     // browser's trust: rare, so that most pages live to send the rest.
@@ -2389,6 +2419,13 @@ mod hostile_tests {
                 17 => FromPage::EvalResult(Ok(self.text())),
                 18 => FromPage::Copy(self.text()),
                 19 => FromPage::OpenPicker(node),
+                56 => FromPage::Site(match self.next() % 5 {
+                    0 => oxide_js::SiteAsk::Power(id, oxide_js::Power::Clipboard),
+                    1 => oxide_js::SiteAsk::ReadClip(id),
+                    2 => oxide_js::SiteAsk::WriteClip(id, self.text()),
+                    3 => oxide_js::SiteAsk::Notify(id, oxide_js::Notice { title: self.text(), body: self.text(), ..Default::default() }),
+                    _ => oxide_js::SiteAsk::CloseNotice(id),
+                }),
                 34 => {
                     let part = oxide_js::BodyPart::File { id: oxide_js::FileId(self.next() as u128), start: self.next(), len: self.next() };
                     let post = Some(crate::ipc::FormPost { content_type: self.text(), body: vec![part] });

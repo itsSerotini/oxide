@@ -522,3 +522,77 @@ fn styles_are_current_and_asked_for_anywhere() {
         p.showPopover(); p.removeAttribute('popover'); color(); [before, after, heard].join('|')";
     assert_eq!(r.eval(src).unwrap(), "rgb(255, 0, 0)|rgb(0, 255, 0)|2");
 }
+
+#[test]
+fn pages_are_told_what_the_user_has_allowed() {
+    use crate::{Permit, Power, SiteAsk, SiteSaid};
+    let mut r = page("<body><p id=p>x</p></body>");
+    let p = find(&r, "p");
+    let asked = |r: &mut Runtime| -> Vec<SiteAsk> {
+        r.take_requests().into_iter().filter_map(|q| if let HostRequest::Site(a) = q { Some(a) } else { None }).collect()
+    };
+    is(&mut r, "[isSecureContext, Notification.permission, typeof navigator.clipboard].join()", "true,default,object");
+    run(
+        &mut r,
+        "window.got = []; navigator.permissions.query({ name: 'notifications' }).then((s) => { got.push(s.state); s.onchange = () => got.push('now ' + s.state); });",
+    );
+    run(
+        &mut r,
+        "navigator.permissions.query({ name: 'nonsense' }).catch((e) => got.push(e.name)); navigator.permissions.query({ name: 'camera' }).then((s) => got.push(s.state));",
+    );
+    settle(&mut r);
+    is(&mut r, "got.sort().join()", "TypeError,denied,prompt");
+    // Without the user nobody is asked.
+    run(
+        &mut r,
+        "got = []; Notification.requestPermission((s) => got.push(s)); navigator.clipboard.writeText('x').catch((e) => got.push(e.name));",
+    );
+    settle(&mut r);
+    assert_eq!(asked(&mut r), []);
+    is(&mut r, "got.sort().join()", "NotAllowedError,default");
+    r.click(p);
+    run(
+        &mut r,
+        "got = []; Notification.requestPermission().then((s) => got.push(s)); navigator.clipboard.writeText(5).then(() => got.push('written')); navigator.clipboard.readText().then((s) => got.push(s))",
+    );
+    let all = asked(&mut r);
+    let [SiteAsk::Power(a, Power::Notifications), SiteAsk::WriteClip(b, text), SiteAsk::ReadClip(c)] = &all[..] else { panic!("{all:?}") };
+    assert_eq!(text, "5");
+    r.set_wants(crate::Wants { notifications: Permit::Allow, ..Default::default() });
+    for said in
+        [SiteSaid::Power(*a, Permit::Allow), SiteSaid::Wrote(*b, true), SiteSaid::Clip(*c, Some("there".into())), SiteSaid::Clip(*c, None)]
+    {
+        r.site_said(said);
+    }
+    settle(&mut r);
+    is(&mut r, "got.join()", "now granted,granted,written,there");
+    run(
+        &mut r,
+        "got = []; const n = new Notification('T', { body: 'B', tag: 't' }); for (const e of ['show', 'click', 'close']) n.addEventListener(e, (e) => got.push(e.type + e.isTrusted)); n.close();",
+    );
+    let all = asked(&mut r);
+    let [SiteAsk::Notify(id, notice), SiteAsk::CloseNotice(same)] = &all[..] else { panic!("{all:?}") };
+    assert_eq!((&*notice.title, &*notice.body, id), ("T", "B", same));
+    for e in [crate::NoticeEvent::Show, crate::NoticeEvent::Close, crate::NoticeEvent::Click] {
+        r.site_said(SiteSaid::Notice(*id, e));
+    }
+    is(&mut r, "got.join()", "showtrue,closetrue");
+}
+
+#[test]
+fn addresses_that_nobody_can_change_on_the_way() {
+    for (url, secure) in [
+        ("https://a.test/", true),
+        ("http://a.test/", false),
+        ("http://localhost:80/", true),
+        ("http://a.localhost/", true),
+        ("http://127.0.0.9/", true),
+        ("http://[::1]/", true),
+        ("http://localhost.a.test/", false),
+        ("http://192.168.0.1/", false),
+        ("data:text/html,x", false),
+        ("file:///c:/x", false),
+    ] {
+        assert_eq!(crate::is_secure(&url::Url::parse(url).unwrap()), secure, "{url}");
+    }
+}

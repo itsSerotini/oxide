@@ -143,6 +143,13 @@ pub enum LoadEvent {
         nav: u64,
         text: String,
     },
+    /// The page wants something that takes a click, or the user's yes. The UI decides
+    /// (checked by the broker: none of it is too long).
+    Site {
+        tab: TabId,
+        nav: u64,
+        ask: oxide_js::SiteAsk,
+    },
     /// The page asks to show the picker of a control (see [`crate::page::Control`]). The UI does so only as the user acts in that page.
     OpenPicker {
         tab: TabId,

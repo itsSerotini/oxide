@@ -561,6 +561,8 @@ mod tests {
         tab: TabId,
         release: mpsc::Sender<()>,
         dir: std::path::PathBuf,
+        /// What pages wrote to the clipboard.
+        written: Vec<String>,
     }
 
     impl Bench {
@@ -609,7 +611,7 @@ mod tests {
             shell.browser.take_load_requests();
             let tab = shell.browser.open_tab(&format!("http://127.0.0.1:{port}/"));
             shell.browser.activate(tab);
-            let mut b = Self { shell, loader, clicks: Clicks::default(), tab, release, dir };
+            let mut b = Self { shell, loader, clicks: Clicks::default(), tab, release, dir, written: Vec::new() };
             let frames = outer.matches("<iframe").count();
             b.until(|b| {
                 b.shell.page_of(b.tab).is_some_and(|(_, p)| p.title.as_deref() == Some("ready"))
@@ -630,11 +632,32 @@ mod tests {
             }
             for ev in self.loader.drain() {
                 let ev = self.clicks.arrive(ev, &mut self.shell, &mut self.loader);
+                if let Some(LoadEvent::Site { tab, nav, ask }) = ev {
+                    let done = crate::questions::ask(&mut self.shell, &mut self.clicks, (tab, nav), ask);
+                    self.site_done(done);
+                    continue;
+                }
                 if let Some(ev) = ev.and_then(|ev| self.clicks.windows(ev, &mut self.shell, &mut self.loader, &mut false)) {
                     self.clicks.apply(ev, &mut self.shell, &mut self.loader);
                 }
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+
+        fn site_done(&mut self, done: crate::questions::Done) {
+            use crate::questions::{Done, message};
+            use oxide_core::script::{NoticeEvent, SiteSaid};
+            let (to, said) = match done {
+                Done::Say(to, said) => (to, said),
+                Done::Read(to, id) => (to, SiteSaid::Clip(id, Some("copied".into()))),
+                Done::Write(to, id, text) => {
+                    self.written.push(text);
+                    (to, SiteSaid::Wrote(id, true))
+                }
+                Done::Notify(to, id, ..) => (to, SiteSaid::Notice(id, NoticeEvent::Show)),
+                _ => return,
+            };
+            self.loader.send(to.0, message(said));
         }
 
         #[track_caller]
@@ -682,6 +705,106 @@ mod tests {
             self.loader.downloads().close_all();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    const ASKS: &str = "<title>ready</title><p id=text>x</p>
+        <a id=notify onclick=\"Notification.requestPermission().then((p) => { document.title = 'n ' + p })\">x</a>
+        <a id=read onclick=\"navigator.clipboard.readText().then((t) => { document.title = 'r ' + t }, (e) => { document.title = 'r ' + e.name })\">x</a>
+        <a id=write onclick=\"navigator.clipboard.writeText('mine').then(() => { document.title = 'written' }, (e) => { document.title = 'w ' + e.name })\">x</a>
+        <iframe name=f src='OTHER/inner'></iframe><iframe name=g src='OWN/inner'></iframe>";
+
+    const INNER_ASKS: &str = "<title>in</title>
+        <a id=notify onclick=\"Notification.requestPermission().then((p) => { document.title = 'n ' + p })\">x</a>
+        <a id=read onclick=\"navigator.clipboard.readText().then((t) => { document.title = 'r ' + t }, (e) => { document.title = 'r ' + e.name })\">x</a>";
+
+    /// The user is asked for the site they are on, once, after a click; and what they say
+    /// counts from then on.
+    #[test]
+    fn a_page_may_do_more_once_the_user_has_said_so() {
+        use crate::questions::{QuestionAction, Said, answer};
+        use oxide_core::script::Power;
+        let mut b = Bench::new("asks", ASKS, INNER_ASKS);
+        let tab = b.tab;
+        let nav = b.shell.page_of(tab).unwrap().0;
+        let asked = |b: &Bench| b.shell.questions.of(tab, nav).map(|q| (q.power, q.site.clone()));
+        // By itself a page gets nobody asked, whatever its scripts say of clicks.
+        b.by_script(tab, "notify");
+        b.until(|b| b.title(tab) == "n default");
+        b.run(tab, "document.title = 'x'");
+        b.by_script(tab, "read");
+        b.until(|b| b.title(tab) == "r NotAllowedError");
+        assert_eq!(asked(&b), None);
+        b.click(tab, "notify");
+        b.until(|b| asked(b) == Some((Power::Notifications, "127.0.0.1".into())));
+        let q = b.shell.questions.number(tab, nav).unwrap();
+        let done = answer(&mut b.shell, QuestionAction(q, Said::Allow));
+        let policy = oxide_net::Policy { notifications: oxide_net::Permit::Allow, ..Default::default() };
+        b.loader.set_policy(oxide_net::Policy { https: oxide_net::HttpsMode::Permissive, ..policy });
+        b.site_done(done);
+        b.until(|b| b.title(tab) == "n granted");
+        assert_eq!(b.shell.settings.of_site("127.0.0.1", "notifications"), Some("allow"));
+        b.run(tab, "new Notification('hello').onshow = () => { document.title = 'shown ' + Notification.permission }");
+        b.until(|b| b.title(tab) == "shown granted");
+        // Closing the question is no answer, and it doesn't come back on this page.
+        b.click(tab, "read");
+        b.until(|b| asked(b) == Some((Power::Clipboard, "127.0.0.1".into())));
+        let q = b.shell.questions.number(tab, nav).unwrap();
+        let done = answer(&mut b.shell, QuestionAction(q, Said::Nothing));
+        b.run(tab, "document.title = 'x'");
+        b.site_done(done);
+        b.until(|b| b.title(tab) == "r NotAllowedError");
+        assert_eq!(b.shell.settings.of_site("127.0.0.1", "clipboard"), None);
+        b.run(tab, "document.title = 'x'");
+        b.click(tab, "read");
+        b.until(|b| b.title(tab) == "r NotAllowedError");
+        // Once allowed it still takes a click.
+        b.shell.settings.set_site("127.0.0.1", "clipboard", Some("allow"));
+        b.click(tab, "read");
+        b.until(|b| b.title(tab) == "r copied");
+        b.clicks.forget();
+        b.run(tab, "document.title = 'x'");
+        b.by_script(tab, "read");
+        b.until(|b| b.title(tab) == "r NotAllowedError");
+        // Refused for good.
+        b.shell.settings.set_site("127.0.0.1", "clipboard", Some("block"));
+        b.run(tab, "document.title = 'x'");
+        b.click(tab, "read");
+        b.until(|b| b.title(tab) == "r NotAllowedError");
+    }
+
+    #[test]
+    fn frames_of_other_sites_have_nobody_asked() {
+        let mut b = Bench::new("asks-frames", ASKS, INNER_ASKS);
+        let (tab, f, g) = (b.tab, b.frame_named("f"), b.frame_named("g"));
+        let nav = b.shell.page_of(tab).unwrap().0;
+        b.click(f, "read");
+        b.until(|b| b.title(f) == "r NotAllowedError");
+        b.click(f, "notify");
+        b.until(|b| b.title(f) == "n denied");
+        assert!(b.shell.questions.of(tab, nav).is_none());
+        b.shell.settings.set_site("localhost", "clipboard", Some("allow"));
+        b.run(f, "document.title = 'x'");
+        b.click(f, "read");
+        b.settle();
+        assert_eq!(b.title(f), "r NotAllowedError", "whatever is allowed to that site itself");
+        // One of the page's own origin is the page.
+        b.click(g, "notify");
+        b.until(|b| b.shell.questions.of(tab, nav).is_some());
+        // The question goes with the page.
+        b.shell.questions.retain(|t, _| t != g);
+        assert!(b.shell.questions.of(tab, nav).is_none());
+    }
+
+    #[test]
+    fn writing_to_the_clipboard_takes_a_click() {
+        let mut b = Bench::new("writes", ASKS, INNER_ASKS);
+        let tab = b.tab;
+        b.by_script(tab, "write");
+        b.until(|b| b.title(tab) == "w NotAllowedError");
+        assert!(b.written.is_empty());
+        b.click(tab, "write");
+        b.until(|b| b.title(tab) == "written");
+        assert_eq!(b.written, ["mine"]);
     }
 
     const OTHER: &str = "<title>ready</title><p id=text>x</p><iframe src='OTHER/inner'></iframe>";
