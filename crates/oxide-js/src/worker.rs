@@ -79,7 +79,7 @@ pub enum WorkerEvent {
     /// A message for a port the page owns.
     Port { port: u64, data: String, ports: Vec<u64>, buffers: Vec<Memory> },
     /// An uncaught error in the worker, or (`load`) its script couldn't be fetched.
-    Error { worker: u32, message: String, filename: String, load: bool },
+    Error { worker: u32, message: String, filename: String, at: (u32, u32), load: bool },
 }
 
 /// Where a worker hears what became of its requests.
@@ -450,7 +450,7 @@ fn run(hub: &Arc<Hub>, mut init: Init, tx: Sender<ToWorker>, rx: Receiver<ToWork
     };
     match source {
         Ok(src) => {
-            let ran = if module { run_module(&mut engine, &modules, &src, &url) } else { eval(&mut engine, &src, url.as_str()) };
+            let ran = if module { run_module(&mut engine, &modules, &src, &url) } else { run_script(&mut engine, &src, url.as_str()) };
             if let Err(e) = ran {
                 report(&mut engine, &e);
             }
@@ -458,7 +458,7 @@ fn run(hub: &Arc<Hub>, mut init: Init, tx: Sender<ToWorker>, rx: Receiver<ToWork
         }
         Err(e) => {
             hub.host.log(LogLevel::Error, format!("Failed to load worker script {url}: {e}"));
-            hub.host.to_page(WorkerEvent::Error { worker: id, message: e, filename: url.to_string(), load: true });
+            hub.host.to_page(WorkerEvent::Error { worker: id, message: e, filename: url.to_string(), at: (0, 0), load: true });
             return;
         }
     }
@@ -543,6 +543,12 @@ fn due_timers(now: Instant) -> Vec<u32> {
     })
 }
 
+/// The worker's own script: what it throws is reported with its place.
+fn run_script(engine: &mut Engine, src: &str, name: &str) -> Result<(), String> {
+    let script = engine.compile(src, name)?;
+    engine.run_reporting(&script, "__oxide_uncaught")
+}
+
 fn eval(engine: &mut Engine, src: &str, name: &str) -> Result<(), String> {
     let script = engine.compile(src, name)?;
     engine.run(&script).map(|_| ())
@@ -576,15 +582,15 @@ fn report(engine: &mut Engine, message: &str) {
     let args = [Value::from(message), Value::from(url.as_str()), Value::from(0), Value::from(0)];
     let forward = engine.call("__oxide_error", &args).map_or(true, |v| v == Value::Undefined || v.truthy());
     if forward {
-        forward_uncaught(&hub, id, &url, message, "");
+        forward_uncaught(&hub, id, &url, message, "", (0, 0));
     }
 }
 
 /// Logs an error the worker didn't handle and fires it at the page's `Worker` object.
-fn forward_uncaught(hub: &Hub, id: u32, url: &str, message: &str, stack: &str) {
+fn forward_uncaught(hub: &Hub, id: u32, url: &str, message: &str, stack: &str, at: (u32, u32)) {
     let stack = if stack.is_empty() { String::new() } else { format!("\n{stack}") };
     hub.host.log(LogLevel::Error, format!("Uncaught {message} (worker {url}){stack}"));
-    hub.host.to_page(WorkerEvent::Error { worker: id, message: message.to_string(), filename: url.to_string(), load: false });
+    hub.host.to_page(WorkerEvent::Error { worker: id, message: message.to_string(), filename: url.to_string(), at, load: false });
 }
 
 /// Port ids (a flat array of numbers) from a script.
@@ -747,13 +753,14 @@ fn import_script(c: &mut Call) -> Result<Value> {
     }
 }
 
-/// `uncaught(message, stack)`: worker.js caught an error in a task, fired `error` at the
+/// `uncaught(message, stack, file, line, column)`: worker.js caught an error in a task, fired `error` at the
 /// global, and nothing cancelled it.
 fn uncaught(c: &mut Call) -> Result<Value> {
     let message = c.str(0)?;
     let stack = c.str(1)?;
     let (hub, id, url) = with(|st| (st.hub.clone(), st.init.id, st.init.url.to_string()));
-    forward_uncaught(&hub, id, &url, &message, &stack);
+    let file = c.str(2).ok().filter(|f| !f.is_empty()).unwrap_or(url);
+    forward_uncaught(&hub, id, &file, &message, &stack, (num_arg(c, 3) as u32, num_arg(c, 4) as u32));
     Ok(Value::Undefined)
 }
 

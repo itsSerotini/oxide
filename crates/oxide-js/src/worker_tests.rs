@@ -227,6 +227,31 @@ fn errors_reach_the_worker_object() {
     assert_eq!(p.rt.eval("leaked").unwrap(), "false");
 }
 
+/// Errors say where they are, in the worker and at the page.
+#[test]
+fn errors_say_where_they_are() {
+    let mut p = page(&[
+        ("https://example.test/app/own.js", "onerror = (m, f, l, c, e) => { postMessage([f.split('/').pop(), l, e]); };\n\n  throw 'thrown';"),
+        ("https://example.test/app/lib.js", "\n\n\nnull.x;"),
+        ("https://example.test/app/imports.js", "importScripts('lib.js');"),
+        ("https://example.test/app/later.js", "setTimeout(() => {\n throw new Error('later'); });"),
+    ]);
+    p.run(
+        "window.said = {};
+         const place = (n) => (e) => { said[n] = [e.filename.split('/').pop(), e.lineno, String(e)].join(); e.preventDefault(); };
+         const own = new Worker('own.js');
+         own.onmessage = (e) => { said.own = e.data.join(); };
+         new Worker('imports.js').onerror = place('imports');
+         new Worker('later.js').onerror = place('later');
+         try { own.postMessage(); } catch (e) { said.none = e.name; }",
+    );
+    p.until("Object.keys(said).length === 4");
+    assert_eq!(
+        p.rt.eval("[said.own, said.imports, said.later, said.none, own].join(' | ')").unwrap(),
+        "own.js,3,thrown | lib.js,4,[object ErrorEvent] | later.js,2,[object ErrorEvent] | TypeError | [object Worker]"
+    );
+}
+
 #[test]
 fn terminate_stops_a_worker_and_cross_origin_scripts_are_refused() {
     let mut p = page(&[("https://example.test/app/tick.js", "setInterval(() => postMessage(1), 1);")]);

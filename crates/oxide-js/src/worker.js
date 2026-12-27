@@ -289,8 +289,12 @@
 
   // Re-entrancy guard prevents an error inside an `onerror` handler from recursing forever.
   let reportingError = false;
-  function reportError(e) {
+  function reportError(e, file, line, column) {
     const msg = fmt(e);
+    if (file === undefined) {
+      const at = /(?:\(|at )([^\s()]+):(\d+):(\d+)\)?/.exec((e && e.stack) || '') || [];
+      [file, line, column] = [at[1] || workerHref, Number(at[2]) || 0, Number(at[3]) || 0];
+    }
     if (reportingError) {
       O.log('error', 'Uncaught ' + msg + (e && e.stack ? '\n' + e.stack : ''));
       return;
@@ -300,15 +304,15 @@
       const ev = new ErrorEvent('error', {
         cancelable: true,
         message: msg,
-        filename: workerHref,
-        lineno: 0,
-        colno: 0,
+        filename: file,
+        lineno: line,
+        colno: column,
         error: e,
       });
       ev.isTrusted = true;
       if (dispatchGlobalEvent(ev)) {
         // Not handled in the worker: log it and fire it at the page's Worker object.
-        O.uncaught(msg, e && e.stack ? String(e.stack) : '');
+        O.uncaught(msg, e && e.stack ? String(e.stack) : '', file, line, column);
       }
     } finally {
       reportingError = false;
@@ -648,6 +652,10 @@
     }
   }
 
+  for (const c of [ErrorEvent, MessageEvent, WorkerLocation, WorkerNavigator]) {
+    Object.defineProperty(c.prototype, Symbol.toStringTag, { value: c.name, configurable: true });
+  }
+
   // ---------------------------------------------------------------- scopes & globals
   class WorkerGlobalScope extends EventTarget {}
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
@@ -746,6 +754,12 @@
 
   def(global, '__oxide_portMessage', function (portId, json, ports, buffers) {
     messaging.deliverPortMessage(portId, json, ports, buffers);
+  });
+
+  // What the worker's own script threw, and where. (True: it has been dealt with.)
+  def(global, '__oxide_uncaught', function (e, file, line, column) {
+    reportError(e, String(file ?? workerHref), line, column);
+    return true;
   });
 
   def(global, '__oxide_error', function (message, filename, lineno, colno) {

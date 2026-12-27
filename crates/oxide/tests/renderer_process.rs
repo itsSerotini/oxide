@@ -378,3 +378,77 @@ fn canvas_bitmaps_reach_the_browser_from_a_sandboxed_renderer() {
     let inked = img.pixels.chunks(4).filter(|p| p[3] > 0).count();
     assert!(inked > 20, "only {inked} pixels drawn");
 }
+
+/// Databases, caches and responses in parts, from pages and module workers in sandboxed
+/// processes: two windows of one profile, each with processes of its own.
+#[test]
+fn what_sites_keep_goes_through_the_browser() {
+    use std::io::{BufRead, BufReader, Write};
+    const WORKER: &str = "import { KEY } from '/key.js';
+        const big = await (await fetch('/big')).arrayBuffer();
+        const r = indexedDB.open('d', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('s');
+        r.onsuccess = () => {
+            const t = r.result.transaction('s', 'readwrite');
+            t.objectStore('s').put({ big, from: 'worker' }, KEY);
+            t.oncomplete = async () => {
+                await (await caches.open('c')).add('/big');
+                r.result.close();
+                postMessage(big.byteLength);
+            };
+        };";
+    const WRITES: &str = "<!doctype html><title>t</title><script>
+        const w = new Worker('/w.js', { type: 'module' });
+        w.onmessage = (e) => { document.title = 'wrote ' + e.data; };
+        w.onerror = (e) => { document.title = 'error ' + e.message; };
+        </script>";
+    const READS: &str = "<!doctype html><title>t</title><script>(async () => {
+        const r = indexedDB.open('d');
+        const db = await new Promise((a, b) => { r.onsuccess = () => a(r.result); r.onerror = () => b(r.error); });
+        const g = db.transaction('s').objectStore('s').get('key');
+        const v = await new Promise((a) => { g.onsuccess = () => a(g.result); });
+        let n = 0, parts = 0;
+        const body = (await caches.match('/big')).body.getReader();
+        for (let p; !(p = await body.read()).done; parts++) n += p.value.length;
+        document.title = ['read', v.from, new Uint8Array(v.big)[2999999], n, parts > 1].join(' ');
+        })().catch((e) => { document.title = 'read ' + e; });</script>";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok);
+                let path = lines.next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_string();
+                lines.take_while(|l| !l.is_empty()).for_each(drop);
+                let (mime, body): (_, Vec<u8>) = match &*path {
+                    "/w.js" => ("text/javascript", WORKER.into()),
+                    "/key.js" => ("text/javascript", "export const KEY = 'key';".into()),
+                    "/big" => ("application/octet-stream", vec![7; 3_000_000]),
+                    "/writes" => ("text/html", WRITES.into()),
+                    _ => ("text/html", READS.into()),
+                };
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes()).and_then(|()| s.write_all(&body));
+            });
+        }
+    });
+    let home = std::env::temp_dir().join(format!("oxide-kept-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let window = || {
+        let mut l = Loader::with_profile(oxide_net::HttpsMode::Permissive, Arc::new(|| {}), Some(&home)).unwrap();
+        l.set_renderer(RendererMode::Process { exe: env!("CARGO_BIN_EXE_oxide").into() });
+        l
+    };
+    let title = |l: &mut Loader, path: &str| {
+        l.start(TabId(1), 1, base.join(path).unwrap(), MediaContext::default());
+        wait(l, |e| match e {
+            LoadEvent::Updated { page, .. } => page.title.clone().filter(|t| t != "t"),
+            _ => None,
+        })
+    };
+    let (mut a, mut b) = (window(), window());
+    assert_eq!(title(&mut a, "/writes"), "wrote 3000000");
+    assert_eq!(title(&mut b, "/reads"), "read worker 7 3000000 true");
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&home);
+}

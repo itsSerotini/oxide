@@ -146,6 +146,8 @@ globalThis.__oxide_messaging = function (env) {
   }
 
   class MessagePort extends env.EventTarget {
+    get [Symbol.toStringTag]() { return 'MessagePort'; }
+
     constructor() {
       super();
       defineHidden(this, '_id', null);

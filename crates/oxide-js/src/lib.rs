@@ -233,10 +233,10 @@ impl Runtime {
                 let args = [Value::from(port), Value::from(data), Value::list(ports), Value::list(buffers)];
                 self.call_global("__oxide_portMessage", &args);
             }
-            WorkerEvent::Error { worker, message, filename, load } => {
+            WorkerEvent::Error { worker, message, filename, at, load } => {
                 self.call_global(
                     "__oxide_workerError",
-                    &[Value::from(worker), Value::from(message), Value::from(filename), Value::from(load)],
+                    &[Value::from(worker), Value::from(message), Value::from(filename), Value::from(load), at.0.into(), at.1.into()],
                 );
             }
         }

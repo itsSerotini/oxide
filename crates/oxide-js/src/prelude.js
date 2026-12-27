@@ -4286,7 +4286,7 @@
       Object.defineProperty(this, '_id', { value: nextWorker++ });
       Object.defineProperty(this, '_handlers', { value: {} });
       const nav = {};
-      for (const k of ['userAgent', 'appVersion', 'platform', 'language', 'languages', 'hardwareConcurrency', 'onLine', 'deviceMemory']) {
+      for (const k of ['appCodeName', 'appName', 'product', 'userAgent', 'appVersion', 'platform', 'language', 'languages', 'hardwareConcurrency', 'onLine', 'deviceMemory']) {
         if (navigator[k] !== undefined) nav[k] = navigator[k];
       }
       workers.set(this._id, this);
@@ -4296,6 +4296,7 @@
       }
     }
     postMessage(message, transfer) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'Worker': 1 argument required, but only 0 present.");
       const { json, ports, buffers } = messaging.serialize(message, messaging.transferList(transfer));
       O.workerPost(this._id, json, ports, buffers);
     }
@@ -4324,14 +4325,15 @@
     try { msg = messaging.deserialize(json, portIds, buffers); } catch (e) { w._fire(new MessageEvent('messageerror', {})); return; }
     w._fire(new MessageEvent('message', { data: msg.value, ports: msg.ports }));
   };
-  global.__oxide_workerError = (id, message, filename, load) => {
+  global.__oxide_workerError = (id, message, filename, load, lineno, colno) => {
     const w = workers.get(id);
     if (!w) return;
     // A script that failed to load fires a plain `error` Event (HTML); a runtime error
     // an ErrorEvent, which reaches the window's onerror if the page doesn't cancel it.
     if (load) { w._fire(new Event('error')); return; }
-    w._fire(new ErrorEvent('error', { message, filename, lineno: 0, colno: 0, cancelable: true }));
+    w._fire(new ErrorEvent('error', { message, filename, lineno, colno, cancelable: true }));
   };
+  for (const c of [Worker, ErrorEvent]) Object.defineProperty(c.prototype, Symbol.toStringTag, { value: c.name, configurable: true });
   class BroadcastChannel extends EventTarget { constructor(name) { super(); this.name = String(name); } postMessage() {} close() {} }
 
   // ---------------------------------------------------------------- Image / Audio constructors
