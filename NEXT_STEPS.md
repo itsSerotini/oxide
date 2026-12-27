@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-25):** Phases 1–21 are done, except for macOS and Linux (see the end). Oxide 0.1.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.1.0) for Windows. What was made since then (pictures on Wikipedia, text on Hacker News, and Phase 20) waits for 0.1.1.
+**Where it stands (2026-12-27):** Phases 1–24 are done, except for macOS and Linux (see the end). Oxide 0.1.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.1.0) for Windows. What was made since then (pictures on Wikipedia, text on Hacker News, and Phases 20 to 24) waits for the next release.
 
 ## How the plan works
 
@@ -15,10 +15,10 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | Phase | The big thing | Small fixes | |
 |---|---|---|---|
 | **20** ✅ | Tabs you can arrange: pins, groups, workspaces | 7 | 📦 0.1.1 |
-| **21** | Forms that work: choosing files, sliders, colours, dates | 7 | |
-| **22** | Pictures as they should be: moving, sharp, right shape | 7 | 📦 0.2.0 |
+| **21** ✅ | Forms that work: choosing files, sliders, colours, dates | 7 | |
+| **22** ✅ | Pictures as they should be: moving, sharp, right shape | 7 | 📦 0.2.0 |
 | **23** ✅ | Find in page, history and bookmarks | 7 | |
-| **24** | Sites that keep data: IndexedDB, workers with a network | 6 | 📦 0.3.0 |
+| **24** ✅ | Sites that keep data: IndexedDB, workers with a network | 6 | 📦 0.3.0 |
 | **25** | Private windows and permissions | 7 | |
 | **26** | Modern CSS: container queries, rotation | 8 | 📦 0.4.0 |
 | **27** | Faster starts, less memory | 8 | |
@@ -93,26 +93,24 @@ Done on 2026-12-26, with all seven small fixes: [docs/history.md](docs/history.m
 | 23-K | Clearing data, bringing in many bookmarks and deleting history happen on the window's own thread: with much of it the window stands still for a moment |
 | 23-L | What is selected in a component without a place for it (no `slot`) isn't marked. The frames of a tab share the room for `history.state`, so a frame can push out what another kept |
 
-## Phase 24: Sites that keep data 📦
+## Phase 24: Sites that keep data ✅ 📦
 
-**Big: IndexedDB and complete workers.** Web apps such as editors and mail need them.
+Done on 2026-12-27, with all six small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6u how it works. What is left:
 
-| # | Part | Done when |
-|---|---|---|
-| 24-1 | IndexedDB, kept per site with a limit, cleared with the site's data | Its web platform tests run, and a web app that needs it works |
-| 24-2 | Workers: `fetch`, XHR, WebSockets and IndexedDB, modules | A script that loads data in a worker works |
-| 24-3 | The Cache API | As a first step towards service workers, which are not part of this |
-
-**Small:**
-
-| # | Fix |
+| # | What |
 |---|---|
-| 24-a | Handed-over `ArrayBuffer`s are moved, not copied (11-5) |
-| 24-b | `Response.body` arrives in parts |
-| 24-c | `import()` no longer stops the page while it loads |
-| 24-d | "Block all cookies" also blocks `localStorage` (18-B) |
-| 24-e | WebSocket `bufferedAmount` |
-| 24-f | Saving a page takes its pictures and styles along (19-C) |
+| 24-A | Workers: none inside workers, no `SharedWorker`, none from `data:` addresses, no `import` of `blob:` addresses. No `OffscreenCanvas`, and pictures (`ImageBitmap`) can't be handed to them |
+| 24-B | IndexedDB: in one database, two transactions that write run one after another, also when their stores differ. Kept objects of a frame that is gone can't be used. No storage buckets |
+| 24-C | Messages to a window of another site (`RemoteWindow.postMessage`) still go as plain JSON |
+| 24-D | Streams: enough for responses, but not all of the standard (its web tests are in the record). `Response.body` can't be read into the page's own buffers |
+| 24-E | The cache of the network isn't kept apart by the site at the top: a site can find out by timing whether an address was loaded elsewhere |
+| 24-F | On a page without protection (`http:`), a request to its own site that Oxide moves to `https:` still counts as one to its own origin |
+| 24-G | Saved pages: what is in frames, in canvases and typed into fields isn't in them. Oxide can't open `file:` addresses, so they open in other programs only |
+| 24-H | Seen on tldraw: drawn lines show only as dots, and the pictures on its buttons are missing. It keeps the drawing |
+| 24-I | Scripts of a page's own origin are run whatever type the server gives them |
+| 24-J | Outside of Windows, other windows hear of wishes and deleted data only when they next look |
+| 24-K | The web tests of `fetch` that need other hosts or redirects aren't run: the runner has no such servers |
+| 24-L | "Go there" in the search of the settings opens the part, but doesn't scroll to the setting |
 
 ## Phase 25: Private windows and permissions
 

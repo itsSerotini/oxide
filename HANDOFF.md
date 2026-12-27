@@ -1,4 +1,4 @@
-# Oxide — Handoff after Phase 21
+# Oxide — Handoff after Phase 24
 
 > Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
@@ -13,10 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **889 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **@TESTS@ passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 14; 889 in all since) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 36,371 of the 50,686 subtests in the pages it compares pass (§6k, §6n, §6s, §6t); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 14) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: @WPT@ subtests in the pages it compares pass (§6k, §6n, §6s, §6t, §6u); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -831,7 +831,7 @@ Done on branch `phase7` in `docs/history.md` Milestone 3 order, one commit per i
 
 - **7.1 ES modules** (`oxide-js/src/modules.rs`).
   - The engine's module hook must answer at once, and the renderer never blocks on the network. So a `<script type=module>` graph loads **in rounds**: the hook finds a module missing, requests it (`HostRequest::LoadModule` → `FromPage::LoadModule` → `HostMsg::ModuleLoaded`) and fails the load; each answer retries every waiting root. Siblings are fetched in parallel; each round discovers one level.
-  - **`import()`** can't be retried (its promise is the page's), so a dynamic import of an unloaded module fetches it **synchronously** through `ModuleFetcher` (`FromPage::LoadModuleSync`, answered by `ToPage::Module(url, result)` on a separate channel, like cookies). The page blocks meanwhile (20 s timeout).
+  - **`import()`** can't be retried (its promise is the page's), so a dynamic import of an unloaded module fetches it **synchronously** through `ModuleFetcher` (`FromPage::LoadModuleSync`, answered by `ToPage::Module(url, result)` on a separate channel, like cookies). The page blocks meanwhile (20 s timeout). *(Since Phase 24 it doesn't: V8 hands the import over, and the promise settles when the graph is there, §6u.)*
   - Each module keeps its URL, which gives relative resolution and `import.meta.url`. Import maps (`imports`, exact and prefix keys) resolve bare specifiers.
   - Parser-inserted modules are deferred, run in document order after classic scripts, and `DOMContentLoaded` waits for them (`run_page` loop). `nomodule` scripts no longer run.
   - The broker fetches modules in CORS mode and refuses non-JavaScript MIME types (`script.rs::fetch_module`).
@@ -868,7 +868,7 @@ Done on branch `phase7` in `docs/history.md` Milestone 3 order, one commit per i
 - No `adoptedStyleSheets`, `:defined`, `slotchange`, customized built-ins, or shadow trees in DevTools.
 - No double/triple-click selection or `window.getSelection()`; no `<select multiple>`; textarea Up/Down follow the text's lines, not the wrapped ones.
 - Canvas can't draw `<img>`/`<video>`; no shadows, patterns, conic gradients, `isPointInPath`, text shaping or font fallback; large animated canvases send every changed frame over IPC.
-- WebSocket `bufferedAmount` is always 0.
+- ~~WebSocket `bufferedAmount` is always 0.~~ (Phase 24)
 - Not driven by hand in the app (no keyboard or mouse control was available while testing): clicks inside iframes, the select popup, drag selection, the clipboard, keyboard scrolling and a real IME. They have unit and integration tests; screenshots confirmed iframes, web components, textareas, the select control and canvas rendering.
 
 
@@ -1010,7 +1010,7 @@ Built on branch `claude/phase10-7bb558` (cut from `claude/phase9-464684`), one c
 
 **Web Workers (gap 15)**
 - `new Worker(url)` runs a second Boa engine on its own thread of the renderer (`oxide-js/src/worker.rs`) with a worker global (`worker.js`): `self`, `location`, `navigator` (mirrors the page's), `EventTarget`, `MessageEvent`/`ErrorEvent`, timers, console, `TextEncoder`/`TextDecoder`, `Blob`/`File`, `URL`, `performance`, `crypto.getRandomValues`, `structuredClone`, `MessageChannel`, `postMessage`, `importScripts`, `close()`.
-- Scripts: same-origin URLs (fetched by the broker like `<script src>`, through the blocking, id-matched `FromPage::LoadScriptSync`, so page and worker threads may ask at once) and `blob:` URLs the page made (the page hands over the source). `importScripts` takes http(s) and data: URLs, cross-origin too. Module workers throw a TypeError.
+- Scripts: same-origin URLs (fetched by the broker like `<script src>`, through the blocking, id-matched `FromPage::LoadScriptSync`, so page and worker threads may ask at once) and `blob:` URLs the page made (the page hands over the source). `importScripts` takes http(s) and data: URLs, cross-origin too. Module workers: since Phase 24 (§6u).
 - Messages: `messaging.js`, shared by page and workers, is a structured clone to a tagged JSON tree (cycles, shared references, Map/Set/Date/RegExp, ArrayBuffer and typed arrays sharing buffers, BigInt, Error, Blob/File, -0/NaN/undefined; DataCloneError for functions, symbols, nodes). The page's `structuredClone` used to be a JSON round trip.
 - MessagePorts cross engines: a port id is owned by the engine that allocated it and moves with the message that transfers it; the `Hub` routes by owner. reCAPTCHA's handshake (its worker transfers a port to the page with `postMessage("recaptcha-setup", [port])`) works.
 - Errors fire `error` at the worker global; unhandled ones are logged and fire an ErrorEvent at the `Worker` (a script that fails to load fires a plain Event). `terminate()` stops a worker before its next task; workers die with their page.
@@ -1330,9 +1330,10 @@ A page is hostile, and may take over its own process: V8 compiles code at run ti
 | `SaveData` | the same click and sandbox; name 1,024 and type 256 bytes; counts against the renderer's room |
 | `Menu` | only within 2 s of a right click in that page; a link and an image, `http(s)` |
 | `History` | the page's own origin; the parsed URL is passed on, not the text; 200 changes in 10 s |
-| `Fetch` | the origin the browser knows, CORS and preflight **at every redirect**, `null` as origin after a second one, `Authorization` dropped; forbidden headers and methods |
+| `Ask` (all below that say so), `ClientLeft` | the number of the thread that asks (0: the page, others: its workers) and of the request only name things of that document; whoever asks has the document's origin, cookies, blocker and settings, whatever it says. A worker that ended takes its requests, sockets and connections with it |
+| `Ask::Fetch` | the origin the browser knows, CORS and preflight **at every redirect**, `null` as origin after a second one, `Authorization` dropped; forbidden headers and methods |
 | `LoadScript`, `LoadScriptSync` | another origin's body only if it can be a script: not JSON, HTML, XML, CSV or media, nor against `nosniff` |
-| `LoadModule`, `LoadModuleSync` | CORS |
+| `LoadModule` | CORS |
 | `LoadSheet`, `GetSheetSync` | another origin's body only as `text/css`, or untyped if it looks like CSS; own origin means the document's, not the tab's; 1,000 for a page, 64 MiB of text |
 | `LoadImage` | only its size is told; 2,000 for a page, 2 GiB of pixels; past that the answer is "no picture" |
 | `Picture`, `Frame`, `FrameEnd` | an answer to a job this process has, for its own page; sides up to 4,096, as many bytes as the size needs, finite sizes; a frame only if it was asked for, of the size of the first (§6s) |
@@ -1340,7 +1341,9 @@ A page is hostile, and may take over its own process: V8 compiles code at run ti
 | `MediaFetch` | another origin's only if it isn't text, JSON, XML, HTML or PDF; 4 MiB, 16 at a time |
 | `GetCookie`, `SetCookie` | the page's origin, never `HttpOnly`; 4 KiB, 180 for a site, 400 days |
 | `Storage` | applied to the page's origin, whatever it says; quota |
-| `WsOpen`, `WsSend`, `WsClose` | the browser sets `Origin`; 64 MiB a message; codes a page may send |
+| `Ask::FetchTook`, `Ask::FetchAbort` | a page can't say that it used more than it got; 4 MiB are on their way at most |
+| `Ask::WsOpen`, `WsSend`, `WsClose` | the browser sets `Origin`; 64 MiB a message; codes a page may send; 255 sockets for a document with its workers, those that still connect included |
+| `Ask::Idb` | whose data it is comes from the page's `principal` and the site at the top. Keys are read through and must be in their one form; stores have to be among those of the transaction; an operation that makes no sense ends the transaction. 256 MiB may wait, 1,000 connections, 50,000 transactions, 2,000 stores and indexes in a database, 1,000 databases, 1 GiB for a site (§6u) |
 | `Canvas` | a `<canvas>` of the page; as many bytes as the size needs; 8,192 px a side |
 | `MediaSink`, `MediaVideo`, `MediaAudio` | a `<video>` or `<audio>` of the page; sizes, rates and sample counts; 64 players, 90 pictures each, 1.5 GiB; 32 sound streams in 10 s; NaN and infinite numbers |
 | `ScrollTo`, `Pointer` | finite numbers, nodes there are, 1,000 wheel listeners. The `revision` isn't checked: it only moves this page's own view |
@@ -1813,6 +1816,56 @@ Every window is a process. `stamps` says what changed (bookmarks, history, downl
 
 ---
 
+## 6u. Phase 24: sites that keep data
+
+### Where it is (`oxide-core/src/sitedata/`)
+
+- `<profile>/Site Data/` has `index.db`, which says whose each database is, and one SQLite file for each (`<id>.db`). So one site's data goes by deleting files, and a damaged file costs only one database. The profile's own schema stayed at 9.
+- **The browser decides whose it is:** `StorageKey` is made of the page's `principal` and the site at the top, as for cookies and `localStorage`. A renderer names a database only by the name the page gave it. Opaque origins have none; with "Block all cookies" there is none for anybody, nor `localStorage`.
+- One thread (`Service`) orders things, four others read and write (`Pool`), 8 ms at a time for each transaction. Nothing of it runs on the window's thread. **The one thread never waits for a renderer:** a page that doesn't read its answers holds up one of the four for 10 s at most and is then ended.
+- **Transactions:** those that write run one after another in a database (SQLite), those that read see a state of their own and wait only for writers of the same stores that came before. Every operation is a savepoint: what fails leaves nothing behind, and the page may go on.
+- **Limits:** 1 GiB for a top-level site, 10 GiB in all (then the sites not used for the longest time go), 1 GiB left free on the disk. The log of a database counts too, as a reader can keep it from being written back.
+
+### Several windows
+
+Every window is a process. `<id>.lock` is shared by all that have a database open and is had alone by who upgrades or deletes it; `<id>.gate` lets one in at a time, so that nobody comes in between. Wishes for another version stand in `index.db` (`asks`); the others are woken, and their pages get `versionchange`. Who can't have the lock lets go of the gate at once, or two windows wait for each other for ever.
+
+### Deleting
+
+"Clear browsing data" (all, or by time), clearing on exit, deleting one site's data (new, in the settings under Privacy and sites) and the uninstaller include it. Rows are *doomed* first, so nobody finds them; the files go as soon as nobody has them open, and are tried again, also at the next start. Pages that were using them hear `close`. Other windows are told with `Word::Cleared` and `Word::ClearedSite`.
+
+### In the page (`oxide-js/src/idb.js`, `idb.rs`, `caches.js`)
+
+- `idb.js` has the objects of IndexedDB, for pages and workers alike. Keys become bytes that sort as the keys do; the browser checks them. Values are the structured clone of `messaging.js`, with the bytes of buffers and Blobs beside it.
+- **The Cache API** is JavaScript on top of a database of its own kind, which pages can't open: limits, clearing and windows are the same.
+- **Handed-over buffers** are moved: the bytes leave the sender (`detached`), and cross between threads without a copy.
+
+### Asking (`oxide-core/src/asks.rs`)
+
+- The page and its workers ask the same way: `FromPage::Ask(client, …)`, `HostMsg::Answer(client, …)`. The answers go straight to the worker's thread, so a busy page doesn't hold its workers up.
+- **Responses arrive in parts.** The browser sends 4 MiB ahead at most; the page says what it has used, and the server waits meanwhile. `Content-Encoding` is undone as the bytes come (`oxide-net/src/download.rs`), with the guard against bombs.
+- `bufferedAmount` counts down as the socket really sends.
+- Module workers, `import()` in pages and workers without standing still, synchronous XHR in workers.
+
+### Saving a page (`oxide-core/src/downloads/whole.rs`)
+
+What is saved is the page as it is now, with sheets, pictures and the fonts it had loaded in a folder `<name>_files` beside it. **No script comes along,** and the first thing in the file is a policy that lets none run: the file opens in another browser, with that browser's rights for files. The tree comes from a renderer, so names are checked and nothing is written that a parser would read as something else.
+
+### Checked
+
+- @TESTS@ tests, clippy, Rust 1.91, the benches once. Web platform tests: @WPT@ pass (36,371 of 50,686 before; IndexedDB, the Cache API, workers, streams and most of `fetch` are new), and no page that was there before passes fewer.
+- In the release app, off-screen, light and dark: a web app of its own with IndexedDB, a module worker that loads and keeps data, and the Cache API, over several restarts; its data deleted for one site and on closing, and gone from the disk; all cookies blocked; the page saved, and opened from another place. Excalidraw kept a drawing over a restart and made its three databases. tldraw kept its document, but draws lines only as dots (24-H). MDN's to-do list stops before it opens its database, for want of `Notification` (Phase 25).
+- `scrolling-quirks-vs-nonquirks` has two frames that finish in either order, and its results are numbered as they come: the record allows for both.
+- Two reviews. What they found is fixed or in `NEXT_STEPS.md`.
+
+### Lessons
+
+- **One thread for all sites may wait for none of them.** The first version waited for a slow renderer there, which would have stopped the storage of every site and the end of the program.
+- **A quota on what a file holds isn't one on what it takes:** SQLite's log grows as long as someone reads.
+- **A click posted to the off-screen window** needs a move, a moment, and then move, press and release at once: Windows says that the pointer has left as soon as it can.
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -1888,7 +1941,7 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ### 8.1 Next steps
 
-[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 21 on: one big thing and several small fixes per phase. The limits listed in §6c–§6r have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
+[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 21 on: one big thing and several small fixes per phase. The limits listed in §6c–§6u have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
 
 ### 8.2 Attention points (gotchas)
 
@@ -1930,7 +1983,7 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 - **Geometry is lazy.** The browser sends element boxes only for nodes the page has asked about. A one-shot `--eval` of `getBoundingClientRect()` on a node nothing measured before returns zeros: evaluate twice with a `--wait` in between.
 - **Reductions:** `--dump` doesn't load `file://`. Pass a `data:text/html,…` URL (PowerShell: `[uri]::EscapeDataString`), which can still link real stylesheets.
 - **Profiling:** a release build plus `OXIDE_SINGLE_PROCESS=1 OXIDE_SAMPLE=<file>`. dbghelp needs the PDB next to the exe (`target/release/oxide.pdb`).
-- **Worker threads** share nothing with the page engine: everything crosses as a string through the `Hub`. New worker APIs go in `worker.js` with natives in `worker.rs`; anything a page and a worker share (structured clone, ports) goes in `messaging.js`.
+- **Worker threads** share nothing with the page engine: everything crosses through the `Hub`, as a string and the bytes beside it. New worker APIs go in `worker.js` with natives in `worker.rs`; anything a page and a worker share (structured clone, ports) goes in `messaging.js`.
 - **The page loop doesn't answer pings anymore;** the inbox thread does, from `oxide_js::Progress`. Code that does long non-JS work on the page thread should count as a task (`call_global`) or mark itself, or the watchdog will report the page.
 - **Compare with Chromium** in the desktop app's built-in browser (its JS tool reads YouTube's DOM and classes), before assuming a YouTube difference is Oxide's bug (the mini-guide labels weren't).
 

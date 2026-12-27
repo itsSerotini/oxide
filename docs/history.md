@@ -723,6 +723,22 @@ How it is built and what was checked: HANDOFF §6t. What is left: `NEXT_STEPS.md
 | 23-f ✅ (19-B) | One list of downloads | Each window still runs its own |
 | 23-g ✅ | Cookies and site storage by time | In all windows |
 
+### Phase 24 as it was done (2026-12-27) — sites that keep data
+
+How it is built and what was checked: HANDOFF §6u. What is left: `NEXT_STEPS.md`, 24-A to 24-L.
+
+| # | Part | Result |
+|---|---|---|
+| 24-1 ✅ | IndexedDB | One SQLite file for each database, per site and per site at the top; 1 GiB for a site; in several windows; cleared with the rest, by time, on exit, or for one site |
+| 24-2 ✅ | Workers with a network | `fetch`, XHR, WebSockets, IndexedDB, the Cache API, module workers and `import()` |
+| 24-3 ✅ | The Cache API | On top of the same databases |
+| 24-a ✅ (11-5) | Handed-over `ArrayBuffer`s are moved | The sender's is empty afterwards |
+| 24-b ✅ | `Response.body` arrives in parts | The server waits for a page that doesn't read |
+| 24-c ✅ | `import()` no longer stops the page | |
+| 24-d ✅ (18-B) | "Block all cookies" blocks all storage | |
+| 24-e ✅ | WebSocket `bufferedAmount` | |
+| 24-f ✅ (19-C) | Saving a page takes its pictures and styles along | As the page is now, without its scripts |
+
 ## Milestone 4 — Performance (interleave with 2–3)
 
 Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low memory per tab.
@@ -737,7 +753,7 @@ Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low m
 
 These are in `original-prompt.md` and not built yet:
 - **Network:** HTTP/3 (`quinn`/`h3`), the content blocker (`adblock`), DNS prefetch.
-- **Browser features:** downloads, picture-in-picture, tab hover previews, IndexedDB.
+- **Browser features:** ✅ downloads (Phase 16), ✅ IndexedDB (Phase 24); left: picture-in-picture, tab hover previews.
 - **Testing:** ✅ (Phase 14) a **WPT subset runner**, starting with `css/`, `html/syntax` and `dom/` tests that the headless `--dump --js` path can already run.
 - **Platforms:** macOS and Linux builds and packaging (`.icns`, `.desktop`), and an installer.
 
