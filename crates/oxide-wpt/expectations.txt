@@ -517,7 +517,7 @@ css/css-backgrounds/parsing/background-valid.html OK 46 2-46
 css/css-backgrounds/parsing/box-shadow-computed.html OK 4 -
 css/css-backgrounds/parsing/box-shadow-invalid.html OK 61 1-61
 css/css-backgrounds/parsing/box-shadow-valid.html OK 38 4,6-7,9-12,14-22,24-36
-css/css-cascade/all-prop-initial-xml.html OK 129 -
+css/css-cascade/all-prop-initial-xml.html OK 129 67,114,124
 css/css-cascade/all-prop-revert-layer-noop.html?include=0 OK 15 -
 css/css-cascade/all-prop-revert-layer-noop.html?include=1 OK 15 -
 css/css-cascade/all-prop-revert-layer-noop.html?include=2 OK 14 -

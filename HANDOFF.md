@@ -1902,7 +1902,7 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 - `PasswordSource` is the interface; `source.rs` has Oxide's own, `keepassxc.rs` KeePassXC. A new one is one more `Kind`.
 - KeePassXC: named pipe, X25519 and XSalsa20-Poly1305. Anybody can make a pipe of that name, so `verify::is_served_by_us` checks that its server runs as the same user and isn't a low-integrity process. The link's key lies in `KeePassXC.link`, locked with DPAPI.
 - **Tested only against a stand-in** (`keepassxc::stand_in`, feature `stand-in`), written from the protocol's description. The real program hasn't been tried.
-- `csv.rs` reads files by the names of their columns; `write` gives Google's form. Values that begin with `=` aren't changed on the way out: a spreadsheet could run them, but another manager needs them as they are.
+- `csv.rs` reads files by the names of their columns; `write` gives Google's form. Values that begin with `=` aren't changed on the way out: a spreadsheet could run them, but another manager needs them as they are. An entry with several addresses becomes one entry for each origin. What stays behind (secrets of one-time codes, notes past 10,000 characters, lines without a password or a web address) is counted and said before anything comes in, and then the user isn't simply told to delete the file.
 - `sync.rs`: `join` and `SyncTarget`. Nothing in the program uses it yet.
 
 ### Small fixes
@@ -1919,7 +1919,7 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 
 ### Checked
 - 1,094 tests, clippy, Rust 1.91, the benches once.
-- Web platform tests: 42,783 of 58,251 pass in one full run with nothing worse; 42,780 in the two after it, which end with an error for `css/css-cascade/all-prop-initial-xml.html` (126 of 129). That page isn't worse than before: it asks for sizes in a frame that may or may not have been laid out by `onload`. On a quiet computer the code from before the phase loses the same way (17 of 18 runs, now 16 of 18); on a busy one it mostly passes. The recorded result was left as it is: 25-J.
+- Web platform tests: 42,783 of 58,251 pass in one full run with nothing worse; 42,780 in the two after it, which end with an error for `css/css-cascade/all-prop-initial-xml.html` (126 of 129). That page isn't worse than before: it asks for sizes in a frame that may or may not have been laid out by `onload`. On a quiet computer the code from before the phase loses the same way (17 of 18 runs, now 16 of 18); on a busy one it mostly passes. The record now expects only the 126 that always pass, as `--update` does for whatever doesn't pass twice, so the check no longer fails by chance; the cause is open (25-J).
 - The release program off-screen, light and dark, with a profile thrown away: a private window, the question for notifications, signing up with a password made by Oxide, keeping it, starting again, filling it in, and changing to KeePassXC (which wasn't there). No password could be read in the files of the profile.
 
 ## 7. Icon assets & icon rendering

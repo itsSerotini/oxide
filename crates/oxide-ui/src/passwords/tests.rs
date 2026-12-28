@@ -476,6 +476,22 @@ fn doing_without_proof_takes_proof() {
     }
 }
 
+/// Nothing of a file is lost without a word: the user is told to delete it.
+#[test]
+fn what_a_file_loses_is_said() {
+    let mut b = bench("pw-loses", SIGN_IN);
+    let from = b.dir.join("in.csv");
+    std::fs::create_dir_all(&b.dir).unwrap();
+    let two = "https://a.test/x,https://id.a.test/y,https://a.test/z,androidapp://a";
+    std::fs::write(&from, format!("login_uri,login_username,login_password,login_totp\n\"{two}\",ann,one,otpauth://totp/x\n")).unwrap();
+    b.password(PasswordAction::Page(Do::Read(from)));
+    b.until(|b| b.shell.passwords_page.preview().is_some());
+    let seen = b.shell.passwords_page.preview().cloned().unwrap();
+    let origins: Vec<String> = seen.all.iter().map(|f| f.origin.to_string()).collect();
+    assert_eq!(origins, ["https://a.test", "https://id.a.test"]);
+    assert!(seen.codes == 1 && seen.is_partial());
+}
+
 /// In from the file of another browser, and out as Google takes it.
 #[test]
 fn files_come_in_and_go_out() {
@@ -488,7 +504,8 @@ fn files_come_in_and_go_out() {
     let seen = b.shell.passwords_page.preview().cloned().unwrap();
     assert_eq!((seen.all.len(), seen.empty, seen.left_out), (1, 1, 1));
     assert!(b.shell.passwords_page.lists().is_none_or(|l| l.logins.is_empty()), "only a look so far");
-    b.password(PasswordAction::Page(Do::Import(seen.all)));
+    assert!(seen.is_partial());
+    b.password(PasswordAction::Page(Do::Import(seen.all, true)));
     b.until(|b| b.shell.passwords_page.lists().is_some_and(|l| l.logins.len() == 1));
     // Not without saying who one is, which is good for one file.
     b.password(PasswordAction::Page(Do::ExportTo(to.clone())));

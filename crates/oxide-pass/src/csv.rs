@@ -47,6 +47,10 @@ pub struct Read {
     pub empty: usize,
     /// Too long or malformed.
     pub skipped: usize,
+    /// Entries with what makes one-time codes, which aren't read.
+    pub codes: usize,
+    /// Entries whose note was too long, and is cut.
+    pub cut: usize,
     /// There were more than `MAX_ROWS`.
     pub more: bool,
 }
@@ -58,6 +62,7 @@ const USERNAME_HEADERS: &[&str] = &["username", "login_username", "user", "login
 const PASSWORD_HEADERS: &[&str] = &["password", "login_password"];
 const NOTE_HEADERS: &[&str] = &["note", "notes", "comment", "comments", "extra"];
 const NAME_HEADERS: &[&str] = &["name", "title"];
+const CODE_HEADERS: &[&str] = &["login_totp", "otpauth", "totp", "otpsecret", "otpurl"];
 
 /// Reads a password export CSV from UTF-8 or BOM-prefixed UTF-16 bytes.
 pub fn read(bytes: &[u8]) -> Result<Read, CsvError> {
@@ -126,6 +131,8 @@ pub fn read(bytes: &[u8]) -> Result<Read, CsvError> {
 
         let urls = split_urls(&url_raw, cols.multi_url);
         let name = parsed.name.map_or_else(String::new, |z| take_capped_string(z, MAX_FIELD));
+        out.codes += usize::from(parsed.code);
+        out.cut += usize::from(parsed.note.as_ref().is_some_and(|n| exceeds_chars(n, MAX_FIELD)));
         let note = parsed.note.map_or_else(|| Secret::new(String::new()), |z| take_capped_secret(z, MAX_FIELD));
         let row = Row { name, urls, username: std::mem::take(&mut *username), password: Secret::new(std::mem::take(&mut *password)), note };
         out.rows.push(row);
@@ -339,6 +346,7 @@ struct Columns {
     note: Option<usize>,
     name: Option<usize>,
     row_type: Option<usize>,
+    code: Option<usize>,
 }
 
 fn resolve_columns(headers: &[String]) -> Result<Columns, CsvError> {
@@ -360,6 +368,7 @@ fn resolve_columns(headers: &[String]) -> Result<Columns, CsvError> {
         note: find_col(&norm, NOTE_HEADERS),
         name: find_col(&norm, NAME_HEADERS),
         row_type: find_col(&norm, &["type"]),
+        code: find_col(&norm, CODE_HEADERS),
     })
 }
 
@@ -504,6 +513,7 @@ struct ParsedRow {
     note: Option<Zeroizing<String>>,
     name: Option<Zeroizing<String>>,
     row_type: Option<Zeroizing<String>>,
+    code: bool,
     has_nul: bool,
 }
 
@@ -531,6 +541,8 @@ fn parse_data_row(s: &str, pos: &mut usize, sep: u8, cols: &Columns) -> Result<P
             row.name = Some(extract_field(s, field.kind));
         } else if cols.row_type == Some(idx) {
             row.row_type = Some(extract_field(s, field.kind));
+        } else if cols.code == Some(idx) {
+            row.code = !extract_field(s, field.kind).trim().is_empty();
         }
 
         if field.row_ended {
@@ -671,6 +683,7 @@ mod tests {
         );
         let got = read(data.as_bytes()).unwrap();
         assert_eq!(got.rows, vec![row("GitHub", &["https://github.com"], "octocat", "gh_pass", "ssh key backup")]);
+        assert_eq!((got.codes, got.cut), (1, 0));
     }
 
     #[test]
@@ -688,6 +701,7 @@ mod tests {
         );
         let got = read(data.as_bytes()).unwrap();
         assert_eq!(got.rows, vec![row("Forum", &["https://forum.example"], "nick", "kp-secret", "old board")]);
+        assert_eq!(got.codes, 0, "the column is there, and empty");
     }
 
     #[test]
@@ -886,7 +900,7 @@ mod tests {
         let secret_pw = "super-secret-password-999";
         let secret_note = "private-recovery-phrase-777";
         let r = row("Site", &["https://example.com"], "alice", secret_pw, secret_note);
-        let res = Read { rows: vec![r.clone()], empty: 0, skipped: 0, more: false };
+        let res = Read { rows: vec![r.clone()], ..Read::default() };
 
         let row_dbg = format!("{r:?}");
         let res_dbg = format!("{res:?}");

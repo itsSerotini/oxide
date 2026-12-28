@@ -2375,7 +2375,6 @@ fn is_way(k: &EditKey) -> bool {
     matches!(k, K::Left { .. } | K::Right { .. } | K::Up { .. } | K::Down { .. } | K::Home { .. } | K::End { .. } | K::PageUp | K::PageDown)
 }
 
-/// Puts text on the system clipboard (logging, not failing, when it's unavailable).
 /// The clipboard of a window nobody sees: the real one is the user's, who is working.
 static UNSEEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -2383,6 +2382,7 @@ fn is_unseen() -> bool {
     std::env::var_os("OXIDE_CAPTURE").is_some()
 }
 
+/// Puts text on the system clipboard (logging, not failing, when it's unavailable).
 fn set_clipboard(text: &str) {
     if is_unseen() {
         *UNSEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text.into());

@@ -128,7 +128,8 @@ Done on 2026-12-27, with five of the seven small fixes: [docs/history.md](docs/h
 | 25-G | Whoever can write `Passwords.db` can put back an older copy of an entry or of the file. A signed list of all versions would show the first |
 | 25-H | After a click in a password field a page can still guess from the pointer whether a list is over it |
 | 25-I | `execCommand('copy')` still says no, though `writeText` works |
-| 25-J | `css/css-cascade/all-prop-initial-xml.html` passes or fails by chance, before Phase 25 too: whether a frame is laid out by its `onload` is left to luck. Settle that, so that the web platform check can be trusted |
+| 25-J | `css/css-cascade/all-prop-initial-xml.html` passes or fails three subtests by chance, before Phase 25 too: whether a frame is laid out by its `onload` is left to luck. The record doesn't expect them any more; settle the cause |
+| 25-K | One-time codes: a file's `otpauth` secrets are counted and left behind. Keeping them, and filling the codes in, would make Oxide a whole replacement for other managers |
 
 **Passwords, as decided** (by the user on 2026-12-27): Oxide's own by default, easy to change, ready to sync later. Agents never get one (`docs/ai.md`, "Secrets stay secret").
 

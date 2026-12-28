@@ -203,6 +203,10 @@ fn note(ui: &mut Ui, st: &PasswordsPage, col: &mut Column) {
     }
 }
 
+fn many(n: usize, one: &str, more: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { more })
+}
+
 /// A card in the column, drawn by `inside`. (How high it is, is known from the last picture.)
 fn card(ui: &mut Ui, col: &mut Column, key: &str, inside: impl FnOnce(&mut Ui, &mut Column)) {
     let tk = ui.theme.tokens;
@@ -413,15 +417,24 @@ fn cards(ui: &mut Ui, st: &mut PasswordsPage, col: &mut Column, l: &Lists, todo:
             let head = match n {
                 0 => "This file has no password for a page.".into(),
                 1 => format!("This file has 1 password, for {}.", sites.join("")),
-                _ => format!("This file has {n} passwords for {of} sites: {}{rest}.", sites.join(", ")),
+                _ => format!("This file has {n} passwords for {}: {}{rest}.", many(of, "site", "sites"), sites.join(", ")),
             };
             col.text(ui, &tk.type_.body, &head, p.text_primary);
             let mut more = Vec::new();
             if v.empty > 0 {
-                more.push(format!("{} lines have no password.", v.empty));
+                more.push(format!("{} no password.", many(v.empty, "line has", "lines have")));
             }
             if v.left_out > 0 {
-                more.push(format!("{} are left out: they have no address of the web, or are too long.", v.left_out));
+                more.push(format!("{} left out: no address of the web, or too long.", many(v.left_out, "is", "are")));
+            }
+            if v.codes > 0 {
+                more.push({
+                    let some = many(v.codes, "entry has", "entries have");
+                    format!("{some} one-time codes, which Oxide can't make: keep those in another app.")
+                });
+            }
+            if v.cut > 0 {
+                more.push(format!("{} a note that is too long, and is cut.", many(v.cut, "entry has", "entries have")));
             }
             if v.more {
                 more.push("The file has more than can come in at once.".into());
@@ -433,7 +446,7 @@ fn cards(ui: &mut Ui, st: &mut PasswordsPage, col: &mut Column, l: &Lists, todo:
             answer = col.buttons(ui, "passwords.preview.do", &[("Bring them in", true, n > 0), ("Cancel", false, true)]);
         });
         match answer {
-            Some(0) => todo.push(Do::Import(v.all)),
+            Some(0) => todo.push(Do::Import(v.all.clone(), v.is_partial())),
             Some(_) => ui.wants_redraw = true,
             None => st.preview = Some(v),
         }

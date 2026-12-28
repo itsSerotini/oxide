@@ -36,7 +36,8 @@ pub enum Do {
     /// The user chooses a file; it is read; what it has is kept.
     PickImport,
     Read(PathBuf),
-    Import(Vec<Fields>),
+    /// And whether something of the file stays behind.
+    Import(Vec<Fields>, bool),
     /// The user has proved who they are, and chosen where to.
     ExportTo(PathBuf),
     SetAside,
@@ -86,7 +87,18 @@ pub struct Preview {
     pub empty: usize,
     /// Without an address of the web, or too long.
     pub left_out: usize,
+    /// Entries whose one-time codes stay behind.
+    pub codes: usize,
+    /// Entries whose note is cut.
+    pub cut: usize,
     pub more: bool,
+}
+
+impl Preview {
+    /// Something of the file doesn't come in.
+    pub fn is_partial(&self) -> bool {
+        self.empty + self.left_out + self.codes + self.cut > 0 || self.more
+    }
 }
 
 #[derive(Debug)]
@@ -255,20 +267,27 @@ fn lists(k: &mut Keep, dir: &std::path::Path) -> Lists {
 
 /// The entries of a file that are for pages.
 fn of_file(read: csv::Read) -> Preview {
-    let mut p = Preview { empty: read.empty, left_out: read.skipped, more: read.more, ..Preview::default() };
+    let mut p =
+        Preview { empty: read.empty, left_out: read.skipped, codes: read.codes, cut: read.cut, more: read.more, ..Preview::default() };
     for r in read.rows {
-        let Some(origin) = r.urls.iter().find_map(|u| Origin::parse(u)) else {
+        // (Each of its addresses is one that is filled in.)
+        let mut origins: Vec<Origin> = r.urls.iter().filter_map(|u| Origin::parse(u)).collect();
+        origins.sort();
+        origins.dedup();
+        if origins.is_empty() {
             p.left_out += 1;
             continue;
-        };
+        }
         let max = oxide_pass::store::MAX_TEXT;
         if r.username.len() > max || r.password.show().len() > max || r.name.len() > max {
             p.left_out += 1;
             continue;
         }
-        // (Many managers call an entry like its host.)
-        let name = if r.name == origin.host() { String::new() } else { r.name };
-        p.all.push(Fields { origin, username: r.username, password: r.password, note: r.note, name });
+        for origin in origins {
+            // (Many managers call an entry like its host.)
+            let name = if r.name == origin.host() { String::new() } else { r.name.clone() };
+            p.all.push(Fields { origin, username: r.username.clone(), password: r.password.clone(), note: r.note.clone(), name });
+        }
     }
     p
 }
@@ -343,10 +362,14 @@ fn page_work(k: &mut Keep, dir: &std::path::Path, what: Do, window: isize) -> (N
                 (News::Nothing, true)
             }
             Do::Read(path) => (read_file(path).map_or_else(News::Said, News::Preview), false),
-            Do::Import(all) => {
+            Do::Import(all, partial) => {
                 let (new, known) = k.store.import(all.clone())?;
                 let known = if known > 0 { format!(" {} were here already.", many(known)) } else { String::new() };
-                (News::Said(format!("{} came in.{known} Delete the file now: anyone can read it.", many(new))), true)
+                let then = match partial {
+                    true => "What was left out is only in the file. Bring that somewhere safe, then delete the file: anyone can read it.",
+                    false => "Delete the file now: anyone can read it.",
+                };
+                (News::Said(format!("{} came in.{known} {then}", many(new))), true)
             }
             // (Only right after they proved who they are, and once.)
             Do::ExportTo(_) if !std::mem::take(&mut k.may_export) => return Err(ProofError::No),
