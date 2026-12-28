@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-27):** Phases 1–25 are done, except for macOS and Linux (see the end). Oxide 0.1.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.1.0) for Windows. What was made since then (pictures on Wikipedia, text on Hacker News, and Phases 20 to 25) waits for the next release.
+**Where it stands (2026-12-27):** Phases 1–25 are done, except for macOS and Linux (see the end). Oxide 0.1.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.1.0) for Windows. 0.2.0 has what was made since then: Phases 20 to 25. The user chose that number on 2026-12-28; the marks of the later releases moved with it.
 
 ## How the plan works
 
@@ -14,21 +14,21 @@ What comes next, and in which order. What is done, with the numbers and the reas
 
 | Phase | The big thing | Small fixes | |
 |---|---|---|---|
-| **20** ✅ | Tabs you can arrange: pins, groups, workspaces | 7 | 📦 0.1.1 |
+| **20** ✅ | Tabs you can arrange: pins, groups, workspaces | 7 | |
 | **21** ✅ | Forms that work: choosing files, sliders, colours, dates | 7 | |
-| **22** ✅ | Pictures as they should be: moving, sharp, right shape | 7 | 📦 0.2.0 |
+| **22** ✅ | Pictures as they should be: moving, sharp, right shape | 7 | |
 | **23** ✅ | Find in page, history and bookmarks | 7 | |
-| **24** ✅ | Sites that keep data: IndexedDB, workers with a network | 6 | 📦 0.3.0 |
-| **25** ✅ | Private windows, permissions and passwords | 7 | |
-| **26** | Modern CSS: container queries, rotation | 8 | 📦 0.4.0 |
+| **24** ✅ | Sites that keep data: IndexedDB, workers with a network | 6 | |
+| **25** ✅ | Private windows, permissions and passwords | 7 | 📦 0.2.0 |
+| **26** | Modern CSS: container queries, rotation | 8 | 📦 0.3.0 |
 | **27** | Faster starts, less memory | 8 | |
-| **28** | Video in a window of its own, tab previews | 6 | 📦 0.5.0 |
+| **28** | Video in a window of its own, tab previews | 6 | 📦 0.4.0 |
 | **29** | For everyone: screen readers, right-to-left, printing | 5 | |
-| **30** | AI-Ready 1: the rules, and agents that see and inspect | 4 | 📦 0.6.0 |
+| **30** | AI-Ready 1: the rules, and agents that see and inspect | 4 | 📦 0.5.0 |
 | **31** | AI-Ready 2: agents that act | 5 | |
-| **32** | AI-Ready 3: API keys and the built-in agent | 5 | 📦 0.7.0 |
+| **32** | AI-Ready 3: API keys and the built-in agent | 5 | 📦 0.6.0 |
 | **33** | AI-Ready 4: project folder, commands, scripts and a recorder | 4 | |
-| **34** | AI-Ready 5: Python drives Oxide itself | 2 | 📦 0.8.0 |
+| **34** | AI-Ready 5: Python drives Oxide itself | 2 | 📦 0.7.0 |
 | **35** | AI-Ready 6: Claude Code in the panel, tools offered by sites | 3 | |
 
 ---
@@ -39,7 +39,7 @@ Done on 2026-12-25, with all seven small fixes: [docs/history.md](docs/history.m
 
 | # | What |
 |---|---|
-| 20-A | **0.1.1**, if the user wants it. It is also the first real update from GitHub: an installed 0.1.0 has to find it, check it and become it |
+| 20-A | The first real update from GitHub: once 0.2.0 is published, an installed 0.1.0 has to find it, check it and become it |
 | 20-B | Not tried by hand: the shortcuts with Ctrl, Alt or Shift, and the icon of a tab that really plays (both have tests) |
 | 20-C | A tab can't be dragged to another window, and a group can't be dragged as a whole |
 | 20-D | `Tab` leaves the sheet for clearing data; `Ui::forget_focus_order` is the way to keep it there |

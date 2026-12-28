@@ -235,7 +235,7 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
 - **TLS:** rustls 0.23 with the aws-lc-rs provider (`with_provider_and_webpki_roots`, Mozilla roots via webpki-roots). `prefer-post-quantum` enables X25519MLKEM768 where the server supports it.
 - **Fetching:** `fetch(Request, progress)` follows up to 20 redirects (`Location` joined against the current URL). Overall timeout 30 s, body cap 32 MiB, streaming progress callback `(bytes, Option<content_length>)`.
 - **Headers sent:**
-  - `USER_AGENT` = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1.0 (+…)`
+  - `USER_AGENT` = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/<version> (+…)`
   - `Accept` set per `Destination::{Document, Style, Image, Script}`
   - `Accept-Language: en-US`
   - `Cookie`

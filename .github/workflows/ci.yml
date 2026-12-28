@@ -39,7 +39,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --workspace
+        # (All of them: what fails first must not hide the rest.)
+        run: cargo test --workspace --no-fail-fast
       - name: Benchmarks (quick run, keeps them compiling and working)
         run: cargo bench -p oxide-bench -- --test
       # The tests themselves are fetched: a pinned commit's folders, see subset.txt.

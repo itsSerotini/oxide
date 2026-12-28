@@ -31,6 +31,8 @@ struct Window {
 impl Window {
     fn new(html: &str) -> Self {
         let mut shell = Shell::with_browser(ThemeMode::Dark, Browser::with_demo_session());
+        // (Not what this computer is set to: Windows Server has animations off.)
+        shell.reduced_motion = false;
         shell.settings.set("layout.side-open", "0");
         let tab = Self::add(&mut shell, html);
         let (scene, text) = (Scene::default(), TextSystem::new());
@@ -420,6 +422,7 @@ fn a_new_start_asks_for_nothing_old() {
         old.open_tab("https://secret.test/");
         let b = Browser::from_session(old.session(), Vec::new(), Default::default());
         let mut shell = Shell::with_browser(ThemeMode::Dark, b);
+        shell.reduced_motion = false;
         shell.settings.set("start.open", how);
         shell.settings.set("start.pages", "https://one.test/\nhttps://two.test/");
         shell.start(more, beside);

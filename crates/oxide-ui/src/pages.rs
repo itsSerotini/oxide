@@ -372,7 +372,7 @@ fn about(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
     ui.label(&display, "Oxide", Rect::new(tx, y, col_w - (tx - x), display.line_height), p.text_primary, Align::Start, None);
     y += display.line_height + tk.space.s2;
     let url = tk.type_.url;
-    let version = concat!("Version ", env!("CARGO_PKG_VERSION"), " · Phase 4");
+    let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
     ui.label(&url, version, Rect::new(x, y, col_w, 16.0), p.text_tertiary, Align::Start, None);
     y += tk.space.s8;
     let body = tk.type_.body.wrapped(col_w);
@@ -381,8 +381,9 @@ fn about(ui: &mut Ui, frame: Rect, scroll: f32) -> f32 {
          SDF rounded rectangles, hairlines, capsule-stroked icons and glyphon text, composited by wgpu.",
         "Pages are fetched by oxide-net (HTTP/1.1 and HTTP/2 over rustls), parsed and styled by \
          oxide-html and oxide-css (a parallel cascade), laid out by oxide-layout (block, inline, flex, \
-         tables) and run their scripts in oxide-js (V8), one thread per tab.",
-        "Next: process isolation, an HTTP cache, persistent history and bookmarks, and DevTools.",
+         grid, tables) and run their scripts in oxide-js (V8), in processes locked in a sandbox.",
+        "It is young: many sites work well, others don't yet. What comes next is in NEXT_STEPS.md, in Oxide's \
+         repository on GitHub.",
     ] {
         let m = ui.text_at(&body, para, x, y, p.text_secondary);
         y += m.height + tk.space.s4;
