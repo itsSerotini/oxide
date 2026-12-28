@@ -20,7 +20,7 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **23** ✅ | Find in page, history and bookmarks | 7 | |
 | **24** ✅ | Sites that keep data: IndexedDB, workers with a network | 6 | |
 | **25** ✅ | Private windows, permissions and passwords | 7 | 📦 0.2.0 |
-| **26** | Modern CSS: container queries, rotation | 8 | 📦 0.3.0 |
+| **26** | Modern CSS: container queries, rotation | 9 | 📦 0.3.0 |
 | **27** | Faster starts, less memory | 8 | |
 | **28** | Video in a window of its own, tab previews | 6 | 📦 0.4.0 |
 | **29** | For everyone: screen readers, right-to-left, printing | 5 | |
@@ -165,6 +165,7 @@ Done on 2026-12-27, with five of the seven small fixes: [docs/history.md](docs/h
 | 26-f | Computed values in the standard's form (14-M) |
 | 26-g | `animationiteration`, `getAnimations()` for CSS, `@keyframes` per shadow tree (17-D, 17-E) |
 | 26-h | The web platform tests of animations join the subset (17-F) |
+| 26-i | An animation's time moves on while a script runs; the standard has it stand still until the next frame. On a slow computer `background-position-interpolation.html` reads 40.01px for 40px: four of its checks aren't expected until then |
 
 ## Phase 27: Faster starts, less memory
 

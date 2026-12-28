@@ -456,7 +456,7 @@ css/css-backgrounds/animations/background-color-interpolation.html OK 172 99,105
 css/css-backgrounds/animations/background-color-transition-colormix.html OK 1 1
 css/css-backgrounds/animations/background-image-interpolation.html OK 492 23-33,38-40,59-75,80-82,104-107,111-117,122-124,143-159,164-166,188-191,195-201,206-208,230-233,237-243,248-250,272-275,279-282,311-327,332-334,353-369,374-376,395-411,416-418,440-443,447-453,458-460,479-492
 css/css-backgrounds/animations/background-position-composition.html OK 70 1-43,45-50,52-61,63-68,70
-css/css-backgrounds/animations/background-position-interpolation.html OK 196 1-5,7-12,14-33,35-40,42-61,63-68,70-89,91-96,98-117,119-124,126-140,169-196
+css/css-backgrounds/animations/background-position-interpolation.html OK 196 1-5,7-12,14-33,35-40,42-61,63-68,70-89,91-96,98-117,119-124,126-140,144,151,158,165,169-196
 css/css-backgrounds/animations/background-position-origin-interpolation.html OK 280 -
 css/css-backgrounds/animations/background-position-x-interpolation.html OK 112 1-112
 css/css-backgrounds/animations/background-position-y-interpolation.html OK 112 1-112
