@@ -741,7 +741,7 @@ How it is built and what was checked: HANDOFF §6u. What is left: `NEXT_STEPS.md
 
 ### Phase 25 as it was done (2026-12-27) — private windows, permissions and passwords
 
-How it is built and what was checked: HANDOFF §6v. What is left: `NEXT_STEPS.md`, 25-A to 25-I.
+How it is built and what was checked: HANDOFF §6v. What is left: `NEXT_STEPS.md`, 25-A to 25-J.
 
 | # | Part | Result |
 |---|---|---|

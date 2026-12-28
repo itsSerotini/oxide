@@ -1918,7 +1918,8 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 - Real-window tests against `http://127.0.0.1` need `privacy.https` off.
 
 ### Checked
-- 1,094 tests, clippy, Rust 1.91, the benches once. Web platform tests: 42,783 of 58,251 pass, and none that passed before fails.
+- 1,094 tests, clippy, Rust 1.91, the benches once.
+- Web platform tests: 42,783 of 58,251 pass in one full run with nothing worse; 42,780 in the two after it, which end with an error for `css/css-cascade/all-prop-initial-xml.html` (126 of 129). That page isn't worse than before: it asks for sizes in a frame that may or may not have been laid out by `onload`. On a quiet computer the code from before the phase loses the same way (17 of 18 runs, now 16 of 18); on a busy one it mostly passes. The recorded result was left as it is: 25-J.
 - The release program off-screen, light and dark, with a profile thrown away: a private window, the question for notifications, signing up with a password made by Oxide, keeping it, starting again, filling it in, and changing to KeePassXC (which wasn't there). No password could be read in the files of the profile.
 
 ## 7. Icon assets & icon rendering
