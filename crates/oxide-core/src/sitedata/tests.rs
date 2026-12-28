@@ -440,19 +440,25 @@ fn two_windows_share_databases() {
     b.hear();
     let r = a.hear();
     assert!(matches!(&r, IdbReply::Opened { req, schema } if *req == ca && schema.version == 2 && schema.stores.len() == 2), "{r:?}");
-    // Both have one of the same name made at once.
-    let (na, nb) = (a.open("both", Some(1)), b.open("both", Some(1)));
-    let first = |p: &Page, up: u32| loop {
-        match p.hear() {
-            IdbReply::Upgrade { .. } => {
-                p.done(up, store(1, "s", true)).unwrap();
-                p.commit(up);
+    // Both have one of the same name made at once. (Either may be the first; the other waits.)
+    let mut left = vec![(&a, a.open("both", Some(1))), (&b, b.open("both", Some(1)))];
+    let start = std::time::Instant::now();
+    while !left.is_empty() {
+        assert!(start.elapsed() < WAIT, "{} still wait", left.len());
+        left.retain(|(p, up)| match p.rx.recv_timeout(Duration::from_millis(10)).map(|r| r.1) {
+            Ok(IdbReply::Upgrade { .. }) => {
+                p.done(*up, store(1, "s", true)).unwrap();
+                p.commit(*up);
+                true
             }
-            IdbReply::Opened { schema, .. } => break schema.stores.len(),
-            other => panic!("{other:?}"),
-        }
-    };
-    assert_eq!((first(&a, na), first(&b, nb)), (1, 1));
+            Ok(IdbReply::Opened { schema, .. }) => {
+                assert_eq!(schema.stores.len(), 1);
+                false
+            }
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => true,
+        });
+    }
 }
 
 #[test]
