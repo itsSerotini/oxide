@@ -20,6 +20,8 @@ oxide-pack keygen <key file> release\update-key.txt
 1. Raise `version` in `Cargo.toml` (not for the first one), write `release\notes.md`, commit, and wait until GitHub's check of it is green.
 2. `release\release.ps1 build` makes `dist\OxideSetup.exe`.
 3. Try it on a clean Windows (Windows Sandbox): install it, open a page, update from the version before, remove it.
+   Since 2026-12 the sandbox comes with Smart App Control on, which blocks programs without a certificate. It has to be
+   turned off in there first, which is the user's decision each time.
 4. `release\release.ps1 sign -Key <key file>` makes `dist\OxideUpdate.txt`, and checks it as Oxide would.
 5. Publish both, for the commit that was built:
 

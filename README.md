@@ -28,6 +28,8 @@ You need Windows 11, 64 bit.
 2. Open it. Windows warns that it doesn't know the program, because Oxide has no paid certificate: choose *More info*, then *Run anyway*.
 3. That's all. It installs for you alone and needs no administrator.
 
+If Windows' **Smart App Control** is on, it blocks Oxide and offers no *Run anyway*, for the same reason. You can see whether it is on under *Windows Security → App & browser control*. Turning it off makes Windows less strict with every program, so think about whether you want that.
+
 Oxide looks for new versions itself (you can turn that off in the settings) and accepts only those signed with its own key. To remove it, use *Installed apps* in Windows' settings.
 
 ## What you get

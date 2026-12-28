@@ -27,5 +27,6 @@ Oxide's second release: passwords, private windows, find in page, and many more 
 **Installing**
 - For Windows 11, 64 bit. Download `OxideSetup.exe` below and open it. It needs no administrator.
 - Windows will warn that it doesn't know the program, as it has no paid certificate: choose *More info*, then *Run anyway*.
+- If Windows' Smart App Control is on, it blocks Oxide completely, for the same reason.
 
 `OxideUpdate.txt` is for Oxide itself; you don't need it.
