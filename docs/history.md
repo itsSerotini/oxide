@@ -524,7 +524,7 @@ The differences are within what single runs vary; nothing got slower. A page pro
 |---|---|---|
 | 15-A | ✅ The first run of the V8 workflow | Started by hand on 2026-12-23: it found 158.1.0 to be the newest and stopped. Trying a newer release has still not run on GitHub |
 | 15-B | The browser process parses what pages send | HTML, CSS, images, fonts and SVG. Moving image and font decoding out would shrink what a hostile file can reach |
-| 15-C | Renderers can make `win32k` calls and read files every program may | Media Foundation needs the first; a less privileged AppContainer may do for the second |
+| 15-C | Renderers can make `win32k` calls and read files every program may | Media Foundation needs the first; a less privileged AppContainer doesn't help with the second (tried in Phase 25) |
 | 15-D | No coverage-guided fuzzing | The message test repeats fixed seeds |
 | 15-E | Canvas text can't use fonts installed for one user | The browser would have to hand them over |
 | 15-F | ✅ (19-H) Text straight inside `display: table` isn't shown | Older than this phase; found with nested tables |
@@ -738,6 +738,26 @@ How it is built and what was checked: HANDOFF §6u. What is left: `NEXT_STEPS.md
 | 24-d ✅ (18-B) | "Block all cookies" blocks all storage | |
 | 24-e ✅ | WebSocket `bufferedAmount` | |
 | 24-f ✅ (19-C) | Saving a page takes its pictures and styles along | As the page is now, without its scripts |
+
+### Phase 25 as it was done (2026-12-27) — private windows, permissions and passwords
+
+How it is built and what was checked: HANDOFF §6v. What is left: `NEXT_STEPS.md`, 25-A to 25-I.
+
+| # | Part | Result |
+|---|---|---|
+| 25-1 ✅ | Private windows | Everything in memory; a test looks for traces on the disk |
+| 25-2 ✅ | A question for notifications and reading the clipboard | Asked once, kept per site; a click counts only after the question has stood still |
+| 25-3 ✅ | Oxide Password Manager | Saves, fills, makes and changes. Each entry is locked by itself; a main password gives the store a new key |
+| 25-4 ✅ | Another manager in one choice | KeePassXC, tested against a stand-in, not the real program |
+| 25-5 ✅ | Import and export | Chrome and Google, Edge, Firefox, Bitwarden, 1Password, Apple; a look before anything is kept |
+| 25-6 ✅ | Skeleton for syncing | Two stores become the same through a server that sees only locked entries. Used only in tests |
+| 25-a ✅ (12-6) | `clipboard.writeText` after a click | |
+| 25-b ✅ (15-B) | Pictures and fonts are unpacked outside the browser process | The unpacked font is still read there |
+| 25-c (15-C) | Fewer system files for page processes | **Not done.** The less privileged AppContainer was tried and reads the same files |
+| 25-d (15-D) | Fuzzing by coverage | **Not done** |
+| 25-e ✅ (16-H) | The update can't be swapped after the check | The installer gets the open file |
+| 25-f ✅ (16-D) | Ad blocker: shadow trees, `removeparam`, `:style()` | |
+| 25-g ✅ (16-I) | All licence texts | A release stops if one is missing |
 
 ## Milestone 4 — Performance (interleave with 2–3)
 

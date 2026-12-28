@@ -118,18 +118,6 @@ fn notices(ours: &Path) -> Result<String> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Also of a crate that comes in later: the release would stop on it.
-    #[test]
-    fn every_package_comes_with_its_licence() {
-        let all = notices(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses")).unwrap();
-        assert!(all.contains("Copyright (c) HarfBuzz developers") && all.contains("argon2"));
-    }
-}
-
 fn keygen(file: &str, public: Option<&str>) -> Result<()> {
     let k = Ed25519KeyPair::generate().ok().context("no key")?;
     let secret = k.to_pkcs8().ok().context("no key")?;
@@ -165,4 +153,16 @@ fn sign(key: &str, package: &str, url: &str, note: &str) -> Result<()> {
     std::fs::write(note, signed)?;
     println!("{note}: Oxide {}", r.version);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Also of a crate that comes in later: the release would stop on it.
+    #[test]
+    fn every_package_comes_with_its_licence() {
+        let all = notices(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses")).unwrap();
+        assert!(all.contains("Copyright (c) HarfBuzz developers") && all.contains("argon2"));
+    }
 }

@@ -37,7 +37,8 @@ Oxide looks for new versions itself (you can turn that off in the settings) and 
 - **Finding things again.** Find in page, a history you can search and clean up, and bookmarks in folders or on a bar. Bring them along from another browser.
 - **An ad and tracker blocker, built in.** It's on from the start. The shield shows what was blocked, and turns it off for a site.
 - **Your look.** Themes, colours, fonts, sizes, corners and a shortcut for every command, all in the settings and without a restart.
-- **Private by default.** HTTPS only, cookies kept apart for each site, and pop-ups blocked.
+- **Private by default.** HTTPS only, cookies kept apart for each site, and pop-ups blocked. Private windows forget everything when you close them.
+- **Passwords.** Oxide keeps, fills and makes them, locked on your computer. Bring yours along from another browser, or use KeePassXC instead.
 - **The everyday things.** Downloads that go on where they stopped, video and sound, page zoom, and all your windows and tabs back after a restart.
 - **Developer tools.** `F12` shows the page's elements, styles, console and network.
 
@@ -74,7 +75,7 @@ Good to know before you try it:
 
 - **YouTube** plays, but its server may stop a video after about a minute.
 - **Google and other sites** may ask you to prove that you aren't a robot.
-- **Not there yet:** extensions, a password manager, sync, private windows, printing, WebGL, HTTP/3.
+- **Not there yet:** extensions, sync, printing, WebGL, HTTP/3.
 - **Only Windows.** On macOS and Linux it has never been tried, and pages wouldn't be locked in there.
 
 The full list is in [docs/features.md](docs/features.md). Something broken? [Open an issue](https://github.com/itsSerotini/oxide/issues) with the page's address and what you expected.

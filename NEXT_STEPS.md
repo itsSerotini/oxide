@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-27):** Phases 1–24 are done, except for macOS and Linux (see the end). Oxide 0.1.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.1.0) for Windows. What was made since then (pictures on Wikipedia, text on Hacker News, and Phases 20 to 24) waits for the next release.
+**Where it stands (2026-12-27):** Phases 1–25 are done, except for macOS and Linux (see the end). Oxide 0.1.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.1.0) for Windows. What was made since then (pictures on Wikipedia, text on Hacker News, and Phases 20 to 25) waits for the next release.
 
 ## How the plan works
 
@@ -19,7 +19,7 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **22** ✅ | Pictures as they should be: moving, sharp, right shape | 7 | 📦 0.2.0 |
 | **23** ✅ | Find in page, history and bookmarks | 7 | |
 | **24** ✅ | Sites that keep data: IndexedDB, workers with a network | 6 | 📦 0.3.0 |
-| **25** | Private windows, permissions and passwords | 7 | |
+| **25** ✅ | Private windows, permissions and passwords | 7 | |
 | **26** | Modern CSS: container queries, rotation | 8 | 📦 0.4.0 |
 | **27** | Faster starts, less memory | 8 | |
 | **28** | Video in a window of its own, tab previews | 6 | 📦 0.5.0 |
@@ -113,43 +113,25 @@ Done on 2026-12-27, with all six small fixes: [docs/history.md](docs/history.md)
 | 24-L | "Go there" in the search of the settings opens the part, but doesn't scroll to the setting |
 | 24-M | A site that is open in several windows can go over its share by what they write at the same moment |
 
-## Phase 25: Private windows, permissions and passwords
+## Phase 25: Private windows, permissions and passwords ✅
 
-**Big: more say over what is kept and what sites may do.** All of it is security work: a review of the whole change belongs to it.
+Done on 2026-12-27, with five of the seven small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6v how it works. What is left:
 
-| # | Part | Done when |
-|---|---|---|
-| 25-1 | Private windows | Nothing of them is left on the disk, a test looks for it, and they share no cookies with other windows |
-| 25-2 | A question before a site may do more: notifications, reading the clipboard | Asked once, kept per site, changed under Privacy and sites |
-| 25-3 | **Oxide Password Manager**, the default: save, fill, make and change passwords | On a test site a sign-up and a sign-in work with it, over a restart; no password is in the profile in plain text, and no page gets one the user didn't choose for it |
-| 25-4 | Another password manager instead, chosen in one place | Switching takes one choice in the settings or in the list at a password field. KeePassXC works for finding, filling and saving; the parts it needs are the same ones Oxide's own goes through |
-| 25-5 | Coming and going: import and export | Files of Chrome and Google, Edge, Firefox, Bitwarden, 1Password and Apple come in, with a look before anything is kept; Oxide's go out in the form Google takes |
-| 25-6 | The skeleton for syncing with an Oxide Account | Two password stores in a test become the same through a stand-in for the server that sees only locked data. Nothing in the program goes to the network, and no button promises an account |
-
-**Small:**
-
-| # | Fix |
+| # | What |
 |---|---|
-| 25-a | `navigator.clipboard.writeText` after a click (12-6) |
-| 25-b | Pictures and fonts are decoded outside the browser process (15-B) |
-| 25-c | Page processes see fewer files of the system (15-C) |
-| 25-d | Fuzzing that looks for new paths by itself (15-D) |
-| 25-e | The update's file can't be swapped between check and start (16-H) |
-| 25-f | The ad blocker hides in shadow trees, and knows `removeparam` and `:style()` (16-D) |
-| 25-g | The texts of the 12 licences that are only named (16-I) |
+| 25-A | More managers through the same interface: 1Password and Bitwarden (command-line tools), Proton Pass, Dashlane (only reads) |
+| 25-B | KeePassXC was tried only against a stand-in. **Try the real program:** connect, fill, save, change, a locked database |
+| 25-C | Try by hand: Windows Hello and the Windows password before a password is shown, a real notification, sign-ins on real sites |
+| 25-D | (25-c, 15-C) Page processes still read what every program may. Less privileged AppContainers change nothing (measured); it needs a restricted token or a broker for system files |
+| 25-E | (25-d, 15-D) Fuzzing that looks for new paths by itself. It needs a nightly compiler |
+| 25-F | Unpacked fonts, HTML, CSS and SVG are still read in the browser process (15-B) |
+| 25-G | Whoever can write `Passwords.db` can put back an older copy of an entry or of the file. A signed list of all versions would show the first |
+| 25-H | After a click in a password field a page can still guess from the pointer whether a list is over it |
+| 25-I | `execCommand('copy')` still says no, though `writeText` works |
 
-**How passwords work** (decided by the user on 2026-12-27: Oxide's own by default, easy to change, ready to sync later)
+**Passwords, as decided** (by the user on 2026-12-27): Oxide's own by default, easy to change, ready to sync later. Agents never get one (`docs/ai.md`, "Secrets stay secret").
 
-- **Everything goes through one interface** (`PasswordSource`: what it can do, whether it is open, find for an origin, save, change, make). Oxide's own is one of them. What a manager can't do isn't offered.
-- **Oxide's own store is a file of its own**, not part of the profile's schema. Every entry is locked by itself (AES-256-GCM or XChaCha20-Poly1305, from a library that is well known) and bound to its number, so that entries can't be swapped. The names and addresses of sites are locked too.
-- **One random key locks the store, and is itself kept in locked form by *protectors*:** the Windows account (DPAPI) from the start, a main password (Argon2id) for who wants one, and later the Oxide Account. A new protector never means that the store is written anew.
-- **What it doesn't protect from is said in the settings:** a harmful program that runs under the same Windows account can open what the Windows account opens. The main password is there for that.
-- **Showing, copying and exporting** ask for Windows Hello or the Windows password (or the main password).
-- **Only the browser process decides.** A page process says "here is a password field"; it never hears which accounts there are. The list belongs to the browser and is drawn by it. The origin is the one the browser knows (scheme, host and port), never one the page names. Nothing is filled before the user has chosen, nothing over `http:` except to this computer, and in frames of another origin only after the origin was shown.
-- **Private windows** save nothing and fill only when asked. **Agents** never get a password (`docs/ai.md`, "Secrets stay secret").
-- **For syncing:** an entry has a random number of its own, a version that counts up, the device that changed it, and a mark when it is deleted. Joining two stores is one function without a network or a clock it has to trust. The server will only ever get locked entries. There is a `SyncTarget` interface and, in tests, one that keeps things in memory.
-
-| Manager | Can another browser use it? | In Phase 25 |
+| Manager | Can another browser use it? | Now |
 |---|---|---|
 | Oxide | It is ours | Default |
 | KeePassXC | Yes: an open protocol over a pipe of the computer, and the user says yes in KeePassXC | Yes |
@@ -399,6 +381,6 @@ Taken along when someone works nearby: XML documents, `moveBefore` and attribute
 
 - **Around bot checks and YouTube's 48 seconds** (13-1, 12-7): Oxide says what it is and doesn't work around such checks.
 - **Linux and macOS** (1.6): not a priority, decided by the user on 2026-12-24.
-- **The Oxide Account:** passwords are made ready for it in Phase 25. It needs a server that somebody runs and pays for, so it is a decision of its own.
+- **The Oxide Account:** passwords are ready for it since Phase 25. It needs a server that somebody runs and pays for, so it is a decision of its own.
 - **Extensions, sync of everything else and WebGL:** each is as large as several phases. Worth a decision once Phase 25 is done.
 - **Accepted as they are:** no downloads over plain HTTP in HTTPS-only mode (16-C); a window closed more than a minute before the last one doesn't come back (19-D).

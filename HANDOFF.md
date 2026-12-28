@@ -1,6 +1,6 @@
-# Oxide — Handoff after Phase 24
+# Oxide — Handoff after Phase 25
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; Phase 25 (private windows, permissions, passwords) is in §6v; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
 Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17, §6o, §1, §3.1 and §8 for Phase 18, §6p, §1 and §8 for Phase 19's first part, §6q for Phase 20 and §6r for Phase 21. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
@@ -1868,6 +1868,55 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 - **A click posted to the off-screen window** needs a move, a moment, and then move, press and release at once: Windows says that the pointer has left as soon as it can.
 
 ---
+
+## 6v. Phase 25: private windows, permissions and passwords
+
+### Private windows
+- `oxide --private` is a process of its own (`Loader::private`): cookies, cache, `localStorage` and IndexedDB are in memory, no history, session, updates or logs. Settings start as the profile's and changes count only there. Bookmarks and downloaded files stay on purpose. Two private windows share nothing.
+- "Allow" for notifications and the clipboard isn't taken over from the profile, "block" is. Notifications are always refused. The ad blocker's lists are read from the profile and never written (`Filters::reader`).
+- Test: `crates/oxide/tests/private_window.rs` looks for traces on the disk. What it can't see to: Windows' page file, Windows' own list of places in file dialogs, and files the user exports.
+- The page with all passwords works in a private window as anywhere, and what the user changes there by hand is kept.
+
+### Asking (`oxide-ui/src/questions.rs`, `notices.rs`)
+- One question at a time for a page, once per page and power, and only with a fresh click. Closing it is no answer. Frames of another origin are always refused. Answers are kept per site.
+- `Shown`: clicks count only once a question has stood in one place for 600 ms (`Ui::settle` takes away a press that began before). The password list and the save question use it too.
+- Reading the clipboard takes a fresh click even where it is allowed. `writeText` takes one, and no question.
+
+### The store (`crates/oxide-pass`)
+- `Passwords.db` beside the profile. Every entry is one AES-256-GCM box, bound to the store, its number, version, device and "deleted" mark. One random key opens all; it lies in the file locked by one *protector*: DPAPI, or Argon2id (64 MiB, 3 passes) with a main password.
+- Setting or removing the main password makes a **new key** and locks all entries anew in one transaction (the plan had said that wouldn't be needed, but then the old key, which the Windows account opens, would still open everything). `secure_delete` and `VACUUM` clear the old rows; the journal's old sectors on the disk aren't overwritten.
+- A file that is damaged, or of another account, is never written to. The user can put it aside under another name.
+- `Store::reading` and `change` compare the key's number inside the transaction: another window may have changed it.
+- Not protected from: a program under the same Windows account (the settings say so), and somebody who can write the file putting back an older copy of a row or the whole file.
+- `Keeper` is the one thread that has the passwords. `Keep::prove` asks Windows Hello, then the Windows password, or the main password; good for a minute. Turning that question off takes the proof too, and a file of settings can't do it.
+
+### In pages (`oxide-ui/src/passwords/`)
+- `fields.rs` finds the fields in the browser's copy of the page, `mod.rs` decides, `draw.rs` draws, `hub.rs` talks to the thread. The page's process gets `HostMsg::Fill` with the chosen values for the chosen frame, after the page, its navigation, origin and field were looked at again.
+- The list opens by itself only where the user clicked or tabbed to (`Passwords::came`). Otherwise a page could focus a field and tell by what the list covers whether there is an entry. That is still possible to some extent after a real click in the field.
+- A question is asked only about fields the user typed in (`typed_in`), was given a password for, or had one made for. A page that sets values itself gets none, since the lack of a question would say "known".
+- "Signed in" means: something was sent, and the fields are gone or another page came.
+- With "on the whole site" an entry of another host is offered, but never changed from here.
+
+### Other managers
+- `PasswordSource` is the interface; `source.rs` has Oxide's own, `keepassxc.rs` KeePassXC. A new one is one more `Kind`.
+- KeePassXC: named pipe, X25519 and XSalsa20-Poly1305. Anybody can make a pipe of that name, so `verify::is_served_by_us` checks that its server runs as the same user and isn't a low-integrity process. The link's key lies in `KeePassXC.link`, locked with DPAPI.
+- **Tested only against a stand-in** (`keepassxc::stand_in`, feature `stand-in`), written from the protocol's description. The real program hasn't been tried.
+- `csv.rs` reads files by the names of their columns; `write` gives Google's form. Values that begin with `=` aren't changed on the way out: a spreadsheet could run them, but another manager needs them as they are.
+- `sync.rs`: `join` and `SyncTarget`. Nothing in the program uses it yet.
+
+### Small fixes
+- Fonts (WOFF, WOFF2) are unpacked in the page's process like pictures (`PictureKind::Font`). The TrueType file that comes out is still read in the browser process.
+- `updates::hand_over` gives the installer the open handle of the file that was checked. `oxide-pack` stops if a crate has no licence text (`licenses/missing.txt`).
+- The ad blocker: `Verdict::Without` for `removeparam`, `:style()` with plain declarations only, and hiding in shadow trees.
+
+### Lessons
+- **Less privileged AppContainers don't help with 25-c.** Tried with `PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY`: a page process read the same seven test files in `C:\Windows` and `Program Files` with and without it.
+- A text field keeps its text in `UiState::fields`, also after it is no longer drawn. Secret ones are now dropped then: a main password had come back into its field.
+- Tests of fields need `PointerDown`/`PointerUp`; a `Click` gives no focus. In the real window a posted key needs about 25 ms between down and up.
+- Real-window tests against `http://127.0.0.1` need `privacy.https` off.
+
+### Checked
+CHECKED
 
 ## 7. Icon assets & icon rendering
 
