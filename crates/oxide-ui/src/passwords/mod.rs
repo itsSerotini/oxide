@@ -186,6 +186,9 @@ impl Save {
 pub struct Passwords {
     pub list: Option<List>,
     typed: HashMap<TabId, Typed>,
+    /// What was asked about on the page that is still there. A page may only hide its fields:
+    /// what is in them then isn't typed once more.
+    done: HashMap<TabId, Typed>,
     saves: Vec<Save>,
     /// The name somebody gave in the first of two steps, by tab.
     names: HashMap<TabId, (String, String, Instant)>,
@@ -296,6 +299,7 @@ impl Passwords {
         self.saves.retain(|s| there(s.root));
         self.names.retain(|t, _| there(*t));
         self.known.retain(|t, _| there(*t));
+        self.done.retain(|t, _| there(*t));
         self.made.retain(|(t, _)| there(*t));
         // (A frame may go as the user is signed in: `look` sees to that.)
         self.typed.retain(|_, t| there(t.root));
@@ -487,6 +491,13 @@ impl Passwords {
             t.at = Instant::now();
             return;
         }
+        if let Some(d) = self.done.get(&tab) {
+            let same = d.nav == nav && d.password == password && d.username == username;
+            if same && is_seen(shell, tab, &page, login) != Some(true) {
+                return;
+            }
+            self.done.remove(&tab);
+        }
         let made = self.made.iter().any(|(t, p)| *t == tab && *p == password);
         let before = sent(tab, nav).unwrap_or(0);
         let t = Typed { nav, root, origin, login: login.clone(), username, password, before, sent: false, made, at: Instant::now() };
@@ -496,6 +507,7 @@ impl Passwords {
     /// Whether somebody got in with what they typed.
     fn see_ends(&mut self, shell: &Shell, sent: &dyn Fn(TabId, u64) -> Option<u64>) -> bool {
         let mut ends = Vec::new();
+        self.done.retain(|tab, d| shell.page_of(*tab).is_some_and(|(nav, _)| nav == d.nav));
         self.typed.retain(|tab, t| {
             if t.at.elapsed() > SOON {
                 return false;
@@ -506,6 +518,7 @@ impl Passwords {
                     if !(t.sent || t.made) || is_seen(shell, *tab, &page, &t.login) != Some(false) {
                         return true;
                     }
+                    self.done.insert(*tab, t.clone());
                 } else if !(t.sent || t.made) {
                     return false;
                 } else {

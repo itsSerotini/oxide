@@ -565,6 +565,8 @@ pub(crate) mod tests {
         pub hub: Option<crate::passwords::hub::Hub>,
         /// What pages wrote to the clipboard.
         written: Vec<String>,
+        /// The page of the tab is laid out with this.
+        pub text: Option<oxide_gfx::TextSystem>,
     }
 
     impl Bench {
@@ -613,7 +615,7 @@ pub(crate) mod tests {
             shell.browser.take_load_requests();
             let tab = shell.browser.open_tab(&format!("http://127.0.0.1:{port}/"));
             shell.browser.activate(tab);
-            let mut b = Self { shell, loader, clicks: Clicks::default(), tab, release, dir, hub: None, written: Vec::new() };
+            let mut b = Self { shell, loader, clicks: Clicks::default(), tab, release, dir, hub: None, written: Vec::new(), text: None };
             let frames = outer.matches("<iframe").count();
             b.until(|b| {
                 b.shell.page_of(b.tab).is_some_and(|(_, p)| p.title.as_deref() == Some("ready"))
@@ -649,6 +651,10 @@ pub(crate) mod tests {
                 }
             }
             self.passwords();
+            // (After that, as in the window: what is new there is seen the next time.)
+            if let (Some(text), Some((nav, page))) = (&mut self.text, self.shell.page_of(self.tab)) {
+                crate::webview::layout_for(&mut self.shell.layouts, None, self.tab, nav, &page, 800.0, 600.0, text, 0.0);
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
 

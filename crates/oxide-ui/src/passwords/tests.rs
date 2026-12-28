@@ -22,6 +22,11 @@ const SIGN_UP: &str = "<title>ready</title><div id=all><input id=u type=email>
     <input id=a type=password autocomplete=new-password maxlength=12><input id=b type=password autocomplete=new-password>
     <a id=go onclick=\"fetch('/page', {method: 'POST', body: 'x'}).then(() => document.getElementById('all').remove())\">x</a></div>";
 
+const HIDES: &str = "<title>ready</title><div id=all><input id=u type=email><input id=a type=password autocomplete=new-password>
+    <a id=go onclick=\"fetch('/page', {method: 'POST', body: 'x'}).then(() => document.getElementById('all').style.display = 'none')\">x</a></div>
+    <a id=more onclick=\"fetch('/page', {method: 'POST', body: 'y'})\">x</a>
+    <a id=again onclick=\"document.getElementById('all').style.display = 'block'\">x</a>";
+
 /// Without its name it isn't the same site.
 fn hub(b: &Bench) -> Hub {
     let start = |dir: &std::path::Path, o| Keep::new(dir, o, Box::new(|| None), Box::new(|_| Verified::Yes));
@@ -191,6 +196,40 @@ fn a_frame_is_asked_about_as_what_it_is() {
     b.password(PasswordAction::Pick(id));
     settle(&mut b);
     assert!(b.shell.passwords.list.is_none() && b.shell.passwords.filled.is_none());
+}
+
+/// A page may hide the fields and keep them, with what is in them.
+#[test]
+fn hidden_fields_are_asked_about_once() {
+    for made in [true, false] {
+        let mut b = bench(if made { "pw-hide-made" } else { "pw-hide" }, HIDES);
+        b.text = Some(oxide_gfx::TextSystem::new());
+        let tab = b.tab;
+        types(&mut b, tab, "u", "ann");
+        if made {
+            press(&mut b, tab, "a");
+            b.until(|b| b.shell.passwords.list.as_ref().is_some_and(|l| l.made.is_some()));
+            b.password(PasswordAction::Make);
+            b.until(|b| !value(b, tab, "a").is_empty());
+        } else {
+            types(&mut b, tab, "a", "sesame 1");
+        }
+        b.click(tab, "go");
+        b.until(|b| b.shell.passwords.save_of(tab).is_some_and(|s| s.offer.is_some()));
+        let n = asked(&b).unwrap().0;
+        settle(&mut b);
+        assert_eq!(asked(&b).unwrap().0, n, "it is the same question");
+        // The user has closed it, and the page sends something else.
+        b.shell.passwords.drop_save(n);
+        b.click(tab, "more");
+        settle(&mut b);
+        assert!(asked(&b).is_none(), "nobody typed anything since");
+        // The fields come back, and are sent again.
+        b.click(tab, "again");
+        settle(&mut b);
+        b.click(tab, "go");
+        b.until(|b| asked(b).is_some());
+    }
 }
 
 /// Signing up on a page that sends what was typed with a script, and with a password made here.

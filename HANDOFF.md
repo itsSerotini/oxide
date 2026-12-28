@@ -13,10 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **993 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **1,094 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
 | Tests per crate (after Phase 14) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 42,779 of the 58,251 subtests in the pages it compares pass (§6k, §6n, §6s, §6t, §6u); CI fails when one that passed stops passing |
+| `cargo run --release -p oxide-wpt` | web platform tests: 42,783 of the 58,251 subtests in the pages it compares pass (§6k, §6n, §6s, §6t, §6u, §6v); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -1895,6 +1895,7 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 - The list opens by itself only where the user clicked or tabbed to (`Passwords::came`). Otherwise a page could focus a field and tell by what the list covers whether there is an entry. That is still possible to some extent after a real click in the field.
 - A question is asked only about fields the user typed in (`typed_in`), was given a password for, or had one made for. A page that sets values itself gets none, since the lack of a question would say "known".
 - "Signed in" means: something was sent, and the fields are gone or another page came.
+- What was asked about is remembered as long as the page stays (`Passwords::done`): a page may only hide its fields, and what is in them would count as typed again.
 - With "on the whole site" an entry of another host is offered, but never changed from here.
 
 ### Other managers
@@ -1912,11 +1913,13 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 ### Lessons
 - **Less privileged AppContainers don't help with 25-c.** Tried with `PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY`: a page process read the same seven test files in `C:\Windows` and `Program Files` with and without it.
 - A text field keeps its text in `UiState::fields`, also after it is no longer drawn. Secret ones are now dropped then: a main password had come back into its field.
+- Try pages that hide things as well as pages that remove them. The trial in the real window found that no question came after signing up on a page that hid its form; the tests only knew one that removed it. A `Bench` lays pages out only with `Bench::text`.
 - Tests of fields need `PointerDown`/`PointerUp`; a `Click` gives no focus. In the real window a posted key needs about 25 ms between down and up.
 - Real-window tests against `http://127.0.0.1` need `privacy.https` off.
 
 ### Checked
-CHECKED
+- 1,094 tests, clippy, Rust 1.91, the benches once. Web platform tests: 42,783 of 58,251 pass, and none that passed before fails.
+- The release program off-screen, light and dark, with a profile thrown away: a private window, the question for notifications, signing up with a password made by Oxide, keeping it, starting again, filling it in, and changing to KeePassXC (which wasn't there). No password could be read in the files of the profile.
 
 ## 7. Icon assets & icon rendering
 
