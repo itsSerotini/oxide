@@ -46,7 +46,8 @@ The details, part by part. The short version is in the [README](../README.md), a
 
 **JavaScript and interaction** (`oxide-js`, `oxide-core`)
 - V8 with a per-page event loop: timers, `requestAnimationFrame`, promises and microtasks, `DOMContentLoaded` and `load`.
-- WebAssembly (including streaming compilation), `Intl`, and dedicated Web Workers.
+- WebAssembly (including streaming compilation), `Intl`, and dedicated Web Workers, which can use the network and storage.
+- IndexedDB and the Cache API, kept apart for each top-level site.
 - A time limit per script task and a memory limit per page: a runaway page fails alone.
 - ES modules (`<script type=module>`, `import`, dynamic `import()`, import maps), custom elements and Shadow DOM.
 - DOM bindings for nodes, events (capture and bubble), `classList`, `dataset`, `style`, `innerHTML`, `MutationObserver`, `fetch`/`XMLHttpRequest` with byte-exact bodies, `URL`, `FormData`, `Blob`, `TextEncoder`/`TextDecoder`, `localStorage` (persisted per origin), `WebSocket`, canvas 2D (with pictures, videos, patterns, shadows and `ImageBitmap`) and more.
@@ -83,7 +84,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 - Tabs that a page opens by itself are blocked and announced; you can let them through.
 - A context menu for links, images and the page itself.
 - Can be the default browser (Windows): the installer puts Oxide on the system's list, and *Settings → General* leads to the system's page where you choose it. Links from other programs open in the window you used last.
-- Internal pages: `oxide://newtab`, `oxide://about`, `oxide://history`, `oxide://bookmarks` and `oxide://tokens`, a live specimen of the design system.
+- Internal pages: `oxide://newtab`, `oxide://about`, `oxide://history`, `oxide://bookmarks`, `oxide://passwords` and `oxide://tokens`, a live specimen of the design system.
 - Docked DevTools (`F12`): an Elements panel with the DOM tree, computed styles and an element picker; a Console that shows the page's output and runs JavaScript in it; and a Network panel with a waterfall. `oxide --devtools` opens it at startup.
 
 ## Keyboard shortcuts
@@ -96,6 +97,7 @@ These are the defaults; each can be changed under *Settings → Shortcuts*.
 | `Ctrl+L` | Command palette prefilled with the current URL; navigates the current tab |
 | `Ctrl+T` | New tab (opens the palette) |
 | `Ctrl+N` | New window |
+| `Ctrl+Shift+N` | New private window |
 | `Ctrl+W` | Close tab |
 | `Ctrl+R` / `F5` | Reload |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |

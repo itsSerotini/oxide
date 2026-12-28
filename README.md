@@ -7,7 +7,7 @@
 **A web browser written from scratch in Rust.**<br>
 Its own HTML parser, CSS engine, layout and GPU painting. Not another Chromium.
 
-[**Download for Windows**](https://github.com/itsSerotini/oxide/releases/latest) · [What works](#what-works-and-what-doesnt) · [Build it](#build-it-yourself) · [How it works](#how-it-works)
+[**Download for Windows**](https://github.com/itsSerotini/oxide/releases/latest) · [What works](#what-works-and-what-doesnt) · [What comes next](#what-comes-next) · [Build it](#build-it-yourself) · [How it works](#how-it-works)
 
 [![Release](https://img.shields.io/github/v/release/itsSerotini/oxide?color=c2552d)](https://github.com/itsSerotini/oxide/releases/latest)
 [![CI](https://github.com/itsSerotini/oxide/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/itsSerotini/oxide/actions/workflows/ci.yml)
@@ -37,9 +37,10 @@ Oxide looks for new versions itself (you can turn that off in the settings) and 
 - **Finding things again.** Find in page, a history you can search and clean up, and bookmarks in folders or on a bar. Bring them along from another browser.
 - **An ad and tracker blocker, built in.** It's on from the start. The shield shows what was blocked, and turns it off for a site.
 - **Your look.** Themes, colours, fonts, sizes, corners and a shortcut for every command, all in the settings and without a restart.
-- **Private by default.** HTTPS only, cookies kept apart for each site, and pop-ups blocked. Private windows forget everything when you close them.
-- **Passwords.** Oxide keeps, fills and makes them, locked on your computer. Bring yours along from another browser, or use KeePassXC instead.
+- **Private by default.** HTTPS only, cookies kept apart for each site, and pop-ups blocked. Sites have to ask before they show notifications or read what you copied. Private windows forget everything when you close them, except files you download and bookmarks you make.
+- **A password manager.** Oxide Password Manager keeps, fills and makes passwords, locked on your computer. Bring yours along from Google, Chrome, Firefox, Bitwarden and others with a file. If you like another manager better, switch right at the password field: KeePassXC today, more later.
 - **The everyday things.** Downloads that go on where they stopped, video and sound, page zoom, and all your windows and tabs back after a restart.
+- **Pages that do more.** Forms with files, sliders, colours and dates, moving pictures and AVIF, and sites that keep data for later.
 - **Developer tools.** `F12` shows the page's elements, styles, console and network.
 
 <table>
@@ -61,6 +62,10 @@ Oxide looks for new versions itself (you can turn that off in the settings) and 
 | `Ctrl+L` | Change the address of this tab |
 | `Ctrl+T` / `Ctrl+W` | Open / close a tab |
 | `Ctrl+Tab` | Next tab |
+| `Ctrl+F` | Find in the page |
+| `Ctrl+H` | History |
+| `Ctrl+Shift+O` | Bookmarks |
+| `Ctrl+Shift+N` | Private window |
 | `Ctrl+\` | Split view |
 | `Ctrl+B` | Show or hide the sidebar |
 | `F11` | Only the page |
@@ -69,16 +74,42 @@ Oxide looks for new versions itself (you can turn that off in the settings) and 
 
 ## What works, and what doesn't
 
-Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 42,783 single checks pass there today, and none of them may stop passing. It is far from all of the web.
+Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 42,780 single checks pass there today, and none of them may stop passing. It is far from all of the web.
 
 Good to know before you try it:
 
 - **YouTube** plays, but its server may stop a video after about a minute.
 - **Google and other sites** may ask you to prove that you aren't a robot.
-- **Not there yet:** extensions, sync, printing, WebGL, HTTP/3.
+- **Passwords** stay on this computer: there is no sync yet. Google's manager lets no other browser on Windows connect to it, so its passwords come over as a file. KeePassXC was tried only against a stand-in so far.
+- **Not there yet:** extensions, sync, printing, WebGL, HTTP/3, and support for screen readers.
 - **Only Windows.** On macOS and Linux it has never been tried, and pages wouldn't be locked in there.
 
 The full list is in [docs/features.md](docs/features.md). Something broken? [Open an issue](https://github.com/itsSerotini/oxide/issues) with the page's address and what you expected.
+
+## What comes next
+
+Phases 1 to 25 are done. These are planned, in this order; plans can change.
+
+| Phase | What it brings |
+|---|---|
+| **26** | **Modern CSS:** styles that depend on the size of their box, turned and slanted boxes, better grids, text in columns |
+| **27** | **Faster starts, less memory:** scripts that needn't be compiled again, HTTP/3, smaller updates |
+| **28** | **Video and previews:** a video in a small window above all others, and a look at a tab by pointing at it |
+| **29** | **For everyone:** screen readers, right-to-left text, printing and PDF, reader mode, Oxide in other languages |
+| **30–35** | **AI-Ready:** see below |
+
+**Also thought of, without a date:** an Oxide Account that keeps passwords the same on several computers (the groundwork is there, the service isn't), more password managers, extensions and WebGL.
+
+### AI-Ready
+
+AI agents will be able to use Oxide for whatever you want, under rules you set. **None of it is built yet.** The design is in [docs/ai.md](docs/ai.md).
+
+- **Agents on your computer**, such as Claude Code, connect to Oxide: first to see and inspect pages and their live DOM, then to click, type and change things.
+- **An agent built into the browser**, for any model you have a key for, or one that runs on your computer.
+- **Work with code:** a project folder, commands, and browser automation in Python that the agent writes, runs and repairs.
+- **You decide.** It is off until you turn it on. Every ability can be off, ask or allow, and risky steps ask first. Each limit can be loosened or switched off, after a warning about what that means.
+
+The whole plan, with every small fix, is in [NEXT_STEPS.md](NEXT_STEPS.md).
 
 ## How it works
 
@@ -99,7 +130,7 @@ flowchart LR
 
 Every page runs in a process of its own. On Windows that process has no network and can't read your files. It can only send the browser messages, and the browser treats every one of them as if an attacker had written it. If a page crashes, only that page is gone.
 
-- **Written for Oxide:** the HTML parser, the CSS engine, layout, painting, the DOM, the sandbox and the whole user interface.
+- **Written for Oxide:** the HTML parser, the CSS engine, layout, painting, the DOM, the sandbox, the password store and the whole user interface.
 - **Not written for Oxide:** [V8](https://v8.dev) runs JavaScript and WebAssembly, [`hyper`](https://hyper.rs) and [`rustls`](https://github.com/rustls/rustls) speak to servers, [`wgpu`](https://wgpu.rs) speaks to the graphics card, [SQLite](https://sqlite.org) stores your data, and Windows decodes video.
 
 ## Build it yourself
