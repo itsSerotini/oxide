@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use oxide_css::animate::{Part, Target};
+use oxide_css::container::Sizes;
 use oxide_css::media::{MediaContext, MediaList};
 use oxide_css::parser::{Rule, parse_values, to_css};
 use oxide_css::serialize::{PROPERTIES, Used, property};
@@ -46,6 +47,8 @@ pub(crate) struct Styles {
     resolver: Option<(u64, MediaContext, Resolver)>,
     /// The attributes those rules select on.
     selected_attributes: std::collections::HashSet<oxide_html::Atom>,
+    /// How large containers are, as far as a layout has told.
+    sizes: Arc<Sizes>,
     /// Styles worked out since the document or its state last changed.
     done: Resolved,
     done_for: Option<(u64, ElementState)>,
@@ -61,14 +64,17 @@ fn is_sheet_element(doc: &Document, n: NodeId) -> bool {
     doc.element(n).is_some_and(|e| matches!(&*e.name, "style" | "link" | "base"))
 }
 
-impl Styles {
+impl State {
     /// The document as it was last styled as a whole.
     pub fn styled_document(&self) -> Option<Arc<Document>> {
-        self.all.as_ref().map(|a| a.0.clone())
+        self.styles.all.as_ref().map(|a| a.0.clone())
     }
-}
 
-impl State {
+    /// Which sizes of containers the styles go by.
+    pub fn sizes_known(&self) -> usize {
+        Arc::as_ptr(&self.styles.sizes) as usize
+    }
+
     /// The document changed.
     pub fn touch(&mut self) {
         self.dirty = true;
@@ -183,7 +189,9 @@ impl State {
                 found = self.styles.store.assemble(&self.doc, &self.loaded_from, &media);
             }
             self.styles.selected_attributes = oxide_css::dependence::selected_attributes(&found.sheets);
-            self.styles.resolver = Some((generation, media, Resolver::new(&self.doc, found.sheets, media)));
+            let mut resolver = Resolver::new(&self.doc, found.sheets, media);
+            resolver.sizes = self.styles.sizes.clone();
+            self.styles.resolver = Some((generation, media, resolver));
             self.styles.done_for = None;
         }
         &self.styles.resolver.as_ref().expect("just made").2
@@ -211,7 +219,8 @@ impl State {
         self.resolver();
         let media = self.media();
         let then = (sheets != self.sheet_generation).then(|| self.styles.store.assemble(&now, &self.loaded_from, &media).sheets);
-        let Styles { resolver, all, restyler, .. } = &mut self.styles;
+        let Styles { resolver, all, restyler, sizes, .. } = &mut self.styles;
+        restyler.sizes = sizes.clone();
         let sheets: Vec<_> = then.as_deref().unwrap_or_else(|| resolver.as_ref().expect("just made").2.sheets()).iter().collect();
         let ctx = StyleContext { media, state };
         let styles = Arc::new(match all.take() {
@@ -220,6 +229,38 @@ impl State {
         });
         *all = Some((now, styles.clone()));
         styles
+    }
+
+    /// A layout has told how large the containers in the page are.
+    pub fn containers_are(&mut self, sizes: Sizes) {
+        if sizes == *self.styles.sizes {
+            return;
+        }
+        let first = self.styles.sizes.is_empty();
+        let sizes = Arc::new(sizes);
+        if let Some((.., r)) = &mut self.styles.resolver {
+            r.sizes = sizes.clone();
+        }
+        self.styles.sizes = sizes;
+        self.styles.done_for = None;
+        if first {
+            // Nothing was seen in them before.
+            self.forget_look();
+        }
+    }
+
+    /// What works styles out for the whole document.
+    pub fn restyler(&mut self) -> &mut Restyler {
+        &mut self.styles.restyler
+    }
+
+    /// Every element's style, now that a layout has been made of them.
+    pub fn styled(&mut self, styles: Arc<oxide_css::Styles>) {
+        self.containers_are((*styles.sizes).clone());
+        self.looked_at(&styles);
+        if let Some(all) = &mut self.styles.all {
+            all.1 = styles;
+        }
     }
 
     pub fn computed(&mut self, id: NodeId, pseudo: &str, name: &str) -> Option<String> {
@@ -343,13 +384,10 @@ fn media_text(c: &mut Call) -> Result<Value> {
 fn font_faces(_: &mut Call) -> Result<Value> {
     fn walk(rules: &[Rule], out: &mut Vec<Value>) {
         for r in rules {
-            match r {
-                Rule::FontFace(d) => {
-                    out.push(Value::list(d.iter().flat_map(|d| [d.name.clone(), to_css(&d.value).trim().to_string()])));
-                }
-                Rule::Media { rules, .. } => walk(rules, out),
-                _ => {}
+            if let Rule::FontFace(d) = r {
+                out.push(Value::list(d.iter().flat_map(|d| [d.name.clone(), to_css(&d.value).trim().to_string()])));
             }
+            walk(r.inside(), out);
         }
     }
     Ok(with(|st| {

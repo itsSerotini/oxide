@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use url::Url;
 
+use crate::container::ContainerQuery;
 use crate::media::MediaList;
 use crate::selector::{self, Selector};
 use crate::tokenizer::{Token, Tokenizer};
@@ -146,7 +147,35 @@ fn absolutize(v: &mut [ComponentValue], base: &Url) {
 pub struct StyleRule {
     pub selectors: Vec<Selector>,
     pub block: Block,
+    /// The `@container` and `@scope` rules it is in.
+    pub within: Option<Arc<Within>>,
 }
+
+/// What holds only for some elements, unlike `@media`: the innermost rule of that kind, and
+/// those around it.
+#[derive(Debug)]
+pub struct Within {
+    pub rule: Condition,
+    pub outer: Option<Arc<Within>>,
+}
+
+#[derive(Debug)]
+pub enum Condition {
+    Container(ContainerQuery),
+    Scope(Scope),
+}
+
+/// `@scope (start) to (end)`.
+#[derive(Debug)]
+pub struct Scope {
+    /// `None`: what the sheet belongs to.
+    pub start: Option<Vec<Selector>>,
+    pub end: Option<Vec<Selector>>,
+}
+
+/// The name of a cascade layer: `a.b` is `b` in `a`. One without a name has a name that no
+/// other has.
+pub type LayerName = Vec<Arc<str>>;
 
 #[derive(Debug, Clone)]
 pub enum Rule {
@@ -155,9 +184,19 @@ pub enum Rule {
         media: MediaList,
         rules: Vec<Rule>,
     },
+    /// `@layer name { … }`.
+    Layer {
+        name: LayerName,
+        rules: Vec<Rule>,
+    },
+    /// `@layer a, b;`: only their order.
+    Layers(Vec<LayerName>),
     Import {
         url: String,
         media: MediaList,
+        layer: Option<LayerName>,
+        /// The layers that come before what is imported: a sheet of its own.
+        before: Option<Arc<Vec<Rule>>>,
     },
     /// `@font-face`: its descriptors as declarations (`font-family`, `src`,
     /// `font-weight`, `font-style`).
@@ -181,17 +220,44 @@ pub struct Stylesheet {
     /// Media conditions the whole sheet applies under (a `<link media>` or `<style media>`,
     /// and the `@import` lists that led to it). All must match.
     pub conditions: Vec<MediaList>,
+    /// The layer it was imported into.
+    pub layer: LayerName,
+    /// The parent of the `<style>` or `<link>`, if a rule asks for it (`@scope` without a start).
+    pub owner: Option<oxide_html::NodeId>,
     /// The browser's own, for this page: its important rules beat all of the page's.
     pub over_all: bool,
 }
 
 impl Stylesheet {
     /// All `@import` URLs (top level only, as the spec requires).
-    pub fn imports(&self) -> impl Iterator<Item = (&str, &MediaList)> {
+    pub fn imports(&self) -> impl Iterator<Item = Import<'_>> {
         self.rules.iter().filter_map(|r| match r {
-            Rule::Import { url, media } => Some((url.as_str(), media)),
+            Rule::Import { url, media, layer, before } => {
+                Some(Import { url, media, layer: layer.as_deref().unwrap_or_default(), before: before.as_ref() })
+            }
             _ => None,
         })
+    }
+
+    /// Whether the two are the same rules under the same conditions.
+    pub fn is_same(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.rules, &o.rules)
+            && self.conditions == o.conditions
+            && self.layer == o.layer
+            && self.owner == o.owner
+            && self.over_all == o.over_all
+    }
+
+    /// Whether a rule in it is about what the sheet belongs to.
+    pub fn asks_for_owner(&self) -> bool {
+        fn asks(within: &Option<Arc<Within>>) -> bool {
+            std::iter::successors(within.as_ref(), |w| w.outer.as_ref())
+                .any(|w| matches!(&w.rule, Condition::Scope(Scope { start: None, .. })))
+        }
+        fn any(rules: &[Rule]) -> bool {
+            rules.iter().any(|r| if let Rule::Style(s) = r { asks(&s.within) } else { any(r.inside()) })
+        }
+        any(&self.rules)
     }
 
     /// Whether the sheet applies in `ctx` (its own conditions; `@media` rules inside it
@@ -202,16 +268,35 @@ impl Stylesheet {
 
     pub fn style_rule_count(&self) -> usize {
         fn count(rules: &[Rule]) -> usize {
-            rules
-                .iter()
-                .map(|r| match r {
-                    Rule::Style(_) => 1,
-                    Rule::Media { rules, .. } => count(rules),
-                    Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => 0,
-                })
-                .sum()
+            rules.iter().map(|r| if matches!(r, Rule::Style(_)) { 1 } else { count(r.inside()) }).sum()
         }
         count(&self.rules)
+    }
+}
+
+/// One `@import`.
+pub struct Import<'a> {
+    pub url: &'a str,
+    pub media: &'a MediaList,
+    pub layer: &'a [Arc<str>],
+    pub before: Option<&'a Arc<Vec<Rule>>>,
+}
+
+impl Rule {
+    /// The rules in this one, if it holds rules.
+    pub fn inside(&self) -> &[Rule] {
+        match self {
+            Rule::Media { rules, .. } | Rule::Layer { rules, .. } => rules,
+            Rule::Style(_) | Rule::Layers(_) | Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => &[],
+        }
+    }
+
+    /// The same, unless it holds for another screen.
+    pub fn inside_for(&self, ctx: &crate::media::MediaContext) -> &[Rule] {
+        match self {
+            Rule::Media { media, .. } if !media.matches(ctx) => &[],
+            r => r.inside(),
+        }
     }
 }
 
@@ -232,6 +317,8 @@ struct Parser<'a> {
     /// Blocks and functions, and conditional rules, that are open.
     depth: usize,
     rule_depth: usize,
+    /// The `@container` and `@scope` rules it is in.
+    within: Option<Arc<Within>>,
 }
 
 /// How a rule's prelude ended.
@@ -245,7 +332,7 @@ enum PreludeEnd {
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { tokens: Tokenizer::new(src), peeked: None, depth: 0, rule_depth: 0 }
+        Self { tokens: Tokenizer::new(src), peeked: None, depth: 0, rule_depth: 0, within: None }
     }
 
     fn peek(&mut self) -> Option<&Token> {
@@ -307,6 +394,7 @@ impl<'a> Parser<'a> {
     /// its closing brace.
     fn rules(&mut self, top_level: bool, source: &Arc<Source>) -> Vec<Rule> {
         let mut rules = Vec::new();
+        let scoped = self.scopes().next().is_some();
         while let Some(t) = self.peek() {
             match t {
                 Token::Whitespace | Token::Semicolon => {
@@ -332,9 +420,10 @@ impl<'a> Parser<'a> {
                     // Nothing has been looked at past the `{`.
                     let start = self.tokens.position() as u32;
                     let end = self.tokens.skip_block() as u32;
-                    if let Some(selectors) = selector::parse_list(&prelude) {
+                    let selectors = if scoped { selector::parse_scoped(&prelude) } else { selector::parse_list(&prelude) };
+                    if let Some(selectors) = selectors {
                         let block = Block { source: source.clone(), start, end, parsed: OnceLock::new() };
-                        rules.push(Rule::Style(StyleRule { selectors, block }));
+                        rules.push(Rule::Style(StyleRule { selectors, block, within: self.within.clone() }));
                     }
                 }
             }
@@ -372,8 +461,36 @@ impl<'a> Parser<'a> {
             return;
         }
         self.rule_depth += 1;
-        self.at_rule_block(name, prelude, block, source, out);
+        if name == "import" && !block {
+            // Only what comes first is one.
+            if top_level && out.iter().all(|r| matches!(r, Rule::Import { .. } | Rule::Layers(_))) {
+                let imported = import(&prelude, out);
+                out.extend(imported);
+            }
+        } else {
+            self.at_rule_block(name, prelude, block, source, out);
+        }
         self.rule_depth -= 1;
+    }
+
+    /// The `@scope` rules it is in.
+    fn scopes(&self) -> impl Iterator<Item = &Scope> {
+        std::iter::successors(self.within.as_ref(), |w| w.outer.as_ref()).filter_map(|w| match &w.rule {
+            Condition::Scope(s) => Some(s),
+            _ => None,
+        })
+    }
+
+    /// The rules of a block that holds only for some elements.
+    fn rules_within(&mut self, rule: Option<Condition>, source: &Arc<Source>, out: &mut Vec<Rule>) {
+        let Some(rule) = rule else {
+            self.tokens.skip_block();
+            return;
+        };
+        let outer = self.within.clone();
+        self.within = Some(Arc::new(Within { rule, outer: outer.clone() }));
+        out.extend(self.rules(false, source));
+        self.within = outer;
     }
 
     fn at_rule_block(&mut self, name: &str, prelude: Vec<ComponentValue>, block: bool, source: &Arc<Source>, out: &mut Vec<Rule>) {
@@ -382,10 +499,22 @@ impl<'a> Parser<'a> {
                 let rules = self.rules(false, source);
                 out.push(Rule::Media { media: MediaList::parse(&prelude), rules });
             }
-            // Treated as supported for now; feature queries arrive with the properties.
-            "supports" | "layer" | "container" | "document" | "-moz-document" | "scope" | "starting-style" if block => {
-                out.extend(self.rules(false, source));
+            "supports" if block && crate::supports::matches(&prelude) => out.extend(self.rules(false, source)),
+            "container" if block => self.rules_within(ContainerQuery::parse(&prelude).map(Condition::Container), source, out),
+            "scope" if block => {
+                let nested = self.scopes().next().is_some();
+                self.rules_within(scope(&prelude, nested).map(Condition::Scope), source, out);
             }
+            "layer" => match (layer_names(&prelude), block) {
+                (Some(names), false) if !names.is_empty() => out.push(Rule::Layers(names)),
+                (Some(names), true) if names.len() < 2 => {
+                    let name = names.into_iter().next().unwrap_or_else(unnamed_layer);
+                    let rules = self.rules(false, source);
+                    out.push(Rule::Layer { name, rules });
+                }
+                (_, true) => drop(self.tokens.skip_block()),
+                (_, false) => {}
+            },
             "font-face" if block => {
                 let mut decls = declarations(&self.block_contents(Token::CloseCurly));
                 if let Some(base) = &source.base {
@@ -405,10 +534,7 @@ impl<'a> Parser<'a> {
                 if block {
                     self.tokens.skip_block();
                 }
-                // (@page, @namespace, @counter-style… are not used yet.)
-                if name == "import" {
-                    out.extend(import(&prelude));
-                }
+                // (@page, @namespace, @starting-style, @counter-style… are not used yet.)
             }
         }
     }
@@ -461,8 +587,93 @@ fn closing(t: &Token) -> Option<Token> {
     }
 }
 
-fn import(prelude: &[ComponentValue]) -> Option<Rule> {
-    let mut it = prelude.iter().filter(|c| !c.is_ws());
+/// `name` as it can be written in a sheet.
+fn escaped(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.char_indices() {
+        if c.is_ascii_alphabetic() || c == '_' || !c.is_ascii() || (i > 0 && (c.is_ascii_digit() || c == '-')) {
+            out.push(c);
+        } else {
+            out += &format!("\\{:x} ", c as u32);
+        }
+    }
+    out
+}
+
+/// The `@layer` statements among `rules`, as a sheet's text. (A layer without a name can't be
+/// written: the name it was given isn't one that anything else could have.)
+pub fn layers_text(rules: &[Rule]) -> String {
+    let mut out = String::new();
+    for r in rules {
+        if let Rule::Layers(names) = r {
+            let name = |n: &LayerName| n.iter().map(|w| escaped(w)).collect::<Vec<_>>().join(".");
+            out += &format!("@layer {};", names.iter().map(name).collect::<Vec<_>>().join(", "));
+        }
+    }
+    out
+}
+
+/// `a.b, c`: none if there is nothing.
+fn layer_names(prelude: &[ComponentValue]) -> Option<Vec<LayerName>> {
+    if prelude.iter().all(ComponentValue::is_ws) {
+        return Some(Vec::new());
+    }
+    prelude.split(|c| matches!(c, ComponentValue::Token(Token::Comma))).map(layer_name).collect()
+}
+
+fn layer_name(v: &[ComponentValue]) -> Option<LayerName> {
+    let from = v.iter().position(|c| !c.is_ws())?;
+    let to = v.iter().rposition(|c| !c.is_ws())?;
+    let mut name = Vec::new();
+    // (No spaces around the dots.)
+    for (i, c) in v[from..=to].iter().enumerate() {
+        match c {
+            ComponentValue::Token(Token::Delim('.')) if i % 2 == 1 => {}
+            c if i % 2 == 0 => {
+                let word = c.ident()?;
+                if ["initial", "inherit", "unset", "revert", "revert-layer"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+                    return None;
+                }
+                name.push(Arc::from(word));
+            }
+            _ => return None,
+        }
+    }
+    ((to - from) % 2 == 0).then_some(name)
+}
+
+fn unnamed_layer() -> LayerName {
+    use std::hash::{BuildHasher, RandomState};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static HERE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| RandomState::new().hash_one(0));
+    // (Nobody writes this character in a name. The number of this process is in it because an
+    // imported sheet's layer is named in the browser's and read in the page's.)
+    vec![format!("\u{1}{:x}-{}", *HERE, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).into()]
+}
+
+/// `(start) to (end)`, both optional.
+fn scope(prelude: &[ComponentValue], nested: bool) -> Option<Scope> {
+    let words: Vec<&ComponentValue> = prelude.iter().filter(|c| !c.is_ws()).collect();
+    let list = |c: &ComponentValue, scoped: bool| match c {
+        ComponentValue::Block { open: '(', contents } => {
+            let list = if scoped { selector::parse_scoped(contents)? } else { selector::parse_list(contents)? };
+            list.iter().all(|s| s.pseudo_element.is_none()).then_some(list)
+        }
+        _ => None,
+    };
+    let is_to = |c: &ComponentValue| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("to"));
+    Some(match words[..] {
+        [] => Scope { start: None, end: None },
+        [start] => Scope { start: Some(list(start, nested)?), end: None },
+        [to, end] if is_to(to) => Scope { start: None, end: Some(list(end, true)?) },
+        [start, to, end] if is_to(to) => Scope { start: Some(list(start, nested)?), end: Some(list(end, true)?) },
+        _ => return None,
+    })
+}
+
+/// An `@import`; `before`: the rules before it.
+fn import(prelude: &[ComponentValue], before: &[Rule]) -> Option<Rule> {
+    let mut it = prelude.iter().filter(|c| !c.is_ws()).peekable();
     let url = match it.next()? {
         ComponentValue::Token(Token::Url(u) | Token::String(u)) => u.clone(),
         ComponentValue::Function { name, args } if name == "url" => match args.iter().find(|a| !a.is_ws())? {
@@ -471,8 +682,35 @@ fn import(prelude: &[ComponentValue]) -> Option<Rule> {
         },
         _ => return None,
     };
+    let mut layer = None;
+    if let Some(ComponentValue::Function { name, args }) = it.peek()
+        && name.eq_ignore_ascii_case("layer")
+        && let Some(n) = layer_name(args)
+    {
+        layer = Some(n);
+        it.next();
+    } else if it.peek().and_then(|c| c.ident()).is_some_and(|i| i.eq_ignore_ascii_case("layer")) {
+        layer = Some(unnamed_layer());
+        it.next();
+    }
+    if let Some(ComponentValue::Function { name, args }) = it.peek()
+        && name.eq_ignore_ascii_case("supports")
+    {
+        // (A declaration needs no more parentheses.)
+        let inner = [ComponentValue::Block { open: '(', contents: args.clone() }];
+        if !crate::supports::matches(args) && !crate::supports::matches(&inner) {
+            return None;
+        }
+        it.next();
+    }
     let rest: Vec<ComponentValue> = it.cloned().collect();
-    Some(Rule::Import { url, media: MediaList::parse(&rest) })
+    // What is imported comes before this sheet, and its layers after those named so far.
+    let since = before.iter().rposition(|r| matches!(r, Rule::Import { .. })).map_or(0, |i| i + 1);
+    let mut named: Vec<Rule> = before[since..].iter().filter(|r| matches!(r, Rule::Layers(_))).cloned().collect();
+    // (It has its place even if the sheet can't be loaded.)
+    named.extend(layer.iter().map(|l| Rule::Layers(vec![l.clone()])));
+    let before = (!named.is_empty()).then(|| Arc::new(named));
+    Some(Rule::Import { url, media: MediaList::parse(&rest), layer, before })
 }
 
 /// Parses a declaration list (a style rule's block or a `style` attribute).
@@ -509,7 +747,7 @@ pub fn declarations(block: &[ComponentValue]) -> Vec<Declaration> {
     out
 }
 
-fn declaration(item: &[ComponentValue]) -> Option<Declaration> {
+pub(crate) fn declaration(item: &[ComponentValue]) -> Option<Declaration> {
     let mut it = item.iter().skip_while(|c| c.is_ws());
     let name = it.next()?.ident()?.to_string();
     let mut it = it.skip_while(|c| c.is_ws());
@@ -555,7 +793,7 @@ pub fn parse_stylesheet_at(text: Arc<str>, base: Option<Url>) -> Stylesheet {
     let source = Arc::new(Source { text, base });
     let mut rules = Parser::new(&source.text).rules(true, &source);
     rules.shrink_to_fit();
-    Stylesheet { rules: Arc::new(rules), conditions: Vec::new(), over_all: false }
+    Stylesheet { rules: Arc::new(rules), ..Default::default() }
 }
 
 /// Parses the contents of a `style="…"` attribute.
@@ -601,7 +839,33 @@ mod tests {
         assert!(r.block.declarations()[1].important);
         assert_eq!(to_css(&r.block.declarations()[1].value), "0 auto");
         assert_eq!(r.block.declarations()[2].name, "--Brand");
-        assert!(s.imports().any(|(u, _)| u == "x.css"));
+        assert_eq!(s.imports().count(), 0, "it comes too late");
+        assert!(parse_stylesheet("@layer a; @import url(x.css) print; b{}").imports().any(|i| i.url == "x.css"));
+    }
+
+    #[test]
+    fn rules_are_kept_where_their_conditions_can_hold() {
+        let s = parse_stylesheet(
+            "@supports (display: grid) { a{b:c} } @supports (display: nope) { d{e:f} } @supports not (display: nope) { g{h:i} }
+             @starting-style { j{k:l} } @-moz-document url-prefix() { m{n:o} } @container (width > 1px) { p{q:r} } @container nonsense! { s{t:u} }
+             @layer v.w { x{y:z} } @layer { a{b:c} } @layer d . e { f{g:h} } @layer inherit { i{j:k} } @scope (l) to (> m) { > n{o:p} q{} }",
+        );
+        assert_eq!(s.style_rule_count(), 7, "{:#?}", s.rules);
+        let named = |r: &Rule| matches!(r, Rule::Layer { name, .. } if name.iter().map(|n| &**n).eq(["v", "w"]));
+        assert!(s.rules.iter().any(named));
+        let within = |r: &&Rule| matches!(r, Rule::Style(s) if s.within.is_some());
+        assert_eq!(s.rules.iter().filter(within).count(), 3);
+    }
+
+    #[test]
+    fn imports_can_have_layers_and_conditions() {
+        let s = parse_stylesheet(
+            "@layer a, b; @import 'one.css' layer(c.d) supports(display: grid) print; @import 'two.css' supports(not (display: grid));
+             @import 'three.css' layer screen; @import 'four.css' layer(1);",
+        );
+        let all: Vec<_> = s.imports().map(|i| (i.url, i.layer.len(), i.media.to_css(), i.before.map_or(0, |b| b.len()))).collect();
+        assert_eq!(all[..2], [("one.css", 2, "print".into(), 2), ("three.css", 1, "screen".into(), 1)]);
+        assert_eq!((all[2].0, all[2].1, all.len()), ("four.css", 0, 3));
     }
 
     #[test]
@@ -659,12 +923,12 @@ mod tests {
     #[test]
     fn at_rules_end_with_their_own_brace() {
         let s = parse_stylesheet(
-            "@media print { a{b:c} @supports (d: e) { f{g:h} } @keyframes k { from { x: y } } junk } @layer z; i{j:k} @page { l: m } n{o:p}",
+            "@media print { a{b:c} @supports (color: red) { f{g:h} } @keyframes k { from { x: y } } junk } @layer z; i{j:k} @page { l: m } n{o:p}",
         );
         let Rule::Media { rules, .. } = &s.rules[0] else { panic!() };
         assert_eq!(rules.len(), 3, "{rules:?}");
         assert!(matches!(&rules[2], Rule::Keyframes(k, _) if k == "k"));
-        assert_eq!(s.rules.len(), 3, "{:?}", s.rules);
+        assert_eq!(s.rules.len(), 4, "{:?}", s.rules);
     }
 
     #[test]

@@ -119,8 +119,7 @@ pub fn font_faces(sheets: &[Stylesheet]) -> Vec<FontFace> {
                         }
                     }
                 }
-                Rule::Media { rules, .. } => walk(rules, out),
-                _ => {}
+                r => walk(r.inside(), out),
             }
         }
     }

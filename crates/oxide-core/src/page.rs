@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxide_css::media::MediaContext;
+use oxide_css::parser::layers_text;
 use oxide_css::sheets::{self, SheetPart, SheetStore};
 use oxide_css::{StyleContext, Styles, Stylesheet, compute_styles, parse_stylesheet};
 
@@ -319,10 +320,10 @@ pub(crate) async fn fetch_sheet(
     ctx: MediaContext,
     load: SheetLoad,
 ) -> Option<Vec<SheetPart>> {
-    fetch_sheet_in(net, url, page, asker, ctx, Vec::new(), 0, load).await
+    fetch_sheet_in(net, url, page, asker, ctx, Default::default(), 0, load).await
 }
 
-/// `media`: the import conditions that led here.
+/// `media` and `layer`: the import conditions that led here.
 #[allow(clippy::too_many_arguments)]
 fn fetch_sheet_in(
     net: NetClient,
@@ -330,7 +331,7 @@ fn fetch_sheet_in(
     page: Url,
     asker: Asker,
     ctx: MediaContext,
-    media: Vec<String>,
+    (media, layer): (Vec<String>, Vec<String>),
     depth: usize,
     load: SheetLoad,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<SheetPart>>> + Send>> {
@@ -362,23 +363,38 @@ fn fetch_sheet_in(
         if depth < MAX_IMPORT_DEPTH && text.contains("@import") {
             let sheet = parse_stylesheet(&text);
             let mut set = tokio::task::JoinSet::new();
-            for (i, (u, m)) in sheet.imports().filter(|(_, m)| sheets::could_match(m, &ctx)).enumerate() {
-                let Ok(u) = resp.url.join(u) else { continue };
+            let mut before = Vec::new();
+            for (i, import) in sheet.imports().enumerate() {
+                if let Some(named) = import.before {
+                    let part = SheetPart {
+                        base: resp.url.to_string(),
+                        text: layers_text(named).into(),
+                        media: media.clone(),
+                        layer: layer.clone(),
+                    };
+                    before.push((i, Some(vec![part])));
+                }
+                let Some(u) = Some(import.media).filter(|m| sheets::could_match(m, &ctx)).and_then(|_| resp.url.join(import.url).ok())
+                else {
+                    continue;
+                };
                 if load.imported.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MAX_IMPORTS {
                     break;
                 }
-                let mut media = media.clone();
-                if !m.is_empty() {
-                    media.push(m.to_css());
+                let (mut media, mut layer) = (media.clone(), layer.clone());
+                if !import.media.is_empty() {
+                    media.push(import.media.to_css());
                 }
-                let fut = fetch_sheet_in(net.clone(), u, page.clone(), asker.clone(), ctx, media, depth + 1, load.clone());
+                layer.extend(import.layer.iter().map(|l| l.to_string()));
+                let fut = fetch_sheet_in(net.clone(), u, page.clone(), asker.clone(), ctx, (media, layer), depth + 1, load.clone());
                 set.spawn(async move { (i, fut.await) });
             }
-            let mut results = set.join_all().await;
-            results.sort_by_key(|(i, _)| *i);
-            out.extend(results.into_iter().flat_map(|(_, parts)| parts.unwrap_or_default()));
+            // (Sorting keeps the names of layers before what is imported there.)
+            before.extend(set.join_all().await);
+            before.sort_by_key(|(i, _)| *i);
+            out.extend(before.into_iter().flat_map(|(_, parts)| parts.unwrap_or_default()));
         }
-        out.push(SheetPart { base: resp.url.to_string(), text: (&*text).into(), media });
+        out.push(SheetPart { base: resp.url.to_string(), text: (&*text).into(), media, layer });
         Some(out)
     })
 }

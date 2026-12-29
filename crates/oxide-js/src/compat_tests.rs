@@ -968,7 +968,7 @@ fn constructed_stylesheets_apply_where_adopted() {
 struct Sheets;
 impl crate::SheetSource for Sheets {
     fn parts(&self, url: &str) -> Option<std::sync::Arc<Vec<oxide_css::sheets::SheetPart>>> {
-        let part = |text: &str| oxide_css::sheets::SheetPart { base: url.into(), text: text.into(), media: Vec::new() };
+        let part = |text: &str| oxide_css::sheets::SheetPart { base: url.into(), text: text.into(), media: Vec::new(), layer: Vec::new() };
         url.ends_with("ok.css").then(|| std::sync::Arc::new(vec![part("p { height: 5px }")]))
     }
 }

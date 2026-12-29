@@ -70,7 +70,10 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
         out.border_color = vec4<f32>(at, on_pixel(h.xy + h.zw) - at);
         out.color2 = inst.color2 * s;
     }
-    if (kind > 3.5) {
+    if (kind > 4.5) {
+        // Widths are whole pixels, one at least.
+        out.color2 = select(max(vec4<f32>(1.0), round(inst.color2 * s)), vec4<f32>(0.0), inst.color2 <= vec4<f32>(0.0));
+    } else if (kind > 3.5) {
         // The hole in an inner shadow, and its corners. A sharp one is on whole pixels.
         let h = inst.border_color * s;
         let at = on_pixel(h.xy);
@@ -142,6 +145,34 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             let hc = in.border_color.xy + h;
             a *= clamp(0.5 + sd_rrect(in.pos.xy, hc, h, corner_radius(in.pos.xy, hc, in.color2, h)), 0.0, 1.0);
         }
+        return vec4<f32>(in.color.rgb * a, a);
+    } else if (kind > 4.5) {
+        // Sides of a border. Widths: top, right, bottom, left.
+        let w = in.color2;
+        let near = in.rect.xy + vec2<f32>(w.w, w.x);
+        let far = max(in.rect.xy + in.rect.zw - vec2<f32>(w.y, w.z), near);
+        // The corner it is at: how wide its two sides are, and how far in it is.
+        let m = (near + far) * 0.5;
+        let right = in.pos.x >= m.x;
+        let low = in.pos.y >= m.y;
+        let wide = vec2<f32>(select(w.w, w.y, right), select(w.x, w.z, low));
+        let inset = select(in.pos.xy - in.rect.xy, in.rect.xy + in.rect.zw - in.pos.xy, vec2<bool>(right, low));
+        // What is inside the border has corners that are the less round the wider it is.
+        let e = max(vec2<f32>(radius) - wide, vec2<f32>(0.0));
+        let q = e - (inset - wide);
+        var inner = max(q.x - e.x, q.y - e.y);
+        if (q.x > 0.0 && q.y > 0.0 && e.x > 0.0 && e.y > 0.0) {
+            let k = max(length(q / e), 1e-4);
+            inner = (k - 1.0) * k / max(length(q / (e * e)), 1e-6);
+        }
+        if (far.x <= near.x || far.y <= near.y) {
+            inner = 1.0;
+        }
+        let ring = clamp(0.5 - sd_rrect(in.pos.xy, c, half, radius), 0.0, 1.0) * clamp(0.5 + inner, 0.0, 1.0);
+        // The line between the two sides goes through both corners.
+        let across = clamp(0.5 + (inset.x * wide.y - inset.y * wide.x) / max(length(wide), 1e-4), 0.0, 1.0);
+        let on = mix(select(in.border_color.w, in.border_color.y, right), select(in.border_color.x, in.border_color.z, low), across);
+        let a = in.color.a * ring * on;
         return vec4<f32>(in.color.rgb * a, a);
     } else if (kind > 3.5) {
         // An inner shadow: the box, but for a hole.

@@ -18,13 +18,10 @@ pub fn media_results(sheets: &[&Stylesheet], ctx: &MediaContext) -> Vec<bool> {
     fn walk(rules: &[Rule], ctx: &MediaContext, out: &mut Vec<bool>) {
         for r in rules {
             match r {
-                Rule::Media { media, rules } => {
-                    out.push(media.matches(ctx));
-                    walk(rules, ctx, out);
-                }
-                Rule::Import { media, .. } => out.push(media.matches(ctx)),
-                Rule::Style(_) | Rule::FontFace(_) | Rule::Keyframes(..) => {}
+                Rule::Media { media, .. } | Rule::Import { media, .. } => out.push(media.matches(ctx)),
+                _ => {}
             }
+            walk(r.inside(), ctx, out);
         }
     }
     let mut out = Vec::new();
@@ -38,8 +35,8 @@ pub fn media_results(sheets: &[&Stylesheet], ctx: &MediaContext) -> Vec<bool> {
 /// The attributes that rules in `sheets` select on: changing any other one (but `id`,
 /// `class`, `style`…) restyles nothing.
 pub fn selected_attributes<'a>(sheets: impl IntoIterator<Item = &'a Stylesheet>) -> HashSet<Atom> {
-    fn in_selectors(selectors: &[Selector], out: &mut HashSet<Atom>) {
-        for c in selectors.iter().flat_map(|s| s.compounds.iter()) {
+    fn in_selectors<'a>(selectors: impl IntoIterator<Item = &'a Selector>, out: &mut HashSet<Atom>) {
+        for c in selectors.into_iter().flat_map(|s| s.compounds.iter()) {
             for a in &c.attrs {
                 if !out.contains(&a.name) {
                     out.insert(a.name.clone());
@@ -57,7 +54,13 @@ pub fn selected_attributes<'a>(sheets: impl IntoIterator<Item = &'a Stylesheet>)
                     _ => &[],
                 };
                 out.extend(more.iter().map(|a| Atom::from(*a)));
-                if let Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) | Pseudo::Host(Some(l)) = p {
+                if let Pseudo::Not(l)
+                | Pseudo::Is(l)
+                | Pseudo::Where(l)
+                | Pseudo::Has(l)
+                | Pseudo::Host(Some(l))
+                | Pseudo::NthOf { of: l, .. } = p
+                {
                     in_selectors(l, out);
                 }
             }
@@ -65,11 +68,10 @@ pub fn selected_attributes<'a>(sheets: impl IntoIterator<Item = &'a Stylesheet>)
     }
     fn in_rules(rules: &[Rule], out: &mut HashSet<Atom>) {
         for r in rules {
-            match r {
-                Rule::Style(s) => in_selectors(&s.selectors, out),
-                Rule::Media { rules, .. } => in_rules(rules, out),
-                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => {}
+            if let Rule::Style(s) = r {
+                in_selectors(s.selectors.iter().chain(crate::scope::selectors(s.within.as_deref())), out);
             }
+            in_rules(r.inside(), out);
         }
     }
     let mut out = HashSet::new();
@@ -97,9 +99,11 @@ pub fn uses_viewport_units(sheets: &[&Stylesheet], doc: &Document) -> bool {
     }
     fn in_rules(rules: &[Rule]) -> bool {
         rules.iter().any(|r| match r {
-            Rule::Style(s) => mentions_viewport_unit(s.block.text()) && s.block.any(|d| in_values(&d.value)),
-            Rule::Media { rules, .. } => in_rules(rules),
-            Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => false,
+            Rule::Style(s) => {
+                let css = s.block.text();
+                (mentions_viewport_unit(css) || mentions_container_unit(css)) && s.block.any(|d| in_values(&d.value))
+            }
+            r => in_rules(r.inside()),
         })
     }
     sheets.iter().any(|s| in_rules(&s.rules))
@@ -110,13 +114,32 @@ pub fn uses_viewport_units(sheets: &[&Stylesheet], doc: &Document) -> bool {
             .any(|s| in_decls(&parse_style_attribute(s)))
 }
 
+/// Whether any rule in `sheets` has a size that is a share of a container's (`cqw`…).
+pub fn uses_container_units<'a>(sheets: impl IntoIterator<Item = &'a Stylesheet>) -> bool {
+    fn in_rules(rules: &[Rule]) -> bool {
+        rules.iter().any(|r| match r {
+            Rule::Style(s) => mentions_container_unit(s.block.text()),
+            Rule::Keyframes(_, frames) => frames.iter().any(|f| mentions_container_unit(f.block.text())),
+            r => in_rules(r.inside()),
+        })
+    }
+    sheets.into_iter().any(|s| in_rules(&s.rules))
+}
+
+/// Whether text could contain one: a digit, then `cq`.
+pub fn mentions_container_unit(css: &str) -> bool {
+    let b = css.as_bytes();
+    let at = |i: usize| b[i].is_ascii_digit() && b.get(i + 1..i + 3).is_some_and(|u| u.eq_ignore_ascii_case(b"cq"));
+    // (Escapes can spell anything, but nobody does.)
+    (0..b.len()).any(at)
+}
+
 /// Whether any rule could have something transition or animate.
 pub fn names_motion(sheets: &[Stylesheet]) -> bool {
     fn in_rules(rules: &[Rule]) -> bool {
         rules.iter().any(|r| match r {
             Rule::Style(s) => ["transition", "animation"].iter().any(|w| s.block.text().contains(w)),
-            Rule::Media { rules, .. } => in_rules(rules),
-            Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => false,
+            r => in_rules(r.inside()),
         })
     }
     sheets.iter().any(|s| in_rules(&s.rules))
@@ -139,7 +162,8 @@ fn mentions_viewport_unit(css: &str) -> bool {
 fn is_viewport_unit(unit: &str) -> bool {
     let u = unit.to_ascii_lowercase();
     let base = u.strip_prefix(['s', 'l', 'd']).filter(|b| b.starts_with('v')).unwrap_or(&u);
-    matches!(base, "vw" | "vh" | "vmin" | "vmax" | "vi" | "vb")
+    // (Outside of any container, those of one are the viewport's.)
+    matches!(base, "vw" | "vh" | "vmin" | "vmax" | "vi" | "vb" | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax")
 }
 
 #[cfg(test)]

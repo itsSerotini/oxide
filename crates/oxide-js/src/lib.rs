@@ -884,10 +884,14 @@ impl Runtime {
     pub fn set_geometry(&mut self, revision: u64, pictures: u64, geometry: std::sync::Arc<oxide_layout::Geometry>, page: (f32, f32)) {
         natives::with(|st| {
             let nodes = st.nodes_in(revision);
+            let sizes = geometry.containers.iter().copied().collect();
             st.laid = geometry::Laid::new(geometry, page, nodes);
             st.pictures_laid = st.pictures_laid.max(pictures);
             st.image_came.take_if(|i| i.1 <= pictures);
             st.layout_came(revision);
+            if st.measuring.forced().is_none() {
+                st.containers_are(sizes);
+            }
             st.limit_scrolls(revision);
         });
         self.call_global("__oxide_geometry", &[]);

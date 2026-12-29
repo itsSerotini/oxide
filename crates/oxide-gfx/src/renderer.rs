@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -218,6 +219,8 @@ impl Gfx {
         } else {
             let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
             let all = Damage::all(size).areas;
+            self.painter.images.begin_frame();
+            self.painter.groups(&mut self.text, scene, self.scale, &mut HashMap::new());
             encoder = self.painter.encoder();
             self.painter.paint(&mut encoder, &mut self.text, scene, (&all, None), &view, size, self.scale, clear, &mut stats);
         }
@@ -267,6 +270,30 @@ impl Painter {
         })
     }
 
+    /// Paints the pictures of `scene`'s groups that aren't there yet. `numbers` gets one
+    /// for what is in each.
+    fn groups(&mut self, text: &mut TextSystem, scene: &Scene, scale: f32, numbers: &mut HashMap<u64, u64>) {
+        let side = self.device.limits().max_texture_dimension_2d;
+        for g in &scene.groups {
+            let (scale, size) = crate::scene::raster(g.size, scale * g.by, side);
+            self.groups(text, &g.scene, scale, numbers);
+            let mut items = Vec::new();
+            damage::items(&g.scene, text, scale, self.seed, numbers, &mut items);
+            // (Text looks different when other fonts are there.)
+            let number = damage::number(&items, size, scale, self.seed ^ text.fonts_version() as u64);
+            numbers.insert(g.id, number);
+            // Pictures in it stay, painted again or not.
+            g.scene.layers().iter().flat_map(|l| &l.images).for_each(|(_, d)| self.images.seen(d.id));
+            let Some(view) = self.images.target(&self.device, g.id, size, number) else { continue };
+            // On its own: what is uploaded for it goes in the same places as for others.
+            let mut encoder = self.encoder();
+            let all = Damage::all(size).areas;
+            let stats = &mut FrameStats::default();
+            self.paint(&mut encoder, text, &g.scene, (&all, None), &view, size, scale, Color::TRANSPARENT, stats);
+            self.queue.submit(Some(encoder.finish()));
+        }
+    }
+
     /// Records what makes the last picture into one of `scene`, and returns it.
     fn next(
         &mut self,
@@ -277,10 +304,13 @@ impl Painter {
         clear: Color,
         stats: &mut FrameStats,
     ) -> (wgpu::CommandEncoder, wgpu::Texture) {
+        self.images.begin_frame();
+        let mut numbers = HashMap::new();
+        self.groups(text, scene, scale, &mut numbers);
         let mut encoder = self.encoder();
         let mut kept = self.kept.take().filter(|k| (k.picture.width(), k.picture.height()) == size);
         let mut items = Vec::new();
-        damage::items(scene, text, scale, self.seed, &mut items);
+        damage::items(scene, text, scale, self.seed, &numbers, &mut items);
         // A see-through window's areas can't be wiped by painting over them.
         let usable = kept.as_mut().filter(|k| k.scale == scale && k.clear == clear && clear.a >= 1.0 && k.fonts == text.fonts_version());
         let damage = match &usable {
@@ -570,7 +600,8 @@ mod tests {
         let (w, h) = (4.0 + r.below(120) as f32 + part(r), 2.0 + r.below(90) as f32 + part(r));
         let rect = Rect::new(0.0, 0.0, w, h);
         let (c, c2, corner) = (r.color(), r.color(), r.below(12) as f32);
-        let what = match r.below(10) {
+        let what = match r.below(11) {
+            10 => What::Quad(Quad::sides(rect, [corner; 4], [3.0, 1.0, 6.0, 0.0], [true, r.below(2) == 0, false, true], c)),
             9 => {
                 let hole = (rect.translate(r.below(9) as f32 - 4.0, 3.0), [corner + 1.0; 4]);
                 What::Quad(Quad::inset(rect, [corner; 4], hole, r.below(9) as f32, c))
@@ -592,6 +623,7 @@ mod tests {
                 radii: [corner; 4],
                 opacity: 1.0,
                 mask: (r.below(3) == 0).then_some(c),
+                turn: None,
             }),
             _ => {
                 let size = 8.0 + r.below(40) as f32;
@@ -651,11 +683,13 @@ mod tests {
             radii: [0.0; 4],
             opacity: 1.0,
             mask: None,
+            turn: None,
         }
     }
 
     #[test]
     fn shrunk_pictures_corners_and_inner_shadows() {
+        let _one = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gfx) = pollster::block_on(Offscreen::new(64, 64, 1.0, true)) else { return };
         let all = Rect::new(0.0, 0.0, 64.0, 64.0);
         let mut scene = Scene::default();
@@ -699,6 +733,83 @@ mod tests {
         assert!((100..156).contains(&at(14, 32)[0]), "{:?}", at(14, 32));
     }
 
+    /// A scene with `inside` in a picture of its own, 32 by 16 px, turned by `m` and put at
+    /// (x, y).
+    fn grouped(scene: &mut Scene, id: u64, m: [f32; 4], (x, y): (f32, f32), inside: impl FnOnce(&mut Scene)) {
+        scene.begin_group();
+        inside(scene);
+        let (inner, size) = (scene.end_group(), (32.0, 16.0));
+        let turn = Some(crate::Turn { m, by: 1.0 });
+        let rect = Rect::new(x, y, size.0, size.1);
+        let clip = Rect::EVERYTHING;
+        let d = ImageDraw { id, turn, clip, pixels: [].into(), ..picture(id, 1, |_, _| [0; 4], rect) };
+        let mark = scene.layer(0).under.len();
+        scene.layer(0).images.push((mark, d));
+        scene.groups.push(crate::Group { id, scene: inner, size, by: 1.0 });
+    }
+
+    #[test]
+    fn sides_of_a_border_meet_in_its_corners() {
+        let _one = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut gfx) = pollster::block_on(Offscreen::new(64, 64, 1.0, true)) else { return };
+        let mut scene = Scene::default();
+        let (red, blue) = (Color::rgba(1.0, 0.0, 0.0, 1.0), Color::rgba(0.0, 0.0, 1.0, 1.0));
+        let (r, b, w) = ([255, 0, 0, 255], [0, 0, 255, 255], [255; 4]);
+        let (box_, top) = (Rect::new(0.0, 0.0, 40.0, 40.0), [true, false, false, false]);
+        // A ring that is red at the top.
+        scene.layer(0).under.push(Quad::sides(box_, [20.0; 4], [4.0; 4], top, red));
+        scene.layer(0).under.push(Quad::sides(box_, [20.0; 4], [4.0; 4], top.map(|t| !t), blue));
+        let at = paint(&mut gfx, &scene);
+        assert_eq!((at(20, 1), at(1, 20), at(38, 20), at(20, 38)), (r, b, b, b));
+        assert_eq!((at(1, 1), at(20, 20), at(20, 5), at(10, 4), at(4, 10)), (w, w, w, r, b));
+        // Wide ones without anything between them are triangles.
+        scene.clear();
+        scene.layer(0).under.push(Quad::sides(box_, [0.0; 4], [20.0; 4], top, red));
+        let at = paint(&mut gfx, &scene);
+        assert_eq!((at(20, 1), at(4, 1), at(20, 17), at(4, 8), at(20, 22)), (r, r, r, w, w));
+    }
+
+    #[test]
+    fn groups_are_painted_apart_and_turned() {
+        let _one = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut gfx) = pollster::block_on(Offscreen::new(64, 64, 1.0, true)) else { return };
+        let mut scene = Scene::default();
+        let (red, blue) = (Color::rgba(1.0, 0.0, 0.0, 1.0), Color::rgba(0.0, 0.0, 1.0, 0.5));
+        let left = Rect::new(0.0, 0.0, 16.0, 16.0);
+        let both = |s: &mut Scene| {
+            s.layer(0).under.push(Quad::rect(left, red));
+            s.layer(0).under.push(Quad::rect(left.translate(16.0, 0.0), blue));
+        };
+        // A quarter turn: its left is at the top, its top on the right.
+        grouped(&mut scene, 1 << 60, [0.0, 1.0, -1.0, 0.0], (40.0, 8.0), both);
+        let at = paint(&mut gfx, &scene);
+        assert_eq!((at(25, 9), at(38, 22), at(41, 9)), ([255, 0, 0, 255], [255, 0, 0, 255], [255; 4]));
+        assert!((126..=129).contains(&at(38, 26)[0]) && at(38, 26)[2] == 255, "half see-through: {:?}", at(38, 26));
+        assert_eq!((at(23, 9), at(30, 7), at(30, 41)), ([255; 4], [255; 4], [255; 4]));
+        let took = |gfx: &mut Offscreen, scene: &Scene| gfx.render(scene, Color::WHITE).painted;
+        assert_eq!(took(&mut gfx, &scene), 0.0, "nothing changed");
+        // Another thing in it is seen, and one in a group in it.
+        let mut inner = |third: Color| {
+            scene.clear();
+            grouped(&mut scene, 1 << 60, [0.0, 1.0, -1.0, 0.0], (40.0, 8.0), |s| {
+                both(s);
+                grouped(s, 1 << 61, [-1.0, 0.0, 0.0, 1.0], (32.0, 0.0), |s| s.layer(0).under.push(Quad::rect(left, third)));
+            });
+            paint(&mut gfx, &scene)(30, 30)
+        };
+        assert_eq!((inner(red), inner(Color::BLACK)), ([255, 0, 0, 255], [0, 0, 0, 255]));
+        // An eighth of a turn, with smooth edges.
+        let (s, white) = (0.5f32.sqrt(), Color::rgba(0.0, 0.0, 0.0, 1.0));
+        scene.clear();
+        grouped(&mut scene, 1 << 60, [s, s, -s, s], (32.0, 10.0), |s| s.layer(0).under.push(Quad::rect(left.inset(1.0), white)));
+        let at = paint(&mut gfx, &scene);
+        assert_eq!((at(32, 20)[0], at(26, 12)[0], at(38, 12)[0]), (0, 255, 255));
+        let edge = (24..32).filter(|x| (20..236).contains(&at(*x, 18)[0])).count();
+        assert!((1..=3).contains(&edge), "{edge}");
+        gfx.trim_images();
+        assert_eq!(gfx.painter.images.count(), 1);
+    }
+
     /// Scrolls and changes random scenes; each picture made from the last one has to be
     /// the one painted from nothing.
     #[test]
@@ -709,7 +820,11 @@ mod tests {
         compare_pictures(&(0..seeds).collect::<Vec<u64>>());
     }
 
+    /// (See [`kept_pictures_are_like_new_ones`]: only one test paints at a time.)
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn compare_pictures(seeds: &[u64]) {
+        let _one = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let (w, h, frames) = (330, 260, seeds.len() as u32 * 14);
         let make = || pollster::block_on(Offscreen::new(w, h, 1.0, true));
         let Some((mut kept, mut new)) = make().zip(make()) else { return };

@@ -1,4 +1,4 @@
-//! Paint values beyond plain colours: gradients, box shadows and 2D transforms.
+//! Paint values beyond plain colours: gradients and box shadows.
 
 use std::sync::Arc;
 
@@ -100,21 +100,6 @@ pub struct Gradient {
     pub shape: GradientShape,
     pub stops: Vec<ColorStop>,
     pub repeating: bool,
-}
-
-/// `<angle>` in degrees.
-fn angle(c: &CV) -> Option<f32> {
-    match c {
-        CV::Token(Token::Dimension(n, u)) => match u.to_ascii_lowercase().as_str() {
-            "deg" => Some(*n),
-            "rad" => Some(n.to_degrees()),
-            "turn" => Some(n * 360.0),
-            "grad" => Some(n * 0.9),
-            _ => None,
-        },
-        CV::Token(Token::Number(n)) if *n == 0.0 => Some(0.0),
-        _ => None,
-    }
 }
 
 /// Stops of a gradient and shadows of a box, which every element has for itself: what
@@ -275,7 +260,7 @@ pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
         "linear-gradient" => {
             let words: Vec<String> = first.iter().filter_map(|c| c.ident()).map(str::to_ascii_lowercase).collect();
             let (angle, rest) = if let [single] = first.as_slice()
-                && let Some(a) = angle(single)
+                && let Some(a) = values::angle(single)
             {
                 (a, &groups[1..])
             } else if words.first().map(String::as_str) == Some("to") && words.len() == first.len() {
@@ -403,115 +388,6 @@ pub fn box_shadow(v: &[CV], ctx: &LengthContext) -> Option<Arc<[Shadow]>> {
     Some(Arc::from(out))
 }
 
-/// A 2D transform reduced to scale and translation (applied about the origin).
-/// Rotation and skew aren't rendered: such transforms are kept as identity.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Transform {
-    pub sx: f32,
-    pub sy: f32,
-    pub tx: LP,
-    pub ty: LP,
-}
-
-impl Transform {
-    pub const IDENTITY: Transform = Transform { sx: 1.0, sy: 1.0, tx: LP::ZERO, ty: LP::ZERO };
-
-    /// This transform of what `inner` transformed first: `inner`'s translation is scaled.
-    pub fn then_inside(self, inner: Transform) -> Transform {
-        let along = |outer: LP, by: LP, scale: f32| LP { px: outer.px + by.px * scale, percent: outer.percent + by.percent * scale };
-        Transform {
-            sx: self.sx * inner.sx,
-            sy: self.sy * inner.sy,
-            tx: along(self.tx, inner.tx, self.sx),
-            ty: along(self.ty, inner.ty, self.sy),
-        }
-    }
-}
-
-fn args_of(args: &[CV]) -> Vec<&CV> {
-    significant(args).filter(|c| !matches!(c, CV::Token(Token::Comma))).collect()
-}
-
-fn number_of(c: &CV) -> Option<f32> {
-    match c {
-        CV::Token(Token::Number(n)) => Some(*n),
-        CV::Token(Token::Percentage(p)) => Some(p / 100.0),
-        _ => None,
-    }
-}
-
-/// `transform`: `none` or a list of functions. `Some(None)` for `none`.
-pub fn transform(v: &[CV], ctx: &LengthContext) -> Option<Option<Transform>> {
-    if values::keyword(v).as_deref() == Some("none") {
-        return Some(None);
-    }
-    let mut t = Transform::IDENTITY;
-    let mut any = false;
-    for c in significant(v) {
-        let CV::Function { name, args } = c else { return None };
-        let a = args_of(args);
-        let lp = |i: usize| a.get(i).and_then(|c| values::lp_from(c, ctx));
-        let num = |i: usize| a.get(i).and_then(|c| number_of(c));
-        // Later functions apply first: translate after a scale is scaled.
-        let (sx, sy, tx, ty) = match name.to_ascii_lowercase().as_str() {
-            "translate" => (1.0, 1.0, lp(0)?, lp(1).unwrap_or(LP::ZERO)),
-            "translatex" => (1.0, 1.0, lp(0)?, LP::ZERO),
-            "translatey" => (1.0, 1.0, LP::ZERO, lp(0)?),
-            "translate3d" => (1.0, 1.0, lp(0)?, lp(1)?),
-            "scale" => {
-                let x = num(0)?;
-                (x, num(1).unwrap_or(x), LP::ZERO, LP::ZERO)
-            }
-            "scalex" => (num(0)?, 1.0, LP::ZERO, LP::ZERO),
-            "scaley" => (1.0, num(0)?, LP::ZERO, LP::ZERO),
-            "scale3d" => (num(0)?, num(1)?, LP::ZERO, LP::ZERO),
-            "matrix" => {
-                let m: Vec<f32> = a.iter().filter_map(|c| number_of(c)).collect();
-                let [ma, mb, mc, md, me, mf] = m.as_slice() else { return None };
-                if mb.abs() > 1e-4 || mc.abs() > 1e-4 {
-                    // Rotation or skew: not rendered.
-                    (1.0, 1.0, LP::ZERO, LP::ZERO)
-                } else {
-                    (*ma, *md, LP::px(*me), LP::px(*mf))
-                }
-            }
-            "rotate" | "rotatez" | "skew" | "skewx" | "skewy" | "rotate3d" | "rotatex" | "rotatey" | "perspective" | "translatez" => {
-                (1.0, 1.0, LP::ZERO, LP::ZERO)
-            }
-            _ => return None,
-        };
-        any = true;
-        t = t.then_inside(Transform { sx, sy, tx, ty });
-    }
-    any.then_some(Some(t))
-}
-
-/// The `translate` property: `none`, or up to three lengths (the third isn't rendered).
-pub fn translate(v: &[CV], ctx: &LengthContext) -> Option<Option<(LP, LP)>> {
-    if values::keyword(v).as_deref() == Some("none") {
-        return Some(None);
-    }
-    let parts = significant(v).map(|c| values::lp_from(c, ctx)).collect::<Option<Vec<LP>>>()?;
-    match parts.as_slice() {
-        [x] => Some(Some((*x, LP::ZERO))),
-        [x, y] | [x, y, _] => Some(Some((*x, *y))),
-        _ => None,
-    }
-}
-
-/// The `scale` property: `none`, or up to three numbers (the third isn't rendered).
-pub fn scale(v: &[CV]) -> Option<Option<(f32, f32)>> {
-    if values::keyword(v).as_deref() == Some("none") {
-        return Some(None);
-    }
-    let parts = significant(v).map(number_of).collect::<Option<Vec<f32>>>()?;
-    match parts.as_slice() {
-        [x] => Some(Some((*x, *x))),
-        [x, y] | [x, y, _] => Some(Some((*x, *y))),
-        _ => None,
-    }
-}
-
 /// `transform-origin`: up to two positions (default `50% 50%`).
 pub fn transform_origin(v: &[CV], ctx: &LengthContext) -> Option<(LP, LP)> {
     let parts: Vec<&CV> = significant(v).collect();
@@ -541,7 +417,7 @@ mod tests {
     use crate::values::Rgba;
 
     fn ctx() -> LengthContext {
-        LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_width: 1000.0, viewport_height: 800.0 }
+        LengthContext::new(16.0, 16.0, (1000.0, 800.0))
     }
 
     fn grad(src: &str) -> Gradient {
@@ -632,19 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn transforms_reduce_to_scale_and_translate() {
-        let t = |s: &str| transform(&parse_values(s), &ctx()).unwrap();
-        assert_eq!(t("none"), None);
-        let c = t("translate(-50%, -50%)").unwrap();
-        assert_eq!((c.tx.percent, c.ty.percent, c.sx), (-50.0, -50.0, 1.0));
-        let s = t("scale(2) translateX(10px)").unwrap();
-        assert_eq!((s.sx, s.tx.px), (2.0, 20.0), "the translation is scaled");
-        assert_eq!(t("rotate(45deg)"), Some(Transform::IDENTITY), "rotation isn't rendered");
-        assert_eq!(t("matrix(1.5, 0, 0, 1.5, 4, 8)"), Some(Transform { sx: 1.5, sy: 1.5, tx: LP::px(4.0), ty: LP::px(8.0) }));
-        assert_eq!(translate(&parse_values("-50%"), &ctx()), Some(Some((LP { px: 0.0, percent: -50.0 }, LP::ZERO))));
-        assert_eq!(translate(&parse_values("1px 2px 3px"), &ctx()), Some(Some((LP::px(1.0), LP::px(2.0)))));
-        assert_eq!(translate(&parse_values("red"), &ctx()), None);
-        assert_eq!((scale(&parse_values("50%")), scale(&parse_values("none"))), (Some(Some((0.5, 0.5))), Some(None)));
+    fn transform_origins_parse() {
         assert_eq!(transform_origin(&parse_values("left top"), &ctx()), Some((LP::ZERO, LP::ZERO)));
         assert_eq!(transform_origin(&parse_values("bottom"), &ctx()).unwrap().1.percent, 100.0);
     }

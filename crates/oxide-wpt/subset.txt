@@ -11,13 +11,16 @@ dom/traversal
 html/syntax/parsing
 html/syntax/parsing-html-fragments
 html/syntax/serializing-html-fragments
+css/css-animations
 css/css-backgrounds
 css/css-cascade
 css/css-color
+css/css-conditional
 css/css-flexbox
 css/css-images
 css/css-position
 css/css-sizing/aspect-ratio
+css/css-transitions
 css/css-variables
 css/cssom
 css/cssom-view
@@ -40,6 +43,7 @@ fetch/api/headers
 fetch/api/request
 fetch/api/response
 html/webappapis/structured-clone
+web-animations
 + resources
 + common
 + fonts

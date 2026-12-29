@@ -263,6 +263,8 @@ pub struct Shell {
     pub views: HashMap<TabId, (oxide_gfx::Rect, (f32, f32))>,
     /// The same for the frame before the one being drawn: what the pointer was aimed at.
     pub drawn: HashMap<TabId, (oxide_gfx::Rect, (f32, f32))>,
+    /// The frames in something turned: where on the tab the places of [`Self::views`] are.
+    pub turned: HashMap<TabId, oxide_css::transform::Affine>,
     /// Where the tabs in front are, on screen.
     pub panes: Vec<(TabId, oxide_gfx::Rect)>,
     pub list_scroll: f32,
@@ -333,6 +335,7 @@ impl Shell {
             picker: None,
             views: HashMap::new(),
             drawn: HashMap::new(),
+            turned: HashMap::new(),
             panes: Vec::new(),
             list_scroll: 0.0,
             in_view: None,
@@ -513,6 +516,20 @@ impl Shell {
             oxide_core::LoadState::Loaded(p) => Some((tab.nav, p.clone())),
             _ => None,
         }
+    }
+
+    /// Where a place on the tab is among those in a page's view.
+    pub fn in_view(&self, page: TabId, m: oxide_gfx::Point) -> oxide_gfx::Point {
+        let back = self.turned.get(&page).and_then(|t| t.undone());
+        back.map_or(m, |b| {
+            let (x, y) = b.point((m.x, m.y));
+            oxide_gfx::Point::new(x, y)
+        })
+    }
+
+    /// Where something in a page's view is on the tab.
+    pub fn on_tab(&self, page: TabId, r: oxide_gfx::Rect) -> oxide_gfx::Rect {
+        self.turned.get(&page).map_or(r, |t| crate::ui::mapped(t, r))
     }
 
     /// Calls `f` with the layout and the scroll positions `id` was last drawn with.

@@ -1723,9 +1723,13 @@ fn match_media(c: &mut Call) -> Result<Value> {
     Ok(Value::from(MediaList::parse(&parse_values(&q)).matches(&mc)))
 }
 
-/// `cssSupports(property, value)`: whether Oxide's cascade understands the declaration.
+/// `cssSupports(property, value)`: whether Oxide's cascade understands the declaration, and
+/// `cssSupports(condition)`: what `@supports` would answer.
 fn css_supports(c: &mut Call) -> Result<Value> {
     let p = c.str(0)?;
+    if c.is_nullish(1) {
+        return Ok(Value::from(oxide_css::supports::matches_text(&p)));
+    }
     let v = c.str(1)?;
     Ok(Value::from(oxide_css::supports(&p, &v)))
 }

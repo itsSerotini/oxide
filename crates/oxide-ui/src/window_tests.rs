@@ -2049,3 +2049,100 @@ mod library {
         assert!(!w.shell.is_bookmarked() && w.shell.browser.bookmarks.is_empty());
     }
 }
+
+/// Turned a quarter to the right, a line of text goes down the right side of its box.
+#[test]
+fn turned_boxes_are_drawn_apart_and_pointed_at() {
+    let style = "position:absolute;left:100px;top:100px;width:100px;height:100px;margin:0;font:16px/20px sans-serif";
+    let mut w = Window::new(&format!("<p id=a style='{style};background:rgb(255,0,0);rotate:90deg'><b id=b>one</b> two</p>"));
+    let v = w.view();
+    let shown = |w: &Window| {
+        let d: Vec<_> = w.scene.layers().iter().flat_map(|l| &l.images).filter(|(_, d)| d.turn.is_some()).map(|(_, d)| d.clone()).collect();
+        assert_eq!((d.len(), w.scene.groups.len()), (1, 1));
+        assert_eq!(d[0].id, w.scene.groups[0].id);
+        d[0].clone()
+    };
+    let d = shown(&w);
+    let (m, r) = (d.turn.unwrap().m, d.bounds());
+    assert!((m[0].abs() < 1e-5 && (m[1] - 1.0).abs() < 1e-5) && (m[2] + 1.0).abs() < 1e-5, "{m:?}");
+    // Its picture has it in it, and little else.
+    let (x, y) = (r.x - v.x, r.y - v.y);
+    assert!((80.0..=100.0).contains(&x) && (80.0..=100.0).contains(&y), "{r:?}");
+    assert!((200.0..220.0).contains(&(x + r.w)) && (200.0..220.0).contains(&(y + r.h)), "{r:?}");
+    // The same picture is shown the next time: nothing is painted anew.
+    w.frame();
+    assert_eq!(shown(&w).id, d.id);
+
+    let (a, b) = (w.id("a"), w.id("b"));
+    let mut over = |x: f32, y: f32| {
+        w.point(x, y);
+        w.frame();
+        w.frame().into_iter().find_map(|e| if let PageEvent::Hover(n) = e { Some(n) } else { None }).flatten()
+    };
+    assert_eq!(over(190.0, 110.0), Some(b));
+    assert_eq!(over(110.0, 110.0), Some(a), "its first line isn't at the top");
+    assert_ne!(over(210.0, 110.0), Some(a));
+
+    w.select((190.0, 110.0), 2, (190.0, 110.0));
+    assert_eq!(w.selected().as_deref(), Some("one"));
+    w.select((190.0, 110.0), 2, (190.0, 145.0));
+    assert_eq!(w.selected().as_deref(), Some("one two"));
+}
+
+#[test]
+fn turned_boxes_out_of_view_are_not_drawn() {
+    let mut w = Window::new("<div style='height:3000px'></div><div style='rotate:45deg;height:50px;width:50px'>x</div>");
+    assert!(w.scene.groups.is_empty());
+    w.shell.page_scroll.insert(w.tab, 3000.0);
+    w.shell.scroll_jumps.insert(w.tab);
+    w.frame();
+    w.frame();
+    assert_eq!(w.scene.groups.len(), 1);
+}
+
+/// What a turned box in a turned box is, and what is over one.
+#[test]
+fn turned_boxes_nest_and_keep_their_order() {
+    let mut w = Window::new(
+        "<div style='rotate:45deg;height:50px;width:50px;background:red'><div style='rotate:45deg;height:20px;width:20px;background:lime'></div></div>\
+         <div id=o style='position:absolute;left:0;top:0;width:60px;height:60px;background:rgb(1,2,3)'></div>",
+    );
+    assert_eq!(w.scene.groups.len(), 1);
+    assert_eq!(w.scene.groups[0].scene.groups.len(), 1);
+    let layers = w.scene.layers();
+    let turned = layers.iter().position(|l| l.images.iter().any(|(_, d)| d.turn.is_some())).unwrap();
+    let over = layers.iter().position(|l| l.under.iter().any(|q| q.covers().is_some_and(|r| (r.w, r.h) == (60.0, 60.0)))).unwrap();
+    let mark = layers[turned].images.iter().find(|(_, d)| d.turn.is_some()).unwrap().0;
+    let at = layers[over].under.iter().position(|q| q.covers().is_some_and(|r| (r.w, r.h) == (60.0, 60.0))).unwrap();
+    assert!(over > turned || over == turned && at >= mark, "{over} {at} over {turned} {mark}");
+    let o = w.id("o");
+    w.point(25.0, 25.0);
+    w.frame();
+    assert!(w.frame().contains(&PageEvent::Hover(Some(o))));
+}
+
+/// What spins needs no layout, and its picture isn't painted again.
+#[test]
+fn turning_costs_no_layout() {
+    let mut w = Window::new(
+        "<style>@keyframes s { to { transform: rotate(360deg) } }</style>\
+         <div style='margin:100px;height:40px;width:40px;background:red;animation:s 10s linear infinite'></div>",
+    );
+    let page = w.shell.page_of(w.tab).unwrap().1.clone();
+    let mut t = oxide_css::animate::Timeline::default();
+    let now = oxide_css::animate::clock();
+    t.restyled(now, oxide_css::animate::Restyled { old: None, new: &page.styles, doc: &page.document, seen: &[], scripts: None });
+    let page = Arc::new(oxide_core::page::Page { animations: t.animations().clone(), ..(*page).clone() });
+    let nav = w.shell.browser.tab(w.tab).unwrap().nav;
+    w.shell.browser.apply_load_event(LoadEvent::Updated { tab: w.tab, nav, page });
+    w.frame();
+    let list = w.shell.layouts[&w.tab].list.clone();
+    let shown = |w: &Window| w.scene.layers().iter().flat_map(|l| &l.images).find_map(|(_, d)| Some((d.id, d.turn?.m[1]))).unwrap();
+    let before = shown(&w);
+    assert!(w.animates);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    w.frame();
+    let after = shown(&w);
+    assert!(after.0 == before.0 && after.1 > before.1 + 0.05, "{before:?} {after:?}");
+    assert!(Arc::ptr_eq(&list, &w.shell.layouts[&w.tab].list), "no layout was needed");
+}

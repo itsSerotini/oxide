@@ -125,6 +125,7 @@ struct Holder {
 /// Whether an argument of `:has()` looks at siblings.
 fn looks_beside(s: &Selector) -> bool {
     let nested = |p: &Pseudo| match p {
+        Pseudo::NthOf { .. } => true,
         Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) | Pseudo::Host(Some(l)) => l.iter().any(looks_beside),
         _ => false,
     };
@@ -141,9 +142,17 @@ impl Features {
     fn add_rules(&mut self, rules: &[Rule]) {
         for r in rules {
             match r {
-                Rule::Style(s) => s.selectors.iter().for_each(|s| self.add(s, Reach::Itself, &Subject::of(s.subject()), None)),
-                Rule::Media { rules, .. } => self.add_rules(rules),
-                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => {}
+                Rule::Style(r) => {
+                    for s in &r.selectors {
+                        let subject = Subject::of(s.subject());
+                        self.add(s, Reach::Itself, &subject, None);
+                        // Where the scope begins and ends is around it.
+                        for around in crate::scope::selectors(r.within.as_deref()) {
+                            self.add(around, Reach::Inside, &subject, None);
+                        }
+                    }
+                }
+                r => self.add_rules(r.inside()),
             }
         }
     }
@@ -246,6 +255,12 @@ impl Features {
                         let around = has.is_some() && !s.combinators.is_empty();
                         self.add(s, if around { Reach::Anywhere } else { reach }, subject, has);
                     }
+                }
+                // One sibling's change moves the others.
+                Pseudo::NthOf { of, .. } => {
+                    let reach = if has.is_some() { Reach::Anywhere } else { reach.max(Reach::Siblings) };
+                    self.note(Key::Place, reach, subject, has);
+                    of.iter().for_each(|s| self.add(s, reach, subject, has));
                 }
                 Pseudo::Has(l) => {
                     let holder = Holder { is: Subject::all_of(c), beside: l.iter().any(looks_beside) };
@@ -482,7 +497,7 @@ fn slotting(doc: &Document, host: NodeId) -> (HashMap<NodeId, NodeId>, HashSet<N
 /// The sheets only one of the two lists has: those taken away, and those added. `None`: the ones they share are in another
 /// order.
 fn sheet_changes<'a>(old: &'a [Stylesheet], new: &'a [Stylesheet]) -> Option<[Vec<&'a Stylesheet>; 2]> {
-    let same = |a: &Stylesheet, b: &Stylesheet| Arc::ptr_eq(&a.rules, &b.rules) && a.conditions == b.conditions && a.over_all == b.over_all;
+    let same = Stylesheet::is_same;
     let start = old.iter().zip(new).take_while(|(a, b)| same(a, b)).count();
     let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
     let (old, new) = (&old[start..old.len() - end], &new[start..new.len() - end]);
@@ -518,6 +533,42 @@ pub struct Restyler {
     features: HashMap<usize, (Arc<Vec<Rule>>, Arc<Features>)>,
     /// How many elements the last call gave another style.
     pub changed: usize,
+    /// How large containers are, for the styles to come ([`crate::container`]).
+    pub sizes: Arc<Sizes>,
+    /// For [`Restyler::settle`]: the sheets it was last asked about, and what they ask.
+    queries: Option<(Arc<Vec<Stylesheet>>, Arc<ShadowSheets>, Asked)>,
+}
+
+/// What some sheets want to know about containers.
+#[derive(Default)]
+struct Asked {
+    conditions: Vec<Arc<Within>>,
+    units: bool,
+}
+
+impl Asked {
+    fn by(sheets: &[Stylesheet], shadow: &ShadowSheets) -> Self {
+        fn walk(rules: &[Rule], seen: &mut HashSet<*const Within>, out: &mut Vec<Arc<Within>>) {
+            for r in rules {
+                if let Rule::Style(s) = r {
+                    let all = std::iter::successors(s.within.as_ref(), |w| w.outer.as_ref());
+                    out.extend(all.take_while(|w| seen.insert(Arc::as_ptr(w))).cloned());
+                }
+                walk(r.inside(), seen, out);
+            }
+        }
+        let all = || sheets.iter().chain(shadow.iter().flat_map(|(_, l)| l.iter().map(|s| &**s)));
+        let (mut conditions, mut seen) = (Vec::new(), HashSet::new());
+        let mut done = HashSet::new();
+        for s in all().filter(|s| done.insert(Arc::as_ptr(&s.rules))) {
+            walk(&s.rules, &mut seen, &mut conditions);
+        }
+        Asked { conditions, units: crate::dependence::uses_container_units(all()) }
+    }
+
+    fn queries(&self) -> impl Iterator<Item = &container::ContainerQuery> {
+        self.conditions.iter().filter_map(|w| if let Condition::Container(q) = &w.rule { Some(q) } else { None })
+    }
 }
 
 impl Restyler {
@@ -526,7 +577,8 @@ impl Restyler {
     pub fn restyle(&mut self, old_doc: &Document, old: &Styles, doc: &Document, author: &[&Stylesheet], ctx: &StyleContext) -> Styles {
         static CHECK: OnceLock<bool> = OnceLock::new();
         self.prepare(doc, author, ctx);
-        let index = self.index.take().expect("just made");
+        let mut index = self.index.take().expect("just made");
+        index.sizes = self.sizes.clone();
         let changed = self.update(&index, old_doc, old, doc, ctx);
         let mut styles = changed.unwrap_or_else(|| {
             self.changed = doc.len();
@@ -536,7 +588,12 @@ impl Restyler {
         styles.shadow = index.shadow.clone();
         self.index = Some(index);
         if *CHECK.get_or_init(|| std::env::var_os("OXIDE_CHECK_RESTYLE").is_some())
-            && let Some(d) = difference(doc, &styles, &compute_styles(doc, author, ctx))
+            && let Some(d) = difference(doc, &styles, &{
+                let sheets = author.iter().map(|s| (*s).clone()).collect();
+                let mut whole = Resolver::new(doc, sheets, ctx.media);
+                whole.sizes = self.sizes.clone();
+                whole.styles(doc, ctx.state)
+            })
         {
             eprintln!("oxide: a restyle differs from a full cascade: {d}");
             debug_assert!(false, "a restyle differs from a full cascade: {d}");
@@ -548,18 +605,49 @@ impl Restyler {
     pub fn style(&mut self, doc: &Document, author: &[&Stylesheet], ctx: &StyleContext) -> Styles {
         self.prepare(doc, author, ctx);
         self.changed = doc.len();
-        self.index.as_ref().expect("just made").styles(doc, ctx.state)
+        let index = self.index.as_mut().expect("just made");
+        index.sizes = self.sizes.clone();
+        index.styles(doc, ctx.state)
+    }
+
+    /// The styles of `doc` now that a layout with the styles `old` has shown how large the
+    /// containers in it are. `None`: it makes no difference, and the layout is right.
+    pub fn settle(&mut self, doc: &Document, old: &Styles, found: &[(NodeId, (f32, f32))]) -> Option<Styles> {
+        if found.is_empty() {
+            return None;
+        }
+        let known = self.queries.as_ref().is_some_and(|(s, h, _)| Arc::ptr_eq(s, &old.sheets) && Arc::ptr_eq(h, &old.shadow));
+        if !known {
+            self.queries = Some((old.sheets.clone(), old.shadow.clone(), Asked::by(&old.sheets, &old.shadow)));
+        }
+        let asked = &self.queries.as_ref().expect("just made").2;
+        let root_font_size = doc.document_element().and_then(|r| old.get(r)).map_or(16.0, |s| s.font_size);
+        // (A `style` attribute can have the units too.)
+        let inline = |n: NodeId| {
+            doc.descendants(n).any(|n| doc.element(n).and_then(|e| e.attr("style")).is_some_and(crate::dependence::mentions_container_unit))
+        };
+        let units = asked.units || found.iter().any(|(n, _)| inline(*n));
+        let mut sizes: Option<Sizes> = None;
+        for (n, size) in found {
+            let Some(c) = old.get(*n).and_then(|s| s.containers.as_ref()).filter(|c| c.node == *n) else { continue };
+            let around = Around { containers: &c.outer, custom: &c.custom, root_font_size, media: &old.media };
+            if let Some(new) = container::settled(c, *size, asked.queries(), units, &around) {
+                sizes.get_or_insert_with(|| (*old.sizes).clone()).insert(*n, new);
+            }
+        }
+        self.sizes = Arc::new(sizes?);
+        let (sheets, ctx) = (old.sheets.clone(), StyleContext { media: old.media, state: old.state });
+        let refs: Vec<&Stylesheet> = sheets.iter().collect();
+        Some(self.restyle(doc, old, doc, &refs, &ctx))
     }
 
     /// Makes `index` one of these sheets.
     fn prepare(&mut self, doc: &Document, author: &[&Stylesheet], ctx: &StyleContext) {
         let shadow = shadow_sheets(doc);
-        let same =
-            |a: &Stylesheet, b: &Stylesheet| Arc::ptr_eq(&a.rules, &b.rules) && a.conditions == b.conditions && a.over_all == b.over_all;
         if let Some(r) = &mut self.index
             && r.has_doctype == doc.has_doctype
             && r.sheets.len() == author.len()
-            && r.sheets.iter().zip(author).all(|(a, b)| same(a, b))
+            && r.sheets.iter().zip(author).all(|(a, b)| a.is_same(b))
             && same_shadow_sheets(&r.shadow, &shadow)
             && (r.media == ctx.media || {
                 let all = || author.iter().copied().chain(shadow.iter().flat_map(|(_, l)| l.iter().map(|s| &**s)));
@@ -605,6 +693,7 @@ impl Restyler {
         let mut styles = old.clone();
         styles.styles.resize(doc.len(), None);
         styles.state = ctx.state;
+        styles.sizes = index.sizes.clone();
         let features = self.features(index);
         let mut m = Marker { doc, features: &features, marks: vec![0; doc.len()], marked: 0, work: 0, slots_on_path: HashSet::new() };
         // (Looking at a node takes far less than styling it.)
@@ -617,6 +706,12 @@ impl Restyler {
         // (An element that moves takes its state along, out of what it was in.)
         if old.state != ctx.state || !changes.children.is_empty() {
             m.affected(&state_changes(old_doc, &old.state, doc, &ctx.state), &[Key::State]);
+        }
+        if !Arc::ptr_eq(&old.sizes, &index.sizes) {
+            let differs = |n: &&NodeId| n.index() < doc.len() && old.sizes.get(n) != index.sizes.get(n);
+            let all: Vec<NodeId> = old.sizes.keys().chain(index.sizes.keys()).filter(differs).copied().collect();
+            // (What is in it follows, if its new style is another.)
+            all.into_iter().filter(|n| doc.element(*n).is_some()).for_each(|n| m.mark(n, SELF));
         }
         mark_shadow_sheet_changes(&mut m, &old.shadow, &index.shadow);
         // (What a removed sheet matched, it matched as things were.)
@@ -882,6 +977,7 @@ fn inherited_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.border_collapse != b.border_collapse
         || a.caption_bottom != b.caption_bottom
         || a.custom != b.custom
+        || a.containers != b.containers
 }
 
 /// Which children to redo after their parent.
@@ -917,6 +1013,7 @@ pub(super) fn style_all(doc: &Document, index: &Resolver, ctx: &StyleContext) ->
         sheets: index.sheets.clone(),
         shadow: index.shadow.clone(),
         room: 0,
+        sizes: index.sizes.clone(),
     };
     let room = AtomicUsize::new(MAX_CUSTOM);
     cascade_levels(doc, index, ctx, None, &mut styles, &room);
@@ -961,7 +1058,7 @@ fn cascade_levels(
             let parent = parent.filter(|s| s.depth < MAX_DEPTH)?;
             let m = match_element(doc, &index.scopes, &ctx.state, (t.id, &t.around), found)?;
             let is_root = doc.node(t.id).parent == Some(Document::ROOT);
-            Some(cascade_element(m, parent, is_root, root_font_size, ctx, room))
+            Some(cascade_element(m, (t.id, &index.sizes), parent, is_root, root_font_size, ctx, room))
         };
         let results: Vec<Option<ElementStyles>> = if level.iter().filter(|t| t.redo).take(33).count() > 32 {
             level.par_iter().with_min_len(8).map_init(SmallVec::new, cascade).collect()
@@ -1196,7 +1293,7 @@ mod tests {
                     9 => format!(":{}", r.pick(&["hover", "focus", "focus-within", "active", "focus-visible", "fullscreen", "modal"])),
                     10 => format!(":{}({inner})", r.pick(&["not", "is", "where"])),
                     _ if depth == 0 => format!(":has({}{inner})", r.pick(&["", "> ", "+ ", "~ "])),
-                    _ => ".b".to_string(),
+                    _ => format!(":nth-child({} of {inner})", r.pick(&["2", "2n+1"])),
                 };
             }
         }
@@ -1231,7 +1328,27 @@ mod tests {
             };
             s += &format!("{selector} {{ {body} }}\n");
         }
-        if r.below(3) == 0 { format!("@media (min-width: {}px) {{ {s} }}", r.pick(&["10", "99999"])) } else { s }
+        for _ in 0..r.below(3) {
+            let around = match r.below(9) {
+                0 => format!("@media (min-width: {}px)", r.pick(&["10", "99999"])),
+                1 => format!("@layer {}", r.pick(&["one", "two", "one.in", ""])),
+                2 => format!("@scope ({})", selector(r, 1)),
+                3 => format!("@scope ({}) to ({})", selector(r, 1), selector(r, 1)),
+                4 | 5 => format!("@container {} (width > {}px)", r.pick(&["", "", "a"]), r.below(40)),
+                6 => "@container style(--v: 9px)".into(),
+                _ => continue,
+            };
+            s = format!("{around} {{ {s} }}");
+        }
+        if r.below(3) == 0 {
+            s += r.pick(&[
+                "@layer two, one; .a { container-type: inline-size }",
+                ".b { container: a / size; width: 50cqw }",
+                "div { container-type: size; font-size: 10cqh }",
+                "li { all: revert-layer; color: revert }",
+            ]);
+        }
+        s
     }
 
     fn sheet(r: &mut Rng) -> (String, Stylesheet) {
@@ -1333,8 +1450,13 @@ mod tests {
                 }
                 let author: Vec<&Stylesheet> = sheets.iter().map(|(_, s)| s).collect();
                 let ctx = StyleContext { state, ..Default::default() };
+                if r.below(3) == 0 {
+                    let some = (1..doc.len() as u32).map(NodeId).filter(|_| r.below(4) == 0).collect::<Vec<_>>();
+                    restyler.sizes = Arc::new(some.into_iter().map(|n| (n, (r.below(50) as f32, r.below(50) as f32))).collect());
+                }
                 let new = restyler.restyle(&old, &styles, &doc, &author, &ctx);
-                if let Some(d) = difference(&doc, &new, &compute_styles(&doc, &author, &ctx)) {
+                let mut whole = Restyler { sizes: restyler.sizes.clone(), ..Default::default() };
+                if let Some(d) = difference(&doc, &new, &whole.style(&doc, &author, &ctx)) {
                     let css: Vec<&str> = sheets.iter().map(|(css, _)| css.as_str()).collect();
                     panic!("seed {seed}, step {step}: {d}\nchanges {said:?}\nstate {state:?}\n{}", css.join("\n"));
                 }

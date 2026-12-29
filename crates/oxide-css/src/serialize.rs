@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use crate::container::ContainerType;
 use crate::easing::Easing;
 use crate::grid::GridLine;
 use crate::paint::ImageSource;
@@ -65,6 +66,8 @@ pub const PROPERTIES: &[&str] = &[
     "color",
     "color-scheme",
     "column-gap",
+    "container-name",
+    "container-type",
     "content",
     "cursor",
     "display",
@@ -120,6 +123,7 @@ pub const PROPERTIES: &[&str] = &[
     "position",
     "right",
     "row-gap",
+    "rotate",
     "scale",
     "scroll-behavior",
     "table-layout",
@@ -367,6 +371,13 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "background-attachment" => layers(&s.background_attachment, |a| a.as_str().into()),
         "object-fit" => s.object_fit.as_str().into(),
         "object-position" => format!("{} {}", lp(s.object_position.0), lp(s.object_position.1)),
+        "container-type" => s.container_type.as_str().into(),
+        "container-name" if s.container_name.is_empty() => "none".into(),
+        "container-name" => s.container_name.join(" "),
+        "container" => match (property(s, "container-name", layout)?, s.container_type) {
+            (name, ContainerType::Normal) => name,
+            (name, kind) => format!("{name} / {}", kind.as_str()),
+        },
         "aspect-ratio" => {
             let ratio = s.aspect_ratio.ratio.map(|(w, h)| format!("{w} / {h}"));
             let auto = s.aspect_ratio.auto.then(|| "auto".to_owned());
@@ -386,13 +397,14 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
             };
             s.box_shadow.iter().map(one).collect::<Vec<_>>().join(", ")
         }
-        "transform" => match s.transform {
+        "transform" => match &s.transform {
             None => "none".into(),
             Some(t) => {
-                let (w, h) = layout.size.unwrap_or_default();
-                format!("matrix({}, 0, 0, {}, {}, {})", num(t.sx), num(t.sy), num(t.tx.resolve(w)), num(t.ty.resolve(h)))
+                let m = t.whole().resolve(layout.size.unwrap_or_default());
+                format!("matrix({})", [m.a, m.b, m.c, m.d, m.e, m.f].map(num).join(", "))
             }
         },
+        "rotate" => s.rotate.map_or_else(|| "none".into(), |a| format!("{}deg", num(a))),
         "translate" => match s.translate {
             None => "none".into(),
             Some((x, y)) if y == LP::ZERO => lp(x),

@@ -8,9 +8,14 @@
 //! tree of [`Space`]s: scroll containers, plain clips, and `position: fixed` and `sticky`
 //! boxes. [`Geometry::place`] works out, for given scroll positions ([`Scrolled`]), how
 //! far each space has moved and what of it can be seen.
+//!
+//! What is in a box that is turned, skewed or mirrored has its places as if it weren't:
+//! such a box makes a space too ([`SpaceKind::Turned`]), which says where they end up.
+//! (Boxes that are only moved or scaled are upright: what is in them is just put there.)
 
 use std::collections::HashMap;
 
+pub use oxide_css::transform::Affine;
 use oxide_html::NodeId;
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +56,14 @@ pub enum SpaceKind {
     /// Stays at least `inset` (top, right, bottom, left) inside what scrolls it, as far as
     /// its container `within` reaches.
     Sticky { rect: Rect, within: Rect, inset: [Option<f32>; 4] },
+    /// Where it puts what is in it. Its `clip` is about how far that reaches.
+    Turned { to: Affine },
+}
+
+/// The rectangle around what `m` makes of `r`.
+pub fn bounds(m: &Affine, r: Rect) -> Rect {
+    let [x0, y0, x1, y1] = m.bounds([r.x, r.y, r.right(), r.bottom()]);
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
 /// Something that moves what is in it, or cuts it off (see the module's documentation).
@@ -90,6 +103,10 @@ impl Space {
     }
 
     pub(crate) fn transform(&mut self, xf: &Xf) {
+        if let SpaceKind::Turned { to } = &mut self.kind {
+            *to = xf.affine().after(to);
+            return;
+        }
         self.clip = xf.rect(self.clip);
         self.scale = (self.scale.0 * xf.sx, self.scale.1 * xf.sy);
         if let SpaceKind::Sticky { rect, within, .. } = &mut self.kind {
@@ -133,18 +150,32 @@ impl Scrolled<'_> {
     pub const NOT: Scrolled<'static> = Scrolled { page: (0.0, 0.0), viewport: (f32::MAX, f32::MAX), of: &|_| (0.0, 0.0) };
 }
 
-/// Where scrolling has put the contents of a space: how far they moved on the page, and
-/// the part of the page they can be seen in.
+/// Where scrolling has put the contents of a space: how far they moved, and the part of
+/// the page they can be seen in. In a turned box, both are among the places in there, and
+/// `turn` says where those are on the page.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placed {
     pub shift: (f32, f32),
     pub seen: Rect,
+    pub turn: Option<Affine>,
 }
 
 const EVERYWHERE: Rect = Rect::new(-1e9, -1e9, 2e9, 2e9);
 
 impl Placed {
-    const UNMOVED: Placed = Placed { shift: (0.0, 0.0), seen: EVERYWHERE };
+    pub const UNMOVED: Placed = Placed { shift: (0.0, 0.0), seen: EVERYWHERE, turn: None };
+
+    /// Where a box of the unscrolled page is now: the rectangle around it, if it is turned.
+    pub fn bounds(&self, r: Rect) -> Rect {
+        let r = r.translate(self.shift.0, self.shift.1);
+        self.turn.map_or(r, |t| bounds(&t, r))
+    }
+
+    /// Where it puts places in it, on the page.
+    pub fn affine(&self) -> Affine {
+        let shift = Affine::shift(self.shift.0, self.shift.1);
+        self.turn.map_or(shift, |t| t.after(&shift))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -162,14 +193,32 @@ pub struct Geometry {
     pub locked: bool,
     /// The same, sideways.
     pub locked_x: bool,
+    /// How large containers are, as far as the styles laid out go by it
+    /// ([`oxide_css::container`]), by their node.
+    pub containers: Vec<(NodeId, (f32, f32))>,
 }
 
-/// The nodes of `regions` under page point (x, y), topmost first. One can come up twice.
-pub(crate) fn topmost<'r>(regions: &'r [Region], placed: &'r [Placed], x: f32, y: f32) -> impl Iterator<Item = NodeId> + 'r {
-    regions.iter().rev().filter_map(move |r| {
-        let p = r.space.map_or(Placed::UNMOVED, |s| placed[s as usize]);
-        (r.rect.contains(x - p.shift.0, y - p.shift.1) && p.seen.contains(x, y)).then_some(r.node)
-    })
+/// A point of the page, as each space has it: which place of the unscrolled page is there
+/// now (`None`: something cuts the space off there).
+pub(crate) struct Under {
+    page: (f32, f32),
+    spaces: Vec<Option<(f32, f32)>>,
+}
+
+impl Under {
+    /// The point among the places of `space`.
+    pub fn in_space(&self, space: Option<u32>) -> Option<(f32, f32)> {
+        space.map_or(Some(self.page), |s| self.spaces[s as usize])
+    }
+
+    fn hits(&self, r: &Region) -> bool {
+        self.in_space(r.space).is_some_and(|(x, y)| r.rect.contains(x, y))
+    }
+
+    /// The nodes of `regions` there, topmost first. One can come up twice.
+    pub fn topmost<'r>(&'r self, regions: &'r [Region]) -> impl Iterator<Item = NodeId> + 'r {
+        regions.iter().rev().filter(|r| self.hits(r)).map(|r| r.node)
+    }
 }
 
 impl Geometry {
@@ -183,19 +232,50 @@ impl Geometry {
         let mut out: Vec<Placed> = Vec::with_capacity(self.spaces.len());
         for sp in &self.spaces {
             let p = sp.parent.map_or(Placed::UNMOVED, |i| out[i]);
-            let (dx, dy) = match sp.kind {
-                SpaceKind::Scroll { .. } => {
-                    let (x, y) = sp.offset(s);
-                    (-x * sp.scale.0, -y * sp.scale.1)
-                }
-                SpaceKind::Clip => (0.0, 0.0),
-                SpaceKind::Fixed => s.page,
-                SpaceKind::Sticky { rect, within, inset } => self.stuck(sp, rect, within, inset, s),
-            };
+            if let SpaceKind::Turned { to } = &sp.kind {
+                out.push(Placed { turn: Some(p.affine().after(to)), ..Placed::UNMOVED });
+                continue;
+            }
+            let (dx, dy) = self.moved(sp, s);
             let seen = if sp.clips() { sp.clip.translate(p.shift.0, p.shift.1).intersect(&p.seen) } else { p.seen };
-            out.push(Placed { shift: (p.shift.0 + dx, p.shift.1 + dy), seen });
+            out.push(Placed { shift: (p.shift.0 + dx, p.shift.1 + dy), seen, turn: p.turn });
         }
         out
+    }
+
+    /// How far scrolling moves what is in `sp`, beside what moves `sp`.
+    pub fn moved(&self, sp: &Space, s: &Scrolled<'_>) -> (f32, f32) {
+        match sp.kind {
+            SpaceKind::Scroll { .. } => {
+                let (x, y) = sp.offset(s);
+                (-x * sp.scale.0, -y * sp.scale.1)
+            }
+            SpaceKind::Clip | SpaceKind::Turned { .. } => (0.0, 0.0),
+            SpaceKind::Fixed => s.page,
+            SpaceKind::Sticky { rect, within, inset } => self.stuck(sp, rect, within, inset, s),
+        }
+    }
+
+    /// What is under page point (x, y).
+    pub(crate) fn under(&self, x: f32, y: f32, s: &Scrolled<'_>) -> Under {
+        let mut spaces: Vec<Option<(f32, f32)>> = Vec::with_capacity(self.spaces.len());
+        for sp in &self.spaces {
+            let at = sp.parent.map_or(Some((x, y)), |i| spaces[i]);
+            spaces.push(at.filter(|p| !sp.clips() || sp.clip.contains(p.0, p.1)).and_then(|p| match &sp.kind {
+                SpaceKind::Turned { to } => to.undone().map(|m| m.point(p)),
+                _ => {
+                    let (dx, dy) = self.moved(sp, s);
+                    Some((p.0 - dx, p.1 - dy))
+                }
+            }));
+        }
+        Under { page: (x, y), spaces }
+    }
+
+    /// Page point (x, y) among the places in `space`, whether that is cut off there or not.
+    pub fn in_space(&self, space: Option<usize>, x: f32, y: f32, s: &Scrolled<'_>) -> Option<(f32, f32)> {
+        let Some(space) = space else { return Some((x, y)) };
+        self.place(s)[space].affine().undone().map(|m| m.point((x, y)))
     }
 
     /// How far a sticky box has moved to stay in view.
@@ -210,7 +290,7 @@ impl Geometry {
                     view = c.clip.translate(x * c.scale.0, y * c.scale.1);
                     break;
                 }
-                SpaceKind::Fixed => return (0.0, 0.0),
+                SpaceKind::Fixed | SpaceKind::Turned { .. } => return (0.0, 0.0),
                 _ => {}
             }
         }
@@ -231,9 +311,9 @@ impl Geometry {
         )
     }
 
-    /// How far the contents of `space` have moved on the page.
-    pub fn shift(&self, space: Option<usize>, s: &Scrolled<'_>) -> (f32, f32) {
-        space.map_or((0.0, 0.0), |i| self.place(s)[i].shift)
+    /// Where the contents of `space` are.
+    pub fn placed(&self, space: Option<usize>, s: &Scrolled<'_>) -> Placed {
+        space.map_or(Placed::UNMOVED, |i| self.place(s)[i])
     }
 
     /// Where scrolling has put `node`'s box on the page (the union of its regions).
@@ -241,19 +321,18 @@ impl Geometry {
         let mut regions = self.hits.iter().chain(&self.boxes).filter(|r| r.node == node);
         let first = regions.next()?;
         let r = regions.fold(first.rect, |a, r| a.union(&r.rect));
-        let (dx, dy) = self.shift(first.space.map(|s| s as usize), s);
-        Some(r.translate(dx, dy))
+        Some(self.placed(first.space.map(|s| s as usize), s).bounds(r))
     }
 
     /// The topmost element under page point (x, y); text counts as its element.
     pub fn hit_at_scrolled(&self, x: f32, y: f32, s: &Scrolled<'_>) -> Option<NodeId> {
-        topmost(&self.hits, &self.place(s), x, y).next()
+        self.under(x, y, s).topmost(&self.hits).next()
     }
 
     /// Every element under page point (x, y), topmost first.
     pub fn all_at(&self, x: f32, y: f32, s: &Scrolled<'_>) -> Vec<NodeId> {
         let mut out = Vec::new();
-        for n in topmost(&self.hits, &self.place(s), x, y) {
+        for n in self.under(x, y, s).topmost(&self.hits) {
             if !out.contains(&n) {
                 out.push(n);
             }
@@ -264,11 +343,8 @@ impl Geometry {
     /// The scroll containers around whatever is topmost under page point (x, y),
     /// innermost first: what the wheel scrolls there.
     pub fn scrollers_at(&self, x: f32, y: f32, s: &Scrolled<'_>) -> Vec<&Space> {
-        let placed = self.place(s);
-        let hit = self.hits.iter().rev().find(|r| {
-            let p = r.space.map_or(Placed::UNMOVED, |s| placed[s as usize]);
-            r.rect.contains(x - p.shift.0, y - p.shift.1) && p.seen.contains(x, y)
-        });
+        let under = self.under(x, y, s);
+        let hit = self.hits.iter().rev().find(|r| under.hits(r));
         let Some(hit) = hit else { return Vec::new() };
         // A scroll container's own box isn't in the space it makes.
         let own = self.spaces.iter().position(|s| s.scroller() == Some(hit.node));
@@ -438,6 +514,51 @@ mod tests {
         );
         assert_eq!(p.at(5.0, 5.0, 0.0, &[("s", 300.0)])[0], "k");
         assert_eq!(p.at(5.0, 5.0, 60.0, &[("s", 300.0)])[0], "k", "the page's own position doesn't matter to it");
+    }
+
+    #[test]
+    fn turned_boxes_are_hit_where_they_are() {
+        // 100 by 20, a quarter turn around its corner: 20 wide and 100 high, left of it.
+        let p = page(
+            "<div style='height:300px;width:400px' id=under><div id=t style='position:absolute;left:200px;top:50px;width:100px;height:20px;\
+             transform-origin:0 0;transform:rotate(90deg)'><div id=in style='position:absolute;left:80px;width:20px;height:20px'></div></div></div>",
+        );
+        let not = Scrolled::NOT;
+        assert_eq!((p.at(190.0, 60.0, 0.0, &[])[0].as_str(), p.at(190.0, 140.0, 0.0, &[])[0].as_str()), ("t", "in"));
+        assert_eq!(p.at(210.0, 60.0, 0.0, &[])[0], "under", "where it would be if it weren't turned");
+        assert_eq!(p.list.geometry.box_of(p.id("t"), &not), Some(Rect::new(180.0, 50.0, 20.0, 100.0)));
+        assert_eq!(p.list.geometry.box_of(p.id("in"), &not), Some(Rect::new(180.0, 130.0, 20.0, 20.0)));
+        // One in the other; and what is around them moves and scales them.
+        let p = page(
+            "<div style='transform:translate(50px, 0) scale(2);transform-origin:0 0;width:100px'>\
+             <div id=a style='width:40px;height:40px;transform-origin:0 0;transform:rotate(-90deg)'>\
+             <div id=b style='width:10px;height:20px;transform-origin:0 0;rotate:90deg;translate:10px 20px'></div></div></div>",
+        );
+        assert_eq!(p.list.geometry.box_of(p.id("a"), &not), Some(Rect::new(50.0, -80.0, 80.0, 80.0)));
+        assert_eq!(p.list.geometry.box_of(p.id("b"), &not), Some(Rect::new(90.0, -20.0, 20.0, 40.0)), "upright again");
+        assert_eq!(p.at(95.0, -5.0, 0.0, &[])[0], "b");
+    }
+
+    #[test]
+    fn what_is_in_turned_boxes_scrolls_and_is_cut_off_there() {
+        let p = page(
+            "<div style='height:50px'></div><div id=s style='overflow:auto;width:100px;height:100px;transform:rotate(180deg)'>\
+             <div id=a style='height:100px'></div><div id=b style='height:300px'></div></div><div style='height:900px'></div>",
+        );
+        // Upside down: its top is at the bottom, and scrolling moves things down.
+        assert_eq!(p.at(50.0, 145.0, 0.0, &[])[0], "a");
+        assert_eq!(p.at(50.0, 145.0, 0.0, &[("s", 50.0)])[0], "a");
+        assert_eq!(p.at(50.0, 60.0, 0.0, &[("s", 50.0)])[0], "b");
+        assert!(!p.at(50.0, 45.0, 0.0, &[]).contains(&"b".into()), "cut off");
+        // `position: fixed` in it goes with it.
+        let p = page(
+            "<div style='width:100px;height:100px;transform:rotate(180deg)'><b id=f style='position:fixed;top:0;left:0;width:10px;height:10px'></b></div>\
+             <div style='width:100px;height:100px;transform:scale(1);'><i id=g style='position:fixed;bottom:0;right:0;width:10px;height:10px'></i></div>\
+             <div style='height:900px'></div>",
+        );
+        let s = Scrolled { page: (0.0, 40.0), viewport: (400.0, 300.0), ..Scrolled::NOT };
+        assert_eq!(p.list.geometry.box_of(p.id("f"), &s), Some(Rect::new(90.0, 90.0, 10.0, 10.0)));
+        assert_eq!(p.list.geometry.box_of(p.id("g"), &s), Some(Rect::new(90.0, 190.0, 10.0, 10.0)));
     }
 
     #[test]

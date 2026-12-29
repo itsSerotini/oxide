@@ -601,6 +601,7 @@ fn bring_into_view(
                 }
                 r = r.translate(-to.0 * scale.0, -to.1 * scale.1);
             }
+            SpaceKind::Turned { to } => r = crate::ui::mapped(&to, r),
             _ => {}
         }
     }

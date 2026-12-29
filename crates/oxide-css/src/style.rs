@@ -21,8 +21,11 @@ use oxide_html::{Atom, Document, NodeId};
 use smallvec::SmallVec;
 
 use crate::color::ColorScheme;
+use crate::container::{self, Around, Container, ContainerType, Sizes};
 use crate::paint::Layers;
-use crate::parser::{Block, ComponentValue as CV, Declaration, Rule, Stylesheet, parse_style_attribute, parse_stylesheet};
+use crate::parser::{
+    Block, ComponentValue as CV, Condition, Declaration, Rule, Stylesheet, Within, parse_style_attribute, parse_stylesheet,
+};
 use crate::selector::{Ancestors, ElementState, PseudoElement, Selector};
 use crate::tokenizer::Token;
 use crate::values::{
@@ -350,6 +353,11 @@ impl CustomProperties {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&mut self, name: &str, value: &str) {
+        self.own.insert(name.into(), Some(Arc::new(crate::parser::parse_values(value))));
+    }
+
     /// How many the element sets itself (some of its ancestors' may count too).
     pub fn own_len(&self) -> usize {
         self.own.len()
@@ -448,10 +456,12 @@ pub struct ComputedStyle {
     pub mask_repeat: (BgRepeat, BgRepeat),
     /// `box-shadow` layers, outermost first (empty: none).
     pub box_shadow: Arc<[crate::paint::Shadow]>,
-    /// `transform`, reduced to scale and translation; and its origin.
-    pub transform: Option<crate::paint::Transform>,
-    /// The `translate` and `scale` properties, applied around `transform`.
+    /// `transform`; its origin is further down.
+    pub transform: Option<crate::transform::Functions>,
+    /// The `translate`, `rotate` (in degrees) and `scale` properties, applied around
+    /// `transform`.
     pub translate: Option<(LP, LP)>,
+    pub rotate: Option<f32>,
     pub scale: Option<(f32, f32)>,
     /// `transition-*` and `animation-*` (not inherited). Shared: most elements have none.
     pub motion: Arc<crate::motion::Motion>,
@@ -529,6 +539,10 @@ pub struct ComputedStyle {
     pub custom: Arc<CustomProperties>,
     /// Generated content (`::before`/`::after`); `None` for `normal`/`none`.
     pub content: Option<Arc<str>>,
+    pub container_type: ContainerType,
+    pub container_name: Arc<[String]>,
+    /// The containers its children can ask about ([`crate::container`]).
+    pub(crate) containers: Option<Arc<Container>>,
 }
 
 impl ComputedStyle {
@@ -537,12 +551,18 @@ impl ComputedStyle {
         self.background_image.iter().chain([&self.mask_image]).flatten().filter_map(|i| i.url().map(|u| &**u))
     }
 
-    /// `translate`, then `scale`, then `transform`, as one.
-    pub fn whole_transform(&self) -> Option<crate::paint::Transform> {
-        use crate::paint::Transform;
-        let translate = self.translate.map(|(tx, ty)| Transform { tx, ty, ..Transform::IDENTITY });
-        let scale = self.scale.map(|(sx, sy)| Transform { sx, sy, ..Transform::IDENTITY });
-        [translate, scale, self.transform].into_iter().flatten().reduce(Transform::then_inside)
+    /// `translate`, `rotate`, `scale` and `transform`, as one.
+    pub fn whole_transform(&self) -> Option<crate::transform::Transform> {
+        use crate::transform::Transform;
+        let translate = self.translate.map(|(x, y)| Transform::translate(x, y));
+        let scale = self.scale.map(|(x, y)| Transform::scale(x, y));
+        let all = [translate, self.rotate.map(Transform::rotate), scale, self.transform.as_ref().map(|t| t.whole())];
+        all.into_iter().flatten().reduce(Transform::then_inside)
+    }
+
+    /// Whether any of those says something.
+    pub fn is_transformed(&self) -> bool {
+        self.transform.is_some() || self.translate.is_some() || self.rotate.is_some() || self.scale.is_some()
     }
 
     /// Initial values (CSS "initial" for every property).
@@ -606,6 +626,7 @@ impl ComputedStyle {
             box_shadow: Arc::from([]),
             transform: None,
             translate: None,
+            rotate: None,
             scale: None,
             transform_origin: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }),
             font_family: Arc::new(vec!["serif".into()]),
@@ -662,6 +683,9 @@ impl ComputedStyle {
             column_gap: LP::ZERO,
             custom: Arc::default(),
             content: None,
+            container_type: ContainerType::Normal,
+            container_name: no_names(),
+            containers: None,
         }
     }
 
@@ -697,6 +721,7 @@ impl ComputedStyle {
             color_scheme: parent.color_scheme,
             dark: parent.dark,
             custom: parent.custom.clone(),
+            containers: parent.containers.clone(),
             ..Self::initial()
         }
     }
@@ -749,10 +774,11 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "object-fit" => object_fit, "object-position" => object_position, "aspect-ratio" => aspect_ratio,
         "color-scheme" => color_scheme, "mask-image" => mask_image, "mask-size" => mask_size,
         "mask-position" => mask_position, "mask-repeat" => mask_repeat,
-        "box-shadow" => box_shadow, "transform" => transform, "translate" => translate, "scale" => scale, "transform-origin" => transform_origin,
+        "box-shadow" => box_shadow, "transform" => transform, "translate" => translate, "rotate" => rotate, "scale" => scale, "transform-origin" => transform_origin,
         "transition" => motion, "transition-property" => motion, "transition-duration" => motion, "transition-delay" => motion,
         "animation" => motion, "animation-name" => motion, "animation-duration" => motion, "animation-delay" => motion,
         "animation-iteration-count" => motion,
+        "container-type" => container_type, "container-name" => container_name,
         "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight, "font-style" => font_style,
         "line-height" => line_height, "text-align" => text_align, "text-decoration-line" => text_decoration_line,
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
@@ -920,6 +946,9 @@ fn initial_part(word: &str) -> Vec<CV> {
 /// Expands a shorthand into longhands; `None` if `name` is not a shorthand.
 fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<CV>)>> {
     let longhands: &[&str] = match name {
+        "all" if wide.is_some() => crate::serialize::PROPERTIES,
+        "all" => return Some(Vec::new()),
+        "container" => &["container-name", "container-type"],
         "outline" => &["outline-width", "outline-style", "outline-color"],
         "margin" => &["margin-top", "margin-right", "margin-bottom", "margin-left"],
         "padding" => &["padding-top", "padding-right", "padding-bottom", "padding-left"],
@@ -974,6 +1003,18 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
     let sig: Vec<&CV> = significant(v).collect();
     let pair = |a: &CV| vec![a.clone()];
     Some(match name {
+        "container" => {
+            let mut parts = v.split(|c| matches!(c, CV::Token(Token::Delim('/'))));
+            let (names, kind) = (parts.next()?, parts.next());
+            if parts.next().is_some() || container::parse_names(names).is_none() || kind.is_some_and(|k| ContainerType::parse(k).is_none())
+            {
+                return Some(Vec::new());
+            }
+            vec![
+                ("container-name".into(), names.to_vec()),
+                ("container-type".into(), kind.map_or_else(|| ident_cv("normal"), <[CV]>::to_vec)),
+            ]
+        }
         "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" => {
             let [t, r, b, l] = sides_expand(v)?;
             longhands.iter().map(|s| s.to_string()).zip([t, r, b, l]).collect()
@@ -1379,6 +1420,8 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "z-index" => {
             set!(s.z_index, if keyword(v).as_deref() == Some("auto") { Some(None) } else { values::number(v).map(|n| Some(n as i32)) })
         }
+        "container-type" => set!(s.container_type, ContainerType::parse(v)),
+        "container-name" => set!(s.container_name, container::parse_names(v)),
         "box-sizing" => set!(s.box_sizing, kw_enum(v, BoxSizing::parse)),
         "width" | "inline-size" => set!(s.width, sizing(v, ctx)),
         "height" | "block-size" => set!(s.height, sizing(v, ctx)),
@@ -1441,9 +1484,10 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "color-scheme" => set!(s.color_scheme, ColorScheme::parse(v)),
         "mask-image" => set!(s.mask_image, crate::paint::image_source(v, ctx)),
         "box-shadow" => set!(s.box_shadow, crate::paint::box_shadow(v, ctx)),
-        "transform" => set!(s.transform, crate::paint::transform(v, ctx)),
-        "translate" => set!(s.translate, crate::paint::translate(v, ctx)),
-        "scale" => set!(s.scale, crate::paint::scale(v)),
+        "transform" => set!(s.transform, crate::transform::transform(v, ctx)),
+        "translate" => set!(s.translate, crate::transform::translate(v, ctx)),
+        "rotate" => set!(s.rotate, crate::transform::rotate(v, ctx)),
+        "scale" => set!(s.scale, crate::transform::scale(v, ctx)),
         "transform-origin" => set!(s.transform_origin, crate::paint::transform_origin(v, ctx)),
         "mask-size" => set!(s.mask_size, bg_size(v, ctx)),
         "mask-position" => set!(s.mask_position, bg_position(v, ctx)),
@@ -1753,6 +1797,11 @@ fn substitute(v: &[CV], custom: &CustomProperties, work: &mut usize) -> Option<V
     out
 }
 
+/// `v` with the values of these properties for each `var()`.
+pub(crate) fn substituted(v: &[CV], custom: &CustomProperties) -> Option<Vec<CV>> {
+    if has_var(v) { substitute(v, custom, &mut MAX_SUBSTITUTED.clone()) } else { Some(v.to_vec()) }
+}
+
 /// How many component values there are in `v`.
 pub(crate) fn weight(v: &[CV]) -> usize {
     let of = |c: &CV| match c {
@@ -1861,8 +1910,65 @@ pub struct StyleContext {
 struct IndexedRule<'a> {
     selector: &'a Selector,
     block: &'a Block,
+    within: Option<&'a Within>,
+    owner: Option<NodeId>,
     origin: Origin,
+    /// Later layers win; what is in none comes after them all.
+    layer: u32,
+    /// How near the root of its `@scope` is, for one that matched: more is nearer.
+    near: u32,
     order: u32,
+}
+
+/// The cascade layers of a tree, in the order they are first named.
+#[derive(Default)]
+struct LayerOrder {
+    /// By name: each with the layers in it.
+    inside: Vec<Vec<(Arc<str>, u32)>>,
+}
+
+impl LayerOrder {
+    /// What isn't in a layer, for [`IndexedRule::layer`].
+    const NONE: u32 = u32::MAX;
+
+    /// The number of `name` in the layer `at` (0: in none).
+    fn find(&mut self, at: u32, name: &[Arc<str>]) -> u32 {
+        if self.inside.is_empty() {
+            self.inside.push(Vec::new());
+        }
+        name.iter().fold(at, |at, n| {
+            if let Some((_, i)) = self.inside[at as usize].iter().find(|(x, _)| x == n) {
+                return *i;
+            }
+            let i = self.inside.len() as u32;
+            self.inside.push(Vec::new());
+            self.inside[at as usize].push((n.clone(), i));
+            i
+        })
+    }
+
+    /// The place of each layer: after those in it, which come before what is only in it.
+    fn places(&self) -> Vec<u32> {
+        if self.inside.is_empty() {
+            return Vec::new();
+        }
+        let mut places = vec![Self::NONE; self.inside.len()];
+        let mut next = 1;
+        // (Which layers are left to do, and whether those in them are done.)
+        let mut left: Vec<(u32, bool)> = vec![(0, false)];
+        while let Some((at, done)) = left.pop() {
+            if done {
+                places[at as usize] = next;
+                next += 1;
+                continue;
+            }
+            if at != 0 {
+                left.push((at, true));
+            }
+            left.extend(self.inside[at as usize].iter().rev().map(|(_, i)| (*i, false)));
+        }
+        places
+    }
 }
 
 #[derive(Default)]
@@ -1874,14 +1980,34 @@ struct RuleIndex<'a> {
     count: usize,
     /// Which rules this index holds: element rules, or one pseudo-element's.
     pseudo: Option<PseudoElement>,
+    layers: LayerOrder,
+}
+
+/// Where the rules being added to an index come from.
+#[derive(Clone, Copy)]
+struct Added {
+    origin: Origin,
+    owner: Option<NodeId>,
+    /// Of [`LayerOrder`].
+    layer: u32,
 }
 
 impl<'a> RuleIndex<'a> {
     fn add_sheet(&mut self, sheet: &'a Stylesheet, origin: Origin, ctx: &StyleContext, order: &mut u32) {
-        self.add_rules(&sheet.rules, origin, ctx, order);
+        let layer = if sheet.layer.is_empty() { 0 } else { self.layers.find(0, &sheet.layer) };
+        self.add_rules(&sheet.rules, Added { origin, owner: sheet.owner, layer }, ctx, order);
     }
 
-    fn add_rules(&mut self, rules: &'a [Rule], origin: Origin, ctx: &StyleContext, order: &mut u32) {
+    /// Gives each rule the place of its layer, once all are known.
+    fn order_layers(&mut self) {
+        let places = self.layers.places();
+        let named = [&mut self.by_id, &mut self.by_class, &mut self.by_tag].into_iter().flat_map(HashMap::values_mut);
+        for r in named.chain([&mut self.universal]).flatten() {
+            r.layer = places.get(r.layer as usize).copied().unwrap_or(LayerOrder::NONE);
+        }
+    }
+
+    fn add_rules(&mut self, rules: &'a [Rule], from: Added, ctx: &StyleContext, order: &mut u32) {
         for r in rules {
             match r {
                 Rule::Style(sr) => {
@@ -1890,7 +2016,16 @@ impl<'a> RuleIndex<'a> {
                         if sel.pseudo_element != self.pseudo {
                             continue;
                         }
-                        let ir = IndexedRule { selector: sel, block: &sr.block, origin, order: *order };
+                        let ir = IndexedRule {
+                            selector: sel,
+                            block: &sr.block,
+                            within: sr.within.as_deref(),
+                            owner: from.owner,
+                            origin: from.origin,
+                            layer: from.layer,
+                            near: 0,
+                            order: *order,
+                        };
                         let subj = sel.subject();
                         let bucket = if let Some(id) = &subj.id {
                             self.by_id.entry(id.clone()).or_default()
@@ -1907,7 +2042,16 @@ impl<'a> RuleIndex<'a> {
                 }
                 Rule::Media { media, rules } => {
                     if media.matches(&ctx.media) {
-                        self.add_rules(rules, origin, ctx, order);
+                        self.add_rules(rules, from, ctx, order);
+                    }
+                }
+                Rule::Layer { name, rules } => {
+                    let layer = self.layers.find(from.layer, name);
+                    self.add_rules(rules, Added { layer, ..from }, ctx, order);
+                }
+                Rule::Layers(names) => {
+                    for n in names {
+                        self.layers.find(from.layer, n);
                     }
                 }
                 Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => {}
@@ -1920,8 +2064,17 @@ impl<'a> RuleIndex<'a> {
         let Some(e) = doc.element(el) else { return };
         let mut push = |list: &Vec<IndexedRule<'a>>| {
             for r in list {
-                if r.selector.could_match(around) && r.selector.matches_originating(doc, state, el) {
-                    out.push(*r);
+                if !r.selector.could_match(around) {
+                    continue;
+                }
+                match r.within {
+                    None if r.selector.matches_originating(doc, state, el) => out.push(*r),
+                    None => {}
+                    Some(w) => {
+                        if let Some(steps) = crate::scope::matches(w, r.owner, r.selector, doc, state, el) {
+                            out.push(IndexedRule { near: u32::MAX - steps, ..*r });
+                        }
+                    }
                 }
             }
         };
@@ -2079,6 +2232,8 @@ pub struct Styles {
     shadow: Arc<ShadowSheets>,
     /// What is left of [`MAX_CUSTOM`].
     room: usize,
+    /// How large containers are, as far as these styles know ([`crate::container`]).
+    pub sizes: Arc<Sizes>,
 }
 
 impl Styles {
@@ -2104,6 +2259,11 @@ impl Styles {
         self.backdrop.get(&id)
     }
 
+    /// The sheets it was made with.
+    pub fn sheets(&self) -> &[Stylesheet] {
+        &self.sheets
+    }
+
     /// The same styles for another viewport: one that no rule or unit tells apart.
     pub fn same_for(&self, media: crate::media::MediaContext) -> Self {
         Self { media, ..self.clone() }
@@ -2122,8 +2282,7 @@ impl Styles {
                     Rule::Keyframes(name, frames) => {
                         out.insert(name.clone(), frames.clone());
                     }
-                    Rule::Media { media: m, rules } if m.matches(media) => walk(rules, media, out),
-                    _ => {}
+                    r => walk(r.inside_for(media), media, out),
                 }
             }
         }
@@ -2177,21 +2336,20 @@ impl Styles {
         use crate::animate::{Part, Prop};
         let parent = if t.part == Part::Element { style_parent(doc, t.node).and_then(|p| self.get(p)) } else { self.get(t.node) };
         let initial = ComputedStyle::initial();
-        let units = LengthContext {
-            font_size: 0.0,
-            root_font_size: doc.document_element().and_then(|r| self.get(r)).map_or(16.0, |s| s.font_size),
-            viewport_width: self.media.width,
-            viewport_height: self.media.height,
-        };
+        let root_font_size = doc.document_element().and_then(|r| self.get(r)).map_or(16.0, |s| s.font_size);
+        let units = units_in(&parent.and_then(|p| p.containers.clone()), root_font_size, &self.media);
         let mut s = base.clone();
         let mut props: Vec<Prop> = Vec::new();
-        declare(&mut s, decls.iter().filter(|d| !d.important), parent.unwrap_or(&initial), (units, &self.media), Some(work), |name| {
+        let set = |name: &str| {
             if let Some(p) = Prop::from_name(name)
                 && !props.contains(&p)
             {
                 props.push(p);
             }
-        });
+        };
+        let decls = decls.iter().filter(|d| !d.important);
+        let mut without = |_: &Declaration, only_layer: bool| only_layer.then(|| Arc::new(base.clone()));
+        declare(&mut s, decls, parent.unwrap_or(&initial), (units, &self.media), Some(work), set, &mut without);
         (s, props)
     }
 
@@ -2232,6 +2390,7 @@ fn build_index<'a>(doc: &Document, author: &[&'a Stylesheet], ctx: &StyleContext
         }
         index.add_sheet(s, if s.over_all { Origin::UserAgent } else { Origin::Author }, ctx, &mut order);
     }
+    index.order_layers();
     index
 }
 
@@ -2408,6 +2567,7 @@ struct ElementStyles {
 
 fn cascade_element(
     m: MatchedElement<'_>,
+    (id, sizes): (NodeId, &Sizes),
     parent: &ComputedStyle,
     is_root: bool,
     root_font_size: f32,
@@ -2415,7 +2575,8 @@ fn cascade_element(
     room: &AtomicUsize,
 ) -> ElementStyles {
     let rules = m.own.rules.len() + m.before.len() + m.after.len();
-    let own = cascade_one(&m.own, parent, is_root, root_font_size, ctx, room);
+    let mut own = cascade_one(&m.own, parent, is_root, root_font_size, ctx, room);
+    make_container(&mut own, id, sizes);
     let root_font_size = if is_root { own.font_size } else { root_font_size };
     // Generated content: the element is the pseudo-element's parent.
     let pseudo = |rules: Vec<IndexedRule<'_>>| {
@@ -2428,6 +2589,29 @@ fn cascade_element(
     };
     let (before, after) = (pseudo(m.before), pseudo(m.after));
     ElementStyles { own, before, after, rules }
+}
+
+/// What relative units mean in these containers, except the font size.
+fn units_in(containers: &Option<Arc<Container>>, root_font_size: f32, media: &crate::media::MediaContext) -> LengthContext {
+    let viewport = (media.width, media.height);
+    let (container_width, container_height) = Container::units(containers, viewport);
+    LengthContext { container_width, container_height, ..LengthContext::new(0.0, root_font_size, viewport) }
+}
+
+/// Lets what is in the element `id` ask about it, if its style says so.
+fn make_container(s: &mut ComputedStyle, id: NodeId, sizes: &Sizes) {
+    if s.container_type == ContainerType::Normal && s.container_name.is_empty() {
+        return;
+    }
+    s.containers = Some(Arc::new(Container {
+        node: id,
+        kind: s.container_type,
+        names: s.container_name.clone(),
+        size: sizes.get(&id).copied(),
+        font_size: s.font_size,
+        custom: s.custom.clone(),
+        outer: s.containers.take(),
+    }));
 }
 
 /// Puts the modal dialogs in front, in order, and styles their backdrops.
@@ -2467,8 +2651,10 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
     resolve::Resolver::new(doc, author.iter().map(|s| (*s).clone()).collect(), ctx.media).styles(doc, ctx.state)
 }
 
-/// (cascade level, specificity, source order, index in block, declaration)
-type Ranked<'a> = (u8, u32, u32, u32, &'a Declaration);
+/// (cascade level, layer, specificity, nearness of the scope, source order, index in block),
+/// declaration
+type Rank = (u8, u32, u32, u32, u32, u32);
+type Ranked<'a> = (Rank, &'a Declaration);
 
 fn cascade_one(
     m: &Matched,
@@ -2478,9 +2664,23 @@ fn cascade_one(
     ctx: &StyleContext,
     room: &AtomicUsize,
 ) -> ComputedStyle {
-    // (level, specificity, order, index) → declaration
     let mut decls: SmallVec<[Ranked; 64]> = SmallVec::new();
+    let mut asked: SmallVec<[(*const Within, bool); 4]> = SmallVec::new();
     for r in &m.rules {
+        if let Some(w) = r.within {
+            // (Many rules are in the same one.)
+            let holds = asked.iter().find(|(x, _)| std::ptr::eq(*x, w)).map(|a| a.1).unwrap_or_else(|| {
+                let (containers, custom) = (&parent.containers, &*parent.custom);
+                let around = Around { containers, custom, root_font_size, media: &ctx.media };
+                let holds = std::iter::successors(Some(w), |w| w.outer.as_deref())
+                    .all(|w| if let Condition::Container(q) = &w.rule { q.matches(&around) } else { true });
+                asked.push((w, holds));
+                holds
+            });
+            if !holds {
+                continue;
+            }
+        }
         for (k, d) in r.block.declarations().iter().enumerate() {
             // Shadow-tree rules reaching a host or slotted element lose to the outer
             // tree's normal rules and win over its important ones (CSS Scoping §3.3).
@@ -2492,30 +2692,42 @@ fn cascade_one(
                 (Origin::Shadow, true) => 5,
                 (Origin::UserAgent, true) => 7,
             };
-            decls.push((level, r.selector.specificity, r.order, k as u32, d));
+            // Of important ones, those in the first layer win.
+            let layer = if d.important { !r.layer } else { r.layer };
+            decls.push(((level, layer, r.selector.specificity, r.near, r.order, k as u32), d));
         }
     }
     // Hints count as author declarations that every author rule overrides.
     for (k, d) in m.hints.iter().enumerate() {
-        decls.push((2, 0, 0, k as u32, d));
+        decls.push(((2, 0, 0, 0, 0, k as u32), d));
     }
     for (k, d) in m.inline.iter().enumerate() {
-        decls.push((if d.important { 6 } else { 3 }, u32::MAX, u32::MAX, k as u32, d));
+        decls.push(((if d.important { 6 } else { 3 }, 0, 0, 0, 0, k as u32), d));
     }
-    decls.sort_by_key(|(l, s, o, k, _)| (*l, *s, *o, *k));
+    decls.sort_by_key(|d| d.0);
 
     let mut s = ComputedStyle::inherit(parent);
     s.depth = parent.depth.saturating_add(1);
 
     // Custom properties first (they're inherited and feed var()).
     let mut custom: Option<CustomProperties> = None;
-    for (_, _, _, _, d) in &decls {
+    for (i, (rank, d)) in decls.iter().enumerate() {
         if d.name.starts_with("--") {
             let map = custom.get_or_insert_with(|| CustomProperties::inherit(&parent.custom));
-            let value = match keyword(&d.value).as_deref() {
+            let mut value = &d.value;
+            let mut word = keyword(value);
+            if word.as_deref() == Some("revert-layer") {
+                // What the layer before says. (Not further, if that says the same.)
+                let before = decls[..i].iter().rev().find(|(r, o)| o.name == d.name && !same_layer(r, rank));
+                word = Some("unset".into());
+                if let Some((_, o)) = before {
+                    (value, word) = (&o.value, keyword(&o.value));
+                }
+            }
+            let value = match word.as_deref() {
                 Some("initial") => None,
-                Some("inherit" | "unset") => parent.custom.get(&d.name).cloned(),
-                _ => Some(Arc::new(d.value.clone())),
+                Some("inherit" | "unset" | "revert" | "revert-layer") => parent.custom.get(&d.name).cloned(),
+                _ => Some(Arc::new(value.clone())),
             };
             map.own.insert(d.name.clone(), value);
         }
@@ -2541,14 +2753,9 @@ fn cascade_one(
         s.custom = Arc::new(map);
     }
 
-    let units = LengthContext {
-        font_size: 0.0,
-        root_font_size: if is_root { ctx.media.font_size } else { root_font_size },
-        viewport_width: ctx.media.width,
-        viewport_height: ctx.media.height,
-    };
+    let units = units_in(&parent.containers, if is_root { ctx.media.font_size } else { root_font_size }, &ctx.media);
     // Which side its colours are on, before there are any.
-    for d in decls.iter().map(|d| d.4).filter(|d| d.name == "color-scheme") {
+    for d in decls.iter().map(|d| d.1).filter(|d| d.name == "color-scheme") {
         let value = match has_var(&d.value) {
             true => substitute(&d.value, &s.custom, &mut MAX_SUBSTITUTED.clone()),
             false => Some(d.value.clone()),
@@ -2564,7 +2771,11 @@ fn cascade_one(
     if is_root && s.dark {
         s.color = Rgba::WHITE;
     }
-    declare(&mut s, decls.iter().map(|d| d.4), parent, (units, &ctx.media), None, |_| {});
+    let start = decls.iter().any(|(_, d)| keyword(&d.value).is_some_and(|k| k.starts_with("revert"))).then(|| s.clone());
+    match &start {
+        None => declare(&mut s, decls.iter().map(|d| d.1), parent, (units, &ctx.media), None, |_| {}, &mut |_, _| None),
+        Some(start) => Reverting { start, parent, units, media: &ctx.media, left: MAX_REVERTED }.declare(&mut s, &decls),
+    }
 
     // Computed-value fixups.
     if s.inert {
@@ -2604,9 +2815,71 @@ fn cascade_one(
     s
 }
 
+/// Whether two declarations are of the same cascade layer, important or not.
+fn same_layer(a: &Rank, b: &Rank) -> bool {
+    let layer = |r: &Rank| match r.0 {
+        4 | 5 | 7 => (r.0, !r.1),
+        // (Attributes that say how something looks are a layer below the first.)
+        2 if r.4 == 0 => (8, 0),
+        l => (l, r.1),
+    };
+    let origin = |l: u8| match l {
+        0 | 7 => 0,
+        1 | 5 => 1,
+        2 | 4 => 2,
+        l => l,
+    };
+    let (a, b) = (layer(a), layer(b));
+    (origin(a.0), a.1) == (origin(b.0), b.1)
+}
+
+/// How often one element's style is worked out without some of its rules at most.
+const MAX_REVERTED: usize = 50;
+
+/// Applies declarations of which some want what there would be without them (`revert`,
+/// `revert-layer`).
+struct Reverting<'a> {
+    /// The style before any is applied.
+    start: &'a ComputedStyle,
+    parent: &'a ComputedStyle,
+    units: LengthContext,
+    media: &'a crate::media::MediaContext,
+    left: usize,
+}
+
+impl Reverting<'_> {
+    fn declare(&mut self, s: &mut ComputedStyle, decls: &[Ranked]) {
+        // For those of one layer the answer is the same.
+        let mut known: Vec<(Rank, bool, Arc<ComputedStyle>)> = Vec::new();
+        let (parent, units, media) = (self.parent, self.units, self.media);
+        declare(s, decls.iter().map(|d| d.1), parent, (units, media), None, |_| {}, &mut |d, only_layer| {
+            let i = decls.iter().position(|(_, o)| std::ptr::eq(*o, d))?;
+            let rank = decls[i].0;
+            if matches!(rank.0, 0 | 7) && !only_layer {
+                return None;
+            }
+            if let Some(k) = known.iter().find(|k| k.1 == only_layer && (!only_layer || same_layer(&k.0, &rank))) {
+                return Some(k.2.clone());
+            }
+            self.left = self.left.checked_sub(1)?;
+            let rest: Vec<Ranked> = if only_layer {
+                decls[..i].iter().filter(|(r, _)| !same_layer(r, &rank)).copied().collect()
+            } else {
+                decls.iter().filter(|(r, _)| r.0 == 0).copied().collect()
+            };
+            let mut without = self.start.clone();
+            self.declare(&mut without, &rest);
+            let without = Arc::new(without);
+            known.push((rank, only_layer, without.clone()));
+            Some(without)
+        });
+    }
+}
+
 /// Applies declarations, in order. `units`: what relative units mean, except the font
 /// size; `work`: how many component values there is time to read; `set_name` hears of each
-/// longhand that is set.
+/// longhand that is set; `without`: the style there would be without the origin, or only the
+/// layer (`true`), of a declaration.
 fn declare<'a>(
     s: &mut ComputedStyle,
     decls: impl Iterator<Item = &'a Declaration> + Clone,
@@ -2614,6 +2887,7 @@ fn declare<'a>(
     (units, media): (LengthContext, &crate::media::MediaContext),
     mut work: Option<&mut usize>,
     mut set_name: impl FnMut(&str),
+    without: &mut dyn FnMut(&Declaration, bool) -> Option<Arc<ComputedStyle>>,
 ) {
     let initial = ComputedStyle::initial();
     // Two passes: font properties first, so em units elsewhere see the final font-size, and
@@ -2622,14 +2896,17 @@ fn declare<'a>(
         if pass == 1 && s.font_size > 0.0 {
             s.font_size = s.font_size.max(media.min_font_size);
         }
-        for d in decls.clone() {
+        for (i, d) in decls.clone().enumerate() {
             if d.name.starts_with("--") {
                 continue;
             }
+            let all = d.name == "all";
             let early = matches!(d.name.as_str(), "font-size" | "font" | "color");
-            if (pass == 0) != early {
+            if (pass == 0) != early && !all {
                 continue;
             }
+            // (`all` is in both; what a `font` after it sets is there already in the second.)
+            let font_after = all && pass == 1 && decls.clone().skip(i + 1).any(|d| d.name == "font");
             if let Some(w) = &mut work {
                 **w = w.saturating_sub(1 + weight(&d.value));
                 if **w == 0 {
@@ -2647,7 +2924,12 @@ fn declare<'a>(
             let lctx = LengthContext { font_size: s.font_size, ..units };
             let wide = keyword(&value).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
             let dname = unprefix(&d.name);
+            let reverted = wide.as_deref().filter(|w| w.starts_with("revert")).and_then(|w| without(d, w == "revert-layer"));
             let mut set = |name: &str, v: &[CV]| {
+                let is_early = matches!(name, "font-size" | "color");
+                if all && (is_early != (pass == 0) || font_after && (name.starts_with("font") || name == "line-height")) {
+                    return;
+                }
                 set_name(name);
                 let settled;
                 // (The value first: that is quicker, and hardly any is.)
@@ -2681,6 +2963,11 @@ fn declare<'a>(
                     Some("initial") if name == "color" && s.dark => s.color = Rgba::WHITE,
                     Some("initial") => {
                         copy_longhand(name, s, &initial);
+                    }
+                    Some("revert" | "revert-layer") if reverted.is_some() => {
+                        let src = reverted.as_deref().expect("just seen");
+                        copy_longhand(name, s, src);
+                        s.inherits_more |= src.inherits_more;
                     }
                     Some("unset" | "revert" | "revert-layer") => {
                         let src = if is_inherited(name) { parent } else { &initial };
@@ -3035,6 +3322,107 @@ mod tests {
         let x = by_id(&d, &s, "x");
         assert_eq!(x.color, Rgba::rgb(0x008000));
         assert_eq!(x.margin.left, LPA::Lp(LP::px(1.0)));
+    }
+
+    #[test]
+    fn layers_come_in_the_order_they_are_named() {
+        let left = |css: &str| {
+            let (d, s) = styles("<div id=x class=c>t</div>", css);
+            by_id(&d, &s, "x").margin.left.lp().unwrap().px
+        };
+        assert_eq!(left("div { margin-left: 1px } @layer a { #x { margin-left: 2px } }"), 1.0, "what is in no layer wins");
+        assert_eq!(left("@layer a, b; @layer b { div { margin-left: 1px } } @layer a { #x { margin-left: 2px } }"), 1.0);
+        assert_eq!(left("@layer a { #x { margin-left: 2px } } @layer b { div { margin-left: 1px } }"), 1.0);
+        assert_eq!(left("@layer a { @layer in { #x { margin-left: 2px } } div { margin-left: 1px } }"), 1.0);
+        assert_eq!(left("@layer a.in, b, a.last; @layer a.last { div { margin-left: 3px } } @layer b { div { margin-left: 4px } }"), 4.0);
+        assert_eq!(left("@layer { #x { margin-left: 2px } } @layer { div { margin-left: 1px } }"), 1.0);
+        let important = "@layer a { div { margin-left: 1px !important } } @layer b { #x { margin-left: 2px !important } }";
+        assert_eq!(left(&format!("{important} #x {{ margin-left: 3px !important }}")), 1.0, "important ones the other way round");
+        assert_eq!(
+            left("@media print { @layer b; } @layer a, b; @layer a { #x { margin-left: 1px } } @layer b { div { margin-left: 2px } }"),
+            2.0
+        );
+    }
+
+    #[test]
+    fn revert_goes_back() {
+        let (d, s) = styles(
+            "<h1 id=h width=5>x</h1><p id=p style='color: revert-layer; margin-left: revert'>y</p><i id=i>z</i>",
+            "h1 { font-weight: 400; display: flex; margin: 0 } h1 { font-weight: revert; margin: revert; color: red }
+             p { color: red; margin-left: 3px }
+             @layer a { i { color: red; --v: 1; all: initial } } @layer b { i { color: lime; font-style: revert; --v: 2 } }
+             @layer b { i { color: revert-layer; --v: revert-layer } } @layer c { i { font-size: revert-layer; font-size: revert-layer } }",
+        );
+        let h = by_id(&d, &s, "h");
+        assert_eq!((h.font_weight, h.display, h.margin.top), (700, Display::Flex, LPA::Lp(LP::px(32.0 * 0.67))));
+        let p = by_id(&d, &s, "p");
+        assert_eq!((p.color, p.margin.left.lp().unwrap().px), (Rgba::rgb(0xff0000), 0.0));
+        let i = by_id(&d, &s, "i");
+        assert_eq!((i.color, i.font_style), (Rgba::BLACK, FontStyle::Italic));
+        assert_eq!(crate::parser::to_css(i.custom.get("--v").unwrap()).trim(), "1");
+    }
+
+    #[test]
+    fn scopes_hold_from_their_root_to_their_limit() {
+        let html =
+            "<div id=a class=s><p id=b>1</p><div id=c class=s><p id=d>2</p></div><div class=end><p id=e>3</p></div></div><p id=f>4</p>
+                    <section id=o><style>@scope { p { width: 1px } :scope { width: 2px } }</style><p id=g></p></section>";
+        let (d, s) = styles(
+            html,
+            "@scope (.s) to (.end) { p { color: lime } :scope { width: 4px } > p { margin-left: 5px } .s { height: 1px } }
+             @scope (#c) { p { width: 1px } } @scope (#a) { p { width: 2px } }",
+        );
+        let get = |id| by_id(&d, &s, id);
+        let green = |id| get(id).color == Rgba::rgb(0x00ff00);
+        assert_eq!(["b", "d", "e", "f"].map(green), [true, true, false, false]);
+        assert_eq!(["a", "c"].map(|i| get(i).width), [LPA::Lp(LP::px(4.0)); 2]);
+        assert_eq!(["b", "d", "e"].map(|i| get(i).margin.left.lp().unwrap().px), [5.0, 5.0, 0.0]);
+        assert_eq!(["a", "c"].map(|i| get(i).height.is_auto()), [true, false], "a scope's root isn't in it");
+        assert_eq!(["b", "d"].map(|i| get(i).width), [LPA::Lp(LP::px(2.0)), LPA::Lp(LP::px(1.0))], "the nearer root wins");
+        // (A sheet of the document's own knows where it is.)
+        let base = url::Url::parse("https://a.example/").unwrap();
+        let media = MediaContext::default();
+        let all = crate::sheets::SheetStore::default().assemble(&d, &base, &media).sheets;
+        let s = compute_styles(&d, &all.iter().collect::<Vec<_>>(), &StyleContext::default());
+        assert_eq!(["o", "g", "f"].map(|i| by_id(&d, &s, i).width), [LPA::Lp(LP::px(2.0)), LPA::Lp(LP::px(1.0)), LPA::Auto]);
+    }
+
+    #[test]
+    fn nth_child_counts_what_it_is_told_to() {
+        let (d, s) = styles(
+            "<ul><li id=a><li id=b class=x><li id=c><li id=d class=x><li id=e class='x y'></ul>",
+            "li:nth-child(2 of .x) { width: 1px } :nth-last-child(1 of li:not(.y)) { height: 1px } li:nth-child(even of .x, #a) { top: 1px }",
+        );
+        let set = |f: fn(&ComputedStyle) -> LPA| ["a", "b", "c", "d", "e"].map(|i| u8::from(!f(by_id(&d, &s, i)).is_auto()));
+        assert_eq!(set(|s| s.width), [0, 0, 0, 1, 0]);
+        assert_eq!(set(|s| s.height), [0, 0, 0, 1, 0]);
+        assert_eq!(set(|s| s.inset.top), [0, 1, 0, 0, 1]);
+    }
+
+    #[test]
+    fn containers_are_asked_when_their_size_is_known() {
+        let html = "<div id=o><div id=c><p id=p>x</p><div id=n><b id=b>y</b></div></div></div>";
+        let css =
+            "#o { container: outer / size; font-size: 20px } #c { container-type: inline-size } p::before { content: 'a'; width: 10cqw }
+                   #n { container-name: n }
+                   @container (min-width: 10em) { #p { width: 1px } } @container outer (height < 50px) { #p { height: 50cqi } }
+                   @container (width > 100px) { @container n style(--none) { b { top: 1px } } b { left: 1px } }";
+        let doc = oxide_html::parse(html);
+        let sheet = parse_stylesheet(css);
+        let ctx = StyleContext::default();
+        let mut r = restyle::Restyler::default();
+        let first = r.style(&doc, &[&sheet], &ctx);
+        let id = |i: &str| doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(i))).unwrap();
+        assert!(by_id(&doc, &first, "p").width.is_auto(), "nothing is known yet");
+        let found = |w: f32| [(id("o"), (400.0, 40.0)), (id("c"), (w, 10.0))];
+        let s = r.settle(&doc, &first, &found(300.0)).unwrap();
+        let p = by_id(&doc, &s, "p");
+        assert_eq!((p.width, p.height), (LPA::Lp(LP::px(1.0)), LPA::Lp(LP::px(150.0))));
+        assert_eq!(s.before(id("p")).unwrap().width, LPA::Lp(LP::px(30.0)));
+        assert!(!by_id(&doc, &s, "b").inset.left.is_auto() && by_id(&doc, &s, "b").inset.top.is_auto());
+        assert!(r.settle(&doc, &s, &found(300.0)).is_none(), "the same size makes no difference");
+        let s = r.settle(&doc, &s, &found(120.0)).unwrap();
+        assert!(by_id(&doc, &s, "p").width.is_auto() && by_id(&doc, &s, "b").inset.left.lp().is_some());
     }
 
     #[test]
@@ -3447,28 +3835,34 @@ mod tests {
 /// It answers for what Oxide implements, so a page can tell what it may rely on
 /// (custom properties take any value; CSS-wide keywords count for known properties).
 pub fn supports(property: &str, value: &str) -> bool {
-    let name = property.trim().to_ascii_lowercase();
-    let v = crate::parser::parse_values(value.trim());
+    supports_value(&property.trim().to_ascii_lowercase(), &crate::parser::parse_values(value.trim()))
+}
+
+pub(crate) fn supports_value(name: &str, v: &[CV]) -> bool {
     if name.starts_with("--") {
         return true;
     }
-    if v.is_empty() {
+    if v.iter().all(CV::is_ws) {
         return false;
     }
     let initial = ComputedStyle::initial();
-    let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_width: 1280.0, viewport_height: 800.0 };
-    let dname = unprefix(&name);
-    let wide = keyword(&v).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
+    let ctx = LengthContext::new(16.0, 16.0, (1280.0, 800.0));
+    let dname = unprefix(name);
+    // (What a `var()` comes to is known only where it is used.)
+    if has_var(v) {
+        return supports_value(name, &ident_cv("unset"));
+    }
+    let wide = keyword(v).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
     if let Some(w) = wide {
         // A known property: every longhand it sets can be copied.
-        let items = expand(dname, &v, Some(&w)).unwrap_or_else(|| vec![(dname.to_string(), v.clone())]);
+        let items = expand(dname, v, Some(&w)).unwrap_or_else(|| vec![(dname.to_string(), v.to_vec())]);
         let mut s = ComputedStyle::initial();
         return !items.is_empty() && items.iter().all(|(n, _)| copy_longhand(n, &mut s, &initial));
     }
-    let items = match expand(dname, &v, None) {
+    let items = match expand(dname, v, None) {
         Some(list) if !list.is_empty() => list,
         Some(_) => return false,
-        None => vec![(dname.to_string(), v)],
+        None => vec![(dname.to_string(), v.to_vec())],
     };
     let mut s = ComputedStyle::initial();
     items.iter().all(|(n, v)| apply(n, v, &mut s, &initial, &ctx))
@@ -3486,6 +3880,12 @@ mod supports_tests {
         assert!(!super::supports("clip-path", "inset(0 0 0 0)"));
         assert!(!super::supports("no-such-property", "1px"));
     }
+}
+
+/// The shared initial `container-name`.
+fn no_names() -> Arc<[String]> {
+    static N: OnceLock<Arc<[String]>> = OnceLock::new();
+    N.get_or_init(|| Arc::from([])).clone()
 }
 
 /// The shared initial `transition-*`/`animation-*` values.

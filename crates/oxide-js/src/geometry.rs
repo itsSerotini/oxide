@@ -94,28 +94,34 @@ impl State {
 
     /// `b` where it is in the viewport.
     fn in_viewport(&self, laid: &Laid, b: &ElementBox) -> Rect {
-        let (dx, dy) = b.space.map_or((0.0, 0.0), |s| self.placed(laid)[s as usize].shift);
-        b.rect.translate(dx - self.scroll.0, dy - self.scroll.1)
+        let at = b.space.map_or(Placed::UNMOVED, |s| self.placed(laid)[s as usize]);
+        at.bounds(b.rect).translate(-self.scroll.0, -self.scroll.1)
     }
 
     /// Edges `[left, top, right, bottom]` in the viewport of the part of `id` that the
     /// scroll containers and clips between it and `root` show (`None`: all of them).
     fn seen_part(&self, laid: &Laid, b: &ElementBox, root: Option<NodeId>) -> Option<[f32; 4]> {
-        let r = self.in_viewport(laid, b);
-        let mut e = [r.x, r.y, r.right(), r.bottom()];
+        let mut e = [b.rect.x, b.rect.y, b.rect.right(), b.rect.bottom()];
         let placed = self.placed(laid);
+        let (mut cuts, mut seen) = (true, true);
+        // From the inside out: `e` is among the places in each space, then around it.
         for i in laid.geometry.around(b.space.map(|s| s as usize)) {
             let sp = &laid.geometry.spaces[i];
-            if root.is_some() && sp.node == root {
-                break;
+            cuts &= root.is_none() || sp.node != root || matches!(sp.kind, SpaceKind::Turned { .. });
+            if let SpaceKind::Turned { to } = &sp.kind {
+                e = to.bounds(e);
+                continue;
             }
-            if sp.clips() {
-                let (dx, dy) = sp.parent.map_or((0.0, 0.0), |p| placed[p].shift);
-                let c = sp.clip.translate(dx - self.scroll.0, dy - self.scroll.1);
+            let around = sp.parent.map_or((0.0, 0.0), |p| placed[p].shift);
+            let (dx, dy) = (placed[i].shift.0 - around.0, placed[i].shift.1 - around.1);
+            e = [e[0] + dx, e[1] + dy, e[2] + dx, e[3] + dy];
+            if sp.clips() && cuts {
+                let c = sp.clip;
                 e = [e[0].max(c.x), e[1].max(c.y), e[2].min(c.right()), e[3].min(c.bottom())];
+                seen &= e[0] <= e[2] && e[1] <= e[3];
             }
         }
-        (e[0] <= e[2] && e[1] <= e[3]).then_some(e)
+        seen.then(|| [e[0] - self.scroll.0, e[1] - self.scroll.1, e[2] - self.scroll.0, e[3] - self.scroll.1])
     }
 
     /// How far `id` can scroll, if it is a scroll container.

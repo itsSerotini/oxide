@@ -21,6 +21,7 @@
 //! has spent its share of time.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxide_html::{Document, NodeId};
@@ -234,13 +235,21 @@ impl State {
         let styles = self.look();
         let t = Instant::now();
         let styles = styles.unwrap_or_else(|| self.all_styles());
-        let styles = self.animated(&styles);
         let mut layouter = std::mem::take(&mut self.measuring.layouter);
-        // Pictures keep the size they had: only the browser knows them.
-        let sizes = |n: NodeId| self.box_now(n).map(|b| (b.w, b.h)).filter(|s| s.0 > 0.0 && s.1 > 0.0);
+        let mut restyler = std::mem::take(self.restyler());
+        let doc = self.styled_document().unwrap_or_else(|| Arc::new(self.doc.clone()));
         let (w, h) = self.viewport;
-        let (list, _) = layouter.layout(&self.doc, &styles, &self.form, w, h, &mut Approximate, &sizes);
+        let (list, new) = oxide_layout::settled(&mut restyler, &doc, &styles, &mut |styles| {
+            let styles = self.animated(styles);
+            // Pictures keep the size they had: only the browser knows them.
+            let sizes = |n: NodeId| self.box_now(n).map(|b| (b.w, b.h)).filter(|s| s.0 > 0.0 && s.1 > 0.0);
+            layouter.layout(&doc, &styles, &self.form, w, h, &mut Approximate, &sizes).0
+        });
         let laid = Laid::new(list.geometry, (list.width, list.height), self.doc.len());
+        *self.restyler() = restyler;
+        if let Some(styles) = new {
+            self.styled(styles);
+        }
         self.measuring.layouter = layouter;
         self.measuring.forced = Some(Forced { revision: self.revision_now(), laid });
         self.measuring.restyled.clear();

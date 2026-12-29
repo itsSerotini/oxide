@@ -329,7 +329,7 @@ mod tests {
     use crate::parser::parse_values;
 
     fn ctx() -> LengthContext {
-        LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_width: 1000.0, viewport_height: 800.0 }
+        LengthContext::new(16.0, 16.0, (1000.0, 800.0))
     }
 
     #[test]

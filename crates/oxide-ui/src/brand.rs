@@ -74,6 +74,7 @@ pub fn draw(ui: &mut Ui, brand: Brand, rect: Rect, opacity: f32) {
         radii: [0.0; 4],
         opacity,
         mask: None,
+        turn: None,
     });
 }
 

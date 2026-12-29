@@ -10,13 +10,15 @@ use std::time::{Duration, Instant};
 use oxide_core::TabId;
 use oxide_core::image::DecodedImage;
 use oxide_core::page::Page;
-use oxide_css::paint::{ImageSource, Transform};
+use oxide_css::paint::ImageSource;
 use oxide_css::style::{BgRepeat, BgSize, Cursor};
+use oxide_css::transform::{Affine, Transform};
 use oxide_css::values::LengthPercentage as LP;
 use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_gfx::{ImageDraw, PageFonts};
 use oxide_html::NodeId;
 use oxide_layout::display::{Fit, Layer, Radii, Xf};
+use oxide_layout::geometry::{Placed, SpaceKind, bounds};
 use oxide_layout::texts::{self, Order, Point, Span};
 use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, Scrolled, TextMeasurer};
 
@@ -268,8 +270,16 @@ const PAGES_KNOWN: usize = 6;
 pub struct PageLayouter {
     text: TextSystem,
     /// The pages laid out last, the newest at the end, and the fonts they were measured with.
-    known: Vec<(TabId, oxide_layout::Layouter)>,
+    known: Vec<(TabId, Known)>,
     fonts: usize,
+}
+
+/// What is known of a page from its last layout.
+#[derive(Default)]
+struct Known {
+    layouter: oxide_layout::Layouter,
+    /// Works out what is in containers, whose size only a layout tells.
+    restyler: oxide_css::Restyler,
 }
 
 impl PageLayouter {
@@ -280,15 +290,15 @@ impl PageLayouter {
             self.fonts = self.text.fonts_version();
             self.known.clear();
         }
-        let mut layouter = match self.known.iter().position(|k| k.0 == tab) {
+        let mut known = match self.known.iter().position(|k| k.0 == tab) {
             Some(i) => self.known.remove(i).1,
             None => Default::default(),
         };
-        let out = lay_out_with(&mut layouter, &mut self.text, page, width, height, now);
+        let out = lay_out_with(&mut known, &mut self.text, page, width, height, now);
         if self.known.len() == PAGES_KNOWN {
             self.known.remove(0);
         }
-        self.known.push((tab, layouter));
+        self.known.push((tab, known));
         out
     }
 }
@@ -299,15 +309,7 @@ pub fn lay_out(text: &mut TextSystem, page: &Page, width: f32, height: f32, now:
     lay_out_with(&mut Default::default(), text, page, width, height, now)
 }
 
-fn lay_out_with(
-    layouter: &mut oxide_layout::Layouter,
-    text: &mut TextSystem,
-    page: &Page,
-    width: f32,
-    height: f32,
-    now: f64,
-) -> (DisplayList, LayoutStats) {
-    let styles = page.animations.laid_out(&page.document, &page.styles, now);
+fn lay_out_with(known: &mut Known, text: &mut TextSystem, page: &Page, width: f32, height: f32, now: f64) -> (DisplayList, LayoutStats) {
     let mut m = PageMeasurer::new(text);
     let sizes = |n: NodeId| match page.document.element(n).is_some_and(|e| &*e.name == "video") {
         true => page.players.size_of(n),
@@ -315,7 +317,15 @@ fn lay_out_with(
     };
     // Read first: a picture that comes meanwhile may not be in it.
     let pictures = page.images.version();
-    let (mut list, stats) = layouter.layout(&page.document, &styles, &page.form, width, height, &mut m, &sizes);
+    let mut stats = LayoutStats::default();
+    let Known { layouter, restyler } = known;
+    let mut lay_out = |styles: &Arc<oxide_css::Styles>| {
+        let styles = page.animations.laid_out(&page.document, styles, now);
+        let (list, s) = layouter.layout(&page.document, &styles, &page.form, width, height, &mut m, &sizes);
+        stats = s;
+        list
+    };
+    let (mut list, _) = oxide_layout::settled(restyler, &page.document, &page.styles, &mut lay_out);
     list.pictures = pictures;
     (list, stats)
 }
@@ -387,8 +397,8 @@ pub fn keep_moving(ui: &mut Ui, cache: &mut HashMap<TabId, CachedLayout>, tab: T
     // (Generated content goes by its element. What something else moves counts as in view.)
     let effects = &c.list.effects;
     for r in g.hits.iter().chain(&g.boxes).chain(&g.inlines).filter(|r| moving.contains(&r.node)) {
-        let shift = r.space.map_or((0.0, 0.0), |i| placed[i as usize].shift);
-        let on_screen = r.rect.translate(frame.x + shift.0 - s.page.0, frame.y + shift.1 - s.page.1);
+        let at = r.space.map_or(Placed::UNMOVED, |i| placed[i as usize]);
+        let on_screen = at.bounds(r.rect).translate(frame.x - s.page.0, frame.y - s.page.1);
         if !effects.is_empty() || r.rect.w <= 0.0 || r.rect.h <= 0.0 || on_screen.intersects(&view) {
             shown.insert(r.node);
         }
@@ -413,6 +423,17 @@ pub struct Embed {
     pub layer: usize,
     /// Where the page around it starts on screen (its origin, scrolled).
     pub page: (f32, f32),
+    /// It is in something turned: `rect` and `clip` are places in there, and this says
+    /// where those are on screen, and what cuts that off.
+    pub turn: Option<(Affine, Rect)>,
+}
+
+/// What painting goes back to after a turned part of a page.
+struct Around {
+    range: (f32, f32),
+    origin: Option<(f32, f32)>,
+    seek: Option<oxide_gfx::Point>,
+    effect: Option<Moving>,
 }
 
 /// What moves and fades part of a page while it is painted.
@@ -623,11 +644,12 @@ pub fn paint_safely(
     found: Option<Hits<'_>>,
     failed: &mut Vec<(TabId, u64)>,
 ) -> f32 {
-    let clip = ui.clip();
+    let (clip, turns) = (ui.clip(), ui.turns());
     let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         paint(&mut *ui, tab, page, list, frame, s, &mut *actions, &mut *embeds, &mut *selection, found)
     }));
     painted.unwrap_or_else(|_| {
+        ui.interrupt(turns, |n| id(("failed", tab, n)));
         ui.restore_clip(clip);
         embeds.clear();
         failed.push((tab, nav));
@@ -662,7 +684,7 @@ pub fn paint(
     // Where to look for a text position: the pointer while pressing or dragging in text.
     let pressing = resp.press_started && ui.input.mouse.is_some_and(|m| frame.contains(m));
     let dragging = !pressing && ui.input.down && selection.press.is_some_and(|(_, field)| field.is_none());
-    let seek = ui.input.mouse.filter(|_| pressing || (dragging && ui.input.mouse_moved));
+    let mut seek = ui.input.mouse.filter(|_| pressing || (dragging && ui.input.mouse_moved));
     // Best text position found for `seek`: inside a run, then beside one on its row,
     // then the end of the last run above the pointer.
     let mut found: Option<(u8, TextPos)> = None;
@@ -670,7 +692,7 @@ pub fn paint(
     let highlight = Color::rgba(0xD9 as f32 / 255.0, 0x6B as f32 / 255.0, 0x43 as f32 / 255.0, 0.33);
 
     let (scroll_x, scroll) = s.page;
-    let (top, bottom) = (scroll, scroll + frame.h);
+    let mut range = (scroll, scroll + frame.h);
     // Where scrolling has put what is in each space, and how far what is being painted
     // moved for the one it is in.
     let placed = list.geometry.place(s);
@@ -678,17 +700,45 @@ pub fn paint(
     // A place on the page is rounded a little first: what is left of it after scrolling is
     // then the same however far that was.
     let fine = |v: f32| (v * 64.0).round() / 64.0;
-    let to_screen = |x: f32, y: f32| (frame.x + (fine(x) + (moved.get().0 - scroll_x)), frame.y + (fine(y) + (moved.get().1 - scroll)));
+    // In something turned, places are among those in there, from this one on.
+    let origin = Cell::new(None::<(f32, f32)>);
+    let to_screen = |x: f32, y: f32| match origin.get() {
+        None => (frame.x + (fine(x) + (moved.get().0 - scroll_x)), frame.y + (fine(y) + (moved.get().1 - scroll))),
+        Some(o) => (fine(x) + (moved.get().0 - o.0), fine(y) + (moved.get().1 - o.1)),
+    };
+    // The same for what nothing has scrolled.
+    let on_screen = || origin.get().map_or((frame.x - scroll_x, frame.y - scroll), |o| (-o.0, -o.1));
     ui.scroller(id(("page", tab)), frame, (scroll_x, scroll));
     // Open spaces: the clip and the move around each, and which one to draw scrollbars
     // for, how opaque.
     type Bars = Option<(usize, f32)>;
-    let mut open: Vec<(Rect, (f32, f32), Bars)> = Vec::new();
+    let mut open: Vec<(Rect, (f32, f32), Bars, Option<Box<Around>>)> = Vec::new();
+    let turns = ui.turns();
+    // How the painter turns boxes now, by the space they make; the boxes of the turned parts
+    // that are open; and how many parts each is drawn in.
+    let mut turning: HashMap<usize, Affine> = HashMap::new();
+    let mut turned: Vec<Option<NodeId>> = Vec::new();
+    let mut parts: HashMap<Option<NodeId>, u32> = HashMap::new();
+    let mut key = |node: Option<NodeId>| {
+        let part = parts.entry(node).or_default();
+        *part += 1;
+        id(("turn", tab, node.map(|n| n.0), *part))
+    };
+    // Something turned is out of view: how many spaces deep it is in there.
+    let mut hidden = 0usize;
     // What moves or fades what is being painted, on top of scrolling, and what did before.
     let mut effect: Option<Moving> = None;
     let mut effects: Vec<(Option<Moving>, (f32, f32))> = Vec::new();
     let mut roles: HashMap<usize, FontRole> = HashMap::new();
     for (index, item) in list.items.iter().enumerate() {
+        if hidden > 0 {
+            match item {
+                PaintItem::PushSpace { .. } => hidden += 1,
+                PaintItem::PopSpace => hidden -= 1,
+                _ => {}
+            }
+            continue;
+        }
         let own;
         let item = match (&effect, item) {
             (_, PaintItem::PushSpace { .. } | PaintItem::PopSpace | PaintItem::PushEffect(_) | PaintItem::PopEffect) | (None, _) => item,
@@ -701,7 +751,7 @@ pub fn paint(
             }
         };
         if let Some((y0, y1)) = item.y_range()
-            && (y1 + moved.get().1 < top || y0 + moved.get().1 > bottom)
+            && (y1 + moved.get().1 < range.0 || y0 + moved.get().1 > range.1)
         {
             continue;
         }
@@ -717,8 +767,20 @@ pub fn paint(
                 let r = Rect::new(x, y, rect.w, rect.h);
                 let [t, rt, b, l] = paint.widths;
                 let uniform = paint.widths.iter().all(|w| *w == t) && paint.colors.iter().all(|c| *c == paint.colors[0]);
-                if uniform && paint.radius.iter().any(|r| *r > 0.0) {
+                let round = paint.radius.iter().any(|r| *r > 0.0);
+                // Two sides that meet and don't look the same, or would show twice there.
+                let meet = |(i, j): (usize, usize)| {
+                    let (a, b) = (paint.colors[i], paint.colors[j]);
+                    paint.widths[i] > 0.0 && paint.widths[j] > 0.0 && (a != b || a.a < 255) && (a.a > 0 || b.a > 0)
+                };
+                if uniform && round {
                     ui.quad(Quad::rect(r, Color::TRANSPARENT).radii(paint.radius).border(t, color(paint.colors[0])));
+                } else if round || [(0, 1), (1, 2), (2, 3), (3, 0)].into_iter().any(meet) {
+                    for (i, c) in paint.colors.iter().enumerate() {
+                        if c.a > 0 && !paint.colors[..i].contains(c) {
+                            ui.quad(Quad::sides(r, paint.radius, paint.widths, paint.colors.map(|o| o == *c), color(*c)));
+                        }
+                    }
                 } else {
                     let edges = [
                         (Rect::new(r.x, r.y, r.w, t), paint.colors[0]),
@@ -793,7 +855,7 @@ pub fn paint(
                     let best = found.map_or(0, |(rank, _)| rank);
                     if r.contains(m) {
                         found = Some((3, (index, char_at(ui, &style, text, m.x - sx))));
-                    } else if m.y >= r.y && m.y < r.bottom() && best <= 2 {
+                    } else if m.y >= r.y && m.y < r.bottom() && best <= 2 && origin.get().is_none() {
                         // Beside a run on the pointer's row: its end if the pointer is
                         // past it, its start for the row's first run.
                         if m.x >= r.right() {
@@ -801,7 +863,7 @@ pub fn paint(
                         } else if best < 2 {
                             found = Some((2, (index, 0)));
                         }
-                    } else if r.bottom() <= m.y && best <= 1 {
+                    } else if r.bottom() <= m.y && best <= 1 && origin.get().is_none() {
                         found = Some((1, (index, n)));
                     }
                 }
@@ -818,9 +880,15 @@ pub fn paint(
                 if page.document.element(*node).is_some_and(|e| &*e.name == "iframe") {
                     // Its page isn't laid out again while something scales it.
                     let r = if let PaintItem::Image { rect, .. } = &list.items[index] { Rect::new(x, y, rect.w, rect.h) } else { r };
+                    let clip = ui.clip();
+                    // (Those around the whole page are its embed's.)
+                    let (open, inner) = ui.interrupt(turns, |n| key(turned[n]));
+                    let turn = open.iter().map(|o| o.0).reduce(|a, b| a.after(&b)).map(|to| (to, open[0].1));
+                    ui.restore_clip(open.first().map_or(inner, |o| o.1));
                     let layer = ui.layer() + 1;
-                    embeds.push(Embed { node: *node, rect: r, clip: ui.clip(), layer, page: (frame.x - scroll_x, frame.y - scroll) });
+                    embeds.push(Embed { node: *node, rect: r, clip, layer, page: (frame.x - scroll_x, frame.y - scroll), turn });
                     ui.begin_page(layer + EMBED_LAYERS);
+                    ui.again((open, inner));
                     continue;
                 }
                 if page.document.element(*node).is_some_and(|e| &*e.name == "video") {
@@ -866,7 +934,7 @@ pub fn paint(
                 let (x, y) = to_screen(rect.x, rect.y);
                 let cut = Rect::new(x, y, rect.w, rect.h);
                 let (x, y) = to_screen(area.x, area.y);
-                let area = if layer.fixed { frame } else { Rect::new(x, y, area.w, area.h) };
+                let area = if layer.fixed && origin.get().is_none() { frame } else { Rect::new(x, y, area.w, area.h) };
                 paint_background(ui, page, (cut, *radius), area, layer, *opacity, *scale);
             }
             PaintItem::Inset { rect, radius, blur, color: c, around: (inner, corners) } => {
@@ -887,6 +955,42 @@ pub fn paint(
             PaintItem::PushSpace { space, own } => {
                 let (sp, p) = (&list.geometry.spaces[*space], placed[*space]);
                 let (around, before) = (ui.clip(), effect.as_ref().map_or(moved.get(), |e| e.inside));
+                if let SpaceKind::Turned { to } = &sp.kind {
+                    let to = turning.get(space).copied().unwrap_or(*to);
+                    let from = if sp.clip.w < 1e6 { (sp.clip.x.floor(), sp.clip.y.floor()) } else { (0.0, 0.0) };
+                    let o = on_screen();
+                    let outside = effect.as_ref().map_or(Affine::shift(before.0, before.1), |e| e.at(e.inside).affine());
+                    let to = Affine::shift(o.0, o.1).after(&outside).after(&to).after(&Affine::shift(from.0, from.1));
+                    let (back, c) = (to.undone(), Rect::new(sp.clip.x - from.0, sp.clip.y - from.1, sp.clip.w, sp.clip.h));
+                    let Some(back) = back.filter(|_| !is_empty(crate::ui::mapped(&to, c).intersect(&around))) else {
+                        hidden = 1;
+                        continue;
+                    };
+                    ui.begin_turn(to);
+                    turned.push(sp.node);
+                    // Something small is drawn whole, wherever it is: its picture stays.
+                    let small = c.w < 2000.0 && c.h < 2000.0;
+                    let v = crate::ui::mapped(&back, around);
+                    let new = if small { (f32::MIN, f32::MAX) } else { (v.y + from.1, v.bottom() + from.1) };
+                    let opacity = effect.as_ref().map_or(1.0, |e| e.opacity);
+                    let inner = (opacity < 1.0).then(|| Moving {
+                        place: Xf::IDENTITY,
+                        from: (0.0, 0.0),
+                        opacity,
+                        first_space: space + 1,
+                        inside: (0.0, 0.0),
+                    });
+                    let was = Around {
+                        range: std::mem::replace(&mut range, new),
+                        origin: origin.replace(Some(from)),
+                        seek: seek.take(),
+                        effect: std::mem::replace(&mut effect, inner),
+                    };
+                    seek = was.seek.map(|m| back.point((m.x, m.y))).map(|(x, y)| oxide_gfx::Point::new(x, y));
+                    moved.set((0.0, 0.0));
+                    open.push((around, before, None, Some(Box::new(was))));
+                    continue;
+                }
                 match &mut effect {
                     Some(e) => {
                         // (What is around the effect has cut it off, and stays where it is.)
@@ -901,7 +1005,11 @@ pub fn paint(
                     }
                     None => {
                         if sp.clips() {
-                            ui.push_clip(Rect::new(frame.x + (p.seen.x - scroll_x), frame.y + (p.seen.y - scroll), p.seen.w, p.seen.h));
+                            let seen = match origin.get() {
+                                None => Rect::new(frame.x + (p.seen.x - scroll_x), frame.y + (p.seen.y - scroll), p.seen.w, p.seen.h),
+                                Some(o) => Rect::new(p.seen.x - o.0, p.seen.y - o.1, p.seen.w, p.seen.h),
+                            };
+                            ui.push_clip(seen);
                         }
                         if let (Some(node), Some(_)) = (sp.scroller(), own) {
                             let (x, y) = sp.offset(s);
@@ -910,12 +1018,21 @@ pub fn paint(
                     }
                 }
                 let bars = own.filter(|o| *o > 0.0 && (sp.user_scrolls().0 || sp.user_scrolls().1));
-                open.push((around, before, bars.map(|o| (*space, o))));
+                open.push((around, before, bars.map(|o| (*space, o)), None));
                 moved.set(p.shift);
             }
             PaintItem::PopSpace => {
-                let Some((around, before, bars)) = open.pop() else { continue };
+                let Some((around, before, bars, was)) = open.pop() else { continue };
                 moved.set(before);
+                if let Some(t) = was {
+                    ui.end_turn(key(turned.pop().flatten()));
+                    (range, seek, effect) = (t.range, t.seek, t.effect);
+                    origin.set(t.origin);
+                    if effect.is_some() {
+                        moved.set((0.0, 0.0));
+                    }
+                    continue;
+                }
                 let (mut place, mut fade) = (Xf::IDENTITY, 1.0);
                 if let Some(e) = &mut effect {
                     e.inside = before;
@@ -938,26 +1055,39 @@ pub fn paint(
                 let base = page.animations.base(e.of.target, &page.styles);
                 let now = base.map(|b| page.animations.shown(e.of.target, b, ui.clock));
                 let around = effect.as_ref().map_or(Xf { tx: own.0, ty: own.1, ..Xf::IDENTITY }, |a| a.at(own));
-                let place = |t: Option<(Transform, (LP, LP))>| match t.filter(|_| e.of.moves) {
+                let place = |t: Option<(Transform, (LP, LP))>| match t.filter(|_| e.of.moves && e.turn.is_none()) {
                     Some((t, origin)) => around.after(&e.placed(&t, origin)),
                     None => around,
                 };
+                // Where all that is in it is then.
+                let area = |t: Transform| {
+                    let at = now.map(|n| (t, n.origin));
+                    match (e.turn, at) {
+                        (Some(_), Some((t, origin))) => bounds(&around.affine().after(&e.turned(&t, origin)), e.bounds),
+                        _ => place(at).rect(e.bounds),
+                    }
+                };
+                if let (Some(i), Some(n)) = (e.turn, now) {
+                    turning.insert(i, e.turned(&n.transform, n.origin));
+                }
                 let next = page.animations.next_frame(e.of.target, ui.clock);
                 if next.is_some() {
                     // Nothing has to be painted for what stays out of view.
-                    let v = ui.clip().intersect(&frame);
+                    let v = if origin.get().is_some() { ui.clip() } else { ui.clip().intersect(&frame) };
                     let view = oxide_layout::Rect::new(v.x, v.y, v.w, v.h);
-                    let b = e.bounds;
-                    let seen = |t: Transform| {
-                        let r = place(now.map(|n| (t, n.origin))).rect(b);
-                        r.translate(frame.x - scroll_x, frame.y - scroll).intersects(&view)
-                    };
+                    let o = on_screen();
+                    let seen = |t: Transform| area(t).translate(o.0, o.1).intersects(&view);
                     let mut places = base.map(|b| page.animations.places(e.of.target, b)).unwrap_or_default();
                     places.extend(now.map(|n| n.transform));
                     // (On its way between two places it may cross the view.)
                     let on_way = || {
-                        let all = places.iter().map(|t| place(now.map(|n| (*t, n.origin))).rect(b));
-                        all.reduce(|a, b| a.union(&b)).is_some_and(|r| r.translate(frame.x - scroll_x, frame.y - scroll).intersects(&view))
+                        let all = places.iter().map(|t| area(*t)).reduce(|a, b| a.union(&b));
+                        // (Between two turns it is as far from what it turns about.)
+                        let far = |r: oxide_layout::Rect| {
+                            let d = if e.turn.is_some() { r.w.max(r.h) } else { 0.0 };
+                            oxide_layout::Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d)
+                        };
+                        all.is_some_and(|r| far(r).translate(o.0, o.1).intersects(&view))
                     };
                     if !e.of.moves || places.iter().any(|t| seen(*t)) || on_way() {
                         ui.animate_at(next);
@@ -984,6 +1114,7 @@ pub fn paint(
             }
         }
     }
+    ui.interrupt(turns, |n| key(turned[n]));
     if let Some((around, ..)) = open.first() {
         ui.restore_clip(*around);
     }
@@ -1203,6 +1334,7 @@ fn draw(img: &DecodedImage, rect: Rect) -> ImageDraw {
         radii: [0.0; 4],
         opacity: 1.0,
         mask: None,
+        turn: None,
     }
 }
 
@@ -1362,7 +1494,21 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
             let (id, pixels, (width, height)) = crate::gradient::texture(g, layer.current, tw, th);
             let (uv, clip) = ([0.0, 0.0, 1.0, 1.0], Rect::EVERYTHING);
             let mask = None;
-            ImageDraw { id, version: 0, width, height, pixels, rect: area, uv, clip, round: area, radii: [0.0; 4], opacity, mask }
+            ImageDraw {
+                id,
+                version: 0,
+                width,
+                height,
+                pixels,
+                rect: area,
+                uv,
+                clip,
+                round: area,
+                radii: [0.0; 4],
+                opacity,
+                mask,
+                turn: None,
+            }
         }
         _ => return,
     };

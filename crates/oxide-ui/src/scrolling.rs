@@ -271,6 +271,7 @@ pub fn page_at(shell: &Shell, m: Point) -> Option<(TabId, Option<NodeId>, (f32, 
     let frame = shell.frame_rects.get(&tab).into_iter().flatten().rev().find(|(_, r)| r.contains(m));
     let page = frame.map_or(tab, |f| f.0);
     let (view, _) = *shell.views.get(&page)?;
+    let m = shell.in_view(page, m);
     let at = (m.x - view.x, m.y - view.y);
     let node = shell.with_scrolled(page, |l, s| l.hit_at_scrolled(at.0 + s.page.0, at.1 + s.page.1, s)).flatten();
     Some((page, node, at))
@@ -288,6 +289,7 @@ pub fn wheel(shell: &mut Shell, tab: TabId, m: Point, delta: (f32, f32)) {
         let at = shell.scrolling.positions(page, nav);
         let of = |n: NodeId| at.get(&n).copied().unwrap_or_default();
         let s = Scrolled { page: scroll, viewport: (view.w, view.h), of: &of };
+        let m = shell.in_view(page, m);
         let node = layout.list.geometry.hit_at_scrolled(m.x - view.x + scroll.0, m.y - view.y + scroll.1, &s);
         let listeners = &shell.scrolling.page(page, nav).listeners;
         let document = &doc.document;
@@ -329,6 +331,7 @@ fn scroll_at(shell: &mut Shell, tab: TabId, m: Point, mut delta: (f32, f32)) {
         let at = shell.scrolling.positions(page, nav);
         let of = |n: NodeId| at.get(&n).copied().unwrap_or_default();
         let s = Scrolled { page: scroll, viewport: (view.w, view.h), of: &of };
+        let m = shell.in_view(page, m);
         let (x, y) = (m.x - view.x + scroll.0, m.y - view.y + scroll.1);
         // What moves by itself stops where it is once the user turns the wheel over it.
         for space in list.geometry.scrollers_at(x, y, &s) {

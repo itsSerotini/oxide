@@ -30,6 +30,25 @@ pub struct ImageDraw {
     pub opacity: f32,
     /// Mask mode: the image's alpha cuts out this colour.
     pub mask: Option<Color>,
+    /// It is the picture of a [`Group`](crate::Group) with this id, turned.
+    pub turn: Option<Turn>,
+}
+
+/// How the picture of a group is shown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Turn {
+    /// What is (x, y) from its corner is (m0·x + m2·y, m1·x + m3·y) from the corner of the
+    /// draw's `rect`, which has the picture's size.
+    pub m: [f32; 4],
+    /// How many of its pixels go on one of the screen's.
+    pub by: f32,
+}
+
+impl Turn {
+    /// Its pixels are the screen's.
+    fn is_square(&self) -> bool {
+        self.by == 1.0 && self.m.iter().all(|v| [0.0, 1.0, -1.0].contains(v))
+    }
 }
 
 #[repr(C)]
@@ -42,6 +61,7 @@ struct Instance {
     params: [f32; 4],
     round: [f32; 4],
     radii: [f32; 4],
+    turn: [f32; 4],
 }
 
 /// Pictures drawn at less than one over this of their size are read from smaller copies
@@ -54,6 +74,16 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const TEXTURES_MOST: u64 = 256 << 20;
 
 impl ImageDraw {
+    /// Where it is, whatever cuts it off.
+    pub fn bounds(&self) -> Rect {
+        let Some(Turn { m: [a, b, c, d], .. }) = self.turn else { return self.rect };
+        let Rect { x, y, w, h } = self.rect;
+        let (across, down) = ([0.0, a * w, c * h, a * w + c * h], [0.0, b * w, d * h, b * w + d * h]);
+        let least = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
+        let most = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        Rect::new(x + least(across), y + least(down), most(across) - least(across), most(down) - least(down))
+    }
+
     /// How many of its pixels go on one of the screen's, as a power of two: which mipmap
     /// it is read from. 0 for none.
     fn level(&self, scale: f32) -> f32 {
@@ -100,9 +130,11 @@ pub(crate) struct ImagePipeline {
     count: u32,
     textures: HashMap<u64, GpuTexture>,
     frame: u64,
+    /// What groups are painted in.
+    format: wgpu::TextureFormat,
 }
 
-const ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
+const ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
 
 impl ImagePipeline {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout) -> Self {
@@ -201,7 +233,7 @@ impl ImagePipeline {
         });
         let capacity = 64;
         let instances = Self::alloc(device, capacity);
-        Self { pipeline, halve, tex_layout, sampler, instances, capacity, count: 0, textures: HashMap::new(), frame: 0 }
+        Self { pipeline, halve, tex_layout, sampler, instances, capacity, count: 0, textures: HashMap::new(), frame: 0, format }
     }
 
     fn alloc(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -216,8 +248,37 @@ impl ImagePipeline {
     /// Image `id` is on the screen, whether it is painted again or not.
     pub fn seen(&mut self, id: u64) {
         if let Some(t) = self.textures.get_mut(&id) {
-            t.last_used = self.frame + 1;
+            t.last_used = self.frame;
         }
+    }
+
+    /// Another frame begins.
+    pub fn begin_frame(&mut self) {
+        self.frame += 1;
+    }
+
+    /// Where to paint the picture of group `id`, unless there is one of this size and
+    /// version.
+    pub fn target(&mut self, device: &wgpu::Device, id: u64, size: (u32, u32), version: u64) -> Option<wgpu::TextureView> {
+        let frame = self.frame;
+        if let Some(t) = self.textures.get_mut(&id).filter(|t| t.size == size) {
+            t.last_used = frame;
+            return (std::mem::replace(&mut t.version, version) != version).then(|| t.texture.create_view(&Default::default()));
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("oxide group"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let bind_group = self.bind(device, &view);
+        self.textures.insert(id, GpuTexture { bind_group, texture, size, levels: 1, version, last_used: frame });
+        Some(view)
     }
 
     /// Uploads instance data and any textures not yet on the GPU.
@@ -228,11 +289,14 @@ impl ImagePipeline {
         scale: f32,
         globals: &wgpu::BindGroup,
     ) -> usize {
-        self.frame += 1;
         let side = device.limits().max_texture_dimension_2d;
         let most = device.limits().max_buffer_size as usize / std::mem::size_of::<Instance>();
         let mut inst = Vec::new();
         for d in draws {
+            if let Some(turn) = d.turn {
+                inst.push(self.turned(d, turn, scale, side));
+                continue;
+            }
             let level = d.level(scale);
             let whole = d.is_whole(side);
             if let Some(t) = self.textures.get(&d.id) {
@@ -270,6 +334,7 @@ impl ImagePipeline {
                 params: [d.opacity, mode, level, f32::from(tiled(0)) + 2.0 * f32::from(tiled(1))],
                 round: [d.round.x, d.round.y, d.round.w, d.round.h],
                 radii: d.radii,
+                turn: [1.0, 0.0, 0.0, 1.0],
             });
         }
         // Pages say how many there are: past the most a buffer holds, the last are left out.
@@ -284,6 +349,27 @@ impl ImagePipeline {
         }
         self.make_room();
         inst.len()
+    }
+
+    /// The picture of a group, painted before.
+    fn turned(&mut self, d: &ImageDraw, turn: Turn, scale: f32, side: u32) -> Instance {
+        let Some(t) = self.textures.get_mut(&d.id) else { return Instance::default() };
+        t.last_used = self.frame;
+        // Its last pixels may be more than it was to be.
+        let (by, px) = crate::scene::raster((d.rect.w, d.rect.h), scale * turn.by, side);
+        let (mut x, mut y) = (d.rect.x, d.rect.y);
+        if turn.is_square() {
+            // Sharp: each of its pixels on one of the screen's.
+            (x, y) = ((x * scale).round() / scale, (y * scale).round() / scale);
+        }
+        Instance {
+            rect: [x, y, px.0 as f32 / by, px.1 as f32 / by],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            clip: [d.clip.x, d.clip.y, d.clip.right(), d.clip.bottom()],
+            params: [d.opacity, 0.0, 0.0, 0.0],
+            turn: turn.m,
+            ..Instance::default()
+        }
     }
 
     /// Drops what the last frame didn't show.

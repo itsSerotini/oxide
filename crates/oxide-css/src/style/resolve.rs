@@ -11,6 +11,8 @@ pub struct Resolver {
     pub(super) shadow: Arc<ShadowSheets>,
     pub(super) media: crate::media::MediaContext,
     pub(super) has_doctype: bool,
+    /// How large containers are ([`crate::container`]).
+    pub sizes: Arc<Sizes>,
 }
 
 /// Computed styles of the elements asked about, and of their ancestors. Good until the
@@ -32,7 +34,7 @@ impl Resolver {
         let (s, h): (&'static Vec<Stylesheet>, &'static ShadowSheets) = unsafe { (&*Arc::as_ptr(&sheets), &*Arc::as_ptr(&shadow)) };
         let refs: Vec<&'static Stylesheet> = s.iter().collect();
         let scopes = Scopes::new(doc, &refs, &StyleContext { media, ..Default::default() }, h);
-        Resolver { scopes, sheets, shadow, media, has_doctype: doc.has_doctype }
+        Resolver { scopes, sheets, shadow, media, has_doctype: doc.has_doctype, sizes: Arc::default() }
     }
 
     /// The document's own sheets, in cascade order.
@@ -76,7 +78,8 @@ impl Resolver {
             let m = Matched { rules: rules.to_vec(), inline, hints: presentational_hints(doc, n) };
             let parent = style_parent(doc, n).and_then(|p| done.0.get(&p).cloned()).unwrap_or_else(|| initial.clone());
             let is_root = doc.node(n).parent == Some(Document::ROOT);
-            let style = cascade_one(&m, &parent, is_root, self.root_font_size(doc, done), &ctx, &AtomicUsize::new(MAX_CUSTOM));
+            let mut style = cascade_one(&m, &parent, is_root, self.root_font_size(doc, done), &ctx, &AtomicUsize::new(MAX_CUSTOM));
+            make_container(&mut style, n, &self.sizes);
             done.0.insert(n, Arc::new(style));
         }
         done.0.get(&id).cloned()

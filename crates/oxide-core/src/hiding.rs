@@ -133,7 +133,7 @@ fn sheet_of<'a>(all: impl Iterator<Item = (&'a str, &'a str)>) -> Stylesheet {
         css += "{";
         css += declared;
         css += "}";
-        rules.extend(parse_stylesheet(&css).rules.iter().filter(|r| matches!(r, Rule::Style(_))).cloned());
+        rules.extend(parse_stylesheet(&css).rules.iter().filter(|r| matches!(r, Rule::Style(r) if r.within.is_none())).cloned());
     }
     Stylesheet { rules: Arc::new(rules), over_all: true, ..Default::default() }
 }

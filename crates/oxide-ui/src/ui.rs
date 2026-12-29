@@ -7,6 +7,7 @@
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+use oxide_css::transform::Affine;
 use oxide_gfx::{Color, Point, Quad, Rect, Scene, TextItem, TextMetrics, TextStyle, TextSystem};
 
 use crate::icons::{self, Icon};
@@ -221,6 +222,24 @@ pub enum Align {
 /// Layers a frame's pages may use.
 pub const PAGE_LAYERS: usize = 64;
 
+/// What is around a turned part.
+struct Turning {
+    to: Affine,
+    clip: Rect,
+    mouse: Option<Point>,
+    layer: usize,
+    under: Option<Vec<Rect>>,
+}
+
+/// The longest side in pixels of a turned part that is painted whole.
+const MAX_TURNED: f32 = 4096.0;
+
+/// The rectangle around what `m` makes of `r`.
+pub fn mapped(m: &Affine, r: Rect) -> Rect {
+    let [x0, y0, x1, y1] = m.bounds([r.x, r.y, r.right(), r.bottom()]);
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
 pub struct Ui<'a> {
     pub scene: &'a mut Scene,
     pub text: &'a mut TextSystem,
@@ -242,6 +261,8 @@ pub struct Ui<'a> {
     clip: Rect,
     /// How much larger things are painted than they say.
     zoom: f32,
+    /// The turned parts that are being drawn, outermost first.
+    turns: Vec<Turning>,
     next_hot: Option<Id>,
     focus_order: Vec<Id>,
     drag_regions: Vec<Rect>,
@@ -276,6 +297,7 @@ impl<'a> Ui<'a> {
             keeps_focus: false,
             clip: Rect::EVERYTHING,
             zoom: 1.0,
+            turns: Vec::new(),
             next_hot: None,
             focus_order: {
                 let mut v = focus_order;
@@ -353,6 +375,107 @@ impl<'a> Ui<'a> {
 
     pub fn end_zoom(&mut self, (clip, mouse): (Rect, Option<Point>)) {
         (self.zoom, self.clip, self.input.mouse) = (1.0, clip, mouse);
+    }
+
+    /// From here on things are drawn apart, and `to` says where on what is around them they
+    /// are shown (and where the pointer is among them).
+    pub fn begin_turn(&mut self, to: Affine) {
+        let around = Turning { to, clip: self.clip, mouse: self.input.mouse, layer: self.layer, under: self.under.replace(Vec::new()) };
+        self.turns.push(around);
+        self.scene.begin_group();
+        (self.layer, self.clip) = (0, Rect::EVERYTHING);
+        self.input.mouse = self.input.mouse.and_then(|m| to.undone().map(|u| u.point((m.x, m.y)))).map(|(x, y)| Point::new(x, y));
+    }
+
+    /// Shows what was drawn since. `key` is the same from frame to frame, and no other's.
+    pub fn end_turn(&mut self, key: Id) {
+        let Some(t) = self.turns.pop() else { return };
+        let mut scene = self.scene.end_group();
+        (self.clip, self.input.mouse, self.layer, self.under) = (t.clip, t.mouse, t.layer, t.under);
+        let (z, largest) = (self.zoom, t.to.largest());
+        let Some(mut r) = scene.reach(self.text).filter(|_| largest.is_finite() && largest > 0.0) else { return };
+        // As sharp as it is shown. In steps: while something grows, its picture stays for a
+        // while.
+        let straight = (t.to.a == 0.0 && t.to.d == 0.0) || (t.to.b == 0.0 && t.to.c == 0.0);
+        let by = match largest {
+            l if (l - 1.0).abs() < 1e-3 => 1.0,
+            l if straight => l,
+            l => ((l.log2() * 4.0).ceil() / 4.0).exp2(),
+        };
+        let px = self.scale * by;
+        // Of something very large, only what can be seen.
+        if r.w.max(r.h) * px > MAX_TURNED || r.w * r.h * px * px > MAX_TURNED * MAX_TURNED / 2.0 {
+            let Some(back) = t.to.undone() else { return };
+            let v = mapped(&back, self.clip).zoomed(z);
+            let (x, y) = ((v.x / 256.0).floor() * 256.0, (v.y / 256.0).floor() * 256.0);
+            r = r.intersect(&Rect::new(x, y, ((v.right() - x) / 256.0).ceil() * 256.0, ((v.bottom() - y) / 256.0).ceil() * 256.0));
+        }
+        // On whole pixels, with an empty one around it: that makes its edges smooth.
+        let (x0, y0) = ((r.x * px).floor() - 1.0, (r.y * px).floor() - 1.0);
+        let (x1, y1) = ((r.right() * px).ceil() + 1.0, (r.bottom() * px).ceil() + 1.0);
+        let size = ((x1 - x0) / px, (y1 - y0) / px);
+        let (x, y) = t.to.point((x0 / px / z, y0 / px / z));
+        let turn = Some(oxide_gfx::Turn { m: [t.to.a, t.to.b, t.to.c, t.to.d], by });
+        let id = key | 1 << 63;
+        let rect = Rect::new(x * z, y * z, size.0, size.1);
+        let d = oxide_gfx::ImageDraw {
+            id,
+            version: 0,
+            width: 0,
+            height: 0,
+            pixels: [].into(),
+            rect,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            clip: self.clip.zoomed(z),
+            round: rect,
+            radii: [0.0; 4],
+            opacity: 1.0,
+            mask: None,
+            turn,
+        };
+        let seen = d.bounds().intersect(&d.clip);
+        if !(r.w > 0.0 && r.h > 0.0 && seen.w > 0.0 && seen.h > 0.0) {
+            return;
+        }
+        scene.shift(-x0 / px, -y0 / px);
+        self.cover(seen.zoomed(1.0 / z));
+        let layer = self.scene.layer(self.layer);
+        let mark = layer.under.len();
+        layer.images.push((mark, d));
+        self.scene.groups.push(oxide_gfx::Group { id, scene, size, by });
+    }
+
+    /// How many turned parts are open.
+    pub fn turns(&self) -> usize {
+        self.turns.len()
+    }
+
+    /// Ends the turned parts since there were `n`, for something that goes between what
+    /// they show so far and what is to come. `key` is asked for the innermost first, by how
+    /// many are around it. Returns what [`Self::again`] wants.
+    pub fn interrupt(&mut self, n: usize, mut key: impl FnMut(usize) -> Id) -> (Vec<(Affine, Rect)>, Rect) {
+        let clip = self.clip;
+        let mut open = Vec::new();
+        while let Some(t) = self.turns.get(n..).and_then(|t| t.last()) {
+            open.push((t.to, t.clip));
+            self.end_turn(key(self.turns.len() - 1 - n));
+        }
+        open.reverse();
+        (open, clip)
+    }
+
+    /// Goes on with what was interrupted.
+    pub fn again(&mut self, (open, clip): (Vec<(Affine, Rect)>, Rect)) {
+        for (to, around) in open {
+            self.clip = around;
+            self.begin_turn(to);
+        }
+        self.clip = clip;
+    }
+
+    /// Where the turned parts put what is being drawn, if any is open.
+    pub fn turned(&self) -> Option<Affine> {
+        self.turns.iter().map(|t| t.to).reduce(|a, b| a.after(&b))
     }
 
     fn painted(&self, q: Quad) -> Quad {

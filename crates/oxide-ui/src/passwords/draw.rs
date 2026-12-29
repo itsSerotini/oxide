@@ -113,7 +113,7 @@ fn who(name: &str) -> &str {
 pub fn list(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Action>) {
     let kind = super::kind(&shell.settings);
     let Some(l) = shell.passwords.list.as_ref().filter(|l| is_worth_it(l)) else { return };
-    let seen = shell.views.get(&l.at.tab).map(|v| v.0.zoomed(shell.zoom_of(l.at.tab)));
+    let seen = shell.views.get(&l.at.tab).map(|v| shell.on_tab(l.at.tab, v.0).zoomed(shell.zoom_of(l.at.tab)));
     let anchor = crate::select_popup::anchor(shell, l.at.tab, l.at.node);
     // (Only at a field that can be seen: it is what the list is about.)
     let anchor = anchor.filter(|a| super::is_there(shell, l) && a.w > 1.0 && a.h > 1.0 && seen.is_some_and(|s| s.contains(a.center())));

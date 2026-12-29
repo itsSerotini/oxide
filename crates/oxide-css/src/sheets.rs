@@ -25,6 +25,8 @@ pub struct SheetPart {
     pub text: Arc<str>,
     /// The `@import` conditions that led to it.
     pub media: Vec<String>,
+    /// The layer they put it in.
+    pub layer: Vec<String>,
 }
 
 /// A loaded stylesheet URL.
@@ -102,7 +104,7 @@ pub fn link_sheet_url(doc: &Document, link: NodeId, base: &Url) -> Option<Url> {
 }
 
 /// The text rules of `doc` come from, in document order.
-fn sources(doc: &Document, base: &Url, media: &MediaContext) -> Vec<(Source, Vec<MediaList>)> {
+fn sources(doc: &Document, base: &Url, media: &MediaContext) -> Vec<(Source, Vec<MediaList>, Option<NodeId>)> {
     let mut out = Vec::new();
     for n in doc.descendants(Document::ROOT) {
         let Some(e) = doc.element(n) else { continue };
@@ -116,19 +118,22 @@ fn sources(doc: &Document, base: &Url, media: &MediaContext) -> Vec<(Source, Vec
             _ => continue,
         };
         if let Some(cond) = media_conditions(e.attr("media"), media) {
-            out.push((source, cond));
+            out.push((source, cond, doc.parent_element(n)));
         }
         if out.len() >= MAX_SHEETS {
             break;
         }
     }
-    out.extend(doc.adopted_sheets(Document::ROOT).take(MAX_SHEETS).map(|css| (Source::Inline(css.to_string()), Vec::new())));
+    out.extend(doc.adopted_sheets(Document::ROOT).take(MAX_SHEETS).map(|css| (Source::Inline(css.to_string()), Vec::new(), None)));
     out
 }
 
-fn with_conditions(sheet: &Stylesheet, extra: &[MediaList]) -> Stylesheet {
+/// `sheet` as something that has these conditions brings it in.
+fn with_conditions(sheet: &Stylesheet, extra: &[MediaList], layer: &[Arc<str>], owner: Option<NodeId>) -> Stylesheet {
     let mut s = sheet.clone();
     s.conditions.extend_from_slice(extra);
+    s.layer.splice(0..0, layer.iter().cloned());
+    s.owner = owner.filter(|_| s.asks_for_owner());
     s
 }
 
@@ -164,6 +169,7 @@ impl SheetStore {
                 .map(|p| {
                     let mut s = parse_stylesheet_at(p.text.clone(), Url::parse(&p.base).ok());
                     s.conditions = p.media.iter().map(|m| MediaList::parse(&parse_values(m))).collect();
+                    s.layer = p.layer.iter().map(|l| Arc::from(l.as_str())).collect();
                     s
                 })
                 .collect();
@@ -179,29 +185,34 @@ impl SheetStore {
         let mut inline = self.inline.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept: HashMap<InlineKey, Stylesheet> = HashMap::new();
         let mut out = Assembled::default();
-        let link = |u: Url, cond: &[MediaList], out: &mut Assembled| match links.get(u.as_str()) {
-            Some(Some(l)) => out.sheets.extend(l.sheets.iter().map(|s| with_conditions(s, cond))),
+        let link = |u: Url, cond: &[MediaList], layer: &[Arc<str>], owner, out: &mut Assembled| match links.get(u.as_str()) {
+            Some(Some(l)) => out.sheets.extend(l.sheets.iter().map(|s| with_conditions(s, cond, layer, owner))),
             Some(None) => {}
             None if out.missing.contains(&u) => {}
             None => out.missing.push(u),
         };
-        for (source, cond) in sources(doc, &base, media) {
+        for (source, cond, owner) in sources(doc, &base, media) {
             match source {
-                Source::Link(u) => link(u, &cond, &mut out),
+                Source::Link(u) => link(u, &cond, &[], owner, &mut out),
                 Source::Inline(css) => {
                     let key = (base.to_string(), Arc::from(css));
                     let sheet = match kept.get(&key).cloned().or_else(|| inline.remove(&key)) {
                         Some(s) => s,
                         None => parse_stylesheet_at(key.1.clone(), Some(base.clone())),
                     };
-                    for (u, m) in sheet.imports().filter(|(_, m)| could_match(m, media)) {
-                        if let Ok(u) = base.join(u) {
+                    for i in sheet.imports() {
+                        if let Some(rules) = i.before {
+                            out.sheets.push(Stylesheet { rules: rules.clone(), conditions: cond.clone(), ..Default::default() });
+                        }
+                        if could_match(i.media, media)
+                            && let Ok(u) = base.join(i.url)
+                        {
                             let mut cond = cond.clone();
-                            cond.push(m.clone());
-                            link(u, &cond, &mut out);
+                            cond.push(i.media.clone());
+                            link(u, &cond, i.layer, owner, &mut out);
                         }
                     }
-                    out.sheets.push(with_conditions(&sheet, &cond));
+                    out.sheets.push(with_conditions(&sheet, &cond, &[], owner));
                     kept.insert(key, sheet);
                 }
             }
@@ -213,7 +224,7 @@ impl SheetStore {
 
 /// Whether two sheet lists are the same rules under the same conditions.
 pub fn same_sheets(a: &[Stylesheet], b: &[Stylesheet]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(&a.rules, &b.rules) && a.conditions == b.conditions)
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.is_same(b))
 }
 
 #[cfg(test)]
@@ -221,7 +232,7 @@ mod tests {
     use super::*;
 
     fn part(base: &str, text: &str, media: &[&str]) -> SheetPart {
-        SheetPart { base: base.into(), text: text.into(), media: media.iter().map(|m| m.to_string()).collect() }
+        SheetPart { base: base.into(), text: text.into(), media: media.iter().map(|m| m.to_string()).collect(), layer: Vec::new() }
     }
 
     #[test]

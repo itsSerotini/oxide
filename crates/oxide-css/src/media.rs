@@ -158,7 +158,7 @@ fn value(c: &CV, em: f32) -> Option<f32> {
         }),
         CV::Function { name, args } => {
             // `em` is the initial font size here, whatever the page sets.
-            let ctx = LengthContext { font_size: em, root_font_size: em, viewport_width: 0.0, viewport_height: 0.0 };
+            let ctx = LengthContext::new(em, em, (0.0, 0.0));
             math(name, args, &ctx)
         }
         _ => None,
@@ -177,7 +177,7 @@ fn feature_value(name: &str, ctx: &MediaContext) -> Option<f32> {
     })
 }
 
-fn compare(actual: f32, op: &str, v: f32) -> bool {
+pub(crate) fn compare(actual: f32, op: &str, v: f32) -> bool {
     match op {
         "<" => actual < v,
         "<=" => actual <= v,
@@ -241,7 +241,7 @@ fn feature(f: &[CV], ctx: &MediaContext) -> bool {
         return feature_value(base, ctx).is_some_and(|a| compare(a, op, v));
     }
     // Range syntax: `width >= 600px`, `400px <= width < 800px`.
-    let parts = split_range(f, ctx.font_size);
+    let parts = split_range(f, &|c| value(c, ctx.font_size));
     match parts.as_slice() {
         [Part::Name(n), Part::Op(op), Part::Value(v)] => feature_value(n, ctx).is_some_and(|a| compare(a, op, *v)),
         [Part::Value(v), Part::Op(op), Part::Name(n)] => feature_value(n, ctx).is_some_and(|a| compare(*v, op, a)),
@@ -252,13 +252,14 @@ fn feature(f: &[CV], ctx: &MediaContext) -> bool {
     }
 }
 
-enum Part {
+pub(crate) enum Part {
     Name(String),
     Op(&'static str),
     Value(f32),
 }
 
-fn split_range(f: &[CV], em: f32) -> Vec<Part> {
+/// The parts of a feature in range syntax (or only a value), given what a value comes to.
+pub(crate) fn split_range(f: &[CV], value: &dyn Fn(&CV) -> Option<f32>) -> Vec<Part> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < f.len() {
@@ -281,13 +282,13 @@ fn split_range(f: &[CV], em: f32) -> Vec<Part> {
             other => {
                 // Ratio values: `16/9`.
                 if let (Some(CV::Token(Token::Delim('/'))), Some(b)) = (f.get(i + 1), f.get(i + 2))
-                    && let (Some(a), Some(b)) = (value(other, em), value(b, em))
+                    && let (Some(a), Some(b)) = (value(other), value(b))
                 {
                     out.push(Part::Value(a / b.max(f32::EPSILON)));
                     i += 3;
                     continue;
                 }
-                match value(other, em) {
+                match value(other) {
                     Some(v) => out.push(Part::Value(v)),
                     None => return Vec::new(),
                 }

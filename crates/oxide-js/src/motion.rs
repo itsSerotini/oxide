@@ -21,7 +21,7 @@ use crate::engine::{Call, Native, Result, Value};
 use crate::natives::{State, with};
 
 /// What styles depend on: the counts of changes, the interaction and the viewport.
-type Moment = (u64, u64, ElementState, (f32, f32));
+type Moment = (u64, u64, ElementState, (f32, f32), usize);
 
 #[derive(Default)]
 pub(crate) struct Motion {
@@ -72,12 +72,29 @@ impl State {
     /// to tell about its animations.
     pub fn motion_update(&mut self, document: Option<Arc<Document>>) -> (Seen, Option<Vec<ScriptEffect>>) {
         let sheets = self.sheet_generation;
+        let styled = self.styled_document();
         let m = &mut self.motion;
         m.updates += 1;
-        let document = document.or_else(|| m.told.take().map(|t| t.0)).or_else(|| self.styles.styled_document());
+        let document = document.or_else(|| m.told.take().map(|t| t.0)).or_else(|| styled);
         m.told = document.map(|d| (d, self.estate, sheets));
         let scripts = std::mem::take(&mut m.news.1).then(|| m.scripts_now(clock()));
         (std::mem::take(&mut m.seen).into_iter().collect(), scripts)
+    }
+
+    /// All that the page's styles depend on.
+    fn moment(&self) -> Moment {
+        (self.generation, self.sheet_generation, self.estate, self.viewport, self.sizes_known())
+    }
+
+    /// A layout found `styles` to be those of now: nothing starts from the ones before.
+    pub fn looked_at(&mut self, styles: &Arc<Styles>) {
+        if self.motion.looked.is_some() {
+            self.motion.looked = Some((self.moment(), styles.clone()));
+        }
+    }
+
+    pub fn forget_look(&mut self) {
+        self.motion.looked = None;
     }
 
     pub fn shown_as(&mut self, document: Arc<Document>) {
@@ -110,7 +127,7 @@ impl State {
     /// A script looks at the page: its styles without animations, which start and stop as
     /// they do. `None`: the page has used up its time for that.
     pub fn look(&mut self) -> Option<Arc<Styles>> {
-        let moment = (self.generation, self.sheet_generation, self.estate, self.viewport);
+        let moment = self.moment();
         if let Some((m, styles)) = &self.motion.looked
             && *m == moment
             && !self.motion.news.0

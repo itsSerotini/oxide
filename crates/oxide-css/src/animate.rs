@@ -21,9 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::easing::Easing;
 use crate::motion::{Direction, Fill};
-use crate::paint::{Shadow, Transform};
+use crate::paint::Shadow;
 use crate::parser::Declaration;
 use crate::style::{ComputedStyle, Display, Styles, StylesOrigin, Visibility};
+use crate::transform::{Functions, Transform};
 use crate::values::{ColorValue, LengthPercentage as LP, LengthPercentageAuto as LPA, MAX_LENGTH, Rgba, clamp_length};
 
 /// Seconds since this process first asked.
@@ -41,7 +42,8 @@ pub enum Val {
     Size(LPA),
     Most(Option<LP>),
     Position((LP, LP)),
-    Transform(Option<Transform>),
+    Transform(Option<Functions>),
+    Rotate(Option<f32>),
     Translate(Option<(LP, LP)>),
     Scale(Option<(f32, f32)>),
     Shadows(Arc<[Shadow]>),
@@ -54,7 +56,11 @@ const MAX_SHADOWS: usize = crate::paint::MAX_PARTS;
 impl Val {
     /// What it takes besides its own size, in bytes.
     pub fn size(&self) -> usize {
-        if let Val::Shadows(s) = self { std::mem::size_of_val(&**s) } else { 0 }
+        match self {
+            Val::Shadows(s) => std::mem::size_of_val(&**s),
+            Val::Transform(Some(t)) => t.size(),
+            _ => 0,
+        }
     }
 
     /// Whether a style could have it (another process may say anything).
@@ -68,7 +74,8 @@ impl Val {
             Val::Size(v) => v.lp().is_none_or(l),
             Val::Most(v) => v.is_none_or(l),
             Val::Position((x, y)) => l(*x) && l(*y),
-            Val::Transform(t) => t.is_none_or(|t| n(t.sx) && n(t.sy) && l(t.tx) && l(t.ty)),
+            Val::Transform(t) => t.as_ref().is_none_or(Functions::is_sound),
+            Val::Rotate(a) => a.is_none_or(n),
             Val::Translate(t) => t.is_none_or(|(x, y)| l(x) && l(y)),
             Val::Scale(s) => s.is_none_or(|(x, y)| n(x) && n(y)),
             Val::Shadows(s) => {
@@ -99,7 +106,7 @@ macro_rules! fields {
 
 fields!(
     f32 => Number, ColorValue => Color, LP => Length, LPA => Size, Option<LP> => Most, (LP, LP) => Position,
-    Option<Transform> => Transform, Option<(LP, LP)> => Translate, Option<(f32, f32)> => Scale, Visibility => Visibility,
+    Option<Functions> => Transform, Option<f32> => Rotate, Option<(LP, LP)> => Translate, Option<(f32, f32)> => Scale, Visibility => Visibility,
     Arc<[Shadow]> => Shadows,
 );
 
@@ -149,6 +156,7 @@ props! {
     Opacity "opacity" opacity;
     Transform "transform" transform;
     Translate "translate" translate;
+    Rotate "rotate" rotate;
     Scale "scale" scale;
     TransformOrigin "transform-origin" transform_origin;
     Color "color" color;
@@ -209,7 +217,7 @@ impl Prop {
 
     /// Painted at each frame's value, without a new layout.
     pub fn is_composited(self) -> bool {
-        matches!(self, Prop::Opacity | Prop::Transform | Prop::Translate | Prop::Scale)
+        matches!(self, Prop::Opacity | Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale)
     }
 
     fn is_inherited(self) -> bool {
@@ -321,15 +329,8 @@ pub fn mix(a: &Val, b: &Val, t: f64, current: Rgba) -> Option<Val> {
         (Val::Size(LPA::Lp(a)), Val::Size(LPA::Lp(b))) => Val::Size(LPA::Lp(mix_length(*a, *b, t))),
         (Val::Most(Some(a)), Val::Most(Some(b))) => Val::Most(Some(mix_length(*a, *b, t))),
         (Val::Position(a), Val::Position(b)) => Val::Position(pair(*a, *b)),
-        (Val::Transform(a), Val::Transform(b)) => {
-            let (a, b) = (a.unwrap_or(Transform::IDENTITY), b.unwrap_or(Transform::IDENTITY));
-            Val::Transform(Some(Transform {
-                sx: mix_number(a.sx, b.sx, t),
-                sy: mix_number(a.sy, b.sy, t),
-                tx: mix_length(a.tx, b.tx, t),
-                ty: mix_length(a.ty, b.ty, t),
-            }))
-        }
+        (Val::Transform(a), Val::Transform(b)) => Val::Transform(Some(Functions::mix(a.as_ref(), b.as_ref(), t))),
+        (Val::Rotate(a), Val::Rotate(b)) => Val::Rotate(Some(mix_number(a.unwrap_or(0.0), b.unwrap_or(0.0), t))),
         (Val::Translate(a), Val::Translate(b)) => {
             let none = (LP::ZERO, LP::ZERO);
             Val::Translate(Some(pair(a.unwrap_or(none), b.unwrap_or(none))))
@@ -427,6 +428,8 @@ pub struct Composited {
     pub target: Target,
     pub moves: bool,
     pub fades: bool,
+    /// It isn't always upright and the right way round.
+    pub turns: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -762,7 +765,16 @@ impl Animations {
                 let live = |e: &&Effect| e.progress(now).is_some() || e.next_change(now).is_some();
                 let any = |which: fn(Prop) -> bool| effects.iter().filter(live).any(|e| e.has(which));
                 let (fades, moves) = (any(|p| p == Prop::Opacity), any(|p| p.is_composited() && p != Prop::Opacity));
-                s.composited = (moves || fades).then_some(Composited { target, moves, fades });
+                let stops = effects.iter().flat_map(|e| &e.tracks).flat_map(|t| &t.stops).filter_map(|s| s.value.as_ref());
+                let turns = moves
+                    && (s.whole_transform().is_some_and(|t| !t.is_upright())
+                        || stops.into_iter().any(|v| match v {
+                            Val::Transform(Some(t)) => t.turns(),
+                            Val::Rotate(a) => a.is_some_and(|a| a != 0.0),
+                            Val::Scale(Some((x, y))) => *x < 0.0 || *y < 0.0,
+                            _ => false,
+                        }));
+                s.composited = (moves || fades).then_some(Composited { target, moves, fades, turns });
             }
             let passed_on: Vec<(Prop, Val, Val)> = Prop::ALL
                 .iter()
@@ -1650,9 +1662,9 @@ mod tests {
         let laid = a.laid_out(&p.doc, &p.styles, 0.5);
         let s = laid.get(p.node("a")).unwrap();
         let t = Target::element(p.node("a"));
-        assert_eq!(s.composited, Some(Composited { target: t, moves: true, fades: false }));
-        assert_eq!(s.transform.unwrap().tx.px, 100.0);
-        assert_eq!(a.shown(t, s, 0.5).transform.tx.px, 50.0);
+        assert_eq!(s.composited, Some(Composited { target: t, moves: true, fades: false, turns: false }));
+        assert_eq!(s.transform.as_ref().unwrap().whole().x.px, 100.0);
+        assert_eq!(a.shown(t, s, 0.5).transform.x.px, 50.0);
         assert_eq!((a.next_frame(t, 0.5), a.next_frame(t, 1.5)), (Some(0.5), None));
         assert_eq!(a.next_layout(0.5, |_| true), None, "no width changes: the attribute wins");
         assert!(!a.moved_on(0.1, 0.5, |_| true));

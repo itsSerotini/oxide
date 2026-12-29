@@ -6,13 +6,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use oxide_css::animate::Composited;
-use oxide_css::paint::{ImageSource, Shadow, Transform};
+use oxide_css::paint::{ImageSource, Shadow};
 use oxide_css::style::{BgRepeat, BgSize, ObjectFit};
+use oxide_css::transform::{Affine, Transform};
 use oxide_css::values::{ColorValue, LengthPercentage as LP, Rgba};
 use oxide_html::NodeId;
 
 use crate::Rect;
-use crate::geometry::{Geometry, Metrics, Region, RegionKind, Scrolled, Space, SpaceKind, topmost};
+use crate::geometry::{Geometry, Metrics, Region, RegionKind, Scrolled, Space, SpaceKind, bounds};
 use crate::text::FontSpec;
 
 /// Corner radii in px: top-left, top-right, bottom-right, bottom-left.
@@ -65,7 +66,8 @@ pub fn inner_radii(radius: Radii, [t, r, b, l]: [f32; 4]) -> Radii {
     [(tl, t, l), (tr, t, r), (br, b, r), (bl, b, l)].map(|(v, x, y)| (v - x.max(y)).max(0.0))
 }
 
-/// Scale and translation in page coordinates: `p ' = p * s + t`.
+/// Scale and translation in page coordinates: `p ' = p * s + t`. (What turns or mirrors
+/// makes a space of its own: [`SpaceKind::Turned`].)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Xf {
     pub sx: f32,
@@ -78,9 +80,13 @@ impl Xf {
     pub const IDENTITY: Xf = Xf { sx: 1.0, sy: 1.0, tx: 0.0, ty: 0.0 };
 
     /// `t` of a box about its origin.
-    fn of(t: &Transform, (ox, oy): (LP, LP), r: Rect) -> Xf {
-        let (px, py) = (r.x + ox.resolve(r.w), r.y + oy.resolve(r.h));
-        Xf { sx: t.sx, sy: t.sy, tx: px * (1.0 - t.sx) + t.tx.resolve(r.w), ty: py * (1.0 - t.sy) + t.ty.resolve(r.h) }
+    fn of(t: &Transform, origin: (LP, LP), r: Rect) -> Xf {
+        let m = about(t, origin, r);
+        Xf { sx: m.a, sy: m.d, tx: m.e, ty: m.f }
+    }
+
+    pub fn affine(&self) -> Affine {
+        Affine { e: self.tx, f: self.ty, ..Affine::scale(self.sx, self.sy) }
     }
 
     /// Does `inner` first, then this.
@@ -160,6 +166,11 @@ impl Xf {
     }
 }
 
+/// `t` of a box about its origin.
+fn about(t: &Transform, origin: (LP, LP), r: Rect) -> Affine {
+    t.about(origin, (r.x, r.y), (r.w, r.h))
+}
+
 /// A box the painter moves or fades at each frame, with all that is in it
 /// ([`oxide_css::animate::Composited`]).
 #[derive(Debug, Clone)]
@@ -177,9 +188,16 @@ pub struct Effect {
     pub first_space: usize,
     /// How far what is in it reaches, as in the display list.
     pub bounds: Rect,
+    /// It is turned: by this space, which the painter gives another [`Self::turned`].
+    pub turn: Option<usize>,
 }
 
 impl Effect {
+    /// What its space does, for this transform.
+    pub fn turned(&self, t: &Transform, origin: (LP, LP)) -> Affine {
+        self.place.affine().after(&about(t, origin, self.rect))
+    }
+
     /// Where to put the contents, as they are in the display list, for this transform.
     pub fn placed(&self, t: &Transform, origin: (LP, LP)) -> Xf {
         let (Some(base), Some(place)) = (self.base.undone(), self.place.undone()) else { return Xf::IDENTITY };
@@ -444,6 +462,8 @@ pub struct Fragment {
     pub(crate) statics: Vec<StaticPosition>,
     /// The box is the containing block of the absolutely positioned boxes in it.
     pub(crate) contains_absolute: bool,
+    /// The size of its content box, if what is in it can ask for that (`container-type`).
+    pub(crate) container: Option<(f32, f32)>,
 }
 
 /// The static position of an absolutely positioned box: where it goes on an axis it has
@@ -497,10 +517,8 @@ impl Fragment {
             add(Rect::new(0.0, 0.0, self.content.0 + pr, self.content.1 + pb));
             for c in self.children().iter().filter(|c| !c.fixed) {
                 let mut r = c.extent();
-                if let Some((t, (ox, oy))) = c.transform {
-                    let (px, py) = (ox.resolve(c.rect.w), oy.resolve(c.rect.h));
-                    let (tx, ty) = (t.tx.resolve(c.rect.w), t.ty.resolve(c.rect.h));
-                    r = Xf { sx: t.sx, sy: t.sy, tx: px * (1.0 - t.sx) + tx, ty: py * (1.0 - t.sy) + ty }.rect(r);
+                if let Some((t, origin)) = c.transform {
+                    r = bounds(&about(&t, origin, Rect::new(0.0, 0.0, c.rect.w, c.rect.h)), r);
                 }
                 let mut r = r.translate(c.rect.x + c.rel.0, c.rect.y + c.rel.1);
                 // A scroll container's padding comes after its content.
@@ -693,6 +711,8 @@ pub struct DisplayList {
     pub fields: Vec<TextField>,
     /// What the painter moves or fades.
     pub effects: Vec<Effect>,
+    /// How large the elements with a `container-type` are.
+    pub containers: Vec<(NodeId, (f32, f32))>,
 }
 
 impl DisplayList {
@@ -728,6 +748,7 @@ impl DisplayList {
             .or_else(|| list("link", &self.links, &other.links))
             .or_else(|| list("field", &self.fields, &other.fields))
             .or_else(|| list("effect", &self.effects, &other.effects))
+            .or_else(|| list("container", &self.containers, &other.containers))
             .or_else(|| list("hit region", &g.hits, &h.hits))
             .or_else(|| list("box", &g.boxes, &h.boxes))
             .or_else(|| list("inline box", &g.inlines, &h.inlines))
@@ -738,7 +759,7 @@ impl DisplayList {
 
     /// The link under page point (x, y), topmost first.
     pub fn link_at_scrolled(&self, x: f32, y: f32, s: &Scrolled<'_>) -> Option<NodeId> {
-        topmost(&self.links, &self.geometry.place(s), x, y).next()
+        self.geometry.under(x, y, s).topmost(&self.links).next()
     }
 
     /// See [`Geometry::hit_at_scrolled`].
@@ -749,8 +770,8 @@ impl DisplayList {
     /// The caret a click at page point (x, y) puts in text field `node`.
     pub fn caret_at(&self, node: NodeId, x: f32, y: f32, s: &Scrolled<'_>) -> Option<usize> {
         let f = self.fields.iter().rev().find(|f| f.node == node)?;
-        let (dx, dy) = self.geometry.shift(f.space, s);
-        Some(f.caret_at(x - dx, y - dy))
+        let (x, y) = self.geometry.in_space(f.space, x, y, s)?;
+        Some(f.caret_at(x, y))
     }
 
     /// A text field's geometry.
@@ -828,7 +849,14 @@ struct Flattener {
     work: usize,
     /// Boxes with text so far.
     blocks: u32,
+    /// For each space, the innermost turned one that it is in, or is.
+    turned: Vec<Option<usize>>,
+    /// The turned box being painted.
+    turn: Option<usize>,
 }
+
+/// A turned box whose space is still open, and whether one is around that to move it.
+type Turn = (usize, bool);
 
 impl Flattener {
     fn region(rect: Rect, node: NodeId, space: Option<usize>, kind: RegionKind) -> Region {
@@ -851,25 +879,118 @@ impl Flattener {
         self.work > MAX_WORK || self.out.items.len() > MAX_ITEMS
     }
 
-    /// Applies `xf` to everything painted since `from`.
+    /// Applies `xf` to everything painted since `from`. (What is in a turned box stays: its
+    /// space is moved.)
     fn transform_since(&mut self, from: Mark, xf: &Xf) {
         self.work += (self.out.items.len() - from.items) + (self.geo.hits.len() - from.hits) + (self.geo.boxes.len() - from.boxes);
+        let turned = &self.turned;
+        let apart = |space: Option<usize>| space.and_then(|s| turned[s]).is_some_and(|t| t >= from.spaces);
+        // How many spaces deep it is in a turned one.
+        let mut deep = 0;
         for it in &mut self.out.items[from.items..] {
-            xf.item(it);
+            match it {
+                PaintItem::PushSpace { space, .. } if deep > 0 || apart(Some(*space)) => deep += 1,
+                PaintItem::PopSpace if deep > 0 => deep -= 1,
+                _ if deep > 0 => {}
+                _ => xf.item(it),
+            }
         }
         let regions = self.geo.hits[from.hits..].iter_mut().chain(&mut self.out.links[from.links..]);
-        for r in regions.chain(&mut self.geo.boxes[from.boxes..]) {
+        for r in regions.chain(&mut self.geo.boxes[from.boxes..]).filter(|r| !apart(r.space.map(|s| s as usize))) {
             r.rect = xf.rect(r.rect);
         }
-        for s in &mut self.geo.spaces[from.spaces..] {
+        for s in self.geo.spaces[from.spaces..].iter_mut().filter(|s| !apart(s.parent)) {
             s.transform(xf);
         }
-        for f in &mut self.out.fields[from.fields..] {
+        for f in self.out.fields[from.fields..].iter_mut().filter(|f| !apart(f.space)) {
             f.transform(xf);
         }
-        for e in &mut self.out.effects[from.effects..] {
+        for e in self.out.effects[from.effects..].iter_mut().filter(|e| !apart(e.space)) {
             e.place = xf.after(&e.place);
         }
+    }
+
+    /// The box around what the items from `from` on paint, wherever scrolling puts it.
+    fn reach_since(&mut self, from: usize) -> Rect {
+        /// Where scrolled things may be: anywhere in the clip.
+        fn cut(a: Rect, b: Option<Rect>) -> Rect {
+            b.map_or(a, |b| a.intersect(&b))
+        }
+        self.work += self.out.items.len() - from;
+        let mut all: Option<Rect> = None;
+        let mut add = |r: Rect| all = Some(all.map_or(r, |a: Rect| a.union(&r)));
+        // For each open space: where it puts things, and what cuts them off.
+        let mut open: Vec<(Option<Affine>, Option<Rect>)> = Vec::new();
+        let mut now: (Option<Affine>, Option<Rect>) = (None, None);
+        let mut inside = 0;
+        for it in &self.out.items[from..] {
+            match it {
+                PaintItem::PushSpace { .. } if inside > 0 => inside += 1,
+                PaintItem::PopSpace if inside > 0 => inside -= 1,
+                _ if inside > 0 => {}
+                PaintItem::PushSpace { space, .. } => {
+                    let sp = &self.geo.spaces[*space];
+                    let clip = now.0.map_or(sp.clip, |m| bounds(&m, sp.clip));
+                    match &sp.kind {
+                        SpaceKind::Scroll { .. } => {
+                            add(cut(clip, now.1));
+                            inside = 1;
+                            continue;
+                        }
+                        SpaceKind::Clip => {
+                            open.push(now);
+                            now.1 = Some(cut(clip, now.1));
+                        }
+                        SpaceKind::Turned { to } => {
+                            open.push(now);
+                            now.0 = Some(now.0.map_or(*to, |m| m.after(to)));
+                        }
+                        SpaceKind::Fixed | SpaceKind::Sticky { .. } => open.push(now),
+                    }
+                }
+                PaintItem::PopSpace => now = open.pop().unwrap_or((None, None)),
+                it => {
+                    if let Some(r) = it.area() {
+                        add(cut(now.0.map_or(r, |m| bounds(&m, r)), now.1));
+                    }
+                }
+            }
+        }
+        all.unwrap_or_default()
+    }
+
+    /// Ends a turned box.
+    fn close(&mut self, (turn, moving): Turn, from: usize) {
+        let items = &self.out.items[from..];
+        let moves = |i: &PaintItem| matches!(i, PaintItem::PushEffect(e) if self.out.effects[*e].of.moves);
+        // What moves in it may go anywhere.
+        let all = Rect::new(-1e7, -1e7, 2e7, 2e7);
+        self.geo.spaces[turn].clip = if items.iter().any(moves) { all } else { self.reach_since(from) };
+        self.out.items.push(PaintItem::PopSpace);
+        if moving {
+            self.out.items.push(PaintItem::PopSpace);
+        }
+    }
+
+    /// Paints a box that stacks its own, up to what [`Self::paint_positioned`] is to paint
+    /// in it: that, and where it goes. In a turned box, all of it is painted.
+    fn paint_whole<'f>(&mut self, f: &'f Fragment, at: Place, chain: &[Xf]) -> (Vec<Deferred<'f>>, Mark) {
+        let (mut nested, mut content) = (Vec::new(), self.mark());
+        let from = self.out.items.len();
+        if let Some(turn) = self.paint(f, at, chain, &mut nested, Some(&mut content)) {
+            let around = self.turn.replace(turn.0);
+            self.paint_positioned(std::mem::take(&mut nested), content);
+            self.turn = around;
+            self.close_from(turn, from);
+        }
+        (nested, content)
+    }
+
+    /// Ends a turned box whose first item is after `from`.
+    fn close_from(&mut self, turn: Turn, from: usize) {
+        let opens = |i: &PaintItem| matches!(i, PaintItem::PushSpace { space, own: Some(_) } if *space == turn.0);
+        let from = self.out.items[from..].iter().position(opens).map_or(self.out.items.len(), |i| from + i + 1);
+        self.close(turn, from);
     }
 
     /// Starts painting `f`'s effect, if it has one: `paint(f)` is to follow at once.
@@ -877,29 +998,39 @@ impl Flattener {
         let of = f.effect?;
         let i = self.out.effects.len();
         let (rect, first_space) = (Rect::default(), self.geo.spaces.len());
-        self.out.effects.push(Effect { of, rect, base: Xf::IDENTITY, place: Xf::IDENTITY, space, first_space, bounds: rect });
+        self.out.effects.push(Effect { of, rect, base: Xf::IDENTITY, place: Xf::IDENTITY, space, first_space, bounds: rect, turn: None });
         self.out.items.push(PaintItem::PushEffect(i));
         Some((i, self.out.items.len()))
     }
 
     fn end_effect(&mut self, effect: Option<(usize, usize)>) {
         let Some((i, from)) = effect else { return };
-        let inside = &self.out.items[from..];
-        self.work += inside.len();
-        let bounds = inside.iter().filter_map(PaintItem::area).reduce(|a, b| a.union(&b));
-        self.out.effects[i].bounds = bounds.unwrap_or_default();
+        // What is in a turned one is where its space says: that is what the painter asks.
+        let turn = self.out.effects[i].turn;
+        self.out.effects[i].bounds = match turn {
+            Some(t) => self.geo.spaces[t].clip,
+            None => self.reach_since(from),
+        };
         self.out.items.push(PaintItem::PopEffect);
     }
 
     /// Paints `f` in its place. Positioned descendants are collected into `deferred`.
     /// With `content`, records where this box's own content starts (after its background,
     /// borders and clip): negative z-index descendants are moved there.
-    fn paint<'f>(&mut self, f: &'f Fragment, at: Place, chain: &[Xf], deferred: &mut Vec<Deferred<'f>>, content: Option<&mut Mark>) {
+    /// Returns the space it made if it is turned: that is still open.
+    fn paint<'f>(
+        &mut self,
+        f: &'f Fragment,
+        at: Place,
+        chain: &[Xf],
+        deferred: &mut Vec<Deferred<'f>>,
+        content: Option<&mut Mark>,
+    ) -> Option<Turn> {
         if self.full() {
             if let Some(c) = content {
                 *c = self.mark();
             }
-            return;
+            return None;
         }
         self.work += 1 + chain.len();
         let (content_size, shift) = (f.scroll_size(), at.shift.wrapping_add(f.shift));
@@ -911,7 +1042,8 @@ impl Flattener {
         let r = Rect::new(x, y, f.rect.w, f.rect.h);
         let start = self.mark();
         // This box's transform, about its origin, applied to everything it paints.
-        let mut xf = f.transform.map(|(t, origin)| Xf::of(&t, origin, r));
+        let turned = f.transform.is_some_and(|(t, _)| !t.is_upright()) || f.effect.is_some_and(|e| e.turns);
+        let mut xf = f.transform.filter(|_| !turned).map(|(t, origin)| Xf::of(&t, origin, r));
         if f.effect.is_some()
             && let Some(e) = self.out.effects.last_mut()
         {
@@ -919,7 +1051,8 @@ impl Flattener {
             xf = xf.filter(|xf| xf.undone().is_some());
             (e.rect, e.base) = (r, xf.unwrap_or(Xf::IDENTITY));
         }
-        let child_chain: Vec<Xf> = chain.iter().copied().chain(xf).collect();
+        // (Those around a turned box move its space.)
+        let child_chain: Vec<Xf> = if turned { Vec::new() } else { chain.iter().copied().chain(xf).collect() };
         // Fixed and sticky boxes move on their own when things scroll.
         let mut space = at.space;
         let moves =
@@ -931,6 +1064,18 @@ impl Flattener {
                 && let Some(e) = self.out.effects.last_mut()
             {
                 e.space = space;
+            }
+        }
+        let mut turn = None;
+        if turned {
+            let to = f.transform.map_or(Affine::IDENTITY, |(t, origin)| about(&t, origin, r));
+            let kind = SpaceKind::Turned { to };
+            let i = self.open(Space { node: f.node, kind, clip: r, max: (0.0, 0.0), scale: (1.0, 1.0), parent: space }, 0.0);
+            (space, turn) = (Some(i), Some((i, moving)));
+            if f.effect.is_some()
+                && let Some(e) = self.out.effects.last_mut()
+            {
+                e.turn = Some(i);
             }
         }
         if painted {
@@ -972,6 +1117,9 @@ impl Flattener {
             && !f.no_hit
         {
             self.geo.hits.push(Self::region(r, n, space, RegionKind::Backdrop));
+        }
+        if let Some(size) = f.container {
+            self.out.containers.extend(f.node.map(|n| (n, size)));
         }
         if let Some(n) = f.node {
             if f.visible && !f.no_hit && r.w > 0.0 && r.h > 0.0 {
@@ -1016,11 +1164,14 @@ impl Flattener {
         let inside = Place { parent: r, reach, opacity, space, shift };
         for c in f.children() {
             if c.positioned {
-                // A fixed box is only in the viewport.
-                let space = if c.fixed { None } else { space };
+                // A fixed box is only in the viewport (or the root is turned).
+                let space = if c.fixed { space.and_then(|s| self.turned[s]) } else { space };
                 deferred.push((c, Place { space, ..inside }, child_chain.clone()));
             } else {
-                self.paint(c, inside, &child_chain, deferred, None);
+                let from = self.out.items.len();
+                if let Some(turn) = self.paint(c, inside, &child_chain, deferred, None) {
+                    self.close_from(turn, from);
+                }
             }
         }
         if f.clip.is_some() {
@@ -1040,12 +1191,16 @@ impl Flattener {
             let rect = Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d);
             self.out.items.push(PaintItem::Border { rect, paint });
         }
+        if turn.is_some() {
+            return turn;
+        }
         if moving {
             self.out.items.push(PaintItem::PopSpace);
         }
         if let Some(xf) = xf {
             self.transform_since(start, &xf);
         }
+        None
     }
 
     /// Paints the outer or the inner shadows of `f`, a box at `r`.
@@ -1087,6 +1242,8 @@ impl Flattener {
     /// Starts a space: what is painted until `PopSpace` is in it.
     fn open(&mut self, s: Space, bars: f32) -> usize {
         let space = self.geo.spaces.len();
+        let is_turn = matches!(s.kind, SpaceKind::Turned { .. });
+        self.turned.push(if is_turn { Some(space) } else { s.parent.and_then(|p| self.turned[p]) });
         self.geo.spaces.push(s);
         self.out.items.push(PaintItem::PushSpace { space, own: Some(bars) });
         space
@@ -1191,18 +1348,17 @@ impl Flattener {
 
     /// Paints a positioned box. Returns the positioned boxes in it that stack beside it.
     fn paint_stacked<'f>(&mut self, (f, at, chain): Deferred<'f>) -> Vec<Deferred<'f>> {
-        let mut nested = Vec::new();
         if self.full() {
-            return nested;
+            return Vec::new();
         }
         let start = self.mark();
-        let around: Vec<usize> = self.geo.around(at.space).collect();
+        // (A turned box paints what is in it while it is open.)
+        let around: Vec<usize> = self.geo.around(at.space).take_while(|s| Some(*s) != self.turn).collect();
         for &space in around.iter().rev() {
             self.out.items.push(PaintItem::PushSpace { space, own: None });
         }
         let effect = self.begin_effect(f, at.space);
-        let mut content = self.mark();
-        self.paint(f, at, &chain, &mut nested, Some(&mut content));
+        let (nested, content) = self.paint_whole(f, at, &chain);
         if effect.is_some() {
             // All that is in it goes with it.
             for xf in chain.iter().rev() {
@@ -1252,13 +1408,11 @@ pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba
     // The page scrolls to whatever overflows (e.g. `html { height: 100% }`).
     let height = height.max(root.extent().bottom() + root.rect.y);
     let out = DisplayList { width, height, background, ..Default::default() };
-    let mut fl = Flattener { out, geo: Geometry::default(), work: 0, blocks: 0 };
-    let mut deferred = Vec::new();
-    let mut content = Mark::default();
+    let mut fl = Flattener { out, geo: Geometry::default(), work: 0, blocks: 0, turned: Vec::new(), turn: None };
     let all = Place { parent: Rect::default(), reach: Rect::default(), opacity: 1.0, space: None, shift: 0 };
     let effect = fl.begin_effect(root, None);
-    fl.paint(root, all, &[], &mut deferred, Some(&mut content));
-    fl.paint_positioned(deferred, content);
+    let (nested, content) = fl.paint_whole(root, all, &[]);
+    fl.paint_positioned(nested, content);
     fl.end_effect(effect);
     fl.out.geometry = Arc::new(fl.geo);
     fl.out

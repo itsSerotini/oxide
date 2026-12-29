@@ -720,15 +720,26 @@ fn frames(
     for e in embeds {
         let Some(f) = shell.frames.frame_at(parent, parent_nav, e.node) else { continue };
         let (id, nav, load) = (f.id, f.nav, f.load.clone());
+        // Something of the page around it may be on top, where the pointer is.
+        let topmost = |m: Point| shell.with_scrolled(parent, |l, s| l.hit_at_scrolled(m.x - e.page.0, m.y - e.page.1, s)).flatten();
+        let top = ui.input.mouse.and_then(topmost);
+        let around = ui.clip();
+        ui.begin_page(e.layer);
+        if let Some((to, clip)) = e.turn {
+            ui.push_clip(clip);
+            ui.begin_turn(to);
+        }
         let prev = ui.push_clip(e.clip.intersect(&e.rect));
         let visible = e.rect.intersect(&ui.clip());
-        ui.begin_page(e.layer);
-        // Something of the page around it may be on top, where the pointer is.
         let was_covered = ui.covered;
-        let topmost = |m: Point| shell.with_scrolled(parent, |l, s| l.hit_at_scrolled(m.x - e.page.0, m.y - e.page.1, s)).flatten();
-        ui.covered |= ui.input.mouse.filter(|m| visible.contains(*m)).is_some_and(|m| topmost(m) != Some(e.node));
+        ui.covered |= ui.input.mouse.is_some_and(|m| visible.contains(m)) && top != Some(e.node);
+        let turned = ui.turned();
+        match turned {
+            Some(t) => shell.turned.insert(id, t),
+            None => shell.turned.remove(&id),
+        };
         if visible.w > 0.0 && visible.h > 0.0 && !ui.covered {
-            rects.push((id, visible));
+            rects.push((id, turned.map_or(visible, |t| crate::ui::mapped(&t, visible))));
         }
         match load {
             oxide_core::frames::FrameLoad::Loaded(page) => {
@@ -807,6 +818,10 @@ fn frames(
         }
         ui.covered = was_covered;
         ui.restore_clip(prev);
+        if e.turn.is_some() {
+            ui.end_turn(crate::ui::id(("frame.turn", id)));
+            ui.restore_clip(around);
+        }
     }
 }
 

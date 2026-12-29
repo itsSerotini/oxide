@@ -812,7 +812,7 @@
   // Sizes and scrolling of elements. The root element stands for the viewport and the page.
   const clientSize = (el, axis) => {
     if (el === document.documentElement) return axis ? innerHeight : innerWidth;
-    const m = O.metrics(el.__oxideId), r = m && O.rect(el.__oxideId);
+    const m = O.metrics(el.__oxideId), r = m && O.pageRect(el.__oxideId);
     return r ? Math.max(0, Math.round(r[2 + axis] - (axis ? m[0] + m[2] : m[1] + m[3]))) : 0;
   };
   const scrollSize = (el, axis) => {
@@ -1231,8 +1231,8 @@
     scrollBy(x, y) { const at = scrollPosition(this), by = scrollArguments(x, y, [0, 0]); scrollElement(this, at[0] + by[0], at[1] + by[1], scrollBehavior(x)); }
     getBoundingClientRect() { const r = O.rect(this.__oxideId); return r ? mkRect(...r) : rect(); }
     getClientRects() { const r = O.rect(this.__oxideId); return r ? [mkRect(...r)] : []; }
-    get offsetWidth() { const r = O.rect(this.__oxideId); return r ? Math.round(r[2]) : 0; }
-    get offsetHeight() { const r = O.rect(this.__oxideId); return r ? Math.round(r[3]) : 0; }
+    get offsetWidth() { const r = O.pageRect(this.__oxideId); return r ? Math.round(r[2]) : 0; }
+    get offsetHeight() { const r = O.pageRect(this.__oxideId); return r ? Math.round(r[3]) : 0; }
     get offsetParent() {
       const m = O.metrics(this.__oxideId);
       if (this === document.documentElement || this === document.body || (m ? m[7] : !O.rect(this.__oxideId))) return null;
@@ -1707,7 +1707,7 @@
   // <img>: numeric size (the rendered size once laid out, else the attribute).
   for (const k of ['width', 'height']) {
     Object.defineProperty(H.HTMLImageElement.prototype, k, accessor(
-      function () { const r = O.rect(this.__oxideId); if (r) return Math.round(r[k === 'width' ? 2 : 3]); const v = parseInt(O.getAttr(this.__oxideId, k), 10); return v >= 0 ? v : (k === 'width' ? this.naturalWidth : this.naturalHeight) || 0; },
+      function () { const r = O.pageRect(this.__oxideId); if (r) return Math.round(r[k === 'width' ? 2 : 3]); const v = parseInt(O.getAttr(this.__oxideId, k), 10); return v >= 0 ? v : (k === 'width' ? this.naturalWidth : this.naturalHeight) || 0; },
       function (v) { O.setAttr(this.__oxideId, k, String(Math.max(0, Math.trunc(Number(v)) || 0))); }));
   }
   // Image loading. The browser fetches images; an <img> asks for the one it shows when that
@@ -4636,49 +4636,13 @@
   }
 
   // ---------------------------------------------------------------- CSS namespace
-  // `CSS.supports` answers for what Oxide's cascade implements (pages use it to pick
-  // code paths, so claiming support for something that isn't rendered misleads them).
-  function supportsCondition(text) {
-    let s = String(text).trim();
-    let i = 0;
-    const ws = () => { while (i < s.length && /\s/.test(s[i])) i++; };
-    const group = () => {
-      // From an opening parenthesis to its match.
-      let depth = 0; const start = i;
-      for (; i < s.length; i++) {
-        if (s[i] === '(') depth++;
-        else if (s[i] === ')' && --depth === 0) { i++; return s.slice(start + 1, i - 1); }
-      }
-      throw new SyntaxError('unbalanced');
-    };
-    const inParens = () => {
-      ws();
-      if (s.startsWith('not', i) && /[\s(]/.test(s[i + 3] || '')) { i += 3; ws(); return !inParens(); }
-      if (s.startsWith('selector(', i)) {
-        i += 8; const sel = group();
-        try { document.createDocumentFragment().querySelector(sel); return true; } catch (_) { return false; }
-      }
-      if (s[i] !== '(') throw new SyntaxError('expected (');
-      const inner = group();
-      const colon = inner.indexOf(':');
-      // A nested condition, or a declaration.
-      if (/^\s*(\(|not\s|selector\()/.test(inner)) return supportsCondition(inner);
-      if (colon < 0) return false;
-      return O.cssSupports(inner.slice(0, colon).trim(), inner.slice(colon + 1).trim());
-    };
-    let result = inParens();
-    for (;;) {
-      ws();
-      if (s.startsWith('and', i)) { i += 3; const r = inParens(); result = result && r; } else if (s.startsWith('or', i)) { i += 2; const r = inParens(); result = result || r; } else break;
-    }
-    ws();
-    if (i < s.length) throw new SyntaxError('trailing');
-    return result;
-  }
+  // `CSS.supports` answers for what Oxide's cascade implements, like `@supports` (pages use it
+  // to pick code paths, so claiming support for something that isn't rendered misleads them).
   const CSS = {
     supports(property, value) {
       if (arguments.length >= 2) return O.cssSupports(String(property), String(value));
-      try { return supportsCondition(property); } catch (_) { return false; }
+      if (!arguments.length) throw new TypeError("Failed to execute 'supports' on 'CSS': 1 argument required, but only 0 present.");
+      return O.cssSupports(String(property));
     },
     // CSSOM's serialize-an-identifier.
     escape(value) {

@@ -19,6 +19,8 @@ struct Inst {
     // A rounded rect that cuts it off, and its corners.
     @location(5) round: vec4<f32>,
     @location(6) radii: vec4<f32>,
+    // How it is turned about its corner: what a step right and a step down are.
+    @location(7) turn: vec4<f32>,
 };
 
 struct VOut {
@@ -36,7 +38,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     let s = g.scale;
     let r = inst.rect * s;
     let corner = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
-    let p = r.xy + corner * r.zw;
+    let step = corner * r.zw;
+    let p = r.xy + inst.turn.xy * step.x + inst.turn.zw * step.y;
     var out: VOut;
     out.pos = vec4<f32>(p.x / g.screen.x * 2.0 - 1.0, 1.0 - p.y / g.screen.y * 2.0, 0.0, 1.0);
     out.uv = mix(inst.uv.xy, inst.uv.zw, corner);

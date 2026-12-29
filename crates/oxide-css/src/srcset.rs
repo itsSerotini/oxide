@@ -215,12 +215,7 @@ fn descriptors(about: &str) -> Option<Size> {
 
 /// How wide `sizes` says the picture is shown (CSS px): the first that applies.
 fn source_size(sizes: Option<&str>, media: &MediaContext) -> f32 {
-    let ctx = LengthContext {
-        font_size: media.font_size,
-        root_font_size: media.font_size,
-        viewport_width: media.width,
-        viewport_height: media.height,
-    };
+    let ctx = LengthContext::new(media.font_size, media.font_size, (media.width, media.height));
     let values = sizes.filter(|s| s.len() <= MAX_SIZES).map(parse_values).unwrap_or_default();
     let size = values.split(|c| matches!(c, CV::Token(Token::Comma))).find_map(|part| {
         let end = part.iter().rposition(|c| !c.is_ws())?;

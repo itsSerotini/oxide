@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use oxide_css::animate::{Restyled, Timeline, clock};
+use oxide_css::container::Sizes;
 use oxide_css::sheets::{SheetPart, same_sheets};
 use oxide_css::{Restyler, StyleContext, Styles, Stylesheet};
 use oxide_html::NodeId;
@@ -206,6 +207,11 @@ pub struct ScriptHandle {
 
 impl ScriptHandle {
     pub fn send(&self, msg: HostMsg) -> bool {
+        if let HostMsg::Layout { geometry, .. } = &msg
+            && !geometry.containers.is_empty()
+        {
+            let _ = self.broker.send(BrokerMsg::Containers(geometry.clone()));
+        }
         self.to_page.send(ToPage::Host(msg))
     }
 
@@ -305,6 +311,8 @@ enum BrokerMsg {
     SheetLoaded(String),
     /// The page's viewport changed size (or another media feature changed).
     Viewport(oxide_css::media::MediaContext),
+    /// A layout says how large the containers in the page are.
+    Containers(Arc<oxide_layout::Geometry>),
     /// The user gave the page files (`None`: they chose none after all).
     Files(To, Option<Vec<PathBuf>>),
 }
@@ -506,6 +514,7 @@ pub fn spawn(
         storage_key: storage_key.clone(),
         storage_id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
         restyler: Restyler::default(),
+        adopted: None,
         svgs: Default::default(),
         initial_images: crate::image::image_urls(&page_for_images).into_iter().collect(),
         images_requested: Default::default(),
@@ -639,6 +648,8 @@ struct Broker {
     /// This broker's subscription to storage changes.
     storage_id: u64,
     restyler: Restyler,
+    /// How often the containers of a document had other sizes.
+    adopted: Option<(std::sync::Weak<oxide_html::Document>, u32)>,
     /// What each inline <svg> was last rasterised from.
     svgs: crate::svg::SvgCache,
     /// Images the page loader fetches for the page as loaded.
@@ -659,6 +670,9 @@ struct Broker {
     audible: bool,
 }
 
+/// How often one document's containers may change their size while nothing else happens to
+/// it (a window that is dragged, a side bar that slides in).
+const MAX_ADOPTED: u32 = 500;
 /// Longest console message kept.
 const MAX_LOG: usize = 64 << 10;
 /// Images one page may have the browser fetch (beyond those it loaded with).
@@ -941,6 +955,7 @@ impl Broker {
         type Update = (Option<Arc<oxide_html::Document>>, Url, oxide_css::ElementState, oxide_html::FormState, MotionUpdate);
         let mut pending: Option<Update> = None;
         let mut viewport = None;
+        let mut containers = None;
         let mut sheet_loaded = false;
         for m in batch {
             match m {
@@ -995,6 +1010,7 @@ impl Broker {
                     self.handle(other, held);
                 }
                 BrokerMsg::Viewport(m) => viewport = Some(m),
+                BrokerMsg::Containers(g) => containers = Some(g),
                 BrokerMsg::Files(to, paths) => self.give_files(to, paths),
                 BrokerMsg::SheetLoaded(url) => {
                     if self.sheets_awaited.remove(&url) {
@@ -1027,10 +1043,43 @@ impl Broker {
         if sheet_loaded {
             self.sheets_changed();
         }
+        if let Some(g) = containers {
+            self.containers_are(&g);
+        }
         if let Some(m) = viewport {
             self.resize(m);
         }
         true
+    }
+
+    /// A layout found containers to be of these sizes: the styles in them go by that from now on.
+    fn containers_are(&mut self, geometry: &oxide_layout::Geometry) {
+        let p = self.page.clone();
+        let n = p.document.len();
+        let sizes: Sizes = geometry.containers.iter().filter(|c| c.0.index() < n).copied().collect();
+        if sizes == *p.styles.sizes {
+            return;
+        }
+        // (Each layout begins with these styles, so this ends with the second one. If a page
+        // should have found a way around that, the layouts go on without it.)
+        let same = |a: &(std::sync::Weak<oxide_html::Document>, u32)| a.0.as_ptr() == Arc::as_ptr(&p.document);
+        let times = self.adopted.as_ref().filter(|a| same(a)).map_or(0, |a| a.1);
+        if times == MAX_ADOPTED {
+            return;
+        }
+        self.adopted = Some((Arc::downgrade(&p.document), times + 1));
+        self.restyler.sizes = Arc::new(sizes);
+        let ctx = StyleContext { media: p.media, state: p.styles.state };
+        let refs: Vec<&Stylesheet> = p.styles.sheets().iter().collect();
+        let styles = Arc::new(self.restyler.restyle(&p.document, &p.styles, &p.document, &refs, &ctx));
+        // What is first seen now doesn't come from anywhere.
+        let old = (!p.styles.sizes.is_empty()).then_some(&*p.styles);
+        self.move_on(old, &styles, &p.document, MotionUpdate::default());
+        let animations = self.motion.animations().clone();
+        self.page = Arc::new(Page { styles, animations, scripts: Arc::new(Vec::new()), ..(*p).clone() });
+        self.fetch_new_images(&self.page.clone());
+        self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: self.page.clone() });
+        (self.wake)();
     }
 
     /// The page's pictures look different.

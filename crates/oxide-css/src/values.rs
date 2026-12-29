@@ -133,6 +133,23 @@ pub struct LengthContext {
     pub root_font_size: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    /// Of the nearest containers that have one, for `cqw` and `cqh`.
+    pub container_width: f32,
+    pub container_height: f32,
+}
+
+impl LengthContext {
+    /// Outside of any container.
+    pub fn new(font_size: f32, root_font_size: f32, viewport: (f32, f32)) -> Self {
+        LengthContext {
+            font_size,
+            root_font_size,
+            viewport_width: viewport.0,
+            viewport_height: viewport.1,
+            container_width: viewport.0,
+            container_height: viewport.1,
+        }
+    }
 }
 
 /// Significant component values (whitespace stripped).
@@ -154,7 +171,7 @@ pub fn number(v: &[CV]) -> Option<f32> {
     match single(v)? {
         CV::Token(Token::Number(n)) => Some(*n),
         CV::Function { name, args } if name == "calc" => match calc(args, None)? {
-            Calc { px, percent, number, has_length: false } if px == 0.0 && percent == 0.0 => Some(number),
+            Calc { px, percent, number, has_length: false, .. } if px == 0.0 && percent == 0.0 => Some(number),
             _ => None,
         },
         _ => None,
@@ -179,10 +196,14 @@ fn unit_to_px(n: f32, unit: &str, ctx: Option<&LengthContext>) -> Option<f32> {
                 "ch" => n * c.font_size * 0.5,
                 "cap" => n * c.font_size * 0.7,
                 "lh" => n * c.font_size * 1.2,
-                "vw" | "svw" | "lvw" | "dvw" => n * c.viewport_width / 100.0,
-                "vh" | "svh" | "lvh" | "dvh" => n * c.viewport_height / 100.0,
-                "vmin" => n * c.viewport_width.min(c.viewport_height) / 100.0,
-                "vmax" => n * c.viewport_width.max(c.viewport_height) / 100.0,
+                "cqw" | "cqi" => n * c.container_width / 100.0,
+                "cqh" | "cqb" => n * c.container_height / 100.0,
+                "cqmin" => n * c.container_width.min(c.container_height) / 100.0,
+                "cqmax" => n * c.container_width.max(c.container_height) / 100.0,
+                "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => n * c.viewport_width / 100.0,
+                "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => n * c.viewport_height / 100.0,
+                "vmin" | "svmin" | "lvmin" | "dvmin" => n * c.viewport_width.min(c.viewport_height) / 100.0,
+                "vmax" | "svmax" | "lvmax" | "dvmax" => n * c.viewport_width.max(c.viewport_height) / 100.0,
                 _ => return None,
             }
         }
@@ -196,6 +217,34 @@ struct Calc {
     percent: f32,
     number: f32,
     has_length: bool,
+    /// It is an angle: `px` is in degrees.
+    angle: bool,
+}
+
+/// How many degrees one of `unit` is.
+fn degrees(unit: &str) -> Option<f32> {
+    Some(match unit.to_ascii_lowercase().as_str() {
+        "deg" => 1.0,
+        "rad" => 1f32.to_degrees(),
+        "turn" => 360.0,
+        "grad" => 0.9,
+        _ => return None,
+    })
+}
+
+/// `<angle>`, or 0, in degrees.
+pub fn angle(c: &CV) -> Option<f32> {
+    match c {
+        CV::Token(Token::Dimension(n, u)) => Some(n * degrees(u)?),
+        CV::Token(Token::Number(n)) if *n == 0.0 => Some(0.0),
+        CV::Function { name, args } => math_fn(&name.to_ascii_lowercase(), args, None).filter(|c| c.angle).map(|c| c.px),
+        _ => None,
+    }
+}
+
+/// What `calc()` and the like come to, if that is a number.
+pub fn math_number(name: &str, args: &[CV], ctx: Option<&LengthContext>) -> Option<f32> {
+    math_fn(&name.to_ascii_lowercase(), args, ctx).filter(|c| c.is_number()).map(|c| c.number)
 }
 
 impl Calc {
@@ -213,6 +262,7 @@ impl Calc {
             percent: clamp_number(self.percent + sign * o.percent),
             number: clamp_number(self.number + sign * o.number),
             has_length: self.has_length || o.has_length,
+            angle: self.angle || o.angle,
         }
     }
 
@@ -222,6 +272,7 @@ impl Calc {
             percent: clamp_number(self.percent * k),
             number: clamp_number(self.number * k),
             has_length: self.has_length,
+            angle: self.angle,
         }
     }
 }
@@ -230,7 +281,10 @@ fn calc_term(v: &CV, ctx: Option<&LengthContext>) -> Option<Calc> {
     Some(match v {
         CV::Token(Token::Number(n)) => Calc::num(*n),
         CV::Token(Token::Percentage(p)) => Calc { percent: *p, has_length: true, ..Default::default() },
-        CV::Token(Token::Dimension(n, u)) => Calc { px: unit_to_px(*n, u, ctx)?, has_length: true, ..Default::default() },
+        CV::Token(Token::Dimension(n, u)) => match degrees(u) {
+            Some(d) => Calc { px: n * d, has_length: true, angle: true, ..Default::default() },
+            None => Calc { px: unit_to_px(*n, u, ctx)?, has_length: true, ..Default::default() },
+        },
         CV::Block { open: '(', contents } => calc(contents, ctx)?,
         CV::Function { name, args } => math_fn(name, args, ctx)?,
         CV::Token(Token::Ident(i)) => match i.to_ascii_lowercase().as_str() {
@@ -269,7 +323,7 @@ fn math_fn(name: &str, args: &[CV], ctx: Option<&LengthContext>) -> Option<Calc>
             }
             let key = |c: Calc| if c.has_length { c.px } else { c.number };
             let v = key(val).min(key(hi)).max(key(lo));
-            Some(if val.has_length { Calc { px: v, has_length: true, ..Default::default() } } else { Calc::num(v) })
+            Some(if val.has_length { Calc { px: v, has_length: true, angle: val.angle, ..Default::default() } } else { Calc::num(v) })
         }
         _ => None,
     }
@@ -326,7 +380,7 @@ fn calc(v: &[CV], ctx: Option<&LengthContext>) -> Option<Calc> {
 
 /// What `calc()` and the like come to, in px or as a number (no percentages).
 pub fn math(name: &str, args: &[CV], ctx: &LengthContext) -> Option<f32> {
-    let c = math_fn(name, args, Some(ctx)).filter(|c| c.percent == 0.0)?;
+    let c = math_fn(name, args, Some(ctx)).filter(|c| c.percent == 0.0 && !c.angle)?;
     Some(if c.is_number() { c.number } else { c.px })
 }
 
@@ -342,7 +396,7 @@ pub fn lp_from(c: &CV, ctx: &LengthContext) -> Option<LengthPercentage> {
         CV::Token(Token::Dimension(n, u)) => Some(LengthPercentage::px(unit_to_px(*n, u, Some(ctx))?)),
         CV::Function { name, args } => {
             let c = math_fn(name, args, Some(ctx))?;
-            if c.is_number() && c.number != 0.0 {
+            if c.angle || c.is_number() && c.number != 0.0 {
                 return None;
             }
             Some(LengthPercentage { px: c.px, percent: c.percent })
@@ -704,7 +758,14 @@ mod tests {
     use super::*;
     use crate::parser::parse_values;
 
-    const CTX: LengthContext = LengthContext { font_size: 20.0, root_font_size: 16.0, viewport_width: 1000.0, viewport_height: 500.0 };
+    const CTX: LengthContext = LengthContext {
+        font_size: 20.0,
+        root_font_size: 16.0,
+        viewport_width: 1000.0,
+        viewport_height: 500.0,
+        container_width: 1000.0,
+        container_height: 500.0,
+    };
 
     fn c(s: &str) -> Option<Rgba> {
         match color(&parse_values(s))? {

@@ -155,6 +155,29 @@ fn offsets_are_from_the_positioned_parent() {
     );
 }
 
+/// Where a turned box is, is the rectangle around it; its own size stays.
+#[test]
+fn turned_boxes_say_where_they_are() {
+    let mut r = page(
+        "#a { position: absolute; left: 100px; top: 100px; width: 100px; height: 40px; rotate: 90deg } #b { height: 10px; width: 20px }",
+        "<div id=a><div id=b></div></div>",
+    );
+    let of =
+        "const at = (id) => { const r = $(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(); };";
+    r.eval(&format!("window.at = null; {of} window.at = at;")).unwrap();
+    expect(&mut r, "at('a')", "130,70,40,100");
+    // Its first place is the corner at the top right now.
+    expect(&mut r, "at('b')", "160,70,10,20");
+    expect(
+        &mut r,
+        "[$('a').offsetWidth, $('a').offsetHeight, $('a').clientWidth, $('a').offsetLeft, $('b').offsetTop].join()",
+        "100,40,100,100,0",
+    );
+    expect(&mut r, "[document.elementFromPoint(165, 75).id, document.elementFromPoint(135, 165).id].join()", "b,a");
+    expect(&mut r, "$('a').style.rotate = '0deg'; at('b')", "100,100,20,10");
+    expect(&mut r, "$('a').style.transform = 'skewX(45deg)'; at('a')", "80,100,140,40");
+}
+
 #[test]
 fn scroll_into_view_scrolls_every_container() {
     let mut r = page(

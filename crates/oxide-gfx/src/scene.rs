@@ -6,6 +6,7 @@ const KIND_RECT_V: f32 = 1.0;
 const KIND_SHADOW: f32 = 2.0;
 const KIND_SEGMENT: f32 = 3.0;
 const KIND_INSET: f32 = 4.0;
+const KIND_SIDES: f32 = 5.0;
 
 /// One GPU instance: a rounded rect, soft shadow or capsule stroke, evaluated as an SDF.
 #[repr(C)]
@@ -53,7 +54,12 @@ impl Quad {
             to.copy_from_slice(&from);
         }
         let mut parts = Parts { rect: Rect::new(x, y, w, h), clip: self.clip, more, style, reach: 0.0, plain: false };
-        parts.plain = !shadow && !segment && self.color == self.color2 && self.params[1] == 0.0 && self.line == [0.0; 4];
+        parts.plain = !shadow
+            && !segment
+            && self.params[2] != KIND_SIDES
+            && self.color == self.color2
+            && self.params[1] == 0.0
+            && self.line == [0.0; 4];
         parts.reach = if self.params[2] == KIND_SHADOW { self.params[3] } else { 0.0 };
         parts
     }
@@ -75,11 +81,30 @@ impl Quad {
             all(&mut self.border_color);
             all(&mut self.color2);
         }
+        if self.params[2] == KIND_SIDES {
+            // How wide they are.
+            all(&mut self.color2);
+        }
         self.params[0] *= z;
         if !shadow {
             self.params[1] *= z;
         }
         self.params[3] *= z;
+        self
+    }
+
+    /// The same thing elsewhere, with what cuts it off.
+    fn moved(mut self, dx: f32, dy: f32) -> Self {
+        (self.rect[0], self.rect[1]) = (self.rect[0] + dx, self.rect[1] + dy);
+        let edges = |v: &mut [f32; 4]| *v = [v[0] + dx, v[1] + dy, v[2] + dx, v[3] + dy];
+        edges(&mut self.clip);
+        if self.params[2] == KIND_SEGMENT {
+            edges(&mut self.line);
+        }
+        if self.is_shadow() && self.params[1] > 0.0 {
+            // What it leaves out.
+            (self.border_color[0], self.border_color[1]) = (self.border_color[0] + dx, self.border_color[1] + dy);
+        }
         self
     }
 
@@ -104,7 +129,7 @@ impl Quad {
     /// What it covers, unless it is invisible.
     pub fn covers(&self) -> Option<Rect> {
         // A shadow keeps what it leaves out in the other colours.
-        let others = self.color2[3] > 0.0 || (self.border_color[3] > 0.0 && self.params[1] > 0.0);
+        let others = (self.color2[3] > 0.0 && self.params[2] != KIND_SIDES) || (self.border_color[3] > 0.0 && self.params[1] > 0.0);
         let visible = self.color[3] > 0.0 || (!self.is_shadow() && others);
         let [x, y, w, h] = self.rect;
         let [cx, cy, cw, ch] = self.clip;
@@ -152,6 +177,15 @@ impl Quad {
     pub fn inset(rect: Rect, radii: [f32; 4], hole: (Rect, [f32; 4]), blur: f32, color: Color) -> Self {
         let mut q = Self::base(rect, color, KIND_INSET).radii(radii).except(hole.0, hole.1);
         q.params[3] = blur;
+        q
+    }
+
+    /// Some sides of the border of a box with these corners (as in [`Self::radii`]) and
+    /// widths: top, right, bottom, left. Where a side meets the next, each has its half.
+    pub fn sides(rect: Rect, radii: [f32; 4], widths: [f32; 4], which: [bool; 4], color: Color) -> Self {
+        let mut q = Self::base(rect, color, KIND_SIDES).radii(radii);
+        q.color2 = widths;
+        q.border_color = which.map(|w| if w { 1.0 } else { 0.0 });
         q
     }
 
@@ -245,6 +279,29 @@ pub struct Scene {
     layers: Vec<Layer>,
     /// What scrolls, and how far it has: a hint for keeping most of the last picture.
     pub scrollers: Vec<crate::Scroller>,
+    /// What is painted into pictures of their own first: [`Turn`](crate::Turn)s show them.
+    pub groups: Vec<Group>,
+    /// The scene this one is to be a group of.
+    around: Option<Box<Scene>>,
+}
+
+/// Part of a scene that is painted apart, and shown by an image with the same id.
+#[derive(Debug)]
+pub struct Group {
+    pub id: u64,
+    /// Its picture's corner is (0, 0).
+    pub scene: Scene,
+    /// How large the picture is, and how many of its pixels go on one of the screen's.
+    pub size: (f32, f32),
+    pub by: f32,
+}
+
+/// The scale to paint a picture of a group with, and its size in pixels: no longer than
+/// `side`.
+pub(crate) fn raster((w, h): (f32, f32), scale: f32, side: u32) -> (f32, (u32, u32)) {
+    let scale = scale * (side as f32 / (w.max(h) * scale).max(1.0)).min(1.0);
+    let px = |v: f32| ((v * scale - 0.01).ceil() as u32).clamp(1, side);
+    (scale, (px(w), px(h)))
 }
 
 impl Scene {
@@ -252,6 +309,57 @@ impl Scene {
     pub fn clear(&mut self) {
         self.layers.iter_mut().for_each(Layer::clear);
         self.scrollers.clear();
+        self.groups.clear();
+        self.around = None;
+    }
+
+    /// From here on, things go in a scene of their own.
+    pub fn begin_group(&mut self) {
+        let around = std::mem::take(self);
+        self.around = Some(Box::new(around));
+    }
+
+    /// The scene since [`Self::begin_group`].
+    pub fn end_group(&mut self) -> Scene {
+        let around = self.around.take().map(|a| *a).unwrap_or_default();
+        std::mem::replace(self, around)
+    }
+
+    /// The box around all that it paints.
+    pub fn reach(&self, text: &mut crate::TextSystem) -> Option<Rect> {
+        let mut all: Option<Rect> = None;
+        let mut add = |r: Rect| {
+            if r.w > 0.0 && r.h > 0.0 {
+                let a = all.unwrap_or(r);
+                let (x, y) = (a.x.min(r.x), a.y.min(r.y));
+                all = Some(Rect::new(x, y, a.right().max(r.right()) - x, a.bottom().max(r.bottom()) - y));
+            }
+        };
+        for l in &self.layers {
+            for q in l.under.iter().chain(&l.over).filter(|q| q.covers().is_some()) {
+                let p = q.parts();
+                let [x0, y0, x1, y1] = p.clip;
+                add(p.rect.inset(-p.reach).intersect(&Rect::new(x0, y0, x1 - x0, y1 - y0)));
+            }
+            l.images.iter().for_each(|(_, d)| add(d.bounds().intersect(&d.clip)));
+            for t in &l.text {
+                add(text.ink(t.key).rect.translate(t.x, t.y).inset(-1.0).intersect(&t.clip));
+            }
+        }
+        all
+    }
+
+    /// Puts everything elsewhere.
+    pub fn shift(&mut self, dx: f32, dy: f32) {
+        for l in &mut self.layers {
+            l.under.iter_mut().chain(&mut l.over).for_each(|q| *q = q.moved(dx, dy));
+            for (_, d) in &mut l.images {
+                (d.rect, d.clip, d.round) = (d.rect.translate(dx, dy), d.clip.translate(dx, dy), d.round.translate(dx, dy));
+            }
+            for t in &mut l.text {
+                (t.x, t.y, t.clip) = (t.x + dx, t.y + dy, t.clip.translate(dx, dy));
+            }
+        }
     }
 
     pub fn layer(&mut self, i: usize) -> &mut Layer {

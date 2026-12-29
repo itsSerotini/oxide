@@ -72,7 +72,8 @@ pub(super) struct Memo {
 pub(super) struct Before {
     floats: usize,
     top: f32,
-    pending: (usize, usize),
+    /// How many wait in the last frame, in the one for fixed boxes, and in the first.
+    pending: (usize, usize, usize),
 }
 
 impl<'t> Ctx<'t, '_> {
@@ -99,7 +100,7 @@ impl<'t> Ctx<'t, '_> {
         Before {
             floats: bfc.floats.len(),
             top: std::mem::replace(&mut bfc.top, f32::INFINITY),
-            pending: (self.abs[self.abs.len() - 1].pending.len(), self.abs[0].pending.len()),
+            pending: (self.abs[self.abs.len() - 1].pending.len(), self.abs[self.fixed_frame()].pending.len(), self.abs[0].pending.len()),
         }
     }
 
@@ -120,10 +121,13 @@ impl<'t> Ctx<'t, '_> {
         if self.late {
             return;
         }
-        let last = self.abs.len() - 1;
+        let (last, fixed) = (self.abs.len() - 1, self.fixed_frame());
         let mut left: Vec<u32> = self.abs[last].pending[was.pending.0..].iter().map(|p| p.order - b.order).collect();
-        if last > 0 {
-            left.extend(self.abs[0].pending[was.pending.1..].iter().map(|p| p.order - b.order));
+        if fixed != last {
+            left.extend(self.abs[fixed].pending[was.pending.1..].iter().map(|p| p.order - b.order));
+        }
+        if last > 0 && fixed > 0 {
+            left.extend(self.abs[0].pending[was.pending.2..].iter().map(|p| p.order - b.order));
         }
         let (beside, floats) = if own_bfc {
             Default::default()
@@ -340,6 +344,9 @@ mod tests {
         "opacity:0.5",
         "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden",
         "transform:translate(5px,10%)",
+        "transform:rotate(30deg)",
+        "rotate:90deg;scale:-1 1",
+        "position:fixed;top:5px",
         "text-indent:10px",
         "vertical-align:middle",
         "list-style:decimal inside",
@@ -348,6 +355,8 @@ mod tests {
         "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;width:50px",
         "background:blue",
         "visibility:hidden",
+        "container-type:inline-size",
+        "container-type:size;height:30px",
     ];
     const WORDS: &[&str] =
         &["a", "some words here", "one two three four five six seven eight nine ten", " ", "averyveryverylongwordthatisalone", "x\ny z"];

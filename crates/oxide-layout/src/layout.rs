@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use oxide_css::container::ContainerType;
 use oxide_css::style::{
     Alignment, BorderStyle, BoxSizing, Clear, Display, FlexDirection, FlexWrap, Float, ListStylePosition, ListStyleType, Overflow,
     Position, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
@@ -578,7 +579,20 @@ fn establishes_bfc(b: &LayoutBox) -> bool {
                 | Display::Table
                 | Display::InlineTable
         )
+        || contained(b) != ContainerType::Normal
         || matches!(b.kind, BoxKind::Flex | BoxKind::Table | BoxKind::TableCell | BoxKind::Replaced(_))
+}
+
+/// Which of its sizes a box doesn't get from what is in it, as what is in it asks for them
+/// (`container-type`; tables always look inside).
+fn contained(b: &LayoutBox) -> ContainerType {
+    match b.style.container_type {
+        ContainerType::Normal => ContainerType::Normal,
+        _ if b.node.is_none() || matches!(b.kind, BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell | BoxKind::Replaced(_)) => {
+            ContainerType::Normal
+        }
+        kind => kind,
+    }
 }
 
 /// The four corner radii of a box `w` wide (percentages resolve against the width).
@@ -629,7 +643,7 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     if !s.box_shadow.is_empty() {
         f.shadows = Some((s.box_shadow.clone(), s.color));
     }
-    f.transform = s.whole_transform().filter(|t| *t != oxide_css::paint::Transform::IDENTITY).map(|t| (t, s.transform_origin));
+    f.transform = s.whole_transform().filter(|t| *t != oxide_css::transform::Transform::IDENTITY).map(|t| (t, s.transform_origin));
     use oxide_css::paint::ImageSource;
     use oxide_css::style::BgAttachment;
     let boxes = |b| origin_box(b, bw, pd);
@@ -895,6 +909,8 @@ struct Slot<'t> {
 #[derive(Default)]
 struct AbsFrame<'t> {
     pending: Vec<&'t LayoutBox>,
+    /// Those that are `position: fixed`, too: it is transformed.
+    fixed: bool,
 }
 
 struct Ctx<'t, 'm> {
@@ -1066,10 +1082,10 @@ impl<'t> Ctx<'t, '_> {
         let spec_h = spec_h.or(by_ratio);
 
         // What is transformed, or moved by the painter, is a containing block too.
-        let transformed = s.transform.is_some() || s.translate.is_some() || s.scale.is_some() || s.composited.is_some_and(|c| c.moves);
+        let transformed = s.is_transformed() || s.composited.is_some_and(|c| c.moves);
         let positioned = s.position != Position::Static || transformed;
         if positioned {
-            self.abs.push(AbsFrame::default());
+            self.abs.push(AbsFrame { pending: Vec::new(), fixed: transformed });
             frag.contains_absolute = true;
         }
 
@@ -1173,6 +1189,10 @@ impl<'t> Ctx<'t, '_> {
             // Formatting-context roots contain their floats.
             content_h = content_h.max(own_bfc.bottom() - (bd.t + pd.t));
         }
+        let container = contained(b);
+        if container == ContainerType::Size {
+            content_h = 0.0;
+        }
         let mut h = match by_ratio {
             Some(h) if s.min_height.is_auto() && !scrolls(s.overflow_y) => h.max(content_h),
             _ => spec_h.unwrap_or(content_h),
@@ -1196,6 +1216,7 @@ impl<'t> Ctx<'t, '_> {
 
         frag.border_widths = [bd.t, bd.r, bd.b, bd.l];
         frag.padding = [pd.t, pd.r, pd.b, pd.l];
+        frag.container = (container != ContainerType::Normal).then_some((content_w, h));
         let (ox, oy) = (s.overflow_x, s.overflow_y);
         let overflow = (ox, oy) != (Overflow::Visible, Overflow::Visible) && (b.node.is_none() || b.node != self.viewport_overflow);
         if clip_content || overflow {
@@ -1213,8 +1234,13 @@ impl<'t> Ctx<'t, '_> {
             (frag.positioned, frag.stacks) = (true, true);
         }
         if positioned {
-            let frame = self.abs.pop().expect("pushed above");
             let cb = Rect::new(bd.l, bd.t, bb_w - bd.h(), frag.rect.h - bd.v());
+            // (Fixed boxes in those join the queue.)
+            while transformed && self.abs.last().is_some_and(|f| !f.pending.is_empty()) {
+                let pending = std::mem::take(&mut self.abs.last_mut().expect("pushed above").pending);
+                self.absolutes(pending, cb, &mut frag);
+            }
+            let frame = self.abs.pop().expect("pushed above");
             self.absolutes(frame.pending, cb, &mut frag);
             frag.positioned = true;
             if s.position != Position::Static {
@@ -1452,8 +1478,18 @@ impl<'t> Ctx<'t, '_> {
 
     /// The boxes that wait for the same containing block as `b`.
     fn abs_frame(&mut self, b: &LayoutBox) -> &mut AbsFrame<'t> {
-        let frame = if b.style.position == Position::Fixed { 0 } else { self.abs.len() - 1 };
+        let frame = match b.style.position {
+            // (What is in the top layer is in nothing but the viewport.)
+            Position::Fixed if b.style.top_layer > 0 => 0,
+            Position::Fixed => self.fixed_frame(),
+            _ => self.abs.len() - 1,
+        };
         &mut self.abs[frame]
+    }
+
+    /// Where fixed boxes wait: for the viewport, or for a transformed box around them.
+    fn fixed_frame(&self) -> usize {
+        self.abs.iter().rposition(|f| f.fixed).unwrap_or(0)
     }
 
     /// Lays out the boxes that waited for `frag`'s, their containing block.
@@ -1540,13 +1576,14 @@ impl<'t> Ctx<'t, '_> {
         };
         f.positioned = true;
         f.absolute = true;
-        f.fixed = s.position == Position::Fixed;
+        // (In a transformed box they go with that.)
+        f.fixed = s.position == Position::Fixed && self.abs.len() == 1;
         f.z = s.z_index.unwrap_or(0).min(i32::MAX - i32::from(u8::MAX));
         if s.top_layer > 0 {
             // In front of any `z-index`; a backdrop comes right before its dialog.
             f.z = i32::MAX - i32::from(u8::MAX - s.top_layer);
         }
-        f.stacks = s.z_index.is_some() || f.fixed;
+        f.stacks = s.z_index.is_some() || s.position == Position::Fixed;
         f
     }
 
@@ -2801,6 +2838,9 @@ impl<'t> Ctx<'t, '_> {
     fn content_intrinsic(&mut self, b: &'t LayoutBox) -> (f32, f32) {
         let s = &*b.style;
         let edges = border(s).h() + s.padding.left.px + s.padding.right.px;
+        if contained(b) != ContainerType::Normal {
+            return (edges, edges);
+        }
         {
             let (mn, mx) = match &b.kind {
                 // A replaced element sized in percent is "compressible" (CSS Sizing 3 §5.2.2):
@@ -3638,16 +3678,16 @@ mod tests {
             l.items.iter().filter_map(|i| if let PaintItem::Rect { rect, .. } = i { Some(*rect) } else { None }).collect()
         };
         let plain = list(None);
-        let l = list(Some(Composited { target: Target::element(a), moves: true, fades: false }));
+        let l = list(Some(Composited { target: Target::element(a), moves: true, fades: false, turns: false }));
         let want = [Rect::new(20.0, 0.0, 100.0, 40.0), Rect::new(30.0, 6.0, 8.0, 8.0)];
         assert_eq!((rects(&plain), rects(&l)), (want.to_vec(), want.to_vec()));
         assert!(matches!(l.items.first(), Some(PaintItem::PushEffect(0))) && matches!(l.items.last(), Some(PaintItem::PopEffect)));
         let s = styles.get(a).unwrap();
         // As laid out, nothing moves; 30px instead of 10 is 40 more on the page.
-        let same = l.effects[0].placed(&s.transform.unwrap(), s.transform_origin).rect(want[1]);
+        let mut t = s.whole_transform().unwrap();
+        let same = l.effects[0].placed(&t, s.transform_origin).rect(want[1]);
         assert!((same.x - 30.0).abs() < 1e-3 && (same.w - 8.0).abs() < 1e-3);
-        let mut t = s.transform.unwrap();
-        t.tx.px = 30.0;
+        t.x.px = 30.0;
         assert!((l.effects[0].placed(&t, s.transform_origin).rect(want[1]).x - 70.0).abs() < 1e-3);
         assert_eq!(l.effects[0].bounds, want[0]);
     }

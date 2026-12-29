@@ -188,7 +188,8 @@ impl Item {
 
 /// The scene's items, in the order they are painted (each layer's quads and images, then
 /// its text, then what is over it).
-pub(crate) fn items(scene: &Scene, text: &mut TextSystem, scale: f32, seed: u64, out: &mut Vec<Item>) {
+/// `groups`: a number for what is in the picture of each group.
+pub(crate) fn items(scene: &Scene, text: &mut TextSystem, scale: f32, seed: u64, groups: &HashMap<u64, u64>, out: &mut Vec<Item>) {
     out.clear();
     for layer in scene.layers() {
         let mut images = layer.images.iter().peekable();
@@ -202,7 +203,12 @@ pub(crate) fn items(scene: &Scene, text: &mut TextSystem, scale: f32, seed: u64,
                 rest.floats(&d.radii);
                 rest.floats(&[d.opacity]);
                 rest.floats(&d.mask.map_or([-1.0; 4], Color::to_array));
-                let (edges, clip) = (box_of(d.rect, scale), box_of(d.clip, scale));
+                if let Some(t) = &d.turn {
+                    rest.add(groups.get(&d.id).copied().unwrap_or(0));
+                    rest.floats(&t.m);
+                    rest.floats(&[t.by, d.rect.w, d.rect.h]);
+                }
+                let (edges, clip) = (box_of(d.bounds(), scale), box_of(d.clip, scale));
                 let ink = cut([edges[0] - PX, edges[1] - PX, edges[2] + PX, edges[3] + PX], clip);
                 let more = if d.radii == [0.0; 4] { edges } else { box_of(d.round, scale) };
                 out.push(Item { edges, clip, more, rest: rest.0, ink, plain: false });
@@ -236,6 +242,15 @@ pub(crate) fn items(scene: &Scene, text: &mut TextSystem, scale: f32, seed: u64,
         }
         out.extend(layer.over.iter().map(|q| Item::quad(q, scale, seed)));
     }
+}
+
+/// A number for a picture of `items`, `size` pixels large.
+pub(crate) fn number(items: &[Item], size: (u32, u32), scale: f32, seed: u64) -> u64 {
+    let mut m = Mix(seed);
+    m.add(u64::from(size.0) << 32 | u64::from(size.1));
+    m.floats(&[scale]);
+    items.iter().for_each(|i| m.add(i.key((0, 0), None)));
+    m.0
 }
 
 /// Part of the picture that moves.

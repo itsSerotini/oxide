@@ -56,6 +56,12 @@ pub enum Pseudo {
     NthLastChild(i32, i32),
     NthOfType(i32, i32),
     NthLastOfType(i32, i32),
+    /// `:nth-child(… of S)`, or (`last`) `:nth-last-child(… of S)`.
+    NthOf {
+        step: (i32, i32),
+        of: Vec<Selector>,
+        last: bool,
+    },
     Root,
     Empty,
     AnyLink,
@@ -216,7 +222,7 @@ impl Compound {
         for p in &self.pseudos {
             s += match p {
                 Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Has(l) => max_spec(l),
-                Pseudo::Host(Some(l)) => B + max_spec(l),
+                Pseudo::Host(Some(l)) | Pseudo::NthOf { of: l, .. } => B + max_spec(l),
                 Pseudo::Where(_) | Pseudo::Anchor => 0,
                 _ => B,
             };
@@ -246,6 +252,33 @@ pub fn parse_list(input: &[CV]) -> Option<Vec<Selector>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The selectors of a rule in an `@scope`: what doesn't name `:scope` is looked for in it.
+pub fn parse_scoped(input: &[CV]) -> Option<Vec<Selector>> {
+    fn names_scope(c: &Compound) -> bool {
+        c.pseudos.iter().any(|p| match p {
+            Pseudo::Scope => true,
+            Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) | Pseudo::Host(Some(l)) | Pseudo::NthOf { of: l, .. } => {
+                l.iter().any(|s| s.compounds.iter().any(names_scope))
+            }
+            _ => false,
+        })
+    }
+    let scope = || {
+        let scope = parse_complex(&[CV::Token(Token::Colon), CV::Token(Token::Ident("scope".into()))]).expect("it is one");
+        Compound { pseudos: vec![Pseudo::Where(vec![scope])], ..Default::default() }
+    };
+    let one = |part: &[CV]| {
+        let part = trim(part);
+        match parse_complex(part) {
+            Some(s) if s.compounds.iter().any(names_scope) => Some(s),
+            _ => parse_after(part, Some(scope())),
+        }
+    };
+    let list: Vec<Selector> = input.split(|c| matches!(c, CV::Token(Token::Comma))).map(one).collect::<Option<_>>()?;
+    // (An empty one would be the scope alone.)
+    list.iter().all(|s| s.compounds.len() > 1 || s.compounds.iter().any(names_scope)).then_some(list)
+}
+
 /// How many compounds a selector may have (`a b c` has three).
 const MAX_COMPOUNDS: usize = 512;
 
@@ -264,7 +297,7 @@ fn parse_relative(input: &[CV]) -> Option<Vec<Selector>> {
     fn inner(p: &Pseudo) -> bool {
         match p {
             Pseudo::Has(_) => true,
-            Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(Some(l)) => {
+            Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(Some(l)) | Pseudo::NthOf { of: l, .. } => {
                 l.iter().any(|s| s.compounds.iter().any(|c| c.pseudos.iter().any(inner)))
             }
             _ => false,
@@ -533,13 +566,13 @@ fn parse_pseudo_fn(name: &str, args: &[CV]) -> Option<Pseudo> {
         "not" => Pseudo::Not(parse_list(trim(args))?),
         "is" | "matches" | "any" | "-webkit-any" => Pseudo::Is(parse_forgiving(trim(args))),
         "where" => Pseudo::Where(parse_forgiving(trim(args))),
-        "nth-child" => {
+        "nth-child" | "nth-last-child" => {
+            let last = name != "nth-child";
+            if let Some(at) = args.iter().position(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("of"))) {
+                return Some(Pseudo::NthOf { step: parse_nth(&args[..at])?, of: parse_list(trim(&args[at + 1..]))?, last });
+            }
             let (a, b) = parse_nth(args)?;
-            Pseudo::NthChild(a, b)
-        }
-        "nth-last-child" => {
-            let (a, b) = parse_nth(args)?;
-            Pseudo::NthLastChild(a, b)
+            if last { Pseudo::NthLastChild(a, b) } else { Pseudo::NthChild(a, b) }
         }
         "nth-of-type" => {
             let (a, b) = parse_nth(args)?;
@@ -617,7 +650,7 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
 
 /// The parent an ancestor combinator steps to: a shadow tree's top elements step to
 /// their host (so `:host .x` works); the shadow root stand-in itself is skipped.
-fn match_parent(doc: &Document, el: NodeId) -> Option<NodeId> {
+pub(crate) fn match_parent(doc: &Document, el: NodeId) -> Option<NodeId> {
     let p = doc.node(el).parent?;
     if let Some(h) = doc.shadow_host(p) {
         return Some(h);
@@ -718,6 +751,11 @@ impl Selector {
         self.pseudo_element.is_none() && self.matches_originating(doc, state, el)
     }
 
+    /// Whether rules with it are applied to anything: those of most pseudo-elements aren't.
+    pub fn is_applied(&self) -> bool {
+        matches!(self.pseudo_element, None | Some(PseudoElement::Before | PseudoElement::After | PseudoElement::Backdrop))
+    }
+
     /// Whether an element with these ancestors could match.
     pub fn could_match(&self, around: &Ancestors) -> bool {
         self.ancestors.iter().take_while(|b| **b != Ancestors::NO_BIT).all(|b| around.0[*b as usize / 64] >> (b % 64) & 1 == 1)
@@ -739,7 +777,9 @@ impl Selector {
     pub fn state_beyond_subject(&self) -> bool {
         self.compounds.iter().enumerate().any(|(i, c)| {
             c.pseudos.iter().any(|p| match p {
-                Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) => l.iter().any(Selector::is_state_dependent),
+                Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) | Pseudo::NthOf { of: l, .. } => {
+                    l.iter().any(Selector::is_state_dependent)
+                }
                 _ => i > 0 && pseudo_is_dynamic(p),
             })
         })
@@ -750,7 +790,7 @@ impl Selector {
     pub fn state_beyond_subtree(&self) -> bool {
         fn has(p: &Pseudo) -> bool {
             match p {
-                Pseudo::Has(l) => l.iter().any(Selector::is_state_dependent),
+                Pseudo::Has(l) | Pseudo::NthOf { of: l, .. } => l.iter().any(Selector::is_state_dependent),
                 Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(Selector::state_beyond_subtree),
                 _ => false,
             }
@@ -893,7 +933,9 @@ fn pseudo_is_dynamic(p: &Pseudo) -> bool {
         | Pseudo::FocusWithin
         | Pseudo::Fullscreen
         | Pseudo::Modal => true,
-        Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) => l.iter().any(Selector::is_state_dependent),
+        Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) | Pseudo::NthOf { of: l, .. } => {
+            l.iter().any(Selector::is_state_dependent)
+        }
         _ => false,
     }
 }
@@ -922,6 +964,11 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
         Pseudo::NthLastChild(a, b) => nth_matches(*a, *b, index_of(doc, el, true, false)),
         Pseudo::NthOfType(a, b) => nth_matches(*a, *b, index_of(doc, el, false, true)),
         Pseudo::NthLastOfType(a, b) => nth_matches(*a, *b, index_of(doc, el, true, true)),
+        Pseudo::NthOf { step, of, last } => {
+            let is = |n: NodeId| of.iter().any(|s| s.matches_in(doc, state, n));
+            let next = |n: NodeId| if *last { doc.next_element_sibling(n) } else { doc.prev_element_sibling(n) };
+            is(el) && nth_matches(step.0, step.1, 1 + std::iter::successors(next(el), |n| next(*n)).filter(|n| is(*n)).count() as i32)
+        }
         Pseudo::Root => doc.node(el).parent == Some(Document::ROOT),
         Pseudo::Empty => doc.children(el).all(|c| match &doc.node(c).data {
             NodeData::Text(t) => t.is_empty(),
