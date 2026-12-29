@@ -376,11 +376,6 @@ impl CustomProperties {
         Self { own: HashMap::new(), single: HashMap::new(), inherited: None, registered }
     }
 
-    /// What a child has that sets none.
-    fn passed_on(this: &Arc<Self>) -> Arc<Self> {
-        if this.single.is_empty() { this.clone() } else { Arc::new(Self::inherit(this)) }
-    }
-
     fn registration(&self, name: &str) -> Option<&Registration> {
         self.registered.as_ref()?.get(name).map(|r| &**r)
     }
@@ -611,7 +606,8 @@ pub struct ComputedStyle {
     pub counter_increment: crate::counters::Changes,
     pub counter_set: crate::counters::Changes,
     pub container_type: ContainerType,
-    pub container_name: Arc<[String]>,
+    /// `None`: none.
+    pub container_name: Option<Arc<[String]>>,
     /// The containers its children can ask about ([`crate::container`]).
     pub(crate) containers: Option<Arc<Container>>,
 }
@@ -766,7 +762,7 @@ impl ComputedStyle {
             counter_increment: None,
             counter_set: None,
             container_type: ContainerType::Normal,
-            container_name: no_names(),
+            container_name: None,
             containers: None,
         }
     }
@@ -1524,7 +1520,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             set!(s.z_index, if keyword(v).as_deref() == Some("auto") { Some(None) } else { values::number(v).map(|n| Some(n as i32)) })
         }
         "container-type" => set!(s.container_type, ContainerType::parse(v)),
-        "container-name" => set!(s.container_name, container::parse_names(v)),
+        "container-name" => set!(s.container_name, container::parse_names(v).map(|n| Some(n).filter(|n| !n.is_empty()))),
         "box-sizing" => set!(s.box_sizing, kw_enum(v, BoxSizing::parse)),
         "width" | "inline-size" => set!(s.width, sizing(v, ctx)),
         "height" | "block-size" => set!(s.height, sizing(v, ctx)),
@@ -2819,13 +2815,13 @@ fn units_in(containers: &Option<Arc<Container>>, root_font_size: f32, media: &cr
 
 /// Lets what is in the element `id` ask about it, if its style says so.
 fn make_container(s: &mut ComputedStyle, id: NodeId, sizes: &Sizes) {
-    if s.container_type == ContainerType::Normal && s.container_name.is_empty() {
+    if s.container_type == ContainerType::Normal && s.container_name.is_none() {
         return;
     }
     s.containers = Some(Arc::new(Container {
         node: id,
         kind: s.container_type,
-        names: s.container_name.clone(),
+        names: s.container_name.clone().unwrap_or_default(),
         size: sizes.get(&id).copied(),
         font_size: s.font_size,
         custom: s.custom.clone(),
@@ -2953,7 +2949,9 @@ fn cascade_one(
             map.set(&d.name, value);
         }
     }
-    s.custom = CustomProperties::passed_on(&parent.custom);
+    if !parent.custom.single.is_empty() && custom.is_none() {
+        s.custom = Arc::new(CustomProperties::inherit(&parent.custom));
+    }
     if let Some(mut map) = custom {
         // Resolve var() inside custom properties so lookups are flat. Inherited ones are.
         let resolved: Vec<_> = map
@@ -2994,7 +2992,11 @@ fn cascade_one(
     if is_root && s.dark {
         s.color = Rgba::WHITE;
     }
-    let start = decls.iter().any(|(_, d)| keyword(&d.value).is_some_and(|k| k.starts_with("revert"))).then(|| s.clone());
+    let reverts = |d: &Declaration| {
+        let word = values::single(&d.value).and_then(CV::ident);
+        word.is_some_and(|w| w.eq_ignore_ascii_case("revert") || w.eq_ignore_ascii_case("revert-layer"))
+    };
+    let start = decls.iter().any(|(_, d)| reverts(d)).then(|| s.clone());
     match &start {
         None => declare(&mut s, decls.iter().map(|d| d.1), parent, (units, &ctx.media), None, |_| {}, &mut |_, _| None),
         Some(start) => Reverting { start, parent, units, media: &ctx.media, left: MAX_REVERTED }.declare(&mut s, &decls),
@@ -3112,7 +3114,8 @@ fn declare<'a>(
     mut set_name: impl FnMut(&str),
     without: &mut dyn FnMut(&Declaration, bool) -> Option<Arc<ComputedStyle>>,
 ) {
-    let initial = ComputedStyle::initial();
+    static INITIAL: std::sync::LazyLock<ComputedStyle> = std::sync::LazyLock::new(ComputedStyle::initial);
+    let initial = &*INITIAL;
     // Two passes: font properties first, so em units elsewhere see the final font-size, and
     // `color`, so that others see that.
     for pass in 0..2 {
@@ -3185,7 +3188,7 @@ fn declare<'a>(
                     }
                     Some("initial") if name == "color" && s.dark => s.color = Rgba::WHITE,
                     Some("initial") => {
-                        copy_longhand(name, s, &initial);
+                        copy_longhand(name, s, initial);
                     }
                     Some("revert" | "revert-layer") if reverted.is_some() => {
                         let src = reverted.as_deref().expect("just seen");
@@ -3193,7 +3196,7 @@ fn declare<'a>(
                         s.inherits_more |= src.inherits_more;
                     }
                     Some("unset" | "revert" | "revert-layer") => {
-                        let src = if is_inherited(name) { parent } else { &initial };
+                        let src = if is_inherited(name) { parent } else { initial };
                         copy_longhand(name, s, src);
                     }
                     _ => {
@@ -3207,7 +3210,7 @@ fn declare<'a>(
                 set("background-color", &value);
                 for name in &BACKGROUND[1..] {
                     set_name(name);
-                    copy_longhand(name, s, &initial);
+                    copy_longhand(name, s, initial);
                 }
                 continue;
             }
@@ -4139,12 +4142,6 @@ mod supports_tests {
         assert!(!super::supports("clip-path", "inset(0 0 0 0)"));
         assert!(!super::supports("no-such-property", "1px"));
     }
-}
-
-/// The shared initial `container-name`.
-fn no_names() -> Arc<[String]> {
-    static N: OnceLock<Arc<[String]>> = OnceLock::new();
-    N.get_or_init(|| Arc::from([])).clone()
 }
 
 /// The shared initial `transition-*`/`animation-*` values.

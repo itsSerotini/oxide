@@ -500,8 +500,7 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "object-fit" => s.object_fit.as_str().into(),
         "object-position" => format!("{} {}", lp(s.object_position.0), lp(s.object_position.1)),
         "container-type" => s.container_type.as_str().into(),
-        "container-name" if s.container_name.is_empty() => "none".into(),
-        "container-name" => s.container_name.join(" "),
+        "container-name" => s.container_name.as_ref().map_or("none".into(), |n| n.join(" ")),
         "container" => match (property(s, "container-name", layout)?, s.container_type) {
             (name, ContainerType::Normal) => name,
             (name, kind) => format!("{name} / {}", kind.as_str()),
