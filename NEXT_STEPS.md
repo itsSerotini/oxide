@@ -156,7 +156,7 @@ Done on 2026-12-29, with all nine small fixes: [docs/history.md](docs/history.md
 | 26-E | Grid: no tracks before the first line, no baseline alignment, `auto-fit` keeps empty tracks, `fit-content()` is taken for `minmax(auto, …)`. Columns: no `break-before` and `break-after` |
 | 26-F | `@counter-style`: the long Chinese, Japanese and Korean styles count in plain numbers. `url()` in `content` shows nothing |
 | 26-G | A click on a turned box that is moving, and its `getBoundingClientRect`, go by where it will end up (like 17-E) |
-| 26-H | Styling a page for the first time takes 5% longer than before the phase (Wikipedia: 14 ms, it was 12). What takes it isn't known. A turned box is painted as a picture of its own: a page with hundreds of them wasn't measured |
+| 26-H | Styling a page for the first time takes 5% longer than before the phase (Wikipedia: 14 ms, it was 12). What takes it isn't known. A turned box is painted as a picture of its own. All of them together take 256 MB of graphics memory at most: past that they are painted coarser |
 | 26-I | `@media (scripting)` says that there are no scripts, though there are. `<style>` with an `@import` fires no `load` |
 
 ## Phase 27: Faster starts, less memory

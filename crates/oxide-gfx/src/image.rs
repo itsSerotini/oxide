@@ -132,6 +132,8 @@ pub(crate) struct ImagePipeline {
     frame: u64,
     /// What groups are painted in.
     format: wgpu::TextureFormat,
+    /// How much coarser than wanted groups are painted, so that there is room for all.
+    pub coarse: f32,
 }
 
 const ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
@@ -233,7 +235,19 @@ impl ImagePipeline {
         });
         let capacity = 64;
         let instances = Self::alloc(device, capacity);
-        Self { pipeline, halve, tex_layout, sampler, instances, capacity, count: 0, textures: HashMap::new(), frame: 0, format }
+        Self {
+            pipeline,
+            halve,
+            tex_layout,
+            sampler,
+            instances,
+            capacity,
+            count: 0,
+            textures: HashMap::new(),
+            frame: 0,
+            format,
+            coarse: 1.0,
+        }
     }
 
     fn alloc(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -356,7 +370,7 @@ impl ImagePipeline {
         let Some(t) = self.textures.get_mut(&d.id) else { return Instance::default() };
         t.last_used = self.frame;
         // Its last pixels may be more than it was to be.
-        let (by, px) = crate::scene::raster((d.rect.w, d.rect.h), scale * turn.by, side);
+        let (by, px) = crate::scene::raster((d.rect.w, d.rect.h), scale * turn.by * self.coarse, side);
         let (mut x, mut y) = (d.rect.x, d.rect.y);
         if turn.is_square() {
             // Sharp: each of its pixels on one of the screen's.
@@ -376,6 +390,17 @@ impl ImagePipeline {
     pub fn trim(&mut self) {
         let frame = self.frame;
         self.textures.retain(|_, t| t.last_used >= frame);
+    }
+
+    /// Drops the pictures of groups that this frame doesn't show, if they are too much with
+    /// the others.
+    pub fn trim_groups(&mut self) {
+        let of_group = |t: &GpuTexture| !t.texture.usage().contains(wgpu::TextureUsages::COPY_DST);
+        let all: u64 = self.textures.values().filter(|t| of_group(t)).map(bytes).sum();
+        if all > crate::scene::GROUPS_MOST {
+            let frame = self.frame;
+            self.textures.retain(|_, t| !of_group(t) || t.last_used >= frame);
+        }
     }
 
     /// How many bytes the textures take.

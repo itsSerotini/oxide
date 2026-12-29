@@ -273,10 +273,21 @@ impl Painter {
     /// Paints the pictures of `scene`'s groups that aren't there yet. `numbers` gets one
     /// for what is in each.
     fn groups(&mut self, text: &mut TextSystem, scene: &Scene, scale: f32, numbers: &mut HashMap<u64, u64>) {
+        if !scene.groups.is_empty() {
+            self.images.coarse = crate::scene::coarseness(scene, scale, self.device.limits().max_texture_dimension_2d);
+            self.paint_groups(text, scene, scale, numbers);
+        }
+        self.images.trim_groups();
+    }
+
+    fn paint_groups(&mut self, text: &mut TextSystem, scene: &Scene, scale: f32, numbers: &mut HashMap<u64, u64>) {
         let side = self.device.limits().max_texture_dimension_2d;
         for g in &scene.groups {
-            let (scale, size) = crate::scene::raster(g.size, scale * g.by, side);
-            self.groups(text, &g.scene, scale, numbers);
+            if numbers.len() >= crate::scene::MAX_GROUPS {
+                return;
+            }
+            let (scale, size) = crate::scene::raster(g.size, scale * g.by * self.images.coarse, side);
+            self.paint_groups(text, &g.scene, scale, numbers);
             let mut items = Vec::new();
             damage::items(&g.scene, text, scale, self.seed, numbers, &mut items);
             // (Text looks different when other fonts are there.)
@@ -808,6 +819,37 @@ mod tests {
         assert!((1..=3).contains(&edge), "{edge}");
         gfx.trim_images();
         assert_eq!(gfx.painter.images.count(), 1);
+    }
+
+    #[test]
+    fn groups_that_are_too_much_are_coarser() {
+        let _one = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut gfx) = pollster::block_on(Offscreen::new(64, 64, 1.0, true)) else { return };
+        let red = Color::rgba(1.0, 0.0, 0.0, 1.0);
+        // 100 pictures of 16 MB.
+        let mut scene = Scene::default();
+        for i in 0..100 {
+            let size = (2000.0, 2000.0);
+            scene.begin_group();
+            scene.layer(0).under.push(Quad::rect(Rect::new(0.0, 0.0, 1000.0, 2000.0), red));
+            let (inner, id) = (scene.end_group(), 1 << 60 | i);
+            let turn = Some(crate::Turn { m: [0.0, 1.0, -1.0, 0.0], by: 1.0 });
+            let rect = Rect::new(50.0, -980.0, size.0, size.1);
+            let d = ImageDraw { id, turn, clip: Rect::EVERYTHING, pixels: [].into(), ..picture(id, 1, |_, _| [0; 4], rect) };
+            scene.layer(0).images.push((0, d));
+            scene.groups.push(crate::Group { id, scene: inner, size, by: 1.0 });
+        }
+        let at = paint(&mut gfx, &scene);
+        assert_eq!((at(20, 5), at(20, 40), at(60, 5)), ([255, 0, 0, 255], [255; 4], [255; 4]), "each is where it was");
+        assert!(gfx.painter.images.held() <= crate::scene::GROUPS_MOST);
+        // The next ones take their place at once.
+        scene.groups.iter_mut().for_each(|g| g.id += 1000);
+        scene.layer(0).images.iter_mut().for_each(|(_, d)| d.id += 1000);
+        let _ = paint(&mut gfx, &scene);
+        assert!(gfx.painter.images.held() <= 2 * crate::scene::GROUPS_MOST);
+        scene.clear();
+        let _ = paint(&mut gfx, &scene);
+        assert!(gfx.painter.images.held() <= crate::scene::GROUPS_MOST);
     }
 
     /// Scrolls and changes random scenes; each picture made from the last one has to be

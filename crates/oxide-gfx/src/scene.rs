@@ -304,6 +304,35 @@ pub(crate) fn raster((w, h): (f32, f32), scale: f32, side: u32) -> (f32, (u32, u
     (scale, (px(w), px(h)))
 }
 
+/// Bytes the pictures of all groups may take: if they would take more, they are coarser.
+pub(crate) const GROUPS_MOST: u64 = 256 << 20;
+/// Most groups in a scene: the others aren't painted.
+pub(crate) const MAX_GROUPS: usize = 10_000;
+
+/// How many bytes the pictures of `scene`'s groups take.
+fn groups_size(scene: &Scene, scale: f32, coarse: f32, side: u32) -> u64 {
+    let size = |g: &Group| {
+        let (scale, px) = raster(g.size, scale * g.by * coarse, side);
+        u64::from(px.0) * u64::from(px.1) * 4 + groups_size(&g.scene, scale, coarse, side)
+    };
+    scene.groups.iter().map(size).sum()
+}
+
+/// How much coarser the groups have to be to have room. In steps, so that pictures stay
+/// while things move.
+pub(crate) fn coarseness(scene: &Scene, scale: f32, side: u32) -> f32 {
+    // (A pixel each is the least there is, and there are only so many of them.)
+    let steps = std::iter::successors(Some(1.0f32), |c| Some(c * 0.75)).take(24);
+    let mut last = 1.0;
+    for coarse in steps {
+        last = coarse;
+        if groups_size(scene, scale, coarse, side) <= GROUPS_MOST {
+            break;
+        }
+    }
+    last
+}
+
 impl Scene {
     /// Empties the scene but keeps every allocation for the next frame.
     pub fn clear(&mut self) {
