@@ -712,7 +712,8 @@ pub fn paint(
     // Open spaces: the clip and the move around each, and which one to draw scrollbars
     // for, how opaque.
     type Bars = Option<(usize, f32)>;
-    let mut open: Vec<(Rect, (f32, f32), Bars, Option<Box<Around>>)> = Vec::new();
+    type Open = (Rect, (f32, f32), Bars, Option<Box<Around>>);
+    let mut open: Vec<Open> = Vec::new();
     let turns = ui.turns();
     // How the painter turns boxes now, by the space they make; the boxes of the turned parts
     // that are open; and how many parts each is drawn in.

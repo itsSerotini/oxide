@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use oxide_css::grid::{Breadth, GridLine, Repeat, Track, TrackEntry, Tracks};
-use oxide_css::style::{Alignment, Display, Overflow};
+use oxide_css::style::{Alignment, Display, Overflow, Position};
 use oxide_css::values::{ContentSize, LengthPercentage as LP, LengthPercentageAuto as LPA};
 
 use super::{Bfc, Ctx, border, border_box_height, border_box_width, gap, margins, padding, scrolls};
@@ -172,6 +172,30 @@ fn expand<'a>(list: &'a [TrackEntry], available: Option<f32>, gap: f32) -> (Vec<
         }
     }
     (out, names)
+}
+
+/// The lines around an absolutely positioned child on one axis, of a grid with so many
+/// `tracks`, `explicit` of them said. `None`: the edge of the grid (§9.1).
+fn lines_around(start: &GridLine, end: &GridLine, explicit: usize, tracks: usize, names: &Names<'_>) -> (Option<usize>, Option<usize>) {
+    let line = |l: &GridLine, is_end: bool| {
+        let at = match l {
+            GridLine::Line(n) if *n > 0 => (*n - 1) as usize,
+            GridLine::Line(n) => (explicit + 1).checked_sub(n.unsigned_abs() as usize)?,
+            GridLine::Name(name) => names.side(name, is_end).unwrap_or_else(|| names.line(name, 1, explicit)),
+            GridLine::Nth(n, name) => names.line(name, *n, explicit),
+            _ => return None,
+        };
+        // Lines that aren't there don't count.
+        (at <= tracks).then_some(at)
+    };
+    let spans = |l: &GridLine| if let GridLine::Span(n) = l { Some(*n as usize) } else { None };
+    match (line(start, false), line(end, true)) {
+        (Some(s), Some(e)) if s > e => (Some(e), Some(s)),
+        (Some(s), Some(e)) if s == e => (Some(s), (s < tracks).then_some(s + 1)),
+        (Some(s), None) => (Some(s), spans(end).and_then(|n| s.checked_add(n)).filter(|e| *e <= tracks)),
+        (None, Some(e)) => (spans(start).and_then(|n| e.checked_sub(n)), Some(e)),
+        lines => lines,
+    }
 }
 
 /// Resolves one axis of an item's placement against the explicit grid. Returns the
@@ -487,6 +511,8 @@ struct Placed<'t> {
     row_names: Names<'t>,
     /// How many columns and rows the lists make.
     listed: [usize; 2],
+    /// The same, with those of named areas.
+    explicit: [usize; 2],
 }
 
 impl Placed<'_> {
@@ -663,7 +689,7 @@ fn place<'t>(b: &'t LayoutBox, content_w: Option<f32>, spec_h: Option<f32>, arou
     let n_rows = placed.iter().map(|a| a.rows.end).max().unwrap_or(0).max(explicit_rows);
     cols = (0..n_cols).map(|i| track_at(&cols[..explicit_cols], &s.grid_auto_columns, i)).collect();
     rows = (0..n_rows).map(|i| track_at(&rows[..explicit_rows], &s.grid_auto_rows, i)).collect();
-    Placed { items, areas: placed, cols, rows, col_names, row_names, listed }
+    Placed { items, areas: placed, cols, rows, col_names, row_names, listed, explicit: [explicit_cols, explicit_rows] }
 }
 
 /// What items ask of tracks: those in one alone, and those over several.
@@ -1008,13 +1034,26 @@ impl<'t> Ctx<'t, '_> {
         let mut asked = Asked::new(n_rows);
         let frags = self.ask_rows(b, &columns, (col_gap, row_gap), content_w, Default::default(), &mut asked);
         let Columns { placed: Placed { items, areas, rows, .. }, sizes: col_sizes, x: col_x } = &columns;
+        let mut own_height = None;
         let row_sizes = match shared_rows {
             Some(r) => r.sizes.clone(),
             None => {
                 let basis = spec_h.unwrap_or(0.0);
-                let contrib = asked.spread(rows, row_gap, basis);
-                let space = spec_h.map(|h| (h - row_gap * (n_rows.saturating_sub(1)) as f32).max(0.0));
-                size_tracks(rows, &contrib, space, basis, stretches(s.align_content))
+                let gaps = row_gap * (n_rows.saturating_sub(1)) as f32;
+                let shares = |b: Breadth| matches!(b, Breadth::Fixed(l) if l.percent != 0.0);
+                if spec_h.is_none() && rows.iter().any(|t| shares(t.min) || shares(t.max)) {
+                    // Shares of a height that goes by the rows: they are `auto` to find it,
+                    // and then a share of that.
+                    let auto = |b: Breadth| if shares(b) { Breadth::Auto } else { b };
+                    let first: Vec<Track> = rows.iter().map(|t| Track { min: auto(t.min), max: auto(t.max) }).collect();
+                    let contrib = asked.spread(&first, row_gap, 0.0);
+                    let total: f32 = size_tracks(&first, &contrib, None, 0.0, false).iter().sum();
+                    own_height = Some(total + gaps);
+                    size_tracks(rows, &contrib, Some(total), total + gaps, false)
+                } else {
+                    let contrib = asked.spread(rows, row_gap, basis);
+                    size_tracks(rows, &contrib, spec_h.map(|h| (h - gaps).max(0.0)), basis, stretches(s.align_content))
+                }
             }
         };
         let row_y = track_offsets(&row_sizes, row_gap, spec_h.filter(|_| shared_rows.is_none()), s.align_content);
@@ -1085,10 +1124,29 @@ impl<'t> Ctx<'t, '_> {
             }
             frag.inside().children.push(f);
         }
+        if frag.contains_absolute {
+            // Its lines are where such children count from, if they name any.
+            let p = &columns.placed;
+            let side = |l: Option<usize>, is_end: bool, at: &[f32], sizes: &[f32], from: f32| {
+                let l = l.filter(|_| !sizes.is_empty())?;
+                let last = sizes.len() - 1;
+                Some(from + if is_end && l > 0 || l > last { at[l.max(1) - 1] + sizes[l.max(1) - 1] } else { at[l] })
+            };
+            for c in b.children.iter().filter(|c| c.style.position == Position::Absolute) {
+                let st = &c.style;
+                let (x0, x1) = lines_around(&st.grid_column_start, &st.grid_column_end, p.explicit[0], p.cols.len(), &p.col_names);
+                let (y0, y1) = lines_around(&st.grid_row_start, &st.grid_row_end, p.explicit[1], n_rows, &p.row_names);
+                if [x0, x1, y0, y1].iter().any(Option::is_some) {
+                    let x = |l, end| side(l, end, col_x, col_sizes, off.0);
+                    let y = |l, end| side(l, end, &row_y, &row_sizes, off.1);
+                    self.grid_areas.insert(c.order, [y(y0, false), x(x1, true), y(y1, true), x(x0, false)]);
+                }
+            }
+        }
         frag.grid = Some(Arc::new(Tracks { columns: col_sizes.clone(), rows: row_sizes.clone(), listed: columns.placed.listed }));
         let used = row_sizes.iter().sum::<f32>() + row_gap * (n_rows.saturating_sub(1)) as f32;
         let end = row_y.last().zip(row_sizes.last()).map_or(0.0, |(y, h)| y + h);
-        used.max(end)
+        own_height.unwrap_or(used.max(end))
     }
 
     /// Makes an item `w` by `h`, in an area this large.

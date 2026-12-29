@@ -236,9 +236,10 @@ fn languages_come_and_go() {
 /// What CSS runs has objects as well, and a script plays them.
 #[test]
 fn css_animations_are_listed_and_played() {
-    let mut r =
-        rt("<style>@keyframes k { from { left: 0px } to { left: 100px } } #a { position: absolute; left: 3px; animation: k 100s linear -20s }\
-        #b { opacity: 0; transition: opacity 10s linear }</style><div id=a></div><div id=b></div>");
+    let mut r = rt(
+        "<style>@keyframes k { from { left: 0px } to { left: 100px } } #a { position: absolute; left: 3px; animation: k 100s linear -20s }\
+        #b { opacity: 0; transition: opacity 10s linear }</style><div id=a></div><div id=b></div>",
+    );
     run(&mut r, "css(b, 'opacity'); b.style.opacity = 1; window.t = document.getAnimations(); window.k = a.getAnimations()[0]");
     expect(
         &mut r,

@@ -22,6 +22,8 @@ pub struct Used {
     pub gaps: Option<[f32; 4]>,
     /// An item of a flex container or grid.
     pub item: bool,
+    /// It is in something that isn't there (`display: none`).
+    pub hidden: bool,
     /// Its tracks, if it is a grid.
     pub tracks: Option<std::sync::Arc<crate::grid::Tracks>>,
 }
@@ -54,13 +56,13 @@ pub const PROPERTIES: &[&str] = &[
     "border-bottom-style",
     "border-bottom-width",
     "border-collapse",
-    "border-spacing",
     "border-left-color",
     "border-left-style",
     "border-left-width",
     "border-right-color",
     "border-right-style",
     "border-right-width",
+    "border-spacing",
     "border-top-color",
     "border-top-left-radius",
     "border-top-right-radius",
@@ -392,7 +394,12 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
     };
     let padding = |v: LP| if boxed { used(v, cw) } else { lp(v) };
     let max = |v: Option<LP>| v.map_or_else(|| "none".into(), lp);
-    let min = |v: LPA| if v.is_auto() && s.display != Display::None && !layout.item { "0px".into() } else { lpa(v) };
+    // (`auto` stays for what it means something to, if there is a box.)
+    let keeps_auto = s.aspect_ratio.ratio.is_some() || layout.item && !matches!(s.position, Position::Absolute | Position::Fixed);
+    let min = |v: LPA| {
+        let boxed = !matches!(s.display, Display::None | Display::Contents) && !layout.hidden;
+        if v.is_auto() && !(boxed && keeps_auto) { "0px".into() } else { lpa(v) }
+    };
     let track_list = |list: &[crate::grid::TrackEntry], columns: bool| {
         let grid = matches!(s.display, Display::Grid | Display::InlineGrid);
         let used = layout.tracks.as_deref().filter(|_| grid);

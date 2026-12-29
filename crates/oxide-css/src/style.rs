@@ -2390,49 +2390,68 @@ impl Styles {
         StylesOrigin(self.sheets.clone(), self.shadow.clone(), self.media)
     }
 
-    /// The `@keyframes` that apply, of the page and of each shadow tree. Of two with one
-    /// name, the later counts.
+    /// The `@keyframes` that apply, of the page and of each shadow tree.
     pub(crate) fn keyframes(&self) -> crate::animate::Keyframes {
-        fn walk(rules: &[Rule], media: &crate::media::MediaContext, out: &mut HashMap<String, Arc<[crate::parser::Keyframe]>>) {
-            for r in rules {
-                match r {
-                    Rule::Keyframes(name, frames) => {
-                        out.insert(name.clone(), frames.clone());
-                    }
-                    r => walk(r.inside_for(media), media, out),
-                }
-            }
-        }
-        let all = |sheets: &mut dyn Iterator<Item = &Stylesheet>| {
-            let mut out = HashMap::new();
-            sheets.filter(|s| s.applies(&self.media)).for_each(|s| walk(&s.rules, &self.media, &mut out));
-            out
-        };
+        let pick = |r: &Rule| if let Rule::Keyframes(name, frames) = r { Some((name.clone(), frames.clone())) } else { None };
         let mut shadow = HashMap::new();
         for (root, l) in self.shadow.iter() {
-            let named = all(&mut l.iter().map(|s| &**s));
+            let named = self.named(l.iter().map(|s| &**s), pick);
             if !named.is_empty() {
                 shadow.insert(*root, named);
             }
         }
-        crate::animate::Keyframes { page: all(&mut self.sheets.iter()), shadow }
+        crate::animate::Keyframes { page: self.named(self.sheets.iter(), pick), shadow }
     }
 
-    /// The page's `@counter-style`s. Of two with one name, the later counts.
+    /// The page's `@counter-style`s.
     pub fn counter_styles(&self) -> crate::counters::CounterStyles {
-        fn walk(rules: &[Rule], media: &crate::media::MediaContext, out: &mut crate::counters::CounterStyles) {
+        let pick = |r: &Rule| if let Rule::CounterStyle(name, style) = r { Some((name.clone(), style.clone())) } else { None };
+        crate::counters::CounterStyles(self.named(self.sheets.iter(), pick))
+    }
+
+    /// The rules of a kind that give something a name. Of two with one name, the one in the
+    /// stronger layer counts, or else the later one.
+    fn named<'a, T>(
+        &self,
+        sheets: impl Iterator<Item = &'a Stylesheet>,
+        pick: impl Fn(&Rule) -> Option<(String, T)>,
+    ) -> HashMap<String, T> {
+        struct Walk<T> {
+            layers: LayerOrder,
+            found: Vec<(u32, String, T)>,
+        }
+        fn walk<T>(
+            w: &mut Walk<T>,
+            rules: &[Rule],
+            layer: u32,
+            media: &crate::media::MediaContext,
+            pick: &dyn Fn(&Rule) -> Option<(String, T)>,
+        ) {
             for r in rules {
                 match r {
-                    Rule::CounterStyle(name, style) => {
-                        out.0.insert(name.clone(), style.clone());
+                    Rule::Layer { name, rules } => {
+                        let layer = w.layers.find(layer, name);
+                        walk(w, rules, layer, media, pick);
                     }
-                    r => walk(r.inside_for(media), media, out),
+                    Rule::Layers(names) => names.iter().for_each(|n| {
+                        w.layers.find(layer, n);
+                    }),
+                    r => {
+                        w.found.extend(pick(r).map(|(name, x)| (layer, name, x)));
+                        walk(w, r.inside_for(media), layer, media, pick);
+                    }
                 }
             }
         }
-        let mut out = Default::default();
-        self.sheets.iter().filter(|s| s.applies(&self.media)).for_each(|s| walk(&s.rules, &self.media, &mut out));
-        out
+        let mut w = Walk { layers: LayerOrder::default(), found: Vec::new() };
+        for s in sheets.filter(|s| s.applies(&self.media)) {
+            let layer = if s.layer.is_empty() { 0 } else { w.layers.find(0, &s.layer) };
+            walk(&mut w, &s.rules, layer, &self.media, &pick);
+        }
+        let places = w.layers.places();
+        let place = |l: u32| places.get(l as usize).copied().unwrap_or(LayerOrder::NONE);
+        w.found.sort_by_key(|(l, _, _)| place(*l));
+        w.found.into_iter().map(|(_, name, x)| (name, x)).collect()
     }
 
     /// The pseudo-elements there are.

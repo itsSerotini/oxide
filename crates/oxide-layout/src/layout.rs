@@ -128,6 +128,7 @@ fn lay_out(
         clamp: None,
         forced_h: None,
         subgrids: HashMap::new(),
+        grid_areas: HashMap::new(),
         redoing: 0,
         redone: 0,
         redo_limit: 4 * stats.boxes + 64,
@@ -908,6 +909,9 @@ struct Ctx<'t, 'm> {
     forced_h: Option<f32>,
     /// The tracks that subgrids get, by the number of their box.
     subgrids: HashMap<u32, std::rc::Rc<grid::Around>>,
+    /// Where the lines are that absolutely positioned children of a grid name (top, right,
+    /// bottom, left, in the grid's border box), by the number of their box.
+    grid_areas: HashMap<u32, [Option<f32>; 4]>,
     /// How many second passes the current box is inside of, the boxes laid out in such
     /// passes so far, and how many of those there may be.
     redoing: u32,
@@ -1550,6 +1554,13 @@ impl<'t> Ctx<'t, '_> {
         }
         for b in pending {
             let at = statics.get(&b.order).copied();
+            let cb = match self.grid_areas.remove(&b.order) {
+                Some([t, r, bo, l]) => {
+                    let (x, y) = (l.unwrap_or(cb.x), t.unwrap_or(cb.y));
+                    Rect::new(x, y, (r.unwrap_or(cb.right()) - x).max(0.0), (bo.unwrap_or(cb.bottom()) - y).max(0.0))
+                }
+                None => cb,
+            };
             let f = self.absolute(b, cb, at);
             frag.inside().children.push(f);
         }
@@ -3277,6 +3288,24 @@ mod tests {
         let p = places(html, css, 300.0);
         assert_eq!((p["b"].0, p["b"].2), (84.0, 216.0));
         assert_eq!((p["d"].0, p["d"].2, p["c"].2), (84.0, 216.0, 80.0));
+    }
+
+    #[test]
+    fn rows_can_be_shares_of_a_height_they_make() {
+        let html = "<!doctype html><body style='margin:0'><div id=g><p id=a></p><p id=b></p></div>";
+        let p = places(html, "p{margin:0;height:50px} #b{height:auto} #g{display:grid;grid-template-rows:60% 20px}", 100.0);
+        assert_eq!((p["g"].3, p["b"].1, p["b"].3), (70.0, 42.0, 20.0));
+    }
+
+    #[test]
+    fn absolute_children_of_a_grid_go_by_its_lines() {
+        let html = "<!doctype html><body style='margin:0'><div class=g><p></p><b id=a></b><b id=b></b><b id=c></b></div>";
+        let css = ".g{display:grid;position:relative;grid-template-columns:[l] 50px [m] 100px;grid-template-rows:20px 30px;gap:10px;padding:5px;width:200px}
+                   p{margin:0} b{position:absolute;inset:0} #a{grid-column:m} #b{grid-area:2/1/auto/-2;left:3px} #c{grid-column:2/9;grid-row:nobody}";
+        let p = places(html, css, 400.0);
+        assert_eq!(p["a"], (65.0, 0.0, 100.0, 70.0));
+        assert_eq!(p["b"], (8.0, 35.0, 47.0, 35.0));
+        assert_eq!(p["c"], (65.0, 0.0, 145.0, 70.0), "lines that aren't there are the edge");
     }
 
     #[test]

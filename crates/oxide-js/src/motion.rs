@@ -85,7 +85,7 @@ impl State {
         let styled = self.styled_document();
         let m = &mut self.motion;
         m.updates += 1;
-        let document = document.or_else(|| m.told.take().map(|t| t.0)).or_else(|| styled);
+        let document = document.or_else(|| m.told.take().map(|t| t.0)).or(styled);
         m.told = document.map(|d| (d, self.estate, sheets));
         let scripts = std::mem::take(&mut m.news.1).then(|| m.scripts_now(clock()));
         MotionNews { seen: std::mem::take(&mut m.seen).into_iter().collect(), scripts, controls: std::mem::take(&mut m.controls) }

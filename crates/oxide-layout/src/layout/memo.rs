@@ -318,6 +318,7 @@ mod tests {
         "grid-column:span 2",
         "columns:2;column-rule:1px solid",
         "columns:60px;gap:5px;height:90px",
+        "position:absolute;grid-area:1 / 2 / 2 / span 1;right:0",
         "column-span:all;padding:2px",
         "break-inside:avoid;border:2px solid;background:lime",
         "min-width:min-content",

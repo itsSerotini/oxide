@@ -677,6 +677,15 @@ mod tests {
     }
 
     #[test]
+    fn the_style_in_the_strongest_layer_counts() {
+        let css = "@layer b, a; @layer a { @counter-style x { symbols: A } } @layer b { @counter-style x { symbols: B } }
+                   @counter-style y { symbols: C } @layer a { @counter-style y { symbols: D } }";
+        let doc = oxide_html::parse("");
+        let s = crate::compute_styles(&doc, &[&parse_stylesheet(css)], &Default::default()).counter_styles();
+        assert_eq!([s.text(1, &named("x")), s.text(1, &named("y"))], ["A", "C"]);
+    }
+
+    #[test]
     fn descriptors_have_one_form() {
         let of = |css: &str| descriptors(css).into_iter().map(|(n, v)| format!("{n}: {v}")).collect::<Vec<_>>().join("; ");
         assert_eq!(

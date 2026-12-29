@@ -281,8 +281,14 @@ impl State {
         // The properties that say `auto` for items only.
         let min = matches!(name, "min-width" | "min-height" | "min-inline-size" | "min-block-size");
         if min || goes_by_layout(style, name) {
-            let up = self.doc.flat_parent(id);
-            let up = up.and_then(|p| self.styles.style(&self.doc, self.estate, p)).map(|s| s.display);
+            let mut around = self.doc.flat_parent(id);
+            let mut up = None;
+            while let Some(n) = around {
+                let display = self.styles.style(&self.doc, self.estate, n).map(|s| s.display);
+                up = up.or(display.filter(|d| *d != Display::Contents));
+                used.hidden |= display == Some(Display::None);
+                around = self.doc.flat_parent(n).filter(|_| min && !used.hidden || up.is_none());
+            }
             used.item = matches!(up, Some(Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
         }
         if !goes_by_layout(style, name) {
@@ -299,7 +305,7 @@ impl State {
         let mut around = Some(id);
         let block = loop {
             around = around.and_then(|n| self.doc.flat_parent(n)).filter(|n| self.doc.element(*n).is_some());
-            let Some(n) = around.filter(|_| style.position != Position::Fixed) else {
+            let Some(n) = around else {
                 break oxide_layout::Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
             };
             let (Some(s), Some(b)) = (self.styles.style(&self.doc, self.estate, n), self.box_now(n)) else { continue };
@@ -307,8 +313,8 @@ impl State {
             let inner = |l: f32, t: f32, r: f32, bo: f32| {
                 oxide_layout::Rect::new(b.x + l, b.y + t, (b.w - l - r).max(0.0), (b.h - t - bo).max(0.0))
             };
-            if style.position == Position::Absolute {
-                if s.position != Position::Static || s.transform.is_some() {
+            if matches!(style.position, Position::Absolute | Position::Fixed) {
+                if s.is_transformed() || style.position == Position::Absolute && s.position != Position::Static {
                     break inner(bw.left, bw.top, bw.right, bw.bottom);
                 }
             } else if !matches!(s.display, Display::Inline | Display::Contents) {

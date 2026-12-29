@@ -56,12 +56,11 @@ fn each_root(
     test: &mut dyn FnMut(Option<NodeId>, u32) -> bool,
 ) -> bool {
     let Some((scope, outer)) = scopes(within).next() else { return test(state.scope, u32::MAX) };
-    let mut steps = 0;
     // (Rules that belong to no element hold for the page itself, which isn't one either.)
     let page =
         |n: NodeId| (scope.start.is_none() && owner.is_none() && doc.node(n).parent == Some(Document::ROOT)).then_some(Document::ROOT);
     let up = |n: &NodeId| if *n == Document::ROOT { None } else { match_parent(doc, *n).or_else(|| page(*n)) };
-    for root in std::iter::successors(Some(el), up) {
+    for (steps, root) in (0..).zip(std::iter::successors(Some(el), up)) {
         if *work == 0 {
             return false;
         }
@@ -86,7 +85,6 @@ fn each_root(
                 return true;
             }
         }
-        steps += 1;
     }
     false
 }
