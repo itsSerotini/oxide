@@ -225,12 +225,7 @@ keyword_enum!(TextTransform { None = "none", Uppercase = "uppercase", Lowercase 
 keyword_enum!(WhiteSpace {
     Normal = "normal", Pre = "pre", Nowrap = "nowrap", PreWrap = "pre-wrap", PreLine = "pre-line", BreakSpaces = "break-spaces",
 } default Normal);
-keyword_enum!(ListStyleType {
-    None = "none", Disc = "disc", Circle = "circle", Square = "square", Decimal = "decimal",
-    DecimalLeadingZero = "decimal-leading-zero", LowerAlpha = "lower-alpha", UpperAlpha = "upper-alpha",
-    LowerLatin = "lower-latin", UpperLatin = "upper-latin", LowerRoman = "lower-roman", UpperRoman = "upper-roman",
-    DisclosureOpen = "disclosure-open", DisclosureClosed = "disclosure-closed",
-} default Disc);
+pub use crate::counters::ListStyleType;
 keyword_enum!(ListStylePosition { Outside = "outside", Inside = "inside" } default Outside);
 keyword_enum!(FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse" } default Row);
 keyword_enum!(FlexWrap { Nowrap = "nowrap", Wrap = "wrap", WrapReverse = "wrap-reverse" } default Nowrap);
@@ -552,7 +547,10 @@ pub struct ComputedStyle {
 
     pub custom: Arc<CustomProperties>,
     /// Generated content (`::before`/`::after`); `None` for `normal`/`none`.
-    pub content: Option<Arc<str>>,
+    pub content: Option<Arc<[crate::counters::Part]>>,
+    pub counter_reset: crate::counters::Changes,
+    pub counter_increment: crate::counters::Changes,
+    pub counter_set: crate::counters::Changes,
     pub container_type: ContainerType,
     pub container_name: Arc<[String]>,
     /// The containers its children can ask about ([`crate::container`]).
@@ -705,6 +703,9 @@ impl ComputedStyle {
             column_gap: None,
             custom: Arc::default(),
             content: None,
+            counter_reset: None,
+            counter_increment: None,
+            counter_set: None,
             container_type: ContainerType::Normal,
             container_name: no_names(),
             containers: None,
@@ -735,7 +736,7 @@ impl ComputedStyle {
             word_break_all: parent.word_break_all,
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
-            list_style_type: parent.list_style_type,
+            list_style_type: parent.list_style_type.clone(),
             list_style_position: parent.list_style_position,
             border_spacing: parent.border_spacing,
             border_collapse: parent.border_collapse,
@@ -818,6 +819,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "column-count" => column_count, "column-width" => column_width, "column-fill" => column_fill_auto, "column-span" => column_span_all,
         "column-rule-width" => column_rule_width, "column-rule-style" => column_rule_style, "column-rule-color" => column_rule_color,
         "break-inside" => break_inside_avoid, "content" => content,
+        "counter-reset" => counter_reset, "counter-increment" => counter_increment, "counter-set" => counter_set,
     )
 }
 
@@ -1134,7 +1136,7 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
                 let kw = c.ident().map(str::to_ascii_lowercase);
                 match kw.as_deref() {
                     Some("inside" | "outside") => out.push(("list-style-position".into(), pair(c))),
-                    Some(k) if ListStyleType::parse(k).is_some() => out.push(("list-style-type".into(), pair(c))),
+                    _ if ListStyleType::parse(c).is_some() => out.push(("list-style-type".into(), pair(c))),
                     _ => {} // list-style-image
                 }
             }
@@ -1671,7 +1673,10 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "outline-offset" => set!(s.outline_offset, values::single(v).and_then(|c| values::length_px(c, ctx))),
         // `cursor: url(x.cur), pointer`: the keyword fallback is what we can show.
         "cursor" => set!(s.cursor, significant(v).filter_map(|c| c.ident()).last().and_then(|k| Cursor::parse(&k.to_ascii_lowercase()))),
-        "list-style-type" => set!(s.list_style_type, kw_enum(v, ListStyleType::parse)),
+        "list-style-type" => set!(s.list_style_type, values::single(v).and_then(ListStyleType::parse)),
+        "counter-reset" => set!(s.counter_reset, crate::counters::changes(v, 0)),
+        "counter-increment" => set!(s.counter_increment, crate::counters::changes(v, 1)),
+        "counter-set" => set!(s.counter_set, crate::counters::changes(v, 0)),
         "list-style-position" => set!(s.list_style_position, kw_enum(v, ListStylePosition::parse)),
         "border-collapse" => set!(
             s.border_collapse,
@@ -1729,8 +1734,15 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "row-gap" => set!(s.row_gap, if keyword(v).as_deref() == Some("normal") { Some(None) } else { lp(v).map(Some) }),
         "column-gap" => set!(s.column_gap, if keyword(v).as_deref() == Some("normal") { Some(None) } else { lp(v).map(Some) }),
         "content" => {
+            use crate::counters::Part;
             let mut text = String::new();
+            let mut parts = Vec::new();
             let mut any = false;
+            let next = |text: &mut String, parts: &mut Vec<Part>| {
+                if !text.is_empty() {
+                    parts.push(Part::Text(std::mem::take(text).into()));
+                }
+            };
             for c in significant(v) {
                 match c {
                     CV::Token(Token::String(s)) => {
@@ -1752,12 +1764,21 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                         }
                         _ => any = true,
                     },
-                    // url(), counter(), attr(): valid, but not rendered yet.
+                    CV::Function { name, args } if name.eq_ignore_ascii_case("counter") || name.eq_ignore_ascii_case("counters") => {
+                        let Some(c) = crate::counters::counter(name, args) else { return false };
+                        next(&mut text, &mut parts);
+                        parts.push(c);
+                        any = true;
+                    }
+                    // What comes after it is said instead of it.
+                    CV::Token(Token::Delim('/')) => break,
+                    // url(): valid, but not rendered yet.
                     _ => any = true,
                 }
             }
             if any {
-                s.content = Some(Arc::from(text.as_str()));
+                next(&mut text, &mut parts);
+                s.content = Some(parts.into());
             }
             any
         }
@@ -2144,7 +2165,7 @@ impl<'a> RuleIndex<'a> {
                         self.layers.find(from.layer, n);
                     }
                 }
-                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => {}
+                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) | Rule::CounterStyle(..) => {}
             }
         }
     }
@@ -2335,6 +2356,11 @@ impl Styles {
         self.styles.get(id.index()).and_then(|s| s.as_ref())
     }
 
+    /// Those of all elements.
+    pub fn all(&self) -> impl Iterator<Item = &ComputedStyle> {
+        self.styles.iter().flatten().map(|s| &**s)
+    }
+
     /// The `::before` pseudo-element's style, if it generates content.
     pub fn before(&self, id: NodeId) -> Option<&Arc<ComputedStyle>> {
         self.before.get(&id)
@@ -2390,6 +2416,23 @@ impl Styles {
             }
         }
         crate::animate::Keyframes { page: all(&mut self.sheets.iter()), shadow }
+    }
+
+    /// The page's `@counter-style`s. Of two with one name, the later counts.
+    pub fn counter_styles(&self) -> crate::counters::CounterStyles {
+        fn walk(rules: &[Rule], media: &crate::media::MediaContext, out: &mut crate::counters::CounterStyles) {
+            for r in rules {
+                match r {
+                    Rule::CounterStyle(name, style) => {
+                        out.0.insert(name.clone(), style.clone());
+                    }
+                    r => walk(r.inside_for(media), media, out),
+                }
+            }
+        }
+        let mut out = Default::default();
+        self.sheets.iter().filter(|s| s.applies(&self.media)).for_each(|s| walk(&s.rules, &self.media, &mut out));
+        out
     }
 
     /// The pseudo-elements there are.

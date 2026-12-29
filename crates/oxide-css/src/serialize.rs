@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 
 use crate::container::ContainerType;
+use crate::counters::{ListStyleType, Part};
 use crate::easing::Easing;
 use crate::grid::GridLine;
 use crate::paint::ImageSource;
@@ -77,6 +78,9 @@ pub const PROPERTIES: &[&str] = &[
     "container-name",
     "container-type",
     "content",
+    "counter-increment",
+    "counter-reset",
+    "counter-set",
     "cursor",
     "display",
     "fill",
@@ -203,7 +207,7 @@ pub fn rgba(c: Rgba) -> String {
     }
 }
 
-fn string(s: &str) -> String {
+pub(crate) fn string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -488,7 +492,10 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         }
         "word-spacing" => px(s.word_spacing),
         "vertical-align" => s.vertical_align.as_str().into(),
-        "list-style-type" => s.list_style_type.as_str().into(),
+        "list-style-type" => s.list_style_type.to_css(),
+        "counter-reset" => crate::counters::changes_text(&s.counter_reset),
+        "counter-increment" => crate::counters::changes_text(&s.counter_increment),
+        "counter-set" => crate::counters::changes_text(&s.counter_set),
         "list-style-position" => s.list_style_position.as_str().into(),
         "table-layout" => if s.table_layout_fixed { "fixed" } else { "auto" }.into(),
         "caption-side" => if s.caption_bottom { "bottom" } else { "top" }.into(),
@@ -530,7 +537,18 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "column-rule-style" => s.column_rule_style.as_str().into(),
         "column-rule-color" => color(s.column_rule_color),
         "break-inside" => if s.break_inside_avoid { "avoid" } else { "auto" }.into(),
-        "content" => s.content.as_ref().map_or_else(|| "normal".into(), |c| string(c)),
+        "content" => match &s.content {
+            None => "normal".into(),
+            Some(c) => {
+                let style = |s: &ListStyleType| if *s == ListStyleType::Decimal { String::new() } else { format!(", {}", s.to_css()) };
+                let one = |p: &Part| match p {
+                    Part::Text(t) => string(t),
+                    Part::Counter { name, join: None, style: s } => format!("counter({name}{})", style(s)),
+                    Part::Counter { name, join: Some(join), style: s } => format!("counters({name}, {}{})", string(join), style(s)),
+                };
+                if c.is_empty() { "\"\"".into() } else { c.iter().map(one).collect::<Vec<_>>().join(" ") }
+            }
+        },
         "margin" => all(["margin-top", "margin-right", "margin-bottom", "margin-left"])?,
         "padding" => all(["padding-top", "padding-right", "padding-bottom", "padding-left"])?,
         "inset" => all(["top", "right", "bottom", "left"])?,

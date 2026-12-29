@@ -160,6 +160,36 @@ globalThis.__oxide_cssom = function (env) {
   class CSSPageRule extends CSSRule { get type() { return 6; } get selectorText() { return condition(this); } get style() { return styleOfRule(this); } _body() { return this._style ? this._own : this._block; } }
   class CSSNamespaceRule extends CSSRule { get type() { return 10; } }
   class CSSPropertyRule extends CSSRule { get name() { return condition(this); } }
+  class CSSCounterStyleRule extends CSSRule {
+    get type() { return 11; }
+    get name() { return O.counterStyleName(condition(this)); }
+    set name(v) { v = O.counterStyleName(String(v)); if (v !== null) { this._prelude = '@counter-style ' + v; this._touch(); } }
+    _body() { return O.counterStyle(this._block).map(([n, v]) => `${n}: ${v};`).join(' '); }
+    _css() { return `@counter-style ${this.name} { ${this._body()} }`; }
+  }
+  for (const [key, name] of Object.entries({
+    system: 'system', symbols: 'symbols', additiveSymbols: 'additive-symbols', negative: 'negative', prefix: 'prefix', suffix: 'suffix',
+    range: 'range', pad: 'pad', speakAs: 'speak-as', fallback: 'fallback',
+  })) {
+    const own = (rule) => new Map(O.counterStyle(rule._block));
+    Object.defineProperty(CSSCounterStyleRule.prototype, key, {
+      enumerable: true, configurable: true,
+      get() { return own(this).get(name) || ''; },
+      set(v) {
+        const now = own(this), next = O.counterStyle(`${name}: ${v}`);
+        if (next.length !== 1 || next[0][0] !== name) return;
+        const kind = (s) => (s || 'symbolic').split(' ')[0];
+        const system = kind(now.get('system')), [, value] = next[0];
+        // What the style is can't change, nor may it end up without symbols it needs.
+        if (key === 'system' && kind(value) !== system) return;
+        if (system === 'extends' && (key === 'symbols' || key === 'additiveSymbols')) return;
+        if (key === 'symbols' && (system === 'numeric' || system === 'alphabetic') && value.split(' ').length < 2) return;
+        now.set(name, value);
+        this._block = [...now].map(([n, t]) => `${n}: ${t};`).join(' ');
+        this._touch();
+      },
+    });
+  }
   class CSSKeyframesRule extends CSSRule {
     get type() { return 7; }
     get name() { return condition(this).replace(/^["']|["']$/g, ''); }
@@ -182,6 +212,7 @@ globalThis.__oxide_cssom = function (env) {
   const atRules = {
     __proto__: null, media: CSSMediaRule, supports: CSSSupportsRule, container: CSSContainerRule, layer: CSSLayerBlockRule, import: CSSImportRule,
     'font-face': CSSFontFaceRule, keyframes: CSSKeyframesRule, page: CSSPageRule, namespace: CSSNamespaceRule, property: CSSPropertyRule,
+    'counter-style': CSSCounterStyleRule,
   };
 
   // ---------------------------------------------------------------- sheets
@@ -455,7 +486,7 @@ globalThis.__oxide_cssom = function (env) {
     fonts: new FontFaceSet(),
     globals: {
       MediaList, CSSRule, CSSRuleList, CSSGroupingRule, CSSStyleRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule,
-      CSSLayerStatementRule, CSSImportRule, CSSFontFaceRule, CSSPageRule, CSSNamespaceRule, CSSPropertyRule, CSSKeyframesRule, CSSKeyframeRule,
+      CSSLayerStatementRule, CSSImportRule, CSSFontFaceRule, CSSPageRule, CSSNamespaceRule, CSSPropertyRule, CSSCounterStyleRule, CSSKeyframesRule, CSSKeyframeRule,
       StyleSheet, CSSStyleSheet, StyleSheetList, FontFace, FontFaceSet,
     },
   };

@@ -310,11 +310,29 @@ fn computed_names(_: &mut Call) -> Result<Value> {
     Ok(Value::list(PROPERTIES.iter().copied()))
 }
 
+/// `counterStyle(text)` → [[descriptor, value], …], those that make sense.
+fn counter_style(c: &mut Call) -> Result<Value> {
+    let all = oxide_css::counters::descriptors(&c.str(0)?);
+    Ok(Value::list(all.into_iter().map(|(n, v)| Value::list([Value::from(n), Value::from(v)]))))
+}
+
+/// `counterStyleName(text)`: the name an `@counter-style` has, or null if it can't.
+fn counter_style_name(c: &mut Call) -> Result<Value> {
+    Ok(oxide_css::counters::rule_name(&oxide_css::parser::parse_values(&c.str(0)?)).into())
+}
+
 /// `cssRules(text, nested)` → [[prelude, block | null], …].
 fn css_rules(c: &mut Call) -> Result<Value> {
     let css = c.str(0)?;
     let rules = oxide_css::cssom::split_rules(&css, c.truthy(1));
-    Ok(Value::list(rules.into_iter().map(|r| Value::list([Value::from(r.prelude), r.block.into()]))))
+    // An `@counter-style` needs a name it may have.
+    let there = |r: &oxide_css::cssom::RawRule<'_>| match r.prelude.get(.."@counter-style".len()) {
+        Some(at) if at.eq_ignore_ascii_case("@counter-style") => {
+            oxide_css::counters::rule_name(&oxide_css::parser::parse_values(&r.prelude[at.len()..])).is_some()
+        }
+        _ => true,
+    };
+    Ok(Value::list(rules.into_iter().filter(there).map(|r| Value::list([Value::from(r.prelude), r.block.into()]))))
 }
 
 fn style_text(c: &mut Call) -> Result<Value> {
@@ -434,6 +452,8 @@ pub(crate) const NATIVES: &[(&str, Native, usize)] = &[
     ("computed", computed, 3),
     ("computedNames", computed_names, 0),
     ("cssRules", css_rules, 2),
+    ("counterStyle", counter_style, 1),
+    ("counterStyleName", counter_style_name, 1),
     ("styleText", style_text, 1),
     ("setSheetText", set_sheet_text, 2),
     ("setConstructedSheet", set_constructed_sheet, 2),

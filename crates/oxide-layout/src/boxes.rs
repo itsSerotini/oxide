@@ -1,13 +1,16 @@
 //! Box generation (CSS Display §2, CSS 2.1 §9.2).
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
-use oxide_css::style::{Display, Float, ListStyleType, Overflow, Position};
+use oxide_css::counters::CounterStyles;
+use oxide_css::style::{Display, Float, Overflow, Position};
 use oxide_css::values::{Rgba, clamp_length};
 use oxide_css::{ComputedStyle, Styles};
 use oxide_html::checked::flag;
 use oxide_html::{Document, FormState, NodeData, NodeId, form};
 
+use crate::counters::{self, Counted};
 use crate::display::Hit;
 
 /// A text field being edited: the caret and the selection (in chars), and the text being
@@ -131,7 +134,7 @@ pub enum BoxKind {
 }
 
 /// What layout needs to know about a box's element besides its style.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Attrs {
     pub button: bool,
     /// A control that can't be used.
@@ -141,31 +144,46 @@ pub struct Attrs {
     pub rowspan: usize,
     /// How many columns a `<col>` stands for.
     pub span: usize,
-    /// A list item's number.
-    pub ordinal: i64,
+    /// What stands before a list item that has a number.
+    pub marker: Option<Arc<str>>,
     /// An item of a flex container or grid: it keeps its floats and margins to itself.
     pub item: bool,
 }
 
 impl Attrs {
     /// Those of a box without an element.
-    const NONE: Self = Self { button: false, disabled: false, colspan: 1, rowspan: 1, span: 1, ordinal: 1, item: false };
+    const NONE: Self = Self { button: false, disabled: false, colspan: 1, rowspan: 1, span: 1, marker: None, item: false };
+}
 
-    fn of(doc: &Document, n: NodeId, style: &ComputedStyle) -> Self {
-        let Some(e) = doc.element(n) else { return Self::NONE };
+impl Builder<'_> {
+    fn attrs(&self, n: NodeId, style: &ComputedStyle) -> Attrs {
+        let doc = self.doc;
+        let Some(e) = doc.element(n) else { return Attrs::NONE };
         let number = |a: &str| e.attr(a).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1);
-        use ListStyleType::*;
-        let numbered = style.display == Display::ListItem
-            && !matches!(style.list_style_type, None | Disc | Circle | Square | DisclosureOpen | DisclosureClosed);
-        Self {
+        let numbered = style.display == Display::ListItem && style.list_style_type.counts();
+        let marker = || {
+            let own = *self.own_numbers.get_or_init(|| self.styles.all().any(counters::changes_items));
+            let place = own.then(|| self.counted().item(n)).flatten().unwrap_or_else(|| ordinal(doc, n));
+            Arc::from(self.written().marker(place, &style.list_style_type))
+        };
+        Attrs {
             button: &*e.name == "button",
             disabled: e.attr("disabled").is_some(),
             colspan: number("colspan").clamp(1, 1000),
             rowspan: number("rowspan").min(65534),
             span: number("span").clamp(1, 1000),
-            ordinal: if numbered { ordinal(doc, n) } else { 1 },
+            marker: numbered.then(marker),
             item: false,
         }
+    }
+
+    /// The page's `@counter-style`s.
+    fn written(&self) -> &CounterStyles {
+        self.written.get_or_init(|| self.styles.counter_styles())
+    }
+
+    fn counted(&self) -> &Counted {
+        self.counted.get_or_init(|| counters::count(self.doc, self.styles, self.written(), ordinal))
     }
 }
 
@@ -175,9 +193,20 @@ fn ordinal(doc: &Document, n: NodeId) -> i64 {
     if let Some(v) = number(n, "value") {
         return v;
     }
-    let start = doc.parent_element(n).and_then(|p| number(p, "start")).unwrap_or(1);
-    let before = std::iter::successors(doc.prev_element_sibling(n), |c| doc.prev_element_sibling(*c));
-    start.saturating_add(before.filter(|c| doc.element(*c).is_some_and(|e| &*e.name == "li")).count() as i64)
+    let list = doc.parent_element(n);
+    let item = |c: &NodeId| doc.element(*c).is_some_and(|e| &*e.name == "li");
+    let back = list.and_then(|l| doc.element(l)).is_some_and(|e| &*e.name == "ol" && e.attr("reversed").is_some());
+    let step = if back { -1 } else { 1 };
+    let mut after = 0i64;
+    for c in std::iter::successors(doc.prev_element_sibling(n), |c| doc.prev_element_sibling(*c)).filter(item) {
+        after += step;
+        if let Some(v) = number(c, "value") {
+            return v.saturating_add(after);
+        }
+    }
+    let start = list.and_then(|l| number(l, "start"));
+    let first = start.unwrap_or_else(|| if back { doc.children(list.unwrap_or(n)).filter(item).count() as i64 } else { 1 });
+    first.saturating_add(after)
 }
 
 #[derive(Debug)]
@@ -267,12 +296,17 @@ struct Builder<'a> {
     styles: &'a Styles,
     sizes: ImageSizes<'a>,
     form: &'a FormState,
+    /// Found out when something asks.
+    written: OnceCell<CounterStyles>,
+    counted: OnceCell<Counted>,
+    /// Whether the page numbers list items in its own way.
+    own_numbers: OnceCell<bool>,
 }
 
 /// Builds the box tree for the document element. `None` if it renders nothing.
 pub fn build(doc: &Document, styles: &Styles, form: &FormState, sizes: ImageSizes<'_>) -> Option<LayoutBox> {
     let root = doc.document_element()?;
-    let b = Builder { doc, styles, sizes, form };
+    let b = Builder { doc, styles, sizes, form, written: OnceCell::new(), counted: OnceCell::new(), own_numbers: OnceCell::new() };
     b.element(root, None)
 }
 
@@ -309,7 +343,7 @@ impl<'a> Builder<'a> {
         if let Some(r) = self.replaced(n, &style) {
             return Some(LayoutBox {
                 node: Some(n),
-                attrs: Attrs::of(self.doc, n, &style),
+                attrs: self.attrs(n, &style),
                 style,
                 kind: BoxKind::Replaced(r),
                 children: Vec::new(),
@@ -330,31 +364,15 @@ impl<'a> Builder<'a> {
                 // Every in-flow child of a flex container is a flex item (anonymous for text).
                 let mut kids = self.block_level_children(children, &style, true);
                 kids.iter_mut().for_each(|k| k.attrs.item = true);
-                LayoutBox {
-                    node: Some(n),
-                    attrs: Attrs::of(self.doc, n, &style),
-                    style,
-                    kind: BoxKind::Flex,
-                    children: kids,
-                    link,
-                    order: 0,
-                }
+                LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind: BoxKind::Flex, children: kids, link, order: 0 }
             }
             Some(kind @ (BoxKind::Table | BoxKind::TableRow)) => {
                 let kids = in_cells(self.block_level_children(children, &style, false), &style);
-                LayoutBox { node: Some(n), attrs: Attrs::of(self.doc, n, &style), style, kind, children: kids, link, order: 0 }
+                LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind, children: kids, link, order: 0 }
             }
             None if is_row_group(style.display) => {
                 let kids = in_cells(self.block_level_children(children, &style, false), &style);
-                LayoutBox {
-                    node: Some(n),
-                    attrs: Attrs::of(self.doc, n, &style),
-                    style,
-                    kind: BoxKind::Block,
-                    children: kids,
-                    link,
-                    order: 0,
-                }
+                LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind: BoxKind::Block, children: kids, link, order: 0 }
             }
             Some(BoxKind::TableCell) | None => {
                 let mut b = self.container(n, style, children, link);
@@ -539,21 +557,21 @@ impl<'a> Builder<'a> {
     fn children(&self, n: NodeId, style: &Arc<ComputedStyle>, link: Option<NodeId>) -> Vec<Child> {
         let mut out = Vec::new();
         if let Some(ps) = self.styles.before(n) {
-            self.pseudo(n, ps, link, &mut out);
+            self.pseudo(n, ps, false, link, &mut out);
         }
         // The flat tree: hosts show their shadow tree, slots their assigned nodes.
         for c in self.doc.flat_children(n) {
             self.child(n, c, style, link, &mut out);
         }
         if let Some(ps) = self.styles.after(n) {
-            self.pseudo(n, ps, link, &mut out);
+            self.pseudo(n, ps, true, link, &mut out);
         }
         out
     }
 
     /// A `::before`/`::after` box with its generated text.
-    fn pseudo(&self, n: NodeId, ps: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {
-        let text = ps.content.as_deref().unwrap_or("").to_string();
+    fn pseudo(&self, n: NodeId, ps: &Arc<ComputedStyle>, after: bool, link: Option<NodeId>, out: &mut Vec<Child>) {
+        let text = if counters::writes(ps) { self.counted().text(n, after, ps) } else { Counted::default().text(n, after, ps) };
         let text_item = |text: String| InlineItem::Text { text, style: ps.clone(), link: hit_of(ps, link, n), node: None };
         match ps.display {
             Display::Inline => {
@@ -663,10 +681,10 @@ impl<'a> Builder<'a> {
                 })
                 .collect();
             let kind = if has_content(&items) { BoxKind::Inline(items) } else { BoxKind::Block };
-            return LayoutBox { node: Some(n), attrs: Attrs::of(self.doc, n, &style), style, kind, children: Vec::new(), link, order: 0 };
+            return LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind, children: Vec::new(), link, order: 0 };
         }
         let kids = self.block_level_children(children, &style, false);
-        LayoutBox { node: Some(n), attrs: Attrs::of(self.doc, n, &style), style, kind: BoxKind::Block, children: kids, link, order: 0 }
+        LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind: BoxKind::Block, children: kids, link, order: 0 }
     }
 
     /// Wraps runs of inline children in anonymous blocks.

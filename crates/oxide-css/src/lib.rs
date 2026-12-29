@@ -13,6 +13,7 @@
 pub mod animate;
 pub mod color;
 pub mod container;
+pub mod counters;
 pub mod cssom;
 pub mod dependence;
 pub mod easing;

@@ -203,6 +203,8 @@ pub enum Rule {
     FontFace(Vec<Declaration>),
     /// `@keyframes <name>`.
     Keyframes(String, Arc<[Keyframe]>),
+    /// `@counter-style <name>`.
+    CounterStyle(String, Arc<crate::counters::CounterStyle>),
 }
 
 /// One block of `@keyframes`.
@@ -292,7 +294,9 @@ impl Rule {
     pub fn inside(&self) -> &[Rule] {
         match self {
             Rule::Media { rules, .. } | Rule::Layer { rules, .. } => rules,
-            Rule::Style(_) | Rule::Layers(_) | Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) => &[],
+            Rule::Style(_) | Rule::Layers(_) | Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) | Rule::CounterStyle(..) => {
+                &[]
+            }
         }
     }
 
@@ -527,6 +531,12 @@ impl<'a> Parser<'a> {
                 }
                 out.push(Rule::FontFace(decls));
             }
+            "counter-style" if block => {
+                let style = crate::counters::CounterStyle::parse(&declarations(&self.block_contents(Token::CloseCurly)));
+                if let (Some(name), Some(style)) = (crate::counters::rule_name(&prelude), style) {
+                    out.push(Rule::CounterStyle(name, Arc::new(style)));
+                }
+            }
             "keyframes" | "-webkit-keyframes" if block => {
                 let frames = self.keyframes(source);
                 let name = prelude.iter().find(|c| !c.is_ws()).and_then(|c| match c {
@@ -539,7 +549,7 @@ impl<'a> Parser<'a> {
                 if block {
                     self.tokens.skip_block();
                 }
-                // (@page, @namespace, @starting-style, @counter-style… are not used yet.)
+                // (@page, @namespace, @starting-style… are not used yet.)
             }
         }
     }

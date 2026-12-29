@@ -13,6 +13,7 @@
 //! text stack (the UI implements it with the same shaper it paints with).
 
 pub mod boxes;
+mod counters;
 pub mod display;
 pub mod geometry;
 pub mod layout;

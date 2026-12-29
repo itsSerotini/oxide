@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxide_css::container::ContainerType;
+use oxide_css::counters::CounterStyles;
 use oxide_css::style::{
     Alignment, BorderStyle, BoxSizing, Clear, Display, FlexDirection, FlexWrap, Float, ListStylePosition, ListStyleType, Overflow,
     Position, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
@@ -1630,56 +1631,10 @@ impl<'t> Ctx<'t, '_> {
 
     fn marker(&mut self, b: &LayoutBox, frag: &mut Fragment, off: (f32, f32)) {
         let s = &b.style;
-        let ordinal = b.attrs.ordinal;
-        let alpha = |n: i64, upper: bool| {
-            let mut n = n.max(1);
-            let mut s = String::new();
-            while n > 0 {
-                n -= 1;
-                s.insert(0, (b'a' + (n % 26) as u8) as char);
-                n /= 26;
-            }
-            if upper { s.to_uppercase() } else { s }
-        };
-        let roman = |n: i64, upper: bool| {
-            let mut n = n.clamp(1, 3999);
-            let table = [
-                (1000, "m"),
-                (900, "cm"),
-                (500, "d"),
-                (400, "cd"),
-                (100, "c"),
-                (90, "xc"),
-                (50, "l"),
-                (40, "xl"),
-                (10, "x"),
-                (9, "ix"),
-                (5, "v"),
-                (4, "iv"),
-                (1, "i"),
-            ];
-            let mut s = String::new();
-            for (v, r) in table {
-                while n >= v {
-                    s.push_str(r);
-                    n -= v;
-                }
-            }
-            if upper { s.to_uppercase() } else { s }
-        };
-        let text = match s.list_style_type {
-            ListStyleType::None => return,
-            ListStyleType::Disc => "•".to_string(),
-            ListStyleType::Circle => "◦".to_string(),
-            ListStyleType::Square => "▪".to_string(),
-            ListStyleType::Decimal => format!("{}.", ordinal),
-            ListStyleType::DecimalLeadingZero => format!("{:02}.", ordinal),
-            ListStyleType::LowerAlpha | ListStyleType::LowerLatin => format!("{}.", alpha(ordinal, false)),
-            ListStyleType::UpperAlpha | ListStyleType::UpperLatin => format!("{}.", alpha(ordinal, true)),
-            ListStyleType::LowerRoman => format!("{}.", roman(ordinal, false)),
-            ListStyleType::UpperRoman => format!("{}.", roman(ordinal, true)),
-            ListStyleType::DisclosureOpen => "▾".to_string(),
-            ListStyleType::DisclosureClosed => "▸".to_string(),
+        let text = match (&b.attrs.marker, &s.list_style_type) {
+            (_, ListStyleType::None) => return,
+            (Some(marker), _) => marker.to_string(),
+            (None, style) => CounterStyles::default().marker(1, style),
         };
         let font = FontSpec::from_style(s);
         let w = self.m.width(&text, &font);
