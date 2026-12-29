@@ -42,6 +42,30 @@ pub enum TrackEntry {
     Repeat(Repeat, Vec<Track>, Vec<Vec<String>>),
     /// Names of the line that is here.
     Names(Vec<String>),
+    /// First: the tracks are those of the grid around. The names of each line follow.
+    Subgrid,
+}
+
+/// `grid-auto-flow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Flow {
+    pub column: bool,
+    pub dense: bool,
+}
+
+impl Flow {
+    pub fn parse(v: &[CV]) -> Option<Self> {
+        let words: Vec<String> = significant(v).map(|c| c.ident().map(str::to_ascii_lowercase)).collect::<Option<_>>()?;
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let (column, dense) = match words[..] {
+            ["row"] => (false, false),
+            ["column"] => (true, false),
+            ["dense"] | ["row", "dense"] | ["dense", "row"] => (false, true),
+            ["column", "dense"] | ["dense", "column"] => (true, true),
+            _ => return None,
+        };
+        Some(Self { column, dense })
+    }
 }
 
 /// `grid-template-areas`: each named area's rows and columns as half-open line ranges.
@@ -70,6 +94,8 @@ pub enum GridLine {
     Name(String),
     /// The how manieth line with a name (negative counts from the end).
     Nth(i32, String),
+    /// `span 2 a`: until that many lines with the name have been passed.
+    SpanTo(u32, String),
 }
 
 fn breadth(c: &CV, ctx: &LengthContext) -> Option<Breadth> {
@@ -128,6 +154,9 @@ pub fn track_list(v: &[CV], ctx: &LengthContext) -> Option<Arc<[TrackEntry]>> {
     if values::keyword(v).as_deref() == Some("none") {
         return Some(Arc::from([]));
     }
+    if significant(v).next().and_then(CV::ident).is_some_and(|w| w.eq_ignore_ascii_case("subgrid")) {
+        return subgrid(v);
+    }
     let mut out = Vec::new();
     for c in significant(v) {
         if let Some(names) = line_names(c) {
@@ -164,6 +193,29 @@ pub fn track_list(v: &[CV], ctx: &LengthContext) -> Option<Arc<[TrackEntry]>> {
         }
     }
     out.iter().any(|e| !matches!(e, TrackEntry::Names(_))).then(|| Arc::from(out))
+}
+
+/// `subgrid [a] [b c] repeat(2, [d])`.
+fn subgrid(v: &[CV]) -> Option<Arc<[TrackEntry]>> {
+    let mut out = vec![TrackEntry::Subgrid];
+    for c in significant(v).skip(1) {
+        if let Some(names) = line_names(c) {
+            out.push(TrackEntry::Names(names?));
+            continue;
+        }
+        let CV::Function { name, args: a } = c else { return None };
+        let g = args(a);
+        let [count, names] = g.as_slice() else { return None };
+        let [CV::Token(Token::Number(n))] = count.as_slice() else { return None };
+        if !name.eq_ignore_ascii_case("repeat") || *n < 1.0 || names.is_empty() {
+            return None;
+        }
+        let names: Vec<Vec<String>> = names.iter().map(|c| line_names(c)?).collect::<Option<_>>()?;
+        for _ in 0..(*n as usize).min(1000 / names.len() + 1) {
+            out.extend(names.iter().cloned().map(TrackEntry::Names));
+        }
+    }
+    Some(Arc::from(out))
 }
 
 /// `grid-auto-columns` / `-rows`: one or more tracks, cycled for implicit tracks.
@@ -245,6 +297,9 @@ pub fn shorthand(v: &[CV], all: bool) -> Option<[Vec<CV>; 6]> {
                 out[if across { 4 } else { 3 }] = tracks;
             }
             out[5] = word(if across { "column" } else { "row" });
+            if auto.iter().any(|c| is(c, "dense")) {
+                out[5].extend(word("dense"));
+            }
             return Some(out);
         }
     }
@@ -295,13 +350,29 @@ pub fn grid_line(parts: &[&CV]) -> Option<GridLine> {
         CV::Token(Token::Number(n)) if n.fract() == 0.0 && *n != 0.0 => Some(*n as i32),
         _ => None,
     };
+    let is_span = |c: &&CV| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("span"));
+    if parts.len() > 1 && (is_span(&parts[0]) || is_span(&parts[parts.len() - 1])) {
+        // `span`, then a number, a name or both in any order.
+        let rest = if is_span(&parts[0]) { &parts[1..] } else { &parts[..parts.len() - 1] };
+        let (mut n, mut name) = (None, None);
+        for c in rest {
+            match (int(c), c.ident()) {
+                (Some(i), _) if i > 0 && n.is_none() => n = Some(i as u32),
+                (None, Some(w)) if name.is_none() && !is_span(c) && !w.eq_ignore_ascii_case("auto") => name = Some(w.to_string()),
+                _ => return None,
+            }
+        }
+        return Some(match name {
+            Some(name) => GridLine::SpanTo(n.unwrap_or(1), name),
+            None => GridLine::Span(n?),
+        });
+    }
     match parts {
         [c] if c.ident().is_some_and(|i| i.eq_ignore_ascii_case("auto")) => Some(GridLine::Auto),
         [c] => int(c)
             .map(GridLine::Line)
             .or_else(|| c.ident().filter(|i| !i.eq_ignore_ascii_case("span")).map(|i| GridLine::Name(i.to_string()))),
-        [a, b] if a.ident().is_some_and(|i| i.eq_ignore_ascii_case("span")) => int(b).filter(|n| *n > 0).map(|n| GridLine::Span(n as u32)),
-        [a, b] if b.ident().is_some_and(|i| i.eq_ignore_ascii_case("span")) => int(a).filter(|n| *n > 0).map(|n| GridLine::Span(n as u32)),
+
         [a, b] => {
             let (n, name) = int(a).zip(b.ident()).or_else(|| int(b).zip(a.ident()))?;
             (!name.eq_ignore_ascii_case("auto")).then(|| GridLine::Nth(n, name.to_string()))
@@ -356,6 +427,16 @@ mod tests {
     }
 
     #[test]
+    fn subgrids_name_their_lines() {
+        let t = track_list(&parse_values("subgrid [a] [] repeat(2, [b c])"), &ctx()).unwrap();
+        let names = |n: &[&str]| TrackEntry::Names(n.iter().map(|n| n.to_string()).collect());
+        assert_eq!(*t, [TrackEntry::Subgrid, names(&["a"]), names(&[]), names(&["b", "c"]), names(&["b", "c"])]);
+        for bad in ["subgrid 1px", "[a] subgrid", "subgrid repeat(2, 1px)"] {
+            assert!(track_list(&parse_values(bad), &ctx()).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn areas_must_be_rectangles() {
         let a = template_areas(&parse_values("'head head' 'nav main' '. foot'")).unwrap().unwrap();
         assert_eq!((a.rows, a.cols), (3, 2));
@@ -376,6 +457,9 @@ mod tests {
         assert_eq!(parts("span 2 / auto"), vec![Some(GridLine::Span(2)), Some(GridLine::Auto)]);
         assert_eq!(parts("main"), vec![Some(GridLine::Name("main".into()))]);
         assert_eq!(parts("0"), vec![None], "line 0 is invalid");
+        let to = |n, s: &str| Some(GridLine::SpanTo(n, s.into()));
+        assert_eq!(parts("span a / 2 b span"), vec![to(1, "a"), to(2, "b")]);
+        assert_eq!(parts("span / span 0 / a span b / span auto"), vec![None; 4]);
         assert_eq!(parts("2 a / b -1"), vec![Some(GridLine::Nth(2, "a".into())), Some(GridLine::Nth(-1, "b".into()))]);
     }
 }

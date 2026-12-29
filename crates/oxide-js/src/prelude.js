@@ -296,6 +296,19 @@
     setTimeout(() => { wheelNodesQueued = false; O.wheelListeners([...wheelNodes]); }, 0);
   }
 
+  // `animationiteration` is told here, and only once someone listens: most pages have
+  // something that turns for ever, and nobody who wants to know.
+  const iterationTypes = new Set(['animationiteration', 'webkitAnimationIteration', 'webkitanimationiteration']);
+  let iterating = false, iterationTimer = 0;
+  function hearIterations() { if (!iterating) { iterating = true; iterationTimer = global.setTimeout(iterate, 0); } }
+  function iterate() {
+    global.clearTimeout(iterationTimer);
+    const [next, ...all] = O.iterations();
+    // (No more often than there are frames.)
+    if (next >= 0) iterationTimer = global.setTimeout(iterate, Math.max(next, 16));
+    for (let i = 0; i < all.length; i += 4) global.__oxide_motion(all[i], 'animationiteration', all[i + 2], all[i + 3], all[i + 1] && '::' + all[i + 1]);
+  }
+
   class EventTarget {
     addEventListener(type, fn, opts) {
       if (!fn) return;
@@ -314,6 +327,7 @@
       }
       m.set(type, list);
       if (wheelTypes.has(type)) wheelListenersChanged(this);
+      if (iterationTypes.has(type)) hearIterations();
     }
     removeEventListener(type, fn, opts) {
       const capture = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
@@ -371,15 +385,29 @@
 
   // Runs a listener. (IndexedDB aborts a transaction whose listeners throw.)
   function reportThrown(ev, e) { ev._threw = true; reportError(e); }
+  // What browsers called these events first: heard where nobody listens to the new name.
+  const legacyTypes = new Map([['animationstart', 'webkitAnimationStart'], ['animationend', 'webkitAnimationEnd'],
+    ['animationiteration', 'webkitAnimationIteration'], ['transitionend', 'webkitTransitionEnd']]);
   function invoke(target, ev, phase) {
+    if (invokeAs(target, ev, phase, ev.type) || !ev.isTrusted) return;
+    const old = legacyTypes.get(ev.type);
+    if (old === undefined) return;
+    const type = ev.type;
+    ev.type = old;
+    try { invokeAs(target, ev, phase, old); } finally { ev.type = type; }
+  }
+  // True if anyone listened.
+  function invokeAs(target, ev, phase, type) {
     ev.currentTarget = target;
     ev.eventPhase = phase;
     const m = listenerMap(target, false);
-    const list = m && m.get(ev.type) ? m.get(ev.type).slice() : [];
+    const list = m && m.get(type) ? m.get(type).slice() : [];
+    let heard = false;
     for (const l of list) {
       if (phase === 1 && !l.capture) continue;
       if (phase === 3 && l.capture) continue;
-      if (l.once) target.removeEventListener(ev.type, l.fn, l.capture);
+      heard = true;
+      if (l.once) target.removeEventListener(type, l.fn, l.capture);
       ev._passive = l.passive;
       try {
         if (typeof l.fn === 'function') l.fn.call(target, ev);
@@ -390,11 +418,12 @@
         }
       } catch (e) { reportThrown(ev, e); }
       ev._passive = false;
-      if (ev._stopNow) return;
+      if (ev._stopNow) return true;
     }
     if (phase !== 1) {
-      const h = inlineHandler(target, ev.type);
+      const h = inlineHandler(target, legacyNames.has(type) ? type.toLowerCase() : type);
       if (h) {
+        heard = true;
         try {
           // `window.onerror(message, source, line, column, error)`: true means handled.
           if (target === global && ev.type === 'error' && ev instanceof ErrorEvent) {
@@ -403,7 +432,9 @@
         } catch (e) { reportThrown(ev, e); }
       }
     }
+    return heard;
   }
+  const legacyNames = new Set(legacyTypes.values());
 
   function dispatch(target, ev) {
     ev.target = target;
@@ -1364,7 +1395,8 @@
     'messageerror', 'online', 'offline', 'storage', 'unhandledrejection', 'rejectionhandled', 'visibilitychange',
     'canplay', 'canplaythrough', 'durationchange', 'emptied', 'ended', 'loadeddata', 'loadedmetadata', 'pause', 'play', 'playing',
     'ratechange', 'seeked', 'seeking', 'stalled', 'suspend', 'timeupdate', 'volumechange', 'waiting', 'selectstart', 'slotchange',
-    'formdata', 'securitypolicyviolation'];
+    'formdata', 'securitypolicyviolation', 'webkitanimationstart', 'webkitanimationend', 'webkitanimationiteration', 'webkittransitionend',
+    'animationcancel'];
   // No touch screen: like desktop browsers, no ontouch* handlers (pages test for them).
   for (const t of handlerTypes) {
     Object.defineProperty(EventTarget.prototype, 'on' + t, {
@@ -1374,6 +1406,7 @@
         if (!m) { m = new Map(); handlerProps.set(this, m); }
         m.set(t, typeof fn === 'function' ? fn : null);
         if (wheelTypes.has(t)) wheelListenersChanged(this);
+        if (iterationTypes.has(t)) hearIterations();
       },
       configurable: true,
     });
@@ -4831,10 +4864,11 @@
     loaded: () => (readyState === 'complete' ? Promise.resolve() : new Promise((r) => global.addEventListener('load', r, { once: true }))),
   });
   const animations = global.__oxide_animations({
-    O, document, DOMException, EventTarget, Event, Element, dispatch, trusted, eventHandler, idOf, methods: Element.prototype,
+    O, document, DOMException, EventTarget, Event, Element, ShadowRoot, dispatch, trusted, eventHandler, idOf, wrap, methods: Element.prototype,
     setTimer: (f, ms) => addTimer(f, ms, false, [], false), clearTimer: global.clearTimeout,
   });
   delete global.__oxide_animations;
+  global.__oxide_motionCame = () => { animations.came(); if (iterating) iterate(); };
   Object.assign(global, animations.globals);
   // Rules and animations scripts change are handed over together, a little later; what
   // depends on them can't be measured before that.
@@ -5605,8 +5639,8 @@
     submitForm(form, null);
   };
   global.__oxide_fire = (id, type) => { const el = wrap(id); if (el) dispatch(el, new Event(type)); };
-  // CSS transition and animation events (scheduled by the browser from restyles; values
-  // don't animate yet). They bubble, can't be cancelled, and only reach connected elements.
+  // CSS transition and animation events (scheduled by the browser from restyles).
+  // They bubble, can't be cancelled, and only reach connected elements.
   global.__oxide_motion = (id, type, name, elapsed, pseudoElement) => {
     const el = wrap(id);
     if (!el || !el.isConnected) return;
@@ -5620,7 +5654,7 @@
     if (!t.repeat) timers.delete(id);
     try {
       const f = typeof t.fn === 'function' ? t.fn : new Function(String(t.fn));
-      f.apply(global, t.raf ? [O.now()] : t.args || []);
+      f.apply(global, t.raf ? [O.frameTime()] : t.args || []);
     } catch (e) { reportError(e); }
   };
   global.__oxide_setCurrentScript = (id) => { currentScript = id === null ? null : wrap(id); };

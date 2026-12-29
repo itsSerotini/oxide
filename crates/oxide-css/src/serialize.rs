@@ -61,11 +61,19 @@ pub const PROPERTIES: &[&str] = &[
     "bottom",
     "box-shadow",
     "box-sizing",
+    "break-inside",
     "caption-side",
     "clear",
     "color",
     "color-scheme",
+    "column-count",
+    "column-fill",
     "column-gap",
+    "column-rule-color",
+    "column-rule-style",
+    "column-rule-width",
+    "column-span",
+    "column-width",
     "container-name",
     "container-type",
     "content",
@@ -122,8 +130,8 @@ pub const PROPERTIES: &[&str] = &[
     "pointer-events",
     "position",
     "right",
-    "row-gap",
     "rotate",
+    "row-gap",
     "scale",
     "scroll-behavior",
     "table-layout",
@@ -180,7 +188,7 @@ fn used(v: LP, reference: Option<f32>) -> String {
 }
 
 fn lpa(v: LPA) -> String {
-    v.lp().map_or_else(|| "auto".into(), lp)
+    v.lp().map_or_else(|| v.to_string(), lp)
 }
 
 pub fn rgba(c: Rgba) -> String {
@@ -231,11 +239,13 @@ fn line(l: &GridLine) -> String {
         GridLine::Span(n) => format!("span {n}"),
         GridLine::Name(n) => n.clone(),
         GridLine::Nth(i, n) => format!("{i} {n}"),
+        GridLine::SpanTo(1, n) => format!("span {n}"),
+        GridLine::SpanTo(i, n) => format!("span {i} {n}"),
     }
 }
 
-fn gap(v: LP) -> String {
-    if v.is_zero() { "normal".into() } else { lp(v) }
+fn gap(v: Option<LP>) -> String {
+    v.map_or_else(|| "normal".into(), lp)
 }
 
 /// The value of longhand `name` (lower case) or of a common shorthand or `--custom`
@@ -302,7 +312,13 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "height" => extent(s.height, false),
         "min-width" => min(s.min_width),
         "min-height" => min(s.min_height),
-        "max-width" => max(s.max_width),
+        "max-width" => {
+            if s.max_width.is_auto() {
+                "none".into()
+            } else {
+                lpa(s.max_width)
+            }
+        }
         "max-height" => max(s.max_height),
         "margin-top" => margin(s.margin.top),
         "margin-right" => margin(s.margin.right),
@@ -493,13 +509,27 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "align-content" => s.align_content.as_str().into(),
         "justify-items" => s.justify_items.as_str().into(),
         "justify-self" => s.justify_self.as_str().into(),
-        "grid-auto-flow" => if s.grid_auto_flow_column { "column" } else { "row" }.into(),
+        "grid-auto-flow" => match (s.grid_auto_flow.column, s.grid_auto_flow.dense) {
+            (false, false) => "row",
+            (true, false) => "column",
+            (false, true) => "row dense",
+            (true, true) => "column dense",
+        }
+        .into(),
         "grid-row-start" => line(&s.grid_row_start),
         "grid-row-end" => line(&s.grid_row_end),
         "grid-column-start" => line(&s.grid_column_start),
         "grid-column-end" => line(&s.grid_column_end),
         "row-gap" => gap(s.row_gap),
         "column-gap" => gap(s.column_gap),
+        "column-count" => s.column_count.map_or_else(|| "auto".into(), |n| n.to_string()),
+        "column-width" => s.column_width.map_or_else(|| "auto".into(), px),
+        "column-fill" => if s.column_fill_auto { "auto" } else { "balance" }.into(),
+        "column-span" => if s.column_span_all { "all" } else { "none" }.into(),
+        "column-rule-width" => px(if s.column_rule_style == BorderStyle::None { 0.0 } else { s.column_rule_width }),
+        "column-rule-style" => s.column_rule_style.as_str().into(),
+        "column-rule-color" => color(s.column_rule_color),
+        "break-inside" => if s.break_inside_avoid { "avoid" } else { "auto" }.into(),
         "content" => s.content.as_ref().map_or_else(|| "normal".into(), |c| string(c)),
         "margin" => all(["margin-top", "margin-right", "margin-bottom", "margin-left"])?,
         "padding" => all(["padding-top", "padding-right", "padding-bottom", "padding-left"])?,

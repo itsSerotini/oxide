@@ -57,7 +57,11 @@ fn each_root(
 ) -> bool {
     let Some((scope, outer)) = scopes(within).next() else { return test(state.scope, u32::MAX) };
     let mut steps = 0;
-    for root in std::iter::successors(Some(el), |n| match_parent(doc, *n)) {
+    // (Rules that belong to no element hold for the page itself, which isn't one either.)
+    let page =
+        |n: NodeId| (scope.start.is_none() && owner.is_none() && doc.node(n).parent == Some(Document::ROOT)).then_some(Document::ROOT);
+    let up = |n: &NodeId| if *n == Document::ROOT { None } else { match_parent(doc, *n).or_else(|| page(*n)) };
+    for root in std::iter::successors(Some(el), up) {
         if *work == 0 {
             return false;
         }
@@ -65,8 +69,10 @@ fn each_root(
         let begins = match &scope.start {
             None => match owner {
                 Some(o) => o == root,
-                None => match_parent(doc, root).is_none() || doc.shadow_root(root).is_some_and(|r| r == doc.tree_root(el)),
+                None => root == Document::ROOT || doc.shadow_root(root).is_some_and(|r| r == doc.tree_root(el)),
             },
+            // (Most elements begin none, wherever they are: that is quickly seen.)
+            Some(list) if !list.iter().any(|s| s.fits_itself(doc, state, root)) => false,
             Some(list) => each_root(outer, owner, doc, state, root, work, &mut |around, _| {
                 let state = ElementState { scope: around, ..*state };
                 list.iter().any(|s| s.matches_originating(doc, &state, root))
@@ -74,7 +80,7 @@ fn each_root(
         };
         if begins {
             let here = ElementState { scope: Some(root), ..*state };
-            let mut inside = std::iter::successors(Some(el), |n| match_parent(doc, *n).filter(|_| *n != root));
+            let mut inside = std::iter::successors(Some(el), |n| up(n).filter(|p| *n != root && *p != Document::ROOT));
             let ends = |n: NodeId| scope.end.iter().flatten().any(|s| s.matches_originating(doc, &here, n));
             if !inside.any(ends) && test(Some(root), steps) {
                 return true;

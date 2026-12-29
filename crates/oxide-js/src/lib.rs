@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use oxide_css::animate::{Effect, Part, ScriptEffect, Seen, Target};
+use oxide_css::animate::{Effect, Part, Target};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
@@ -49,6 +49,7 @@ pub use engine::Memory;
 pub use forms::{BodyPart, ChosenFile, FileId, MAX_READ};
 pub use input::FieldRow;
 pub use input::{KeyInput, Modifiers};
+pub use motion::MotionNews;
 pub use natives::{
     CookieStore, HistoryChange, HostRequest, LogLevel, MAX_STATE, MessageSource, MessageTarget, OpenTab, WindowAsk, WsData, may_become,
 };
@@ -256,6 +257,7 @@ impl Runtime {
     }
 
     fn call_global(&mut self, name: &str, args: &[Value]) {
+        natives::with(|st| st.time_goes_on());
         if let Err(e) = self.engine.call(name, args) {
             self.report(&format!("Uncaught {e}"));
         }
@@ -553,7 +555,7 @@ impl Runtime {
 
     /// The browser gets the page as it is now (`document`: if that changed): the values
     /// scripts have seen since the last time, and what they animate, if that changed.
-    pub fn motion_update(&mut self, document: Option<Arc<Document>>) -> (Seen, Option<Vec<ScriptEffect>>) {
+    pub fn motion_update(&mut self, document: Option<Arc<Document>>) -> MotionNews {
         natives::with(|st| st.motion_update(document))
     }
 
@@ -565,6 +567,7 @@ impl Runtime {
     /// What animates in the page, as the browser has it after `after` updates.
     pub fn motion_came(&mut self, after: u64, effects: Vec<(Target, Vec<Effect>)>) {
         natives::with(|st| st.motion_came(after, effects));
+        self.call_global("__oxide_motionCame", &[]);
     }
 
     /// What the user wants of pages (its size counts for nothing here).

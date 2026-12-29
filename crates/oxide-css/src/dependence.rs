@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use oxide_html::{Atom, Document};
 
 use crate::media::MediaContext;
-use crate::parser::{ComponentValue, Declaration, Rule, Stylesheet, parse_style_attribute};
+use crate::parser::{ComponentValue, Condition, Declaration, Rule, Stylesheet, Within, parse_style_attribute};
 use crate::selector::{Pseudo, Selector};
 use crate::tokenizer::Token;
 
@@ -124,6 +124,20 @@ pub fn uses_container_units<'a>(sheets: impl IntoIterator<Item = &'a Stylesheet>
         })
     }
     sheets.into_iter().any(|s| in_rules(&s.rules))
+}
+
+/// Whether any rule goes by the size of what is around (`@container`, `cqw`…).
+pub fn asks_for_containers(sheets: &[Stylesheet]) -> bool {
+    fn asks(within: &Option<std::sync::Arc<Within>>) -> bool {
+        std::iter::successors(within.as_ref(), |w| w.outer.as_ref()).any(|w| matches!(w.rule, Condition::Container(_)))
+    }
+    fn in_rules(rules: &[Rule]) -> bool {
+        rules.iter().any(|r| match r {
+            Rule::Style(s) => asks(&s.within),
+            r => in_rules(r.inside()),
+        })
+    }
+    sheets.iter().any(|s| in_rules(&s.rules)) || uses_container_units(sheets)
 }
 
 /// Whether text could contain one: a digit, then `cq`.

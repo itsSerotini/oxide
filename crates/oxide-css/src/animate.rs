@@ -143,7 +143,7 @@ macro_rules! props {
                 }
             }
 
-            fn put(self, s: &mut ComputedStyle, v: Val) {
+            pub fn put(self, s: &mut ComputedStyle, v: Val) {
                 match self {
                     $(Prop::$p => if let Some(v) = Field::of(v) { s.$($f $([$i])?).+ = v; }),*
                 }
@@ -564,6 +564,10 @@ pub struct Effect {
     tracks: Vec<Track>,
     /// As far as events were sent.
     phase: Phase,
+    /// A script plays it now, not the style.
+    by_script: bool,
+    /// A script cancelled it: it does nothing until its style no longer names it.
+    gone: bool,
 }
 
 impl Effect {
@@ -585,12 +589,16 @@ impl Effect {
     }
 
     fn progress(&self, now: f64) -> Option<f64> {
+        if self.gone {
+            return None;
+        }
+
         self.timing.progress(self.local(now))
     }
 
     /// The next time it starts or ends; now, while it runs. `None`: it stays as it is.
     fn next_change(&self, now: f64) -> Option<f64> {
-        if self.held.is_some() || self.rate == 0.0 {
+        if self.held.is_some() || self.rate == 0.0 || self.gone {
             return None;
         }
         let when = |local: f64| self.start + local / self.rate;
@@ -934,7 +942,8 @@ impl Animations {
                     }
                     let tracks = tracks(frames, base, styles, doc, target, room);
                     let kind = Kind::Script { id: s.id };
-                    Effect { kind, timing: s.timing.clone(), start, held, rate: s.rate, tracks, phase: Phase::default() }
+                    let (timing, phase) = (s.timing.clone(), Phase::default());
+                    Effect { kind, timing, start, held, rate: s.rate, tracks, phase, by_script: true, gone: false }
                 }
             };
             if !room.hold(std::iter::once(&e)) {
@@ -1071,7 +1080,77 @@ pub struct Event {
     pub elapsed: f64,
 }
 
-type Keyframes = HashMap<String, Arc<[crate::parser::Keyframe]>>;
+type Named = HashMap<String, Arc<[crate::parser::Keyframe]>>;
+
+/// The `@keyframes` of a page, and those of each shadow tree (by its root).
+#[derive(Debug, Default)]
+pub(crate) struct Keyframes {
+    pub page: Named,
+    pub shadow: HashMap<NodeId, Named>,
+}
+
+impl Keyframes {
+    /// Those an element means by a name: of the shadow tree it has (`:host` rules are
+    /// there), then of the one it is in, and so on outwards.
+    fn get(&self, doc: &Document, node: NodeId, name: &str) -> Option<&Arc<[crate::parser::Keyframe]>> {
+        if self.shadow.is_empty() {
+            return self.page.get(name);
+        }
+        let of = |root: NodeId| self.shadow.get(&root)?.get(name);
+        if let Some(k) = doc.shadow_root(node).and_then(of) {
+            return Some(k);
+        }
+        let mut root = doc.tree_root(node);
+        while let Some(host) = doc.shadow_host(root) {
+            if let Some(k) = of(root) {
+                return Some(k);
+            }
+            root = doc.tree_root(host);
+        }
+        self.page.get(name)
+    }
+}
+
+/// What a script does to one of the page's transitions or animations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Control {
+    pub target: Target,
+    /// A transition of the property `name`, or the `@keyframes` of that name.
+    pub transition: bool,
+    pub name: String,
+    /// Its local time from now on, in seconds (`None`: it is gone).
+    pub time: Option<f64>,
+    pub paused: bool,
+    pub rate: f64,
+}
+
+impl Control {
+    /// Whether the numbers are any a page could mean.
+    pub fn is_valid(&self) -> bool {
+        self.rate.abs() <= LONGEST && self.time.is_none_or(|t| t.abs() <= LONGEST)
+    }
+
+    fn is_for(&self, e: &Effect) -> bool {
+        match &e.kind {
+            Kind::Transition { .. } => self.transition && e.tracks[0].prop.name() == self.name,
+            Kind::Keyframes { name } => !self.transition && *name == self.name,
+            Kind::Script { .. } => false,
+        }
+    }
+}
+
+/// A transition or animation of the page, as scripts see it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Running {
+    pub target: Target,
+    pub transition: bool,
+    pub name: String,
+    pub timing: Timing,
+    /// Local time, in seconds.
+    pub time: f64,
+    pub paused: bool,
+    pub rate: f64,
+}
 
 /// A page's animations, as its styles change.
 #[derive(Default)]
@@ -1227,6 +1306,85 @@ impl Timeline {
         self.animations = Arc::new(all);
     }
 
+    /// A script plays something in another way from now on. True if there is any of it.
+    pub fn control(&mut self, c: &Control, now: f64) -> bool {
+        let known = self.animations.by_target.get(&c.target).is_some_and(|e| e.iter().any(|e| c.is_for(e) && !e.gone));
+        if !known {
+            return false;
+        }
+        let events = &mut self.events;
+        let mut tell = |kind: &'static str, name: &str, elapsed: f64| {
+            if events.len() < 4 * MAX_EFFECTS {
+                events.push(Event { target: c.target, kind, name: name.to_string(), elapsed });
+            }
+        };
+        let all = Arc::make_mut(&mut self.animations);
+        let Some(effects) = all.by_target.get_mut(&c.target) else { return false };
+        for e in effects.iter_mut().filter(|e| c.is_for(e)) {
+            let Some(time) = c.time else {
+                e.cancelled(now, &mut tell);
+                e.gone = true;
+                continue;
+            };
+            e.by_script = true;
+            e.rate = c.rate;
+            e.held = (c.paused || c.rate == 0.0).then_some(time);
+            e.start = if c.rate == 0.0 { now } else { now - time / c.rate };
+        }
+        // (A transition isn't started again by a style that stays.)
+        effects.retain(|e| !(e.gone && c.transition && c.is_for(e)));
+        if effects.is_empty() {
+            all.by_target.remove(&c.target);
+        }
+        true
+    }
+
+    /// The page's transitions and animations that haven't been taken away, in the order they
+    /// are applied, of the elements `of` wants.
+    pub fn running(&self, now: f64, of: impl Fn(NodeId) -> bool) -> Vec<Running> {
+        let mut all: Vec<_> = self.animations.by_target.iter().filter(|(t, _)| of(t.node)).collect();
+        all.sort_unstable_by_key(|(t, _)| **t);
+        let mut out = Vec::new();
+        for transitions in [true, false] {
+            for (target, effects) in &all {
+                for e in effects.iter().filter(|e| !e.gone) {
+                    let (transition, name) = match &e.kind {
+                        Kind::Transition { .. } => (true, e.tracks[0].prop.name().to_string()),
+                        Kind::Keyframes { name } => (false, name.clone()),
+                        Kind::Script { .. } => continue,
+                    };
+                    if transition == transitions {
+                        let (timing, time) = (e.timing.clone(), e.local(now));
+                        out.push(Running { target: **target, transition, name, timing, time, paused: e.held.is_some(), rate: e.rate });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The keyframes of one of [`Self::running`]: where, how it goes on, and the values
+    /// (`None`: as it is without the animation).
+    #[allow(clippy::type_complexity)]
+    pub fn frames(&self, target: Target, transition: bool, name: &str) -> Vec<(f64, Easing, Vec<(Prop, Option<Val>)>)> {
+        let c = Control { target, transition, name: name.to_string(), time: None, paused: false, rate: 1.0 };
+        let effect = self.animations.by_target.get(&target).and_then(|e| e.iter().find(|e| c.is_for(e)));
+        let mut out: Vec<(f64, Easing, Vec<(Prop, Option<Val>)>)> = Vec::new();
+        for t in effect.iter().flat_map(|e| &e.tracks) {
+            for s in &t.stops {
+                let i = match out.binary_search_by(|f| f.0.total_cmp(&s.at)) {
+                    Ok(i) => i,
+                    Err(i) => {
+                        out.insert(i, (s.at, s.easing.clone(), Vec::new()));
+                        i
+                    }
+                };
+                out[i].2.push((t.prop, s.value.clone()));
+            }
+        }
+        out
+    }
+
     /// Nobody hears the events here.
     pub fn drop_events(&mut self) {
         self.events.clear();
@@ -1236,7 +1394,7 @@ impl Timeline {
     /// same without them).
     pub fn events(&mut self, now: f64) -> (Vec<Event>, bool) {
         let mut out: Vec<(f64, Event)> = self.events.drain(..).map(|e| (f64::MIN, e)).collect();
-        let due = |e: &Effect| !matches!(e.kind, Kind::Script { .. }) && e.timing.phase(e.local(now)) != e.phase;
+        let due = |e: &Effect| !matches!(e.kind, Kind::Script { .. }) && !e.gone && e.timing.phase(e.local(now)) != e.phase;
         if !self.animations.effects().any(due) {
             return (out.into_iter().map(|(_, e)| e).collect(), false);
         }
@@ -1251,13 +1409,20 @@ impl Timeline {
                     Kind::Script { .. } => continue,
                 };
                 let t = &e.timing;
+                let at = |local: f64| if e.rate == 0.0 || e.held.is_some() { now } else { e.start + local / e.rate };
+                // Backwards it starts at its end, and ends where it started.
                 if e.phase == Phase::Before {
                     let elapsed = (-t.delay).clamp(0.0, t.active()) + 0.0;
-                    out.push((e.start + t.delay, Event { target: *target, kind: start, name: name.clone(), elapsed }));
+                    out.push((at(t.delay), Event { target: *target, kind: start, name: name.clone(), elapsed }));
+                } else if e.phase == Phase::After {
+                    out.push((at(t.end()), Event { target: *target, kind: start, name: name.clone(), elapsed: t.active() }));
                 }
                 if phase == Phase::After {
                     over = true;
-                    out.push((e.start + t.end(), Event { target: *target, kind: end, name, elapsed: t.active() }));
+                    out.push((at(t.end()), Event { target: *target, kind: end, name, elapsed: t.active() }));
+                } else if phase == Phase::Before {
+                    over = true;
+                    out.push((at(t.delay), Event { target: *target, kind: end, name, elapsed: 0.0 }));
                 }
                 e.phase = phase;
             }
@@ -1275,15 +1440,19 @@ impl Timeline {
             return Some(0.0);
         }
         let next = |e: &Effect| {
-            if e.held.is_some() || matches!(e.kind, Kind::Script { .. }) {
+            if matches!(e.kind, Kind::Script { .. }) || e.gone {
                 return None;
             }
-            let at = match e.phase {
-                Phase::Before => e.start + e.timing.delay,
-                Phase::Active => e.start + e.timing.end(),
-                Phase::After => return None,
+            if e.held.is_some() || e.rate == 0.0 {
+                // (A script may have moved it.)
+                return (e.by_script && e.timing.phase(e.local(0.0)) != e.phase).then_some(0.0);
+            }
+            let local = match (e.phase, e.rate > 0.0) {
+                (Phase::Before, true) | (Phase::Active, false) => e.timing.delay,
+                (Phase::Active, true) | (Phase::After, false) => e.timing.end(),
+                _ => return None,
             };
-            at.is_finite().then_some(at)
+            Some(e.start + local / e.rate).filter(|at| at.is_finite())
         };
         self.animations.effects().filter_map(next).min_by(f64::total_cmp)
     }
@@ -1388,7 +1557,8 @@ fn transitions(
         let tracks = vec![Track { prop, stops: vec![stop(0.0, from), stop(1.0, to)] }];
         let kind = Kind::Transition { turned, share };
         tell("transitionrun", prop.name(), 0.0);
-        added.push(Effect { kind, timing, start: now, held: None, rate: 1.0, tracks, phase: Phase::Before });
+        let phase = Phase::Before;
+        added.push(Effect { kind, timing, start: now, held: None, rate: 1.0, tracks, phase, by_script: false, gone: false });
     }
     effects.splice(0..0, added);
 }
@@ -1418,7 +1588,7 @@ fn start_keyframes(
         if room.work == 0 {
             break;
         }
-        let Some(frames) = keyframes.get(&a.name) else { continue };
+        let Some(frames) = keyframes.get(doc, target.node, &a.name) else { continue };
         let old = before.iter().position(|e| matches!(&e.kind, Kind::Keyframes { name } if *name == a.name)).map(|i| before.remove(i));
         let mut all = Vec::new();
         for k in frames.iter().filter(|k| !k.offsets.is_empty()) {
@@ -1456,9 +1626,13 @@ fn start_keyframes(
             rate: 1.0,
             tracks: Vec::new(),
             phase: Phase::Before,
+            by_script: false,
+            gone: false,
         });
         (e.timing, e.tracks) = (timing, tracks);
+        // (What a script did counts for more.)
         match (e.held, a.paused) {
+            _ if e.by_script => {}
             (None, true) => e.held = Some(now - e.start),
             (Some(t), false) => (e.start, e.held) = (now - t, None),
             _ => {}

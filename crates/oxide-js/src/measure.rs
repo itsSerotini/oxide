@@ -218,11 +218,16 @@ impl State {
 
     /// Lays the page out if a script has changed anything about it.
     pub fn bring_all_up_to_date(&mut self) {
+        if self.laid.page != (0.0, 0.0) {
+            self.lay_out_for_styles();
+        }
+    }
+
+    /// The same, also before the page's first layout.
+    pub fn lay_out_for_styles(&mut self) {
         let m = &self.measuring;
-        if self.laid.page != (0.0, 0.0)
-            && self.viewport.0 >= 1.0
-            && (m.resized || m.sheets.is_some() || !m.restyled.is_empty() || !m.grown.is_empty())
-        {
+        let changed = m.resized || m.sheets.is_some() || !m.restyled.is_empty() || !m.grown.is_empty();
+        if self.viewport.0 >= 1.0 && (changed || (self.laid.page == (0.0, 0.0) && m.forced.is_none())) {
             self.force_layout(0.5);
         }
     }

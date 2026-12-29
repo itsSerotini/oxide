@@ -5,18 +5,15 @@
 //
 // Scripts' animations are described to the browser (`O.effect`), which shows them; here is
 // what scripts see of them: times, states, promises and events. CSS transitions and
-// animations aren't listed by `getAnimations()`.
+// animations are the browser's (`O.running`): they get an object here once a script asks for
+// them, and what it does with that is passed on (`O.controlMotion`).
 globalThis.__oxide_animations = function (env) {
   const { O, document, DOMException, EventTarget, Event, Element, dispatch, trusted, eventHandler, setTimer, clearTimer, idOf } = env;
   const later = (f) => { Promise.resolve().then(f); };
   const own = (o, C) => { if (!(o instanceof C)) throw new TypeError('Illegal invocation'); return o; };
 
-  // The time stands still while a script runs.
-  let now = null;
-  const time = () => {
-    if (now === null) { now = O.now(); later(() => { now = null; }); }
-    return now;
-  };
+  // The time stands still while a script runs, until the next frame.
+  const time = () => O.frameTime();
   class AnimationTimeline { get currentTime() { return time(); } }
   class DocumentTimeline extends AnimationTimeline {
     constructor(options) { super(); this._origin = Number((options && options.originTime) || 0); }
@@ -25,6 +22,7 @@ globalThis.__oxide_animations = function (env) {
   const timeline = new DocumentTimeline();
 
   // ---------------------------------------------------------------- effects
+  const camel = (k) => (k.startsWith('--') ? k : k === 'float' ? 'cssFloat' : k.replace(/-([a-z])/g, (_, c) => c.toUpperCase()));
   const DIRECTIONS = ['normal', 'reverse', 'alternate', 'alternate-reverse'], FILLS = ['none', 'forwards', 'backwards', 'both'];
   const DEFAULTS = { delay: 0, endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1, duration: 'auto', direction: 'normal', easing: 'linear' };
   const easing = (text) => {
@@ -119,7 +117,7 @@ globalThis.__oxide_animations = function (env) {
         progress: p && p[0], currentIteration: p && p[1],
       };
     }
-    updateTiming(options) { this._timing = timingOf(options, this._timing); if (this._animation) this._animation._changed(); }
+    updateTiming(options) { this._timing = timingOf(options, this._timing); if (this._animation) { takeOver(this._animation); this._animation._changed(); } }
     _duration() { return this._timing.duration === 'auto' ? 0 : this._timing.duration; }
     _active() { return this._duration() && this._timing.iterations ? this._duration() * this._timing.iterations : 0; }
     _end() { return Math.max(0, this._timing.delay + this._active() + this._timing.endDelay); }
@@ -167,8 +165,11 @@ globalThis.__oxide_animations = function (env) {
       this._told();
     }
     getKeyframes() { return this._frames.map((f) => ({ ...f })); }
-    setKeyframes(k) { this._frames = framesOf(k); this._told(); }
-    _told() { if (this._animation) changed(); }
+    setKeyframes(k) { this._list = framesOf(k); this._told(); }
+    _told() { if (this._animation) { takeOver(this._animation); changed(); } }
+    // Those of the page's own animations are read when a script wants them.
+    get _frames() { return typeof this._list === 'function' ? this._list() : this._list; }
+    set _frames(l) { this._list = l; }
     _properties() { return new Set(this._frames.flatMap((f) => Object.keys(f).filter((k) => !SPECIAL.has(k)))); }
   }
 
@@ -382,7 +383,16 @@ globalThis.__oxide_animations = function (env) {
           if (left < 2 ** 31) this._timer = setTimer(() => this._changed(), Math.max(0, Math.ceil(left)));
         }
       }
+      if (this._css) return;
       if (e instanceof KeyframeEffect && e._target && this._shows()) { active.set(this._no, this); changed(); } else if (active.delete(this._no)) changed();
+    }
+    // A script did something: one of the page's own plays as this says from now on.
+    _said() {
+      if (!this._css) return;
+      const at = this.playState === 'idle' ? null : this.currentTime ?? 0;
+      O.controlMotion(...this._css, at, this._start === null || this.playState === 'finished', this._rate);
+      this._mine = true;
+      if (at === null) { this._css = null; styled.delete(this._key); }
     }
     // What it covers for good needs no older animation that is over.
     _replace() {
@@ -399,8 +409,91 @@ globalThis.__oxide_animations = function (env) {
       }
     }
   }
+
+  // ---------------------------------------------------------------- the page's own
+  class CSSAnimation extends Animation { get animationName() { return this._name; } }
+  class CSSTransition extends Animation { get transitionProperty() { return this._name; } }
+  for (const [name, isSetter] of [['play', 0], ['pause', 0], ['reverse', 0], ['finish', 0], ['cancel', 0], ['updatePlaybackRate', 0], ['startTime', 1], ['currentTime', 1], ['playbackRate', 1]]) {
+    const d = Object.getOwnPropertyDescriptor(Animation.prototype, name), key = isSetter ? 'set' : 'value', does = d[key];
+    d[key] = { [name](...args) { const r = does.apply(this, args); this._said(); return r; } }[name];
+    Object.defineProperty(Animation.prototype, name, d);
+  }
+  // By element, pseudo-element, kind and name.
+  const styled = new Map();
+  // A script changes what it does: from now on it is like one of its own, and the page's
+  // does nothing.
+  function takeOver(a) {
+    if (!a._css) return;
+    O.controlMotion(...a._css, null, false, 1);
+    a._css = null;
+    a._taken = true;
+  }
+  const near = (a, b) => (a === null || b === null ? a === b : Math.abs(a - b) < 1);
+  // What the browser says runs, as objects: those of `el` (all of them), and of what is in it.
+  function ownOnes(el, under) {
+    const id = el === null ? null : idOf(el);
+    if (el !== null && id === null) return [];
+    const now = time(), out = [];
+    for (const [node, pseudo, transition, name, n] of O.running(id, under)) {
+      const [delay, duration, iterations, direction, fill, at, paused, rate] = n;
+      const key = `${node} ${pseudo} ${transition} ${name}`;
+      let a = styled.get(key);
+      const start = paused || rate === 0 ? null : now - at / rate, hold = start === null ? at : null;
+      // Another one of the same name began.
+      const went = a && !a._taken && !a._mine && a._start !== null && start !== null && start - a._start > 50;
+      if (!a || went || (transition && a._css && a._to !== toOf(a._css))) {
+        if (a) gone(a);
+        const target = env.wrap(node);
+        const effect = new KeyframeEffect(target, null, { delay, duration, iterations, direction: DIRECTIONS[direction], fill: FILLS[fill] });
+        effect._pseudo = pseudo ? '::' + pseudo : null;
+        a = new (transition ? CSSTransition : CSSAnimation)(null);
+        const css = [node, pseudo, transition, name];
+        Object.assign(a, { _name: name, _css: css, _key: key });
+        effect._list = () => framesFrom(css);
+        effect.easing = undefined;
+        a._effect = effect;
+        effect._animation = a;
+        a._to = transition ? toOf(css) : null;
+        styled.set(key, a);
+      }
+      if (a._css) {
+        const t = a._effect._timing;
+        const other = t.delay !== delay || t.duration !== duration || t.iterations !== iterations;
+        Object.assign(t, { delay, duration, iterations, direction: DIRECTIONS[direction], fill: FILLS[fill] });
+        if (other || (!a._mine && (a._rate !== rate || (!a._done && (!near(a._start, start) || !near(a._hold, hold)))))) {
+          [a._start, a._hold, a._rate] = [start, hold, rate];
+          a._changed();
+        }
+      }
+      if (a._shows()) out.push(a);
+    }
+    return out;
+  }
+  function framesFrom(css) {
+    return (O.runningFrames(...css) || []).map(([offset, easing, values]) => {
+      const f = { offset, easing, composite: 'auto', computedOffset: offset };
+      for (let i = 0; i < values.length; i += 2) f[camel(values[i])] = values[i + 1];
+      return f;
+    });
+  }
+  const toOf = (css) => { const l = O.runningFrames(...css); return l && l.length ? String(l[l.length - 1][2][1]) : null; };
+  // It doesn't run any more, though it wasn't at its end.
+  function gone(a) {
+    styled.delete(a._key);
+    a._css = null;
+    if (a._taken) { a._taken = false; a.cancel(); return; }
+    if (a.playState !== 'finished') a.cancel();
+  }
+  // The browser said what runs.
+  function came() {
+    if (!styled.size) return;
+    ownOnes(null, true);
+    const there = new Set(O.running(null, true).map(([node, pseudo, transition, name]) => `${node} ${pseudo} ${transition} ${name}`));
+    for (const [key, a] of [...styled]) if (!there.has(key) && !(a._taken && a instanceof CSSTransition)) gone(a);
+  }
+
   for (const type of ['finish', 'cancel', 'remove']) eventHandler(Animation.prototype, type);
-  for (const C of [Animation, KeyframeEffect, AnimationEffect, AnimationTimeline, DocumentTimeline]) {
+  for (const C of [CSSAnimation, CSSTransition, Animation, KeyframeEffect, AnimationEffect, AnimationTimeline, DocumentTimeline]) {
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
   }
 
@@ -416,11 +509,14 @@ globalThis.__oxide_animations = function (env) {
       return a;
     },
     getAnimations(options) {
-      const under = options && options.subtree;
-      return inOrder().filter(({ _effect: e }) => (e._target === this && (under || !e._pseudo)) || (under && this.contains(e._target)));
+      const under = !!(options && options.subtree);
+      const own = ownOnes(this, under).filter(({ _effect: e }) => under || !e._pseudo);
+      return own.concat(inOrder().filter(({ _effect: e }) => (e._target === this && (under || !e._pseudo)) || (under && this.contains(e._target))));
     },
   });
-  document.getAnimations = () => inOrder().filter((a) => a._effect._target.isConnected);
+  const inTree = (root) => ownOnes(null, true).concat(inOrder()).filter((a) => a._effect._target.isConnected && a._effect._target.getRootNode() === root);
+  document.getAnimations = () => inTree(document);
+  env.ShadowRoot.prototype.getAnimations = function () { return inTree(this); };
   Object.defineProperty(document, 'timeline', { value: timeline, configurable: true });
-  return { flush: tell, globals: { Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent } };
+  return { flush: tell, came, globals: { CSSAnimation, CSSTransition, Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent } };
 };

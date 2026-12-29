@@ -23,6 +23,7 @@ use crate::display::{self, Background, BorderPaint, DisplayList, Fit, Fragment, 
 use crate::geometry::{Region, RegionKind};
 use crate::text::{FontSpec, TextMeasurer};
 
+mod columns;
 #[cfg(test)]
 mod control_tests;
 mod controls;
@@ -125,6 +126,7 @@ fn lay_out(
         abs: Vec::new(),
         clamp: None,
         forced_h: None,
+        subgrids: HashMap::new(),
         redoing: 0,
         redone: 0,
         redo_limit: 4 * stats.boxes + 64,
@@ -285,30 +287,9 @@ fn border_box_height(s: &ComputedStyle, h: f32, cb_w: f32) -> f32 {
     }
 }
 
-fn clamp_width(s: &ComputedStyle, w: f32, cb_w: f32) -> f32 {
-    let mut w = w;
-    if let Some(max) = s.max_width {
-        w = w.min(border_box_width(s, max, cb_w));
-    }
-    if let Some(min) = s.min_width.lp() {
-        w = w.max(border_box_width(s, min, cb_w));
-    }
-    w
-}
-
-/// Clamps an intrinsic (min- or max-content) width by `min-width` and `max-width`.
-/// Percentages can't resolve while the containing block's width is what's being found,
-/// so they count as unset (CSS Sizing 3 §5.2.1). Resolving them against 0 made every
-/// `max-width: 100%` flex item 0 px wide (YouTube's results byline).
-fn clamp_intrinsic_width(s: &ComputedStyle, w: f32) -> f32 {
-    let mut w = w;
-    if let Some(max) = s.max_width.filter(|l| l.percent == 0.0) {
-        w = w.min(border_box_width(s, max, 0.0));
-    }
-    if let Some(min) = s.min_width.lp().filter(|l| l.percent == 0.0) {
-        w = w.max(border_box_width(s, min, 0.0));
-    }
-    w
+/// `row-gap` or `column-gap` in flex and grid: `normal` is none.
+fn gap(g: Option<LP>) -> LP {
+    g.unwrap_or(LP::ZERO)
 }
 
 /// The ratio a box that isn't replaced has, and the edges around what has it: its own px
@@ -580,6 +561,7 @@ fn establishes_bfc(b: &LayoutBox) -> bool {
                 | Display::InlineTable
         )
         || contained(b) != ContainerType::Normal
+        || columns::has_columns(b)
         || matches!(b.kind, BoxKind::Flex | BoxKind::Table | BoxKind::TableCell | BoxKind::Replaced(_))
 }
 
@@ -923,6 +905,8 @@ struct Ctx<'t, 'm> {
     clamp: Option<u32>,
     /// The border-box height the next [`Ctx::block`] call gives its box.
     forced_h: Option<f32>,
+    /// The tracks that subgrids get, by the number of their box.
+    subgrids: HashMap<u32, std::rc::Rc<grid::Around>>,
     /// How many second passes the current box is inside of, the boxes laid out in such
     /// passes so far, and how many of those there may be.
     redoing: u32,
@@ -988,6 +972,47 @@ impl<'t> Ctx<'t, '_> {
         self.late
     }
 
+    // ---- limits of widths --------------------------------------------------------------
+
+    /// What a `width`, `min-width` or `max-width` other than `auto` makes of the border box.
+    fn width_of(&mut self, b: &'t LayoutBox, l: LPA, cb_w: f32) -> Option<f32> {
+        let size = match l {
+            LPA::Auto => return None,
+            LPA::Lp(l) => return Some(border_box_width(&b.style, l, cb_w)),
+            LPA::Content(size) => size,
+        };
+        let (min, max) = self.content_intrinsic(b);
+        Some(match size {
+            ContentSize::Min => min,
+            ContentSize::Max => max,
+            ContentSize::Fit => {
+                let mg = margins(&b.style, cb_w);
+                max.min((cb_w - mg.l - mg.r).max(0.0)).max(min)
+            }
+        })
+    }
+
+    /// Clamps a width by `min-width` and `max-width`.
+    fn clamp_width(&mut self, b: &'t LayoutBox, w: f32, cb_w: f32) -> f32 {
+        let w = self.width_of(b, b.style.max_width, cb_w).map_or(w, |max| w.min(max));
+        self.width_of(b, b.style.min_width, cb_w).map_or(w, |min| w.max(min))
+    }
+
+    /// The same for an intrinsic (min- or max-content) width.
+    /// Percentages can't resolve while the containing block's width is what's being found,
+    /// so they count as unset (CSS Sizing 3 §5.2.1). Resolving them against 0 made every
+    /// `max-width: 100%` flex item 0 px wide (YouTube's results byline).
+    fn clamp_intrinsic_width(&mut self, b: &'t LayoutBox, w: f32) -> f32 {
+        let known = |l: LPA| match l {
+            LPA::Lp(l) if l.percent != 0.0 => LPA::Auto,
+            // (Whatever fits into any width.)
+            LPA::Content(ContentSize::Fit) => LPA::Auto,
+            l => l,
+        };
+        let w = self.width_of(b, known(b.style.max_width), 0.0).map_or(w, |max| w.min(max));
+        self.width_of(b, known(b.style.min_width), 0.0).map_or(w, |min| w.max(min))
+    }
+
     // ---- block layout ------------------------------------------------------------------
 
     /// Lays out a box whose border box sits at `at` in `bfc`'s coordinates.
@@ -1010,7 +1035,8 @@ impl<'t> Ctx<'t, '_> {
             return Fragment { node: b.node, order: b.order, link: b.link, ..Fragment::new() };
         }
         let own_bfc = establishes_bfc(b);
-        let given = Given { cb_w, cb_h, w: forced_w, h: forced_h, absorb_top, clamp: self.clamp.filter(|_| !own_bfc) };
+        let sub = if self.subgrids.is_empty() { 0 } else { self.subgrids.get(&b.order).map_or(0, |s| s.key()) };
+        let given = Given { cb_w, cb_h, w: forced_w, h: forced_h, absorb_top, clamp: self.clamp.filter(|_| !own_bfc), sub };
         if let Some(f) = self.recall(b, &given, own_bfc, bfc, at) {
             return f;
         }
@@ -1056,7 +1082,7 @@ impl<'t> Ctx<'t, '_> {
             },
         };
         if forced_w.is_none() {
-            bb_w = clamp_width(s, bb_w, cb_w);
+            bb_w = self.clamp_width(b, bb_w, cb_w);
         }
         let mut content_w = (bb_w - bd.h() - pd.h()).max(0.0);
         if self.redoing > 0 {
@@ -1094,10 +1120,24 @@ impl<'t> Ctx<'t, '_> {
         let outer_clamp =
             new_bfc.then(|| std::mem::replace(&mut self.clamp, s.line_clamp.filter(|_| s.legacy_box && s.legacy_box_vertical)));
         let mut content_h = match &b.kind {
+            _ if columns::has_columns(b) => {
+                let most = definite(s.max_height.map_or(LPA::Auto, LPA::Lp), cb_h).map(content_of);
+                self.columns(b, content_w, spec_h.or(most), off, &mut frag)
+            }
             BoxKind::Block | BoxKind::TableRow | BoxKind::TableCell => {
                 let can_collapse_bottom = !new_bfc && bd.b + pd.b == 0.0 && spec_h.is_none();
-                let (h, carried) =
-                    self.block_children(b, content_w, spec_h, bfc, content_origin, off, absorb_top, can_collapse_bottom, &mut frag);
+                let (h, carried) = self.block_children(
+                    b,
+                    &b.children,
+                    content_w,
+                    spec_h,
+                    bfc,
+                    content_origin,
+                    off,
+                    absorb_top,
+                    can_collapse_bottom,
+                    &mut frag,
+                );
                 frag.collapsed_bottom = carried;
                 h
             }
@@ -1355,6 +1395,7 @@ impl<'t> Ctx<'t, '_> {
     fn block_children(
         &mut self,
         b: &'t LayoutBox,
+        children: &'t [LayoutBox],
         content_w: f32,
         content_h: Option<f32>,
         bfc: &mut Bfc,
@@ -1368,7 +1409,7 @@ impl<'t> Ctx<'t, '_> {
         let mut pending = 0.0f32;
         let mut first = true;
         let center_children = b.style.text_align == TextAlign::WebkitCenter;
-        for child in &b.children {
+        for child in children {
             if child.is_out_of_flow() {
                 let rect = Rect::new(off.0, off.1 + y + pending, 0.0, 0.0);
                 self.defer_absolute(child, StaticPosition { of: child.order, rect, align: (0.0, 0.0) }, frag);
@@ -1455,10 +1496,10 @@ impl<'t> Ctx<'t, '_> {
 
     fn shrink_to_fit(&mut self, b: &'t LayoutBox, avail: f32, (cb_w, cb_h): (f32, Option<f32>)) -> f32 {
         if let Some(w) = b.style.width.lp() {
-            return clamp_width(&b.style, border_box_width(&b.style, w, cb_w), cb_w);
+            return self.clamp_width(b, border_box_width(&b.style, w, cb_w), cb_w);
         }
         if let Some(w) = width_by_height(b, cb_w, cb_h) {
-            return clamp_width(&b.style, w, cb_w);
+            return self.clamp_width(b, w, cb_w);
         }
         let (min, max) = self.intrinsic(b);
         let w = match b.style.width {
@@ -1466,7 +1507,7 @@ impl<'t> Ctx<'t, '_> {
             LPA::Content(ContentSize::Max) => max,
             _ => max.min(avail).max(min),
         };
-        clamp_width(&b.style, w, cb_w)
+        self.clamp_width(b, w, cb_w)
     }
 
     /// Leaves an absolutely positioned child of `frag`'s box to its containing block,
@@ -1536,9 +1577,9 @@ impl<'t> Ctx<'t, '_> {
         let between = between.filter(|_| wide.is_some() || ratio(b, cb.w).is_none());
         let w = match (s.width.lp(), l, r) {
             // (There is none beside a width that is said.)
-            (None, _, _) if wide.is_some() => clamp_width(s, wide.unwrap_or_default(), cb.w),
-            (Some(w), _, _) => clamp_width(s, border_box_width(s, w, cb.w), cb.w),
-            (None, Some(l), Some(r)) if s.width.is_auto() => clamp_width(s, (cb.w - l - r - mg.l - mg.r).max(0.0), cb.w),
+            (None, _, _) if wide.is_some() => self.clamp_width(b, wide.unwrap_or_default(), cb.w),
+            (Some(w), _, _) => self.clamp_width(b, border_box_width(s, w, cb.w), cb.w),
+            (None, Some(l), Some(r)) if s.width.is_auto() => self.clamp_width(b, (cb.w - l - r - mg.l - mg.r).max(0.0), cb.w),
             _ => {
                 let avail = (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - mg.l - mg.r).max(0.0);
                 self.shrink_to_fit(b, avail, (cb.w, Some(cb.h)))
@@ -2234,8 +2275,8 @@ impl<'t> Ctx<'t, '_> {
         items.sort_by_key(|c| c.style.order);
         let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
         let reverse = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
-        let col_gap = s.column_gap.resolve(content_w);
-        let row_gap = s.row_gap.resolve(spec_h.unwrap_or(0.0));
+        let col_gap = gap(s.column_gap).resolve(content_w);
+        let row_gap = gap(s.row_gap).resolve(spec_h.unwrap_or(0.0));
         let wrap = s.flex_wrap != FlexWrap::Nowrap;
 
         if row {
@@ -2262,16 +2303,16 @@ impl<'t> Ctx<'t, '_> {
                 let mg = margins(&c.style, content_w);
                 let (imin, imax) = self.intrinsic(c);
                 let by_height = width_by_height(c, content_w, spec_h);
-                let basis = match c.style.flex_basis.lp() {
-                    Some(l) => border_box_width(&c.style, l, content_w),
+                let basis = match self.width_of(c, c.style.flex_basis, content_w) {
+                    Some(w) => w,
                     None => match c.style.width.lp() {
                         Some(w) => border_box_width(&c.style, w, content_w),
                         // By its `aspect-ratio`, from the height it has or will be stretched to.
                         None => by_height.or_else(|| by_line(c, &mg)).unwrap_or(imax),
                     },
                 };
-                let min = match c.style.min_width.lp() {
-                    Some(l) => border_box_width(&c.style, l, content_w),
+                let min = match self.width_of(c, c.style.min_width, content_w) {
+                    Some(w) => w,
                     None if !scrolls(c.style.overflow_x) => {
                         // Automatic minimum size: the smaller of the specified width and the
                         // min-content width of the contents (not the item's own width).
@@ -2283,7 +2324,7 @@ impl<'t> Ctx<'t, '_> {
                     }
                     None => 0.0,
                 };
-                let max = c.style.max_width.map_or(f32::MAX, |l| border_box_width(&c.style, l, content_w));
+                let max = self.width_of(c, c.style.max_width, content_w).unwrap_or(f32::MAX);
                 let hyp = basis.min(max).max(min);
                 its.push(It { b: c, mg, hyp, min, max, target: hyp });
             }
@@ -2828,7 +2869,7 @@ impl<'t> Ctx<'t, '_> {
                 }
             }
         };
-        let result = (clamp_intrinsic_width(s, result.0), clamp_intrinsic_width(s, result.1));
+        let result = (self.clamp_intrinsic_width(b, result.0), self.clamp_intrinsic_width(b, result.1));
         self.memos[b.order as usize].intrinsic = Some(result);
         result
     }
@@ -2847,7 +2888,7 @@ impl<'t> Ctx<'t, '_> {
                 // its min-content contribution is 0, so a flex item holding a `width: 100%` icon
                 // can shrink to its container (YouTube's 24 px icon boxes in 12 px badges).
                 BoxKind::Replaced(Replaced::Image { width, .. })
-                    if s.width.lp().is_some_and(|w| w.percent != 0.0) || s.max_width.is_some_and(|m| m.percent != 0.0) =>
+                    if s.width.lp().is_some_and(|w| w.percent != 0.0) || s.max_width.lp().is_some_and(|m| m.percent != 0.0) =>
                 {
                     (0.0, *width)
                 }
@@ -2889,7 +2930,7 @@ impl<'t> Ctx<'t, '_> {
                 BoxKind::Flex if grid::is_grid(b) => self.grid_intrinsic(b),
                 BoxKind::Flex => {
                     let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
-                    let gap = s.column_gap.px;
+                    let gap = gap(s.column_gap).px;
                     let mut mn = 0.0f32;
                     let mut mx = 0.0f32;
                     let mut n = 0;
@@ -2897,8 +2938,18 @@ impl<'t> Ctx<'t, '_> {
                         if c.is_out_of_flow() {
                             continue;
                         }
-                        let (cmn, cmx) = self.intrinsic(c);
+                        let (mut cmn, mut cmx) = self.intrinsic(c);
                         let m = margins(&c.style, 0.0);
+                        if row && c.style.flex_shrink == 0.0 {
+                            // It never gets smaller than what it starts with.
+                            let basis = match c.style.flex_basis {
+                                LPA::Lp(l) if l.percent != 0.0 => None,
+                                l => self.width_of(c, l, 0.0),
+                            };
+                            let basis = basis.map(|w| self.clamp_intrinsic_width(c, w));
+                            cmn = cmn.max(basis.unwrap_or(cmx));
+                            cmx = cmx.max(cmn);
+                        }
                         if row {
                             mn = if s.flex_wrap == FlexWrap::Nowrap { mn + cmn + m.l + m.r } else { mn.max(cmn + m.l + m.r) };
                             mx += cmx + m.l + m.r;
@@ -2910,6 +2961,9 @@ impl<'t> Ctx<'t, '_> {
                     }
                     if row && n > 1 {
                         mx += gap * (n - 1) as f32;
+                        if s.flex_wrap == FlexWrap::Nowrap {
+                            mn += gap * (n - 1) as f32;
+                        }
                     }
                     (mn, mx)
                 }
@@ -2923,6 +2977,7 @@ impl<'t> Ctx<'t, '_> {
                     ((mins.iter().sum::<f32>() + sp).max(least), (maxs.iter().sum::<f32>() + sp).max(least))
                 }
             };
+            let (mn, mx) = if columns::has_columns(b) { self.columns_intrinsic(b, (mn, mx)) } else { (mn, mx) };
             (mn + edges, mx + edges)
         }
     }
@@ -3209,6 +3264,103 @@ mod tests {
         };
         assert_eq!(small(""), (300.0, 59.5, 40.5));
         assert_eq!(small("align-content:start;justify-content:start"), (1.0, 20.0, 1.0));
+    }
+
+    /// Where the boxes with an id are, as (x, y, width, height).
+    fn places(html: &str, css: &str, w: f32) -> HashMap<String, (f32, f32, f32, f32)> {
+        let doc = oxide_html::parse(html);
+        let sheet = oxide_css::parse_stylesheet(css);
+        let ctx =
+            StyleContext { media: oxide_css::media::MediaContext { width: w, height: 600.0, ..Default::default() }, ..Default::default() };
+        let styles = compute_styles(&doc, &[&sheet], &ctx);
+        let d = layout_document(&doc, &styles, w, 600.0, &mut FixedMeasurer, &|_| None).0;
+        boxes_by_id(&doc, &d).into_iter().map(|(k, r)| (k, (r.x, r.y, r.w, r.h))).collect()
+    }
+
+    #[test]
+    fn grids_can_be_filled_densely() {
+        let html = "<!doctype html><body><div class=g><p id=a></p><p id=b></p><p id=c></p></div>";
+        let css =
+            |flow| format!("body,p{{margin:0}} .g{{display:grid;grid:auto-flow {flow} 10px/repeat(3,100px)}} #a,#b{{grid-column:span 2}}");
+        assert_eq!(places(html, &css(""), 300.0)["c"], (200.0, 10.0, 100.0, 10.0));
+        assert_eq!(places(html, &css("dense"), 300.0)["c"], (200.0, 0.0, 100.0, 10.0));
+    }
+
+    #[test]
+    fn grid_items_span_until_a_named_line() {
+        let at = |place: &str| {
+            let html = format!("<!doctype html><body style='margin:0'><div class=g><p id=a style='grid-column:{place}'></p></div>");
+            let r = places(&html, "p{margin:0} .g{display:grid;grid:10px/[x] 50px [y] 50px [x] 50px [y] 50px}", 400.0)["a"];
+            (r.0, r.2)
+        };
+        assert_eq!(at("1 / span y"), (0.0, 50.0));
+        assert_eq!(at("1 / span 2 y"), (0.0, 150.0));
+        assert_eq!(at("span x / 4"), (100.0, 50.0));
+        assert_eq!(at("span 2 x / 4"), (0.0, 150.0));
+    }
+
+    #[test]
+    fn items_over_several_tracks_make_them_larger() {
+        let html = "<!doctype html><body style='margin:0'><div class=g><p id=a style='grid-column:span 2;width:300px;height:80px;grid-row:span 2'></p>\
+                    <p id=b>b</p><p id=c style='grid-column:1'>c</p><p id=d>d</p></div>";
+        let p = places(html, "p{margin:0;min-width:0} .g{display:grid;grid-template-columns:auto auto 50px;justify-content:start}", 600.0);
+        assert_eq!((p["b"].0, p["b"].3.round()), (300.0, 50.0), "both rows get as much more");
+        assert_eq!((p["c"].2, p["d"].0), (150.0, 150.0), "and both columns as wide");
+    }
+
+    #[test]
+    fn a_subgrid_has_the_tracks_around_it() {
+        let html = "<!doctype html><body style='margin:0'><div class=g>\
+                    <div class=card><p id=a style='width:80px;height:10px'></p><p id=b style='height:30px'></p></div>\
+                    <div class=card><p id=c style='height:20px'></p><p id=d style='height:5px'></p></div></div>";
+        // Cards beside each other whose parts line up.
+        let css = "p{margin:0} .g{display:grid;grid-template-columns:1fr 1fr;gap:10px} .card{display:grid;grid-row:span 2;grid-template-rows:subgrid;padding:3px}";
+        let p = places(html, css, 210.0);
+        assert_eq!((p["a"].1, p["c"].1), (3.0, 3.0));
+        assert_eq!((p["b"].1, p["d"].1), (33.0, 33.0), "the higher of the first two, and the gap");
+        // Lists whose columns line up, sized by what is in any of them.
+        let css = "p{margin:0} .g{display:grid;grid-template-columns:[l] auto [m] 1fr [r]} .card{display:grid;grid-column:l/r;grid-template-columns:subgrid;gap:4px}\
+                   #d{grid-column:m} #c{grid-column:l}";
+        let p = places(html, css, 300.0);
+        assert_eq!((p["b"].0, p["b"].2), (84.0, 216.0));
+        assert_eq!((p["d"].0, p["d"].2, p["c"].2), (84.0, 216.0, 80.0));
+    }
+
+    #[test]
+    fn min_and_max_widths_can_go_by_the_content() {
+        let one = |css: &str| {
+            let html = format!(
+                "<!doctype html><body style='margin:0'><div style='display:flex;width:50px'><p id=a style='{css}'>aaaaaaaaaa aa</p></div>"
+            );
+            places(&html, "p{margin:0}", 400.0)["a"].2
+        };
+        let (min, max) = (one("width:min-content;flex:none"), one("flex:none"));
+        assert!(min > 50.0 && max > min, "{min} {max}");
+        assert_eq!(one("overflow:hidden"), 50.0);
+        assert_eq!(one("overflow:hidden;min-width:min-content"), min);
+        assert_eq!(one("min-width:max-content"), max);
+        assert_eq!(one("flex:none;width:900px;max-width:max-content"), max);
+        assert_eq!(one("flex:0 0 min-content"), min);
+    }
+
+    #[test]
+    fn text_goes_into_columns() {
+        let html = "<!doctype html><body style='margin:0'><div id=c><p id=a>a</p><p id=b>b</p><h2 id=h>h</h2><p id=d>d</p><p id=e>e</p><p id=f>f</p></div>";
+        let css = "p,h2{margin:0;height:20px} #c{columns:2;gap:20px} #h{column-span:all}";
+        let p = places(html, css, 220.0);
+        assert_eq!((p["a"], p["b"]), ((0.0, 0.0, 100.0, 20.0), (120.0, 0.0, 100.0, 20.0)));
+        assert_eq!(p["h"], (0.0, 20.0, 220.0, 20.0));
+        assert_eq!((p["d"].1, p["e"].1, p["f"].0, p["f"].1), (40.0, 60.0, 120.0, 40.0));
+        assert_eq!(p["c"].3, 80.0);
+        // One box in both columns, with a background in each.
+        let d = lay(
+            "<div class=c><div class=b>a a a a a a a a</div></div>",
+            ".c{columns:2;gap:0;width:80px} .b{background:#010000;border:1px solid #020000}",
+            400.0,
+        );
+        let lines = text_lines(&d);
+        assert!(lines.iter().any(|l| l.0 >= 40.0) && lines.iter().any(|l| l.0 < 40.0), "{lines:?}");
+        assert_eq!(rects(&d).len(), 2, "{:?}", rects(&d));
     }
 
     #[test]

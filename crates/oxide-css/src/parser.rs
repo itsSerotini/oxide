@@ -248,6 +248,11 @@ impl Stylesheet {
             && self.over_all == o.over_all
     }
 
+    /// Whether a layer in it, right at the top, has no name.
+    pub(crate) fn has_unnamed_layers(&self) -> bool {
+        self.rules.iter().any(|r| matches!(r, Rule::Layer { name, .. } if name.iter().any(|n| n.starts_with('\u{1}'))))
+    }
+
     /// Whether a rule in it is about what the sheet belongs to.
     pub fn asks_for_owner(&self) -> bool {
         fn asks(within: &Option<Arc<Within>>) -> bool {

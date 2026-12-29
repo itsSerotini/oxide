@@ -1582,7 +1582,10 @@ impl Broker {
     /// the page looks different for it.
     fn move_on(&mut self, old: Option<&Styles>, new: &Styles, doc: &oxide_html::Document, motion: MotionUpdate) -> bool {
         let now = clock();
-        let moved = self.motion.restyled(now, Restyled { old, new, doc, seen: &motion.seen, scripts: motion.scripts });
+        let mut moved = self.motion.restyled(now, Restyled { old, new, doc, seen: &motion.seen, scripts: motion.scripts });
+        for c in &motion.controls {
+            moved |= self.motion.control(c, now);
+        }
         if moved {
             self.tell_motion(now);
         }
@@ -2359,7 +2362,7 @@ mod hostile_tests {
                 let frames = vec![frame(self, 0.0), frame(self, 1.0)];
                 vec![ScriptEffect { id: 1, node: NodeId(3), part: Part::Element, timing, time, paused: false, rate, frames }]
             });
-            MotionUpdate { seen: seen.into_iter().collect(), scripts }
+            MotionUpdate { seen: seen.into_iter().collect(), scripts, controls: Vec::new() }
         }
 
         fn database(&mut self, id: u32) -> IdbAsk {

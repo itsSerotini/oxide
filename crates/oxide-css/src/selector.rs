@@ -252,17 +252,48 @@ pub fn parse_list(input: &[CV]) -> Option<Vec<Selector>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Whether `:scope` is anywhere in it.
+fn names_scope(c: &Compound) -> bool {
+    c.pseudos.iter().any(|p| match p {
+        Pseudo::Scope => true,
+        Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) | Pseudo::Host(Some(l)) | Pseudo::NthOf { of: l, .. } => {
+            l.iter().any(Selector::names_scope)
+        }
+        _ => false,
+    })
+}
+
+impl Selector {
+    /// Whether what it matches depends on what `:scope` is.
+    fn names_scope(&self) -> bool {
+        self.compounds.iter().any(names_scope)
+    }
+
+    /// Whether it could match `el` for some `:scope`, going by what it says of `el` itself.
+    pub fn fits_itself(&self, doc: &Document, state: &ElementState, el: NodeId) -> bool {
+        names_scope(self.subject()) || compound_matches(self.subject(), doc, state, el)
+    }
+}
+
+impl Compound {
+    /// Whether it is `:scope` and nothing else.
+    fn is_scope(&self) -> bool {
+        let only = |p: &Pseudo| match p {
+            Pseudo::Scope => true,
+            Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(|s| s.compounds.len() == 1 && s.compounds[0].is_scope()),
+            _ => false,
+        };
+        self.tag.is_none()
+            && self.id.is_none()
+            && self.classes.is_empty()
+            && self.attrs.is_empty()
+            && !self.pseudos.is_empty()
+            && self.pseudos.iter().all(only)
+    }
+}
+
 /// The selectors of a rule in an `@scope`: what doesn't name `:scope` is looked for in it.
 pub fn parse_scoped(input: &[CV]) -> Option<Vec<Selector>> {
-    fn names_scope(c: &Compound) -> bool {
-        c.pseudos.iter().any(|p| match p {
-            Pseudo::Scope => true,
-            Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Has(l) | Pseudo::Host(Some(l)) | Pseudo::NthOf { of: l, .. } => {
-                l.iter().any(|s| s.compounds.iter().any(names_scope))
-            }
-            _ => false,
-        })
-    }
     let scope = || {
         let scope = parse_complex(&[CV::Token(Token::Colon), CV::Token(Token::Ident("scope".into()))]).expect("it is one");
         Compound { pseudos: vec![Pseudo::Where(vec![scope])], ..Default::default() }
@@ -837,7 +868,8 @@ impl Selector {
         // No element is left on this side: another start among the siblings has none either.
         let none_left = if combinator.is_sibling() { Match::TryAnyAncestor } else { Match::Never };
         let step = |from: NodeId| match combinator {
-            Combinator::Child | Combinator::Descendant => match_parent(doc, from),
+            Combinator::Child | Combinator::Descendant => match_parent(doc, from)
+                .or_else(|| (state.scope == Some(Document::ROOT) && doc.node(from).parent == state.scope).then_some(Document::ROOT)),
             Combinator::Slotted => doc.assigned_slot(from),
             Combinator::NextSibling | Combinator::SubsequentSibling => doc.prev_element_sibling(from),
         };
@@ -908,7 +940,17 @@ fn index_of(doc: &Document, el: NodeId, from_end: bool, of_type: bool) -> i32 {
 }
 
 fn compound_matches(c: &Compound, doc: &Document, state: &ElementState, el: NodeId) -> bool {
-    let Some(e) = doc.element(el) else { return false };
+    let Some(e) = doc.element(el) else {
+        // The page itself, where a scope that nothing starts begins.
+        return el == Document::ROOT && state.scope == Some(el) && c.is_scope();
+    };
+    // From inside its shadow tree a host has nothing to go by.
+    if c.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_)))
+        && (!c.attrs.is_empty()
+            || c.pseudos.iter().any(|p| matches!(p, Pseudo::NthChild(..) | Pseudo::NthLastChild(..) | Pseudo::NthOf { .. })))
+    {
+        return false;
+    }
     if c.tag.as_ref().is_some_and(|t| *t != e.name) {
         return false;
     }

@@ -402,7 +402,8 @@ pub struct ComputedStyle {
     pub height: LPA,
     pub min_width: LPA,
     pub min_height: LPA,
-    pub max_width: Option<LP>,
+    /// `Auto`: none.
+    pub max_width: LPA,
     pub max_height: Option<LP>,
     pub margin: Sides<LPA>,
     pub padding: Sides<LP>,
@@ -527,14 +528,27 @@ pub struct ComputedStyle {
     pub grid_template_areas: Option<Arc<crate::grid::GridAreas>>,
     pub grid_auto_columns: Arc<[crate::grid::Track]>,
     pub grid_auto_rows: Arc<[crate::grid::Track]>,
-    /// `grid-auto-flow: column` (else row).
-    pub grid_auto_flow_column: bool,
+
+    pub grid_auto_flow: crate::grid::Flow,
     pub grid_row_start: crate::grid::GridLine,
     pub grid_row_end: crate::grid::GridLine,
     pub grid_column_start: crate::grid::GridLine,
     pub grid_column_end: crate::grid::GridLine,
-    pub row_gap: LP,
-    pub column_gap: LP,
+    /// Text in columns: how many, and how wide at the least. Without either there are none.
+    pub column_count: Option<u32>,
+    pub column_width: Option<f32>,
+    pub column_rule_width: f32,
+    pub column_rule_style: BorderStyle,
+    pub column_rule_color: ColorValue,
+    /// `column-fill: auto`: one after the other, not all as long.
+    pub column_fill_auto: bool,
+    /// `column-span: all`.
+    pub column_span_all: bool,
+    /// `break-inside: avoid`.
+    pub break_inside_avoid: bool,
+    /// `None`: `normal`.
+    pub row_gap: Option<LP>,
+    pub column_gap: Option<LP>,
 
     pub custom: Arc<CustomProperties>,
     /// Generated content (`::before`/`::after`); `None` for `normal`/`none`.
@@ -582,7 +596,7 @@ impl ComputedStyle {
             height: LPA::Auto,
             min_width: LPA::Auto,
             min_height: LPA::Auto,
-            max_width: None,
+            max_width: LPA::Auto,
             max_height: None,
             margin: Sides::all(LPA::ZERO),
             padding: Sides::all(LP::ZERO),
@@ -674,13 +688,21 @@ impl ComputedStyle {
             grid_template_areas: None,
             grid_auto_columns: Arc::from([crate::grid::Track::AUTO]),
             grid_auto_rows: Arc::from([crate::grid::Track::AUTO]),
-            grid_auto_flow_column: false,
+            grid_auto_flow: Default::default(),
             grid_row_start: crate::grid::GridLine::Auto,
             grid_row_end: crate::grid::GridLine::Auto,
             grid_column_start: crate::grid::GridLine::Auto,
             grid_column_end: crate::grid::GridLine::Auto,
-            row_gap: LP::ZERO,
-            column_gap: LP::ZERO,
+            column_count: None,
+            column_width: None,
+            column_rule_width: 3.0,
+            column_rule_style: BorderStyle::None,
+            column_rule_color: ColorValue::CurrentColor,
+            column_fill_auto: false,
+            column_span_all: false,
+            break_inside_avoid: false,
+            row_gap: None,
+            column_gap: None,
             custom: Arc::default(),
             content: None,
             container_type: ContainerType::Normal,
@@ -791,8 +813,11 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "align-self" => align_self, "align-content" => align_content, "justify-items" => justify_items, "justify-self" => justify_self,
         "grid-template-columns" => grid_template_columns, "grid-template-rows" => grid_template_rows,
         "grid-template-areas" => grid_template_areas, "grid-auto-columns" => grid_auto_columns, "grid-auto-rows" => grid_auto_rows,
-        "grid-auto-flow" => grid_auto_flow_column, "grid-row-start" => grid_row_start, "grid-row-end" => grid_row_end,
-        "grid-column-start" => grid_column_start, "grid-column-end" => grid_column_end, "row-gap" => row_gap, "column-gap" => column_gap, "content" => content,
+        "grid-auto-flow" => grid_auto_flow, "grid-row-start" => grid_row_start, "grid-row-end" => grid_row_end,
+        "grid-column-start" => grid_column_start, "grid-column-end" => grid_column_end, "row-gap" => row_gap, "column-gap" => column_gap,
+        "column-count" => column_count, "column-width" => column_width, "column-fill" => column_fill_auto, "column-span" => column_span_all,
+        "column-rule-width" => column_rule_width, "column-rule-style" => column_rule_style, "column-rule-color" => column_rule_color,
+        "break-inside" => break_inside_avoid, "content" => content,
     )
 }
 
@@ -950,6 +975,8 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "all" => return Some(Vec::new()),
         "container" => &["container-name", "container-type"],
         "outline" => &["outline-width", "outline-style", "outline-color"],
+        "column-rule" => &["column-rule-width", "column-rule-style", "column-rule-color"],
+        "columns" => &["column-width", "column-count"],
         "margin" => &["margin-top", "margin-right", "margin-bottom", "margin-left"],
         "padding" => &["padding-top", "padding-right", "padding-bottom", "padding-left"],
         "inset" => &["top", "right", "bottom", "left"],
@@ -1014,6 +1041,21 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
                 ("container-name".into(), names.to_vec()),
                 ("container-type".into(), kind.map_or_else(|| ident_cv("normal"), <[CV]>::to_vec)),
             ]
+        }
+        "columns" => {
+            let (mut width, mut count) = (None, None);
+            for c in sig {
+                let to = match c {
+                    CV::Token(Token::Number(n)) if *n != 0.0 => &mut count,
+                    _ if c.ident().is_some_and(|k| k.eq_ignore_ascii_case("auto")) => continue,
+                    _ => &mut width,
+                };
+                if to.replace(pair(c)).is_some() {
+                    return Some(Vec::new());
+                }
+            }
+            let or_auto = |v: Option<Vec<CV>>| v.unwrap_or_else(|| ident_cv("auto"));
+            vec![("column-width".into(), or_auto(width)), ("column-count".into(), or_auto(count))]
         }
         "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" => {
             let [t, r, b, l] = sides_expand(v)?;
@@ -1131,11 +1173,11 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             vec![("flex-grow".into(), g), ("flex-shrink".into(), s), ("flex-basis".into(), b)]
         }
         "font" => font_shorthand(v)?,
-        "outline" => {
+        "outline" | "column-rule" => {
             let (mut width, mut style, mut color) = (None, None, None);
             for c in sig {
                 let kw = c.ident().map(str::to_ascii_lowercase);
-                if kw.as_deref().is_some_and(|k| k == "auto" || BorderStyle::parse(k).is_some()) {
+                if kw.as_deref().is_some_and(|k| k == "auto" && name == "outline" || BorderStyle::parse(k).is_some()) {
                     style = Some(pair(c));
                 } else if values::color_from(c).is_some() {
                     color = Some(pair(c));
@@ -1144,9 +1186,9 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
                 }
             }
             vec![
-                ("outline-width".into(), width.unwrap_or_else(|| ident_cv("medium"))),
-                ("outline-style".into(), style.unwrap_or_else(|| ident_cv("none"))),
-                ("outline-color".into(), color.unwrap_or_else(|| ident_cv("currentcolor"))),
+                (longhands[0].into(), width.unwrap_or_else(|| ident_cv("medium"))),
+                (longhands[1].into(), style.unwrap_or_else(|| ident_cv("none"))),
+                (longhands[2].into(), color.unwrap_or_else(|| ident_cv("currentcolor"))),
             ]
         }
         _ => {
@@ -1425,10 +1467,10 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "box-sizing" => set!(s.box_sizing, kw_enum(v, BoxSizing::parse)),
         "width" | "inline-size" => set!(s.width, sizing(v, ctx)),
         "height" | "block-size" => set!(s.height, sizing(v, ctx)),
-        "min-width" | "min-inline-size" => set!(s.min_width, min_sizing(v, ctx)),
+        "min-width" | "min-inline-size" => set!(s.min_width, sizing(v, ctx)),
         "min-height" | "min-block-size" => set!(s.min_height, min_sizing(v, ctx)),
         "max-width" | "max-inline-size" => {
-            set!(s.max_width, if keyword(v).as_deref() == Some("none") { Some(None) } else { lp(v).map(Some) })
+            set!(s.max_width, if keyword(v).as_deref() == Some("none") { Some(LPA::Auto) } else { sizing(v, ctx) })
         }
         "max-height" | "max-block-size" => {
             set!(s.max_height, if keyword(v).as_deref() == Some("none") { Some(None) } else { lp(v).map(Some) })
@@ -1575,6 +1617,49 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             if keyword(v).as_deref() == Some("normal") { Some(0.0) } else { values::single(v).and_then(|c| values::length_px(c, ctx)) }
         ),
         "vertical-align" => set!(s.vertical_align, kw_enum(v, VerticalAlign::parse)),
+        "column-rule-width" => set!(s.column_rule_width, border_width(v, ctx)),
+        "column-rule-style" => set!(s.column_rule_style, kw_enum(v, BorderStyle::parse)),
+        "column-rule-color" => set!(s.column_rule_color, values::color(v)),
+        "column-count" => set!(
+            s.column_count,
+            if keyword(v).as_deref() == Some("auto") {
+                Some(None)
+            } else {
+                values::number(v).filter(|n| *n >= 1.0 && n.fract() == 0.0).map(|n| Some(n as u32))
+            }
+        ),
+        "column-width" => set!(
+            s.column_width,
+            if keyword(v).as_deref() == Some("auto") {
+                Some(None)
+            } else {
+                values::single(v).and_then(|c| values::length_px(c, ctx)).filter(|w| *w >= 0.0).map(Some)
+            }
+        ),
+        "column-fill" => set!(
+            s.column_fill_auto,
+            match keyword(v).as_deref() {
+                Some("auto") => Some(true),
+                Some("balance" | "balance-all") => Some(false),
+                _ => None,
+            }
+        ),
+        "column-span" => set!(
+            s.column_span_all,
+            match keyword(v).as_deref() {
+                Some("all") => Some(true),
+                Some("none") => Some(false),
+                _ => None,
+            }
+        ),
+        "break-inside" => set!(
+            s.break_inside_avoid,
+            match keyword(v).as_deref() {
+                Some("avoid" | "avoid-column") => Some(true),
+                Some("auto" | "avoid-page" | "avoid-region") => Some(false),
+                _ => None,
+            }
+        ),
         "outline-width" => set!(s.outline_width, border_width(v, ctx)),
         // `auto` is the UA's focus ring style: drawn solid.
         "outline-style" => {
@@ -1636,20 +1721,13 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "grid-template-areas" => set!(s.grid_template_areas, crate::grid::template_areas(v)),
         "grid-auto-columns" => set!(s.grid_auto_columns, crate::grid::auto_tracks(v, ctx)),
         "grid-auto-rows" => set!(s.grid_auto_rows, crate::grid::auto_tracks(v, ctx)),
-        "grid-auto-flow" => set!(
-            s.grid_auto_flow_column,
-            significant(v)
-                .map(|c| c.ident().map(str::to_ascii_lowercase))
-                .collect::<Option<Vec<_>>>()
-                .filter(|k| !k.is_empty() && k.iter().all(|k| matches!(k.as_str(), "row" | "column" | "dense")))
-                .map(|k| k.iter().any(|k| k == "column"))
-        ),
+        "grid-auto-flow" => set!(s.grid_auto_flow, crate::grid::Flow::parse(v)),
         "grid-row-start" => set!(s.grid_row_start, crate::grid::grid_line(&significant(v).collect::<Vec<_>>())),
         "grid-row-end" => set!(s.grid_row_end, crate::grid::grid_line(&significant(v).collect::<Vec<_>>())),
         "grid-column-start" => set!(s.grid_column_start, crate::grid::grid_line(&significant(v).collect::<Vec<_>>())),
         "grid-column-end" => set!(s.grid_column_end, crate::grid::grid_line(&significant(v).collect::<Vec<_>>())),
-        "row-gap" => set!(s.row_gap, if keyword(v).as_deref() == Some("normal") { Some(LP::ZERO) } else { lp(v) }),
-        "column-gap" => set!(s.column_gap, if keyword(v).as_deref() == Some("normal") { Some(LP::ZERO) } else { lp(v) }),
+        "row-gap" => set!(s.row_gap, if keyword(v).as_deref() == Some("normal") { Some(None) } else { lp(v).map(Some) }),
+        "column-gap" => set!(s.column_gap, if keyword(v).as_deref() == Some("normal") { Some(None) } else { lp(v).map(Some) }),
         "content" => {
             let mut text = String::new();
             let mut any = false;
@@ -1758,7 +1836,7 @@ fn sizing(v: &[CV], ctx: &LengthContext) -> Option<LPA> {
     }
 }
 
-/// `min-width` and `min-height`: the content sizes behave like `auto` there.
+/// `min-height`: the content sizes behave like `auto` there.
 fn min_sizing(v: &[CV], ctx: &LengthContext) -> Option<LPA> {
     sizing(v, ctx).map(|l| if matches!(l, LPA::Content(_)) { LPA::Auto } else { l })
 }
@@ -1925,6 +2003,10 @@ struct IndexedRule<'a> {
 struct LayerOrder {
     /// By name: each with the layers in it.
     inside: Vec<Vec<(Arc<str>, u32)>>,
+    /// The sheets that were added, by their rules, and which time it is for this one: its
+    /// layers without a name are others each time.
+    sheets: Vec<usize>,
+    time: usize,
 }
 
 impl LayerOrder {
@@ -1936,13 +2018,15 @@ impl LayerOrder {
         if self.inside.is_empty() {
             self.inside.push(Vec::new());
         }
-        name.iter().fold(at, |at, n| {
-            if let Some((_, i)) = self.inside[at as usize].iter().find(|(x, _)| x == n) {
+        let time = self.time;
+        let again = |n: &Arc<str>| if time > 0 && n.starts_with('\u{1}') { format!("{n}+{time}").into() } else { n.clone() };
+        name.iter().map(again).fold(at, |at, n| {
+            if let Some((_, i)) = self.inside[at as usize].iter().find(|(x, _)| *x == n) {
                 return *i;
             }
             let i = self.inside.len() as u32;
             self.inside.push(Vec::new());
-            self.inside[at as usize].push((n.clone(), i));
+            self.inside[at as usize].push((n, i));
             i
         })
     }
@@ -1994,8 +2078,14 @@ struct Added {
 
 impl<'a> RuleIndex<'a> {
     fn add_sheet(&mut self, sheet: &'a Stylesheet, origin: Origin, ctx: &StyleContext, order: &mut u32) {
+        if sheet.has_unnamed_layers() {
+            let rules = sheet.rules.as_ptr() as usize;
+            self.layers.time = self.layers.sheets.iter().filter(|r| **r == rules).count();
+            self.layers.sheets.push(rules);
+        }
         let layer = if sheet.layer.is_empty() { 0 } else { self.layers.find(0, &sheet.layer) };
         self.add_rules(&sheet.rules, Added { origin, owner: sheet.owner, layer }, ctx, order);
+        self.layers.time = 0;
     }
 
     /// Gives each rule the place of its layer, once all are known.
@@ -2274,8 +2364,9 @@ impl Styles {
         StylesOrigin(self.sheets.clone(), self.shadow.clone(), self.media)
     }
 
-    /// The `@keyframes` that apply. Of two with one name, the later counts.
-    pub(crate) fn keyframes(&self) -> HashMap<String, Arc<[crate::parser::Keyframe]>> {
+    /// The `@keyframes` that apply, of the page and of each shadow tree. Of two with one
+    /// name, the later counts.
+    pub(crate) fn keyframes(&self) -> crate::animate::Keyframes {
         fn walk(rules: &[Rule], media: &crate::media::MediaContext, out: &mut HashMap<String, Arc<[crate::parser::Keyframe]>>) {
             for r in rules {
                 match r {
@@ -2286,14 +2377,19 @@ impl Styles {
                 }
             }
         }
-        let mut out = HashMap::new();
-        // (Shadow trees' are for all: names that clash there are rare.)
-        for s in self.shadow.iter().flat_map(|(_, l)| l.iter().map(|s| &**s)).chain(self.sheets.iter()) {
-            if s.applies(&self.media) {
-                walk(&s.rules, &self.media, &mut out);
+        let all = |sheets: &mut dyn Iterator<Item = &Stylesheet>| {
+            let mut out = HashMap::new();
+            sheets.filter(|s| s.applies(&self.media)).for_each(|s| walk(&s.rules, &self.media, &mut out));
+            out
+        };
+        let mut shadow = HashMap::new();
+        for (root, l) in self.shadow.iter() {
+            let named = all(&mut l.iter().map(|s| &**s));
+            if !named.is_empty() {
+                shadow.insert(*root, named);
             }
         }
-        out
+        crate::animate::Keyframes { page: all(&mut self.sheets.iter()), shadow }
     }
 
     /// The pseudo-elements there are.
@@ -3206,6 +3302,16 @@ fn unprefix(name: &str) -> &str {
         "-webkit-background-size" => "background-size",
         "-webkit-background-clip" => "background-clip",
         "-webkit-background-origin" => "background-origin",
+        "-webkit-columns" => "columns",
+        "-webkit-column-count" => "column-count",
+        "-webkit-column-width" => "column-width",
+        "-webkit-column-gap" => "column-gap",
+        "-webkit-column-rule" => "column-rule",
+        "-webkit-column-rule-width" => "column-rule-width",
+        "-webkit-column-rule-style" => "column-rule-style",
+        "-webkit-column-rule-color" => "column-rule-color",
+        "-webkit-column-span" => "column-span",
+        "-webkit-column-break-inside" | "page-break-inside" => "break-inside",
         // Logical properties, for text that runs from left to right and top to bottom.
         "inline-size" => "width",
         "block-size" => "height",
@@ -3561,7 +3667,7 @@ mod tests {
         assert_eq!((s.inset.left, s.inset.top, s.inset.bottom), (LPA::Lp(LP::px(3.0)), LPA::Lp(LP::px(4.0)), LPA::Lp(LP::px(4.0))));
         let b = s.border_width;
         assert_eq!((b.left, b.right, b.top, b.bottom), (1.0, 1.0, 0.0, 2.0));
-        assert_eq!(s.max_width, Some(LP::px(9.0)));
+        assert_eq!(s.max_width, LPA::Lp(LP::px(9.0)));
         assert!(supports("margin-inline-start", "auto") && !supports("inset-inline", "red"));
     }
 
@@ -3572,7 +3678,7 @@ mod tests {
             let styles = compute_styles(&doc, &[], &StyleContext::default());
             let [a, b] = doc.elements_by_tag("div").map(|n| styles.get(n).unwrap().clone()).collect::<Vec<_>>().try_into().unwrap();
             let grid = |s: &ComputedStyle| {
-                let rows = (s.grid_template_rows.clone(), s.grid_auto_rows.clone(), s.grid_auto_flow_column);
+                let rows = (s.grid_template_rows.clone(), s.grid_auto_rows.clone(), s.grid_auto_flow);
                 (rows, s.grid_template_columns.clone(), s.grid_auto_columns.clone(), s.grid_template_areas.clone())
             };
             assert_eq!(grid(&a), grid(&b), "{shorthand}");
@@ -3586,7 +3692,7 @@ mod tests {
         of("grid-template: 1px", "grid-auto-rows:9px");
         of("grid: none", "");
         of("grid: \"a\" 5px / 6px", "grid-template-areas:\"a\";grid-template-rows:5px;grid-template-columns:6px");
-        of("grid: auto-flow dense 4px / 1fr 2fr", "grid-auto-rows:4px;grid-template-columns:1fr 2fr");
+        of("grid: auto-flow dense 4px / 1fr 2fr", "grid-auto-flow:dense;grid-auto-rows:4px;grid-template-columns:1fr 2fr");
         of("grid: 7px / auto-flow", "grid-template-rows:7px;grid-auto-flow:column");
     }
 

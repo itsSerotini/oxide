@@ -71,12 +71,12 @@ fn values_transition_from_the_style_a_script_looked_at() {
     let half = number(&mut r, "css(b, 'opacity')");
     assert!((0.5..0.51).contains(&half), "{half}");
     // The browser hears what was seen, and starts from there.
-    let (seen, scripts) = r.motion_update(None);
+    let crate::MotionNews { seen, scripts, .. } = r.motion_update(None);
     let b = id(&r, "b");
     let of = |n: NodeId| seen.iter().find(|s| s.0 == n).map(|s| s.1.clone()).unwrap_or_default();
     assert!(of(b).contains(&(Prop::Opacity, Val::Number(0.0))), "{seen:?}");
     assert!(scripts.is_none());
-    assert_eq!(r.motion_update(None).0, []);
+    assert_eq!(r.motion_update(None).seen, []);
     // `transition: none` jumps.
     run(&mut r, "b.style.transition = 'none'; b.style.opacity = 0.3");
     expect(&mut r, "css(b, 'opacity')", "0.3");
@@ -119,7 +119,7 @@ fn element_animate_plays_and_finishes() {
         "[x.playState, x.pending, x.id, x instanceof Animation, a.getAnimations()[0] === x, css(a, 'opacity') < 0.2].join()",
         "running,true,fade,true,true,true",
     );
-    let (_, scripts) = r.motion_update(None);
+    let scripts = r.motion_update(None).scripts;
     let s = scripts.expect("the browser hears of it");
     assert_eq!((s.len(), s[0].node, s[0].frames.len()), (1, id(&r, "a"), 2));
     assert!(s[0].is_valid() && s[0].frames[1].1 == "opacity:0.5", "{s:?}");
@@ -129,7 +129,7 @@ fn element_animate_plays_and_finishes() {
         "[...log, x.playState, x.currentTime, document.getAnimations().length, css(a, 'opacity')].join()",
         "ready,true,finished,true,finish,60,true,finished,60,0,1",
     );
-    assert_eq!(r.motion_update(None).1, Some(Vec::new()));
+    assert_eq!(r.motion_update(None).scripts, Some(Vec::new()));
     // With `fill` it stays, until something newer covers it.
     run(&mut r, "window.x = a.animate({ opacity: [1, 0.25] }, { duration: 1, fill: 'forwards' })");
     wait(&mut r, 30);
@@ -202,7 +202,7 @@ fn extreme_times_stay_within_what_the_browser_takes() {
     }";
     run(&mut r, extremes);
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let scripts = r.motion_update(None).1.expect("the browser hears of it");
+    let scripts = r.motion_update(None).scripts.expect("the browser hears of it");
     assert_eq!(scripts.len(), 4);
     assert!(scripts.iter().all(|s| s.is_valid()), "{:?}", scripts.iter().map(|s| (s.time, s.rate)).collect::<Vec<_>>());
 }
@@ -231,4 +231,73 @@ fn languages_come_and_go() {
     r.set_wants(wants(&[], crate::Autoplay::Allow));
     expect(&mut r, own, "en-US|en-US,en|true");
     expect(&mut r, "String(heard)", &(2 * before).to_string());
+}
+
+/// What CSS runs has objects as well, and a script plays them.
+#[test]
+fn css_animations_are_listed_and_played() {
+    let mut r =
+        rt("<style>@keyframes k { from { left: 0px } to { left: 100px } } #a { position: absolute; animation: k 100s linear -20s }\
+        #b { opacity: 0; transition: opacity 10s linear }</style><div id=a></div><div id=b></div>");
+    run(&mut r, "css(b, 'opacity'); b.style.opacity = 1; window.t = document.getAnimations(); window.k = a.getAnimations()[0]");
+    expect(
+        &mut r,
+        "[t.length, t[0] instanceof CSSTransition, t[0].transitionProperty, t[1] === k, k.animationName, k.playState].join()",
+        "2,true,opacity,true,k,running",
+    );
+    expect(
+        &mut r,
+        "[Math.round(k.currentTime), k.effect.getTiming().duration, k.effect.target === a, css(a, 'left')].join()",
+        "0,100000,true,20px",
+    );
+    expect(&mut r, "JSON.stringify(k.effect.getKeyframes().map((f) => [f.offset, f.left]))", "[[0,\"0px\"],[1,\"100px\"]]");
+    expect(&mut r, "JSON.stringify(t[0].effect.getKeyframes().map((f) => [f.offset, f.opacity]))", "[[0,\"0\"],[1,\"1\"]]");
+    expect(
+        &mut r,
+        "k.pause(); k.currentTime = 50000; [css(a, 'left'), k.playState, a.getAnimations()[0] === k].join()",
+        "70px,paused,true",
+    );
+    let news = r.motion_update(None);
+    assert_eq!(news.controls.last().map(|c| (c.time, c.paused, c.name.as_str())), Some((Some(50.0), true, "k")));
+    expect(&mut r, "k.cancel(); [css(a, 'left'), a.getAnimations().length].join()", "auto,0");
+    expect(&mut r, "t[0].finish(); [css(b, 'opacity'), b.getAnimations().length].join()", "1,0");
+    // An animation of a style that no longer has it is over.
+    run(&mut r, "a.style.animation = 'none'; css(a, 'left'); a.style.animation = ''; window.k = a.getAnimations()[0]");
+    expect(&mut r, "a.style.animation = 'none'; [k.playState, a.getAnimations().length].join()", "running,0");
+}
+
+/// While a script runs no time goes by, however long it takes.
+#[test]
+fn time_stands_still_while_a_script_runs() {
+    let mut r = rt(
+        "<style>@keyframes k { to { left: 1000px } } #a { left: 0; position: relative; animation: k 1s linear }</style><div id=a></div>",
+    );
+    run(
+        &mut r,
+        "window.first = [css(a, 'left'), document.timeline.currentTime]; const t = performance.now(); while (performance.now() < t + 30);
+        window.then = [css(a, 'left'), document.timeline.currentTime]",
+    );
+    expect(&mut r, "String(first) === String(then)", "true");
+    std::thread::sleep(Duration::from_millis(20));
+    run(&mut r, "setTimeout(() => window.later = parseFloat(css(a, 'left')), 0)");
+    r.run_timers(Instant::now() + Duration::from_millis(5));
+    expect(&mut r, "later > parseFloat(first[0]) + 40", "true");
+}
+
+#[test]
+fn iterations_are_told_to_who_listens() {
+    let mut r = rt("<style>@keyframes k { to { left: 1000px } } #a { animation: k 40ms linear infinite }</style><div id=a></div>");
+    run(
+        &mut r,
+        "window.n = []; a.onanimationiteration = (e) => n.push(e.animationName, Math.round(e.elapsedTime * 1000) % 40); css(a, 'left')",
+    );
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(20));
+        r.run_timers(Instant::now());
+    }
+    expect(&mut r, "n.length >= 4 && n[0] === 'k' && n[1] === 0", "true");
+    // The names they had first.
+    run(&mut r, "window.n = []; a.onanimationiteration = null; a.addEventListener('webkitAnimationEnd', (e) => n.push(e.type))");
+    r.motion_event(id(&r, "a"), oxide_css::animate::Part::Element, "animationend", "k", 1.0);
+    expect(&mut r, "n.join()", "webkitAnimationEnd");
 }

@@ -686,8 +686,8 @@ impl Renderer {
         let interaction = rt.take_interaction_dirty();
         if dom || interaction {
             let document = dom.then(|| Arc::new(rt.with_document(|d| d.clone())));
-            let (seen, scripts) = rt.motion_update(document.clone());
-            let motion = MotionUpdate { seen, scripts };
+            let oxide_js::MotionNews { seen, scripts, controls } = rt.motion_update(document.clone());
+            let motion = MotionUpdate { seen, scripts, controls };
             link.send(FromPage::Update { document, url: rt.url(), state: rt.element_state(), form: rt.form_state(), motion });
         }
         // After the DOM: the browser only accepts frames for canvases its copy has.

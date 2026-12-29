@@ -38,6 +38,8 @@ pub(super) struct Given {
     pub absorb_top: bool,
     /// Lines left in the clamped box around it.
     pub clamp: Option<u32>,
+    /// Which tracks it got from the grid around it, if it is a subgrid (else 0).
+    pub sub: u64,
 }
 
 /// A fragment, what it was made from, and what making it did.
@@ -310,6 +312,16 @@ mod tests {
         "display:flex;min-height:90px;align-items:center",
         "flex:1",
         "display:grid;grid-template-columns:1fr 2fr",
+        "display:grid;grid-template:auto 1fr / repeat(3,auto);gap:4px",
+        "display:grid;grid:subgrid / subgrid;grid-area:span 2 / span 2",
+        "display:grid;grid-template-rows:subgrid;grid-row:span 3;padding:3px",
+        "grid-column:span 2",
+        "columns:2;column-rule:1px solid",
+        "columns:60px;gap:5px;height:90px",
+        "column-span:all;padding:2px",
+        "break-inside:avoid;border:2px solid;background:lime",
+        "min-width:min-content",
+        "max-width:max-content",
         "display:inline-block",
         "display:inline-block;width:40px;height:20px",
         "display:inline-flex",

@@ -316,7 +316,7 @@ pub(crate) struct State {
     pub idb_due: bool,
     /// It has transactions made in this task.
     pub idb_fresh: bool,
-    start: Instant,
+    pub(crate) start: Instant,
     /// Script elements already executed or requested (so re-insertion doesn't rerun).
     started_scripts: HashSet<NodeId>,
     /// Inserted scripts the runtime starts at its next checkpoint (inline classic

@@ -169,7 +169,9 @@ impl Transform {
     /// For a box at (x, y) of this size, about its `origin`.
     pub fn about(&self, origin: (LP, LP), (x, y): (f32, f32), (w, h): (f32, f32)) -> Affine {
         let (px, py) = (x + origin.0.resolve(w), y + origin.1.resolve(h));
-        Affine::shift(px, py).after(&self.resolve((w, h))).after(&Affine::shift(-px, -py))
+        // (So that what only shifts stays exact.)
+        let m = self.resolve((w, h));
+        Affine { e: m.e + (px * (1.0 - m.a) - m.c * py), f: m.f + (py * (1.0 - m.d) - m.b * px), ..m }
     }
 
     /// Whether boxes stay upright, and the right way round.

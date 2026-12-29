@@ -47,6 +47,8 @@ pub(crate) struct Styles {
     resolver: Option<(u64, MediaContext, Resolver)>,
     /// The attributes those rules select on.
     selected_attributes: std::collections::HashSet<oxide_html::Atom>,
+    /// Whether any rule goes by the size of what is around.
+    asks_containers: bool,
     /// How large containers are, as far as a layout has told.
     sizes: Arc<Sizes>,
     /// Styles worked out since the document or its state last changed.
@@ -189,6 +191,7 @@ impl State {
                 found = self.styles.store.assemble(&self.doc, &self.loaded_from, &media);
             }
             self.styles.selected_attributes = oxide_css::dependence::selected_attributes(&found.sheets);
+            self.styles.asks_containers = oxide_css::dependence::asks_for_containers(&found.sheets);
             let mut resolver = Resolver::new(&self.doc, found.sheets, media);
             resolver.sizes = self.styles.sizes.clone();
             self.styles.resolver = Some((generation, media, resolver));
@@ -264,6 +267,11 @@ impl State {
     }
 
     pub fn computed(&mut self, id: NodeId, pseudo: &str, name: &str) -> Option<String> {
+        self.resolver();
+        if self.styles.asks_containers {
+            // Styles go by how large things are now.
+            self.lay_out_for_styles();
+        }
         let looked = self.look();
         self.resolver();
         let now = (self.generation, self.estate);

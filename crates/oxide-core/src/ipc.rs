@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use oxide_css::ElementState;
-use oxide_css::animate::{Effect, MAX_EFFECTS, MAX_SCRIPT_SIZE, MAX_SEEN, MAX_SEEN_SIZE, Part, ScriptEffect, Seen, Target, Val};
+use oxide_css::animate::{Control, Effect, MAX_EFFECTS, MAX_SCRIPT_SIZE, MAX_SEEN, MAX_SEEN_SIZE, Part, ScriptEffect, Seen, Target, Val};
 use oxide_html::{Document, FormState, NodeId};
 pub use oxide_js::Blob;
 use oxide_js::{BodyPart, ChosenFile, FileId, HostAnswer, KeyInput, LogLevel};
@@ -361,12 +361,18 @@ pub struct MotionUpdate {
     pub seen: Seen,
     /// Everything `element.animate()` runs, if that changed.
     pub scripts: Option<Vec<ScriptEffect>>,
+    /// What scripts did to transitions and CSS animations.
+    pub controls: Vec<Control>,
 }
 
 impl MotionUpdate {
     /// Adds what an update before this one said, which nobody has acted on.
     pub fn follow(&mut self, before: MotionUpdate) {
         self.scripts = self.scripts.take().or(before.scripts);
+        let after = std::mem::replace(&mut self.controls, before.controls);
+        self.controls.extend(after);
+        // (Of a flood of updates, the first do without.)
+        self.controls.drain(..self.controls.len().saturating_sub(MAX_EFFECTS));
         if before.seen.is_empty() {
             return;
         }
@@ -399,6 +405,10 @@ impl MotionUpdate {
         let size: usize = scripts.iter().map(ScriptEffect::size).sum();
         if scripts.len() > MAX_EFFECTS || size > MAX_SCRIPT_SIZE || !scripts.iter().all(|s| known(s.node) && s.is_valid()) {
             return Err("impossible animations".into());
+        }
+        let controls = &self.controls;
+        if controls.len() > MAX_EFFECTS || !controls.iter().all(|c| known(c.target.node) && c.is_valid()) {
+            return Err("impossible times".into());
         }
         Ok(())
     }
