@@ -11,6 +11,8 @@ pub struct Resolver {
     pub(super) shadow: Arc<ShadowSheets>,
     pub(super) media: crate::media::MediaContext,
     pub(super) has_doctype: bool,
+    /// The custom properties before any is set.
+    pub(super) unset: Arc<CustomProperties>,
     /// How large containers are ([`crate::container`]).
     pub sizes: Arc<Sizes>,
 }
@@ -34,7 +36,15 @@ impl Resolver {
         let (s, h): (&'static Vec<Stylesheet>, &'static ShadowSheets) = unsafe { (&*Arc::as_ptr(&sheets), &*Arc::as_ptr(&shadow)) };
         let refs: Vec<&'static Stylesheet> = s.iter().collect();
         let scopes = Scopes::new(doc, &refs, &StyleContext { media, ..Default::default() }, h);
-        Resolver { scopes, sheets, shadow, media, has_doctype: doc.has_doctype, sizes: Arc::default() }
+        let pick = |r: &Rule| if let Rule::Property(name, p) = r { Some((name.clone(), p.clone())) } else { None };
+        let registered = Some(named(sheets.iter(), &media, pick)).filter(|r| !r.is_empty());
+        let unset = Arc::new(CustomProperties::with(registered.map(Arc::new)));
+        Resolver { scopes, sheets, shadow, media, has_doctype: doc.has_doctype, unset, sizes: Arc::default() }
+    }
+
+    /// What the root element inherits from.
+    pub(super) fn initial(&self, ctx: &StyleContext) -> Arc<ComputedStyle> {
+        Arc::new(ComputedStyle { font_size: ctx.media.font_size, custom: self.unset.clone(), ..ComputedStyle::initial() })
     }
 
     /// The document's own sheets, in cascade order.
@@ -69,7 +79,7 @@ impl Resolver {
             chain.push(n);
             next = style_parent(doc, n);
         }
-        let initial = Arc::new(ComputedStyle { font_size: ctx.media.font_size, ..ComputedStyle::initial() });
+        let initial = self.initial(&ctx);
         for n in chain.into_iter().rev() {
             let e = doc.element(n)?;
             let mut rules = SmallVec::new();

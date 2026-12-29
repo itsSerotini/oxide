@@ -678,7 +678,7 @@ impl Restyler {
 
     /// `None`: everything has to be styled.
     fn update(&mut self, index: &Resolver, old_doc: &Document, old: &Styles, doc: &Document, ctx: &StyleContext) -> Option<Styles> {
-        if old.media != ctx.media {
+        if old.media != ctx.media || *old.unset != *index.unset {
             return None;
         }
         let changes = doc.changes_since(old_doc)?;
@@ -694,6 +694,7 @@ impl Restyler {
         styles.styles.resize(doc.len(), None);
         styles.state = ctx.state;
         styles.sizes = index.sizes.clone();
+        styles.unset = index.unset.clone();
         let features = self.features(index);
         let mut m = Marker { doc, features: &features, marks: vec![0; doc.len()], marked: 0, work: 0, slots_on_path: HashSet::new() };
         // (Looking at a node takes far less than styling it.)
@@ -1013,6 +1014,7 @@ pub(super) fn style_all(doc: &Document, index: &Resolver, ctx: &StyleContext) ->
         sheets: index.sheets.clone(),
         shadow: index.shadow.clone(),
         room: 0,
+        unset: index.unset.clone(),
         sizes: index.sizes.clone(),
     };
     let room = AtomicUsize::new(MAX_CUSTOM);
@@ -1032,7 +1034,7 @@ fn cascade_levels(
     styles: &mut Styles,
     room: &AtomicUsize,
 ) -> Option<usize> {
-    let initial = Arc::new(ComputedStyle { font_size: ctx.media.font_size, ..ComputedStyle::initial() });
+    let initial = index.initial(ctx);
     let old = from.map(|(_, old)| old);
     let mark_of = |n: NodeId| from.map_or(ALL, |(marks, _)| marks[n.index()]);
     let mut root_font_size = doc.document_element().and_then(|r| old?.get(r)).map_or(16.0, |s| s.font_size);
@@ -1342,6 +1344,7 @@ mod tests {
         }
         if r.below(3) == 0 {
             s += r.pick(&[
+                "@property --v { syntax: '*'; inherits: false; initial-value: 3px }",
                 "@layer two, one; .a { container-type: inline-size }",
                 ".b { container: a / size; width: 50cqw }",
                 "div { container-type: size; font-size: 10cqh }",

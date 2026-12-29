@@ -289,9 +289,41 @@ impl<T: Copy> Sides<T> {
 /// thousands at the root, and any number of elements set a few more.
 #[derive(Debug, Default)]
 pub struct CustomProperties {
-    /// `None`: back to the initial value, which is none.
+    /// `None`: back to the initial value.
     own: HashMap<String, Option<Arc<Vec<CV>>>>,
+    /// The same for those that `@property` keeps to the element itself.
+    single: HashMap<String, Option<Arc<Vec<CV>>>>,
+    /// What the page says about them.
+    registered: Option<Arc<Registered>>,
     inherited: Option<Arc<CustomProperties>>,
+}
+
+/// The `@property` rules of a page, by the names they are about.
+pub type Registered = HashMap<String, Arc<Registration>>;
+
+/// What an `@property` rule says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Registration {
+    pub inherits: bool,
+    pub initial: Option<Arc<Vec<CV>>>,
+}
+
+impl Registration {
+    /// (Values aren't held against the `syntax`.)
+    pub fn parse(decls: &[Declaration]) -> Option<Self> {
+        let of = |name: &str| decls.iter().rev().find(|d| d.name == name).map(|d| &d.value);
+        let syntax = match significant(of("syntax")?).collect::<Vec<_>>()[..] {
+            [CV::Token(Token::String(s))] => s.trim().to_string(),
+            _ => return None,
+        };
+        let inherits = match keyword(of("inherits")?).as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => return None,
+        };
+        let initial = of("initial-value").filter(|v| !has_var(v)).cloned();
+        (initial.is_some() || syntax == "*").then(|| Self { inherits, initial: initial.map(Arc::new) })
+    }
 }
 
 /// Compared level by level: chains are long, and mostly shared.
@@ -302,7 +334,7 @@ impl PartialEq for CustomProperties {
             if std::ptr::eq(a, b) {
                 return true;
             }
-            if a.own != b.own {
+            if a.own != b.own || a.single != b.single || a.registered != b.registered {
                 return false;
             }
             (a, b) = match (&a.inherited, &b.inherited) {
@@ -331,21 +363,48 @@ impl CustomProperties {
 
     /// What a child of `parent` that sets some starts from.
     fn inherit(parent: &Arc<Self>) -> Self {
-        match &parent.inherited {
-            Some(p) if parent.own.len() <= Self::COPIED => Self { own: parent.own.clone(), inherited: Some(p.clone()) },
-            _ => Self { own: HashMap::new(), inherited: Some(parent.clone()) },
-        }
+        let mut new = Self::with(parent.registered.clone());
+        (new.own, new.inherited) = match &parent.inherited {
+            Some(p) if parent.own.len() <= Self::COPIED => (parent.own.clone(), Some(p.clone())),
+            _ => (HashMap::new(), Some(parent.clone())),
+        };
+        new
+    }
+
+    /// Those of a page before any is set.
+    pub(crate) fn with(registered: Option<Arc<Registered>>) -> Self {
+        Self { own: HashMap::new(), single: HashMap::new(), inherited: None, registered }
+    }
+
+    /// What a child has that sets none.
+    fn passed_on(this: &Arc<Self>) -> Arc<Self> {
+        if this.single.is_empty() { this.clone() } else { Arc::new(Self::inherit(this)) }
+    }
+
+    fn registration(&self, name: &str) -> Option<&Registration> {
+        self.registered.as_ref()?.get(name).map(|r| &**r)
+    }
+
+    fn set(&mut self, name: &str, value: Option<Arc<Vec<CV>>>) {
+        let single = self.registration(name).is_some_and(|r| !r.inherits);
+        let map = if single { &mut self.single } else { &mut self.own };
+        map.insert(name.to_string(), value);
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<Vec<CV>>> {
+        let r = self.registration(name);
+        let initial = r.and_then(|r| r.initial.as_ref());
+        if r.is_some_and(|r| !r.inherits) {
+            return self.single.get(name).and_then(Option::as_ref).or(initial);
+        }
         let mut at = Some(self);
         while let Some(c) = at {
             if let Some(v) = c.own.get(name) {
-                return v.as_ref();
+                return v.as_ref().or(initial);
             }
             at = c.inherited.as_deref();
         }
-        None
+        initial
     }
 
     #[cfg(test)]
@@ -2165,7 +2224,7 @@ impl<'a> RuleIndex<'a> {
                         self.layers.find(from.layer, n);
                     }
                 }
-                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) | Rule::CounterStyle(..) => {}
+                Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) | Rule::CounterStyle(..) | Rule::Property(..) => {}
             }
         }
     }
@@ -2343,8 +2402,55 @@ pub struct Styles {
     shadow: Arc<ShadowSheets>,
     /// What is left of [`MAX_CUSTOM`].
     room: usize,
+    /// The custom properties of the page before any is set.
+    unset: Arc<CustomProperties>,
     /// How large containers are, as far as these styles know ([`crate::container`]).
     pub sizes: Arc<Sizes>,
+}
+
+/// The rules of a kind that give something a name. Of two with one name, the one in the
+/// stronger layer counts, or else the later one.
+fn named<'a, T>(
+    sheets: impl Iterator<Item = &'a Stylesheet>,
+    media: &crate::media::MediaContext,
+    pick: impl Fn(&Rule) -> Option<(String, T)>,
+) -> HashMap<String, T> {
+    struct Walk<T> {
+        layers: LayerOrder,
+        found: Vec<(u32, String, T)>,
+    }
+    fn walk<T>(
+        w: &mut Walk<T>,
+        rules: &[Rule],
+        layer: u32,
+        media: &crate::media::MediaContext,
+        pick: &dyn Fn(&Rule) -> Option<(String, T)>,
+    ) {
+        for r in rules {
+            match r {
+                Rule::Layer { name, rules } => {
+                    let layer = w.layers.find(layer, name);
+                    walk(w, rules, layer, media, pick);
+                }
+                Rule::Layers(names) => names.iter().for_each(|n| {
+                    w.layers.find(layer, n);
+                }),
+                r => {
+                    w.found.extend(pick(r).map(|(name, x)| (layer, name, x)));
+                    walk(w, r.inside_for(media), layer, media, pick);
+                }
+            }
+        }
+    }
+    let mut w = Walk { layers: LayerOrder::default(), found: Vec::new() };
+    for s in sheets.filter(|s| s.applies(media)) {
+        let layer = if s.layer.is_empty() { 0 } else { w.layers.find(0, &s.layer) };
+        walk(&mut w, &s.rules, layer, media, &pick);
+    }
+    let places = w.layers.places();
+    let place = |l: u32| places.get(l as usize).copied().unwrap_or(LayerOrder::NONE);
+    w.found.sort_by_key(|(l, _, _)| place(*l));
+    w.found.into_iter().map(|(_, name, x)| (name, x)).collect()
 }
 
 impl Styles {
@@ -2395,63 +2501,18 @@ impl Styles {
         let pick = |r: &Rule| if let Rule::Keyframes(name, frames) = r { Some((name.clone(), frames.clone())) } else { None };
         let mut shadow = HashMap::new();
         for (root, l) in self.shadow.iter() {
-            let named = self.named(l.iter().map(|s| &**s), pick);
+            let named = named(l.iter().map(|s| &**s), &self.media, pick);
             if !named.is_empty() {
                 shadow.insert(*root, named);
             }
         }
-        crate::animate::Keyframes { page: self.named(self.sheets.iter(), pick), shadow }
+        crate::animate::Keyframes { page: named(self.sheets.iter(), &self.media, pick), shadow }
     }
 
     /// The page's `@counter-style`s.
     pub fn counter_styles(&self) -> crate::counters::CounterStyles {
         let pick = |r: &Rule| if let Rule::CounterStyle(name, style) = r { Some((name.clone(), style.clone())) } else { None };
-        crate::counters::CounterStyles(self.named(self.sheets.iter(), pick))
-    }
-
-    /// The rules of a kind that give something a name. Of two with one name, the one in the
-    /// stronger layer counts, or else the later one.
-    fn named<'a, T>(
-        &self,
-        sheets: impl Iterator<Item = &'a Stylesheet>,
-        pick: impl Fn(&Rule) -> Option<(String, T)>,
-    ) -> HashMap<String, T> {
-        struct Walk<T> {
-            layers: LayerOrder,
-            found: Vec<(u32, String, T)>,
-        }
-        fn walk<T>(
-            w: &mut Walk<T>,
-            rules: &[Rule],
-            layer: u32,
-            media: &crate::media::MediaContext,
-            pick: &dyn Fn(&Rule) -> Option<(String, T)>,
-        ) {
-            for r in rules {
-                match r {
-                    Rule::Layer { name, rules } => {
-                        let layer = w.layers.find(layer, name);
-                        walk(w, rules, layer, media, pick);
-                    }
-                    Rule::Layers(names) => names.iter().for_each(|n| {
-                        w.layers.find(layer, n);
-                    }),
-                    r => {
-                        w.found.extend(pick(r).map(|(name, x)| (layer, name, x)));
-                        walk(w, r.inside_for(media), layer, media, pick);
-                    }
-                }
-            }
-        }
-        let mut w = Walk { layers: LayerOrder::default(), found: Vec::new() };
-        for s in sheets.filter(|s| s.applies(&self.media)) {
-            let layer = if s.layer.is_empty() { 0 } else { w.layers.find(0, &s.layer) };
-            walk(&mut w, &s.rules, layer, &self.media, &pick);
-        }
-        let places = w.layers.places();
-        let place = |l: u32| places.get(l as usize).copied().unwrap_or(LayerOrder::NONE);
-        w.found.sort_by_key(|(l, _, _)| place(*l));
-        w.found.into_iter().map(|(_, name, x)| (name, x)).collect()
+        crate::counters::CounterStyles(named(self.sheets.iter(), &self.media, pick))
     }
 
     /// The pseudo-elements there are.
@@ -2882,19 +2943,23 @@ fn cascade_one(
                     (value, word) = (&o.value, keyword(&o.value));
                 }
             }
+            let stays = map.registration(&d.name).is_some_and(|r| !r.inherits);
             let value = match word.as_deref() {
                 Some("initial") => None,
+                Some("unset" | "revert" | "revert-layer") if stays => None,
                 Some("inherit" | "unset" | "revert" | "revert-layer") => parent.custom.get(&d.name).cloned(),
                 _ => Some(Arc::new(value.clone())),
             };
-            map.own.insert(d.name.clone(), value);
+            map.set(&d.name, value);
         }
     }
+    s.custom = CustomProperties::passed_on(&parent.custom);
     if let Some(mut map) = custom {
         // Resolve var() inside custom properties so lookups are flat. Inherited ones are.
         let resolved: Vec<_> = map
             .own
             .iter()
+            .chain(&map.single)
             .filter_map(|(k, v)| {
                 let v = v.as_ref().filter(|v| has_var(v))?;
                 let limit = MAX_SUBSTITUTED.min(room.load(Relaxed));
@@ -2906,7 +2971,7 @@ fn cascade_one(
             })
             .collect();
         for (k, v) in resolved {
-            map.own.insert(k, v);
+            map.set(&k, v);
         }
         s.custom = Arc::new(map);
     }
@@ -3626,6 +3691,27 @@ mod tests {
         assert_eq!(b.color, Rgba::rgb(0xd96b43));
         assert_eq!(b.margin.top, LPA::Lp(LP::px(8.0)));
         assert_eq!(b.padding.left, LP::px(7.0));
+    }
+
+    #[test]
+    fn registered_properties_have_a_value_from_the_start() {
+        let css = "@property --a { syntax: '<length>'; inherits: false; initial-value: 1px }
+                   @property --b { syntax: '*'; inherits: true; initial-value: 2px }
+                   @property --c { syntax: '<length>'; inherits: false }
+                   * { width: var(--a); height: var(--b); margin-left: var(--c, 9px) }
+                   div { --a: 5px; --b: 6px; --c: 7px } i { --a: inherit; --b: initial } b { --a: unset }";
+        let doc = oxide_html::parse("<!doctype html><body><p></p><div><u></u><i></i><b><s></s></b></div>");
+        let s = compute_styles(&doc, &[&parse_stylesheet(css)], &StyleContext::default());
+        let of = |tag: &str| {
+            let s = s.get(doc.find_element(tag).unwrap()).unwrap();
+            [s.width, s.height, s.margin.left].map(|v| if let LPA::Lp(l) = v { l.px } else { -1.0 })
+        };
+        assert_eq!(of("p"), [1.0, 2.0, 9.0]);
+        assert_eq!(of("div"), [5.0, 6.0, 7.0]);
+        // (A rule without the initial value it needs doesn't count: `--c` is inherited.)
+        assert_eq!(of("u"), [1.0, 6.0, 7.0]);
+        assert_eq!(of("i"), [5.0, 2.0, 7.0]);
+        assert_eq!((of("b"), of("s")), ([1.0, 6.0, 7.0], [1.0, 6.0, 7.0]));
     }
 
     #[test]

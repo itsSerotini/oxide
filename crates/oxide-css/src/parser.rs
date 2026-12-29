@@ -205,6 +205,8 @@ pub enum Rule {
     Keyframes(String, Arc<[Keyframe]>),
     /// `@counter-style <name>`.
     CounterStyle(String, Arc<crate::counters::CounterStyle>),
+    /// `@property <name>`.
+    Property(String, Arc<crate::style::Registration>),
 }
 
 /// One block of `@keyframes`.
@@ -294,9 +296,13 @@ impl Rule {
     pub fn inside(&self) -> &[Rule] {
         match self {
             Rule::Media { rules, .. } | Rule::Layer { rules, .. } => rules,
-            Rule::Style(_) | Rule::Layers(_) | Rule::Import { .. } | Rule::FontFace(_) | Rule::Keyframes(..) | Rule::CounterStyle(..) => {
-                &[]
-            }
+            Rule::Style(_)
+            | Rule::Layers(_)
+            | Rule::Import { .. }
+            | Rule::FontFace(_)
+            | Rule::Keyframes(..)
+            | Rule::CounterStyle(..)
+            | Rule::Property(..) => &[],
         }
     }
 
@@ -535,6 +541,15 @@ impl<'a> Parser<'a> {
                 let style = crate::counters::CounterStyle::parse(&declarations(&self.block_contents(Token::CloseCurly)));
                 if let (Some(name), Some(style)) = (crate::counters::rule_name(&prelude), style) {
                     out.push(Rule::CounterStyle(name, Arc::new(style)));
+                }
+            }
+            "property" if block => {
+                let property = crate::style::Registration::parse(&declarations(&self.block_contents(Token::CloseCurly)));
+                let mut name = prelude.iter().filter(|c| !c.is_ws());
+                if let (Some(name), None, Some(property)) = (name.next().and_then(ComponentValue::ident), name.next(), property)
+                    && name.starts_with("--")
+                {
+                    out.push(Rule::Property(name.to_string(), Arc::new(property)));
                 }
             }
             "keyframes" | "-webkit-keyframes" if block => {
