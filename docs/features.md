@@ -18,8 +18,8 @@ The details, part by part. The short version is in the [README](../README.md), a
 
 **HTML and CSS** (`oxide-html`, `oxide-css`)
 - Byte-oriented HTML5 tokenizer and an error-tolerant tree builder producing an arena DOM, with a mutation API for scripts.
-- CSS Syntax Level 3 tokenizer and parser; `@media` and `@import` (fetched concurrently).
-- Selectors: type, class, id, attribute (all operators), combinators, structural pseudo-classes, `:not()`/`:is()`/`:where()`, `::before`/`::after`, and live `:hover`, `:active`, `:focus` and `:focus-visible`.
+- CSS Syntax Level 3 tokenizer and parser; `@media`, `@supports`, `@layer`, `@scope`, `@container`, `@property`, `@counter-style` and `@import` (fetched concurrently).
+- Selectors: type, class, id, attribute (all operators), combinators, structural pseudo-classes (also `:nth-child(… of S)`), `:not()`/`:is()`/`:where()`, `::before`/`::after`, and live `:hover`, `:active`, `:focus` and `:focus-visible`.
 - Media Queries Level 4, including range syntax and `prefers-color-scheme`.
 - `calc()`/`min()`/`max()`/`clamp()`, custom properties with `var()`, modern and legacy colour syntax up to `oklch()`, `color-mix()` and `light-dark()`.
 - Cascade with origins, `!important`, presentational hints and quirks-mode table rules; selector matching runs in parallel with `rayon`. Hover and focus changes restyle incrementally.
@@ -28,9 +28,10 @@ The details, part by part. The short version is in the [README](../README.md), a
 **Layout** (`oxide-layout`)
 - Block flow with margin collapsing, floats and block formatting contexts.
 - Inline layout: `white-space` modes, line breaking, baseline alignment, inline backgrounds and borders.
-- Flexbox (row/column, wrap, grow/shrink, gaps, alignment) including `align-content`, CSS Grid (tracks with `fr`, `minmax()` and `repeat(auto-fill)`, named areas, auto-placement), automatic table layout with `colspan`, `rowspan` and `border-collapse`, and relative, absolute and fixed positioning with `z-index`.
+- Flexbox (row/column, wrap, grow/shrink, gaps, alignment) including `align-content`, CSS Grid (tracks with `fr`, `minmax()` and `repeat(auto-fill)`, named areas and lines, auto-placement, also `dense`, and `subgrid`), text in columns, automatic table layout with `colspan`, `rowspan` and `border-collapse`, and relative, absolute and fixed positioning with `z-index`.
 - `text-align: justify`, `overflow-wrap` and `word-break`; scroll containers (`overflow: auto`) that scroll with the wheel.
 - Layout runs on its own thread; media queries and viewport units follow the window size.
+- CSS counters, also with styles of a page's own.
 - Overflow clipping, list markers, replaced elements (images, form controls) and a flat display list with hit-testing regions.
 - Iframes laid out and painted inside their box, in the page's paint order; modal dialogs on top of everything; shadow hosts render their flat tree (slots, fallback content).
 - Multi-line `<textarea>` with wrapping, scrolling to the caret, selections and IME composition.
@@ -40,7 +41,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 - Text shaping and rasterisation through `glyphon` / cosmic-text, with a shared glyph atlas and shaping caches.
 - Images as GPU textures with mipmaps: PNG, JPEG, GIF, WebP, AVIF, ICO, BMP, SVG via `resvg`, and `data:` URLs, all decoded in the page's sandboxed process. GIF, WebP and APNG move, only while they are seen, and not with reduced motion.
 - `<picture>`, `srcset` with `sizes`, `object-fit` and `object-position`; several backgrounds on one box, with size, position, repeat, origin, clip and attachment; `mask-image`.
-- Linear, radial and repeating gradients, outer and inner `box-shadow`, per-corner `border-radius`, 2D `transform` (translate and scale) and `@font-face` web fonts (WOFF2, WOFF, TrueType, OpenType).
+- Linear, radial and repeating gradients, outer and inner `box-shadow`, per-corner `border-radius`, 2D `transform` (also `translate`, `rotate` and `scale`) and `@font-face` web fonts (WOFF2, WOFF, TrueType, OpenType).
 - CSS transitions, `@keyframes` animations and `element.animate()`; `transform` and `opacity` move without a layout.
 - On-demand rendering with FIFO (vsync) presentation; an idle window draws nothing, and only what changed is painted again.
 
@@ -133,7 +134,7 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 
 Not everything, but what is most often noticed.
 
-- **CSS:** no rotated or skewed transforms; Grid has no `dense` packing or subgrid; no conic gradients, `image-set()` or `background-clip: text`; colours outside sRGB are brought into it; `@supports` and `@container` rules always apply.
+- **CSS:** nothing turns in space (`rotateX()`, `perspective`); no rules inside rules (nesting), conic gradients, `image-set()` or `background-clip: text`; dotted and dashed borders are solid; colours outside sRGB are brought into it; writing goes only from left to right and top to bottom.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements or WebGL; a tab opened by `window.open` can be spoken to, but its document can't be reached; canvas has no text shaping, no conic gradients and no `OffscreenCanvas`.
 - **Pictures:** HDR is shown like any other picture; an AVIF never moves; no `loading=lazy`, everything is fetched at once.
 - **Forms:** a form that isn't filled in as it asks is sent all the same.

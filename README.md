@@ -90,11 +90,10 @@ The full list is in [docs/features.md](docs/features.md). Something broken? [Ope
 
 ## What comes next
 
-Phases 1 to 25 are done. These are planned, in this order; plans can change.
+Phases 1 to 26 are done. These are planned, in this order; plans can change.
 
 | Phase | What it brings |
 |---|---|
-| **26** | **Modern CSS:** styles that depend on the size of their box, turned and slanted boxes, better grids, text in columns |
 | **27** | **Faster starts, less memory:** scripts that needn't be compiled again, HTTP/3, smaller updates |
 | **28** | **Video and previews:** a video in a small window above all others, and a look at a tab by pointing at it |
 | **29** | **For everyone:** screen readers, right-to-left text, printing and PDF, reader mode, Oxide in other languages |

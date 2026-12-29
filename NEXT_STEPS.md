@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-28):** Phases 1–25 are done, except for macOS and Linux (see the end). Oxide 0.2.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.2.0) for Windows, with Phases 20 to 25. The user chose that number on 2026-12-28; the marks of the later releases moved with it.
+**Where it stands (2026-12-29):** Phases 1–26 are done, except for macOS and Linux (see the end). Oxide 0.2.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.2.0) for Windows, with Phases 20 to 25. Phase 26 isn't in a release yet. The user chose that number on 2026-12-28; the marks of the later releases moved with it.
 
 ## How the plan works
 
@@ -20,7 +20,7 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **23** ✅ | Find in page, history and bookmarks | 7 | |
 | **24** ✅ | Sites that keep data: IndexedDB, workers with a network | 6 | |
 | **25** ✅ | Private windows, permissions and passwords | 7 | 📦 0.2.0 |
-| **26** | Modern CSS: container queries, rotation | 9 | 📦 0.3.0 |
+| **26** ✅ | Modern CSS: container queries, rotation | 9 | 📦 0.3.0 |
 | **27** | Faster starts, less memory | 8 | |
 | **28** | Video in a window of its own, tab previews | 6 | 📦 0.4.0 |
 | **29** | For everyone: screen readers, right-to-left, printing | 5 | |
@@ -144,28 +144,21 @@ Done on 2026-12-27, with five of the seven small fixes: [docs/history.md](docs/h
 | Proton Pass, Dashlane | Through their tools; Dashlane's only reads | Later (25-A) |
 | Windows | No common interface for passwords, only for passkeys | No |
 
-## Phase 26: Modern CSS 📦
+## Phase 26: Modern CSS ✅ 📦
 
-**Big: rules that depend on something, and boxes that turn.**
+Done on 2026-12-29, with all nine small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6w how it works. What is left:
 
-| # | Part | Done when |
-|---|---|---|
-| 26-1 | `@supports` and `@container` are answered | New: today their rules always count, so pages get rules meant for other browsers or other widths |
-| 26-2 | `rotate()` and `skew()`, drawn, clicked and animated (14-F, 17-D) | A turned box looks and reacts right |
-
-**Small:**
-
-| # | Fix |
+| # | What |
 |---|---|
-| 26-a | Grid: named lines, `dense`, items over several columns widen them, `subgrid` (14-G) |
-| 26-b | `min-content` in flex rows and as `min-width` (14-G) |
-| 26-c | `counter()`, `@counter-style` (14-I) |
-| 26-d | `:nth-child(… of S)`, `@scope`, layers and conditions on `@import` (14-I) |
-| 26-e | Text in columns (`columns`) |
-| 26-f | Computed values in the standard's form (14-M) |
-| 26-g | `animationiteration`, `getAnimations()` for CSS, `@keyframes` per shadow tree (17-D, 17-E) |
-| 26-h | The web platform tests of animations join the subset (17-F) |
-| 26-i | An animation's time moves on while a script runs; the standard has it stand still until the next frame. On a slow computer `background-position-interpolation.html` reads 40.01px for 40px: four of its checks aren't expected until then |
+| 26-A | Turning in space: `rotateX()`, `rotateY()`, `perspective`, `backface-visibility`. They are read and do nothing, and `@supports` doesn't say so |
+| 26-B | Colours are kept as bytes of sRGB: `color()`, `lab()`, `oklch()` and `color-mix()` are written as `rgb()`, and gradients mix only there. About 4,200 of the web's checks |
+| 26-C | Rules in rules (CSS nesting) aren't read at all, conic gradients aren't drawn, and `border-style: dotted` and `dashed` are drawn as solid lines |
+| 26-D | `@property`: values aren't held against the `syntax` and aren't brought into its form, such a property isn't animated smoothly, and `CSS.registerProperty()` does nothing |
+| 26-E | Grid: no tracks before the first line, no baseline alignment, `auto-fit` keeps empty tracks, `fit-content()` is taken for `minmax(auto, …)`. Columns: no `break-before` and `break-after` |
+| 26-F | `@counter-style`: the long Chinese, Japanese and Korean styles count in plain numbers. `url()` in `content` shows nothing |
+| 26-G | A click on a turned box that is moving, and its `getBoundingClientRect`, go by where it will end up (like 17-E) |
+| 26-H | Styling a page for the first time takes 5% longer than before the phase (Wikipedia: 14 ms, it was 12). What takes it isn't known. A turned box is painted as a picture of its own: a page with hundreds of them wasn't measured |
+| 26-I | `@media (scripting)` says that there are no scripts, though there are. `<style>` with an `@import` fires no `load` |
 
 ## Phase 27: Faster starts, less memory
 
@@ -386,5 +379,5 @@ Taken along when someone works nearby: XML documents, `moveBefore` and attribute
 - **Around bot checks and YouTube's 48 seconds** (13-1, 12-7): Oxide says what it is and doesn't work around such checks.
 - **Linux and macOS** (1.6): not a priority, decided by the user on 2026-12-24.
 - **The Oxide Account:** passwords are ready for it since Phase 25. It needs a server that somebody runs and pays for, so it is a decision of its own.
-- **Extensions, sync of everything else and WebGL:** each is as large as several phases. Worth a decision once Phase 25 is done.
+- **Extensions, sync of everything else and WebGL:** each is as large as several phases. Worth a decision now that Phase 25 is done.
 - **Accepted as they are:** no downloads over plain HTTP in HTTPS-only mode (16-C); a window closed more than a minute before the last one doesn't come back (19-D).

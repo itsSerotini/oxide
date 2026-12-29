@@ -479,14 +479,14 @@ Closed: 12-2, 13-3, and the runner.
 | 14-C | The popover API (`popover`, `popovertarget`) and `command`/`commandfor` | More and more menus use them. `inert` is only reflected |
 | 14-D | Ranges (`dom/ranges`) and the selection built on them | Editors use them |
 | 14-E | History: a frame's navigations aren't steps of the tab's history; `history.length` counts only the document's own entries; state is lost on reload | Also `window.open` returns `null`, and `target` naming a frame is ignored |
-| 14-F | `rotate` and skewed transforms aren't drawn; `scroll-behavior: smooth` jumps; pages scroll only vertically by script | |
-| 14-G | Grid: named lines, and items that span columns don't widen them. Flex rows' `min-content` ignores items that can't shrink. `min-width: min-content` behaves as `auto` | |
+| 14-F | ✅ (Phases 23 and 26) `rotate` and skewed transforms aren't drawn; `scroll-behavior: smooth` jumps; pages scroll only vertically by script | |
+| 14-G | ✅ (Phase 26) Grid: named lines, and items that span columns don't widen them. Flex rows' `min-content` ignores items that can't shrink. `min-width: min-content` behaves as `auto` | |
 | 14-H | Right-to-left text and vertical writing: logical properties assume left to right | |
-| 14-I | Selectors `:valid`, `:invalid`, `:target`, `:indeterminate`, `:nth-child(… of S)`, namespaces; `@scope`, `@counter-style` and `counter()` in `content`; conditions and layers on `@import` | |
+| 14-I | ✅ (Phases 21 and 26, but for namespaces) Selectors `:valid`, `:invalid`, `:target`, `:indeterminate`, `:nth-child(… of S)`, namespaces; `@scope`, `@counter-style` and `counter()` in `content`; conditions and layers on `@import` | |
 | 14-J | Date and time fields have no picker and take only the ISO form | The form is shown as a hint |
 | 14-K | DOM: XML documents, processing instructions, `moveBefore`, attribute namespaces, `document.characterSet` (always UTF-8), `caches`; node lists have extra array methods | |
 | 14-L | Frames: `blob:` pages; stylesheets linked inside shadow trees aren't loaded; at most 6 open modal dialogs | |
-| 14-M | Computed values: insets aren't resolved to pixels, values aren't always written in the standard's form | Most of what fails in `css/cssom` |
+| 14-M | ✅ (Phase 26, but for colours) Computed values: insets aren't resolved to pixels, values aren't always written in the standard's form | Most of what fails in `css/cssom` |
 | 13-1, 13-2, 13-4, 13-5, 12-5 to 12-7 | As above | Unchanged |
 
 ### Phase 15 — Stronger security
@@ -575,9 +575,9 @@ How it is built, and what was checked, is in HANDOFF §6m.
 | 17-A | Not tried on a real screen | How scrolling and animations feel, several monitors with different scales, a minimised window, and reduced motion switched while Oxide runs |
 | 17-B | Memory | About 100 MB more on a page like Wikipedia or YouTube, for the kept boxes, fragments and scenes |
 | 17-C | Still for the whole page after each change | Building and comparing boxes, the display list (1–3 ms on real pages) and sending the document between the processes (about 4 ms on YouTube) |
-| 17-D | Animations, not built | `animationiteration`, `composite` and other timelines, `getAnimations()` for CSS animations, custom properties and `@layer` order in `@keyframes`, discrete transitions (`allow-discrete`), `onwebkittransitionend`, opacity on inline boxes, rotation and skew |
-| 17-E | Animations, not exact | Clicks go where a moving box will end up. Shadow trees share the names of `@keyframes`. A frame inside a box that scales keeps its size. A script that looks at styles too often for its time budget may miss a transition |
-| 17-F | Web tests | `css-animations`, `css-transitions` and `web-animations` aren't in the subset |
+| 17-D | Animations, not built | (Phase 26 built `animationiteration`, `getAnimations()`, rotation and skew) `animationiteration`, `composite` and other timelines, `getAnimations()` for CSS animations, custom properties and `@layer` order in `@keyframes`, discrete transitions (`allow-discrete`), `onwebkittransitionend`, opacity on inline boxes, rotation and skew |
+| 17-E | Animations, not exact | (Phase 26 gave shadow trees their own names) Clicks go where a moving box will end up. Shadow trees share the names of `@keyframes`. A frame inside a box that scales keeps its size. A script that looks at styles too often for its time budget may miss a transition |
+| 17-F | ✅ (Phase 26) Web tests | `css-animations`, `css-transitions` and `web-animations` aren't in the subset |
 | 17-G | Keeping the picture | Only the largest scrolling part is moved, others are painted again; at scales like 125% only steps of whole screen pixels keep it. Without a GPU, picture-heavy pages (a YouTube channel: 10 ms, 22 at worst) and full repaints (25–110 ms) miss 8.33 ms |
 | 17-H | Pulsing dots | An endless animation in view is drawn at the full rate of the screen (Wikipedia: 15% of a core at 165 Hz) |
 | 17-I | Some WebM files don't play (older than this phase) | Wikimedia's transcoded `Big_Buck_Bunny_4K.webm` (480p and 720p, VP9): Windows' decoder refuses it (`SetInputType`, 0xC00D36B4). Which of its tracks, and why, isn't known |
@@ -758,6 +758,25 @@ How it is built and what was checked: HANDOFF §6v. What is left: `NEXT_STEPS.md
 | 25-e ✅ (16-H) | The update can't be swapped after the check | The installer gets the open file |
 | 25-f ✅ (16-D) | Ad blocker: shadow trees, `removeparam`, `:style()` | |
 | 25-g ✅ (16-I) | All licence texts | A release stops if one is missing |
+
+### Phase 26 as it was done (2026-12-29) — modern CSS
+
+How it is built and what was checked: HANDOFF §6w. What is left: `NEXT_STEPS.md`, 26-A to 26-I.
+
+| # | Part | Result |
+|---|---|---|
+| 26-1 ✅ | `@supports` and `@container` are answered | `@supports` by what the cascade does with it. For containers, styles and layout take turns until they agree; a page without them pays nothing. Vercel no longer asks for a newer browser |
+| 26-2 ✅ (14-F, 17-D) | `rotate()`, `skew()` and mirroring | Drawn, clicked, scrolled, selected in, searched and animated, also with frames, videos and canvases in them. Not in space (26-A) |
+| 26-a ✅ (14-G) | Grid: named lines, `dense`, items over several columns, `subgrid` | Also: absolutely positioned children go by its lines, rows can be shares of the grid's own height |
+| 26-b ✅ (14-G) | `min-content`, `max-content` and `fit-content` as sizes, also in flex rows | |
+| 26-c ✅ (14-I) | `counter()`, `counters()`, `@counter-style` | |
+| 26-d ✅ (14-I) | `:nth-child(… of S)`, `@scope`, layers and conditions on `@import` | `@layer` counted for nothing before, now it does |
+| 26-e ✅ | Text in columns | With rules between them, `column-span` and `break-inside: avoid` |
+| 26-f ✅ (14-M) | Computed values in the standard's form | As layout made them: insets, margins, grid tracks. Colours outside sRGB aren't (26-B) |
+| 26-g ✅ (17-D, 17-E) | `animationiteration`, `getAnimations()` for CSS, `@keyframes` for each shadow tree | |
+| 26-h ✅ (17-F) | `css-animations`, `css-transitions` and `web-animations` are in the subset | And `css-transforms`, `css-grid`, `css-multicol` and `css-counter-styles` |
+| 26-i ✅ | Time stands still for animations while a script runs | The four checks of `background-position-interpolation.html` are expected again |
+| New ✅ | `@property` | Found when real sites were compared: since `@supports` tells the truth, Tailwind's pages rely on it. Without it they had lost their lines and shadows |
 
 ## Milestone 4 — Performance (interleave with 2–3)
 

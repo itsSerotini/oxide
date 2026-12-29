@@ -1,6 +1,6 @@
-# Oxide — Handoff after Phase 25
+# Oxide — Handoff after Phase 26
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; Phase 25 (private windows, permissions, passwords) is in §6v; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; Phase 25 (private windows, permissions, passwords) is in §6v; Phase 26 (modern CSS) is in §6w; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
 Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17, §6o, §1, §3.1 and §8 for Phase 18, §6p, §1 and §8 for Phase 19's first part, §6q for Phase 20 and §6r for Phase 21. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
@@ -1922,6 +1922,48 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 - Web platform tests: 42,783 of 58,251 pass in one full run with nothing worse; 42,780 in the two after it, which end with an error for `css/css-cascade/all-prop-initial-xml.html` (126 of 129). That page isn't worse than before: it asks for sizes in a frame that may or may not have been laid out by `onload`. On a quiet computer the code from before the phase loses the same way (17 of 18 runs, now 16 of 18); on a busy one it mostly passes. The record now expects only the 126 that always pass, as `--update` does for whatever doesn't pass twice, so the check no longer fails by chance; the cause is open (25-J).
 - The release program off-screen, light and dark, with a profile thrown away: a private window, the question for notifications, signing up with a password made by Oxide, keeping it, starting again, filling it in, and changing to KeePassXC (which wasn't there). No password could be read in the files of the profile.
 
+## 6w. Phase 26: modern CSS
+
+### Conditions
+- **`@supports`** (`oxide-css/src/supports.rs`) asks the cascade itself: a declaration counts if `style::supports_value` does something with it, a selector if rules with it are applied. So a new property needs nothing extra here. Rules that don't count are dropped by the parser.
+- **An honest answer has consequences.** Sites take the way for older browsers where Oxide says no, and what they need for that has to work: Tailwind 4 sets the first values of its variables by `@property`, with a second way only for browsers it knows to lack that. Compare real sites after each change of an answer.
+- **`@container`** (`oxide-css/src/container.rs`): `oxide_layout::settled` lays out, asks `Restyler::settle` whether a container has a size that some condition or unit answers otherwise, and lays out again if so. A container's size never depends on what is in it, so each round settles one level more; there is a limit besides. A page that asks for nothing goes round once.
+- The UI's layout thread does this for the window. The sizes also go to the broker (`BrokerMsg::Containers`), whose styles go by them from then on, and the page's process does the same in its own forced layouts (`measure.rs`).
+- Each style has a link to the containers around its children (`ComputedStyle::containers`), so ordinary inheritance finds what has to be styled again.
+- **Layers, scopes, `@import`:** the order of layers is in `LayerOrder`; `IndexedRule` has a rule's layer and how near its scope is. `named()` picks the `@keyframes`, `@counter-style` or `@property` that counts among several of one name.
+- **`@property`:** `CustomProperties::registered`. What doesn't inherit is kept apart (`single`), and a child that sets nothing gets a new map only if its parent has some of those.
+
+### Turned boxes
+- `oxide-css/src/transform.rs` has `Affine` and what is between two transforms. A box that is only moved or scaled is laid out and painted as before.
+- Anything else makes a **space** of its own, like a scroll container (`SpaceKind::Turned`): the places in it are as if it were upright, and the space says where they end up. `Geometry::hit_at_scrolled`, `placed`, `box_of` and the geometry for scripts go through the spaces, so clicks, scrolling, selection, carets, find in page and `getBoundingClientRect` agree.
+- The painter draws what is in it into a picture of its own (`Ui::begin_turn`, `Scene`'s groups) and puts that up turned. The picture is drawn anew only when what is in it changed, so an animated `rotate` costs one image per frame.
+- Something that has to go between what a turned part shows (a frame, a video) ends the picture and starts another (`Ui::interrupt`, `again`).
+- **Not in space:** `rotateX()` and the like are read and do nothing.
+
+### Layout
+- **Grid** (`layout/grid.rs`): tracks grow for items over one track first, then for those over two, and so on. A `subgrid` asks for room in the grid around it (`Around`) and is laid out with the tracks that came of it. `Ctx::grid_areas` has where absolutely positioned children go.
+- **Columns** (`layout/columns.rs`): everything is laid out as one long column, then cut into pieces that can't be divided, which go to the columns in turn.
+- **Counters** (`oxide-layout/src/counters.rs`): one walk through the document, only if some style counts or a list has numbers of its own. `oxide-css/src/counters.rs` writes them.
+
+### Computed values
+- `serialize.rs` writes them; `Used` has what only layout knows (size, insets, gaps, tracks). `goes_by_layout()` says which properties need a layout first: asking for one of those makes the page's process lay out, as in other browsers.
+- `PROPERTIES` has to stay in alphabetical order: a web test looks.
+
+### Animations
+- The time of animations is taken once per task and frame (`motion.rs`), and stands still while a script runs.
+- `getAnimations()` gives objects for the browser's own transitions and animations. What a script does with one (pause, seek, cancel, another speed) is sent to the browser (`Control`), which plays it that way.
+
+### Lessons
+- `Rng`-driven tests found what thinking didn't: add each new kind of style to the lists in `restyle.rs` and `layout/memo.rs`, and run them with `OXIDE_SEEDS=2500`.
+- A web test that got "worse" can be one with more checks than before: the record goes by their numbers. Look at how many pass.
+- Take pictures of the old build before starting. Three of five differences in the comparison were the sites' own (YouTube changes its widths from visit to visit, a font came late); running the old build again showed it.
+
+### Checked
+- @@TESTS@@ tests, clippy, Rust 1.91, the benches once.
+- Web platform tests: @@WPT@@
+- The release program off-screen, light and dark, on 14 pages before and after: Wikipedia, GitHub, YouTube, MDN, BBC, Guardian, Tailwind, Stripe, Apple, Bootstrap, web.dev, Hacker News, Vercel, CSS-Tricks. Vercel works now, GitHub has its icons and narrow layout, Tailwind fits the window; nothing got worse. In CSS-Tricks' dark theme the big box is black now: it is see-through only for browsers with `border-shape`.
+- Speed, old and new build in turn: a frame while scrolling 0.25 ms (0.23), a small change on Wikipedia as before, laying out as before, styling a whole page 5% slower (26-H).
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -1997,7 +2039,7 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ### 8.1 Next steps
 
-[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 21 on: one big thing and several small fixes per phase. The limits listed in §6c–§6u have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
+[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 21 on: one big thing and several small fixes per phase. The limits listed in §6c–§6w have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
 
 ### 8.2 Attention points (gotchas)
 
