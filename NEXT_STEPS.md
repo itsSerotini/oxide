@@ -39,7 +39,7 @@ Done on 2026-12-25, with all seven small fixes: [docs/history.md](docs/history.m
 
 | # | What |
 |---|---|
-| 20-A | The first real update from GitHub: 0.2.0 is published, so an installed 0.1.0 has to find it, check it and become it |
+| 20-A | The first real update from GitHub: 0.2.0 is published, so an installed 0.1.0 has to find it, check it and become it. Not tried: on 2026-12-28 the user left it out, and will change the update system later. The installer itself updated 0.1.0 to 0.2.0 in Windows Sandbox |
 | 20-F | **A certificate for code signing** (costs money every year; the user's decision). Without one Windows warns, and where Smart App Control is on it blocks Oxide completely: seen in Windows Sandbox on 2026-12-28 |
 | 20-B | Not tried by hand: the shortcuts with Ctrl, Alt or Shift, and the icon of a tab that really plays (both have tests) |
 | 20-C | A tab can't be dragged to another window, and a group can't be dragged as a whole |
