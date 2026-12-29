@@ -13,10 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **1,094 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **1,145 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 14) | net 35 (+1 ignored) · html 37 · css 59 · layout 72 · gfx 3 · media 27 · core 45 + 24 (page thread) · ui 31 · js 154 · bench 4 · wpt 5 · oxide (bin) 10 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 42,783 of the 58,251 subtests in the pages it compares pass (§6k, §6n, §6s, §6t, §6u, §6v); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 26) | net 67 (+1 ignored) · html 24 + 17 · css 115 · layout 119 · gfx 14 · media 44 · pass 56 · setup 14 + 1 · core 184 + 50 (page thread, sandbox, stored data) · ui 198 · js 205 · bench 4 · wpt 5 · oxide (bin) 28 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: 58,626 of the 85,689 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -1959,8 +1959,8 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 - Take pictures of the old build before starting. Three of five differences in the comparison were the sites' own (YouTube changes its widths from visit to visit, a font came late); running the old build again showed it.
 
 ### Checked
-- @@TESTS@@ tests, clippy, Rust 1.91, the benches once.
-- Web platform tests: @@WPT@@
+- 1,145 tests, clippy, Rust 1.91, the benches once.
+- Web platform tests: 58,626 of the 85,689 checks in the pages that are compared pass, with nothing worse. Seven more folders are in the subset. On the pages that were in it before, 44,440 pass; it was 43,089. Nine checks are no longer expected: they had passed only because two values were written the same way (transitions between pictures) or never said `auto` (`min-width` of a box whose `position` is animated, which Oxide does not do).
 - The release program off-screen, light and dark, on 14 pages before and after: Wikipedia, GitHub, YouTube, MDN, BBC, Guardian, Tailwind, Stripe, Apple, Bootstrap, web.dev, Hacker News, Vercel, CSS-Tricks. Vercel works now, GitHub has its icons and narrow layout, Tailwind fits the window; nothing got worse. In CSS-Tricks' dark theme the big box is black now: it is see-through only for browsers with `border-shape`.
 - Speed, old and new build in turn: a frame while scrolling 0.25 ms (0.23), a small change on Wikipedia as before, laying out as before, styling a whole page 5% slower (26-H).
 
