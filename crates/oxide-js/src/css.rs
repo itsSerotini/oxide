@@ -15,7 +15,7 @@ use oxide_css::parser::{Rule, parse_values, to_css};
 use oxide_css::serialize::{PROPERTIES, Used, property};
 use oxide_css::sheets::{SheetPart, SheetStore, base_url};
 use oxide_css::style::resolve::{Resolved, Resolver};
-use oxide_css::{ElementState, Restyler, StyleContext};
+use oxide_css::{ComputedStyle, ElementState, Restyler, StyleContext};
 use oxide_html::{Document, NodeData, NodeId};
 use url::Url;
 
@@ -59,6 +59,13 @@ pub(crate) struct Styles {
     restyler: Restyler,
     /// The first `<base href>`, with the generation it was looked up in.
     base: Option<(u64, Option<String>)>,
+}
+
+impl Styles {
+    /// The style of one element, worked out if it isn't yet.
+    fn style(&mut self, doc: &Document, state: ElementState, id: NodeId) -> Option<Arc<ComputedStyle>> {
+        self.resolver.as_ref()?.2.style(doc, state, &mut self.done, id)
+    }
 }
 
 /// Elements that say which stylesheets a document has.
@@ -266,6 +273,56 @@ impl State {
         }
     }
 
+    /// What layout made of `id`, as far as property `name` goes by it.
+    fn used(&mut self, id: NodeId, style: &ComputedStyle, name: &str) -> Used {
+        use oxide_css::serialize::goes_by_layout;
+        use oxide_css::style::{Display, Position};
+        let mut used = Used::default();
+        // The properties that say `auto` for items only.
+        let min = matches!(name, "min-width" | "min-height" | "min-inline-size" | "min-block-size");
+        if min || goes_by_layout(style, name) {
+            let up = self.doc.flat_parent(id);
+            let up = up.and_then(|p| self.styles.style(&self.doc, self.estate, p)).map(|s| s.display);
+            used.item = matches!(up, Some(Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
+        }
+        if !goes_by_layout(style, name) {
+            return used;
+        }
+        self.bring_up_to_date(id, name == "height");
+        let Some(own) = self.box_now(id) else { return used };
+        used.size = Some((own.w, own.h));
+        if name.starts_with("grid-template") {
+            used.tracks = self.laid_now().tracks(id);
+            return used;
+        }
+        // The containing block.
+        let mut around = Some(id);
+        let block = loop {
+            around = around.and_then(|n| self.doc.flat_parent(n)).filter(|n| self.doc.element(*n).is_some());
+            let Some(n) = around.filter(|_| style.position != Position::Fixed) else {
+                break oxide_layout::Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+            };
+            let (Some(s), Some(b)) = (self.styles.style(&self.doc, self.estate, n), self.box_now(n)) else { continue };
+            let bw = &s.border_width;
+            let inner = |l: f32, t: f32, r: f32, bo: f32| {
+                oxide_layout::Rect::new(b.x + l, b.y + t, (b.w - l - r).max(0.0), (b.h - t - bo).max(0.0))
+            };
+            if style.position == Position::Absolute {
+                if s.position != Position::Static || s.transform.is_some() {
+                    break inner(bw.left, bw.top, bw.right, bw.bottom);
+                }
+            } else if !matches!(s.display, Display::Inline | Display::Contents) {
+                // (Shares are of the width around that one, which is about as wide.)
+                let pad = |p: oxide_css::values::LengthPercentage| p.resolve(b.w);
+                let p = &s.padding;
+                break inner(bw.left + pad(p.left), bw.top + pad(p.top), bw.right + pad(p.right), bw.bottom + pad(p.bottom));
+            }
+        };
+        used.container = Some((block.w, block.h));
+        used.gaps = Some([own.y - block.y, block.right() - own.right(), block.bottom() - own.bottom(), own.x - block.x]);
+        used
+    }
+
     pub fn computed(&mut self, id: NodeId, pseudo: &str, name: &str) -> Option<String> {
         self.resolver();
         if self.styles.asks_containers {
@@ -279,13 +336,17 @@ impl State {
             self.styles.done = Resolved::default();
             self.styles.done_for = Some(now);
         }
-        let size = |n: Option<NodeId>| n.and_then(|n| self.box_now(n)).map(|b| (b.w, b.h));
-        let (own, outer) = (size(Some(id)), size(self.doc.parent_element(id)));
-        let Styles { resolver, done, .. } = &mut self.styles;
-        let r = &resolver.as_ref()?.2;
-        let (style, used) = match pseudo {
-            "" => (r.style(&self.doc, self.estate, done, id)?, Used { size: own, container: outer }),
-            p => (r.pseudo(&self.doc, self.estate, done, id, p == "before")?, Used { size: None, container: own }),
+        let style = match pseudo {
+            "" => self.styles.style(&self.doc, self.estate, id)?,
+            p => {
+                let Styles { resolver, done, .. } = &mut self.styles;
+                resolver.as_ref()?.2.pseudo(&self.doc, self.estate, done, id, p == "before")?
+            }
+        };
+        let used = if pseudo.is_empty() {
+            self.used(id, &style, name)
+        } else {
+            Used { container: self.box_now(id).map(|b| (b.w, b.h)), ..Used::default() }
         };
         let part = match pseudo {
             "" => Part::Element,
@@ -293,7 +354,11 @@ impl State {
             _ => Part::After,
         };
         let moving = self.moving_style(looked.as_ref(), Target { node: id, part }, &style);
-        property(moving.as_deref().unwrap_or(&style), name, &used)
+        let style = moving.as_deref().unwrap_or(&style);
+        if name == "content" && !pseudo.is_empty() && style.content.is_none() {
+            return Some("none".into());
+        }
+        property(style, name, &used)
     }
 }
 

@@ -351,3 +351,30 @@ fn wheel_listeners_can_keep_the_page_from_scrolling() {
     wait(&mut r, 5);
     assert_eq!(listeners(&mut r), Some(vec![]));
 }
+
+#[test]
+fn computed_styles_say_what_layout_made_of_them() {
+    let mut r = page(
+        "body { margin: 0; width: 400px } #g { display: grid; grid-template-columns: [a] 1fr repeat(2, [b] 50px) [end]; grid-auto-rows: 20px; height: 60px }
+         #rel { position: relative; width: 200px; height: 100px; border: 5px solid; padding: 10px } #abs { position: absolute; right: 10%; top: 8px; width: 50px; height: 20px }
+         #by { position: relative; left: 7px } #mid { width: 100px; margin: 0 auto; padding-left: 10% } #flex { display: flex }",
+        "<div id=g><i>x</i><i>x</i><i>x</i><i>x</i></div><div id=rel><div id=abs></div><div id=by></div></div><div id=mid></div><div id=flex><b id=item>x</b></div><div id=no style='display: none; left: 5%; width: 5%'></div>",
+    );
+    expect(&mut r, "window.css = (id, ...p) => p.map((p) => getComputedStyle($(id)).getPropertyValue(p)).join(' | '); 1", "1");
+    expect(
+        &mut r,
+        "css('g', 'grid-template-columns', 'grid-template-rows', 'grid-auto-rows')",
+        "[a] 300px [b] 50px [b] 50px [end] | 20px 20px | 20px",
+    );
+    expect(&mut r, "css('abs', 'top', 'right', 'bottom', 'left')", "8px | 22px | 92px | 148px");
+    expect(&mut r, "css('by', 'left', 'right', 'top')", "7px | -7px | 0px");
+    expect(&mut r, "css('mid', 'margin', 'padding-left', 'inset-inline-start')", "0px 130px | 40px | auto");
+    expect(&mut r, "css('item', 'min-width') + css('mid', 'min-width') + css('no', 'left', 'width')", "auto0px5% | 5%");
+    expect(&mut r, "getComputedStyle($('mid'), '::before').content + ('gridArea' in getComputedStyle($('g')))", "nonetrue");
+    // As it is after what a script has just changed.
+    expect(
+        &mut r,
+        "$('g').style.gridTemplateColumns = '100px 1fr'; $('mid').style.width = '50%'; css('g', 'grid-template-columns') + css('mid', 'width')",
+        "100px 300px200px",
+    );
+}

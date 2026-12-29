@@ -237,7 +237,7 @@ fn languages_come_and_go() {
 #[test]
 fn css_animations_are_listed_and_played() {
     let mut r =
-        rt("<style>@keyframes k { from { left: 0px } to { left: 100px } } #a { position: absolute; animation: k 100s linear -20s }\
+        rt("<style>@keyframes k { from { left: 0px } to { left: 100px } } #a { position: absolute; left: 3px; animation: k 100s linear -20s }\
         #b { opacity: 0; transition: opacity 10s linear }</style><div id=a></div><div id=b></div>");
     run(&mut r, "css(b, 'opacity'); b.style.opacity = 1; window.t = document.getAnimations(); window.k = a.getAnimations()[0]");
     expect(
@@ -259,7 +259,7 @@ fn css_animations_are_listed_and_played() {
     );
     let news = r.motion_update(None);
     assert_eq!(news.controls.last().map(|c| (c.time, c.paused, c.name.as_str())), Some((Some(50.0), true, "k")));
-    expect(&mut r, "k.cancel(); [css(a, 'left'), a.getAnimations().length].join()", "auto,0");
+    expect(&mut r, "k.cancel(); [css(a, 'left'), a.getAnimations().length].join()", "3px,0");
     expect(&mut r, "t[0].finish(); [css(b, 'opacity'), b.getAnimations().length].join()", "1,0");
     // An animation of a style that no longer has it is over.
     run(&mut r, "a.style.animation = 'none'; css(a, 'left'); a.style.animation = ''; window.k = a.getAnimations()[0]");

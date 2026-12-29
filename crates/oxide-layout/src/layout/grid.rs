@@ -19,8 +19,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use oxide_css::grid::{Breadth, GridLine, Repeat, Track, TrackEntry};
+use oxide_css::grid::{Breadth, GridLine, Repeat, Track, TrackEntry, Tracks};
 use oxide_css::style::{Alignment, Display, Overflow};
 use oxide_css::values::{ContentSize, LengthPercentage as LP, LengthPercentageAuto as LPA};
 
@@ -484,6 +485,8 @@ struct Placed<'t> {
     rows: Vec<Track>,
     col_names: Names<'t>,
     row_names: Names<'t>,
+    /// How many columns and rows the lists make.
+    listed: [usize; 2],
 }
 
 impl Placed<'_> {
@@ -533,6 +536,7 @@ fn place<'t>(b: &'t LayoutBox, content_w: Option<f32>, spec_h: Option<f32>, arou
         shared(shared_cols, &s.grid_template_columns).unwrap_or_else(|| expand(&s.grid_template_columns, content_w, col_gap));
     let (mut rows, mut row_names) =
         shared(shared_rows, &s.grid_template_rows).unwrap_or_else(|| expand(&s.grid_template_rows, spec_h, row_gap));
+    let listed = [cols.len(), rows.len()];
     if let Some(a) = &areas {
         // An area names the lines around it.
         for (name, r, c) in &a.areas {
@@ -659,7 +663,7 @@ fn place<'t>(b: &'t LayoutBox, content_w: Option<f32>, spec_h: Option<f32>, arou
     let n_rows = placed.iter().map(|a| a.rows.end).max().unwrap_or(0).max(explicit_rows);
     cols = (0..n_cols).map(|i| track_at(&cols[..explicit_cols], &s.grid_auto_columns, i)).collect();
     rows = (0..n_rows).map(|i| track_at(&rows[..explicit_rows], &s.grid_auto_rows, i)).collect();
-    Placed { items, areas: placed, cols, rows, col_names, row_names }
+    Placed { items, areas: placed, cols, rows, col_names, row_names, listed }
 }
 
 /// What items ask of tracks: those in one alone, and those over several.
@@ -1081,6 +1085,7 @@ impl<'t> Ctx<'t, '_> {
             }
             frag.inside().children.push(f);
         }
+        frag.grid = Some(Arc::new(Tracks { columns: col_sizes.clone(), rows: row_sizes.clone(), listed: columns.placed.listed }));
         let used = row_sizes.iter().sum::<f32>() + row_gap * (n_rows.saturating_sub(1)) as f32;
         let end = row_y.last().zip(row_sizes.last()).map_or(0.0, |(y, h)| y + h);
         used.max(end)

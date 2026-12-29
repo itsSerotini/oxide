@@ -956,10 +956,10 @@ fn constructed_stylesheets_apply_where_adopted() {
         &mut r,
         &[
             ("getComputedStyle(p).width + ':' + css.cssRules.length", "7px:1"),
-            ("getComputedStyle(root.firstChild).width", "auto"),
+            ("getComputedStyle(root.firstChild).width", "1008px"),
             ("root.adoptedStyleSheets.push(css); getComputedStyle(root.firstChild).width", "7px"),
             ("css.replaceSync('p { width: 9px }'); getComputedStyle(root.firstChild).width + getComputedStyle(p).width", "9px9px"),
-            ("document.adoptedStyleSheets = []; getComputedStyle(p).width", "auto"),
+            ("document.adoptedStyleSheets = []; getComputedStyle(p).width", "1008px"),
             ("try { document.adoptedStyleSheets = [{}] } catch (e) { e.name }", "TypeError"),
         ],
     );

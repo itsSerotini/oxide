@@ -196,6 +196,8 @@ pub struct Geometry {
     /// How large containers are, as far as the styles laid out go by it
     /// ([`oxide_css::container`]), by their node.
     pub containers: Vec<(NodeId, (f32, f32))>,
+    /// The tracks of grids, for `getComputedStyle`.
+    pub grids: Vec<(NodeId, std::sync::Arc<oxide_css::grid::Tracks>)>,
 }
 
 /// A point of the page, as each space has it: which place of the unscrolled page is there

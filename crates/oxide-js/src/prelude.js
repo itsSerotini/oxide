@@ -4835,7 +4835,11 @@
   // element when a property is read.
   const computedNames = O.computedNames();
   for (const n of computedNames) cssProperties.add(n);
-  for (const n of ['margin', 'padding', 'border', 'background', 'font', 'flex', 'grid', 'gap', 'inset', 'overflow', 'outline', 'transition', 'animation', 'border-radius', 'text-decoration', 'list-style', 'mask-image'])
+  for (const n of ['margin', 'padding', 'border', 'background', 'font', 'flex', 'grid', 'gap', 'inset', 'overflow', 'outline', 'transition', 'animation', 'border-radius', 'text-decoration', 'list-style', 'mask-image',
+    'columns', 'column-rule', 'grid-row', 'grid-column', 'grid-area', 'grid-template', 'container', 'flex-flow', 'place-content', 'place-items', 'place-self',
+    'background-position-x', 'background-position-y', 'inline-size', 'block-size', 'min-inline-size', 'min-block-size', 'max-inline-size', 'max-block-size',
+    ...['margin', 'padding', 'inset', 'border'].flatMap((p) => [`${p}-inline`, `${p}-block`, ...['inline-start', 'inline-end', 'block-start', 'block-end'].map((e) => `${p}-${e}`)]),
+    ...['border-top', 'border-right', 'border-bottom', 'border-left', 'border-width', 'border-style', 'border-color']])
     cssProperties.add(n);
   const readOnly = () => { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); };
   // One prototype for all of them: pages ask for thousands. Two symbols say whose it is

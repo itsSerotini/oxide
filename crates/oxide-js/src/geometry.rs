@@ -44,6 +44,11 @@ impl Laid {
         self.boxes.get_or_init(|| self.geometry.element_boxes()).get(&id).copied()
     }
 
+    /// The tracks of a grid.
+    pub fn tracks(&self, id: NodeId) -> Option<Arc<oxide_css::grid::Tracks>> {
+        self.geometry.grids.iter().find(|(n, _)| *n == id).map(|(_, t)| t.clone())
+    }
+
     fn metrics(&self, id: NodeId) -> Option<Metrics> {
         self.metrics.get_or_init(|| self.geometry.metrics.iter().copied().collect()).get(&id).copied()
     }

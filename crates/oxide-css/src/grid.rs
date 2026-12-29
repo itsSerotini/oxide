@@ -394,6 +394,124 @@ pub fn slash_parts(v: &[CV]) -> Vec<Vec<&CV>> {
     out
 }
 
+/// The tracks of a grid as they were laid out.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Tracks {
+    /// Those of the lists come first.
+    pub columns: Vec<f32>,
+    pub rows: Vec<f32>,
+    /// How many `grid-template-columns` and `-rows` make.
+    pub listed: [usize; 2],
+}
+
+fn breadth_text(b: Breadth) -> String {
+    match b {
+        Breadth::Fixed(l) => crate::serialize::lp(l),
+        Breadth::Fr(f) => format!("{}fr", crate::serialize::num(f)),
+        Breadth::Auto => "auto".into(),
+        Breadth::MinContent => "min-content".into(),
+        Breadth::MaxContent => "max-content".into(),
+    }
+}
+
+pub fn track_text(t: &Track) -> String {
+    match (t.min, t.max) {
+        (Breadth::Auto, Breadth::Fr(_)) => breadth_text(t.max),
+        (a, b) if a == b => breadth_text(a),
+        (a, b) => format!("minmax({}, {})", breadth_text(a), breadth_text(b)),
+    }
+}
+
+/// `grid-template-columns` / `-rows` as text; for a grid that was laid out (`used`: its
+/// tracks, and how many of them are the list's) with the sizes they have.
+pub fn track_list_text(list: &[TrackEntry], used: Option<(&[f32], usize)>) -> String {
+    let bracket = |names: &[String]| format!("[{}]", names.join(" "));
+    if let Some(TrackEntry::Subgrid) = list.first() {
+        let names = list.iter().filter_map(|e| if let TrackEntry::Names(n) = e { Some(format!(" {}", bracket(n))) } else { None });
+        return format!("subgrid{}", names.collect::<String>());
+    }
+    let mut out: Vec<String> = Vec::new();
+    let Some((sizes, listed)) = used else {
+        for e in list {
+            out.push(match e {
+                TrackEntry::Track(t) => track_text(t),
+                TrackEntry::Names(n) => bracket(n),
+                TrackEntry::Subgrid => continue,
+                TrackEntry::Repeat(count, tracks, names) => {
+                    let mut inner = Vec::new();
+                    for (i, n) in names.iter().enumerate() {
+                        inner.extend((!n.is_empty()).then(|| bracket(n)));
+                        inner.extend(tracks.get(i).map(track_text));
+                    }
+                    let count = match count {
+                        Repeat::Count(n) => n.to_string(),
+                        Repeat::AutoFill => "auto-fill".into(),
+                        Repeat::AutoFit => "auto-fit".into(),
+                    };
+                    format!("repeat({count}, {})", inner.join(" "))
+                }
+            });
+        }
+        return if out.is_empty() { "none".into() } else { out.join(" ") };
+    };
+    if sizes.is_empty() {
+        return "none".into();
+    }
+    // The names of each line.
+    let mut lines: Vec<Vec<&str>> = vec![Vec::new(); listed + 1];
+    let fixed: usize = list
+        .iter()
+        .map(|e| match e {
+            TrackEntry::Track(_) => 1,
+            TrackEntry::Repeat(Repeat::Count(n), t, _) => *n as usize * t.len(),
+            _ => 0,
+        })
+        .sum();
+    let mut at = 0;
+    fn name<'a>(lines: &mut [Vec<&'a str>], at: usize, names: &'a [String]) {
+        if let Some(l) = lines.get_mut(at) {
+            l.extend(names.iter().map(String::as_str));
+        }
+    }
+    for e in list {
+        match e {
+            TrackEntry::Names(n) => name(&mut lines, at, n),
+            TrackEntry::Track(_) => at += 1,
+            TrackEntry::Subgrid => {}
+            TrackEntry::Repeat(count, tracks, names) => {
+                let times = match count {
+                    Repeat::Count(n) => *n as usize,
+                    _ => listed.saturating_sub(fixed) / tracks.len().max(1),
+                };
+                for _ in 0..times {
+                    if at > listed {
+                        break;
+                    }
+                    names.iter().enumerate().for_each(|(i, n)| name(&mut lines, at + i, n));
+                    at += tracks.len();
+                }
+            }
+        }
+    }
+    for i in 0..=sizes.len() {
+        out.extend(lines.get(i).filter(|n| !n.is_empty()).map(|n| format!("[{}]", n.join(" "))));
+        out.extend(sizes.get(i).map(|s| format!("{}px", crate::serialize::num(*s))));
+    }
+    out.join(" ")
+}
+
+impl GridAreas {
+    pub fn to_css(&self) -> String {
+        let mut cells = vec![vec!["."; self.cols]; self.rows];
+        for (name, rows, cols) in &self.areas {
+            for r in rows.clone() {
+                cells[r][cols.clone()].fill(name);
+            }
+        }
+        cells.iter().map(|r| format!("\"{}\"", r.join(" "))).collect::<Vec<_>>().join(" ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

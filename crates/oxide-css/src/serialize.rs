@@ -7,17 +7,23 @@ use crate::container::ContainerType;
 use crate::counters::{ListStyleType, Part};
 use crate::easing::Easing;
 use crate::grid::GridLine;
-use crate::paint::ImageSource;
+use crate::paint::{Gradient, GradientShape, ImageSource, RadialSize};
 use crate::style::*;
 use crate::values::{ColorValue, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba};
 
 /// The element's box as last laid out: what percentages and `auto` came to.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Used {
     /// Border box size.
     pub size: Option<(f32, f32)>,
-    /// The parent box's size, standing in for the containing block's.
+    /// The size of the containing block.
     pub container: Option<(f32, f32)>,
+    /// How far it is from the sides of its containing block (top, right, bottom, left).
+    pub gaps: Option<[f32; 4]>,
+    /// An item of a flex container or grid.
+    pub item: bool,
+    /// Its tracks, if it is a grid.
+    pub tracks: Option<std::sync::Arc<crate::grid::Tracks>>,
 }
 
 /// Every longhand [`property`] answers for.
@@ -48,6 +54,7 @@ pub const PROPERTIES: &[&str] = &[
     "border-bottom-style",
     "border-bottom-width",
     "border-collapse",
+    "border-spacing",
     "border-left-color",
     "border-left-style",
     "border-left-width",
@@ -94,11 +101,16 @@ pub const PROPERTIES: &[&str] = &[
     "font-size",
     "font-style",
     "font-weight",
+    "grid-auto-columns",
     "grid-auto-flow",
+    "grid-auto-rows",
     "grid-column-end",
     "grid-column-start",
     "grid-row-end",
     "grid-row-start",
+    "grid-template-areas",
+    "grid-template-columns",
+    "grid-template-rows",
     "height",
     "justify-content",
     "justify-items",
@@ -166,7 +178,7 @@ pub const PROPERTIES: &[&str] = &[
 ];
 
 /// A number as CSS text, without the noise of `f32` arithmetic.
-fn num(n: f32) -> String {
+pub(crate) fn num(n: f32) -> String {
     let r = (n as f64 * 1e4).round() / 1e4;
     if r == 0.0 { "0".into() } else { format!("{r}") }
 }
@@ -175,7 +187,7 @@ fn px(n: f32) -> String {
     format!("{}px", num(n))
 }
 
-fn lp(v: LP) -> String {
+pub(crate) fn lp(v: LP) -> String {
     match (v.px != 0.0, v.percent != 0.0) {
         (_, false) => px(v.px),
         (false, true) => format!("{}%", num(v.percent)),
@@ -211,13 +223,50 @@ pub(crate) fn string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn image(i: &Option<ImageSource>) -> Option<String> {
+fn image(s: &ComputedStyle, i: &Option<ImageSource>) -> String {
     match i {
-        None => Some("none".into()),
-        Some(ImageSource::Url(u)) => Some(format!("url({})", string(u))),
-        // Gradients are kept in a painted form that doesn't read back as CSS.
-        Some(ImageSource::Gradient(_)) => None,
+        None => "none".into(),
+        Some(ImageSource::Url(u)) => format!("url({})", string(u)),
+        Some(ImageSource::Gradient(g)) => gradient(s, g),
     }
+}
+
+/// A gradient that looks like `g`. (It isn't always written as it was said: `90deg` is
+/// `to right`.)
+fn gradient(s: &ComputedStyle, g: &Gradient) -> String {
+    let (name, shape) = match &g.shape {
+        GradientShape::Linear { angle } => (
+            "linear-gradient",
+            match angle.rem_euclid(360.0) {
+                180.0 => String::new(),
+                0.0 => "to top".into(),
+                90.0 => "to right".into(),
+                270.0 => "to left".into(),
+                _ => format!("{}deg", num(*angle)),
+            },
+        ),
+        GradientShape::Radial { circle, size, center } => {
+            let half = LP { px: 0.0, percent: 50.0 };
+            let size = match size {
+                RadialSize::ClosestSide => "closest-side".into(),
+                RadialSize::ClosestCorner => "closest-corner".into(),
+                RadialSize::FarthestSide => "farthest-side".into(),
+                RadialSize::FarthestCorner => String::new(),
+                RadialSize::Radii(x, _) if *circle => lp(*x),
+                RadialSize::Radii(x, y) => format!("{} {}", lp(*x), lp(*y)),
+            };
+            let circle = if *circle && !size.contains("px") { "circle" } else { "" };
+            let at = if *center == (half, half) { String::new() } else { format!("at {} {}", lp(center.0), lp(center.1)) };
+            ("radial-gradient", [circle, &size, &at].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" "))
+        }
+    };
+    let mut parts = vec![shape];
+    parts.retain(|p| !p.is_empty());
+    parts.extend(g.stops.iter().map(|stop| {
+        let color = rgba(s.resolve_color(stop.color));
+        stop.position.map_or_else(|| color.clone(), |p| format!("{color} {}", lp(p)))
+    }));
+    format!("{}{name}({})", if g.repeating { "repeating-" } else { "" }, parts.join(", "))
 }
 
 fn seconds(list: &[f32]) -> String {
@@ -250,6 +299,29 @@ fn line(l: &GridLine) -> String {
 
 fn gap(v: Option<LP>) -> String {
     v.map_or_else(|| "normal".into(), lp)
+}
+
+/// Whether what a property says goes by where the box was laid out.
+pub fn goes_by_layout(s: &ComputedStyle, name: &str) -> bool {
+    let shares = |v: LPA| v.lp().is_none_or(|l| l.percent != 0.0);
+    let edges = |e: &Sides<LPA>| [e.top, e.right, e.bottom, e.left].into_iter().any(shares);
+    if matches!(s.display, Display::None | Display::Contents) {
+        return false;
+    }
+    let boxed = s.display != Display::Inline;
+    match crate::style::physical(name) {
+        "width" | "inline-size" => boxed && shares(s.width),
+        "height" => boxed && shares(s.height),
+        "top" | "right" | "bottom" | "left" | "inset" => s.position != Position::Static && edges(&s.inset),
+        "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => boxed && edges(&s.margin),
+        "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            boxed && [s.padding.top, s.padding.right, s.padding.bottom, s.padding.left].iter().any(|p| p.percent != 0.0)
+        }
+        "grid-template-columns" | "grid-template-rows" => matches!(s.display, Display::Grid | Display::InlineGrid),
+        "transform" => s.transform.is_some(),
+        "transform-origin" => boxed,
+        _ => false,
+    }
 }
 
 /// The value of longhand `name` (lower case) or of a common shorthand or `--custom`
@@ -297,19 +369,48 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         };
         px((border_box - edges).max(0.0))
     };
-    let margin = |v: LPA| if boxed { v.lp().map_or_else(|| "0px".into(), |v| used(v, cw)) } else { lpa(v) };
+    // Boxes that stand in the flow have what is left of the line for `auto`.
+    let flows = s.position == Position::Static && s.float == Float::None && !layout.item && !s.display.is_inline_level();
+    let auto_margin = |side: usize| px(layout.gaps.filter(|_| flows && side % 2 == 1).map_or(0.0, |g| g[side].max(0.0)));
+    let margin = |v: LPA, side: usize| if boxed { v.lp().map_or_else(|| auto_margin(side), |v| used(v, cw)) } else { lpa(v) };
+    // Where a positioned box is.
+    let inset = |v: LPA, other: LPA, side: usize| -> String {
+        let of = |v: LP| layout.container.map(|(w, h)| v.resolve(if side % 2 == 1 { w } else { h }));
+        let there = s.display != Display::None && (layout.size.is_some() || s.display == Display::Inline);
+        let known = match (s.position, v.lp()) {
+            (Position::Static, _) => None,
+            _ if !there => None,
+            (_, Some(v)) => of(v),
+            (Position::Relative, None) => other.lp().map_or(Some(0.0), |o| of(o).map(|o| -o)),
+            (Position::Absolute | Position::Fixed, None) => {
+                let margin = [s.margin.top, s.margin.right, s.margin.bottom, s.margin.left][side].lp();
+                layout.gaps.map(|g| g[side] - margin.map_or(0.0, |m| m.resolve(cw.unwrap_or(0.0))))
+            }
+            (Position::Sticky, None) => None,
+        };
+        known.map_or_else(|| lpa(v), px)
+    };
     let padding = |v: LP| if boxed { used(v, cw) } else { lp(v) };
     let max = |v: Option<LP>| v.map_or_else(|| "none".into(), lp);
-    let min = |v: LPA| if v.is_auto() && s.display != Display::None { "0px".into() } else { lpa(v) };
+    let min = |v: LPA| if v.is_auto() && s.display != Display::None && !layout.item { "0px".into() } else { lpa(v) };
+    let track_list = |list: &[crate::grid::TrackEntry], columns: bool| {
+        let grid = matches!(s.display, Display::Grid | Display::InlineGrid);
+        let used = layout.tracks.as_deref().filter(|_| grid);
+        crate::grid::track_list_text(
+            list,
+            used.map(|t| if columns { (t.columns.as_slice(), t.listed[0]) } else { (t.rows.as_slice(), t.listed[1]) }),
+        )
+    };
+    let name = crate::style::physical(name);
     Some(match name {
         "display" => s.display.as_str().into(),
         "position" => s.position.as_str().into(),
         "float" | "css-float" => s.float.as_str().into(),
         "clear" => s.clear.as_str().into(),
-        "top" => lpa(s.inset.top),
-        "right" => lpa(s.inset.right),
-        "bottom" => lpa(s.inset.bottom),
-        "left" => lpa(s.inset.left),
+        "top" => inset(s.inset.top, s.inset.bottom, 0),
+        "right" => inset(s.inset.right, s.inset.left, 1),
+        "bottom" => inset(s.inset.bottom, s.inset.top, 2),
+        "left" => inset(s.inset.left, s.inset.right, 3),
         "z-index" => s.z_index.map_or_else(|| "auto".into(), |z| z.to_string()),
         "box-sizing" => s.box_sizing.as_str().into(),
         "width" => extent(s.width, true),
@@ -324,10 +425,10 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
             }
         }
         "max-height" => max(s.max_height),
-        "margin-top" => margin(s.margin.top),
-        "margin-right" => margin(s.margin.right),
-        "margin-bottom" => margin(s.margin.bottom),
-        "margin-left" => margin(s.margin.left),
+        "margin-top" => margin(s.margin.top, 0),
+        "margin-right" => margin(s.margin.right, 1),
+        "margin-bottom" => margin(s.margin.bottom, 2),
+        "margin-left" => margin(s.margin.left, 3),
         "padding-top" => padding(s.padding.top),
         "padding-right" => padding(s.padding.right),
         "padding-bottom" => padding(s.padding.bottom),
@@ -367,7 +468,7 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         },
         "color" => rgba(s.color),
         "background-color" => color(s.background_color),
-        "background-image" => s.background_image.iter().map(image).collect::<Option<Vec<_>>>()?.join(", "),
+        "background-image" => layers(&s.background_image, |i| image(s, i)),
         "background-size" => layers(&s.background_size, |b| match *b {
             BgSize::Auto => "auto".into(),
             BgSize::Cover => "cover".into(),
@@ -516,6 +617,85 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "align-content" => s.align_content.as_str().into(),
         "justify-items" => s.justify_items.as_str().into(),
         "justify-self" => s.justify_self.as_str().into(),
+        "grid-template-columns" => track_list(&s.grid_template_columns, true),
+        "grid-template-rows" => track_list(&s.grid_template_rows, false),
+        "grid-template-areas" => s.grid_template_areas.as_ref().map_or_else(|| "none".into(), |a| a.to_css()),
+        "grid-auto-columns" => s.grid_auto_columns.iter().map(crate::grid::track_text).collect::<Vec<_>>().join(" "),
+        "grid-auto-rows" => s.grid_auto_rows.iter().map(crate::grid::track_text).collect::<Vec<_>>().join(" "),
+        "grid-row" | "grid-column" | "grid-area" => {
+            let mut lines = match name {
+                "grid-row" => vec![&s.grid_row_start, &s.grid_row_end],
+                "grid-column" => vec![&s.grid_column_start, &s.grid_column_end],
+                _ => vec![&s.grid_row_start, &s.grid_column_start, &s.grid_row_end, &s.grid_column_end],
+            };
+            // What a side is when it isn't said: the name of the other one, or `auto`.
+            let left_out = |end: &GridLine, start: &GridLine| match start {
+                GridLine::Name(_) => end == start,
+                _ => *end == GridLine::Auto,
+            };
+            while lines.len() > 1 {
+                let i = lines.len() - 1;
+                if !left_out(lines[i], lines[if i == 3 { 1 } else { 0 }]) {
+                    break;
+                }
+                lines.pop();
+            }
+            lines.into_iter().map(line).collect::<Vec<_>>().join(" / ")
+        }
+        "border-spacing" => px(s.border_spacing),
+        "list-style" => format!("{} {}", s.list_style_position.as_str(), s.list_style_type.to_css()),
+        "outline" => format!(
+            "{} {} {}",
+            property(s, "outline-color", layout)?,
+            property(s, "outline-style", layout)?,
+            property(s, "outline-width", layout)?
+        ),
+        "column-rule" => format!(
+            "{} {} {}",
+            property(s, "column-rule-width", layout)?,
+            property(s, "column-rule-style", layout)?,
+            property(s, "column-rule-color", layout)?
+        ),
+        "columns" => match (s.column_width, s.column_count) {
+            (None, None) => "auto".into(),
+            (Some(w), None) => px(w),
+            (None, Some(n)) => n.to_string(),
+            (Some(w), Some(n)) => format!("{} {n}", px(w)),
+        },
+        "flex-flow" => match (s.flex_direction.as_str(), s.flex_wrap.as_str()) {
+            (d, "nowrap") => d.into(),
+            ("row", w) => w.into(),
+            (d, w) => format!("{d} {w}"),
+        },
+        "place-content" => two("align-content", "justify-content")?,
+        "place-items" => two("align-items", "justify-items")?,
+        "place-self" => two("align-self", "justify-self")?,
+        "background-position-x" | "background-position-y" => {
+            let one = |v: LP| if v.is_zero() { "0%".into() } else { lp(v) };
+            let x = name.ends_with('x');
+            layers(&s.background_position, |p| one(if x { p.0 } else { p.1 }))
+        }
+        "transition" => {
+            let m = &s.motion;
+            let one = |(i, p): (usize, &String)| {
+                let at = |l: &[f32]| l.get(i % l.len().max(1)).copied().unwrap_or(0.0);
+                let (time, delay) = (at(&m.transition_duration), at(&m.transition_delay));
+                let ease = m.transition_easing.get(i % m.transition_easing.len().max(1)).map_or("ease".into(), Easing::to_css);
+                let mut t = vec![p.clone()];
+                t.extend((time != 0.0 || delay != 0.0).then(|| seconds(&[time])));
+                t.extend((ease != "ease").then_some(ease));
+                t.extend((delay != 0.0).then(|| seconds(&[delay])));
+                if t.len() > 1 && t[0] == "all" {
+                    t.remove(0);
+                }
+                t.join(" ")
+            };
+            if m.transition_property.is_empty() {
+                "none".into()
+            } else {
+                m.transition_property.iter().enumerate().map(one).collect::<Vec<_>>().join(", ")
+            }
+        }
         "grid-auto-flow" => match (s.grid_auto_flow.column, s.grid_auto_flow.dense) {
             (false, false) => "row",
             (true, false) => "column",
@@ -597,7 +777,7 @@ mod tests {
         let s = style(
             "color: #0008; margin: 1px 2px; width: 50%; padding: 10%; font-family: 'A B', serif; transform: translate(10%, 5px); translate: -50% 1px; scale: 2; overflow: hidden auto; line-height: 1.5; border: 2px solid red; --a: b c",
         );
-        let layout = Used { size: Some((104.0, 60.0)), container: Some((200.0, 100.0)) };
+        let layout = Used { size: Some((104.0, 60.0)), container: Some((200.0, 100.0)), ..Used::default() };
         for (name, want) in [
             ("color", "rgba(0, 0, 0, 0.533)"),
             ("margin", "1px 2px"),
@@ -616,5 +796,39 @@ mod tests {
             assert_eq!(property(&s, name, &layout).as_deref(), Some(want), "{name}");
         }
         assert_eq!(property(&s, "width", &Used::default()).as_deref(), Some("50%"));
+    }
+
+    #[test]
+    fn values_have_the_form_of_the_standard() {
+        for (css, name, want) in [
+            (
+                "background-image: linear-gradient(90deg, red, #0000 20px)",
+                "background-image",
+                "linear-gradient(to right, rgb(255, 0, 0), rgba(0, 0, 0, 0) 20px)",
+            ),
+            (
+                "background-image: radial-gradient(circle at 0 1px, red, blue), none",
+                "background-image",
+                "radial-gradient(circle at 0px 1px, rgb(255, 0, 0), rgb(0, 0, 255)), none",
+            ),
+            (
+                "grid-template-columns: [a b] minmax(1em, 1fr) repeat(auto-fill, [c] 5px)",
+                "grid-template-columns",
+                "[a b] minmax(16px, 1fr) repeat(auto-fill, [c] 5px)",
+            ),
+            ("grid-template-areas: 'a a' '. b'", "grid-template-areas", "\"a a\" \". b\""),
+            ("grid-area: a", "grid-area", "a"),
+            ("grid-row: 1 / span 2", "grid-row", "1 / span 2"),
+            ("grid-column: 2", "grid-column", "2"),
+            ("columns: 3 10px", "columns", "10px 3"),
+            ("transition: color 1s ease-in 2s, all 3s", "transition", "color 1s ease-in 2s, 3s"),
+            ("margin-inline: 1px 2px", "margin-inline-end", "2px"),
+            ("content: 'a' counters(b, '.', upper-roman) counter(c)", "content", "\"a\" counters(b, \".\", upper-roman) counter(c)"),
+            ("counter-reset: a b 3", "counter-reset", "a 0 b 3"),
+            ("list-style: '-' inside", "list-style", "inside \"-\""),
+        ] {
+            let css = css.replace('"', "&quot;");
+            assert_eq!(property(&style(&css), name, &Used::default()).as_deref(), Some(want), "{css}");
+        }
     }
 }

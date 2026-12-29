@@ -2895,13 +2895,11 @@ impl<'t> Ctx<'t, '_> {
                         }
                         let (mut cmn, mut cmx) = self.intrinsic(c);
                         let m = margins(&c.style, 0.0);
-                        if row && c.style.flex_shrink == 0.0 {
-                            // It never gets smaller than what it starts with.
-                            let basis = match c.style.flex_basis {
-                                LPA::Lp(l) if l.percent != 0.0 => None,
-                                l => self.width_of(c, l, 0.0),
-                            };
-                            let basis = basis.map(|w| self.clamp_intrinsic_width(c, w));
+                        // It never gets smaller than what it starts with. (What a share comes
+                        // to isn't known here.)
+                        let share = |l: LPA| l.lp().is_some_and(|l| l.percent != 0.0);
+                        if row && c.style.flex_shrink == 0.0 && !share(c.style.flex_basis) {
+                            let basis = self.width_of(c, c.style.flex_basis, 0.0).map(|w| self.clamp_intrinsic_width(c, w));
                             cmn = cmn.max(basis.unwrap_or(cmx));
                             cmx = cmx.max(cmn);
                         }

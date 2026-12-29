@@ -3334,6 +3334,11 @@ pub enum BgSize {
     Explicit(LPA, LPA),
 }
 
+/// The longhand a logical or prefixed name stands for.
+pub fn physical(name: &str) -> &str {
+    unprefix(name)
+}
+
 /// Maps `-webkit-` mask properties onto the standard names.
 fn unprefix(name: &str) -> &str {
     match name {

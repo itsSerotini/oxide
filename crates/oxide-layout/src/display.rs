@@ -464,6 +464,8 @@ pub struct Fragment {
     pub(crate) contains_absolute: bool,
     /// The size of its content box, if what is in it can ask for that (`container-type`).
     pub(crate) container: Option<(f32, f32)>,
+    /// The tracks it has as a grid.
+    pub(crate) grid: Option<std::sync::Arc<oxide_css::grid::Tracks>>,
 }
 
 /// The static position of an absolutely positioned box: where it goes on an axis it has
@@ -754,6 +756,7 @@ impl DisplayList {
             .or_else(|| list("inline box", &g.inlines, &h.inlines))
             .or_else(|| list("space", &g.spaces, &h.spaces))
             .or_else(|| list("metrics", &g.metrics, &h.metrics))
+            .or_else(|| list("grid", &g.grids, &h.grids))
             .or_else(|| list("lock", &[g.locked_x, g.locked], &[h.locked_x, h.locked]))
     }
 
@@ -1120,6 +1123,9 @@ impl Flattener {
         }
         if let Some(size) = f.container {
             self.out.containers.extend(f.node.map(|n| (n, size)));
+        }
+        if let Some((n, g)) = f.node.zip(f.grid.as_ref()) {
+            self.geo.grids.push((n, g.clone()));
         }
         if let Some(n) = f.node {
             if f.visible && !f.no_hit && r.w > 0.0 && r.h > 0.0 {
