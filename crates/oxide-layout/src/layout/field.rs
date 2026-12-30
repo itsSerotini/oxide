@@ -10,11 +10,11 @@
 
 use std::collections::HashMap;
 
-use oxide_css::style::ComputedStyle;
+use oxide_css::style::{ComputedStyle, TextAlign};
 
 use super::Ctx;
 use crate::boxes::{Editing, Field, LayoutBox};
-use crate::display::{FieldLine, Fragment, Hit, Item, Join, TextField};
+use crate::display::{Deco, FieldLine, Fragment, Hit, Item, Join, TextField};
 use crate::{FontSpec, Rect};
 
 /// A line of a text control: its first char's index and its text.
@@ -89,9 +89,9 @@ impl Ctx<'_, '_> {
             }
             None => (text, placeholder),
         };
-        let mut color = s.color;
+        let mut color = s.text_color();
         if placeholder {
-            color.a /= 2;
+            color = s.look.placeholder.unwrap_or(oxide_css::values::Rgba { a: s.color.a / 2, ..s.color });
         }
         let mut widths: HashMap<char, f32> = HashMap::new();
         let m = &mut *self.m;
@@ -135,7 +135,14 @@ impl Ctx<'_, '_> {
         let lines_n = lines.len();
         // Single-line text is centred vertically; textareas start at the top.
         let top = if multiline { origin.1 - shift_y } else { origin.1 + (h - lh) / 2.0 };
-        let left = origin.0 - shift_x;
+        // (A line that is too long begins at its start.)
+        let room = if multiline { 0.0 } else { (w - xs[0].last().unwrap_or(&0.0)).max(0.0) };
+        let aligned = match s.text_align {
+            TextAlign::Center | TextAlign::WebkitCenter => room / 2.0,
+            TextAlign::Right | TextAlign::End => room,
+            _ => 0.0,
+        };
+        let left = origin.0 - shift_x + aligned;
         let mut overflow = shift_x > 0.0 || shift_y > 0.0;
 
         // The selection, under the text: Oxide's accent, translucent.
@@ -173,8 +180,8 @@ impl Ctx<'_, '_> {
                 font: font.clone(),
                 color,
                 baseline: base,
-                decoration: 0,
-                decoration_color: color,
+                deco: Deco::NONE,
+                look: None,
                 link: Hit { link: b.link, node: b.node },
                 source: None,
                 before: Join::Break,
@@ -197,8 +204,10 @@ impl Ctx<'_, '_> {
             }
         }
         if let Some((li, cx)) = caret_pos {
-            let mut caret_color = s.color;
-            caret_color.a = caret_color.a.max(200);
+            let mut caret_color = s.text_look.caret.map_or(s.color, |c| s.resolve_color(c));
+            if s.text_look.caret.is_none() {
+                caret_color.a = caret_color.a.max(200);
+            }
             frag.inside().items.push(Item::Rect {
                 rect: Rect::new((left + cx).round(), top + li as f32 * lh, 1.0, lh),
                 color: caret_color,

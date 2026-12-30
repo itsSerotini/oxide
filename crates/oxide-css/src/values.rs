@@ -449,11 +449,17 @@ pub fn color_from(c: &CV) -> Option<ColorValue> {
                 "transparent" => Some(ColorValue::Rgba(Rgba::TRANSPARENT)),
                 // System colours, light-scheme values.
                 "canvas" | "field" => Some(ColorValue::Rgba(Rgba::WHITE)),
-                "canvastext" | "fieldtext" | "buttontext" => Some(ColorValue::Rgba(Rgba::BLACK)),
+                "canvastext" | "fieldtext" | "buttontext" | "marktext" | "selecteditemtext" => Some(ColorValue::Rgba(Rgba::BLACK)),
                 "linktext" => Some(ColorValue::Rgba(Rgba::rgb(0x0000ee))),
                 "visitedtext" => Some(ColorValue::Rgba(Rgba::rgb(0x551a8b))),
                 "graytext" => Some(ColorValue::Rgba(Rgba::rgb(0x808080))),
                 "buttonface" => Some(ColorValue::Rgba(Rgba::rgb(0xefefef))),
+                "buttonborder" => Some(ColorValue::Rgba(Rgba::rgb(0x767676))),
+                "mark" => Some(ColorValue::Rgba(Rgba::rgb(0xffff00))),
+                "highlighttext" => Some(ColorValue::Rgba(Rgba::WHITE)),
+                "activetext" => Some(ColorValue::Rgba(Rgba::rgb(0xff0000))),
+                "-webkit-link" => Some(ColorValue::Rgba(Rgba::rgb(0x0000ee))),
+                "-webkit-focus-ring-color" | "accentcolor" | "selecteditem" => Some(ColorValue::Rgba(Rgba::rgb(0xd96b43))),
                 "highlight" => Some(ColorValue::Rgba(Rgba::rgb(0x3390ff))),
                 _ => named(&n).map(|h| ColorValue::Rgba(Rgba::rgb(h))),
             }

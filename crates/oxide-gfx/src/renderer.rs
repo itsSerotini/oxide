@@ -635,6 +635,7 @@ mod tests {
                 radii: [corner; 4],
                 opacity: 1.0,
                 mask: (r.below(3) == 0).then_some(c),
+                filter: None,
                 turn: None,
             }),
             _ => {
@@ -702,6 +703,7 @@ mod tests {
             radii: [0.0; 4],
             opacity: 1.0,
             mask: None,
+            filter: None,
             turn: None,
         }
     }

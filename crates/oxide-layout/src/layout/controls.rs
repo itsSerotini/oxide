@@ -5,7 +5,7 @@ use oxide_css::values::Rgba;
 
 use super::Ctx;
 use crate::boxes::{LayoutBox, Picker};
-use crate::display::{BorderPaint, Fragment, Hit, Item, Join};
+use crate::display::{BorderPaint, Deco, Fragment, Hit, Item, Join};
 use crate::{FontSpec, Rect};
 
 /// Oxide's accent marks what is chosen.
@@ -27,6 +27,11 @@ const FILE_GAP: f32 = 8.0;
 /// The room at the end of a date's field for the sign that opens its picker.
 pub(super) const SIGN: f32 = 20.0;
 
+/// The room beside the text of a control without a width.
+pub(super) fn around(picker: Option<Picker>) -> f32 {
+    if picker == Some(Picker::Menu) { SIGN } else { 0.0 }
+}
+
 impl Ctx<'_, '_> {
     fn write(&mut self, b: &LayoutBox, text: &str, font: FontSpec, color: Rgba, (x, y): (f32, f32), frag: &mut Fragment) {
         let item = Item::Text {
@@ -37,8 +42,8 @@ impl Ctx<'_, '_> {
             baseline: self.m.baseline(&font),
             font,
             color,
-            decoration: 0,
-            decoration_color: color,
+            deco: Deco::NONE,
+            look: None,
             link: Hit { link: b.link, node: b.node },
             source: None,
             before: Join::Break,
@@ -54,17 +59,18 @@ impl Ctx<'_, '_> {
         r: Rect,
         frag: &mut Fragment,
     ) {
+        let accent = s.text_look.accent.map_or(ACCENT, |c| s.resolve_color(c));
         let size = r.w.min(r.h).max(8.0);
         let rect = Rect::new(r.x, r.y + (r.h - size) / 2.0, size, size);
         let radius = [if radio { size / 2.0 } else { 2.5 }; 4];
         let inside = frag.inside();
         if mixed && !radio {
-            inside.items.push(Item::Rect { rect, color: ACCENT, radius });
+            inside.items.push(Item::Rect { rect, color: accent, radius });
             let (w, h) = (size * 0.6, 2.0);
             let dash = Rect::new(rect.x + (size - w) / 2.0, rect.y + (size - h) / 2.0, w, h);
             inside.items.push(Item::Rect { rect: dash, color: WHITE, radius: [1.0; 4] });
         } else if checked {
-            inside.items.push(Item::Rect { rect, color: ACCENT, radius });
+            inside.items.push(Item::Rect { rect, color: accent, radius });
             if radio {
                 let d = size * 0.32;
                 let dot = Rect::new(rect.x + d, rect.y + d, size - 2.0 * d, size - 2.0 * d);
@@ -76,16 +82,16 @@ impl Ctx<'_, '_> {
             }
         } else {
             inside.items.push(Item::Rect { rect, color: WHITE, radius });
-            inside.items.push(Item::Border { rect, paint: BorderPaint { widths: [1.0; 4], colors: [GRAY; 4], radius } });
+            inside.items.push(Item::Border { rect, paint: BorderPaint::plain(1.0, GRAY, radius) });
         }
         frag.baseline = Some(rect.bottom() - 2.0);
     }
 
     /// `place`: how far along its value is, from 0 to 1.
-    pub(super) fn slider(&mut self, place: f32, disabled: bool, r: Rect, frag: &mut Fragment) {
+    pub(super) fn slider(&mut self, s: &ComputedStyle, place: f32, disabled: bool, r: Rect, frag: &mut Fragment) {
         let y = r.y + (r.h - TRACK) / 2.0;
         let x = r.x + (r.w - THUMB).max(0.0) * place;
-        let color = if disabled { GRAY } else { ACCENT };
+        let color = if disabled { GRAY } else { s.text_look.accent.map_or(ACCENT, |c| s.resolve_color(c)) };
         let line = Rgba { a: 90, ..GRAY };
         let round = [TRACK / 2.0; 4];
         let inside = frag.inside();
@@ -99,7 +105,7 @@ impl Ctx<'_, '_> {
     pub(super) fn swatch(&mut self, color: Rgba, r: Rect, frag: &mut Fragment) {
         let radius = [2.0; 4];
         frag.inside().items.push(Item::Rect { rect: r, color, radius });
-        frag.inside().items.push(Item::Border { rect: r, paint: BorderPaint { widths: [1.0; 4], colors: [GRAY; 4], radius } });
+        frag.inside().items.push(Item::Border { rect: r, paint: BorderPaint::plain(1.0, GRAY, radius) });
         frag.baseline = Some(r.bottom());
     }
 
@@ -119,7 +125,7 @@ impl Ctx<'_, '_> {
         let button = Rect::new(r.x, r.y + (r.h - height) / 2.0, self.file_button(many, &font), height);
         let radius = [3.0; 4];
         frag.inside().items.push(Item::Rect { rect: button, color: Rgba::rgb(0xefefef), radius });
-        frag.inside().items.push(Item::Border { rect: button, paint: BorderPaint { widths: [1.0; 4], colors: [GRAY; 4], radius } });
+        frag.inside().items.push(Item::Border { rect: button, paint: BorderPaint::plain(1.0, GRAY, radius) });
         let y = button.y + FILE_PAD.1 + 1.0;
         frag.baseline = Some(y + self.m.baseline(&font));
         let color = if b.attrs.disabled { GRAY } else { Rgba::BLACK };
@@ -150,13 +156,22 @@ impl Ctx<'_, '_> {
         cut(fits)
     }
 
-    /// The sign at the end of a date's field: a calendar, or a clock.
+    /// The sign at the end of a date's field: a calendar, or a clock; or at that of a menu.
     pub(super) fn sign(&mut self, picker: Picker, color: Rgba, field: Rect, frag: &mut Fragment) {
         let size = 12.0;
         let r = Rect::new(field.right() - size - 2.0, field.y + (field.h - size) / 2.0, size, size);
         let mut fill = |x: f32, y: f32, w: f32, h: f32| {
             frag.inside().items.push(Item::Rect { rect: Rect::new(r.x + x, r.y + y, w, h), color, radius: [0.0; 4] });
         };
+        if picker == Picker::Menu {
+            // An open corner that points down.
+            for i in 0..5 {
+                let (x, y) = (i as f32, 3.5 + i as f32);
+                fill(1.0 + x, y, 1.6, 1.6);
+                fill(9.4 - x, y, 1.6, 1.6);
+            }
+            return;
+        }
         if picker == Picker::Time {
             fill(5.25, 2.5, 1.5, 4.5);
             fill(5.25, 5.5, 4.0, 1.5);
@@ -166,6 +181,6 @@ impl Ctx<'_, '_> {
             fill(7.0, 6.0, 2.0, 2.0);
         }
         let radius = [if picker == Picker::Time { size / 2.0 } else { 2.0 }; 4];
-        frag.inside().items.push(Item::Border { rect: r, paint: BorderPaint { widths: [1.25; 4], colors: [color; 4], radius } });
+        frag.inside().items.push(Item::Border { rect: r, paint: BorderPaint::plain(1.25, color, radius) });
     }
 }

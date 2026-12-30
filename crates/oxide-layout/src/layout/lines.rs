@@ -170,7 +170,8 @@ impl Ctx<'_, '_> {
         let width = (x.1 - x.0).max(0.0);
         let pad = [s.padding.top.px, s.padding.right.px, s.padding.bottom.px, s.padding.left.px];
         box_paint(&mut f, s, width, pad);
-        if !f.visible || f.background.is_none() && f.border.is_none() && f.layers.is_empty() && f.outline.is_none() {
+        if !f.visible || f.background.is_none() && f.border.is_none() && f.layers.is_empty() && f.outline.is_none() && f.text_fill.is_none()
+        {
             return;
         }
         let (above, below) = self.m.extent(&FontSpec::from_style(s));
@@ -181,6 +182,9 @@ impl Ctx<'_, '_> {
             let i = bg.inset;
             let rect = Rect::new(r.x + i[3], r.y + i[0], (r.w - i[1] - i[3]).max(0.0), (r.h - i[0] - i[2]).max(0.0));
             under.push(Item::Rect { rect, color: lift.fade(bg.color), radius: bg.radius });
+        }
+        if let Some(layer) = f.text_fill {
+            under.push(Item::Fill { rect: r, layer });
         }
         for layer in f.layers.iter().rev() {
             under.push(Item::Layer { rect: r, radius: f.radius, layer: layer.clone(), opacity: lift.opacity });

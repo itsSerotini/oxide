@@ -18,6 +18,7 @@ pub mod cssom;
 pub mod dependence;
 pub mod easing;
 pub mod grid;
+pub mod look;
 pub mod media;
 pub mod motion;
 pub mod paint;

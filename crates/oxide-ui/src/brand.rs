@@ -75,6 +75,7 @@ pub fn draw(ui: &mut Ui, brand: Brand, rect: Rect, opacity: f32) {
         cut: oxide_gfx::Cut::NONE,
         opacity,
         mask: None,
+        filter: None,
         turn: None,
     });
 }

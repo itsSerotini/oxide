@@ -52,6 +52,8 @@ pub enum Replaced {
 pub enum Picker {
     Date,
     Time,
+    /// The options of a menu.
+    Menu,
 }
 
 #[derive(Debug)]
@@ -501,7 +503,8 @@ impl<'a> Builder<'a> {
                         Replaced::Control {
                             text,
                             placeholder,
-                            width: cols * style.font_size * 0.55,
+                            // (As wide as in other browsers: more than so many of its letters.)
+                            width: cols * style.font_size * 0.6413,
                             rows: 0,
                             field: self.field(n),
                             picker: picker(&ty),
@@ -516,7 +519,8 @@ impl<'a> Builder<'a> {
                 Replaced::Control {
                     text,
                     placeholder,
-                    width: cols * style.font_size * 0.55,
+                    // With room for a scrollbar.
+                    width: cols * style.font_size * 0.55 + 15.0,
                     rows: rows.min(1000),
                     field: self.field(n),
                     picker: None,
@@ -525,13 +529,20 @@ impl<'a> Builder<'a> {
             // A list box is a box like others.
             "select" if form::list_rows(self.doc, n).is_some() => return None,
             "select" => {
-                // The selected option (or the first), with a marker that it opens.
+                // The selected option (or the first), with a sign that it opens.
                 let label = self
                     .doc
                     .shown_option(n)
                     .map(|o| self.doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" "))
                     .unwrap_or_default();
-                Replaced::Control { text: format!("{label}  \u{25BE}"), placeholder: false, width: 0.0, rows: 0, field: None, picker: None }
+                Replaced::Control {
+                    text: label,
+                    placeholder: false,
+                    width: 0.0,
+                    rows: 0,
+                    field: None,
+                    picker: style.appearance.then_some(Picker::Menu),
+                }
             }
             _ => return None,
         })

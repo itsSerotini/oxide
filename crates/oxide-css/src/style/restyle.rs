@@ -269,7 +269,7 @@ impl Features {
                     l.iter().for_each(|s| self.add(s, reach, subject, Some(has)));
                 }
                 // These never change for an element that stays where it is.
-                Pseudo::Root | Pseudo::Host(None) | Pseudo::Anchor | Pseudo::Scope | Pseudo::Never => {}
+                Pseudo::Root | Pseudo::Host(None) | Pseudo::Anchor | Pseudo::Scope | Pseudo::Nest | Pseudo::Never => {}
             }
         }
     }
@@ -955,6 +955,8 @@ fn inherited_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.pointer_events != b.pointer_events
         || a.user_select != b.user_select
         || a.fill != b.fill
+        || a.text_look != b.text_look
+        || a.font_absolute != b.font_absolute
         || a.cursor != b.cursor
         || a.color != b.color
         || a.color_scheme != b.color_scheme

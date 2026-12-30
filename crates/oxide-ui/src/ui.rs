@@ -225,6 +225,7 @@ pub const PAGE_LAYERS: usize = 64;
 /// What is around a turned part.
 struct Turning {
     to: Affine,
+    shown: Option<Shown>,
     clip: Rect,
     cut: Cut,
     mouse: Option<Point>,
@@ -232,9 +233,19 @@ struct Turning {
     under: Option<Vec<Rect>>,
 }
 
+/// What a part that is painted apart is seen through.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shown {
+    pub filter: oxide_gfx::Filter,
+    pub opacity: f32,
+    /// Behind it: how far, how blurred, and which colour. `only`: without it.
+    pub shadow: Option<(f32, f32, f32, Color)>,
+    pub only: bool,
+}
+
 /// What [`Ui::interrupt`] ended: the turned parts and what cut each off, and what cut off
 /// inside of them.
-type Interrupted = (Vec<(Affine, (Rect, Cut))>, (Rect, Cut));
+type Interrupted = (Vec<(Affine, (Rect, Cut), Option<Shown>)>, (Rect, Cut));
 
 /// The longest side in pixels of a turned part that is painted whole.
 const MAX_TURNED: f32 = 4096.0;
@@ -388,8 +399,14 @@ impl<'a> Ui<'a> {
     /// From here on things are drawn apart, and `to` says where on what is around them they
     /// are shown (and where the pointer is among them).
     pub fn begin_turn(&mut self, to: Affine) {
+        self.begin_apart(to, None);
+    }
+
+    /// The same, and it is `shown` like this.
+    pub fn begin_apart(&mut self, to: Affine, shown: Option<Shown>) {
         let around = Turning {
             to,
+            shown,
             clip: self.clip,
             cut: self.cut,
             mouse: self.input.mouse,
@@ -409,6 +426,11 @@ impl<'a> Ui<'a> {
         (self.clip, self.cut, self.input.mouse, self.layer, self.under) = (t.clip, t.cut, t.mouse, t.layer, t.under);
         let (z, largest) = (self.zoom, t.to.largest());
         let Some(mut r) = scene.reach(self.text).filter(|_| largest.is_finite() && largest > 0.0) else { return };
+        let own_blur = t.shown.map_or(0.0, |s| s.filter.blur * z);
+        let shadow = t.shown.and_then(|s| s.shadow).map(|(x, y, blur, c)| (x * z, y * z, blur * z, c));
+        let most = shadow.map_or(own_blur, |s| if t.shown.is_some_and(|s| s.only) { s.2 } else { s.2.max(own_blur) });
+        // (Blurs reach further than what is blurred.)
+        r = r.inset(-(most * 2.5).ceil());
         // As sharp as it is shown. In steps: while something grows, its picture stays for a
         // while.
         let straight = (t.to.a == 0.0 && t.to.d == 0.0) || (t.to.b == 0.0 && t.to.c == 0.0);
@@ -417,6 +439,13 @@ impl<'a> Ui<'a> {
             l if straight => l,
             l => ((l.log2() * 4.0).ceil() / 4.0).exp2(),
         };
+        // What is blurred needs few pixels, and is soon painted.
+        let least = match shadow {
+            Some(s) if t.shown.is_some_and(|s| s.only) => s.2,
+            Some(s) => s.2.min(own_blur),
+            None => own_blur,
+        };
+        let by = by * (2.0 / (least * self.scale * by).max(2.0));
         let px = self.scale * by;
         // Of something very large, only what can be seen.
         if r.w.max(r.h) * px > MAX_TURNED || r.w * r.h * px * px > MAX_TURNED * MAX_TURNED / 2.0 {
@@ -445,8 +474,9 @@ impl<'a> Ui<'a> {
             round: rect,
             radii: [0.0; 4],
             cut: self.cut.zoomed(z),
-            opacity: 1.0,
+            opacity: t.shown.map_or(1.0, |s| s.opacity),
             mask: None,
+            filter: t.shown.map(|s| oxide_gfx::Filter { blur: own_blur, ..s.filter }),
             turn,
         };
         let seen = d.bounds().intersect(&d.clip);
@@ -457,7 +487,15 @@ impl<'a> Ui<'a> {
         self.cover(seen.zoomed(1.0 / z));
         let layer = self.scene.layer(self.layer);
         let mark = layer.under.len();
-        layer.images.push((mark, d));
+        if let Some((dx, dy, blur, c)) = shadow {
+            let [a, b, c2, e] = [t.to.a, t.to.b, t.to.c, t.to.d];
+            let rect = d.rect.translate(a * dx + c2 * dy, b * dx + e * dy);
+            let filter = Some(oxide_gfx::Filter { matrix: oxide_gfx::Filter::PLAIN, blur });
+            layer.images.push((mark, oxide_gfx::ImageDraw { rect, round: rect, mask: Some(c), filter, ..d.clone() }));
+        }
+        if !t.shown.is_some_and(|s| s.only) {
+            layer.images.push((mark, d));
+        }
         self.scene.groups.push(oxide_gfx::Group { id, scene, size, by });
     }
 
@@ -473,7 +511,7 @@ impl<'a> Ui<'a> {
         let clip = (self.clip, self.cut);
         let mut open = Vec::new();
         while let Some(t) = self.turns.get(n..).and_then(|t| t.last()) {
-            open.push((t.to, (t.clip, t.cut)));
+            open.push((t.to, (t.clip, t.cut), t.shown));
             self.end_turn(key(self.turns.len() - 1 - n));
         }
         open.reverse();
@@ -482,9 +520,9 @@ impl<'a> Ui<'a> {
 
     /// Goes on with what was interrupted.
     pub fn again(&mut self, (open, clip): Interrupted) {
-        for (to, around) in open {
+        for (to, around, shown) in open {
             (self.clip, self.cut) = around;
-            self.begin_turn(to);
+            self.begin_apart(to, shown);
         }
         (self.clip, self.cut) = clip;
     }

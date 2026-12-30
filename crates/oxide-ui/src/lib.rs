@@ -21,6 +21,7 @@ pub mod gradient;
 pub mod icons;
 pub mod layout;
 pub mod library;
+mod lines;
 pub mod motion;
 pub mod notices;
 pub mod page_menu;

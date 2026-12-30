@@ -334,6 +334,8 @@ struct Parser<'a> {
     rule_depth: usize,
     /// The `@container` and `@scope` rules it is in.
     within: Option<Arc<Within>>,
+    /// The selectors of the style rule it is in.
+    parents: Option<Arc<[Selector]>>,
 }
 
 /// How a rule's prelude ended.
@@ -347,7 +349,7 @@ enum PreludeEnd {
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { tokens: Tokenizer::new(src), peeked: None, depth: 0, rule_depth: 0, within: None }
+        Self { tokens: Tokenizer::new(src), peeked: None, depth: 0, rule_depth: 0, within: None, parents: None }
     }
 
     fn peek(&mut self) -> Option<&Token> {
@@ -408,6 +410,9 @@ impl<'a> Parser<'a> {
     /// All rules up to the end of the sheet or, inside an at-rule (`!top_level`), up to
     /// its closing brace.
     fn rules(&mut self, top_level: bool, source: &Arc<Source>) -> Vec<Rule> {
+        if let Some(parents) = self.parents.clone() {
+            return self.nested_rules(&parents, source);
+        }
         let mut rules = Vec::new();
         let scoped = self.scopes().next().is_some();
         while let Some(t) = self.peek() {
@@ -432,18 +437,99 @@ impl<'a> Parser<'a> {
                     if end == PreludeEnd::NoBlock {
                         continue;
                     }
-                    // Nothing has been looked at past the `{`.
-                    let start = self.tokens.position() as u32;
-                    let end = self.tokens.skip_block() as u32;
                     let selectors = if scoped { selector::parse_scoped(&prelude) } else { selector::parse_list(&prelude) };
-                    if let Some(selectors) = selectors {
-                        let block = Block { source: source.clone(), start, end, parsed: OnceLock::new() };
-                        rules.push(Rule::Style(StyleRule { selectors, block, within: self.within.clone() }));
-                    }
+                    self.style_rule(selectors, source, &mut rules);
                 }
             }
         }
         rules.shrink_to_fit();
+        rules
+    }
+
+    /// The block of a style rule, whose `{` has been read, and the rules in it.
+    fn style_rule(&mut self, selectors: Option<Vec<Selector>>, source: &Arc<Source>, out: &mut Vec<Rule>) {
+        // Nothing has been looked at past the `{`.
+        let start = self.tokens.position();
+        self.tokens.nested = false;
+        let end = self.tokens.skip_block();
+        let Some(selectors) = selectors else { return };
+        if !self.tokens.nested {
+            let block = Block { source: source.clone(), start: start as u32, end: end as u32, parsed: OnceLock::new() };
+            out.push(Rule::Style(StyleRule { selectors, block, within: self.within.clone() }));
+        } else if self.rule_depth < MAX_RULE_NESTING {
+            let parents: Arc<[Selector]> = selectors.into();
+            let mut inner = Parser {
+                tokens: Tokenizer::part(&source.text, start, end),
+                peeked: None,
+                depth: 0,
+                rule_depth: self.rule_depth + 1,
+                within: self.within.clone(),
+                parents: Some(parents.clone()),
+            };
+            out.extend(inner.nested_rules(&parents, source));
+        }
+    }
+
+    /// What is in a style rule, or in an `@media` and the like in one, up to its closing
+    /// brace: declarations, which are for `parents`, and rules, in their order.
+    fn nested_rules(&mut self, parents: &Arc<[Selector]>, source: &Arc<Source>) -> Vec<Rule> {
+        let mut rules = Vec::new();
+        // Where the declarations start that aren't in a rule yet.
+        let mut run: Option<usize> = None;
+        let within = self.within.clone();
+        let flush = |run: &mut Option<usize>, to: usize, rules: &mut Vec<Rule>| {
+            if let Some(from) = run.take() {
+                let block = Block { source: source.clone(), start: from as u32, end: to as u32, parsed: OnceLock::new() };
+                rules.push(Rule::Style(StyleRule { selectors: parents.to_vec(), block, within: within.clone() }));
+            }
+        };
+        'items: loop {
+            let at = self.tokens.position();
+            match self.peek() {
+                None | Some(Token::CloseCurly) => {
+                    self.next_tok();
+                    flush(&mut run, at, &mut rules);
+                    break;
+                }
+                Some(Token::Whitespace | Token::Semicolon) => {
+                    self.next_tok();
+                    continue;
+                }
+                Some(Token::AtKeyword(_)) => {
+                    flush(&mut run, at, &mut rules);
+                    if let Some(Token::AtKeyword(name)) = self.next_tok() {
+                        self.at_rule(&name, false, source, &mut rules);
+                    }
+                    continue;
+                }
+                Some(_) => {}
+            }
+            // A declaration up to its `;`, or a rule's selectors up to its `{`.
+            let mut item: Vec<ComponentValue> = Vec::new();
+            loop {
+                let end = self.tokens.position();
+                match self.peek() {
+                    None | Some(Token::CloseCurly) => {
+                        self.next_tok();
+                        run.get_or_insert(at);
+                        flush(&mut run, end, &mut rules);
+                        break 'items;
+                    }
+                    Some(Token::Semicolon) => {
+                        self.next_tok();
+                        run.get_or_insert(at);
+                        break;
+                    }
+                    Some(Token::OpenCurly) if !is_custom(&item) => {
+                        self.next_tok();
+                        flush(&mut run, at, &mut rules);
+                        self.style_rule(selector::parse_nested(&item, parents), source, &mut rules);
+                        break;
+                    }
+                    Some(_) => item.extend(self.component()),
+                }
+            }
+        }
         rules
     }
 
@@ -473,6 +559,13 @@ impl<'a> Parser<'a> {
         let block = end == PreludeEnd::Block;
         if block && self.rule_depth >= MAX_RULE_NESTING {
             self.tokens.skip_block();
+            return;
+        }
+        // Few make sense in a style rule.
+        if self.parents.is_some() && !matches!(name, "media" | "supports" | "container" | "layer" | "scope") {
+            if block {
+                self.tokens.skip_block();
+            }
             return;
         }
         self.rule_depth += 1;
@@ -518,7 +611,10 @@ impl<'a> Parser<'a> {
             "container" if block => self.rules_within(ContainerQuery::parse(&prelude).map(Condition::Container), source, out),
             "scope" if block => {
                 let nested = self.scopes().next().is_some();
+                // (In it, `&` is what it starts at.)
+                let parents = self.parents.take();
                 self.rules_within(scope(&prelude, nested).map(Condition::Scope), source, out);
+                self.parents = parents;
             }
             "layer" => match (layer_names(&prelude), block) {
                 (Some(names), false) if !names.is_empty() => out.push(Rule::Layers(names)),
@@ -616,6 +712,13 @@ impl Parser<'_> {
         }
         out.into()
     }
+}
+
+/// Whether it is the start of `--name: …`, which may have blocks in it.
+fn is_custom(item: &[ComponentValue]) -> bool {
+    let mut it = item.iter().filter(|c| !c.is_ws());
+    it.next().and_then(ComponentValue::ident).is_some_and(|n| n.starts_with("--"))
+        && matches!(it.next(), Some(ComponentValue::Token(Token::Colon)))
 }
 
 /// The token that ends the block or function `t` opens.
@@ -765,8 +868,8 @@ pub fn declarations(block: &[ComponentValue]) -> Vec<Declaration> {
         while i < block.len() {
             match &block[i] {
                 ComponentValue::Token(Token::Semicolon) => break,
-                ComponentValue::Block { open: '{', .. } => {
-                    // CSS nesting: a nested rule. Skipped until nesting is supported.
+                ComponentValue::Block { open: '{', .. } if !is_custom(&block[start..i]) => {
+                    // A rule. (Those in a sheet have been taken out: see `nested_rules`.)
                     nested_rule = true;
                     i += 1;
                     break;
@@ -910,12 +1013,62 @@ mod tests {
     }
 
     #[test]
-    fn invalid_selectors_drop_the_rule_and_nesting_is_skipped() {
-        let s = parse_stylesheet("a:unknown-pseudo { color: red } b { color: blue; &:hover { color: x } top: 0 }");
+    fn invalid_selectors_drop_the_rule() {
+        let s = parse_stylesheet("a:unknown-pseudo { color: red; b { top: 0 } } b { color: blue }");
         assert_eq!(s.style_rule_count(), 1);
-        let Rule::Style(r) = &s.rules[0] else { panic!() };
-        let names: Vec<_> = r.block.declarations().iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["color", "top"]);
+    }
+
+    /// The rules of a sheet: what they are for, and their declarations.
+    fn flat(css: &str) -> Vec<(Vec<Selector>, String)> {
+        fn walk(rules: &[Rule], out: &mut Vec<(Vec<Selector>, String)>) {
+            for r in rules {
+                if let Rule::Style(s) = r {
+                    let names: Vec<_> = s.block.declarations().iter().map(|d| d.name.as_str()).collect();
+                    out.push((s.selectors.clone(), names.join(" ")));
+                }
+                walk(r.inside(), out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&parse_stylesheet(css).rules, &mut out);
+        out
+    }
+
+    #[test]
+    fn rules_in_rules() {
+        // Each is the same as rules that aren't in others.
+        for (nested, plain) in [
+            (".a { color: red; &:hover { top: 0 } left: 0 }", ".a { color: x } .a:hover { top: 0 } .a { left: 0 }"),
+            (".a { .b { top: 0 } > c { left: 0 } + .d & {right: 0} }", ".a .b { top: 0 } .a > c { left: 0 }"),
+            (".a { .c & { top: 0 } &.d &.e {} }", ".c :is(.a) { top: 0 } :is(.a).d :is(.a).e {}"),
+            (".a { &div { top: 0 } .c:is(&) {} }", "div.a { top: 0 } .c:is(:is(.a)) {}"),
+            ("a.x { div& { top: 0 } }", "div:is(a.x) { top: 0 }"),
+            (
+                ".a { @media print { color: red; .b { top: 0 } } @page { x: y } bottom: 0 }",
+                "@media print { .a { color: x } .a .b { top: 0 } } .a { bottom: 0 }",
+            ),
+            (".a { .b { .c { top: 0 } &::before { left: 0 } } }", ".a .b .c { top: 0 } .a .b::before { left: 0 }"),
+            (".a { --x: { y: z }; top: 0; b { left: 0 } }", ".a { --x: { y: z }; top: 0 } .a b { left: 0 }"),
+            (
+                ".a { color: red; b:who { top: 0 } ::nobody { left: 0 } right: 0; } .z { top: 0 }",
+                ".a { color: x } .a { right: 0 } .z { top: 0 }",
+            ),
+            (".a::before { & b { top: 0 } @media all { left: 0 } }", "@media all { .a::before { left: 0 } }"),
+            (".a { b { top: 0", ".a b { top: 0 }"),
+        ] {
+            let (mut got, want) = (flat(nested), flat(plain));
+            if nested.contains("+ .d") {
+                assert_eq!(got.pop().unwrap().0.len(), 1);
+            }
+            assert_eq!(got, want, "{nested}");
+        }
+        // Of several, the one that counts most counts for all.
+        let several = flat("#a, .b { .c { top: 0 } }").remove(0).0;
+        assert_eq!(several.iter().map(|s| selector::specificity_parts(s.specificity)).collect::<Vec<_>>(), [(1, 1, 0); 2]);
+        // Pages choose how deep they are.
+        flat(&"& & { top: 0; ".repeat(5000));
+        flat(&"a, b, c { top: 0; ".repeat(5000));
+        flat(&":has(&) { ".repeat(200));
     }
 
     #[test]
@@ -933,7 +1086,7 @@ mod tests {
     fn blocks_end_where_their_tokens_say() {
         // Braces in strings, comments, escapes and unquoted URLs don't close a rule, and
         // declarations parsed late are the ones parsed at once would have been.
-        let css = r##"a { content: "}"; b: '\'}'; /* } */ c: url(x}{/*y); d: URL( "}" ); e\}: 1; f: (}) [}] {}; g: h } b { i: #url(}) } c { x: 1e3url(}); y: z }"##;
+        let css = r##"a { content: "}"; b: '\'}'; /* } */ c: url(x}{/*y); d: URL( "}" ); e\}: 1; --f: (}) [}] {}; g: h } b { i: #url(}) } c { x: 1e3url(}); y: z }"##;
         let s = parse_stylesheet(css);
         assert_eq!(s.style_rule_count(), 3);
         let block = |i: usize| match &s.rules[i] {

@@ -335,6 +335,30 @@ fn mix(args: &[&CV]) -> Option<Wide> {
         return None;
     }
     let (t, less) = (pb / sum, sum.min(1.0));
+    let mixed = between(a, b, t, space, &way)?;
+    Some(Wide(mixed.0, mixed.1 * less))
+}
+
+/// The colour `t` of the way from one to another in a gradient (red, green, blue and alpha,
+/// from 0 to 1).
+pub fn mixed(a: [f32; 4], b: [f32; 4], t: f32, how: crate::paint::MixIn) -> [f32; 4] {
+    use crate::paint::MixIn;
+    let way = |long| if long { "longer" } else { "shorter" };
+    let (space, way) = match how {
+        MixIn::Srgb => (Space::Srgb, ""),
+        MixIn::Linear => (Space::Linear, ""),
+        MixIn::Oklab => (Space::Oklab, ""),
+        MixIn::Oklch { long } => (Space::Oklch, way(long)),
+        MixIn::Hsl { long } => (Space::Hsl, way(long)),
+    };
+    let wide = |[r, g, b, a]: [f32; 4]| Wide([r, g, b].map(|v| to_linear(f64::from(v))), f64::from(a));
+    let Some(Wide(rgb, alpha)) = between(wide(a), wide(b), f64::from(t), space, way) else { return a };
+    let [r, g, b] = rgb.map(|v| to_gamma(v).clamp(0.0, 1.0) as f32);
+    [r, g, b, alpha.clamp(0.0, 1.0) as f32]
+}
+
+/// The colour `t` of the way from `a` to `b` in `space`, around its hues `way`.
+fn between(a: Wide, b: Wide, t: f64, space: Space, way: &str) -> Option<Wide> {
     let (mut ca, mut cb) = (space.of_rgb(a.0), space.of_rgb(b.0));
     // A colour without a hue takes the other's.
     if let Some(h) = space.hue() {
@@ -350,7 +374,7 @@ fn mix(args: &[&CV]) -> Option<Wide> {
             _ => {}
         }
         let d = cb[h] - ca[h];
-        cb[h] += match way.as_str() {
+        cb[h] += match way {
             "shorter" if d > 180.0 => -360.0,
             "shorter" if d < -180.0 => 360.0,
             "longer" if (0.0..180.0).contains(&d) => -360.0,
@@ -369,7 +393,7 @@ fn mix(args: &[&CV]) -> Option<Wide> {
         }
         if alpha <= 0.0 { 0.0 } else { (ca[i] * a.1 * (1.0 - t) + cb[i] * b.1 * t) / alpha }
     });
-    Some(Wide(space.to_rgb(mixed), alpha * less))
+    Some(Wide(space.to_rgb(mixed), alpha))
 }
 
 /// A colour function of this module.
@@ -384,6 +408,7 @@ fn dark(name: &str) -> Option<Rgba> {
         "field" => 0x3b3b3b,
         "canvastext" | "fieldtext" | "buttontext" => 0xffffff,
         "buttonface" => 0x6b6b6b,
+        "buttonborder" => 0x858585,
         "linktext" => 0x9e9eff,
         "visitedtext" => 0xd0adf0,
         "graytext" => 0x9a9a9a,

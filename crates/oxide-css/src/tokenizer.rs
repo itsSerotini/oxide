@@ -107,6 +107,8 @@ pub struct Tokenizer<'a> {
     s: &'a [u8],
     src: &'a str,
     pos: usize,
+    /// Whether [`Self::skip_block`] has skipped a `{}` block inside another.
+    pub nested: bool,
 }
 
 fn is_name_start(c: u8) -> bool {
@@ -123,7 +125,13 @@ fn is_ws(c: u8) -> bool {
 
 impl<'a> Tokenizer<'a> {
     pub fn new(src: &'a str) -> Self {
-        Self { s: src.as_bytes(), src, pos: 0 }
+        Self::part(src, 0, src.len())
+    }
+
+    /// For the text from `start` to `end`, with places in the whole.
+    pub fn part(src: &'a str, start: usize, end: usize) -> Self {
+        let src = src.get(..end).unwrap_or(src);
+        Self { s: src.as_bytes(), src, pos: start, nested: false }
     }
 
     /// Where the next token starts, in bytes.
@@ -164,6 +172,7 @@ impl<'a> Tokenizer<'a> {
                     }
                 }
                 b'(' | b'[' | b'{' => {
+                    self.nested |= c == b'{';
                     open.push(match c {
                         b'(' => b')',
                         b'[' => b']',

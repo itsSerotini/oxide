@@ -56,7 +56,8 @@ pub enum SpaceKind {
     /// Stays at least `inset` (top, right, bottom, left) inside what scrolls it, as far as
     /// its container `within` reaches.
     Sticky { rect: Rect, within: Rect, inset: [Option<f32>; 4] },
-    /// Where it puts what is in it. Its `clip` is about how far that reaches.
+    /// Where it puts what is in it. Its `clip` is about how far that reaches. (Something with
+    /// a `filter` is one too: it is painted apart, and [`crate::DisplayList::filters`] says how.)
     Turned { to: Affine },
 }
 

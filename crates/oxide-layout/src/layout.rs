@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use oxide_css::container::ContainerType;
 use oxide_css::counters::CounterStyles;
+use oxide_css::look::LineStyle;
 use oxide_css::style::{
     Alignment, BorderStyle, BoxSizing, Clear, Display, FlexDirection, FlexWrap, Float, ListStylePosition, ListStyleType, Overflow,
     Position, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
@@ -20,7 +21,9 @@ use oxide_html::{Document, FormState, NodeId};
 
 use crate::Rect;
 use crate::boxes::{self, BoxKind, InlineItem, LayoutBox, Replaced};
-use crate::display::{self, Background, BorderPaint, DisplayList, Fit, Fragment, Hit, Item, Join, Layer, Source, StaticPosition};
+use crate::display::{
+    self, Background, BorderPaint, Deco, DisplayList, Fit, Fragment, Hit, Item, Join, Layer, Source, StaticPosition, TextPaint,
+};
 use crate::geometry::{Region, RegionKind};
 use crate::text::{FontSpec, TextMeasurer};
 
@@ -587,6 +590,18 @@ fn radii(s: &ComputedStyle, w: f32) -> crate::display::Radii {
     s.border_radius.map(|r| r.resolve(w).max(0.0))
 }
 
+/// What browsers paint of a control that the page says nothing about: its own edges are
+/// thinner than the room for them.
+fn native_paint(f: &mut Fragment, s: &ComputedStyle) {
+    let radius = [if s.border_style.top == BorderStyle::Outset { 3.0 } else { 2.0 }; 4];
+    f.radius = radius;
+    if let Some(bg) = &mut f.background {
+        bg.radius = radius;
+    }
+    let edge = s.resolve_color(s.border_color.top);
+    f.border = Some(BorderPaint::plain(1.0, edge, radius));
+}
+
 fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     let radius = radii(s, w);
     f.radius = radius;
@@ -597,29 +612,38 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     let e = border(s);
     let bw = [e.t, e.r, e.b, e.l];
     let styles = [s.border_style.top, s.border_style.right, s.border_style.bottom, s.border_style.left];
-    if bw.iter().any(|w| *w > 0.0) {
-        let c = |cv, st: BorderStyle| {
-            let mut c = s.resolve_color(cv);
-            // 3D styles get a muted tone so `outset gray` table borders look right.
-            if matches!(st, BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Groove | BorderStyle::Ridge) {
-                c = Rgba { a: c.a.min(160), ..c };
+    if s.native && bw.iter().all(|w| *w > 0.0) {
+        native_paint(f, s);
+    } else if bw.iter().any(|w| *w > 0.0) {
+        // `first`: a top or left side.
+        let c = |cv, st: BorderStyle, first: bool| {
+            let c = s.resolve_color(cv);
+            match st {
+                BorderStyle::Inset => shaded(c, first),
+                BorderStyle::Outset => shaded(c, !first),
+                // (Those are half of each.)
+                BorderStyle::Groove | BorderStyle::Ridge => Rgba { a: c.a.min(160), ..c },
+                _ => c,
             }
-            c
         };
         f.border = Some(BorderPaint {
             widths: bw,
             colors: [
-                c(s.border_color.top, styles[0]),
-                c(s.border_color.right, styles[1]),
-                c(s.border_color.bottom, styles[2]),
-                c(s.border_color.left, styles[3]),
+                c(s.border_color.top, styles[0], true),
+                c(s.border_color.right, styles[1], false),
+                c(s.border_color.bottom, styles[2], false),
+                c(s.border_color.left, styles[3], true),
             ],
             radius,
+            lines: styles.map(line_of),
         });
     }
     if !matches!(s.outline_style, BorderStyle::None | BorderStyle::Hidden) && s.outline_width > 0.0 {
         let c = s.resolve_color(s.outline_color);
-        f.outline = Some((BorderPaint { widths: [s.outline_width; 4], colors: [c; 4], radius }, s.outline_offset));
+        f.outline = Some((
+            BorderPaint { lines: [line_of(s.outline_style); 4], ..BorderPaint::plain(s.outline_width, c, radius) },
+            s.outline_offset,
+        ));
     }
     f.visible = s.visibility == Visibility::Visible;
     f.no_hit = s.pointer_events == oxide_css::style::PointerEvents::None;
@@ -627,15 +651,44 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     // What the painter fades is opaque here.
     f.opacity = if s.composited.is_some_and(|c| c.fades) { 1.0 } else { s.opacity };
     f.effect = s.composited;
+    f.away = s.look.is_hidden();
+    f.no_bars = s.look.scrollbar == oxide_css::look::Scrollbar::None;
+    f.filter = s.filtered().map(Arc::new);
+    f.shape = match (&s.look.clip_path, s.look.clip) {
+        (Some(shape), _) => Some(display::Cutting::Shape(shape.clone())),
+        (None, Some(sides)) => Some(display::Cutting::Sides(sides)),
+        _ => None,
+    };
     if !s.box_shadow.is_empty() {
         f.shadows = Some((s.box_shadow.clone(), s.color));
     }
     f.transform = s.whole_transform().filter(|t| *t != oxide_css::transform::Transform::IDENTITY).map(|t| (t, s.transform_origin));
+    use oxide_css::paint::Gradient;
     use oxide_css::paint::ImageSource;
-    use oxide_css::style::BgAttachment;
+    use oxide_css::style::{BgAttachment, BgBox};
+    use oxide_css::values::ColorValue;
     let boxes = |b| origin_box(b, bw, pd);
     if let Some(bg) = &mut f.background {
-        bg.inset = boxes(*s.background_clip.get(s.background_image.iter().count() - 1));
+        let clip = *s.background_clip.get(s.background_image.iter().count() - 1);
+        bg.inset = boxes(clip);
+        if clip == BgBox::Text {
+            // (Its text is painted in it.)
+            let stop = || oxide_css::paint::ColorStop { color: ColorValue::Rgba(bg.color), position: None };
+            let all = oxide_css::paint::GradientShape::Linear { angle: 0.0 };
+            let plain = Gradient { shape: all, stops: vec![stop(), stop()], ..Gradient::default() };
+            f.background = None;
+            f.text_fill = Some(Arc::new(Layer {
+                image: ImageSource::Gradient(Arc::new(plain)),
+                current: s.color,
+                size: oxide_css::style::BgSize::Auto,
+                position: Default::default(),
+                repeat: Default::default(),
+                fixed: false,
+                mask: None,
+                origin: [0.0; 4],
+                clip: [0.0; 4],
+            }));
+        }
     }
     if let Some(image) = &s.mask_image
         && image.url().is_some()
@@ -678,14 +731,43 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
             clip: boxes(*s.background_clip.get(i)),
         }))
     };
-    f.layers = s.background_image.iter().enumerate().filter_map(layer).collect();
+    let in_text = |i: usize| *s.background_clip.get(i) == BgBox::Text;
+    f.layers = s.background_image.iter().enumerate().filter(|(i, _)| !in_text(*i)).filter_map(layer).collect();
+    let first = s.background_image.iter().enumerate().filter(|(i, _)| in_text(*i)).find_map(layer);
+    f.text_fill = first.or(f.text_fill.take());
+}
+
+/// The colour of a side of something raised or sunk, in the dark or in the light.
+fn shaded(c: Rgba, dark: bool) -> Rgba {
+    let top = f32::from(c.r.max(c.g).max(c.b)) / 255.0;
+    let far = |from: u8, than: u8| {
+        [c.r, c.g, c.b].iter().map(|v| i32::from(v.abs_diff(from)).pow(2)).sum::<i32>() > 3 * i32::from(from.abs_diff(than)).pow(2)
+    };
+    let by = match dark {
+        true if far(0, 0x20) => (top - 0.33) / top,
+        false if top == 0.0 => return Rgba { r: 0x54, g: 0x54, b: 0x54, ..c },
+        false if far(255, 0xeb) => ((top + 0.33) / top).min(1.0 / top),
+        _ => return c,
+    };
+    let v = |v: u8| (f32::from(v) * by.max(0.0)) as u8;
+    Rgba { r: v(c.r), g: v(c.g), b: v(c.b), ..c }
+}
+
+/// How a side is drawn, apart from its shades.
+fn line_of(s: BorderStyle) -> LineStyle {
+    match s {
+        BorderStyle::Dotted => LineStyle::Dotted,
+        BorderStyle::Dashed => LineStyle::Dashed,
+        BorderStyle::Double => LineStyle::Double,
+        _ => LineStyle::Solid,
+    }
 }
 
 /// How far inside a border box one of its boxes is.
 fn origin_box(b: oxide_css::style::BgBox, border: [f32; 4], padding: [f32; 4]) -> [f32; 4] {
     use oxide_css::style::BgBox;
     match b {
-        BgBox::Border => [0.0; 4],
+        BgBox::Border | BgBox::Text => [0.0; 4],
         BgBox::Padding => border,
         BgBox::Content => std::array::from_fn(|i| border[i] + padding[i]),
     }
@@ -797,7 +879,7 @@ enum Piece {
         w: f32,
         style: Arc<ComputedStyle>,
         link: Hit,
-        deco: (u8, Rgba),
+        deco: Deco,
         of: Of,
     },
     Space {
@@ -805,7 +887,7 @@ enum Piece {
         style: Arc<ComputedStyle>,
         link: Hit,
         breakable: bool,
-        deco: (u8, Rgba),
+        deco: Deco,
         of: Of,
     },
     Break,
@@ -941,7 +1023,7 @@ struct Ctx<'t, 'm> {
     late: bool,
 }
 
-/// A text run being accumulated on a line: (text, x, width, style, link, decoration).
+/// A text run being accumulated on a line.
 type Run = Option<Running>;
 
 struct Running {
@@ -952,7 +1034,7 @@ struct Running {
     w: f32,
     style: Arc<ComputedStyle>,
     link: Hit,
-    deco: (u8, Rgba),
+    deco: Deco,
     /// Where it starts, and where it stops going together with its node.
     of: Of,
     jumps: Vec<(u32, u32)>,
@@ -1086,9 +1168,9 @@ impl<'t> Ctx<'t, '_> {
             BoxKind::Replaced(Replaced::Slider { .. }) => Some((129.0, controls::THUMB)),
             BoxKind::Replaced(Replaced::Swatch { .. }) => Some((44.0, 21.0)),
             BoxKind::Replaced(Replaced::Files { many, .. }) => Some(self.file_size(*many, s)),
-            BoxKind::Replaced(Replaced::Control { text, width, rows, .. }) => {
+            BoxKind::Replaced(Replaced::Control { text, width, rows, picker, .. }) => {
                 let font = FontSpec::of(s, self.m);
-                let tw = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };
+                let tw = if *width > 0.0 { *width } else { self.m.width(text, &font) + controls::around(*picker) };
                 Some((tw, font.line_height * (*rows).max(1) as f32))
             }
             _ => None,
@@ -1129,7 +1211,7 @@ impl<'t> Ctx<'t, '_> {
         let spec_h = spec_h.or(by_ratio);
 
         // What is transformed, or moved by the painter, is a containing block too.
-        let transformed = s.is_transformed() || s.composited.is_some_and(|c| c.moves);
+        let transformed = s.is_transformed() || s.composited.is_some_and(|c| c.moves) || s.filtered().is_some();
         let positioned = s.position != Position::Static || transformed;
         if positioned {
             self.abs.push(AbsFrame { pending: Vec::new(), fixed: transformed });
@@ -1213,10 +1295,14 @@ impl<'t> Ctx<'t, '_> {
                     Replaced::Image { .. } if content_w >= 8.0 && h >= 8.0 => {
                         frag.inside().items.push(Item::Placeholder { rect: Rect::new(off.0, off.1, content_w, h) });
                     }
+                    // (A page that draws its own says so.)
+                    Replaced::Check { .. } if !s.appearance => {}
                     Replaced::Check { checked, radio, mixed } => {
                         self.check(b, s, (*checked, *radio, *mixed), Rect::new(off.0, off.1, content_w, h), &mut frag);
                     }
-                    Replaced::Slider { place } => self.slider(*place, b.attrs.disabled, Rect::new(off.0, off.1, content_w, h), &mut frag),
+                    Replaced::Slider { place } => {
+                        self.slider(s, *place, b.attrs.disabled, Rect::new(off.0, off.1, content_w, h), &mut frag)
+                    }
                     Replaced::Swatch { color } => self.swatch(*color, Rect::new(off.0, off.1, content_w, h), &mut frag),
                     Replaced::Files { name, many } => {
                         clip_content = true;
@@ -1291,7 +1377,7 @@ impl<'t> Ctx<'t, '_> {
         if s.display == Display::ListItem {
             self.marker(b, &mut frag, off);
         }
-        if s.composited.is_some() {
+        if s.composited.is_some() || s.look.clip_path.is_some() {
             (frag.positioned, frag.stacks) = (true, true);
         }
         if positioned {
@@ -1660,6 +1746,7 @@ impl<'t> Ctx<'t, '_> {
         let s = &b.style;
         let text = match (&b.attrs.marker, &s.list_style_type) {
             (_, ListStyleType::None) => return,
+            _ if s.look.no_marker => return,
             (Some(marker), _) => marker.to_string(),
             (None, style) => CounterStyles::default().marker(1, style),
         };
@@ -1667,6 +1754,23 @@ impl<'t> Ctx<'t, '_> {
         let w = self.m.width(&text, &font);
         let base = self.m.baseline(&font);
         let line_base = frag.baseline.unwrap_or(off.1 + base);
+        let color = s.look.marker.map_or(s.color, |c| s.resolve_color(c));
+        if matches!(s.list_style_type, ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square)
+            && s.list_style_position == ListStylePosition::Outside
+        {
+            // Browsers draw these signs themselves, by how high letters are.
+            let high = self.m.extent(&FontSpec::from_style(s)).0.round();
+            let rise = (high * 2.0 / 3.0).floor();
+            let side = ((rise + 1.0) / 2.0).floor().max(1.0);
+            let rect = Rect::new(off.0 - rise - 7.0, line_base - high + (3.0 * (high - rise) / 2.0).floor(), side, side);
+            let round = [if s.list_style_type == ListStyleType::Square { 0.0 } else { side / 2.0 }; 4];
+            frag.inside().items.push(if s.list_style_type == ListStyleType::Circle {
+                Item::Border { rect, paint: BorderPaint::plain(1.0, color, round) }
+            } else {
+                Item::Rect { rect, color, radius: round }
+            });
+            return;
+        }
         let x = match s.list_style_position {
             ListStylePosition::Outside => off.0 - w - font.size * 0.5,
             ListStylePosition::Inside => off.0,
@@ -1677,10 +1781,10 @@ impl<'t> Ctx<'t, '_> {
             width: w,
             text,
             font,
-            color: s.color,
+            color,
             baseline: base,
-            decoration: 0,
-            decoration_color: s.color,
+            deco: Deco::NONE,
+            look: None,
             link: Hit { link: None, node: b.node },
             source: None,
             before: Join::Break,
@@ -1695,13 +1799,14 @@ impl<'t> Ctx<'t, '_> {
         }
         let mut out = Vec::new();
         let mut last_space = true; // drop leading collapsible spaces
-        let mut deco: Vec<(u8, Rgba)> = vec![(b.style.text_decoration_line, b.style.resolve_color(b.style.text_decoration_color))];
+        let mut deco: Vec<Deco> = vec![Deco::of(&b.style)];
         let mut cap_start = true;
         for (idx, it) in items.iter().enumerate() {
             match it {
                 InlineItem::Text { text, style, link, node } => {
                     let font = FontSpec::of(style, self.m);
-                    let d = deco.iter().fold((0u8, style.color), |acc, (bits, c)| if *bits != 0 { (acc.0 | bits, *c) } else { acc });
+                    let d =
+                        deco.iter().fold(Deco::NONE, |all, d| if d.lines != 0 { Deco { lines: all.lines | d.lines, ..*d } } else { all });
                     let raw = text;
                     let text = transform(raw, style.text_transform, &mut cap_start);
                     let of_chars = if style.text_transform == TextTransform::None { None } else { chars_after_transform(raw, &text) };
@@ -1791,7 +1896,7 @@ impl<'t> Ctx<'t, '_> {
                 InlineItem::Start { style, .. } => {
                     let cbw = 0.0;
                     let w = margins(style, cbw).l + style.border_width.left + style.padding.left.px;
-                    deco.push((style.text_decoration_line, style.resolve_color(style.text_decoration_color)));
+                    deco.push(Deco::of(style));
                     out.push(Piece::Start { style: style.clone(), w });
                     if w > 0.0 {
                         last_space = false;
@@ -1868,7 +1973,7 @@ impl<'t> Ctx<'t, '_> {
         }
         kept.push((pieces.len(), dots));
         let link = Hit { link: b.link, node: b.node };
-        pieces.push(Piece::Word { text: "…".into(), w: dots, style: b.style.clone(), link, deco: (0, Rgba::rgb(0)), of: None });
+        pieces.push(Piece::Word { text: "…".into(), w: dots, style: b.style.clone(), link, deco: Deco::NONE, of: None });
         kept.append(&mut edges);
         *line = kept;
         w + dots
@@ -2193,17 +2298,17 @@ impl<'t> Ctx<'t, '_> {
                         width: rw,
                         text,
                         font,
-                        color: lift.fade(style.color),
+                        color: lift.fade(style.text_color()),
                         baseline: a,
-                        decoration: deco.0,
-                        decoration_color: lift.fade(deco.1),
+                        deco: Deco { color: lift.fade(deco.color), ..deco },
+                        look: TextPaint::of(&style, lift.opacity),
                         link,
                         source: of.map(|(node, at)| Source::new(node, at, jumps)),
                         before,
                     });
                 }
             };
-            let begin = |x: f32, style: &Arc<ComputedStyle>, link: &Hit, deco: &(u8, Rgba), of: &Of, before: Join, lift: Lift| Running {
+            let begin = |x: f32, style: &Arc<ComputedStyle>, link: &Hit, deco: &Deco, of: &Of, before: Join, lift: Lift| Running {
                 text: String::new(),
                 chars: 0,
                 x,
@@ -2645,9 +2750,9 @@ impl<'t> Ctx<'t, '_> {
                     let (w, _) = self.file_size(*many, s);
                     (w, w)
                 }
-                BoxKind::Replaced(Replaced::Control { text, width, .. }) => {
+                BoxKind::Replaced(Replaced::Control { text, width, picker, .. }) => {
                     let font = FontSpec::of(s, self.m);
-                    let w = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };
+                    let w = if *width > 0.0 { *width } else { self.m.width(text, &font) + controls::around(*picker) };
                     (w, w)
                 }
                 BoxKind::Inline(items) => self.inline_intrinsic(b, items),

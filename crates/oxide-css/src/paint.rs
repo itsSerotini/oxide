@@ -86,6 +86,15 @@ pub enum GradientShape {
     Linear { angle: f32 },
     /// Centre (percentages of the box) and whether it's a circle (else an ellipse).
     Radial { circle: bool, size: RadialSize, center: (LP, LP) },
+    /// Around a point, from this many degrees clockwise from the top. Its stops are at
+    /// percentages of a whole turn.
+    Conic { from: f32, center: (LP, LP) },
+}
+
+impl Default for GradientShape {
+    fn default() -> Self {
+        GradientShape::Linear { angle: 180.0 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,11 +104,28 @@ pub struct ColorStop {
     pub position: Option<LP>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Where the colours between two stops are taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum MixIn {
+    #[default]
+    Srgb,
+    Linear,
+    Oklab,
+    /// Around the circle of hues, the short way or the long one.
+    Oklch {
+        long: bool,
+    },
+    Hsl {
+        long: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Gradient {
     pub shape: GradientShape,
     pub stops: Vec<ColorStop>,
     pub repeating: bool,
+    pub mix: MixIn,
 }
 
 /// Stops of a gradient and shadows of a box, which every element has for itself: what
@@ -121,7 +147,11 @@ fn split_commas(args: &[CV]) -> Vec<Vec<&CV>> {
     out
 }
 
-fn color_stops(groups: &[Vec<&CV>], ctx: &LengthContext) -> Option<Vec<ColorStop>> {
+fn color_stops(groups: &[Vec<&CV>], ctx: &LengthContext, conic: bool) -> Option<Vec<ColorStop>> {
+    let place = |c: &CV| match values::angle(c).filter(|_| conic) {
+        Some(a) => Some(LP { px: 0.0, percent: a / 3.6 }),
+        None => values::lp_from(c, ctx).filter(|l| !conic || l.px == 0.0),
+    };
     let mut stops = Vec::new();
     for g in groups {
         let (mut color, mut positions) = (None, Vec::new());
@@ -129,7 +159,7 @@ fn color_stops(groups: &[Vec<&CV>], ctx: &LengthContext) -> Option<Vec<ColorStop
             if let Some(col) = values::color_from(c) {
                 color = Some(col);
             } else {
-                positions.push(values::lp_from(c, ctx)?);
+                positions.push(place(c)?);
             }
         }
         // A colour hint (a lone position) isn't supported: skip it.
@@ -246,10 +276,20 @@ pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
         None => (false, name.as_str()),
     };
     let mut groups = split_commas(args);
-    // `in <space>`: where its colours are mixed. That is sRGB here, whatever it says.
+    // `in <space>`: where its colours are mixed.
+    let mut mix = MixIn::Srgb;
     if let Some(i) = groups.first()?.iter().position(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("in"))) {
         let hue = groups[0].get(i + 3).is_some_and(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("hue")));
         let end = (i + if hue { 4 } else { 2 }).min(groups[0].len());
+        let word = |at: usize| groups[0].get(at).and_then(|c| c.ident()).map(str::to_ascii_lowercase);
+        let long = word(i + 2).as_deref() == Some("longer");
+        mix = match word(i + 1).as_deref() {
+            Some("oklab" | "lab") => MixIn::Oklab,
+            Some("oklch" | "lch") => MixIn::Oklch { long },
+            Some("hsl" | "hwb") => MixIn::Hsl { long },
+            Some("srgb-linear" | "xyz" | "xyz-d50" | "xyz-d65") => MixIn::Linear,
+            _ => MixIn::Srgb,
+        };
         groups[0].drain(i..end);
         if groups[0].is_empty() {
             groups.remove(0);
@@ -269,7 +309,7 @@ pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
             } else {
                 (180.0, &groups[..])
             };
-            Some(Gradient { shape: GradientShape::Linear { angle }, stops: color_stops(rest, ctx)?, repeating })
+            Some(Gradient { shape: GradientShape::Linear { angle }, stops: color_stops(rest, ctx, false)?, repeating, mix })
         }
         "radial-gradient" => {
             // An optional first group: a shape, a size and `at <position>`.
@@ -314,7 +354,27 @@ pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
                 &groups[1..]
             };
             let (circle, size) = (circle.unwrap_or(false), size.unwrap_or_default());
-            Some(Gradient { shape: GradientShape::Radial { circle, size, center }, stops: color_stops(rest, ctx)?, repeating })
+            Some(Gradient { shape: GradientShape::Radial { circle, size, center }, stops: color_stops(rest, ctx, false)?, repeating, mix })
+        }
+        "conic-gradient" => {
+            // An optional first group: `from <angle>` and `at <position>`.
+            let word = |c: &&CV, w: &str| c.ident().is_some_and(|i| i.eq_ignore_ascii_case(w));
+            let half = LP { px: 0.0, percent: 50.0 };
+            let (mut from, mut center) = (0.0, (half, half));
+            let mut rest = &groups[..];
+            if first.first().is_some_and(|c| word(c, "from") || word(c, "at")) {
+                let at = first.iter().position(|c| word(c, "at"));
+                match &first[..at.unwrap_or(first.len())] {
+                    [] => {}
+                    [f, angle] if word(f, "from") => from = values::angle(angle)?,
+                    _ => return None,
+                }
+                if let Some(at) = at {
+                    center = position(&first[at + 1..], ctx)?;
+                }
+                rest = &groups[1..];
+            }
+            Some(Gradient { shape: GradientShape::Conic { from, center }, stops: color_stops(rest, ctx, true)?, repeating, mix })
         }
         _ => None,
     }

@@ -19,7 +19,7 @@ pub use color::Color;
 pub use damage::Scroller;
 pub use faces::WebFace;
 pub use geom::{Cut, Point, Rect};
-pub use image::{ImageDraw, Turn};
+pub use image::{Filter, ImageDraw, Turn};
 pub use renderer::{FrameStats, Gfx, Offscreen};
 pub use scene::{Group, Layer, Quad, Scene, TextItem};
 pub use text::{FontRole, PageFonts, TextKey, TextMetrics, TextStyle, TextSystem};

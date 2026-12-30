@@ -23,6 +23,7 @@ use smallvec::SmallVec;
 
 use crate::color::ColorScheme;
 use crate::container::{self, Around, Container, ContainerType, Sizes};
+use crate::look::{self, Look, TextLook};
 use crate::paint::Layers;
 use crate::parser::{
     Block, ComponentValue as CV, Condition, Declaration, Rule, Stylesheet, Within, parse_style_attribute, parse_stylesheet,
@@ -128,6 +129,8 @@ macro_rules! keyword_enum {
     };
 }
 
+pub(crate) use keyword_enum;
+
 keyword_enum!(Position { Static = "static", Relative = "relative", Absolute = "absolute", Fixed = "fixed", Sticky = "sticky" } default Static);
 keyword_enum!(Float { None = "none", Left = "left", Right = "right" } default None);
 keyword_enum!(Clear { None = "none", Left = "left", Right = "right", Both = "both" } default None);
@@ -137,7 +140,7 @@ keyword_enum!(BorderStyle {
     Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset",
 } default None);
 keyword_enum!(BgRepeat { Repeat = "repeat", No = "no-repeat", Space = "space", Round = "round" } default Repeat);
-keyword_enum!(BgBox { Border = "border-box", Padding = "padding-box", Content = "content-box" } default Border);
+keyword_enum!(BgBox { Border = "border-box", Padding = "padding-box", Content = "content-box", Text = "text" } default Border);
 keyword_enum!(BgAttachment { Scroll = "scroll", Fixed = "fixed", Local = "local" } default Scroll);
 keyword_enum!(ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" } default Fill);
 
@@ -470,6 +473,17 @@ pub struct ComputedStyle {
     pub(crate) inherits_more: bool,
     /// How deep the element is in the tree ([`MAX_DEPTH`]).
     pub depth: u16,
+    /// See [`crate::look`].
+    pub look: Arc<Look>,
+    pub text_look: Arc<TextLook>,
+    /// `appearance: auto`: a control may look as the browser wants it.
+    pub appearance: bool,
+    /// And does: the page says nothing of its background and borders.
+    pub native: bool,
+    /// Its font size is in a unit that doesn't go by fonts: it stays for `monospace`.
+    pub(crate) font_absolute: bool,
+    /// The least and the most `width` allows by itself (`min()`, `max()`, `clamp()`).
+    width_limits: (Option<LP>, Option<LP>),
     /// The painter moves or fades it (set by [`crate::animate`], not by the cascade).
     pub composited: Option<crate::animate::Composited>,
     pub display: Display,
@@ -668,6 +682,17 @@ impl ComputedStyle {
         all.into_iter().flatten().reduce(Transform::then_inside)
     }
 
+    /// What its text is painted in.
+    pub fn text_color(&self) -> Rgba {
+        self.text_look.fill.map_or(self.color, |c| self.resolve_color(c))
+    }
+
+    /// What its `filter` does, if that is anything.
+    pub fn filtered(&self) -> Option<look::Filtered> {
+        let all = look::Filtered::of(self.look.filter.as_ref()?, self.color);
+        (all != look::Filtered::NOTHING).then_some(all)
+    }
+
     /// Whether any of those says something.
     pub fn is_transformed(&self) -> bool {
         self.transform.is_some() || self.translate.is_some() || self.rotate.is_some() || self.scale.is_some()
@@ -679,6 +704,12 @@ impl ComputedStyle {
             inherits_more: false,
             depth: 0,
             composited: None,
+            look: crate::look::usual(),
+            text_look: crate::look::usual_text(),
+            appearance: false,
+            native: false,
+            font_absolute: false,
+            width_limits: (None, None),
             display: Display::Inline,
             position: Position::Static,
             float: Float::None,
@@ -820,6 +851,8 @@ impl ComputedStyle {
             user_select: if parent.user_select == UserSelect::Text { UserSelect::Auto } else { parent.user_select },
             inert: parent.inert,
             fill: parent.fill,
+            text_look: parent.text_look.clone(),
+            font_absolute: parent.font_absolute,
             cursor: parent.cursor,
             color: parent.color,
             font_family: parent.font_family.clone(),
@@ -876,6 +909,9 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
             }
         };
     }
+    if let Some(done) = copy_look(name, dst, src) {
+        return done;
+    }
     if svg::is_property(name) {
         svg::copy(&mut dst.svg, name, &src.svg);
         if name == "fill" {
@@ -886,7 +922,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
     copy!(
         "display" => display, "position" => position, "float" => float, "clear" => clear,
         "top" => inset.top, "right" => inset.right, "bottom" => inset.bottom, "left" => inset.left,
-        "z-index" => z_index, "box-sizing" => box_sizing, "width" => width, "height" => height,
+        "z-index" => z_index, "box-sizing" => box_sizing, "height" => height,
         "min-width" => min_width, "min-height" => min_height, "max-width" => max_width, "max-height" => max_height,
         "margin-top" => margin.top, "margin-right" => margin.right, "margin-bottom" => margin.bottom, "margin-left" => margin.left,
         "padding-top" => padding.top, "padding-right" => padding.right, "padding-bottom" => padding.bottom, "padding-left" => padding.left,
@@ -912,7 +948,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "animation" => motion, "animation-name" => motion, "animation-duration" => motion, "animation-delay" => motion,
         "animation-iteration-count" => motion,
         "container-type" => container_type, "container-name" => container_name,
-        "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight, "font-style" => font_style,
+        "font-family" => font_family, "font-weight" => font_weight, "font-style" => font_style,
         "line-height" => line_height, "text-align" => text_align, "text-decoration-line" => text_decoration_line,
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
         "white-space" => white_space, "overflow-wrap" => overflow_wrap, "word-wrap" => overflow_wrap, "text-wrap" => text_balance, "text-wrap-style" => text_balance, "word-break" => word_break_all, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
@@ -933,10 +969,58 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
     )
 }
 
+/// The same for what is in [`crate::look`], and what has two parts.
+fn copy_look(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> Option<bool> {
+    macro_rules! copy {
+        ($which:ident: $($f:ident),+) => {
+            if $(dst.$which.$f != src.$which.$f)||+ {
+                let to = Arc::make_mut(&mut dst.$which);
+                $(to.$f = src.$which.$f.clone();)+
+            }
+        };
+    }
+    match name {
+        "font-size" => (dst.font_size, dst.font_absolute) = (src.font_size, src.font_absolute),
+        "width" => (dst.width, dst.width_limits) = (src.width, src.width_limits),
+        "appearance" => dst.appearance = src.appearance,
+        "background-position-x" | "background-position-y" => {
+            let x = name.ends_with('x');
+            dst.background_position = one_axis(&dst.background_position, &src.background_position, x);
+        }
+        "text-shadow" => copy!(text_look: shadows),
+        "-webkit-text-fill-color" => copy!(text_look: fill),
+        "text-underline-offset" => copy!(text_look: underline_offset),
+        "accent-color" => copy!(text_look: accent),
+        "caret-color" => copy!(text_look: caret),
+        "text-decoration-style" => copy!(look: line_style),
+        "text-decoration-thickness" => copy!(look: line_width),
+        "clip-path" => copy!(look: clip_path),
+        "clip" => copy!(look: clip),
+        "filter" => copy!(look: filter),
+        "scrollbar-width" => copy!(look: scrollbar),
+        "backface-visibility" => copy!(look: backface_hidden),
+        "transform-style" => copy!(look: keeps_space),
+        _ => return None,
+    }
+    Some(true)
+}
+
+/// `a` with the places across (or down) of `b`.
+fn one_axis(a: &Layers<(LP, LP)>, b: &Layers<(LP, LP)>, x: bool) -> Layers<(LP, LP)> {
+    let n = a.iter().count().max(b.iter().count());
+    let all = (0..n).map(|i| if x { (b.get(i).0, a.get(i).1) } else { (a.get(i).0, b.get(i).1) });
+    Layers::of(all.collect()).unwrap_or_else(|| a.clone())
+}
+
 fn is_inherited(name: &str) -> bool {
     matches!(
         name,
         "visibility"
+            | "text-shadow"
+            | "-webkit-text-fill-color"
+            | "text-underline-offset"
+            | "accent-color"
+            | "caret-color"
             | "pointer-events"
             | "overflow-wrap"
             | "text-wrap"
@@ -1029,8 +1113,9 @@ fn background_shorthand(v: &[CV], is_mask: bool) -> Option<Vec<(String, Vec<CV>)
                     true => (*origin, *clip) = (vec![c.clone()], vec![c.clone()]),
                     false => *clip = vec![c.clone()],
                 },
-                // (Cutting it out of the text isn't drawn.)
-                Some("none" | "text") => {}
+                Some("none") => {}
+                Some("text") if is_mask => {}
+                Some("text") => *clip = vec![c.clone()],
                 Some("alpha" | "luminance" | "match-source" | "add" | "subtract" | "intersect" | "exclude" | "no-clip") if is_mask => {}
                 // Only the last layer has a colour.
                 _ if !is_mask && layers.peek().is_none() && values::color_from(c).is_some() => color = vec![c.clone()],
@@ -1110,7 +1195,7 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "place-self" => &["align-self", "justify-self"],
         "flex-flow" => &["flex-direction", "flex-wrap"],
         "list-style" => &["list-style-type", "list-style-position"],
-        "text-decoration" => &["text-decoration-line", "text-decoration-color"],
+        "text-decoration" => &["text-decoration-line", "text-decoration-style", "text-decoration-color", "text-decoration-thickness"],
         "background" => &BACKGROUND,
         "mask" => &["mask-image", "mask-position", "mask-size", "mask-repeat"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
@@ -1267,16 +1352,18 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         }
         "text-decoration" => {
             let mut lines = Vec::new();
-            let mut out = Vec::new();
+            let mut out: Vec<(String, Vec<CV>)> = vec![
+                ("text-decoration-style".into(), ident_cv("solid")),
+                ("text-decoration-color".into(), ident_cv("currentcolor")),
+                ("text-decoration-thickness".into(), ident_cv("auto")),
+            ];
             for c in sig {
                 match c.ident().map(str::to_ascii_lowercase).as_deref() {
                     Some("underline" | "overline" | "line-through" | "none") => lines.push(c.clone()),
-                    Some("solid" | "double" | "dotted" | "dashed" | "wavy") => {}
-                    _ => {
-                        if values::color_from(c).is_some() {
-                            out.push(("text-decoration-color".into(), pair(c)));
-                        }
-                    }
+                    Some("solid" | "double" | "dotted" | "dashed" | "wavy") => out[0].1 = pair(c),
+                    Some("auto" | "from-font" | "blink") => {}
+                    _ if values::color_from(c).is_some() => out[1].1 = pair(c),
+                    _ => out[2].1 = pair(c),
                 }
             }
             out.push(("text-decoration-line".into(), if lines.is_empty() { vec![CV::Token(Token::Ident("none".into()))] } else { lines }));
@@ -1285,13 +1372,18 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "background" | "mask" => background_shorthand(v, name == "mask")?,
         "flex" => {
             let num = |c: &CV| matches!(c, CV::Token(Token::Number(_)));
+            // (The basis can come first as well.)
+            let mut sig = sig;
+            if sig.len() == 3 && !num(sig[0]) {
+                sig.rotate_left(1);
+            }
             let (g, s, b): (Vec<CV>, Vec<CV>, Vec<CV>) = match sig.as_slice() {
                 [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("none")) => (num_cv(0.0), num_cv(0.0), ident_cv("auto")),
                 [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("auto")) => (num_cv(1.0), num_cv(1.0), ident_cv("auto")),
                 [g] if num(g) => (pair(g), num_cv(1.0), num_cv(0.0)),
                 [b] => (num_cv(1.0), num_cv(1.0), pair(b)),
                 [g, s] if num(g) && num(s) => (pair(g), pair(s), num_cv(0.0)),
-                [g, b] if num(g) => (pair(g), num_cv(1.0), pair(b)),
+                [g, b] | [b, g] if num(g) => (pair(g), num_cv(1.0), pair(b)),
                 [g, s, b] => (pair(g), pair(s), pair(b)),
                 _ => return Some(Vec::new()),
             };
@@ -1542,6 +1634,23 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             }
         }};
     }
+    // What is shared with other elements is copied only for another value.
+    macro_rules! set_look {
+        ($s:ident.$which:ident.$field:ident, $val:expr) => {{
+            match $val {
+                Some(x) => {
+                    if $s.$which.$field != x {
+                        Arc::make_mut(&mut $s.$which).$field = x;
+                    }
+                    true
+                }
+                None => false,
+            }
+        }};
+    }
+    fn or_auto<T>(v: &[CV], of: impl Fn(&[CV]) -> Option<T>) -> Option<Option<T>> {
+        if keyword(v).as_deref() == Some("auto") { Some(None) } else { of(v).map(Some) }
+    }
     match name {
         "display" => {
             s.legacy_box = matches!(keyword(v).as_deref(), Some("-webkit-box" | "-webkit-inline-box"));
@@ -1570,7 +1679,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                 _ => None,
             }
         ),
-        "position" => set!(s.position, kw_enum(v, Position::parse)),
+        "position" => set!(s.position, kw_enum(v, |k| Position::parse(k.trim_start_matches("-webkit-")))),
         "float" => set!(
             s.float,
             kw_enum(v, |k| Float::parse(match k {
@@ -1590,15 +1699,31 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "container-type" => set!(s.container_type, ContainerType::parse(v)),
         "container-name" => set!(s.container_name, container::parse_names(v).map(|n| Some(n).filter(|n| !n.is_empty()))),
         "box-sizing" => set!(s.box_sizing, kw_enum(v, BoxSizing::parse)),
-        "width" | "inline-size" => set!(s.width, sizing(v, ctx)),
+        "width" | "inline-size" => {
+            let (value, limits) = limited(v, ctx);
+            if value.is_some() {
+                s.width_limits = limits;
+            }
+            set!(s.width, value)
+        }
         "height" | "block-size" => set!(s.height, sizing(v, ctx)),
         "min-width" | "min-inline-size" => set!(s.min_width, sizing(v, ctx)),
         "min-height" | "min-block-size" => set!(s.min_height, min_sizing(v, ctx)),
         "max-width" | "max-inline-size" => {
-            set!(s.max_width, if keyword(v).as_deref() == Some("none") { Some(LPA::Auto) } else { sizing(v, ctx) })
+            set!(
+                s.max_width,
+                match limited(v, ctx) {
+                    _ if keyword(v).as_deref() == Some("none") => Some(LPA::Auto),
+                    // (Boxes are seldom wider than what they are in, whatever they may be.)
+                    (_, (None, Some(most))) => Some(LPA::Lp(most)),
+                    (v, _) => v,
+                }
+            )
         }
         "max-height" | "max-block-size" => {
-            set!(s.max_height, if keyword(v).as_deref() == Some("none") { Some(None) } else { lp(v).map(Some) })
+            // (Its content is what a box is as high as anyway.)
+            let none = |k: &str| matches!(k, "none" | "stretch") || k.ends_with("-content") || k == "-webkit-fill-available";
+            set!(s.max_height, if keyword(v).is_some_and(|k| none(&k)) { Some(None) } else { lp(v).map(Some) })
         }
         "overflow-x" => set!(s.overflow_x, kw_enum(v, Overflow::parse)),
         "overflow-y" => set!(s.overflow_y, kw_enum(v, Overflow::parse)),
@@ -1646,8 +1771,27 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "background-image" => set!(s.background_image, crate::paint::image_sources(v, ctx)),
         "background-size" => set!(s.background_size, Layers::parse(v, |v| bg_size(v, ctx))),
         "background-position" => set!(s.background_position, Layers::parse(v, |v| bg_position(v, ctx))),
+        "background-position-x" | "background-position-y" => {
+            let x = name.ends_with('x');
+            let one = |v: &[CV]| {
+                let parts: Vec<&CV> = significant(v).collect();
+                let wrong =
+                    |c: &&CV| c.ident().is_some_and(|i| matches!(i.to_ascii_lowercase().as_str(), "left" | "right") != x && i != "center");
+                (!parts.iter().any(wrong)).then_some(())?;
+                // (A length alone is one across.)
+                let words = parts.iter().any(|c| c.ident().is_some());
+                crate::paint::position(&parts, ctx).map(|p| if x || !words { (p.0, p.0) } else { (p.1, p.1) })
+            };
+            match Layers::parse(v, one) {
+                Some(p) => {
+                    s.background_position = one_axis(&s.background_position, &p, x);
+                    true
+                }
+                None => false,
+            }
+        }
         "background-repeat" => set!(s.background_repeat, Layers::parse(v, bg_repeat)),
-        "background-origin" => set!(s.background_origin, Layers::parse(v, |v| kw_enum(v, BgBox::parse))),
+        "background-origin" => set!(s.background_origin, Layers::parse(v, |v| kw_enum(v, BgBox::parse).filter(|b| *b != BgBox::Text))),
         "background-clip" => set!(s.background_clip, Layers::parse(v, |v| kw_enum(v, BgBox::parse))),
         "background-attachment" => set!(s.background_attachment, Layers::parse(v, |v| kw_enum(v, BgAttachment::parse))),
         "object-fit" => set!(s.object_fit, kw_enum(v, ObjectFit::parse)),
@@ -1661,6 +1805,36 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "translate" => set!(s.translate, crate::transform::translate(v, ctx)),
         "rotate" => set!(s.rotate, crate::transform::rotate(v, ctx)),
         "scale" => set!(s.scale, crate::transform::scale(v, ctx)),
+        "text-shadow" => set_look!(s.text_look.shadows, look::text_shadow(v, ctx)),
+        "-webkit-text-fill-color" => set_look!(s.text_look.fill, values::color(v).map(Some)),
+        "text-underline-offset" => set_look!(s.text_look.underline_offset, or_auto(v, lp)),
+        "accent-color" => set_look!(s.text_look.accent, or_auto(v, values::color)),
+        "caret-color" => set_look!(s.text_look.caret, or_auto(v, values::color)),
+        "text-decoration-style" => set_look!(s.look.line_style, kw_enum(v, look::LineStyle::parse)),
+        "text-decoration-thickness" => {
+            set_look!(s.look.line_width, if keyword(v).as_deref() == Some("from-font") { Some(None) } else { or_auto(v, lp) })
+        }
+        "clip-path" => set_look!(s.look.clip_path, look::clip_path(v, ctx)),
+        "clip" => set_look!(s.look.clip, look::clip(v, ctx)),
+        "filter" => set_look!(s.look.filter, look::filter(v, ctx)),
+        "scrollbar-width" => set_look!(s.look.scrollbar, kw_enum(v, look::Scrollbar::parse)),
+        "backface-visibility" => set_look!(
+            s.look.backface_hidden,
+            match keyword(v).as_deref() {
+                Some("hidden") => Some(true),
+                Some("visible") => Some(false),
+                _ => None,
+            }
+        ),
+        "transform-style" => set_look!(
+            s.look.keeps_space,
+            match keyword(v).as_deref() {
+                Some("preserve-3d") => Some(true),
+                Some("flat") => Some(false),
+                _ => None,
+            }
+        ),
+        "appearance" => set!(s.appearance, keyword(v).map(|k| k != "none")),
         "transform-origin" => set!(s.transform_origin, crate::paint::transform_origin(v, ctx)),
         "mask-size" => set!(s.mask_size, bg_size(v, ctx)),
         "mask-position" => set!(s.mask_position, bg_position(v, ctx)),
@@ -1677,6 +1851,16 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                     values::length_percentage(v, &pctx).map(|l| l.resolve(parent.font_size))
                 }
             };
+            // (Sizes with a name are others for `monospace`, and so is what goes by them.)
+            let absolute = match values::single(v) {
+                Some(CV::Token(Token::Ident(k))) if k.ends_with("er") => parent.font_absolute,
+                Some(CV::Token(Token::Ident(_))) => false,
+                Some(c) => parent.font_absolute || !goes_by_font(c),
+                None => false,
+            };
+            if size.is_some_and(|s| s >= 0.0) {
+                s.font_absolute = absolute;
+            }
             set!(s.font_size, size.filter(|s| *s >= 0.0).map(|s| s.min(MAX_FONT_SIZE)))
         }
         "font-weight" => set!(s.font_weight, font_weight(v, parent.font_weight)),
@@ -1829,7 +2013,13 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         }
         "outline-offset" => set!(s.outline_offset, values::single(v).and_then(|c| values::length_px(c, ctx))),
         // `cursor: url(x.cur), pointer`: the keyword fallback is what we can show.
-        "cursor" => set!(s.cursor, significant(v).filter_map(|c| c.ident()).last().and_then(|k| Cursor::parse(&k.to_ascii_lowercase()))),
+        "cursor" => set!(
+            s.cursor,
+            significant(v)
+                .filter_map(|c| c.ident())
+                .last()
+                .and_then(|k| Cursor::parse(k.to_ascii_lowercase().trim_start_matches("-webkit-")))
+        ),
         "list-style-type" => set!(s.list_style_type, values::single(v).and_then(ListStyleType::parse)),
         "counter-reset" => set!(s.counter_reset, crate::counters::changes(v, 0)),
         "counter-increment" => set!(s.counter_increment, crate::counters::changes(v, 1)),
@@ -1943,7 +2133,10 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                 next(&mut text, &mut parts);
                 s.content = Some(parts.into());
             }
-            any
+            if !any {
+                return false;
+            }
+            true
         }
         n => {
             if let Some(rest) = n.strip_prefix("margin-")
@@ -1960,7 +2153,9 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             if let Some(rest) = n.strip_prefix("padding-")
                 && let Some(i) = side_index(rest)
             {
-                return match lp(v).filter(|l| l.px >= 0.0 && l.percent >= 0.0) {
+                // (What a sum comes to is known only later.)
+                let sum = matches!(values::single(v), Some(CV::Function { .. }));
+                return match lp(v).filter(|l| l.px >= 0.0 && l.percent >= 0.0 || sum && (l.px > 0.0 || l.percent > 0.0)) {
                     Some(x) => {
                         s.padding.set(i, x);
                         true
@@ -2002,6 +2197,46 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             }
             false // unknown property
         }
+    }
+}
+
+fn goes_by_font(c: &CV) -> bool {
+    match c {
+        CV::Token(Token::Percentage(_)) => true,
+        CV::Token(Token::Dimension(_, u)) => {
+            matches!(u.to_ascii_lowercase().as_str(), "em" | "rem" | "ex" | "ch" | "cap" | "ic" | "lh" | "rlh")
+        }
+        CV::Function { args: v, .. } | CV::Block { contents: v, .. } => v.iter().any(goes_by_font),
+        _ => false,
+    }
+}
+
+/// A width, and the least and the most it is. Of `min(100%, 1200px)` nobody knows the
+/// smaller one before layout: that is a width of `100%`, but `1200px` at the most.
+fn limited(v: &[CV], ctx: &LengthContext) -> (Option<LPA>, (Option<LP>, Option<LP>)) {
+    let all = |v: Option<LPA>| (v, (None, None));
+    let Some(CV::Function { name, args }) = values::single(v) else { return all(sizing(v, ctx)) };
+    let parts = || {
+        args.split(|c| matches!(c, CV::Token(Token::Comma))).map(|p| {
+            values::length_percentage(p, ctx).or_else(|| {
+                // (`100% - 2rem` needs no `calc()` in there.)
+                values::lp_from(&CV::Function { name: "calc".into(), args: p.to_vec() }, ctx)
+            })
+        })
+    };
+    let Some(parts) = parts().collect::<Option<Vec<LP>>>() else { return all(sizing(v, ctx)) };
+    let goes = |l: &LP| l.percent != 0.0;
+    match (name.to_ascii_lowercase().as_str(), &parts[..]) {
+        ("min", [a, b]) if goes(a) != goes(b) => {
+            let (own, most) = if goes(a) { (a, b) } else { (b, a) };
+            (Some(LPA::Lp(*own)), (None, Some(*most)))
+        }
+        ("max", [a, b]) if goes(a) != goes(b) => {
+            let (own, least) = if goes(a) { (a, b) } else { (b, a) };
+            (Some(LPA::Lp(*own)), (Some(*least), None))
+        }
+        ("clamp", [least, own, most]) if parts.iter().any(goes) => (Some(LPA::Lp(*own)), (Some(*least), Some(*most))),
+        _ => all(sizing(v, ctx)),
     }
 }
 
@@ -2120,6 +2355,15 @@ impl<'c> Substitution<'c> {
                         Err(_) => out.extend(self.run(fallback.ok_or(NoValue::Missing)?)?),
                     }
                 }
+                // Nothing of a screen here is hidden behind a notch.
+                CV::Function { name, args } if name.eq_ignore_ascii_case("env") => {
+                    let mut parts = args.splitn(2, |a| matches!(a, CV::Token(Token::Comma)));
+                    let known = parts.next().and_then(|p| significant(p).next()).and_then(|c| c.ident());
+                    match (known.is_some_and(|n| n.starts_with("safe-area-")), parts.next()) {
+                        (true, _) => out.push(CV::Token(Token::Dimension(0.0, "px".into()))),
+                        (_, fallback) => out.extend(self.run(fallback.ok_or(NoValue::Missing)?)?),
+                    }
+                }
                 CV::Function { name, args } => out.push(CV::Function { name: name.clone(), args: self.run(args)? }),
                 CV::Block { open, contents } => out.push(CV::Block { open: *open, contents: self.run(contents)? }),
                 t => out.push(t.clone()),
@@ -2138,7 +2382,7 @@ fn take(room: &AtomicUsize, used: usize) {
 
 fn has_var(v: &[CV]) -> bool {
     v.iter().any(|c| match c {
-        CV::Function { name, args } => name == "var" || has_var(args),
+        CV::Function { name, args } => name == "var" || name == "env" || has_var(args),
         CV::Block { contents, .. } => has_var(contents),
         _ => false,
     })
@@ -2330,7 +2574,7 @@ impl<'a> RuleIndex<'a> {
 
     /// The rules that match `el`; `around`: what its ancestors are.
     fn candidates(&self, doc: &Document, state: &ElementState, el: NodeId, around: &Ancestors, out: &mut SmallVec<[IndexedRule<'a>; 32]>) {
-        let Some(e) = doc.element(el) else { return };
+        let Some(e) = doc.element(el).filter(|_| self.count > 0) else { return };
         let mut push = |list: &Vec<IndexedRule<'a>>| {
             for r in list {
                 if !r.selector.could_match(around) {
@@ -2410,8 +2654,6 @@ ul ul ul, ul ol ul, ol ul ul, ol ol ul { list-style-type: square; }
 hr { color: gray; border-style: inset; border-width: 1px; margin: 0.5em auto; }
 pre, xmp, plaintext, listing, code, kbd, samp, tt { font-family: monospace; }
 pre, xmp, plaintext, listing, textarea { white-space: pre; }
-code, kbd, samp, tt { font-size: 0.8125em; }
-pre { font-size: 0.8125em; }
 b, strong { font-weight: bolder; }
 i, cite, em, var, dfn, address { font-style: italic; }
 small { font-size: smaller; }
@@ -2427,12 +2669,15 @@ input[type=hidden i] { display: none; }
 nobr { white-space: nowrap; }
 fieldset { margin-left: 2px; margin-right: 2px; border: 2px groove gray; padding: 0.35em 0.75em 0.625em; }
 legend { padding-left: 2px; padding-right: 2px; }
-button, input, select, textarea { color: fieldtext; font-size: 13.333px; font-family: sans-serif; }
+button, input, select, textarea { color: fieldtext; font-size: 13.333px; font-weight: normal; font-style: normal; font-family: sans-serif; appearance: auto; }
 input, textarea, select { border: 2px inset #767676; padding: 1px 2px; background-color: field; }
+textarea { font-family: monospace; }
+select { border-width: 1px; padding: 1px 0 1px 4px; box-sizing: border-box; }
+input[type=checkbox i], input[type=radio i] { border: none; padding: 0; margin: 3px 3px 3px 4px; background-color: transparent; box-sizing: border-box; }
 input[type=range i] { border: none; padding: 0; margin: 2px; background-color: transparent; }
 input[type=file i] { border: none; padding: 0; background-color: transparent; }
 input[type=color i] { padding: 2px; }
-select:-oxide-list { padding: 0; overflow-x: hidden; overflow-y: auto; white-space: nowrap; line-height: 1.2; text-align: start; }
+select:-oxide-list { border-width: 2px; padding: 0; box-sizing: content-box; overflow-x: hidden; overflow-y: auto; white-space: nowrap; line-height: 1.2; text-align: start; }
 select:-oxide-list option { display: block; padding: 1px 4px; min-height: 1.2em; }
 select:-oxide-list optgroup::before { content: attr(label); display: block; padding: 1px 4px; font-weight: bold; }
 select:-oxide-list optgroup > option { padding-left: 20px; }
@@ -2440,7 +2685,9 @@ select:-oxide-list option:checked { background-color: #CECECE; color: black; }
 select:-oxide-list:focus option:checked { background-color: #D96B43; color: white; }
 select:-oxide-list option:disabled { color: graytext; }
 select:-oxide-list:focus option:-oxide-current { outline: 1px dotted; outline-offset: -1px; }
-button { border: 2px outset buttonface; padding: 1px 6px; background-color: buttonface; box-sizing: border-box; text-align: center; }
+button, input[type=button i], input[type=submit i], input[type=reset i] { border: 2px outset buttonborder; padding: 1px 6px; background-color: buttonface; color: buttontext; box-sizing: border-box; text-align: center; }
+:is(button, input, select, textarea):disabled { color: graytext; }
+input::placeholder, textarea::placeholder { color: #757575; }
 img { border-style: none; }
 summary { display: list-item; list-style-type: disclosure-closed; }
 details[open] > summary { list-style-type: disclosure-open; }
@@ -2758,16 +3005,26 @@ pub fn sheets_in_shadow_trees(doc: &Document) -> Vec<Arc<Stylesheet>> {
     all.filter(|s| seen.insert(Arc::as_ptr(s))).collect()
 }
 
+/// The rules for elements, and for each of [`PSEUDOS`].
+type Indexes<'a> = [RuleIndex<'a>; PSEUDOS.len()];
+
 /// Rule indexes for every tree scope: the document's, and one per distinct set of
 /// shadow-tree stylesheets (shared by every shadow root that has those sheets).
 struct Scopes<'a> {
-    doc: [RuleIndex<'a>; 3],
-    shared: Vec<[RuleIndex<'a>; 3]>,
+    doc: Indexes<'a>,
+    shared: Vec<Indexes<'a>>,
     /// Shadow root → its entry in `shared`.
     shadows: HashMap<NodeId, usize>,
 }
 
-const PSEUDOS: [Option<PseudoElement>; 3] = [None, Some(PseudoElement::Before), Some(PseudoElement::After)];
+const PSEUDOS: [Option<PseudoElement>; 6] = [
+    None,
+    Some(PseudoElement::Before),
+    Some(PseudoElement::After),
+    Some(PseudoElement::Placeholder),
+    Some(PseudoElement::Marker),
+    Some(PseudoElement::Scrollbar),
+];
 
 impl<'a> Scopes<'a> {
     fn new(doc: &Document, author: &[&'a Stylesheet], ctx: &StyleContext, sheets: &'a [(NodeId, Vec<Arc<Stylesheet>>)]) -> Self {
@@ -2790,11 +3047,11 @@ impl<'a> Scopes<'a> {
         Scopes { doc: doc_index, shared, shadows }
     }
 
-    fn scope_of(&self, root: NodeId) -> Option<&[RuleIndex<'a>; 3]> {
+    fn scope_of(&self, root: NodeId) -> Option<&Indexes<'a>> {
         self.shadows.get(&root).map(|&i| &self.shared[i])
     }
 
-    /// The rules matching `el` for `which` (0: the element, 1: `::before`, 2: `::after`):
+    /// The rules matching `el` for `which` of [`PSEUDOS`]:
     /// its own tree's, plus `:host` rules of its shadow tree if it's a host and
     /// `::slotted` rules of its parent's shadow tree if it's slotted.
     fn candidates(
@@ -2852,6 +3109,9 @@ struct MatchedElement<'a> {
     own: Matched<'a>,
     before: Vec<IndexedRule<'a>>,
     after: Vec<IndexedRule<'a>>,
+    /// For the hint of a field, or the sign of a list item.
+    part: Vec<IndexedRule<'a>>,
+    scrollbar: Vec<IndexedRule<'a>>,
 }
 
 /// Selector matching: reads only the document and the index.
@@ -2869,9 +3129,15 @@ fn match_element<'a>(
         found.to_vec()
     };
     let (rules, before, after) = (matching(0), matching(1), matching(2));
+    let part = match &*e.name {
+        "input" | "textarea" => matching(3),
+        "li" | "summary" => matching(4),
+        _ => Vec::new(),
+    };
+    let scrollbar = matching(5);
     let inline = e.attr("style").map(parse_style_attribute).unwrap_or_default();
     let hints = presentational_hints(doc, id);
-    Some(MatchedElement { own: Matched { rules, inline, hints }, before, after })
+    Some(MatchedElement { own: Matched { rules, inline, hints }, before, after, part, scrollbar })
 }
 
 /// An element's style and those of its generated content, if it has any.
@@ -2892,7 +3158,7 @@ fn cascade_element(
     ctx: &StyleContext,
     room: &AtomicUsize,
 ) -> ElementStyles {
-    let rules = m.own.rules.len() + m.before.len() + m.after.len();
+    let rules = m.own.rules.len() + m.before.len() + m.after.len() + m.part.len();
     let mut own = cascade_one(&m.own, parent, is_root, root_font_size, ctx, room);
     make_container(&mut own, id, sizes);
     let root_font_size = if is_root { own.font_size } else { root_font_size };
@@ -2906,7 +3172,45 @@ fn cascade_element(
         (s.content.is_some() && s.display != Display::None).then_some(s)
     };
     let (before, after) = (pseudo(m.before), pseudo(m.after));
+    if !m.part.is_empty() {
+        let hint = m.part[0].selector.pseudo_element == Some(PseudoElement::Placeholder);
+        let rules = Matched { rules: m.part, inline: Vec::new(), hints: Vec::new() };
+        let s = cascade_one(&rules, &own, false, root_font_size, ctx, room);
+        let look = Arc::make_mut(&mut own.look);
+        if hint {
+            look.placeholder = Some(Rgba { a: (f32::from(s.color.a) * s.opacity).round() as u8, ..s.color });
+        } else {
+            look.marker = (s.color != own.color).then_some(ColorValue::Rgba(s.color));
+            look.no_marker = s.display == Display::None || s.content.as_ref().is_some_and(|c| c.is_empty());
+        }
+    }
+    let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll);
+    if !m.scrollbar.is_empty()
+        && own.look.scrollbar == look::Scrollbar::Auto
+        && (scrolls(own.overflow_x) || scrolls(own.overflow_y))
+        && let Some(kind) = scrollbar_of(&m.scrollbar)
+    {
+        Arc::make_mut(&mut own.look).scrollbar = kind;
+    }
     ElementStyles { own, before, after, rules }
+}
+
+/// What `::-webkit-scrollbar` says: whether there is one at all, and whether it is thin.
+fn scrollbar_of(rules: &[IndexedRule<'_>]) -> Option<look::Scrollbar> {
+    let mut sorted: Vec<_> = rules.iter().collect();
+    sorted.sort_by_key(|r| (r.selector.specificity, r.order));
+    let ctx = LengthContext::new(16.0, 16.0, (1280.0, 800.0));
+    let mut found = None;
+    for d in sorted.iter().flat_map(|r| r.block.declarations()) {
+        let size = matches!(d.name.as_str(), "width" | "height").then(|| values::length_percentage(&d.value, &ctx)).flatten();
+        match (d.name.as_str(), keyword(&d.value).as_deref(), size) {
+            ("display", Some("none"), _) => return Some(look::Scrollbar::None),
+            (_, _, Some(l)) if l.px <= 0.0 && l.percent <= 0.0 => found = Some(look::Scrollbar::None),
+            (_, _, Some(_)) => found = Some(look::Scrollbar::Thin),
+            _ => {}
+        }
+    }
+    found
 }
 
 /// What relative units mean in these containers, except the font size.
@@ -3106,6 +3410,17 @@ fn cascade_one(
     }
 
     // Computed-value fixups.
+    let own_look = |(rank, d): &Ranked| !matches!(rank.0, 0 | 7) && (d.name.starts_with("background") || d.name.starts_with("border"));
+    s.native = s.appearance && !decls.iter().any(own_look);
+    if s.width_limits != (None, None) {
+        let (least, most) = s.width_limits;
+        s.min_width = least.filter(|_| s.min_width.is_auto()).map_or(s.min_width, LPA::Lp);
+        s.max_width = most.filter(|_| s.max_width.is_auto()).map_or(s.max_width, LPA::Lp);
+    }
+    turn_in_space(&mut s, parent);
+    if s.look.clip.is_some() && !matches!(s.position, Position::Absolute | Position::Fixed) {
+        Arc::make_mut(&mut s.look).clip = None;
+    }
     if s.inert {
         s.pointer_events = PointerEvents::None;
     }
@@ -3141,6 +3456,22 @@ fn cascade_one(
         }
     }
     s
+}
+
+/// Whether the user sees the back of it goes by how all that is in the same space is turned.
+fn turn_in_space(s: &mut ComputedStyle, parent: &ComputedStyle) {
+    let around = parent.look.turned.filter(|_| parent.look.keeps_space);
+    if !(s.look.keeps_space || s.look.backface_hidden) && around.is_none() {
+        return;
+    }
+    let own = s.transform.as_ref().map(|t| t.in_space());
+    let turned = match (around, own) {
+        (Some(a), Some(b)) => Some(crate::transform::turn_after(&a, &b)),
+        (a, b) => a.or(b),
+    };
+    if s.look.turned != turned {
+        Arc::make_mut(&mut s.look).turned = turned;
+    }
 }
 
 /// Whether two declarations are of the same cascade layer, important or not.
@@ -3204,6 +3535,9 @@ impl Reverting<'_> {
     }
 }
 
+/// How large `monospace` text is where nothing says so, by the usual text.
+const MONOSPACE: f32 = 13.0 / 16.0;
+
 /// Applies declarations, in order. `units`: what relative units mean, except the font
 /// size; `work`: how many component values there is time to read; `set_name` hears of each
 /// longhand that is set; `without`: the style there would be without the origin, or only the
@@ -3219,23 +3553,34 @@ fn declare<'a>(
 ) {
     static INITIAL: std::sync::LazyLock<ComputedStyle> = std::sync::LazyLock::new(ComputedStyle::initial);
     let initial = &*INITIAL;
+    // Whether the last font size has a name, and whether anything was said of the font.
+    let (mut named, mut font_said) = (false, false);
     // Two passes: font properties first, so em units elsewhere see the final font-size, and
     // `color`, so that others see that.
     for pass in 0..2 {
+        if pass == 1 && font_said && !s.font_absolute {
+            // Text of one width has another size, unless one is said for it.
+            let mono = |f: &[String]| matches!(f, [one] if one.eq_ignore_ascii_case("monospace"));
+            match (mono(&s.font_family), mono(&parent.font_family)) {
+                (true, was) if named || !was => s.font_size *= MONOSPACE,
+                (false, true) if !named => s.font_size /= MONOSPACE,
+                _ => {}
+            }
+        }
         if pass == 1 && s.font_size > 0.0 {
             s.font_size = s.font_size.max(media.min_font_size);
         }
-        for (i, d) in decls.clone().enumerate() {
+        for d in decls.clone() {
             if d.name.starts_with("--") {
                 continue;
             }
             let all = d.name == "all";
-            let early = matches!(d.name.as_str(), "font-size" | "font" | "color");
-            if (pass == 0) != early && !all {
+            let is_early = |name: &str| matches!(name, "font-size" | "font-family" | "color");
+            // These set things in both.
+            let both = all || d.name == "font";
+            if (pass == 0) != is_early(&d.name) && !both {
                 continue;
             }
-            // (`all` is in both; what a `font` after it sets is there already in the second.)
-            let font_after = all && pass == 1 && decls.clone().skip(i + 1).any(|d| d.name == "font");
             if let Some(w) = &mut work {
                 **w = w.saturating_sub(1 + weight(&d.value));
                 if **w == 0 {
@@ -3255,10 +3600,13 @@ fn declare<'a>(
             let dname = unprefix(&d.name);
             let reverted = wide.as_deref().filter(|w| w.starts_with("revert")).and_then(|w| without(d, w == "revert-layer"));
             let mut set = |name: &str, v: &[CV]| {
-                let is_early = matches!(name, "font-size" | "color");
-                if all && (is_early != (pass == 0) || font_after && (name.starts_with("font") || name == "line-height")) {
+                if both && is_early(name) != (pass == 0) {
                     return;
                 }
+                if name == "font-size" {
+                    named = keyword(v).is_some_and(|k| k == "initial" || FONT_SIZE_KEYWORDS.iter().any(|(n, _)| *n == k));
+                }
+                font_said |= name.starts_with("font-");
                 set_name(name);
                 let settled;
                 // (The value first: that is quicker, and hardly any is.)
@@ -3271,16 +3619,13 @@ fn declare<'a>(
                     v
                 };
                 if name == "font-size" {
-                    if pass == 1 {
-                        return; // already applied in pass 0 via the `font` shorthand
-                    }
                     // Sizes with a name go by the one the user wants.
                     if media.font_size != 16.0
                         && let Some(k) = keyword(v)
                         && let Some((_, px)) =
                             FONT_SIZE_KEYWORDS.iter().find(|(n, _)| *n == if k == "initial" { "medium" } else { k.as_str() })
                     {
-                        s.font_size = px * media.font_size / 16.0;
+                        (s.font_size, s.font_absolute) = (px * media.font_size / 16.0, false);
                         return;
                     }
                 }
@@ -3538,23 +3883,14 @@ pub fn physical(name: &str) -> &str {
 /// Maps `-webkit-` mask properties onto the standard names.
 fn unprefix(name: &str) -> &str {
     match name {
-        "-webkit-mask" => "mask",
-        "-webkit-mask-image" => "mask-image",
-        "-webkit-mask-size" => "mask-size",
-        "-webkit-mask-position" => "mask-position",
-        "-webkit-mask-repeat" => "mask-repeat",
-        "-webkit-background-size" => "background-size",
-        "-webkit-background-clip" => "background-clip",
-        "-webkit-background-origin" => "background-origin",
-        "-webkit-columns" => "columns",
-        "-webkit-column-count" => "column-count",
-        "-webkit-column-width" => "column-width",
-        "-webkit-column-gap" => "column-gap",
-        "-webkit-column-rule" => "column-rule",
-        "-webkit-column-rule-width" => "column-rule-width",
-        "-webkit-column-rule-style" => "column-rule-style",
-        "-webkit-column-rule-color" => "column-rule-color",
-        "-webkit-column-span" => "column-span",
+        // These mean something else, or are only called that.
+        "-webkit-line-clamp" | "-webkit-box-orient" | "-webkit-text-fill-color" => name,
+        "-webkit-margin-start" => "margin-left",
+        "-webkit-margin-end" => "margin-right",
+        "-webkit-padding-start" => "padding-left",
+        "-webkit-padding-end" => "padding-right",
+        "-webkit-margin-before" => "margin-top",
+        "-webkit-margin-after" => "margin-bottom",
         "-webkit-column-break-inside" | "page-break-inside" => "break-inside",
         // Logical properties, for text that runs from left to right and top to bottom.
         "inline-size" => "width",
@@ -3595,9 +3931,45 @@ fn unprefix(name: &str) -> &str {
         "border-start-end-radius" => "border-top-right-radius",
         "border-end-start-radius" => "border-bottom-left-radius",
         "border-end-end-radius" => "border-bottom-right-radius",
-        n => n,
+        "line-clamp" => "-webkit-line-clamp",
+        n => match n.strip_prefix("-webkit-") {
+            Some(own) if PREFIXED.iter().any(|p| own == *p || own.starts_with(p) && own.as_bytes().get(p.len()) == Some(&b'-')) => own,
+            _ => n,
+        },
     }
 }
+
+/// What browsers know with `-webkit-` before it as well, and what begins with that.
+const PREFIXED: [&str; 28] = [
+    "align-content",
+    "align-items",
+    "align-self",
+    "animation",
+    "appearance",
+    "backface-visibility",
+    "background-clip",
+    "background-origin",
+    "background-size",
+    "border-radius",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
+    "box-shadow",
+    "box-sizing",
+    "column",
+    "columns",
+    "filter",
+    "flex",
+    "justify-content",
+    "mask",
+    "text-decoration",
+    "clip-path",
+    "order",
+    "transform",
+    "transition",
+    "opacity",
+];
 
 /// The first layer of an image list: a URL, or `None` for `none`/gradients.
 fn bg_size(v: &[CV], ctx: &LengthContext) -> Option<BgSize> {
@@ -4248,7 +4620,10 @@ mod supports_tests {
         assert!(super::supports("--anything", "{ whatever }"));
         assert!(super::supports("color", "inherit"));
         assert!(!super::supports("display", "not-a-display"));
-        assert!(!super::supports("clip-path", "inset(0 0 0 0)"));
+        assert!(super::supports("clip-path", "inset(0 0 0 0)"));
+        assert!(super::supports("-webkit-filter", "blur(2px)"));
+        assert!(!super::supports("clip-path", "nonsense"));
+        assert!(!super::supports("backdrop-filter", "blur(2px)"));
         assert!(!super::supports("no-such-property", "1px"));
     }
 }

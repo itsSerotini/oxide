@@ -14,7 +14,8 @@ struct Inst {
     @location(1) uv: vec4<f32>,
     @location(2) clip: vec4<f32>,
     @location(3) tint: vec4<f32>,
-    // opacity, mode (0 image, 1 mask), how much it is shrunk (log2: the mipmap), tiled (1 across, 2 down, 3 both)
+    // opacity, mode (0 image, 1 mask, 2 and 3 the same through a filter), how much it is shrunk (log2: the mipmap;
+    // through a filter: how blurred, in its pixels), tiled (1 across, 2 down, 3 both)
     @location(4) params: vec4<f32>,
     // A rounded rect that cuts it off, and its corners.
     @location(5) round: vec4<f32>,
@@ -24,6 +25,10 @@ struct Inst {
     // A rounded rect around it that cuts it off too, and its corners.
     @location(8) cut: vec4<f32>,
     @location(9) cut_radii: vec4<f32>,
+    // What red, green and blue become.
+    @location(10) red: vec4<f32>,
+    @location(11) green: vec4<f32>,
+    @location(12) blue: vec4<f32>,
 };
 
 struct VOut {
@@ -36,6 +41,9 @@ struct VOut {
     @location(6) @interpolate(flat) radii: vec4<f32>,
     @location(7) @interpolate(flat) cut: vec4<f32>,
     @location(8) @interpolate(flat) cut_radii: vec4<f32>,
+    @location(9) @interpolate(flat) red: vec4<f32>,
+    @location(10) @interpolate(flat) green: vec4<f32>,
+    @location(11) @interpolate(flat) blue: vec4<f32>,
 };
 
 @vertex
@@ -56,6 +64,9 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     out.clip = inst.clip * s - vec4<f32>(1.0 / 1024.0);
     out.tint = inst.tint;
     out.params = inst.params;
+    out.red = inst.red;
+    out.green = inst.green;
+    out.blue = inst.blue;
     return out;
 }
 
@@ -77,6 +88,27 @@ fn cut_off(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
     return clamp(0.5 - sd_rrect(p, c, half, min(r, min(half.x, half.y))), 0.0, 1.0);
 }
 
+// The texture blurred by `sigma` of its pixels. (What is much blurred is painted small.)
+fn blurred(uv: vec2<f32>, sigma: f32) -> vec4<f32> {
+    let one = 1.0 / vec2<f32>(textureDimensions(tex));
+    let step = max(0.7 * sigma, 0.5);
+    var sum = vec4<f32>(0.0);
+    var weights = 0.0;
+    for (var j = -4; j <= 4; j++) {
+        for (var i = -4; i <= 4; i++) {
+            let d = vec2<f32>(f32(i), f32(j)) * step;
+            let w = exp(-dot(d, d) / (2.0 * sigma * sigma));
+            let at = uv + d * one;
+            // Nothing is around it.
+            if (all(at >= vec2<f32>(0.0)) && all(at <= vec2<f32>(1.0))) {
+                sum += textureSampleLevel(tex, samp, at, 0.0) * w;
+            }
+            weights += w;
+        }
+    }
+    return sum / weights;
+}
+
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // `pos` is the middle of the pixel, exactly: places passed on from the corners would be
@@ -91,6 +123,23 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let edge = min(0.5 * exp2(ceil(lod)) / vec2<f32>(textureDimensions(tex)), vec2<f32>(0.5));
     let tiled = vec2<bool>(in.params.w == 1.0 || in.params.w == 3.0, in.params.w >= 2.0);
     uv = select(clamp(uv, edge, 1.0 - edge), uv, tiled);
+    if (in.params.y > 1.5) {
+        let sigma = in.params.z;
+        var c: vec4<f32>;
+        if (sigma > 0.05) {
+            c = blurred(in.uv, sigma);
+        } else {
+            c = textureSampleLevel(tex, samp, in.uv, 0.0);
+        }
+        if (in.params.y > 2.5) {
+            let a = c.a * in.tint.a * in.params.x * cov;
+            return vec4<f32>(in.tint.rgb * a, a);
+        }
+        // The filter is for colours as they are without their alpha.
+        let own = vec4<f32>(c.rgb / max(c.a, 1.0 / 1024.0), 1.0);
+        let rgb = clamp(vec3<f32>(dot(in.red, own), dot(in.green, own), dot(in.blue, own)), vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(rgb * c.a, c.a) * (in.params.x * cov);
+    }
     let texel = textureSampleLevel(tex, samp, uv, lod);
     if (in.params.y > 0.5) {
         // Mask: the texture's alpha cuts out the (straight-alpha) tint colour.

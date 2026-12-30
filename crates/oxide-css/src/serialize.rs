@@ -30,6 +30,7 @@ pub struct Used {
 
 /// Every longhand [`property`] answers for.
 pub const PROPERTIES: &[&str] = &[
+    "accent-color",
     "align-content",
     "align-items",
     "align-self",
@@ -41,7 +42,9 @@ pub const PROPERTIES: &[&str] = &[
     "animation-name",
     "animation-play-state",
     "animation-timing-function",
+    "appearance",
     "aspect-ratio",
+    "backface-visibility",
     "background-attachment",
     "background-clip",
     "background-color",
@@ -73,7 +76,10 @@ pub const PROPERTIES: &[&str] = &[
     "box-sizing",
     "break-inside",
     "caption-side",
+    "caret-color",
     "clear",
+    "clip",
+    "clip-path",
     "color",
     "color-scheme",
     "column-count",
@@ -93,6 +99,7 @@ pub const PROPERTIES: &[&str] = &[
     "cursor",
     "display",
     "fill",
+    "filter",
     "flex-basis",
     "flex-direction",
     "flex-grow",
@@ -152,16 +159,23 @@ pub const PROPERTIES: &[&str] = &[
     "row-gap",
     "scale",
     "scroll-behavior",
+    "scrollbar-width",
     "table-layout",
     "text-align",
     "text-decoration-color",
     "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-thickness",
     "text-indent",
     "text-overflow",
+    "text-shadow",
     "text-transform",
+    "text-underline-offset",
+    "text-wrap-style",
     "top",
     "transform",
     "transform-origin",
+    "transform-style",
     "transition-delay",
     "transition-duration",
     "transition-property",
@@ -177,6 +191,7 @@ pub const PROPERTIES: &[&str] = &[
     "z-index",
     "-webkit-box-orient",
     "-webkit-line-clamp",
+    "-webkit-text-fill-color",
 ];
 
 /// A number as CSS text, without the noise of `f32` arithmetic.
@@ -247,6 +262,12 @@ fn gradient(s: &ComputedStyle, g: &Gradient) -> String {
                 _ => format!("{}deg", num(*angle)),
             },
         ),
+        GradientShape::Conic { from, center } => {
+            let from = if *from == 0.0 { String::new() } else { format!("from {}deg", num(*from)) };
+            let half = |l: &LP| l.px == 0.0 && l.percent == 50.0;
+            let at = if half(&center.0) && half(&center.1) { String::new() } else { format!("at {} {}", lp(center.0), lp(center.1)) };
+            ("conic-gradient", [from, at].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "))
+        }
         GradientShape::Radial { circle, size, center } => {
             let half = LP { px: 0.0, percent: 50.0 };
             let size = match size {
@@ -524,6 +545,26 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
             };
             s.box_shadow.iter().map(one).collect::<Vec<_>>().join(", ")
         }
+        "text-shadow" => {
+            if s.text_look.shadows.is_empty() {
+                return Some("none".into());
+            }
+            let one = |b: &crate::paint::Shadow| format!("{} {} {} {}", color(b.color), px(b.x), px(b.y), px(b.blur));
+            s.text_look.shadows.iter().map(one).collect::<Vec<_>>().join(", ")
+        }
+        "-webkit-text-fill-color" => color(s.text_look.fill.unwrap_or(ColorValue::CurrentColor)),
+        "caret-color" => color(s.text_look.caret.unwrap_or(ColorValue::CurrentColor)),
+        "accent-color" => s.text_look.accent.map_or("auto".into(), color),
+        "text-underline-offset" => s.text_look.underline_offset.map_or("auto".into(), lp),
+        "text-decoration-style" => s.look.line_style.as_str().into(),
+        "text-decoration-thickness" => s.look.line_width.map_or("auto".into(), lp),
+        "clip-path" => s.look.clip_path.as_ref().map_or("none".into(), |c| c.to_css()),
+        "clip" => s.look.clip.map_or("auto".into(), |c| format!("rect({})", c.map(|v| v.map_or("auto".into(), px)).join(", "))),
+        "filter" => crate::look::filter_text(s.look.filter.as_deref(), &color),
+        "scrollbar-width" => s.look.scrollbar.as_str().into(),
+        "backface-visibility" => if s.look.backface_hidden { "hidden" } else { "visible" }.into(),
+        "transform-style" => if s.look.keeps_space { "preserve-3d" } else { "flat" }.into(),
+        "appearance" => if s.appearance { "auto" } else { "none" }.into(),
         "transform" => match &s.transform {
             None => "none".into(),
             Some(t) => {

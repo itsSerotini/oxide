@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use oxide_core::TabId;
 use oxide_core::image::DecodedImage;
 use oxide_core::page::Page;
+use oxide_css::look::{Filtered, LineStyle};
 use oxide_css::paint::ImageSource;
 use oxide_css::style::{BgRepeat, BgSize, Cursor};
 use oxide_css::transform::{Affine, Transform};
@@ -18,13 +19,13 @@ use oxide_gfx::{Color, Cut, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_gfx::{ImageDraw, PageFonts};
 use oxide_html::NodeId;
 use oxide_layout::boxes::Pictured;
-use oxide_layout::display::{Fit, Layer, Radii, Xf};
+use oxide_layout::display::{Fit, Glow, Layer, Radii, Xf};
 use oxide_layout::geometry::{Placed, SpaceKind, bounds};
 use oxide_layout::texts::{self, Order, Point, Span};
 use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, Scrolled, TextMeasurer};
 
 use crate::shell::{Action, PageEvent};
-use crate::ui::{Align, CursorKind, Ui, id};
+use crate::ui::{Align, CursorKind, Shown, Ui, id};
 
 /// Bridges layout's measurement API to the GPU text system, so pages are measured
 /// with exactly the shaper that paints them.
@@ -432,7 +433,7 @@ pub fn keep_moving(ui: &mut Ui, cache: &mut HashMap<TabId, CachedLayout>, tab: T
     ui.animate_at(next);
 }
 
-fn color(c: oxide_css::values::Rgba) -> Color {
+pub(crate) fn color(c: oxide_css::values::Rgba) -> Color {
     Color::rgba(c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a as f32 / 255.0)
 }
 
@@ -792,6 +793,10 @@ pub fn paint(
             PaintItem::Border { rect, paint } => {
                 let (x, y) = to_screen(rect.x, rect.y);
                 let r = Rect::new(x, y, rect.w, rect.h);
+                if paint.lines != [LineStyle::Solid; 4] {
+                    crate::lines::border(ui, r, paint);
+                    continue;
+                }
                 let [t, rt, b, l] = paint.widths;
                 let uniform = paint.widths.iter().all(|w| *w == t) && paint.colors.iter().all(|c| *c == paint.colors[0]);
                 let round = paint.radius.iter().any(|r| *r > 0.0);
@@ -822,7 +827,7 @@ pub fn paint(
                     }
                 }
             }
-            PaintItem::Text { x, y, width, text, font, color: c, source, .. } => {
+            PaintItem::Text { x, y, width, text, font, color: c, source, baseline, look, .. } => {
                 let key = Arc::as_ptr(&font.family) as usize;
                 let role = *roles.entry(key).or_insert_with(|| ui.text.resolve_family(&font.family));
                 let style = font_style(font, role);
@@ -894,7 +899,23 @@ pub fn paint(
                         found = Some((1, (index, n)));
                     }
                 }
-                ui.text_at(&style, text, sx, sy, color(*c));
+                if let Some(look) = look {
+                    // The first is on top.
+                    for (i, g) in look.shadows.iter().enumerate().rev() {
+                        glow(ui, &style, text, (sx, sy), g, id(("glow", tab, index, i)));
+                    }
+                    if let Some((r, layer, opacity)) = &look.fill
+                        && *opacity > 0.0
+                    {
+                        let (x, y) = to_screen(r.x, r.y);
+                        let area = Rect::new(x, y, r.w, r.h);
+                        let line = Rect::new(sx, sy + baseline - font.size, *width, font.size * 1.3);
+                        text_in(ui, page, (&style, text, (sx, sy)), line, area, layer, *opacity);
+                    }
+                }
+                if c.a > 0 {
+                    ui.text_at(&style, text, sx, sy, color(*c));
+                }
             }
             PaintItem::Placeholder { rect } => {
                 let (x, y) = to_screen(rect.x, rect.y);
@@ -995,7 +1016,7 @@ pub fn paint(
                         hidden = 1;
                         continue;
                     };
-                    ui.begin_turn(to);
+                    ui.begin_apart(to, list.filters.get(space).map(|f| seen_through(f)));
                     turned.push(sp.node);
                     // Something small is drawn whole, wherever it is: its picture stays.
                     let small = c.w < 2000.0 && c.h < 2000.0;
@@ -1287,6 +1308,123 @@ pub fn paint(
     list.height
 }
 
+fn seen_through(f: &Filtered) -> Shown {
+    Shown {
+        filter: oxide_gfx::Filter { matrix: f.matrix, blur: f.blur },
+        opacity: f.opacity,
+        shadow: f.shadow.map(|(x, y, blur, c)| (x, y, blur, color(c))),
+        only: false,
+    }
+}
+
+/// A shadow of text at (x, y).
+fn glow(ui: &mut Ui, style: &oxide_gfx::TextStyle, text: &str, (x, y): (f32, f32), g: &Glow, key: u64) {
+    let c = color(g.color);
+    if g.blur < 0.5 {
+        ui.text_at(style, text, x + g.x, y + g.y, c);
+        return;
+    }
+    // (What isn't seen isn't painted.)
+    let reach = g.blur * 1.5;
+    let area = Rect::new(x + g.x - reach, y + g.y - reach, 1e4, style.line_height + 2.0 * reach);
+    if is_empty(area.intersect(&ui.clip())) {
+        return;
+    }
+    // Its blur is twice the standard deviation.
+    let shadow = Some((g.x, g.y, g.blur / 2.0, c));
+    let plain = oxide_gfx::Filter { matrix: oxide_gfx::Filter::PLAIN, blur: 0.0 };
+    ui.begin_apart(Affine::IDENTITY, Some(Shown { filter: plain, opacity: 1.0, shadow, only: true }));
+    ui.text_at(style, text, x, y, Color::rgba(1.0, 1.0, 1.0, 1.0));
+    ui.end_turn(key);
+}
+
+/// Most parts of a run of text that have colours of their own.
+const TEXT_PARTS: f32 = 64.0;
+
+/// Paints text in what a layer shows, which is placed in `area`: in strips of one colour.
+fn text_in(
+    ui: &mut Ui,
+    page: &Page,
+    (style, text, (x, y)): (&oxide_gfx::TextStyle, &str, (f32, f32)),
+    line: Rect,
+    area: Rect,
+    layer: &Layer,
+    opacity: f32,
+) {
+    // Across, or from the top down: where there is more change.
+    let mut across = true;
+    let at: Box<dyn Fn(f32, f32) -> [f32; 4]> = match &layer.image {
+        ImageSource::Gradient(g) => {
+            let size = match layer.size {
+                BgSize::Explicit(w, h) => {
+                    let of = |v: oxide_css::values::LengthPercentageAuto, all: f32| v.lp().map_or(all, |l| l.resolve(all).max(1.0));
+                    (of(w, area.w), of(h, area.h))
+                }
+                _ => (area.w, area.h),
+            };
+            if let oxide_css::paint::GradientShape::Linear { angle } = g.shape {
+                let (s, c) = angle.to_radians().sin_cos();
+                across = line.w * s.abs() >= line.h * c.abs();
+            }
+            let start = (layer.position.0.resolve(area.w - size.0), layer.position.1.resolve(area.h - size.1));
+            let colors = crate::gradient::colors(g, layer.current, size.0, size.1);
+            Box::new(move |x, y| colors((x - start.0).rem_euclid(size.0), (y - start.1).rem_euclid(size.1)))
+        }
+        ImageSource::Url(url) => {
+            let Some(img) = page.base.join(url).ok().and_then(|u| page.images.get(u.as_str())) else { return };
+            let (w, h) = (img.raster_width.max(1), img.raster_height.max(1));
+            let k = (area.w / w as f32).max(area.h / h as f32).max(1e-6);
+            Box::new(move |x, y| {
+                let px = |v: f32, side: u32| ((v / k).max(0.0) as u32).min(side - 1) as usize;
+                let i = (px(y, h) * w as usize + px(x, w)) * 4;
+                std::array::from_fn(|c| img.pixels.get(i + c).map_or(0.0, |v| f32::from(*v) / 255.0))
+            })
+        }
+    };
+    let seen = line.intersect(&ui.clip());
+    if is_empty(seen) {
+        return;
+    }
+    let all = if across { line.w } else { line.h };
+    let step = (all / TEXT_PARTS).max(if across { 4.0 } else { 1.0 });
+    // (Parts of one colour are painted at once.)
+    let mut from = 0.0;
+    let mut last: Option<[f32; 4]> = None;
+    let part = |ui: &mut Ui, from: f32, to: f32, c: [f32; 4]| {
+        // Glyphs may reach a little past their line.
+        let (before, after) = (if from <= 0.0 { 50.0 } else { 0.0 }, if to >= all { 50.0 } else { 0.0 });
+        let (from, to) = (from - before, to + after);
+        let strip = if across {
+            Rect::new(line.x + from, line.y - 50.0, to - from, line.h + 100.0)
+        } else {
+            Rect::new(line.x - 50.0, line.y + from, line.w + 100.0, to - from)
+        };
+        let clip = ui.push_clip(strip);
+        let a = c[3].max(1e-3);
+        if c[3] > 0.0 && !is_empty(ui.clip()) {
+            ui.text_at(style, text, x, y, Color::rgba(c[0] / a, c[1] / a, c[2] / a, c[3] * opacity));
+        }
+        ui.restore_clip(clip);
+    };
+    let mut place = 0.0;
+    while place < all {
+        let middle = place + step / 2.0;
+        let (px, py) = if across { (line.x + middle, line.y + line.h / 2.0) } else { (line.x + line.w / 2.0, line.y + middle) };
+        let c = at(px - area.x, py - area.y);
+        let close = |a: [f32; 4]| a.iter().zip(&c).all(|(a, b)| (a - b).abs() < 1.0 / 255.0);
+        if let Some(l) = last.filter(|l| !close(*l)) {
+            part(ui, from, place, l);
+            (from, last) = (place, Some(c));
+        } else if last.is_none() {
+            last = Some(c);
+        }
+        place += step;
+    }
+    if let Some(l) = last {
+        part(ui, from, all, l);
+    }
+}
+
 /// Thin scrollbar thumbs along a scroll container's edges (`screen`: its padding box).
 fn scrollbars(ui: &mut Ui, s: &oxide_layout::geometry::Space, at: (f32, f32), screen: Rect, opacity: f32) {
     if screen.w <= 0.0 || screen.h <= 0.0 {
@@ -1370,6 +1508,7 @@ fn draw(img: &DecodedImage, rect: Rect) -> ImageDraw {
         cut: Cut::NONE,
         opacity: 1.0,
         mask: None,
+        filter: None,
         turn: None,
     }
 }
@@ -1545,6 +1684,7 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
                 radii: [0.0; 4],
                 opacity,
                 mask,
+                filter: None,
                 turn: None,
             }
         }

@@ -32,8 +32,24 @@ pub struct ImageDraw {
     pub opacity: f32,
     /// Mask mode: the image's alpha cuts out this colour.
     pub mask: Option<Color>,
+    /// What its colours become, and how blurred it is. Only of a turned one.
+    pub filter: Option<Filter>,
     /// It is the picture of a [`Group`](crate::Group) with this id, turned.
     pub turn: Option<Turn>,
+}
+
+/// What changes the picture of a group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Filter {
+    /// What red, green and blue become: how much of each of them, and what is added.
+    pub matrix: [[f32; 4]; 3],
+    /// The standard deviation, in the group's own px.
+    pub blur: f32,
+}
+
+impl Filter {
+    /// Colours stay as they are.
+    pub const PLAIN: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 }
 
 /// How the picture of a group is shown.
@@ -65,6 +81,7 @@ struct Instance {
     radii: [f32; 4],
     turn: [f32; 4],
     cut: [[f32; 4]; 2],
+    colors: [[f32; 4]; 3],
 }
 
 /// Pictures drawn at less than one over this of their size are read from smaller copies
@@ -139,7 +156,7 @@ pub(crate) struct ImagePipeline {
     pub coarse: f32,
 }
 
-const ATTRS: [wgpu::VertexAttribute; 10] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
+const ATTRS: [wgpu::VertexAttribute; 13] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4];
 
 impl ImagePipeline {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout) -> Self {
@@ -353,6 +370,7 @@ impl ImagePipeline {
                 radii: d.radii,
                 turn: [1.0, 0.0, 0.0, 1.0],
                 cut: d.cut.floats(),
+                colors: Filter::PLAIN,
             });
         }
         // Pages say how many there are: past the most a buffer holds, the last are left out.
@@ -384,7 +402,13 @@ impl ImagePipeline {
             rect: [x, y, px.0 as f32 / by, px.1 as f32 / by],
             uv: [0.0, 0.0, 1.0, 1.0],
             clip: [d.clip.x, d.clip.y, d.clip.right(), d.clip.bottom()],
-            params: [d.opacity, 0.0, 0.0, 0.0],
+            // (2 and 3 are an image and a mask through a filter.)
+            params: match d.filter {
+                Some(f) => [d.opacity, if d.mask.is_some() { 3.0 } else { 2.0 }, f.blur * by, 0.0],
+                None => [d.opacity, if d.mask.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0],
+            },
+            tint: d.mask.map_or([0.0; 4], Color::to_array),
+            colors: d.filter.map_or(Filter::PLAIN, |f| f.matrix),
             turn: turn.m,
             cut: d.cut.floats(),
             ..Instance::default()

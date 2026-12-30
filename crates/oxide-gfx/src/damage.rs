@@ -211,6 +211,10 @@ pub(crate) fn items(scene: &Scene, text: &mut TextSystem, scale: f32, seed: u64,
                 }
                 rest.floats(&[d.opacity]);
                 rest.floats(&d.mask.map_or([-1.0; 4], Color::to_array));
+                if let Some(f) = &d.filter {
+                    f.matrix.iter().for_each(|r| rest.floats(r));
+                    rest.floats(&[f.blur]);
+                }
                 if let Some(t) = &d.turn {
                     rest.add(groups.get(&d.id).copied().unwrap_or(0));
                     rest.floats(&t.m);

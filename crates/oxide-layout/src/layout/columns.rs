@@ -229,6 +229,8 @@ impl<'t> Ctx<'t, '_> {
         f.clip.is_some()
             || f.absolute
             || f.transform.is_some()
+            || f.shape.is_some()
+            || f.filter.is_some()
             || b.is_float()
             || b.style.break_inside_avoid
             || has_columns(b)
@@ -304,6 +306,7 @@ impl<'t> Ctx<'t, '_> {
                 (p.shift, p.order) = (0, f.order);
                 (p.positioned, p.stacks, p.sticky, p.effect, p.outline) = (false, false, None, None, None);
                 p.opacity = 1.0;
+                (p.shape, p.filter) = (None, None);
                 if let Some(BorderPaint { widths, .. }) = &mut p.border {
                     widths[0] = if k == first { widths[0] } else { 0.0 };
                     widths[2] = if k == last { widths[2] } else { 0.0 };
@@ -349,6 +352,7 @@ fn reach(i: &Item) -> Option<(f32, f32)> {
         Item::Rect { rect, .. }
         | Item::Border { rect, .. }
         | Item::Layer { rect, .. }
+        | Item::Fill { rect, .. }
         | Item::Image { rect, .. }
         | Item::Placeholder { rect } => Some((rect.y, rect.bottom())),
         Item::Field(_) => None,

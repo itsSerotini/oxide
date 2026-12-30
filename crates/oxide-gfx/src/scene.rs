@@ -401,6 +401,7 @@ impl Scene {
             l.under.iter_mut().chain(&mut l.over).for_each(|q| *q = q.moved(dx, dy));
             for (_, d) in &mut l.images {
                 (d.rect, d.clip, d.round) = (d.rect.translate(dx, dy), d.clip.translate(dx, dy), d.round.translate(dx, dy));
+                d.cut = d.cut.translate(dx, dy);
             }
             for t in &mut l.text {
                 (t.x, t.y, t.clip) = (t.x + dx, t.y + dy, t.clip.translate(dx, dy));

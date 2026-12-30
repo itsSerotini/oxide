@@ -281,7 +281,9 @@ fn installed(db: &Database, name: &str, weight: u16, italic: bool) -> Option<Pic
         let axis = read(db, f.id, axis).flatten();
         let has = axis.unwrap_or((f.weight.0, f.weight.0));
         let off = f.stretch.to_number().abs_diff(5);
-        let rank = (off, slanted(f) != italic, weight_distance(has, weight));
+        // (Not as with page fonts: Windows takes the nearest one, of two the heavier.)
+        let apart = weight.abs_diff(weight.clamp(has.0, has.1.max(has.0)));
+        let rank = (off, slanted(f) != italic, (apart, has.1 < weight));
         if best.as_ref().is_none_or(|(b, ..)| rank < *b) {
             best = Some((rank, f, axis));
         }
