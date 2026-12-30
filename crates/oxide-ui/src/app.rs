@@ -491,7 +491,7 @@ impl ApplicationHandler<Wake> for App {
         // So does that of a new version.
         if w.proof_at.take_if(|at| Instant::now() >= *at).is_some() && !oxide_net::schema::failed_on_trial() {
             oxide_net::schema::keep_copies(false);
-            if w.shell.settings.bool("updates.news") {
+            if start::is_first() && w.shell.settings.bool("updates.news") {
                 w.shell.update.note = Some(crate::updates::Note::Updated(oxide_core::updates::this_version()));
                 changed = true;
             }
@@ -1289,7 +1289,8 @@ impl WindowState {
         let Some(updates) = bar.updates.clone() else { return };
         match a {
             A::Later => {
-                if !told && !std::mem::take(&mut bar.asked) {
+                if !told {
+                    bar.asked = false;
                     bar.later = Some(updates.state());
                 }
             }

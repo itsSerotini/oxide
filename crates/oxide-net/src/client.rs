@@ -291,7 +291,7 @@ pub struct NetClient {
     filters: Option<crate::filter::Filters>,
     timeout: Duration,
     /// Never without HTTPS, whatever the user wants of pages.
-    secure: bool,
+    secure: Option<bool>,
 }
 
 struct Inner {
@@ -449,7 +449,7 @@ impl NetClient {
             observer: None,
             filters: None,
             timeout: TIMEOUT,
-            secure: false,
+            secure: None,
         }
     }
 
@@ -471,7 +471,13 @@ impl NetClient {
 
     /// The same client, but every address on the way is asked over HTTPS.
     pub fn always_secure(&self) -> Self {
-        Self { secure: true, ..self.clone() }
+        Self { secure: Some(true), ..self.clone() }
+    }
+
+    /// The same client, asking every address the way it says, whatever the user wants for
+    /// sites. Only for servers on this computer, which have no certificates.
+    pub fn as_written(&self) -> Self {
+        Self { secure: Some(false), ..self.clone() }
     }
 
     /// Tells the observer of a WebSocket that wasn't opened.
@@ -600,8 +606,8 @@ impl NetClient {
     /// Whether requests to `url` on the page `top` (`None`: it is the page) are made over
     /// HTTPS whatever they say. All those of a secure page are.
     pub fn is_upgraded(&self, url: &Url, top: Option<&Url>) -> bool {
-        if self.secure {
-            return true;
+        if let Some(always) = self.secure {
+            return always;
         }
         let policy = self.policy();
         let Some(top) = top else { return policy.https_for(url) != HttpsMode::Permissive };
@@ -885,7 +891,7 @@ impl NetClient {
             let asked = self.send(http_req);
             // A site without HTTPS may not even say so: it has less time where there is another way.
             let first = plain.is_some()
-                && !self.secure
+                && self.secure != Some(true)
                 && !fell_back
                 && req.top_level.is_none()
                 && method.is_safe()

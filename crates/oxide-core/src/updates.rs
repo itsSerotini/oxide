@@ -295,9 +295,8 @@ impl Updates {
 
     /// The newest edition there is for this user, and its note.
     async fn newest(&self, c: &Config, net: &NetClient, early: bool) -> Result<(Edition, Vec<u8>), String> {
-        let net = net.with_timeout(WAIT);
         let one = async |url: &Url, early: bool| -> Result<(Edition, Vec<u8>), String> {
-            let r = net.fetch(request(url.clone(), Destination::Fetch), &|_, _| {}).await.map_err(|e| e.to_string())?;
+            let r = client(net, url).fetch(request(url.clone(), Destination::Fetch), &|_, _| {}).await.map_err(|e| e.to_string())?;
             if !r.status.is_success() || r.body.len() > MAX_EDITION {
                 return Err(format!("the server answered with {}", r.status.as_u16()));
             }
@@ -405,7 +404,7 @@ impl Updates {
         let to = c.dir.join(UPDATES).join(format!("oxide-{}-{}.{kind}", edition.version, &hex(&piece.sha256)[..16]));
         clear(&c.dir, Some(&to));
         let url = address(&piece.url).ok_or("the new version has no valid address")?;
-        let net = net.with_timeout(WAIT);
+        let net = client(net, &url);
         let pace = gentle.then_some(GENTLE);
         let got = tokio::time::timeout(WAIT_ALL, get(&net, url, piece, &to, pace, percent)).await;
         let file = got.unwrap_or_else(|_| Err("the server is too slow".into()))?;
@@ -448,12 +447,16 @@ fn clear(dir: &Path, keep: Option<&Path>) {
     }
 }
 
+/// How `url` is asked, whatever is set for sites: over HTTPS on every hop, unless it is on this
+/// computer ([`address`]).
+fn client(net: &NetClient, url: &Url) -> NetClient {
+    let net = net.with_timeout(WAIT);
+    if url.scheme() == "http" { net.as_written() } else { net.always_secure() }
+}
+
 fn request(url: Url, destination: Destination) -> Request {
-    // (An address on this computer, where new versions are tried out, isn't to be asked for over
-    // HTTPS first. See `address`: all others are.)
-    let top_level = (url.scheme() == "http").then(|| url.clone());
     let headers = vec![("cache-control".into(), "no-cache".into())];
-    Request { credentials: false, headers, destination, top_level, ..Request::document(url) }
+    Request { credentials: false, headers, destination, ..Request::document(url) }
 }
 
 /// A thread that gives way to all others, on the disk too.
@@ -712,7 +715,7 @@ mod tests {
             let config =
                 Config { keys: vec![key.public_key().as_ref().to_vec()], url: url("note"), early: Some(url("early")), dir: dir.clone() };
             let up = Updates::with(Some(config), State::Idle);
-            Self { key, at, served, dir, up, net: NetClient::new(HttpsMode::HttpsFirst) }
+            Self { key, at, served, dir, up, net: NetClient::new(HttpsMode::HttpsOnly) }
         }
 
         fn files(v: Version) -> Vec<(&'static str, Vec<u8>)> {
@@ -968,6 +971,17 @@ mod tests {
         assert_eq!(m.look(Asked::Look).await, Ok(State::Found(Version(99, 2, 0))));
     }
 
+    #[test]
+    fn it_asks_over_https() {
+        assert!(address("http://example.com/n").is_none() && address("http://localhost/n").is_none());
+        let net = NetClient::new(HttpsMode::Permissive);
+        let (real, tried) = (address("https://a.test/n").unwrap(), address("http://127.0.0.1:1/n").unwrap());
+        // (Where a server sends it on to.)
+        let other = Url::parse("http://b.test/n").unwrap();
+        assert!(client(&net, &real).is_upgraded(&other, None));
+        assert!(!client(&NetClient::new(HttpsMode::HttpsOnly), &tried).is_upgraded(&tried, None));
+    }
+
     #[tokio::test]
     async fn it_takes_its_time() {
         let m = Maker::new("pace").await;
@@ -976,7 +990,7 @@ mod tests {
         let url = Url::parse(&e.package.url).unwrap();
         for (pace, least) in [(Some(e.package.size * 4), 230), (None, 0)] {
             let began = std::time::Instant::now();
-            get(&m.net, url.clone(), &e.package, &to, pace, &|_| {}).await.unwrap();
+            get(&client(&m.net, &url), url.clone(), &e.package, &to, pace, &|_| {}).await.unwrap();
             assert!(began.elapsed() >= Duration::from_millis(least), "{:?}", began.elapsed());
             std::fs::remove_file(&to).unwrap();
         }

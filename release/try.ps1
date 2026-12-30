@@ -122,9 +122,13 @@ if ($Root) {
     $dir = "$env:LOCALAPPDATA\Programs\Oxide"
     $work = 'C:\Out'
 }
-$prof = "$work\Tried profile"
-$env:OXIDE_PROFILE = $prof
-if ($Root) { $env:OXIDE_CAPTURE = "$work\window.png" }
+if ($Root) {
+    $prof = "$work\Tried profile"
+    $env:OXIDE_PROFILE = $prof
+    $env:OXIDE_CAPTURE = "$work\window.png"
+} else {
+    $prof = "$env:LOCALAPPDATA\Oxide\Profile"
+}
 $exe, $setup = "$dir\oxide.exe", "$dir\setup.exe"
 $started = Get-Date
 

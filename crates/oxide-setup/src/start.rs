@@ -20,6 +20,8 @@ struct Running {
     /// Held as long as it runs.
     lock: std::sync::Mutex<Option<File>>,
     trial: std::sync::atomic::AtomicBool,
+    /// It is the first window, not one that another opened.
+    first: bool,
     /// It opens again once it has ended.
     again: std::sync::atomic::AtomicBool,
     /// The version that was taken back just now.
@@ -48,6 +50,11 @@ pub fn installed_in() -> Option<PathBuf> {
 /// Whether this is a new version that hasn't proved itself yet.
 pub fn on_trial() -> bool {
     RUNNING.get().is_some_and(|r| r.trial.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Whether this is the window that says what concerns all of them.
+pub fn is_first() -> bool {
+    RUNNING.get().is_some_and(|r| r.first)
 }
 
 /// The user wants the next version now: Oxide opens again after [`end`].
@@ -202,8 +209,14 @@ mod system {
             First::Open { trial: false } => {}
         }
         let back = trial::refused(&dir).filter(|v| done && !trial && *v != me);
-        let running =
-            Running { dir, lock: std::sync::Mutex::new(lock), trial: AtomicBool::new(trial), again: AtomicBool::new(false), back };
+        let running = Running {
+            dir,
+            lock: std::sync::Mutex::new(lock),
+            trial: AtomicBool::new(trial),
+            first: begins,
+            again: AtomicBool::new(false),
+            back,
+        };
         let _ = RUNNING.set(running);
         Start::Go
     }
