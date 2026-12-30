@@ -1872,8 +1872,10 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             s.line_height,
             match values::single(v) {
                 Some(c) if c.ident().is_some_and(|i| i.eq_ignore_ascii_case("normal")) => Some(LineHeight::Normal),
-                Some(CV::Token(Token::Number(n))) if *n >= 0.0 => Some(LineHeight::Number(n.min(MAX_FONT_SIZE))),
-                _ => lp(v).map(|l| LineHeight::Px(l.resolve(s.font_size))),
+                _ => match values::number(v) {
+                    Some(n) => (n >= 0.0).then_some(LineHeight::Number(n.min(MAX_FONT_SIZE))),
+                    None => lp(v).map(|l| LineHeight::Px(l.resolve(s.font_size))),
+                },
             }
         ),
         "text-align" => set!(s.text_align, kw_enum(v, TextAlign::parse)),
@@ -4261,6 +4263,32 @@ mod tests {
         let (d, s) = styles("<div id=a>x</div>", &format!("#a {{ {declared} }}"));
         let of = |n: &&str| crate::serialize::property(by_id(&d, &s, "a"), n, &Default::default()).unwrap_or_default();
         names.iter().map(of).collect()
+    }
+
+    #[test]
+    fn numbers_and_lengths_may_be_calculated() {
+        let one = |n: &str, v: &str| said(&format!("font-size: 10px; {n}: {v}"), &[n]).remove(0);
+        assert_eq!(one("font-weight", "clamp(400, 900, 700)"), "700");
+        assert_eq!(one("line-height", "calc(24 / 16)"), "15px");
+        assert_eq!((one("z-index", "max(2, 1 + 2)"), one("flex-grow", "abs(-2)")), ("3".into(), "2".into()));
+        for (sum, px) in [
+            ("round(up, 101px, 10px)", "110px"),
+            ("round(14px, 10px)", "10px"),
+            ("mod(-12px, 10px)", "8px"),
+            ("rem(-12px, -10px)", "-2px"),
+            ("calc(10px * pow(2, 3))", "80px"),
+            ("calc(10px * sqrt(16))", "40px"),
+            ("hypot(30px, 40px)", "50px"),
+            ("calc(100px * sin(30deg))", "50px"),
+            ("calc(100px * cos(0))", "100px"),
+            ("calc(1px * sign(-4em))", "-1px"),
+            ("calc(100px * tan(atan2(1px, 2px)))", "50px"),
+        ] {
+            assert_eq!(one("margin-left", sum), px, "{sum}");
+        }
+        for wrong in ["sqrt(4px)", "pow(2px, 2)", "mod(1px, 2)", "round(sideways, 1px, 2px)", "calc(1px / 0)"] {
+            assert_eq!(one("margin-left", wrong), "0px", "{wrong}");
+        }
     }
 
     #[test]

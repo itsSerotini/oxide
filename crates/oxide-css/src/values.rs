@@ -170,10 +170,7 @@ pub fn keyword(v: &[CV]) -> Option<String> {
 pub fn number(v: &[CV]) -> Option<f32> {
     match single(v)? {
         CV::Token(Token::Number(n)) => Some(*n),
-        CV::Function { name, args } if name == "calc" => match calc(args, None)? {
-            Calc { px, percent, number, has_length: false, .. } if px == 0.0 && percent == 0.0 => Some(number),
-            _ => None,
-        },
+        CV::Function { name, args } => math_number(name, args, None),
         _ => None,
     }
 }
@@ -252,6 +249,16 @@ impl Calc {
         Calc { number: n, ..Default::default() }
     }
 
+    /// How long, how far turned or how much.
+    fn value(self) -> f32 {
+        if self.has_length { self.px } else { self.number }
+    }
+
+    /// `v` of the same kind.
+    fn with(self, v: f32) -> Self {
+        if self.has_length { Calc { px: v, has_length: true, angle: self.angle, ..Default::default() } } else { Calc::num(v) }
+    }
+
     fn is_number(self) -> bool {
         !self.has_length && self.px == 0.0 && self.percent == 0.0
     }
@@ -296,6 +303,11 @@ fn calc_term(v: &CV, ctx: Option<&LengthContext>) -> Option<Calc> {
     })
 }
 
+/// Something whose value is known before layout.
+fn one(c: Calc) -> Option<Calc> {
+    (c.percent == 0.0).then_some(c)
+}
+
 fn math_fn(name: &str, args: &[CV], ctx: Option<&LengthContext>) -> Option<Calc> {
     let parts = || args.split(|c| matches!(c, CV::Token(Token::Comma))).map(|p| calc(p, ctx));
     match name {
@@ -323,7 +335,70 @@ fn math_fn(name: &str, args: &[CV], ctx: Option<&LengthContext>) -> Option<Calc>
             }
             let key = |c: Calc| if c.has_length { c.px } else { c.number };
             let v = key(val).min(key(hi)).max(key(lo));
-            Some(if val.has_length { Calc { px: v, has_length: true, angle: val.angle, ..Default::default() } } else { Calc::num(v) })
+            Some(val.with(v))
+        }
+        "abs" | "sign" | "sqrt" | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => {
+            let c = one(calc(args, ctx)?)?;
+            let (x, angle) = (c.value(), Calc { has_length: true, angle: true, ..Default::default() });
+            // Angles are kept in degrees; a number is one in radians.
+            let turn = if c.angle { x.to_radians() } else { x };
+            Some(match name {
+                "abs" => c.with(x.abs()),
+                "sign" => Calc::num(if x == 0.0 { 0.0 } else { x.signum() }),
+                _ if c.has_length && !c.angle => return None,
+                "sin" => Calc::num(turn.sin()),
+                "cos" => Calc::num(turn.cos()),
+                "tan" => Calc::num(turn.tan()),
+                _ if c.angle => return None,
+                "sqrt" => Calc::num(x.sqrt()),
+                "exp" => Calc::num(x.exp()),
+                "asin" => angle.with(x.asin().to_degrees()),
+                "acos" => angle.with(x.acos().to_degrees()),
+                _ => angle.with(x.atan().to_degrees()),
+            })
+            .filter(|c| c.value().is_finite())
+        }
+        "pow" | "atan2" | "mod" | "rem" | "hypot" | "log" => {
+            let vals = parts().map(|c| c.and_then(one)).collect::<Option<Vec<Calc>>>()?;
+            let first = *vals.first()?;
+            if vals.iter().any(|v| (v.has_length, v.angle) != (first.has_length, first.angle)) {
+                return None;
+            }
+            let v: Vec<f32> = vals.iter().map(|v| v.value()).collect();
+            Some(match (name, &v[..]) {
+                ("pow", [a, b]) if !first.has_length => Calc::num(a.powf(*b)),
+                ("log", [a]) if !first.has_length => Calc::num(a.ln()),
+                ("log", [a, b]) if !first.has_length => Calc::num(a.log(*b)),
+                ("atan2", [a, b]) => Calc { px: a.atan2(*b).to_degrees(), has_length: true, angle: true, ..Default::default() },
+                ("mod", [a, b]) => first.with(a - b * (a / b).floor()),
+                ("rem", [a, b]) => first.with(a % b),
+                ("hypot", v) => first.with(v.iter().map(|x| x * x).sum::<f32>().sqrt()),
+                _ => return None,
+            })
+            .filter(|c| c.value().is_finite())
+        }
+        "round" => {
+            let mut args = args;
+            let way = args.iter().position(|c| matches!(c, CV::Token(Token::Comma))).and_then(|i| {
+                let way = keyword(&args[..i]).filter(|w| matches!(&**w, "nearest" | "up" | "down" | "to-zero"))?;
+                args = &args[i + 1..];
+                Some(way)
+            });
+            let vals =
+                args.split(|c| matches!(c, CV::Token(Token::Comma))).map(|p| calc(p, ctx).and_then(one)).collect::<Option<Vec<Calc>>>()?;
+            let (a, step) = match vals[..] {
+                [a] if a.is_number() => (a, 1.0),
+                [a, b] if (a.has_length, a.angle) == (b.has_length, b.angle) => (a, b.value()),
+                _ => return None,
+            };
+            let n = a.value() / step;
+            let n = match way.as_deref() {
+                Some("up") => n.ceil(),
+                Some("down") => n.floor(),
+                Some("to-zero") => n.trunc(),
+                _ => (n + 0.5).floor(),
+            };
+            Some(a.with(n * step)).filter(|c| c.value().is_finite())
         }
         _ => None,
     }

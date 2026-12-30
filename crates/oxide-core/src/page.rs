@@ -13,7 +13,7 @@ use oxide_css::{StyleContext, Styles, Stylesheet, compute_styles, parse_styleshe
 use crate::image::ImageStore;
 use crate::origin::{Principal, Sandbox};
 use oxide_html::{Document, NodeId};
-use oxide_net::{Asker, Destination, NetClient, NetError, Request};
+use oxide_net::{Asker, Destination, NetClient, NetError, Referrer, Request};
 use url::Url;
 
 /// Linked stylesheets fetched for a page as it loads.
@@ -116,6 +116,15 @@ pub struct PageScript {
     pub module: bool,
     /// An external script (`name` is its URL).
     pub external: bool,
+}
+
+/// What `<meta name=referrer>` asks for.
+fn referrer_meta(doc: &Document) -> Option<Referrer> {
+    let metas = doc.descendants(Document::ROOT).filter_map(|n| doc.element(n)).filter(|e| &*e.name == "meta");
+    metas
+        .filter(|e| e.attr("name").is_some_and(|n| n.eq_ignore_ascii_case("referrer")))
+        .filter_map(|e| Referrer::parse(e.attr("content")?))
+        .last()
 }
 
 /// Parser-inserted scripts, in the order they run: those the parser would stop at, then the
@@ -501,6 +510,7 @@ pub async fn load_page_with(
             None => (None, asked_by),
         };
         req.document = frame.as_ref().map(|f| f.around.document.clone());
+        req.referrer = frame.as_ref().map(|f| f.around.referrer).unwrap_or_default();
         if let Some(p) = post {
             req = req.with_body(oxide_net::Method::POST, Some(p.body), Some(&p.content_type));
         }
@@ -539,14 +549,16 @@ pub async fn load_page_with(
         Some(c) => c.0.clone(),
         None => Principal::of(&final_url),
     };
-    let asker = match &frame {
+    let mut asker = match &frame {
         // In a page of another site, or in a frame of one, it is nobody's.
         Some(f) => {
             let site = if f.around.site == principal.site() { principal.site() } else { String::new() };
-            Asker { top: f.around.top.clone(), site, document: loaded_from.clone() }
+            Asker { top: f.around.top.clone(), site, document: loaded_from.clone(), referrer: Default::default() }
         }
-        None => Asker { top: final_url.clone(), site: principal.site(), document: final_url.clone() },
+        None => Asker { top: final_url.clone(), site: principal.site(), document: final_url.clone(), referrer: Default::default() },
     };
+    // (An `about:` document tells what its creator does: nothing says more than the usual.)
+    let said = resp.headers.get("referrer-policy").and_then(|v| v.to_str().ok()).and_then(Referrer::parse);
     let status = resp.status.as_u16();
     let http_version = http_version_of(&resp);
 
@@ -572,6 +584,7 @@ pub async fn load_page_with(
     .unwrap_or_default();
     stats.parse = t.elapsed();
     let title = document.title();
+    asker.referrer = referrer_meta(&document).or(said).unwrap_or_default();
 
     // 3. Stylesheets, fetched concurrently, kept in document order.
     progress(0.7);

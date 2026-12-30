@@ -15,6 +15,7 @@ mod client;
 pub mod cookies;
 mod download;
 pub mod filter;
+mod referrer;
 pub mod resume;
 pub mod schema;
 pub mod upload;
@@ -27,6 +28,7 @@ pub use client::{
 pub use cookies::Asker;
 pub use download::{Download, Fetched};
 pub use http::{HeaderName, Method};
+pub use referrer::Referrer;
 pub use url::Url;
 
 /// How the network stack treats plain `http://` navigations.

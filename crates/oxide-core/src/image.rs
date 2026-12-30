@@ -19,7 +19,7 @@ use oxide_css::media::MediaContext;
 use oxide_css::srcset::Chosen;
 use oxide_css::style::Display;
 use oxide_html::{Document, NodeId};
-use oxide_net::{Destination, NetClient, Request};
+use oxide_net::{Destination, NetClient, Referrer, Request};
 use url::Url;
 
 use crate::ipc::{Blob, PicturePixels};
@@ -393,6 +393,8 @@ pub struct ImageStore {
     bytes: AtomicUsize,
     /// URLs that couldn't be fetched or decoded (pages get an `error` event for them).
     failed: Mutex<HashSet<String>>,
+    /// Those whose servers are not told where they are asked from (`referrerpolicy`).
+    unsaid: Mutex<HashSet<String>>,
     version: AtomicU64,
     desk: Desk,
     /// Those of them that move.
@@ -727,6 +729,11 @@ impl Sources {
                 continue;
             }
             let chosen = oxide_css::srcset::choose(doc, n, base, media);
+            if let (Some(c), Some(Referrer::Nothing)) = (&chosen, e.attr("referrerpolicy").and_then(Referrer::parse))
+                && let Ok(mut u) = images.unsaid.lock()
+            {
+                u.insert(c.key.clone());
+            }
             let showed = old.and_then(|(s, _)| s.shown(images)).filter(|_| chosen.is_some());
             out.insert(n, Shows { before: showed.filter(|c| Some(*c) != chosen.as_ref()).cloned(), chosen, asked, choice });
         }
@@ -822,7 +829,10 @@ pub async fn fetch_image(net: &NetClient, key: &str, page: &Page) -> Option<(f32
 /// A file, its media type, and whether it is the page's own to read: every address that led
 /// to it is of its origin.
 async fn fetch_any(net: &NetClient, url: &Url, page: &Page) -> Option<(Vec<u8>, Option<String>, bool)> {
-    let req = Request::subresource(url.clone(), Destination::Image, &page.asker);
+    let mut req = Request::subresource(url.clone(), Destination::Image, &page.asker);
+    if page.images.unsaid.lock().is_ok_and(|u| u.contains(url.as_str())) {
+        req.referrer = Referrer::Nothing;
+    }
     match net.fetch(req, &|_, _| {}).await {
         Ok(r) if r.status.is_success() => {
             let clean = r.way.iter().chain([&r.url]).all(|u| page.principal.has(u));

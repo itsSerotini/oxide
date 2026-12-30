@@ -91,6 +91,8 @@ pub struct Request {
     pub asked_by: Option<String>,
     /// The document that asks, as [`Asker::document`] has it.
     pub document: Option<Url>,
+    /// How much of its address it tells.
+    pub referrer: crate::Referrer,
     pub method: Method,
     pub body: Option<Upload>,
     /// Extra request headers (from scripts or forms). Headers the browser controls
@@ -115,6 +117,7 @@ impl Request {
             top_level: None,
             asked_by: None,
             document: None,
+            referrer: Default::default(),
             method: Method::GET,
             body: None,
             headers: Vec::new(),
@@ -133,6 +136,7 @@ impl Request {
             top_level: Some(asker.top.clone()),
             asked_by: Some(asker.site.clone()),
             document: Some(asker.document.clone()),
+            referrer: asker.referrer,
             method: Method::GET,
             body: None,
             headers: Vec::new(),
@@ -824,6 +828,11 @@ impl NetClient {
                 if let (Ok(name), Ok(value)) = (http::HeaderName::from_bytes(k.as_bytes()), http::HeaderValue::from_str(v)) {
                     outgoing.append(name, value);
                 }
+            }
+            if let Some(from) = req.document.as_ref().and_then(|d| req.referrer.header(d, &url))
+                && let Ok(value) = http::HeaderValue::from_str(&from)
+            {
+                outgoing.insert(header::REFERER, value);
             }
             let is_range = outgoing.contains_key(header::RANGE);
             if is_range || req.destination == Destination::Download {
