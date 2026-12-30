@@ -187,7 +187,24 @@ fn forbidden_header(name: &str) -> bool {
         || n.starts_with("sec-")
 }
 
-/// Undoes `Content-Encoding` (gzip, deflate, br). Unknown encodings are left as-is.
+/// Takes a little more than the largest body, and no more.
+struct LimitedBody(Vec<u8>);
+
+impl std::io::Write for LimitedBody {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() > MAX_BODY {
+            return Err(std::io::Error::other("too large"));
+        }
+        self.0.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Undoes `Content-Encoding` (gzip, deflate, br, zstd). Unknown encodings are left as-is.
 fn decode_body(encoding: &str, body: Bytes) -> Result<Bytes, NetError> {
     use std::io::Read;
     let mut out = Vec::with_capacity(body.len() * 4);
@@ -199,6 +216,12 @@ fn decode_body(encoding: &str, body: Bytes) -> Result<Bytes, NetError> {
             flate2::read::DeflateDecoder::new(&body[..]).take(MAX_BODY as u64 + 1).read_to_end(&mut out)
         }),
         "br" => brotli_decompressor::Decompressor::new(&body[..], 64 * 1024).take(MAX_BODY as u64 + 1).read_to_end(&mut out),
+        "zstd" => {
+            let mut z = crate::zstd::Zstd::new(LimitedBody(out));
+            let done = z.push(&body).and_then(|()| z.finish());
+            out = z.to.0;
+            done.map(|()| 0).or_else(|e| if out.len() > MAX_BODY { Ok(0) } else { Err(e) })
+        }
         "identity" | "" => return Ok(body),
         _ => return Ok(body),
     };
@@ -913,7 +936,7 @@ impl NetClient {
                 http::HeaderValue::from_str(&accept_language(policy.languages.iter().map(String::as_str))).ok().filter(|v| !v.is_empty());
             outgoing.insert(header::ACCEPT_LANGUAGE, languages.unwrap_or(http::HeaderValue::from_static("en-US,en;q=0.9")));
             let cookies = req.credentials && policy.takes_cookies(&url, &top);
-            outgoing.insert(header::ACCEPT_ENCODING, http::HeaderValue::from_static("gzip, deflate, br"));
+            outgoing.insert(header::ACCEPT_ENCODING, http::HeaderValue::from_static("gzip, deflate, br, zstd"));
             for (k, v) in &extra {
                 let Ok(value) = http::HeaderValue::from_str(v) else { continue };
                 if k.eq_ignore_ascii_case("accept") {
@@ -1230,6 +1253,13 @@ mod tests {
         let br: &[u8] = &[0x0b, 0x02, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x03];
         assert_eq!(&decode_body("br", Bytes::from_static(br)).unwrap()[..], b"hello");
         assert!(decode_body("gzip", Bytes::from_static(b"not gzip")).is_err());
+        let z = ruzstd::encoding::compress_to_vec(&text[..], ruzstd::encoding::CompressionLevel::Fastest);
+        assert_eq!(&decode_body("zstd", Bytes::from(z)).unwrap()[..], &text[..]);
+        assert!(decode_body("zstd", Bytes::from_static(b"not zstd")).is_err());
+        // More than a body may be, in some kilobytes.
+        let mut many = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 13 << 3];
+        (0..1000).for_each(|_| many.extend([2, 0, 16, 0]));
+        assert!(matches!(decode_body("zstd", Bytes::from(many)), Err(NetError::BodyTooLarge)));
     }
 
     /// All, a page and a site of their own: which of them counts.

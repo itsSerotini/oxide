@@ -19,6 +19,7 @@ pub mod resume;
 pub mod schema;
 pub mod upload;
 pub mod websocket;
+mod zstd;
 
 pub use client::{
     Autoplay, CacheUse, CookiePolicy, Destination, NetClient, NetObserver, NetRecord, Permit, Policy, Progress, Request, Response,

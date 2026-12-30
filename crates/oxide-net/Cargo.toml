@@ -23,6 +23,7 @@ rustls.workspace = true
 http-body-util.workspace = true
 flate2.workspace = true
 brotli-decompressor.workspace = true
+ruzstd.workspace = true
 rusqlite.workspace = true
 http.workspace = true
 bytes.workspace = true
