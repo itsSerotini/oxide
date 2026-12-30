@@ -1866,3 +1866,42 @@ fn the_selection_is_what_the_user_sees() {
     assert_eq!(r.eval("s.type").unwrap(), "Caret");
     assert!(r.take_requests().contains(&crate::HostRequest::PressTaken));
 }
+
+#[test]
+fn slots_say_what_they_are_given_and_hear_of_it() {
+    let mut r = rt("<x-a id=one><b id=b slot=m>m</b>text</x-a>");
+    run(
+        &mut r,
+        "window.log = []; window.one = document.getElementById('one');
+         class A extends HTMLElement {
+           connectedCallback() {
+             const s = this.attachShadow({ mode: 'open' });
+             s.addEventListener('slotchange', (e) => log.push('root ' + e.target.name + e.target.assignedNodes().length));
+             s.innerHTML = '<div><slot name=m></slot></div><slot></slot><slot name=n>else</slot>';
+             for (const slot of s.querySelectorAll('slot')) slot.onslotchange = () => log.push(slot.name || 'rest');
+           }
+         }
+         customElements.define('x-a', A);
+         one.addEventListener('slotchange', () => log.push('outside'));",
+    );
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "m,root m1,rest,root 1", "n shows its own content still");
+    run(&mut r, "window.u = document.createElement('u'); u.slot = 'n'; one.append(u); u.remove(); one.append(u);");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "n,root n1", "once for all changes");
+    run(&mut r, "u.slot = 'm';");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "m,root m2,n,root n0");
+    run(&mut r, "one.shadowRoot.querySelector('slot').name = 'q'; b.textContent = 'other';");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "q,root q0");
+    // Events pass by where a node is shown, and it is what they are about there too.
+    run(
+        &mut r,
+        "one.shadowRoot.querySelector('slot').name = 'm'; const d = one.shadowRoot.querySelector('div');
+         const say = (n) => (e) => log.push(n + ' ' + (e.target.id || e.target.localName));
+         d.addEventListener('ping', say('div')); one.addEventListener('ping', say('host')); document.body.addEventListener('ping', say('body'));",
+    );
+    run(&mut r, "log.length = 0; b.dispatchEvent(new Event('ping', { bubbles: true }));");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "div b,host b,body b");
+    run(&mut r, "one.shadowRoot.querySelector('div').dispatchEvent(new Event('ping', { bubbles: true }));");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "div div", "not composed: it stays in the shadow tree");
+    run(&mut r, "one.shadowRoot.querySelector('div').dispatchEvent(new Event('ping', { bubbles: true, composed: true }));");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "div div,host one,body one");
+}

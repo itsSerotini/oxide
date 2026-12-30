@@ -348,7 +348,7 @@ impl Runtime {
             if let Err(e) = self.engine.run_jobs() {
                 self.report(&format!("Uncaught (in promise) {e}"));
             }
-            let changed = natives::realms_where(|st| !st.mutations.is_empty());
+            let changed = natives::realms_where(|st| !st.mutations.is_empty() || !st.slots.touched.is_empty());
             if changed.is_empty() {
                 self.notify_rejections();
                 return;

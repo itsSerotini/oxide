@@ -370,6 +370,7 @@ pub(crate) struct State {
     /// Some `MutationObserver` is observing: record DOM changes.
     pub observing: bool,
     pub mutations: Vec<MutationRecord>,
+    pub slots: SlotChanges,
     pub ranges: crate::ranges::Ranges,
     /// The browser's last layout, and those scripts force in between.
     pub laid: crate::geometry::Laid,
@@ -521,6 +522,7 @@ pub(crate) fn close(realm: u32) {
             s.requests.clear();
             s.inserted_scripts.clear();
             s.mutations.clear();
+            s.slots = Default::default();
             s.observing = false;
             s.console.clear();
             (s.idb_due, s.idb_fresh) = (false, false);
@@ -592,6 +594,7 @@ impl State {
             observing: false,
             ranges: Default::default(),
             mutations: Vec::new(),
+            slots: Default::default(),
             measuring: Default::default(),
             laid: Default::default(),
             scroll: (0.0, 0.0),
@@ -813,7 +816,54 @@ pub struct MutationRecord {
     pub path: Vec<NodeId>,
 }
 
+/// What `slotchange` events are about.
+#[derive(Debug, Default)]
+pub struct SlotChanges {
+    /// Hosts whose slots may show something else than they did.
+    pub touched: HashSet<NodeId>,
+    /// What each slot that has something was last given.
+    given: std::collections::HashMap<NodeId, Vec<NodeId>>,
+}
+
+/// The children of `n`, or something in its shadow tree, changed.
+fn slots_may_change(st: &mut State, n: NodeId) {
+    if st.doc.has_shadow_roots() {
+        st.slots.touched.extend(st.doc.shadow_root(n).map(|_| n));
+        st.slots.touched.extend(st.doc.shadow_host(st.doc.tree_root(n)));
+    }
+}
+
+/// `takeSlotChanges()` → the slots that were given something else since the last time.
+fn take_slot_changes(_: &mut Call) -> Result<Value> {
+    let out = with(|st| {
+        let mut touched: Vec<NodeId> = std::mem::take(&mut st.slots.touched).into_iter().collect();
+        touched.sort();
+        let mut out = Vec::new();
+        for (slot, nodes) in touched.into_iter().flat_map(|h| st.doc.assignment(h)) {
+            if st.slots.given.get(&slot).map_or(&[][..], |g| g) != nodes {
+                out.push(slot);
+                if nodes.is_empty() { drop(st.slots.given.remove(&slot)) } else { drop(st.slots.given.insert(slot, nodes)) }
+            }
+        }
+        out
+    });
+    Ok(ids(out))
+}
+
+/// `eventParent(id)`: where an event goes next: the slot a node is shown in, or its parent.
+fn event_parent(c: &mut Call) -> Result<Value> {
+    Ok(id_val(on_node(c, None, |st, n| {
+        let slot = if st.doc.has_shadow_roots() { st.doc.assigned_slot(n) } else { None };
+        slot.or(st.doc.node(n).parent)
+    })))
+}
+
 fn record_attr(st: &mut State, id: NodeId, name: &str) {
+    if name.eq_ignore_ascii_case("slot") {
+        st.slots.touched.extend(st.doc.node(id).parent.filter(|p| st.doc.shadow_root(*p).is_some()));
+    } else if name.eq_ignore_ascii_case("name") && st.doc.element(id).is_some_and(|e| &*e.name == "slot") {
+        slots_may_change(st, id);
+    }
     if st.observing {
         let old = st.doc.element(id).and_then(|e| e.attr(name)).map(str::to_string);
         st.mutations.push(MutationRecord {
@@ -838,6 +888,7 @@ fn record_children(
     previous: Option<NodeId>,
     next: Option<NodeId>,
 ) {
+    slots_may_change(st, target);
     if st.observing && (!added.is_empty() || !removed.is_empty()) {
         let path = path_of(&st.doc, target);
         st.mutations.push(MutationRecord {
@@ -873,6 +924,7 @@ fn replace_children(st: &mut State, id: NodeId, f: impl FnOnce(&mut State)) {
             track_connection(st, c, false, true);
         }
     }
+    slots_may_change(st, id);
     if st.observing {
         let after: Vec<NodeId> = st.doc.children(id).collect();
         record_children(st, id, after, before, None, None);
@@ -2334,6 +2386,8 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("shadowRoot", shadow_root_of, 1),
         ("shadowHost", shadow_host_of, 1),
         ("assignedNodes", assigned_nodes, 1),
+        ("takeSlotChanges", take_slot_changes, 0),
+        ("eventParent", event_parent, 1),
         ("assignedSlot", assigned_slot, 1),
         ("takeCeReactions", take_ce_reactions, 0),
         ("elementsNamed", elements_named, 2),

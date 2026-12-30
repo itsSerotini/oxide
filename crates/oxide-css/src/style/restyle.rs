@@ -916,7 +916,14 @@ fn mark_shadow_sheet_changes(m: &mut Marker<'_>, old: &ShadowSheets, new: &Shado
             continue;
         }
         let Some(host) = doc.shadow_host(*root) else { continue };
-        let all: Vec<NodeId> = std::iter::once(host).chain(doc.children(host)).chain(doc.descendants(*root)).collect();
+        let mut all: Vec<NodeId> = std::iter::once(host).chain(doc.children(host)).chain(doc.descendants(*root)).collect();
+        // (And into the slots that are given to it.)
+        let mut given: Vec<NodeId> = doc.children(host).collect();
+        while let Some(n) = given.pop() {
+            let nodes = doc.assigned_nodes(n);
+            all.extend(&nodes);
+            given.extend(nodes);
+        }
         m.work += all.len();
         all.into_iter().filter(|&n| doc.element(n).is_some()).for_each(|n| m.mark(n, SELF));
     }

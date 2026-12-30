@@ -327,6 +327,12 @@ fn height_by_ratio(b: &LayoutBox, w: f32, cb_w: f32) -> Option<f32> {
     Some(clamp_length((w - x).max(0.0) / r) + y)
 }
 
+/// Whether a picture has a shape but no size: an `<svg>` with nothing but a `viewBox`. It
+/// takes all the room there is, and asks for none where a box goes by what is in it.
+fn fills(b: &LayoutBox) -> bool {
+    matches!(b.kind, BoxKind::Replaced(Replaced::Image { fills: true, .. }))
+}
+
 /// The width a box gets from the height it says it has, if it says nothing of its width.
 fn width_by_height(b: &LayoutBox, cb_w: f32, cb_h: Option<f32>) -> Option<f32> {
     let s = &*b.style;
@@ -646,6 +652,7 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
         ));
     }
     f.visible = s.visibility == Visibility::Visible;
+    f.loose = f.node.is_none() || s.display == Display::Inline && s.position == Position::Static;
     f.no_hit = s.pointer_events == oxide_css::style::PointerEvents::None;
     f.backdrop_of = s.backdrop_of;
     // What the painter fades is opaque here.
@@ -1200,7 +1207,10 @@ impl<'t> Ctx<'t, '_> {
             Some(w) => w,
             None => match (s.width.lp(), replaced_size) {
                 (Some(w), _) => border_box_width(s, w, cb_w),
-                (None, Some((rw, _))) => width_by_height(b, cb_w, cb_h).unwrap_or(rw + bd.h() + pd.h()),
+                (None, Some((rw, _))) => width_by_height(b, cb_w, cb_h).unwrap_or(match fills(b) {
+                    true => (cb_w - mg.l - mg.r).max(0.0),
+                    false => rw + bd.h() + pd.h(),
+                }),
                 (None, None) if matches!(s.width, LPA::Content(_)) => self.shrink_to_fit(b, (cb_w - mg.l - mg.r).max(0.0), (cb_w, cb_h)),
                 (None, None) => width_by_height(b, cb_w, cb_h).unwrap_or((cb_w - mg.l - mg.r).max(0.0)),
             },
@@ -1421,6 +1431,9 @@ impl<'t> Ctx<'t, '_> {
                 let inset = [px(s.inset.top), px(s.inset.right), px(s.inset.bottom), px(s.inset.left)];
                 frag.sticky = inset.iter().any(Option::is_some).then_some(inset);
             }
+            if s.position == Position::Fixed {
+                (frag.cut_by, frag.stacked_in) = (b.attrs.cut_by, b.attrs.stacked_in);
+            }
             if s.position == Position::Relative {
                 let dx = match (s.inset.left.lp(), s.inset.right.lp()) {
                     (Some(l), _) => l.resolve(cb_w),
@@ -1630,7 +1643,7 @@ impl<'t> Ctx<'t, '_> {
         if let Some(w) = width_by_height(b, cb_w, cb_h) {
             return self.clamp_width(b, w, cb_w);
         }
-        let (min, max) = self.intrinsic(b);
+        let (min, max) = if fills(b) { (0.0, avail) } else { self.intrinsic(b) };
         let w = match b.style.width {
             LPA::Content(ContentSize::Min) => min,
             LPA::Content(ContentSize::Max) => max,
@@ -2841,6 +2854,7 @@ impl<'t> Ctx<'t, '_> {
                 // A replaced element sized in percent is "compressible" (CSS Sizing 3 §5.2.2):
                 // its min-content contribution is 0, so a flex item holding a `width: 100%` icon
                 // can shrink to its container (YouTube's 24 px icon boxes in 12 px badges).
+                BoxKind::Replaced(Replaced::Image { fills: true, .. }) => (0.0, 0.0),
                 BoxKind::Replaced(Replaced::Image { width, .. })
                     if s.width.lp().is_some_and(|w| w.percent != 0.0) || s.max_width.lp().is_some_and(|m| m.percent != 0.0) =>
                 {

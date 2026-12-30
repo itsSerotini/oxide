@@ -614,6 +614,11 @@ pub struct Fragment {
     pub(crate) shift: u32,
     /// `position: fixed`: stays in place when the page scrolls.
     pub fixed: bool,
+    /// What cuts it off all the same, and what it is stacked in ([`crate::boxes::Attrs`]).
+    pub cut_by: Option<NodeId>,
+    pub stacked_in: Option<NodeId>,
+    /// A box that is only there for what is in it, and doesn't hold sticky boxes.
+    pub loose: bool,
     /// `position: sticky`: how far from each edge of what scrolls it stays (top, right,
     /// bottom, left).
     pub sticky: Option<[Option<f32>; 4]>,
@@ -1033,7 +1038,7 @@ const MAX_WORK: usize = 300_000_000;
 /// Most items in a display list.
 const MAX_ITEMS: usize = 4_000_000;
 
-struct Flattener {
+struct Flattener<'f> {
     out: DisplayList,
     geo: Geometry,
     /// Steps taken so far.
@@ -1042,6 +1047,10 @@ struct Flattener {
     blocks: u32,
     /// For each space, the innermost turned one that it is in, or is.
     turned: Vec<Option<usize>>,
+    /// Fixed boxes that wait for the element they are stacked in.
+    strays: std::collections::HashMap<NodeId, Vec<Deferred<'f>>>,
+    /// The spaces of elements with a `clip-path`.
+    shaped: std::collections::HashMap<NodeId, usize>,
     /// The turned box being painted.
     turn: Option<usize>,
     /// What text is painted in: a box, and what is in that.
@@ -1051,7 +1060,7 @@ struct Flattener {
 /// A turned box whose space is still open, and whether one is around that to move it.
 type Turn = (usize, bool);
 
-impl Flattener {
+impl<'f> Flattener<'f> {
     fn region(rect: Rect, node: NodeId, space: Option<usize>, kind: RegionKind) -> Region {
         Region { rect, node, space: space.map(|s| s as u32), kind }
     }
@@ -1174,7 +1183,7 @@ impl Flattener {
 
     /// Paints a box that stacks its own, up to what [`Self::paint_positioned`] is to paint
     /// in it: that, and where it goes. In a turned box, all of it is painted.
-    fn paint_whole<'f>(&mut self, f: &'f Fragment, at: Place, chain: &[Xf]) -> (Vec<Deferred<'f>>, Mark) {
+    fn paint_whole(&mut self, f: &'f Fragment, at: Place, chain: &[Xf]) -> (Vec<Deferred<'f>>, Mark) {
         let (mut nested, mut content) = (Vec::new(), self.mark());
         let from = self.out.items.len();
         if let Some(turn) = self.paint(f, at, chain, &mut nested, Some(&mut content)) {
@@ -1225,7 +1234,7 @@ impl Flattener {
     /// With `content`, records where this box's own content starts (after its background,
     /// borders and clip): negative z-index descendants are moved there.
     /// Returns the space it made if it is turned: that is still open.
-    fn paint<'f>(
+    fn paint(
         &mut self,
         f: &'f Fragment,
         at: Place,
@@ -1270,11 +1279,9 @@ impl Flattener {
             if f.fixed { Some(SpaceKind::Fixed) } else { f.sticky.map(|inset| SpaceKind::Sticky { rect: r, within: at.reach, inset }) };
         let moving = moves.is_some();
         if let Some(kind) = moves {
+            let parent = f.cut_by.and_then(|n| self.shaped.get(&n).copied()).or(at.space);
             space =
-                Some(self.open(
-                    Space { node: f.node, kind, clip: r, round: [0.0; 4], max: (0.0, 0.0), scale: (1.0, 1.0), parent: at.space },
-                    0.0,
-                ));
+                Some(self.open(Space { node: f.node, kind, clip: r, round: [0.0; 4], max: (0.0, 0.0), scale: (1.0, 1.0), parent }, 0.0));
             if f.effect.is_some()
                 && let Some(e) = self.out.effects.last_mut()
             {
@@ -1302,6 +1309,7 @@ impl Flattener {
             space = Some(
                 self.open(Space { node: None, kind: SpaceKind::Clip, clip, round, max: (0.0, 0.0), scale: (1.0, 1.0), parent: space }, 0.0),
             );
+            self.shaped.extend(f.node.zip(space));
         }
         if painted {
             // The first shadow is on top.
@@ -1398,7 +1406,8 @@ impl Flattener {
             }
             self.fill = block;
         }
-        let mut reach = r;
+        // (An anonymous box holds nothing back.)
+        let mut reach = if f.loose { at.reach } else { r };
         if f.scrolls.is_some() {
             reach = r.union(&Rect::new(r.x, r.y, content_size.0, content_size.1).translate(f.border_widths[3], f.border_widths[0]));
         }
@@ -1407,7 +1416,12 @@ impl Flattener {
             if c.positioned {
                 // A fixed box is only in the viewport (or the root is turned).
                 let space = if c.fixed { space.and_then(|s| self.turned[s]) } else { space };
-                deferred.push((c, Place { space, ..inside }, child_chain.clone()));
+                let d = (c, Place { space, ..inside }, child_chain.clone());
+                match c.stacked_in {
+                    // (What stacks comes after everything that doesn't.)
+                    Some(n) => self.strays.entry(n).or_default().push(d),
+                    None => deferred.push(d),
+                }
             } else {
                 let from = self.out.items.len();
                 let start = self.mark();
@@ -1585,7 +1599,7 @@ impl Flattener {
     ///
     /// A positioned box that is no stacking context is painted as if it were one, but the
     /// positioned boxes in it stack beside it.
-    fn paint_positioned<'f>(&mut self, list: Vec<Deferred<'f>>, content: Mark) {
+    fn paint_positioned(&mut self, list: Vec<Deferred<'f>>, content: Mark) {
         // In painting order; the count tells boxes without a place of their own apart.
         let mut queue = BTreeMap::new();
         let mut count = 0usize;
@@ -1616,7 +1630,7 @@ impl Flattener {
     }
 
     /// Paints a positioned box. Returns the positioned boxes in it that stack beside it.
-    fn paint_stacked<'f>(&mut self, d: Deferred<'f>) -> Vec<Deferred<'f>> {
+    fn paint_stacked(&mut self, d: Deferred<'f>) -> Vec<Deferred<'f>> {
         let (from, away) = (self.mark(), d.0.away);
         let beside = self.paint_beside(d);
         if away {
@@ -1625,7 +1639,7 @@ impl Flattener {
         beside
     }
 
-    fn paint_beside<'f>(&mut self, (f, at, chain): Deferred<'f>) -> Vec<Deferred<'f>> {
+    fn paint_beside(&mut self, (f, at, chain): Deferred<'f>) -> Vec<Deferred<'f>> {
         if self.full() {
             return Vec::new();
         }
@@ -1636,7 +1650,11 @@ impl Flattener {
             self.out.items.push(PaintItem::PushSpace { space, own: None });
         }
         let effect = self.begin_effect(f, at.space);
-        let (nested, content) = self.paint_whole(f, at, &chain);
+        let (mut nested, content) = self.paint_whole(f, at, &chain);
+        if let Some(strays) = f.node.and_then(|n| self.strays.remove(&n)) {
+            let opacity = if f.away { 0.0 } else { at.opacity * f.opacity };
+            nested.extend(strays.into_iter().map(|(s, p, c)| (s, Place { opacity, ..p }, c)));
+        }
         if effect.is_some() {
             // All that is in it goes with it.
             for xf in chain.iter().rev() {
@@ -1686,11 +1704,28 @@ pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba
     // The page scrolls to whatever overflows (e.g. `html { height: 100% }`).
     let height = height.max(root.extent().bottom() + root.rect.y);
     let out = DisplayList { width, height, background, ..Default::default() };
-    let mut fl = Flattener { out, geo: Geometry::default(), work: 0, blocks: 0, turned: Vec::new(), turn: None, fill: None };
+    let mut fl = Flattener {
+        out,
+        geo: Geometry::default(),
+        work: 0,
+        blocks: 0,
+        turned: Vec::new(),
+        strays: Default::default(),
+        shaped: Default::default(),
+        turn: None,
+        fill: None,
+    };
     let all = Place { parent: Rect::default(), reach: Rect::default(), opacity: 1.0, space: None, shift: 0 };
     let effect = fl.begin_effect(root, None);
     let (nested, content) = fl.paint_whole(root, all, &[]);
     fl.paint_positioned(nested, content);
+    // (Of elements without a box of their own.)
+    let mut left: Vec<Deferred<'_>> = std::mem::take(&mut fl.strays).into_values().flatten().collect();
+    if !left.is_empty() {
+        left.sort_by_key(|d| d.0.order.wrapping_add(d.0.shift));
+        let end = fl.mark();
+        fl.paint_positioned(left, end);
+    }
     fl.end_effect(effect);
     fl.out.geometry = Arc::new(fl.geo);
     fl.out

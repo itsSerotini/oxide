@@ -33,7 +33,8 @@ pub struct Field {
 pub enum Replaced {
     /// `<img>`, `<video>`, `<canvas>`, `<iframe>`…. With `by_node`, the browser paints the
     /// element's content (an image, a frame); the others are placeholders.
-    Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, by_node: bool, ratio: Option<f32> },
+    /// `fills`: it has a shape but no size, so it is as wide as there is room.
+    Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, by_node: bool, ratio: Option<f32>, fills: bool },
     /// Form controls showing text: buttons, selects and text fields. `rows` is a
     /// `<textarea>`'s visible line count (0 for single-line controls).
     Control { text: String, placeholder: bool, width: f32, rows: u32, field: Option<Field>, picker: Option<Picker> },
@@ -151,11 +152,22 @@ pub struct Attrs {
     pub marker: Option<Arc<str>>,
     /// An item of a flex container or grid: it keeps its floats and margins to itself.
     pub item: bool,
+    /// Of a fixed box: the element around it whose `clip-path` cuts it off as well.
+    pub cut_by: Option<NodeId>,
+    /// Of a fixed box: the element around it that stacks what is in it.
+    pub stacked_in: Option<NodeId>,
 }
 
 impl Attrs {
     /// Those of a box without an element.
-    const NONE: Self = Self { button: false, disabled: false, colspan: 1, rowspan: 1, span: 1, marker: None, item: false };
+    const NONE: Self =
+        Self { button: false, disabled: false, colspan: 1, rowspan: 1, span: 1, marker: None, item: false, cut_by: None, stacked_in: None };
+}
+
+/// The style of what `n` is laid out in.
+fn style_of_container<'b>(b: &'b Builder<'_>, n: NodeId) -> Option<&'b ComputedStyle> {
+    let around = std::iter::successors(b.doc.flat_parent(n), |&p| b.doc.flat_parent(p));
+    around.filter_map(|p| b.styles.get(p)).find(|s| s.display != Display::Contents)
 }
 
 impl Builder<'_> {
@@ -169,7 +181,31 @@ impl Builder<'_> {
             let place = own.then(|| self.counted().item(n)).flatten().unwrap_or_else(|| ordinal(doc, n));
             Arc::from(self.written().marker(place, &style.list_style_type))
         };
+        let holders = || {
+            use oxide_css::style::Position;
+            // (Up to its containing block, which holds it like any other box.)
+            let around = std::iter::successors(doc.flat_parent(n), |&p| doc.flat_parent(p));
+            let styled = around.filter_map(|p| Some((p, self.styles.get(p)?)));
+            let free: Vec<_> = styled.take_while(|(_, s)| !s.is_transformed() && s.filtered().is_none()).collect();
+            let item = |p: NodeId| {
+                style_of_container(self, p)
+                    .is_some_and(|s| matches!(s.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid))
+            };
+            let stacks = |(p, s): &&(NodeId, &ComputedStyle)| {
+                matches!(s.position, Position::Fixed | Position::Sticky)
+                    || s.opacity < 1.0
+                    || s.look.clip_path.is_some()
+                    || s.composited.is_some()
+                    || s.z_index.is_some() && (s.position != Position::Static || item(*p))
+            };
+            let cut_by = free.iter().find(|(_, s)| s.look.clip_path.is_some()).map(|f| f.0);
+            (cut_by, free.iter().find(stacks).map(|f| f.0))
+        };
+        let fixed = style.position == oxide_css::style::Position::Fixed && style.top_layer == 0;
+        let (cut_by, stacked_in) = if fixed { holders() } else { (None, None) };
         Attrs {
+            cut_by,
+            stacked_in,
             button: &*e.name == "button",
             disabled: e.attr("disabled").is_some(),
             colspan: number("colspan").clamp(1, 1000),
@@ -449,7 +485,7 @@ impl<'a> Builder<'a> {
             "img" => {
                 let intrinsic = (self.sizes)(Pictured::Node(n));
                 let (width, height, ratio) = size(intrinsic, intrinsic.unwrap_or((0.0, 0.0)));
-                Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio }
+                Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio, fills: false }
             }
             "svg" => {
                 // Painted by node (the browser rasterises it). Without a size of its own an
@@ -461,24 +497,25 @@ impl<'a> Builder<'a> {
                 });
                 let own = vb.unwrap_or((300.0, 150.0));
                 let (width, height, ratio) = size(Some(own), own);
-                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio }
+                let fills = vb.is_some() && style.width.is_auto() && px(style.height).is_none() && ratio.is_some();
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio, fills }
             }
             "video" => {
                 // Painted by node (the browser shows the current picture); sized by its
                 // pictures once known, else the 300×150 default.
                 let intrinsic = (self.sizes)(Pictured::Node(n));
                 let (width, height, ratio) = size(intrinsic, intrinsic.unwrap_or((300.0, 150.0)));
-                Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio }
+                Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio, fills: false }
             }
             "canvas" => {
                 // Its attributes are the size of its bitmap.
                 let own = (attr_px("width").unwrap_or(300.0).max(0.0), attr_px("height").unwrap_or(150.0).max(0.0));
                 let (width, height, ratio) = size(Some(own), own);
-                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio }
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio, fills: false }
             }
             "iframe" | "embed" | "object" => {
                 let (width, height, ratio) = size(None, (300.0, 150.0));
-                Replaced::Image { width, height, intrinsic: None, node: n, by_node: &*e.name == "iframe", ratio }
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: &*e.name == "iframe", ratio, fills: false }
             }
             "input" => {
                 let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();

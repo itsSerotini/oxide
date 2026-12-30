@@ -1061,8 +1061,7 @@ impl<'t> Ctx<'t, '_> {
         } else if by_height.is_some() {
             by_height
         } else if st.width.is_auto() {
-            let (_, mx) = self.intrinsic(it);
-            Some(mx.min(room))
+            Some(if super::fills(it) { room } else { self.intrinsic(it).1.min(room) })
         } else {
             None
         };

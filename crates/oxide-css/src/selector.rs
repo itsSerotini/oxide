@@ -284,6 +284,12 @@ impl Pseudo {
         }
     }
 
+    /// Whether `:host` is in it, or it is that.
+    fn is_about_host(&self) -> bool {
+        matches!(self, Pseudo::Host(_))
+            || self.list().is_some_and(|l| l.iter().any(|s| s.compounds.iter().any(|c| c.pseudos.iter().any(Self::is_about_host))))
+    }
+
     /// Whether a `:has()` is in it, or it is one.
     fn looks_inside(&self) -> bool {
         matches!(self, Pseudo::Has(_))
@@ -859,6 +865,9 @@ pub struct ElementState {
     pub scope: Option<NodeId>,
     #[serde(skip)]
     pub anchor: Option<NodeId>,
+    /// The shadow tree (its root) whose rules these are.
+    #[serde(skip)]
+    pub tree: Option<NodeId>,
 }
 
 impl ElementState {
@@ -871,6 +880,7 @@ impl ElementState {
         modals: [None; MAX_MODALS],
         scope: None,
         anchor: None,
+        tree: None,
     };
 
     /// The elements whose state differs between `self` and `other`: the parts of the
@@ -1025,9 +1035,11 @@ impl Selector {
         // No element is left on this side: another start among the siblings has none either.
         let none_left = if combinator.is_sibling() { Match::TryAnyAncestor } else { Match::Never };
         let step = |from: NodeId| match combinator {
+            // Rules of a shadow tree see no further than its host.
+            Combinator::Child | Combinator::Descendant if state.tree.is_some() && doc.shadow_root(from) == state.tree => None,
             Combinator::Child | Combinator::Descendant => match_parent(doc, from)
                 .or_else(|| (state.scope == Some(Document::ROOT) && doc.node(from).parent == state.scope).then_some(Document::ROOT)),
-            Combinator::Slotted => doc.assigned_slot(from),
+            Combinator::Slotted => doc.slots_of(from).find(|&s| state.tree.is_none_or(|root| doc.tree_root(s) == root)),
             Combinator::NextSibling | Combinator::SubsequentSibling => doc.prev_element_sibling(from),
         };
         let mut cur = step(el);
@@ -1102,6 +1114,9 @@ fn compound_matches(c: &Compound, doc: &Document, state: &ElementState, el: Node
         return el == Document::ROOT && state.scope == Some(el) && c.is_scope();
     };
     // From inside its shadow tree a host has nothing to go by.
+    if state.tree.is_some() && doc.shadow_root(el) == state.tree && !c.pseudos.iter().any(Pseudo::is_about_host) {
+        return false;
+    }
     if c.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_)))
         && (!c.attrs.is_empty()
             || c.pseudos.iter().any(|p| matches!(p, Pseudo::NthChild(..) | Pseudo::NthLastChild(..) | Pseudo::NthOf { .. })))
@@ -1185,7 +1200,12 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
         Pseudo::FocusWithin => state.focus.is_some_and(|f| doc.is_host_including_ancestor(el, f)),
         Pseudo::Fullscreen => state.fullscreen == Some(el),
         Pseudo::Modal => (state.modals.contains(&Some(el)) && !doc.has_flag(el, flag::POPOVER)) || state.fullscreen == Some(el),
-        Pseudo::Host(arg) => doc.shadow_root(el).is_some() && arg.as_ref().is_none_or(|l| l.iter().any(|s| s.matches_in(doc, state, el))),
+        Pseudo::Host(arg) => {
+            let is = doc.shadow_root(el).is_some_and(|r| state.tree.is_none_or(|t| t == r));
+            // (What is said of it is about how it looks from outside.)
+            let state = &ElementState { tree: None, ..*state };
+            is && arg.as_ref().is_none_or(|l| l.iter().any(|s| s.matches_in(doc, state, el)))
+        }
         Pseudo::Required => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_some(),
         Pseudo::Optional => matches!(&*e.name, "input" | "select" | "textarea") && e.attr("required").is_none(),
         Pseudo::ReadWrite => {

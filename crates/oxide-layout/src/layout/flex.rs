@@ -133,7 +133,7 @@ impl<'t> Ctx<'t, '_> {
                             let h = spec_h.filter(|_| !wrap && stretches(c, &mg))?;
                             width_by_ratio(c, clamp_height(&c.style, h - mg.t - mg.b, content_w, spec_h), content_w)
                         })
-                        .unwrap_or(imax),
+                        .unwrap_or(if super::fills(c) { (content_w - mg.l - mg.r).max(0.0) } else { imax }),
                 },
             };
             let max = self.width_of(c, c.style.max_width, content_w).unwrap_or(f32::MAX);

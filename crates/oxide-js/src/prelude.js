@@ -309,6 +309,8 @@
     for (let i = 0; i < all.length; i += 4) global.__oxide_motion(all[i], 'animationiteration', all[i + 2], all[i + 3], all[i + 1] && '::' + all[i + 1]);
   }
 
+  let slotsHeard = false;
+
   class EventTarget {
     addEventListener(type, fn, opts) {
       if (!fn) return;
@@ -328,6 +330,7 @@
       m.set(type, list);
       if (wheelTypes.has(type)) wheelListenersChanged(this);
       if (iterationTypes.has(type)) hearIterations();
+      if (type === 'slotchange') slotsHeard = true;
     }
     removeEventListener(type, fn, opts) {
       const capture = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
@@ -349,12 +352,22 @@
     // (`load` events of pictures and scripts stay out of the window: its own is another.)
     if (t === document) return ev && ev.type === 'load' ? null : global;
     if (typeof t.__oxideId === 'number') {
-      const p = O.parent(t.__oxideId);
+      // (What is in a slot tells the shadow tree around that slot first.)
+      const p = O.eventParent(t.__oxideId);
       if (p !== null) return wrap(p);
       const h = O.shadowHost(t.__oxideId);
-      return h !== null && (!ev || ev.composed || ev.isTrusted) ? wrap(h) : null;
+      if (h === null) return null;
+      const leaves = !ev || ev.composed || (ev.isTrusted && ev.type !== 'slotchange');
+      return leaves || rootOf(ev._path[0]) !== t ? wrap(h) : null;
     }
     return null;
+  }
+
+  function rootOf(node) {
+    let id = node.__oxideId;
+    if (typeof id !== 'number') return node;
+    for (let p = O.parent(id); p !== null; p = O.parent(id)) id = p;
+    return wrap(id);
   }
 
   const ofWindow = new Set(['blur', 'error', 'focus', 'load', 'resize', 'scroll', 'afterprint', 'beforeprint', 'beforeunload', 'hashchange', 'languagechange',
@@ -440,13 +453,14 @@
   function dispatch(target, ev) {
     ev.target = target;
     const path = [];
-    for (let t = target; t; t = parentTarget(t, ev)) path.push(t);
     ev._path = path;
+    for (let t = target; t; t = parentTarget(t, ev)) path.push(t);
     // Retargeting: listeners outside a shadow tree see its host as the target.
     const targets = [];
     let seen = target;
     for (let i = 0; i < path.length; i++) {
-      if (i > 0 && isShadowRoot(path[i - 1])) seen = path[i];
+      // (Not one that is only shown in a slot there.)
+      if (i > 0 && isShadowRoot(path[i - 1]) && rootOf(seen) === path[i - 1]) seen = path[i];
       targets.push(seen);
     }
     for (let i = path.length - 1; i > 0 && !ev._stop; i--) { ev.target = targets[i]; invoke(path[i], ev, 1); }
@@ -1410,6 +1424,7 @@
         m.set(t, typeof fn === 'function' ? fn : null);
         if (wheelTypes.has(t)) wheelListenersChanged(this);
         if (iterationTypes.has(t)) hearIterations();
+        if (t === 'slotchange') slotsHeard = true;
       },
       configurable: true,
     });
@@ -3987,8 +4002,7 @@
     takeRecords() { const q = this._queue; this._queue = []; return q; }
   }
   global.__oxide_deliverMutations = () => {
-    const raw = O.takeMutations();
-    if (!mutationObservers.size) return;
+    const raw = O.takeMutations(), slots = O.takeSlotChanges();
     // `chain`: the target's inclusive ancestors when the change happened, so `subtree`
     // observers see changes to nodes removed before delivery.
     for (const [type, target, added, removed, attributeName, oldValue, prev, next, chain] of raw) {
@@ -4017,6 +4031,7 @@
       const q = mo.takeRecords();
       try { mo._cb.call(mo, q, mo); } catch (e) { reportError(e); }
     }
+    if (slotsHeard) for (const s of slots) dispatch(wrap(s), trusted(new Event('slotchange', { bubbles: true })));
   };
 
   // ---------------------------------------------------------------- traversal

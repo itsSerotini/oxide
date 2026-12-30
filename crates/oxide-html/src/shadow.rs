@@ -154,9 +154,45 @@ impl Document {
     pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
         let host = self.node(node).parent?;
         let root = self.shadow_root(host)?;
-        self.descendants(root)
-            .filter(|&n| self.element(n).is_some_and(|e| &*e.name == "slot"))
-            .find(|&s| self.assigned_nodes(s).contains(&node))
+        let name = match &self.node(node).data {
+            NodeData::Element(e) => e.attr("slot").unwrap_or(""),
+            NodeData::Text(_) => "",
+            _ => return None,
+        };
+        self.descendants(root).find(|&n| self.element(n).is_some_and(|e| &*e.name == "slot" && e.attr("name").unwrap_or("") == name))
+    }
+
+    /// Every slot of `host`'s shadow tree, with what is assigned to it.
+    pub fn assignment(&self, host: NodeId) -> Vec<(NodeId, Vec<NodeId>)> {
+        let Some(root) = self.shadow_root(host) else { return Vec::new() };
+        let mut out: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
+        let mut named: std::collections::HashMap<&str, usize> = Default::default();
+        for s in self.descendants(root) {
+            if let Some(e) = self.element(s).filter(|e| &*e.name == "slot") {
+                named.entry(e.attr("name").unwrap_or("")).or_insert(out.len());
+                out.push((s, Vec::new()));
+            }
+        }
+        if out.is_empty() {
+            return out;
+        }
+        for c in self.children(host) {
+            let name = match &self.node(c).data {
+                NodeData::Element(e) => e.attr("slot").unwrap_or(""),
+                NodeData::Text(_) => "",
+                _ => continue,
+            };
+            if let Some(&i) = named.get(name) {
+                out[i].1.push(c);
+            }
+        }
+        out
+    }
+
+    /// The slots a node is shown through: the one it is assigned to, the one that slot is
+    /// assigned to if it is itself given to another shadow tree, and so on.
+    pub fn slots_of(&self, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(self.assigned_slot(node), |&s| self.assigned_slot(s)).take(self.shadows.len())
     }
 
     /// Children in the flat tree (what's rendered): a host shows its shadow root's

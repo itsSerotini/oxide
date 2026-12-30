@@ -2419,6 +2419,8 @@ struct IndexedRule<'a> {
     within: Option<&'a Within>,
     owner: Option<NodeId>,
     origin: Origin,
+    /// Of [`Origin::Shadow`]: how far out its tree is. Those of the outer ones win.
+    outer: u8,
     /// Later layers win; what is in none comes after them all.
     layer: u32,
     /// How near the root of its `@scope` is, for one that matched: more is nearer.
@@ -2540,6 +2542,7 @@ impl<'a> RuleIndex<'a> {
                             within: sr.within.as_deref(),
                             owner: from.owner,
                             origin: from.origin,
+                            outer: 0,
                             layer: from.layer,
                             near: 0,
                             order: *order,
@@ -3058,7 +3061,7 @@ impl<'a> Scopes<'a> {
 
     /// The rules matching `el` for `which` of [`PSEUDOS`]:
     /// its own tree's, plus `:host` rules of its shadow tree if it's a host and
-    /// `::slotted` rules of its parent's shadow tree if it's slotted.
+    /// `::slotted` rules of the trees whose slots it's shown through.
     fn candidates(
         &self,
         doc: &Document,
@@ -3071,25 +3074,33 @@ impl<'a> Scopes<'a> {
             self.doc[which].candidates(doc, state, el, around, out);
             return;
         }
-        match self.scope_of(doc.tree_root(el)) {
-            Some(s) => s[which].candidates(doc, state, el, around, out),
+        let tree = doc.tree_root(el);
+        match self.scope_of(tree) {
+            Some(s) => s[which].candidates(doc, &ElementState { tree: Some(tree), ..*state }, el, around, out),
             None => self.doc[which].candidates(doc, state, el, around, out),
         }
-        let mut cross = |root: NodeId, keep: &dyn Fn(&Selector) -> bool| {
+        let mut cross = |root: NodeId, outer: u8, keep: &dyn Fn(&Selector) -> bool| {
             if let Some(s) = self.scope_of(root) {
                 let mut extra = SmallVec::new();
-                s[which].candidates(doc, state, el, around, &mut extra);
+                let state = ElementState { tree: Some(root), ..*state };
+                s[which].candidates(doc, &state, el, around, &mut extra);
                 out.extend(extra.into_iter().filter(|r| r.origin == Origin::Author && keep(r.selector)).map(|mut r| {
-                    r.origin = Origin::Shadow;
+                    (r.origin, r.outer) = (Origin::Shadow, outer);
                     r
                 }));
             }
         };
         if let Some(root) = doc.shadow_root(el) {
-            cross(root, &|s| s.subject().pseudos.iter().any(|p| matches!(p, crate::selector::Pseudo::Host(_))));
+            cross(root, 0, &|s| s.subject().pseudos.iter().any(|p| matches!(p, crate::selector::Pseudo::Host(_))));
         }
-        if let Some(root) = doc.node(el).parent.and_then(|p| doc.shadow_root(p)) {
-            cross(root, &|s| s.combinators.contains(&crate::selector::Combinator::Slotted));
+        // (A slot itself is not shown, what it is given is.)
+        if doc.node(el).parent.is_some_and(|p| doc.shadow_root(p).is_some())
+            && !(doc.element(el).is_some_and(|e| &*e.name == "slot") && doc.tree_root(el) != Document::ROOT)
+        {
+            for (i, slot) in doc.slots_of(el).enumerate() {
+                let outer = u8::MAX - i.min(200) as u8;
+                cross(doc.tree_root(slot), outer, &|s| s.combinators.contains(&crate::selector::Combinator::Slotted));
+            }
         }
     }
 }
@@ -3278,9 +3289,9 @@ pub fn compute_styles(doc: &Document, author: &[&Stylesheet], ctx: &StyleContext
     resolve::Resolver::new(doc, author.iter().map(|s| (*s).clone()).collect(), ctx.media).styles(doc, ctx.state)
 }
 
-/// (cascade level, layer, specificity, nearness of the scope, source order, index in block),
+/// (cascade level, shadow tree and layer, specificity, nearness of the scope, source order, index in block),
 /// declaration
-type Rank = (u8, u32, u32, u32, u32, u32);
+type Rank = (u8, u64, u32, u32, u32, u32);
 type Ranked<'a> = (Rank, &'a Declaration);
 
 fn cascade_one(
@@ -3320,7 +3331,8 @@ fn cascade_one(
                 (Origin::UserAgent, true) => 7,
             };
             // Of important ones, those in the first layer win.
-            let layer = if d.important { !r.layer } else { r.layer };
+            let layer = u64::from(r.outer) << 32 | u64::from(r.layer);
+            let layer = if d.important { !layer } else { layer };
             decls.push(((level, layer, r.selector.specificity, r.near, r.order, k as u32), d));
         }
     }
@@ -4640,6 +4652,59 @@ mod tests {
         assert_eq!(lt.font_style, FontStyle::Italic, "outer rules still apply to slotted children");
         assert_eq!(get("rest").unwrap().color, Rgba::rgb(0x008000), "slotted children inherit through the slot");
         assert!(get("unslotted").is_none(), "children no slot takes aren't rendered");
+    }
+
+    #[test]
+    fn rules_of_a_shadow_tree_are_about_that_tree_and_its_host() {
+        let mut d = oxide_html::parse("<body class=dark><x-out id=host></x-out></body>");
+        let by_id = |d: &Document, id: &str| {
+            (0..d.len() as u32).map(NodeId).find(|&n| d.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap()
+        };
+        let outer = d.attach_shadow(by_id(&d, "host"));
+        d.set_inner_html(
+            outer,
+            "<style>:host { padding: 5px } :host p { margin: 1px } .dark p { width: 9px } x-out p { height: 9px } x-out > x-in { width: 8px }
+             :host(.dark *) p { max-width: 7px } :is(:host) > p { min-width: 6px }</style><x-in id=in></x-in><p id=p>one</p>",
+        );
+        let inner = d.attach_shadow(by_id(&d, "in"));
+        d.set_inner_html(inner, "<style>:host { margin: 3px }</style><i id=i>x</i>");
+        let s = compute_styles(&d, &[], &StyleContext::default());
+        let of = |id: &str| s.get(by_id(&d, id)).unwrap();
+        let px = |v: f32| LPA::Lp(LP::px(v));
+        assert_eq!((of("host").padding.top.px, of("in").padding.top.px), (5.0, 0.0), "a host in the tree isn't the tree's");
+        assert_eq!((of("in").margin.top, of("host").margin.top), (px(3.0), px(0.0)));
+        let p = of("p");
+        assert_eq!(
+            (p.margin.top, p.width, p.height, of("in").width),
+            (px(1.0), LPA::Auto, LPA::Auto, LPA::Auto),
+            "nothing outside is seen"
+        );
+        assert_eq!((p.max_width, p.min_width), (px(7.0), px(6.0)));
+    }
+
+    #[test]
+    fn slotted_reaches_through_slots_given_to_another_shadow_tree() {
+        let mut d = oxide_html::parse("<x-out id=host><p id=a>one</p></x-out>");
+        let by_id = |d: &Document, id: &str| {
+            (0..d.len() as u32).map(NodeId).find(|&n| d.element(n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap()
+        };
+        let outer = d.attach_shadow(by_id(&d, "host"));
+        d.set_inner_html(
+            outer,
+            "<style>.o::slotted(p) { height: 7px } .x::slotted(p) { height: 9px } ::slotted(p) { color: rgb(9, 9, 9) }</style>\
+             <x-in id=in><slot class=o id=s></slot></x-in>",
+        );
+        let inner = d.attach_shadow(by_id(&d, "in"));
+        d.set_inner_html(
+            inner,
+            "<style>.x::slotted(p) { color: rgb(1, 2, 3); width: 40px } ::slotted(*) { font-size: 2em }</style><slot class=x></slot>",
+        );
+        let s = compute_styles(&d, &[], &StyleContext::default());
+        let (a, slot) = (s.get(by_id(&d, "a")).unwrap(), s.get(by_id(&d, "s")).unwrap());
+        assert_eq!(a.width, LPA::Lp(LP::px(40.0)), "the inner tree's rules reach what its slot is given");
+        assert_eq!(a.height, LPA::Lp(LP::px(7.0)), "each tree's rules look at its own slot");
+        assert_eq!(a.color, Rgba::rgb(0x090909), "the outer tree wins");
+        assert_eq!((slot.font_size, a.font_size), (16.0, 32.0), "a slot that is given on isn't styled itself");
     }
 }
 
