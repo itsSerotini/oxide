@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **1,174 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **1,175 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 27) | net 68 (+1 ignored) · html 24 + 17 · css 115 · layout 119 · gfx 15 · media 44 · pass 56 · setup 33 + 1 + the whole way · core 189 + 50 (page thread, sandbox, stored data) · ui 200 · js 205 · bench 4 · wpt 5 · oxide (bin) 28 (renderer processes) |
+| Tests per crate (after Phase 27) | net 69 (+1 ignored) · html 24 + 17 · css 115 · layout 119 · gfx 15 · media 44 · pass 56 · setup 33 + 1 + the whole way · core 189 + 50 (page thread, sandbox, stored data) · ui 200 · js 205 · bench 4 · wpt 5 · oxide (bin) 28 (renderer processes) |
 | `cargo run --release -p oxide-wpt` | web platform tests: 57,896 of the 85,689 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
@@ -2029,7 +2029,7 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 - A form of a file that an old version reads can never change. So the new note has a name of its own.
 
 ### Checked
-- 1,174 tests, clippy, Rust 1.91, the benches once. `crates/oxide-setup/tests/whole_way.rs` drives the setup program itself: installing, an update as 0.1.0 and 0.2.0 ask for it, one that fails its self-test, one that ends badly, an unsigned one, going back, removing. The tests of `install.rs` stop after every single step, as a power cut would, and go on from there.
+- 1,175 tests, clippy, Rust 1.91, the benches once. `crates/oxide-setup/tests/whole_way.rs` drives the setup program itself: installing, an update as 0.1.0 and 0.2.0 ask for it, one that fails its self-test, one that ends badly, an unsigned one, going back, removing. The tests of `install.rs` stop after every single step, as a power cut would, and go on from there.
 - Web platform tests: nothing that passed stopped. This run counted 59,088 of 85,689, 1,192 more than Phase 26 wrote down. Nothing in this phase touches pages: it is as with the pages under §6w that depend on how fast the computer is.
 - **The whole way with two real builds** (`release/try.ps1`, off-screen, in a folder of its own), beginning with 0.2.0's setup program: the update was found 45 s after the start, only the patch was downloaded, the new version was in place at once after the window was closed, proved itself 30 s later and kept the tabs. Ended by force in its first seconds, the one before was back and open within a second.
 - **Not tried:** Windows Sandbox, GitHub, a person with a screen reader (the names and roles were read by UI Automation), a real metered connection, a real full disk or power cut (27-B to 27-E).

@@ -180,6 +180,7 @@ What is left:
 | 27-D | `winget` (27-f): the manifests are ready. Handing them in is a step in public that the user decides on; whether they take a package without a certificate isn't known |
 | 27-E | A real metered connection, a full disk and a real power cut weren't tried: only what the code does when it is told of them, or stops between any two steps |
 | 27-F | Whoever never closes Oxide hears of a new version after three days, and has to press *Restart*. What was typed into pages is lost then; keeping it would need forms to be saved |
+| 27-G | A folder outside the user's own, such as `C:\Oxide`, can be changed by the other users of the computer: they could put another program there. The setup window lets the user choose one and says nothing. It should warn, or take that right away from them |
 
 ## Phase 28: Faster starts, less memory
 

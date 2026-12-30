@@ -164,6 +164,20 @@ mod way {
         let left: Vec<_> = fs::read_dir(w.dir.join("Next")).unwrap().map(|f| f.unwrap().file_name()).collect();
         assert_eq!(left, ["setup.exe"]);
 
+        // Two windows that closed together each started a setup program. The second waits, and
+        // opens what it was told to.
+        let place = oxide_setup::install::Place::within(&w.root).unwrap();
+        for what in ["--switch", "--back"] {
+            let first = oxide_setup::install::alone(&place, Duration::ZERO).unwrap();
+            let mut second = Command::new(&setup).args([what, "--root"]).arg(&w.root).args(["--then", what]).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(second.try_wait().unwrap().is_none(), "it waits");
+            drop(first);
+            assert_eq!(w.opened(), format!("[{what:?}] true"));
+            second.wait().unwrap();
+        }
+        w.is(ONE);
+
         // A new version that ends badly is taken back by the one that watches it.
         assert_eq!(w.run(&two, &["--quiet"]), 0);
         w.is(TWO);

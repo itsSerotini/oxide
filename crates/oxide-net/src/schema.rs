@@ -24,7 +24,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 
 static KEEP: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
@@ -89,10 +89,25 @@ pub fn version(conn: &Connection) -> rusqlite::Result<u32> {
 pub fn migrate(conn: &mut Connection, db: &'static str, migrations: &[Migration]) -> Result<u32, SchemaError> {
     let keep = KEEP.load(Ordering::SeqCst);
     let done = migrate_with(conn, db, migrations, keep);
-    if keep && done.is_err() {
+    if keep && done.as_ref().is_err_and(|e| !was_so_before(e)) {
         FAILED.store(true, Ordering::SeqCst);
     }
     done
+}
+
+/// Whether a database is of no use to the version before either: it is damaged, or newer than
+/// both. That says nothing about a version on trial, and must not keep the user from all later
+/// ones.
+pub fn was_so_before(e: &SchemaError) -> bool {
+    match e {
+        SchemaError::Sqlite(e) => was_damaged(e),
+        SchemaError::TooNew { .. } => true,
+        SchemaError::NotKept { .. } => false,
+    }
+}
+
+pub fn was_damaged(e: &rusqlite::Error) -> bool {
+    matches!(e.sqlite_error_code(), Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt))
 }
 
 fn migrate_with(conn: &mut Connection, db: &'static str, migrations: &[Migration], keep: bool) -> Result<u32, SchemaError> {
@@ -169,6 +184,20 @@ fn copy(conn: &Connection, db: &str, found: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_damaged_before_says_nothing_of_a_new_version() {
+        let p = std::env::temp_dir().join(format!("oxide-schema-damaged-{}.db", std::process::id()));
+        std::fs::write(&p, [7; 9000]).unwrap();
+        let e = migrate_with(&mut Connection::open(&p).unwrap(), "x.db", MIGRATIONS, true).unwrap_err();
+        assert!(was_so_before(&e), "{e}");
+        assert!(was_so_before(&SchemaError::TooNew { db: "x.db", found: 9, supported: 2 }));
+        assert!(!was_so_before(&SchemaError::NotKept { db: "x.db", why: String::new() }));
+        let mut c = Connection::open_in_memory().unwrap();
+        let e = migrate_with(&mut c, "x.db", &[Migration::Sql("CREATE NONSENSE")], true).unwrap_err();
+        assert!(!was_so_before(&e), "{e}");
+        std::fs::remove_file(p).unwrap();
+    }
 
     #[test]
     fn a_copy_is_kept_before_the_first_change() {

@@ -52,6 +52,8 @@ mod setup {
 
     /// How long the other windows may take to close, when all do.
     const CLOSING: Duration = Duration::from_secs(20);
+    /// How long another setup program may take, when nobody is there to try again.
+    const ANOTHER: Duration = Duration::from_secs(60);
     /// How long a new version may take to show a window.
     const SHOWING: u32 = 90;
 
@@ -166,7 +168,7 @@ mod setup {
         if let Some(pid) = o.wait {
             install::wait_for(pid, Duration::from_secs(60));
         }
-        let _alone = install::alone(&place)?;
+        let _alone = install::alone(&place, if o.silent() { ANOTHER } else { Duration::ZERO })?;
         match o.what {
             What::Switch => return switch(&place, o.then),
             What::Back => return back(&place, o.then),
@@ -349,7 +351,7 @@ mod setup {
         if !failed || unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 {
             return Ok(0);
         }
-        let _alone = install::alone(place)?;
+        let _alone = install::alone(place, ANOTHER)?;
         back(place, Some(Vec::new()))
     }
 

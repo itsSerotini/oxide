@@ -544,6 +544,8 @@ impl std::io::Write for Steps<'_> {
 /// Makes the version that the browser made ready the one in use. `keys`: whose notes count.
 /// Waits up to `most` for Oxide to be closed.
 pub fn switch(place: &Place, keys: &[Vec<u8>], most: Duration) -> Result<Version> {
+    // (Another setup program has done it, and Oxide may run by now: no need to wait for its end.)
+    ensure!(stage::next(&place.dir).join(crate::NOTE).exists(), "no new version is ready");
     let _closed = closed(place, most)?;
     if Trial::read(&place.dir).is_some_and(|t| t.back) {
         finish_back(place)?;
@@ -585,6 +587,7 @@ pub fn self_test(place: &Place) -> Result<()> {
 /// Brings back the version before the one that is on trial, and the profiles as it knew
 /// them. Returns both versions: the one that is back, and the one that is gone.
 pub fn go_back(place: &Place, most: Duration) -> Result<(Version, Version)> {
+    Trial::read(&place.dir).context("no version is on trial")?;
     let _closed = closed(place, most)?;
     let t = Trial::read(&place.dir).context("no version is on trial")?;
     if !t.back {
@@ -881,13 +884,23 @@ pub fn vanish(place: &Place) -> Result<()> {
     Ok(())
 }
 
-/// One setup program at a time changes a place. The file goes when the program ends.
-pub fn alone(place: &Place) -> Result<fs::File> {
+/// One setup program at a time changes a place. The file goes when the program ends. Waits up
+/// to `most` for another one: windows that close or open together each start theirs.
+pub fn alone(place: &Place, most: Duration) -> Result<fs::File> {
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
     let lock = std::env::temp_dir().join(if place.root.is_some() { "oxide-setup-trial.lock" } else { "oxide-setup.lock" });
     let mut o = fs::OpenOptions::new();
     o.write(true).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
-    o.open(lock).context("Oxide's setup program is already running")
+    let until = std::time::Instant::now() + most;
+    loop {
+        match o.open(&lock) {
+            // (5: the other one ends just now, and its file goes.)
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => return r.context("Oxide's setup program is already running"),
+        }
+    }
 }
 
 /// What the browser keeps in its profile.

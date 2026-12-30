@@ -216,8 +216,8 @@ const PROOF: Duration = Duration::from_secs(30);
 
 /// A new version that can't do that is no good here: it ends, and the one before comes back
 /// (`oxide_setup::trial`). Any other goes on without saving.
-fn can_read_the_profile(opened: bool) -> Result<()> {
-    let bad = start::on_trial() && (!opened || oxide_net::schema::failed_on_trial());
+fn can_read_the_profile(readable: bool) -> Result<()> {
+    let bad = start::on_trial() && (!readable || oxide_net::schema::failed_on_trial());
     anyhow::ensure!(!bad, "this version can't use the profile that is there");
     Ok(())
 }
@@ -233,6 +233,7 @@ impl App {
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         // The profile restores the last session, history and bookmarks; without one
         // (no writable folder) everything lives in memory for this run.
+        let mut readable = true;
         let mut profile = Profile::default_dir().and_then(|dir| match Profile::open(&dir) {
             Ok(p) => {
                 tracing::info!(dir = %dir.display(), "profile opened");
@@ -240,10 +241,11 @@ impl App {
             }
             Err(e) => {
                 tracing::warn!(dir = %dir.display(), error = %e, "profile unavailable; nothing will be saved");
+                readable = e.was_so_before();
                 None
             }
         });
-        can_read_the_profile(profile.is_some())?;
+        can_read_the_profile(readable)?;
         let private = self.opening.private;
         let base = if private { profile.take() } else { None };
         // Before anything is read: the last window that closes may still be clearing it.

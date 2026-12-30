@@ -258,6 +258,17 @@ pub enum ProfileError {
     NoWindow,
 }
 
+impl ProfileError {
+    /// Whether the version before couldn't open it either ([`schema::was_so_before`]).
+    pub fn was_so_before(&self) -> bool {
+        match self {
+            Self::Sqlite(e) => schema::was_damaged(e),
+            Self::Schema(e) => schema::was_so_before(e),
+            _ => false,
+        }
+    }
+}
+
 pub struct Profile {
     pub(crate) dir: PathBuf,
     pub(crate) conn: Connection,
