@@ -20,6 +20,7 @@ oxide-gfx.workspace = true
 oxide-net.workspace = true
 oxide-layout.workspace = true
 oxide-html.workspace = true
+oxide-setup.workspace = true
 url.workspace = true
 anyhow.workspace = true
 tracing-subscriber.workspace = true

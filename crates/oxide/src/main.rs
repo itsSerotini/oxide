@@ -28,6 +28,10 @@ fn main() -> anyhow::Result<()> {
             .init();
         std::process::exit(oxide_core::renderer::main());
     }
+    // The setup program asks a new version whether it runs here, before a user sees it.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--self-test") {
+        return self_test();
+    }
     // A private window: nothing it does is told to a log, and neither is what its pages do.
     // (An address from another program never opens one.)
     let private = std::env::args_os().nth(1).is_none_or(|a| a != "--open-link") && std::env::args_os().skip(1).any(|a| a == "--private");
@@ -48,7 +52,7 @@ fn main() -> anyhow::Result<()> {
     // one address of the web or nothing, and never an option.
     if std::env::args_os().nth(1).is_some_and(|a| a == "--open-link") {
         return match link_of(std::env::args_os().skip(2)) {
-            Some(link) => oxide_ui::run_with_options(oxide_ui::Opening { link: Some(link), ..Default::default() }),
+            Some(link) => window(oxide_ui::Opening { link: Some(link), ..Default::default() }),
             None => anyhow::bail!("only an address of the web can be opened"),
         };
     }
@@ -58,12 +62,12 @@ fn main() -> anyhow::Result<()> {
     if let [option, id] = &args[..]
         && option == "--window"
     {
-        return oxide_ui::run_with_options(oxide_ui::Opening { again: Some(id.parse()?), ..Default::default() });
+        return window(oxide_ui::Opening { again: Some(id.parse()?), ..Default::default() });
     }
     let devtools = args.iter().any(|a| a == "--devtools");
     args.retain(|a| a != "--devtools" && a != "--private");
     if !args.iter().any(|a| a.starts_with("--") || a == "-h") {
-        return oxide_ui::run_with_options(oxide_ui::Opening { typed: args, devtools, private, ..Default::default() });
+        return window(oxide_ui::Opening { typed: args, devtools, private, ..Default::default() });
     }
     anyhow::ensure!(!private, "--private is for a window\n{USAGE}");
     let mut url = None;
@@ -113,6 +117,35 @@ fn main() -> anyhow::Result<()> {
     let run = move || dump(&url, &opts);
     let thread = std::thread::Builder::new().name("oxide-dump".into()).stack_size(oxide_css::style::STACK_SIZE).spawn(run)?;
     thread.join().map_err(|_| anyhow::anyhow!("Oxide couldn't process this page"))?
+}
+
+/// Opens a window, after a new version was put in place if one is ready.
+fn window(opening: oxide_ui::Opening) -> anyhow::Result<()> {
+    use oxide_setup::start;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let profile = oxide_core::profile::Profile::default_dir();
+    if start::begin(&args, opening.again.is_none(), profile.as_deref()) == start::Start::Leave {
+        return Ok(());
+    }
+    oxide_net::schema::keep_copies(start::on_trial());
+    oxide_ui::run_with_options(opening)?;
+    anyhow::ensure!(!start::on_trial() || !oxide_net::schema::failed_on_trial(), "this version can't use the profile that is there");
+    start::end();
+    Ok(())
+}
+
+/// Whether this program can show a page here: its process and its script engine start, and
+/// what they make can be laid out. Opens no window and touches no profile.
+fn self_test() -> anyhow::Result<()> {
+    let url = url::Url::parse("data:text/html,<p id=a>no</p><script>a.textContent=[6,7].reduce((x,y)=>x*y)</script>")?;
+    let media = oxide_css::media::MediaContext { width: 800.0, height: 600.0, ..Default::default() };
+    let page = load_with_scripts(url, media, &DumpOptions { settle_ms: 50, ..Default::default() })?;
+    let mut text = oxide_gfx::TextSystem::new();
+    let mut m = oxide_ui::webview::PageMeasurer::new(&mut text);
+    let (list, _) = oxide_layout::layout_document(&page.document, &page.styles, 800.0, 600.0, &mut m, &|_| None);
+    anyhow::ensure!(page.dump(100).contains("42") && list.height > 0.0, "a page doesn't come out right");
+    oxide_core::profile::Profile::in_memory()?;
+    Ok(())
 }
 
 /// The one address another program gave. More than one argument means that the address broke

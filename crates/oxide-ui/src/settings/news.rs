@@ -40,6 +40,8 @@ fn loose(key: &str, value: &str) -> usize {
         "cookies" => &["none", "no-third", "all"],
         "popups" => &["ask", "allow"],
         "autoplay" => &["block", "muted", "allow"],
+        // (Not by site.)
+        "updates.how" => &["auto", "ask", "tell", "never"],
         "notifications" | "clipboard" => &["block", "ask", "allow"],
         _ => &[],
     };
@@ -85,10 +87,12 @@ pub fn of(now: &Settings, then: &Settings) -> Vec<String> {
     if now.bool("blocker.on") && !then.bool("blocker.on") {
         tell("Turned off", Some("the ad blocker".into()));
     }
-    if now.bool("updates.auto") && !then.bool("updates.auto") {
-        tell("Turned off", Some("looking for new versions of Oxide, which close security holes".into()));
+    let how = then.get("updates.how");
+    if loose("updates.how", how) > loose("updates.how", now.get("updates.how")) {
+        tell("New versions of Oxide", some([title("updates.how", how)]).map(|t| t + &because("updates.how", how)));
     }
     for (key, value, what) in [
+        ("updates.channel", "early", "Oxide gets versions that are still tried out"),
         ("passwords.match", "site", "Passwords are offered"),
         ("passwords.plain", "1", "Passwords are filled in"),
         ("passwords.lock", "never", "Passwords stay unlocked"),
@@ -177,7 +181,9 @@ mod tests {
             ("privacy.https", "off", "passwords"),
             ("privacy.popups", "allow", "by themselves"),
             ("blocker.on", "0", "off"),
-            ("updates.auto", "0", "new versions"),
+            ("updates.how", "never", "security holes"),
+            ("updates.how", "ask", "security holes"),
+            ("updates.channel", "early", "tried out"),
             ("blocker.off-sites", "ads.test", "ads.test"),
             ("blocker.lists", "easylist", "EasyPrivacy"),
             ("blocker.own-lists", "https://lists.test/x", "lists.test"),

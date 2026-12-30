@@ -20,6 +20,10 @@ struct Running {
     /// Held as long as it runs.
     lock: std::sync::Mutex<Option<File>>,
     trial: std::sync::atomic::AtomicBool,
+    /// It opens again once it has ended.
+    again: std::sync::atomic::AtomicBool,
+    /// The version that was taken back just now.
+    back: Option<Version>,
 }
 
 /// What comes of a start.
@@ -44,6 +48,31 @@ pub fn installed_in() -> Option<PathBuf> {
 /// Whether this is a new version that hasn't proved itself yet.
 pub fn on_trial() -> bool {
     RUNNING.get().is_some_and(|r| r.trial.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// The user wants the next version now: Oxide opens again after [`end`].
+pub fn open_again() {
+    if let Some(r) = RUNNING.get() {
+        r.again.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The version that didn't work here, if this one has just come back in its place.
+pub fn taken_back() -> Option<Version> {
+    RUNNING.get()?.back
+}
+
+/// How new versions come, as it was chosen while installing: once, for the first start.
+pub fn chosen_updates() -> Option<String> {
+    take_choice(&RUNNING.get()?.dir)
+}
+
+fn take_choice(dir: &Path) -> Option<String> {
+    let file = dir.join(crate::CHOICES);
+    let text = std::fs::read_to_string(&file).ok()?;
+    // (Gone first: what can't be removed would count at every start.)
+    std::fs::remove_file(&file).ok()?;
+    text.lines().find_map(|l| l.strip_prefix("updates ")).map(str::to_string)
 }
 
 /// What is to be done before a window opens.
@@ -81,7 +110,7 @@ mod system {
     use std::time::Duration;
 
     use super::*;
-    use crate::install::{Place, hold_checked, prove};
+    use crate::install::{Place, forget_kept, hold_checked, prove};
     use crate::release::{built_in_keys, this_version};
     use crate::stage;
     use crate::trial::{self, Trial};
@@ -157,7 +186,9 @@ mod system {
                 trial = true;
                 let changed = Trial::change(&dir, |t| {
                     t.starts += u32::from(begins);
-                    if let Some(p) = profile {
+                    if let Some(p) = profile.filter(|p| !t.profiles.iter().any(|q| q == p)) {
+                        // (Before it is noted, and before anything in it changes.)
+                        forget_kept(p);
                         t.add_profile(p);
                     }
                 });
@@ -170,7 +201,10 @@ mod system {
             }
             First::Open { trial: false } => {}
         }
-        let _ = RUNNING.set(Running { dir, lock: std::sync::Mutex::new(lock), trial: AtomicBool::new(trial) });
+        let back = trial::refused(&dir).filter(|v| done && !trial && *v != me);
+        let running =
+            Running { dir, lock: std::sync::Mutex::new(lock), trial: AtomicBool::new(trial), again: AtomicBool::new(false), back };
+        let _ = RUNNING.set(running);
         Start::Go
     }
 
@@ -196,24 +230,33 @@ mod system {
         }
     }
 
-    /// As the process ends, and all it had to save is saved. `again`: Oxide opens again
-    /// afterwards, as the user wants the next version now.
-    pub fn end(again: bool) {
+    /// As the process ends well, and all it had to save is saved.
+    pub fn end() {
         let Some(r) = RUNNING.get() else { return };
+        let again = r.again.load(Ordering::SeqCst);
+        // (Whatever comes in between, the user gets their browser back.)
+        let open = || {
+            if again && let Ok(me) = std::env::current_exe() {
+                let _ = Command::new(me).env(DONE, "1").spawn();
+            }
+        };
         if on_trial() {
             // It ended well, even if there was nothing to see: it was a link for another window.
             let _ = Trial::change(&r.dir, |t| t.starts = 0);
-            return;
+            return open();
         }
         if !stage::next(&r.dir).join(crate::NOTE).exists() {
-            return;
+            return open();
         }
         if let Ok(mut lock) = r.lock.lock() {
             lock.take();
         }
         let last = matches!(trial::alone(&r.dir, Duration::ZERO), Ok(Some(_)));
-        if (last || again) && Trial::read(&r.dir).is_none() {
-            let _ = setup(&r.dir, "--switch", again.then_some(&[]));
+        if (last || again)
+            && let Err(e) = setup(&r.dir, "--switch", again.then_some(&[]))
+        {
+            say(&format!("the setup program can't be started: {e:#}"));
+            open();
         }
     }
 }
@@ -228,7 +271,7 @@ mod system {
 
     pub fn shown() {}
     pub fn proved() {}
-    pub fn end(_: bool) {}
+    pub fn end() {}
 }
 
 pub use system::{begin, end, proved, shown};
@@ -237,6 +280,16 @@ pub use system::{begin, end, proved, shown};
 mod tests {
     use super::*;
     use crate::trial::Trial;
+
+    #[test]
+    fn a_choice_counts_once() {
+        let dir = std::env::temp_dir().join(format!("oxide-choice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(take_choice(&dir), None);
+        std::fs::write(dir.join(crate::CHOICES), "updates ask\n").unwrap();
+        assert_eq!((take_choice(&dir).as_deref(), take_choice(&dir)), (Some("ask"), None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn what_comes_before_a_window() {

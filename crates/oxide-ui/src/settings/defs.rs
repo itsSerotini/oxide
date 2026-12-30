@@ -124,6 +124,15 @@ const LOCK_WARNING: &str = "Your main password then opens your passwords until y
 
 const FOLDER_WARNING: &str = "Files are then kept on another computer, which sees them and that you save them.";
 
+/// (The setup program has the same: `oxide_setup::window::flow::UPDATES`.)
+const UPDATES: &[(&str, &str)] =
+    &[("auto", "Come by themselves"), ("ask", "Ask me first"), ("tell", "Only tell me"), ("never", "Never look for them")];
+
+const UPDATES_WARNING: &str = "New versions close security holes. Without them, pages that attack browsers have an easier time \
+                               with yours, and more so every month.";
+
+const EARLY_WARNING: &str = "They were tried out less than others: something may not work, until the next one comes.";
+
 fn no_warning(_: &str) -> Option<&'static str> {
     None
 }
@@ -218,11 +227,38 @@ fn rows() -> Vec<(Section, Vec<Row>)> {
                     "10",
                 ),
                 (
-                    "updates.auto",
+                    "updates.how",
                     "New versions",
-                    "Look for new versions of Oxide",
-                    "An installed Oxide gets them by itself and asks before it uses them. Off: only when you choose “Check for Updates”.",
+                    "New versions of Oxide",
+                    "An installed Oxide gets them in the background, and uses them once you have closed all its windows. It never restarts by itself.",
                     "update upgrade automatic version",
+                    Choice(UPDATES),
+                    "auto",
+                ),
+                (
+                    "updates.channel",
+                    "New versions",
+                    "Which versions",
+                    "",
+                    "update beta preview channel",
+                    Choice(&[("stable", "Those for everyone"), ("early", "Early ones, too")]),
+                    "stable",
+                ),
+                (
+                    "updates.metered",
+                    "New versions",
+                    "Also over connections that cost by use",
+                    "Those that Windows calls metered. Off: they wait for another connection.",
+                    "update mobile data metered",
+                    Bool,
+                    "0",
+                ),
+                (
+                    "updates.news",
+                    "New versions",
+                    "Say when Oxide was updated",
+                    "Once, with a way to read what is new.",
+                    "update what's new changelog",
                     Bool,
                     "1",
                 ),
@@ -651,6 +687,8 @@ pub fn all() -> &'static [Def] {
         for (section, rows) in rows() {
             for (key, group, title, detail, words, kind, default) in rows {
                 let warn = match key {
+                    "updates.how" => |v: &str| (v != "auto").then_some(UPDATES_WARNING),
+                    "updates.channel" => |v: &str| (v == "early").then_some(EARLY_WARNING),
                     "privacy.https" => |v: &str| (v != "only").then_some(HTTPS_WARNING),
                     "privacy.notifications" => |v: &str| (v == "allow").then_some(NOTICES_WARNING),
                     "privacy.clipboard" => |v: &str| (v == "allow").then_some(CLIPBOARD_WARNING),

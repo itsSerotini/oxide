@@ -59,6 +59,11 @@ pub enum Kind {
     Own(fn(&str) -> bool),
 }
 
+/// How new versions come. Before 0.3.0 it was [`NO_UPDATES`]: off (`0`) or not there. That one is
+/// kept in step in the profile, so that a version before finds it if it comes back.
+const UPDATES: &str = "updates.how";
+const NO_UPDATES: &str = "updates.auto";
+
 /// The most one value may be, in bytes.
 pub const MAX_VALUE: usize = 256 << 10;
 /// The most entries a list may have.
@@ -193,7 +198,9 @@ impl Settings {
         sites: impl IntoIterator<Item = (String, String, String)>,
     ) -> bool {
         let mut new = Settings::default();
+        let mut never = false;
         for (key, value) in values {
+            never |= (key.as_str(), value.as_str()) == (NO_UPDATES, "0");
             let Some(def) = find(&key) else { continue };
             match def.kind.clean(&value) {
                 Some(v) if v != def.default => drop(new.values.insert(key, v)),
@@ -201,12 +208,15 @@ impl Settings {
                 None => tracing::warn!(key, "a damaged setting: the default counts"),
             }
         }
+        if never {
+            new.values.entry(UPDATES.into()).or_insert_with(|| "never".into());
+        }
         for (site, key, value) in sites {
             if let (true, Some(v)) = (names_site(&site), defs::site_kind(&key).and_then(|k| k.clean(&value))) {
                 new.sites.insert((site, key), v);
             }
         }
-        for c in &self.changes {
+        for c in self.changes.iter().filter(|c| !matches!(c, Change::All { key, .. } if key == NO_UPDATES)) {
             new.put(c.clone());
         }
         let differs = new.values != self.values || new.sites != self.sites;
@@ -248,6 +258,12 @@ impl Settings {
 
     fn change(&mut self, change: Change) {
         self.put(change.clone());
+        if let Change::All { key, value } = &change
+            && key == UPDATES
+        {
+            let off = value.as_deref() == Some("never");
+            self.changes.push(Change::All { key: NO_UPDATES.into(), value: off.then(|| "0".into()) });
+        }
         self.changes.push(change);
         self.revision += 1;
     }
@@ -391,6 +407,24 @@ mod tests {
         let rows = [("page.zoom", "huge"), ("page.zoom", "-3"), ("look.mode", "purple"), ("look.corners", "50"), ("from.tomorrow", "1")];
         let s = Settings::of(rows.map(|(k, v)| (k.to_string(), v.to_string())), none());
         assert_eq!((s.number("page.zoom"), s.get("look.mode"), s.number("look.corners")), (100.0, "system", 50.0));
+    }
+
+    #[test]
+    fn who_wanted_no_updates_gets_none() {
+        let rows = |r: &[(&str, &str)]| r.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let how = |r: &[(&str, &str)]| Settings::of(rows(r), none()).get("updates.how").to_string();
+        assert_eq!((how(&[]), how(&[(NO_UPDATES, "0")])), ("auto".into(), "never".into()));
+        assert_eq!(how(&[(NO_UPDATES, "0"), ("updates.how", "ask")]), "ask");
+        // Turned on again it stays so, also for a version before.
+        let mut s = Settings::of(rows(&[(NO_UPDATES, "0")]), none());
+        s.set("updates.how", "auto");
+        s.replace(rows(&[(NO_UPDATES, "0")]), none());
+        assert_eq!(s.get("updates.how"), "auto", "it isn't written yet");
+        let of = |k: &str, v: Option<&str>| Change::All { key: k.into(), value: v.map(Into::into) };
+        assert_eq!(s.take_changes(), [of(NO_UPDATES, None), of("updates.how", None)]);
+        s.set("updates.how", "never");
+        assert_eq!(s.take_changes(), [of(NO_UPDATES, Some("0")), of("updates.how", Some("never"))]);
+        assert_eq!(s.changed().len(), 1);
     }
 
     #[test]

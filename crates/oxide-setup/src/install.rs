@@ -41,7 +41,7 @@ use windows::core::{GUID, HSTRING, Interface};
 use crate::package::Package;
 use crate::release::{Installed, Version};
 use crate::trial::{self, Trial};
-use crate::{BROWSER, CHOICES, FILES, NEXT, PREVIOUS, SETUP, UPDATES, gone, is_update, own_folder, remove_empty, stage};
+use crate::{BROWSER, CHOICES, FILES, GETTING, NEXT, PREVIOUS, SETUP, UPDATES, gone, is_update, own_folder, remove_empty, stage};
 
 /// Where the power may fail: tests let it.
 #[cfg(not(test))]
@@ -50,8 +50,6 @@ fn cut() {}
 use tests::cut;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// The lock of the window that downloads a new version, in `Updates\`.
-pub const GETTING: &str = "getting.lock";
 
 /// Oxide is running, so its files can't be changed.
 #[derive(Debug)]
@@ -628,7 +626,7 @@ pub fn prove(dir: &Path) -> Result<()> {
     Trial::end(dir)?;
     cut();
     trial::forgive(dir)?;
-    t.profiles.iter().for_each(|p| kept_databases(p).iter().for_each(|f| drop(fs::remove_file(f))));
+    t.profiles.iter().for_each(|p| forget_kept(p));
     let old = dir.join(PREVIOUS);
     if own_folder(&old) {
         FILES.iter().for_each(|f| drop(fs::remove_file(old.join(f))));
@@ -651,8 +649,15 @@ fn kept_databases(profile: &Path) -> Vec<PathBuf> {
         .map(|f| f.path())
         .collect();
     all.extend(["Site Data", "Cache"].iter().flat_map(|d| files_in(&profile.join(d))));
-    all.retain(|f| name_of(f).ends_with(&format!(".db{BEFORE}")) || name_of(f).ends_with(&format!(".db{BEFORE}.part")));
+    let is = |n: &str| n.contains(&format!(".db{BEFORE}")) && (n.ends_with(BEFORE) || n.ends_with(".part"));
+    all.retain(|f| is(name_of(f)));
     all
+}
+
+/// Forgets the copies in a profile that a new version opens for the first time: they are of an
+/// earlier trial, and must not come back with this one.
+pub(crate) fn forget_kept(profile: &Path) {
+    kept_databases(profile).iter().for_each(|f| drop(fs::remove_file(f)));
 }
 
 fn restore_profile(profile: &Path) -> Result<()> {

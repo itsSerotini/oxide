@@ -12,6 +12,7 @@ oxide-gfx.workspace = true
 oxide-css.workspace = true
 oxide-net.workspace = true
 oxide-pass.workspace = true
+oxide-setup.workspace = true
 oxide-layout.workspace = true
 oxide-html.workspace = true
 winit.workspace = true

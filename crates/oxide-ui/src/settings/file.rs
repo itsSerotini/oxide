@@ -65,6 +65,11 @@ pub fn read(text: &str, now: &Settings) -> Result<Import, String> {
     let v = parse(text, "settings")?;
     let mut out = Import::default();
     for (key, value) in v.get("values").and_then(Value::as_object).into_iter().flatten() {
+        // (Of an Oxide before 0.3.0.)
+        if key == super::NO_UPDATES {
+            out.values.extend((value == "0").then(|| (super::UPDATES.into(), "never".into())));
+            continue;
+        }
         match find(key).and_then(|d| Some((d, d.kind.clean(value.as_str()?)?))) {
             Some((_, v)) => out.values.push((key.clone(), v)),
             None => out.ignored += 1,

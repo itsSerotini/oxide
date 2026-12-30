@@ -20,6 +20,7 @@ pub mod browser;
 pub mod delta;
 #[cfg(windows)]
 pub mod install;
+pub mod metered;
 pub mod package;
 pub mod release;
 pub mod stage;
@@ -44,6 +45,9 @@ pub const PREVIOUS: &str = "Previous";
 pub const NOTE: &str = "OxideRelease.txt";
 /// What was chosen while installing, for the browser's first start.
 pub const CHOICES: &str = "choices.txt";
+
+/// The lock of the window that downloads a new version, in [`UPDATES`].
+pub const GETTING: &str = "getting.lock";
 
 /// Whether `name` is of something the browser got to become another version.
 pub fn is_update(name: &str) -> bool {

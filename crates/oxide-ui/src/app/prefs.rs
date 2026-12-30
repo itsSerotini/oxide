@@ -71,7 +71,7 @@ pub(super) struct Prefs {
     open: Option<std::fs::File>,
     /// Tabs are kept without the pages they had before.
     pub(super) forget_past: bool,
-    proxy: EventLoopProxy<Wake>,
+    pub(super) proxy: EventLoopProxy<Wake>,
 }
 
 /// A file that every window of a profile holds, to know whether it is the last.
@@ -169,6 +169,15 @@ fn to_clear(s: &mut Settings, p: Option<&Profile>) -> ClearData {
         cache: s.bool("exit.cache"),
         passwords: false,
         range: crate::clear_data::TimeRange::AllTime,
+    }
+}
+
+/// How new versions of Oxide come.
+pub(super) fn wishes(s: &Settings) -> oxide_core::updates::Wishes {
+    oxide_core::updates::Wishes {
+        how: oxide_core::updates::How::of(s.get("updates.how")),
+        early: s.get("updates.channel") == "early",
+        metered: s.bool("updates.metered"),
     }
 }
 
@@ -306,7 +315,7 @@ impl WindowState {
             set_filters(f, s);
         }
         if let Some(u) = &self.shell.update.updates {
-            u.set_automatic(s.bool("updates.auto"));
+            u.set_wishes(wishes(s));
         }
         let folder = Some(s.get("downloads.folder")).filter(|f| !f.is_empty()).map(PathBuf::from);
         self.loader.downloads().set_place(folder.or_else(oxide_core::downloads::default_dir), s.bool("downloads.ask"));

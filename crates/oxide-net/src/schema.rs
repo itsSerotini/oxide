@@ -15,13 +15,37 @@
 //! - A database whose version is newer than this build knows is never touched:
 //!   [`migrate`] returns [`SchemaError::TooNew`] and the caller falls back to memory, so
 //!   an older build can't damage a profile written by a newer one.
+//!
+//! While a new version of Oxide is on trial ([`keep_copies`]) a database is copied before its
+//! first migration, as `<name>.before`. The setup program puts the copies back if the version
+//! has to go (`oxide_setup::install`), and they are removed once it has proved itself. What has
+//! a format of its own inside a database or beside it needs a copy as well when that changes.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, TransactionBehavior};
+
+static KEEP: AtomicBool = AtomicBool::new(false);
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Whether databases are copied before they get a new form: a version of Oxide is on trial.
+pub fn keep_copies(on: bool) {
+    KEEP.store(on, Ordering::SeqCst);
+}
+
+/// Whether a database couldn't be opened since the trial began. A version that can't read the
+/// user's profile hasn't proved itself.
+pub fn failed_on_trial() -> bool {
+    FAILED.load(Ordering::SeqCst)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
+    #[error("no copy of {db} can be kept: {why}")]
+    NotKept { db: &'static str, why: String },
     #[error("{db} has schema version {found}, but this build only knows up to {supported}")]
     TooNew { db: &'static str, found: u32, supported: u32 },
 }
@@ -63,10 +87,22 @@ pub fn version(conn: &Connection) -> rusqlite::Result<u32> {
 /// Run connection-level pragmas such as `journal_mode` before calling this: they
 /// can't run inside the migration transactions.
 pub fn migrate(conn: &mut Connection, db: &'static str, migrations: &[Migration]) -> Result<u32, SchemaError> {
+    let keep = KEEP.load(Ordering::SeqCst);
+    let done = migrate_with(conn, db, migrations, keep);
+    if keep && done.is_err() {
+        FAILED.store(true, Ordering::SeqCst);
+    }
+    done
+}
+
+fn migrate_with(conn: &mut Connection, db: &'static str, migrations: &[Migration], keep: bool) -> Result<u32, SchemaError> {
     let supported = u32::try_from(migrations.len()).expect("migration count fits in u32");
     let found = version(conn)?;
     if found > supported {
         return Err(SchemaError::TooNew { db, found, supported });
+    }
+    if keep && found < supported {
+        copy(conn, db, found).map_err(|why| SchemaError::NotKept { db, why })?;
     }
     let mut at = found;
     while at < supported {
@@ -88,9 +124,99 @@ pub fn migrate(conn: &mut Connection, db: &'static str, migrations: &[Migration]
     Ok(supported)
 }
 
+/// Keeps the database as it is, in one step, unless there is a copy already: the oldest one
+/// is what the version before knew. An empty copy says that there was no database, or none
+/// worth a copy.
+fn copy(conn: &Connection, db: &str, found: u32) -> Result<(), String> {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else { return Ok(()) };
+    let kept = format!("{path}.before");
+    if Path::new(&kept).exists() {
+        return Ok(());
+    }
+    let part = format!("{kept}.part");
+    let as_text = |e: &dyn std::fmt::Display| e.to_string();
+    // (One window at a time. The lock is Windows' own: it goes with who has it.)
+    let gate = std::fs::File::create(&part).map_err(|e| as_text(&e))?;
+    gate.lock().map_err(|e| as_text(&e))?;
+    if Path::new(&kept).exists() {
+        drop(gate);
+        let _ = std::fs::remove_file(&part);
+        return Ok(());
+    }
+    let new = found == 0 && conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).map_err(|e| as_text(&e))? == 0;
+    let whole = format!("{kept}.{}.part", std::process::id());
+    let _ = std::fs::remove_file(&whole);
+    let made = (|| {
+        if new || db == "Cache/http.db" {
+            std::fs::File::create(&whole).map_err(|e| as_text(&e))?;
+        } else {
+            conn.execute("VACUUM INTO ?1", [&whole]).map_err(|e| as_text(&e))?;
+            let there = Connection::open(&whole).and_then(|c| version(&c)).map_err(|e| as_text(&e))?;
+            if there != found {
+                // Another window has changed it just now, so there is a copy, or it needed none.
+                return Err("it is being changed".into());
+            }
+        }
+        std::fs::OpenOptions::new().write(true).open(&whole).and_then(|f| f.sync_all()).map_err(|e| as_text(&e))?;
+        std::fs::rename(&whole, &kept).map_err(|e| as_text(&e))
+    })();
+    let _ = std::fs::remove_file(&whole);
+    drop(gate);
+    let _ = std::fs::remove_file(&part);
+    made
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_is_kept_before_the_first_change() {
+        let dir = std::env::temp_dir().join(format!("oxide-schema-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = || {
+            let mut all: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+            all.sort();
+            all
+        };
+        let open = |name: &str| Connection::open(dir.join(name)).unwrap();
+        // None is needed without a change.
+        let mut c = open("a.db");
+        c.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        migrate_with(&mut c, "a.db", &MIGRATIONS[..1], false).unwrap();
+        c.execute("INSERT INTO t (a) VALUES (7)", []).unwrap();
+        migrate_with(&mut c, "a.db", &MIGRATIONS[..1], true).unwrap();
+        assert!(!files().iter().any(|f| f.contains("before")));
+        // Several windows at once: one copy, of what was there.
+        std::thread::scope(|s| {
+            (0..6).for_each(|_| drop(s.spawn(|| migrate_with(&mut open("a.db"), "a.db", MIGRATIONS, true).unwrap())));
+        });
+        let kept = open("a.db.before");
+        assert_eq!(version(&kept).unwrap(), 1);
+        assert_eq!(kept.query_row("SELECT a FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+        drop(kept);
+        // The first copy stays through later changes.
+        let more = [MIGRATIONS, &[Migration::Sql("CREATE TABLE u (x);")]].concat();
+        assert_eq!(migrate_with(&mut c, "a.db", &more, true).unwrap(), 3);
+        assert_eq!(version(&open("a.db.before")).unwrap(), 1);
+        // There was none, or none worth it.
+        migrate_with(&mut open("new.db"), "new.db", MIGRATIONS, true).unwrap();
+        migrate_with(&mut open("http.db"), "Cache/http.db", &MIGRATIONS[..1], false).unwrap();
+        migrate_with(&mut open("http.db"), "Cache/http.db", MIGRATIONS, true).unwrap();
+        for f in ["new.db.before", "http.db.before"] {
+            assert_eq!(std::fs::metadata(dir.join(f)).unwrap().len(), 0);
+        }
+        assert!(!files().iter().any(|f| f.ends_with(".part")), "{:?}", files());
+        // Without a copy nothing changes.
+        migrate_with(&mut open("b.db"), "b.db", &MIGRATIONS[..1], false).unwrap();
+        std::fs::create_dir(dir.join("b.db.before.part")).unwrap();
+        let e = migrate_with(&mut open("b.db"), "b.db", MIGRATIONS, true).unwrap_err();
+        assert!(matches!(e, SchemaError::NotKept { .. }));
+        assert_eq!(version(&open("b.db")).unwrap(), 1);
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     const MIGRATIONS: &[Migration] = &[
         Migration::Sql("CREATE TABLE IF NOT EXISTS t (a INTEGER NOT NULL);"),

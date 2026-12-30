@@ -17,6 +17,7 @@ use oxide_core::loader::Loader;
 use oxide_core::profile::Profile;
 use oxide_core::windows::{Start, Word};
 use oxide_gfx::{Gfx, Point, Scene};
+use oxide_setup::start;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
@@ -140,6 +141,8 @@ struct WindowState {
     edge: Option<ResizeDirection>,
     cursor: CursorIcon,
     shown: bool,
+    /// When this version, which is new here, has shown that it works.
+    proof_at: Option<Instant>,
     clicks_near: crate::ui::DoubleClick,
     next_blink: Option<Instant>,
     /// When to look for moving pictures nobody sees any more.
@@ -208,6 +211,17 @@ struct WindowState {
     scroll_sent: std::collections::HashMap<oxide_core::TabId, (u64, i64, i64)>,
 }
 
+/// So long a new version has to run to count as one that works.
+const PROOF: Duration = Duration::from_secs(30);
+
+/// A new version that can't do that is no good here: it ends, and the one before comes back
+/// (`oxide_setup::trial`). Any other goes on without saving.
+fn can_read_the_profile(opened: bool) -> Result<()> {
+    let bad = start::on_trial() && (!opened || oxide_net::schema::failed_on_trial());
+    anyhow::ensure!(!bad, "this version can't use the profile that is there");
+    Ok(())
+}
+
 fn theme_from(t: Option<winit::window::Theme>) -> ThemeMode {
     match t {
         Some(winit::window::Theme::Light) => ThemeMode::Light,
@@ -229,6 +243,7 @@ impl App {
                 None
             }
         });
+        can_read_the_profile(profile.is_some())?;
         let private = self.opening.private;
         let base = if private { profile.take() } else { None };
         // Before anything is read: the last window that closes may still be clearing it.
@@ -342,7 +357,14 @@ impl App {
             shell.history_page.finder = oxide_core::past::Finder::new(p.dir(), Arc::new(wake));
         }
         if !private {
-            shell.update.updates = Some(loader.start_updates(shell.settings.bool("updates.auto")));
+            // What was chosen while installing.
+            if profile.is_some()
+                && let Some(how) = start::chosen_updates()
+            {
+                shell.settings.set("updates.how", &how);
+            }
+            shell.update.updates = Some(loader.start_updates(prefs::wishes(&shell.settings)));
+            shell.update.note = start::taken_back().map(crate::updates::Note::TakenBack);
         }
         loader.set_renderer(oxide_core::script::RendererMode::default_for_app());
         // Page layout runs on its own thread; it wakes the event loop when one is ready.
@@ -365,6 +387,8 @@ impl App {
                 let _ = proxy.send_event(Wake);
             }),
         );
+        // (Cookies, storage and the cache are open by now.)
+        can_read_the_profile(true)?;
         window.request_redraw();
         let dir = profile.as_ref().or(base.as_ref()).map(|p| p.dir().to_path_buf());
         self.win = Some(WindowState {
@@ -388,6 +412,7 @@ impl App {
             edge: None,
             cursor: CursorIcon::Default,
             shown: false,
+            proof_at: None,
             clicks_near: Default::default(),
             page_hover: None,
             page_focus: None,
@@ -464,6 +489,14 @@ impl ApplicationHandler<Wake> for App {
         // News of its lists comes this way, and what pages log.
         changed |= w.shell.shield.open || w.shell.devtools.open;
         // So does that of a new version.
+        if w.proof_at.take_if(|at| Instant::now() >= *at).is_some() && !oxide_net::schema::failed_on_trial() {
+            oxide_net::schema::keep_copies(false);
+            if w.shell.settings.bool("updates.news") {
+                w.shell.update.note = Some(crate::updates::Note::Updated(oxide_core::updates::this_version()));
+                changed = true;
+            }
+            std::thread::spawn(start::proved);
+        }
         let version = w.shell.update.updates.as_ref().map(oxide_core::updates::Updates::state);
         changed |= version != w.version;
         w.version = version;
@@ -838,6 +871,16 @@ impl WindowState {
             // Some swapchains will not present to a hidden window; reveal and paint again.
             self.window.set_visible(true);
             self.shown = true;
+            if start::on_trial() {
+                start::shown();
+                self.proof_at = Some(Instant::now() + PROOF);
+                let proxy = self.prefs.proxy.clone();
+                // (Through the window's loop: one that hangs proves nothing.)
+                std::thread::spawn(move || {
+                    std::thread::sleep(PROOF + Duration::from_millis(50));
+                    let _ = proxy.send_event(Wake);
+                });
+            }
             if self.comes_forward {
                 self.window.focus_window();
             }
@@ -1239,28 +1282,36 @@ impl WindowState {
     }
 
     fn update_action(&mut self, a: crate::updates::UpdateAction, event_loop: &ActiveEventLoop) {
-        let Some(updates) = self.shell.update.updates.clone() else { return };
+        use crate::updates::UpdateAction as A;
         let bar = &mut self.shell.update;
-        bar.asked = false;
         // What closes a message says nothing about the new version.
-        let told = bar.problem.take().is_some();
-        if a == crate::updates::UpdateAction::Later {
-            if !told {
-                bar.later = Some(updates.state());
+        let told = bar.problem.take().is_some() || bar.note.take().is_some();
+        let Some(updates) = bar.updates.clone() else { return };
+        match a {
+            A::Later => {
+                if !told && !std::mem::take(&mut bar.asked) {
+                    bar.later = Some(updates.state());
+                }
             }
-            return;
-        }
-        if self.loader.downloads().active() > 0 {
-            bar.problem = Some("Files are still downloading.".into());
-            self.shell.downloads.open = true;
-            return;
-        }
-        match updates.install() {
-            // (The new version can't be put in place before they have closed.)
-            Ok(()) => self.close_all(event_loop, true, Duration::from_secs(3)),
-            Err(e) => {
-                tracing::warn!(error = %e, "the new version can't be started");
-                bar.problem = Some(e);
+            A::Get => {
+                bar.asked = true;
+                updates.get();
+            }
+            A::News(v) => {
+                (bar.asked, bar.later) = (false, Some(updates.state()));
+                self.shell.browser.open_tab(&oxide_core::updates::news_page(v));
+            }
+            A::Silent => drop(self.shell.settings.set("updates.news", "0")),
+            A::Restart => {
+                if self.loader.downloads().active() > 0 {
+                    bar.problem = Some("Files are still downloading.".into());
+                    self.shell.downloads.open = true;
+                    return;
+                }
+                bar.asked = false;
+                // (The new version can't be put in place before they have closed.)
+                start::open_again();
+                self.close_all(event_loop, true, Duration::from_secs(3));
             }
         }
     }
