@@ -84,7 +84,12 @@ impl Gfx {
         let adapter_info = adapter.get_info();
         tracing::info!(name = %adapter_info.name, backend = ?adapter_info.backend, "GPU adapter");
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor { label: Some("oxide device"), ..Default::default() })
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("oxide device"),
+                // (By default the blocks memory is taken in are made for games: 230 MB for a small page.)
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            })
             .await
             .context("request device")?;
 
