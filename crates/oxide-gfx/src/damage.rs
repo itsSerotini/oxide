@@ -4,7 +4,7 @@
 //! as a list of [`Item`]s, and where the next one has the same items in the same order,
 //! the picture stays as it is; only [`Damage::areas`] are painted again. While something
 //! scrolls ([`Scroller`]), its part of the picture is moved first, and compared with the
-//! last scene moved just as far.
+//! last scene moved just as far. Several parts can move at once, each its own way.
 //!
 //! Nothing here is told what changed: sticky headers, videos, animations and overlays all
 //! show up as items that differ.
@@ -18,6 +18,8 @@ use crate::{Color, Quad, Rect, Scene, TextSystem};
 const PX: i32 = 256;
 /// The most areas painted again apart from each other.
 const AREAS: usize = 4;
+/// The most parts moved at once. (Each compares what is in it once more.)
+const MOVING: usize = 4;
 /// Painting again more than this share of the window is no better than all of it.
 const MOST: f64 = 0.7;
 const NONE: i32 = i32::MAX;
@@ -84,6 +86,19 @@ impl Area {
 
     fn with(&self, o: &Area) -> Area {
         Area { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
+    }
+
+    /// What of it isn't in `hole`.
+    fn without(&self, hole: &Area) -> Vec<Area> {
+        let (x0, x1) = (hole.x0.clamp(self.x0, self.x1), hole.x1.clamp(self.x0, self.x1));
+        let (y0, y1) = (hole.y0.clamp(self.y0, self.y1), hole.y1.clamp(self.y0, self.y1));
+        let around = [
+            Area { y1: y0, ..*self },
+            Area { y0: y1, ..*self },
+            Area { x0: self.x0, y0, x1: x0, y1 },
+            Area { x0: x1, y0, x1: self.x1, y1 },
+        ];
+        around.into_iter().filter(|a| a.x0 < a.x1 && a.y0 < a.y1).collect()
     }
 
     fn units(&self) -> Box4 {
@@ -265,14 +280,25 @@ pub(crate) struct Moved {
 /// What makes the last picture into the next one.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Damage {
-    pub moved: Option<Moved>,
+    /// No two of them share a pixel.
+    pub moved: Vec<Moved>,
     /// What to paint again, after moving.
     pub areas: Vec<Area>,
 }
 
 impl Damage {
     pub fn all(size: (u32, u32)) -> Self {
-        Damage { moved: None, areas: vec![Area::all(size)] }
+        Damage { moved: Vec::new(), areas: vec![Area::all(size)] }
+    }
+
+    /// What stays where it is while the others move: with them it is the whole picture, each
+    /// pixel once.
+    pub fn stays(&self, size: (u32, u32)) -> Vec<Area> {
+        let mut out = vec![Area::all(size)];
+        for m in &self.moved {
+            out = out.iter().flat_map(|a| a.without(&m.to)).collect();
+        }
+        out
     }
 
     fn add(&mut self, b: Box4, size: (u32, u32)) {
@@ -320,10 +346,10 @@ impl Damage {
     }
 }
 
-/// The largest part of the window that scrolled since the last frame by whole pixels, and
-/// how far.
-fn scrolled(before: &[Scroller], now: &[Scroller], size: (u32, u32), scale: f32) -> Option<(Box4, Moved)> {
-    let mut best: Option<(Box4, Moved)> = None;
+/// The parts of the window that scrolled since the last frame by whole pixels, and how far: the
+/// largest [`MOVING`] that don't overlap.
+fn scrolled(before: &[Scroller], now: &[Scroller], size: (u32, u32), scale: f32) -> Vec<(Box4, Moved)> {
+    let mut all: Vec<(Box4, Moved)> = Vec::new();
     // Mostly they are the same ones in the same order; else they are looked up. (A page has
     // as many as it likes.)
     let mut places: Option<HashMap<u64, &Scroller>> = None;
@@ -357,8 +383,16 @@ fn scrolled(before: &[Scroller], now: &[Scroller], size: (u32, u32), scale: f32)
         }
         let kept = cut(area, moved(area, (by.0 * PX, by.1 * PX)));
         let Some(to) = (!empty(kept)).then(|| Area::around(kept, size)).flatten() else { continue };
-        if best.as_ref().is_none_or(|(_, m)| m.to.pixels() < to.pixels()) {
-            best = Some((area, Moved { to, by }));
+        all.push((area, Moved { to, by }));
+    }
+    all.sort_by_key(|(_, m)| std::cmp::Reverse(m.to.pixels()));
+    let mut best: Vec<(Box4, Moved)> = Vec::new();
+    for (area, m) in all {
+        if best.iter().all(|(b, _)| empty(cut(*b, area))) {
+            best.push((area, m));
+            if best.len() == MOVING {
+                break;
+            }
         }
     }
     best
@@ -412,31 +446,30 @@ pub(crate) fn compare(
     let mut damage = Damage::default();
     let whole = Area::all(size).units();
     let scrolled = scrolled(scrolled_before, scrolled_now, size, scale);
-    let list = |items: &[Item], by: (i32, i32), kept: Option<Box4>, area: Option<Box4>| -> Vec<(u64, Box4)> {
+    let list = |items: &[Item], by: (i32, i32), kept: Option<Box4>, areas: &[(Box4, Moved)]| -> Vec<(u64, Box4)> {
         let within = |ink: Box4, b: Box4| ink[0] >= b[0] && ink[1] >= b[1] && ink[2] <= b[2] && ink[3] <= b[3];
         items
             .iter()
             .filter_map(|i| {
                 let ink = cut(moved(i.ink, by), kept.unwrap_or(whole));
                 // Around what scrolls, only what reaches out of it counts.
-                (!empty(ink) && area.is_none_or(|a| !within(ink, a))).then(|| (i.key(by, kept), ink))
+                (!empty(ink) && !areas.iter().any(|(a, _)| within(ink, *a))).then(|| (i.key(by, kept), ink))
             })
             .collect()
     };
     let still = (0, 0);
-    let area = scrolled.map(|(area, _)| area);
-    differences(&list(before, still, None, area), &list(now, still, None, area), |ink| damage.add(ink, size));
-    if let Some((area, m)) = scrolled {
+    differences(&list(before, still, None, &scrolled), &list(now, still, None, &scrolled), |ink| damage.add(ink, size));
+    for (area, m) in scrolled {
         let kept = Some(m.to.units());
         let by = (m.by.0 * PX, m.by.1 * PX);
-        differences(&list(before, by, kept, None), &list(now, still, kept, None), |ink| damage.add(ink, size));
+        differences(&list(before, by, kept, &[]), &list(now, still, kept, &[]), |ink| damage.add(ink, size));
         // What came into view.
         let k = m.to.units();
         damage.add([area[0], area[1], area[2], k[1]], size);
         damage.add([area[0], k[3], area[2], area[3]], size);
         damage.add([area[0], k[1], k[0], k[3]], size);
         damage.add([k[2], k[1], area[2], k[3]], size);
-        damage.moved = Some(m);
+        damage.moved.push(m);
     }
     damage.join();
     if damage.pixels() as f64 > Area::all(size).pixels() as f64 * MOST {
@@ -487,13 +520,46 @@ mod tests {
         };
         let at = |y: f32| [Scroller { id: 1, area: frame, at: (0.0, y) }];
         let d = compare((&list(&scene(100.0)), &at(100.0)), (&list(&scene(120.0)), &at(120.0)), SIZE, 1.0);
-        assert_eq!(d.moved, Some(Moved { to: area(0, 0, 200, 80), by: (0, -20) }));
+        assert_eq!(d.moved, [Moved { to: area(0, 0, 200, 80), by: (0, -20) }]);
         assert_eq!(d.areas, [area(0, 0, 200, 10), area(0, 80, 200, 100)]);
         // Not by whole pixels, or somewhere else altogether: nothing to move.
         let half = compare((&list(&scene(100.0)), &at(100.0)), (&list(&scene(120.5)), &at(120.5)), SIZE, 1.0);
-        assert_eq!(half, Damage { moved: None, areas: vec![area(8, 0, 62, 100)] });
+        assert_eq!(half, Damage { moved: Vec::new(), areas: vec![area(8, 0, 62, 100)] });
         let far = compare((&list(&scene(0.0)), &at(0.0)), (&list(&scene(400.0)), &at(400.0)), SIZE, 1.0);
-        assert_eq!((far.moved, far.areas.len()), (None, 1));
+        assert_eq!((far.moved.len(), far.areas.len()), (0, 1));
+    }
+
+    #[test]
+    fn parts_that_move_at_once_each_keep_their_picture() {
+        let (left, right) = (Rect::new(0.0, 0.0, 90.0, 100.0), Rect::new(100.0, 0.0, 100.0, 60.0));
+        let scene = |a: f32, b: f32| {
+            let rows = |frame: Rect, y: f32| (0..20).map(move |i| quad(frame.x + 10.0, i as f32 * 30.0 - y, 50.0, 20.0).clip(frame));
+            let seen = rows(left, a).chain(rows(right, b)).filter(|q| q.covers().is_some_and(|r| r.h > 0.0));
+            seen.collect::<Vec<_>>()
+        };
+        let at = |a: f32, b: f32| [(1, left, a), (2, right, b)].map(|(id, area, y)| Scroller { id, area, at: (0.0, y) });
+        let d = compare((&list(&scene(100.0, 90.0)), &at(100.0, 90.0)), (&list(&scene(110.0, 80.0)), &at(110.0, 80.0)), SIZE, 1.0);
+        let moved = [Moved { to: area(0, 0, 90, 90), by: (0, -10) }, Moved { to: area(100, 10, 200, 60), by: (0, 10) }];
+        assert_eq!(d.moved, moved);
+        // What came into view, and little more.
+        assert!((1900..2200).contains(&d.pixels()), "{:?}", d.areas);
+        // With what stays that is every pixel once.
+        let mut times = vec![0; (SIZE.0 * SIZE.1) as usize];
+        for a in d.stays(SIZE).iter().chain(moved.iter().map(|m| &m.to)) {
+            (a.y0..a.y1).for_each(|y| (a.x0..a.x1).for_each(|x| times[(y * SIZE.0 + x) as usize] += 1));
+        }
+        assert!(times.iter().all(|t| *t == 1));
+        // Of two that overlap the larger one moves.
+        let over = |y: f32| {
+            [Scroller { id: 1, area: left, at: (0.0, y) }, Scroller { id: 2, area: Rect::new(50.0, 0.0, 60.0, 50.0), at: (0.0, y) }]
+        };
+        let found = scrolled(&over(0.0), &over(5.0), SIZE, 1.0);
+        assert_eq!(found.iter().map(|(_, m)| m.to).collect::<Vec<_>>(), [area(0, 0, 90, 95)]);
+        // And no more than so many.
+        let many = |y: f32| {
+            (0..20).map(|i| Scroller { id: i, area: Rect::new(i as f32 * 10.0, 0.0, 10.0, 50.0), at: (0.0, y) }).collect::<Vec<_>>()
+        };
+        assert_eq!(scrolled(&many(0.0), &many(5.0), SIZE, 1.0).len(), MOVING);
     }
 
     #[test]
@@ -501,7 +567,8 @@ mod tests {
         const N: u64 = 50_000;
         let at = |id: u64, y: f32| Scroller { id, area: Rect::new(0.0, 0.0, 100.0, 50.0), at: (0.0, if id == N / 2 { y } else { 0.0 }) };
         let (before, now): (Vec<_>, Vec<_>) = (0..N).map(|id| (at(id, 0.0), at(id, 3.0))).unzip();
-        let moved = scrolled(&before, &now, SIZE, 1.0).map(|(_, m)| m);
+        let first = |a: &[Scroller], b: &[Scroller]| scrolled(a, b, SIZE, 1.0).first().map(|(_, m)| *m);
+        let moved = first(&before, &now);
         assert_eq!(moved, Some(Moved { to: area(0, 0, 100, 47), by: (0, -3) }));
         // One is new in front, others changed places, one has another size.
         let mut other = now.clone();
@@ -509,15 +576,15 @@ mod tests {
         other.insert(0, at(N, 3.0));
         let start = std::time::Instant::now();
         for _ in 0..50 {
-            assert_eq!(scrolled(&before, &other, SIZE, 1.0).map(|(_, m)| m), moved);
-            assert_eq!(scrolled(&other, &before, SIZE, 1.0).map(|(_, m)| m.by), Some((0, 3)));
+            assert_eq!(first(&before, &other), moved);
+            assert_eq!(first(&other, &before).map(|m| m.by), Some((0, 3)));
         }
         // Looking through all of them for each takes 30 s.
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
         let i = N as usize / 2;
         other = now;
         other[i].area.w = 90.0;
-        assert_eq!(scrolled(&before, &other, SIZE, 1.0), None);
+        assert_eq!(first(&before, &other), None);
     }
 
     #[test]
