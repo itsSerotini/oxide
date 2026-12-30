@@ -18,13 +18,8 @@ const BACKGROUND_THREADS: u32 = 4;
 pub fn init() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        // `Intl`'s default locale is `navigator.language`'s.
-        v8::icu::set_default_locale("en-US");
-        // This pass also removes the interruption check of loops it finds short, and in V8
-        // 15.8 it wrongly takes an endless loop around a short one for such (`for (;;) new
-        // Array(1000)`): nothing could stop that script, neither the time limit nor closing
-        // its worker. `limits_tests` has the case; try without the flag after an update.
-        v8::V8::set_flags_from_string("--no-turboshaft-loop-unrolling");
+        v8::icu::set_default_locale(super::start::LOCALE);
+        v8::V8::set_flags_from_string(super::start::FLAGS);
         if let Ok(flags) = std::env::var("OXIDE_V8_FLAGS") {
             v8::V8::set_flags_from_string(&flags);
         }

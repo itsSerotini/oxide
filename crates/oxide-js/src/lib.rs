@@ -40,7 +40,7 @@ use oxide_css::animate::{Effect, Part, Target};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
-use engine::{Engine, Options, Setup, Value};
+use engine::{Engine, Kind, Options, Value};
 
 pub use asks::{FetchHead, FetchPart, HostAnswer};
 pub use blob::Blob;
@@ -57,9 +57,6 @@ pub use permits::{MAX_CLIP, Notice, NoticeEvent, Permit, Power, SiteAsk, SiteSai
 pub use ranges::Ends;
 pub use worker::{WorkerEvent, WorkerHost, WorkerInbox};
 
-const PRELUDE: &str = include_str!("prelude.js");
-const CSSOM: &str = include_str!("cssom.js");
-const ANIMATIONS: &str = include_str!("animations.js");
 /// Scripts that take longer than this (parse, compile and run) are logged at info.
 const SLOW_SCRIPT: Duration = Duration::from_millis(100);
 /// How long the events of databases may go on before others get their turn.
@@ -195,21 +192,8 @@ impl Runtime {
     pub fn with_media(doc: Document, url: Url, media: oxide_css::media::MediaContext) -> Self {
         natives::install(doc, url, (media.width, media.height));
         natives::with(|st| st.prefers = media);
-        let mut engine = Engine::new(Options { loader: Some(Rc::new(modules::Current)), ..Options::default() });
-        // Structured clone and MessagePorts are shared with workers (worker.rs).
-        let scripts = &[
-            (worker::SHARED, "shared.js"),
-            (worker::MESSAGING, "messaging.js"),
-            (worker::NET, "net.js"),
-            (worker::IDB, "idb.js"),
-            (worker::CACHES, "caches.js"),
-            (CSSOM, "cssom.js"),
-            (ANIMATIONS, "animations.js"),
-            (forms::FORMS, "forms.js"),
-            (permits::PERMITS, "permits.js"),
-            (PRELUDE, "prelude.js"),
-        ];
-        if let Err(e) = engine.set_up(Setup { object: "__oxide", natives: natives::natives(), scripts }) {
+        let mut engine = Engine::new(Options { kind: Some(Kind::Page), loader: Some(Rc::new(modules::Current)), ..Options::default() });
+        if let Err(e) = engine.set_up() {
             // A bug in Oxide, not in the page.
             panic!("the web APIs failed: {e}");
         }

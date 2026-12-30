@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use v8::{Global, Local, PinScope};
 
-use super::super::Native;
-use super::{Engine, compile, register, shared, string};
+use super::start::{self, Kind};
+use super::{Engine, compile, shared, snapshot};
 use crate::natives;
 
 /// The page's own realm.
@@ -40,19 +40,14 @@ pub(super) struct Frame {
     realm: Option<u32>,
 }
 
-/// What a page's global objects start with.
-pub(crate) struct Setup {
-    pub object: &'static str,
-    pub natives: Vec<(&'static str, Native, usize)>,
-    /// Scripts that build the web APIs, and their names.
-    pub scripts: &'static [(&'static str, &'static str)],
-}
-
+/// Without a snapshot: the scripts that build the web APIs, compiled once for every realm.
 #[derive(Default)]
-pub(super) struct Prepared {
-    setup: Option<Setup>,
-    /// The scripts, compiled once for every realm.
-    scripts: RefCell<Vec<Global<v8::UnboundScript>>>,
+pub(super) struct Prepared(RefCell<Vec<Global<v8::UnboundScript>>>);
+
+impl Prepared {
+    pub fn forget(&self) {
+        self.0.borrow_mut().clear();
+    }
 }
 
 fn realm_of(context: Local<v8::Context>) -> Option<u32> {
@@ -79,43 +74,60 @@ impl Drop for InRealm {
     }
 }
 
-fn prepare(scope: &mut PinScope, realm: u32) -> Option<()> {
-    let shared = shared(scope);
-    let prepared = shared.prepared.borrow().clone();
-    let setup = prepared.setup.as_ref()?;
-    let context = scope.get_current_context();
-    context.set_slot(Rc::new(Tag(realm)));
-    let object = register(scope, &setup.natives);
-    for (name, f) in FRAME_NATIVES {
-        let f = f(scope)?;
-        let name = string(scope, name);
-        object.set(scope, name.into(), f.into());
+/// A new context, which takes `window` over. What `kind` starts with is in it already if
+/// there is a snapshot.
+pub(super) fn context<'s>(
+    scope: &PinScope<'s, '_, ()>,
+    kind: Option<Kind>,
+    window: Option<Local<'s, v8::Value>>,
+) -> Local<'s, v8::Context> {
+    let options = v8::ContextOptions { global_object: window, ..Default::default() };
+    match kind {
+        Some(kind) if snapshot::usable() => {
+            v8::Context::from_snapshot(scope, kind as usize, options).expect("the snapshot has a context for pages and one for workers")
+        }
+        _ => v8::Context::new(scope, options),
     }
-    let name = string(scope, setup.object);
-    context.global(scope).set(scope, name.into(), object.into());
-    let known = prepared.scripts.borrow().len();
-    for (i, (src, name)) in setup.scripts.iter().enumerate() {
-        let script = if i < known {
-            let s = Local::new(scope, &prepared.scripts.borrow()[i]);
-            s.bind_to_current_context(scope)
-        } else {
-            let s = compile(scope, src, name)?;
-            let unbound = s.get_unbound_script(scope);
-            prepared.scripts.borrow_mut().push(Global::new(scope, unbound));
-            s
-        };
-        script.run(scope)?;
-    }
-    Some(())
 }
 
-type Build = for<'s, 'i> fn(&mut PinScope<'s, 'i>) -> Option<Local<'s, v8::Function>>;
-const FRAME_NATIVES: &[(&str, Build)] = &[
-    ("frameWindow", |s| v8::Function::new(s, frame_window)),
-    ("openFrame", |s| v8::Function::new(s, open_frame)),
-    ("parentWindow", |s| v8::Function::new(s, parent_window)),
-    ("callerWindow", |s| v8::Function::new(s, caller_window)),
-];
+/// Builds the web APIs in the current context, unless the snapshot had them, and tells them
+/// whose they are.
+fn prepare(scope: &mut PinScope, realm: u32) -> Option<()> {
+    let shared = shared(scope);
+    let kind = shared.kind?;
+    if kind == Kind::Page {
+        scope.get_current_context().set_slot(Rc::new(Tag(realm)));
+    }
+    if !snapshot::usable() {
+        start::hide_shared_memory(scope);
+        start::register(scope, kind, snapshot::callbacks(), snapshot::natives_of(kind).into_iter())?;
+        let known = shared.prepared.0.borrow().len();
+        for (i, (src, name)) in kind.scripts().iter().enumerate() {
+            let script = if i < known {
+                let s = Local::new(scope, &shared.prepared.0.borrow()[i]);
+                s.bind_to_current_context(scope)
+            } else {
+                let s = compile(scope, src, name)?;
+                let unbound = s.get_unbound_script(scope);
+                shared.prepared.0.borrow_mut().push(Global::new(scope, unbound));
+                s
+            };
+            script.run(scope)?;
+        }
+    }
+    start::begin(scope)
+}
+
+/// The natives that hand out windows, which only the engine can.
+pub(super) fn frame_natives() -> [(&'static str, v8::FunctionCallback); 4] {
+    use v8::MapFnTo;
+    [
+        ("frameWindow", frame_window.map_fn_to()),
+        ("openFrame", open_frame.map_fn_to()),
+        ("parentWindow", parent_window.map_fn_to()),
+        ("callerWindow", caller_window.map_fn_to()),
+    ]
+}
 
 fn here(scope: &PinScope) -> u32 {
     realm_of(scope.get_current_context()).unwrap_or(PAGE)
@@ -162,14 +174,14 @@ fn caller_window<'s>(scope: &mut PinScope<'s, '_>, _: v8::FunctionCallbackArgume
 }
 
 /// A context for the frame at `key`, taking over its window if it has one.
-fn context_for<'s>(scope: &mut PinScope<'s, '_>, key: Key) -> Local<'s, v8::Context> {
+fn context_for<'s>(scope: &mut PinScope<'s, '_>, kind: Option<Kind>, key: Key) -> Local<'s, v8::Context> {
     let shared = shared(scope);
     let old = shared.frames.borrow_mut().remove(&key);
     let window = old.map(|f| {
         Local::new(scope, &f.context).detach_global();
         Local::new(scope, &f.window).into()
     });
-    let context = v8::Context::new(scope, v8::ContextOptions { global_object: window, ..Default::default() });
+    let context = context(scope, kind, window);
     // Contexts that share a token may use each other's objects. All of an isolate's do:
     // see the module's documentation.
     let page = shared.realms.borrow().get(&PAGE).cloned().expect("the page's realm lives as long as the engine");
@@ -181,14 +193,13 @@ fn context_for<'s>(scope: &mut PinScope<'s, '_>, key: Key) -> Local<'s, v8::Cont
 /// Makes `realm` (whose document is installed) the one the frame at `key` shows.
 fn create(scope: &mut PinScope, realm: u32, key: Key) {
     let shared = shared(scope);
-    let context = context_for(scope, key);
+    let context = context_for(scope, Some(Kind::Page), key);
     let frame = Frame { window: Global::new(scope, context.global(scope)), context: Global::new(scope, context), realm: Some(realm) };
     shared.realms.borrow_mut().insert(realm, frame.context.clone());
     shared.frames.borrow_mut().insert(key, frame);
     let was = natives::switch(realm);
     let ok = {
         let scope = &mut v8::ContextScope::new(scope, context);
-        hide_shared_memory(scope);
         v8::tc_scope!(let tc, scope);
         prepare(tc, realm).is_some()
     };
@@ -198,17 +209,9 @@ fn create(scope: &mut PinScope, realm: u32, key: Key) {
     }
 }
 
-/// Browsers offer shared memory only to pages isolated from other origins, which Oxide
-/// doesn't support.
-pub(super) fn hide_shared_memory(scope: &mut PinScope) {
-    let name = string(scope, "SharedArrayBuffer");
-    scope.get_current_context().global(scope).delete(scope, name.into());
-}
-
 impl Engine {
     /// Builds the page's global object. `Err`: a bug in Oxide, not in the page.
-    pub fn set_up(&mut self, setup: Setup) -> Result<(), String> {
-        *self.shared.prepared.borrow_mut() = Rc::new(Prepared { setup: Some(setup), scripts: RefCell::default() });
+    pub fn set_up(&mut self) -> Result<(), String> {
         self.attempt(|scope| prepare(scope, PAGE))
     }
 
@@ -276,7 +279,7 @@ impl Engine {
         }
         let shared = self.shared.clone();
         let _ = self.attempt(|scope| {
-            let context = context_for(scope, key);
+            let context = context_for(scope, None, key);
             let window = context.global(scope);
             let frame = Frame { window: Global::new(scope, window), context: Global::new(scope, context), realm: None };
             shared.frames.borrow_mut().insert(key, frame);

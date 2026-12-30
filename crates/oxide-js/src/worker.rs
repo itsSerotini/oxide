@@ -29,17 +29,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use crate::asks::{self, FetchPart, HostAnswer};
-use crate::engine::{Call, Cx, Engine, Loader, Memory, Module, Native, Options, Result, Stopper, Value};
+use crate::engine::{Call, Cx, Engine, Kind, Loader, Memory, Module, Native, Options, Result, Stopper, Value};
 use crate::forms::{self, FileId};
 use crate::natives::HostRequest;
 use crate::{IDB_TURN, LogLevel};
-
-pub(crate) const MESSAGING: &str = include_str!("messaging.js");
-pub(crate) const SHARED: &str = include_str!("shared.js");
-pub(crate) const NET: &str = include_str!("net.js");
-pub(crate) const IDB: &str = include_str!("idb.js");
-pub(crate) const CACHES: &str = include_str!("caches.js");
-const WORKER_PRELUDE: &str = include_str!("worker.js");
 
 /// Workers one page may have alive at once.
 const MAX_WORKERS: usize = 64;
@@ -425,23 +418,14 @@ fn run(hub: &Arc<Hub>, mut init: Init, tx: Sender<ToWorker>, rx: Receiver<ToWork
     });
     INBOX.with_borrow_mut(|i| *i = Some(Inbox { rx, left: VecDeque::new() }));
     let modules = Rc::new(Modules::default());
-    let mut engine = Engine::new(Options { loader: Some(modules.clone()), ..Options::default() });
+    let mut engine = Engine::new(Options { kind: Some(Kind::Worker), loader: Some(modules.clone()), ..Options::default() });
     engine.wake_with(Arc::new(move || drop(tx.send(ToWorker::Wake))));
     match hub.lock().workers.get_mut(&id) {
         Some(h) => h.stopper = Some(engine.stopper()),
         // Terminated already.
         None => return,
     }
-    register(&mut engine);
-    let scripts = [
-        (SHARED, "shared.js"),
-        (MESSAGING, "messaging.js"),
-        (NET, "net.js"),
-        (IDB, "idb.js"),
-        (CACHES, "caches.js"),
-        (WORKER_PRELUDE, "worker.js"),
-    ];
-    if let Err(e) = scripts.into_iter().try_for_each(|(src, name)| eval(&mut engine, src, name)) {
+    if let Err(e) = engine.set_up() {
         // A broken worker prelude is a bug in Oxide, not in the page.
         hub.host.log(LogLevel::Error, format!("worker setup failed: {e}"));
         return;
@@ -549,11 +533,6 @@ fn due_timers(now: Instant) -> Vec<u32> {
 fn run_script(engine: &mut Engine, src: &str, name: &str) -> Result<(), String> {
     let script = engine.compile(src, name)?;
     engine.run_reporting(&script, "__oxide_uncaught")
-}
-
-fn eval(engine: &mut Engine, src: &str, name: &str) -> Result<(), String> {
-    let script = engine.compile(src, name)?;
-    engine.run(&script).map(|_| ())
 }
 
 fn run_jobs(engine: &mut Engine) {
@@ -784,7 +763,7 @@ fn info(_: &mut Call) -> Result<Value> {
     Ok(Value::list([Value::from(url), name.into(), nav.into(), module.into()]))
 }
 
-fn register(engine: &mut Engine) {
+pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
     let table: &[(&str, Native, usize)] = &[
         ("log", log, 2),
         ("now", now, 0),
@@ -802,5 +781,5 @@ fn register(engine: &mut Engine) {
         ("uncaught", uncaught, 2),
         ("info", info, 0),
     ];
-    engine.register("__oxide", &[table, crate::asks::NATIVES, crate::text::NATIVES].concat());
+    [table, crate::asks::NATIVES, crate::text::NATIVES].concat()
 }

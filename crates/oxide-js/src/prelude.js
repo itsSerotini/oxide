@@ -10,11 +10,11 @@
   const listeners = new WeakMap();  // target -> Map(type -> [{fn, capture, once}])
   const handlerProps = new WeakMap(); // target -> Map(type -> fn) for `el.onclick = …`
   const compiled = new Map();       // inline handler source -> Function
-  let readyState = O.isInitial() ? 'complete' : 'loading';
+  let readyState = 'loading';
   let currentScript = null;
   // What the realms of same-origin windows ask of each other. Every node leads to its
   // realm's: `foreign(n)` is that of a node from another window.
-  const realm = { id: O.realm(), window: global };
+  const realm = { id: 0, window: global };
   const foreign = (n) => (n !== null && n !== undefined && typeof n.__oxideId === 'number' && n.__oxideRealm !== realm ? n.__oxideRealm : null);
   Object.defineProperty(global, '__oxide_realm', { value: realm });
   const windowRealm = (w) => (w && w.__oxide_realm) || realm;
@@ -4271,7 +4271,6 @@
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     portSend: (port, json, ports, buffers) => O.portSend(port, json, ports, buffers),
     newPortId: () => O.newPortId(),
-    ports: windowRealm(O.parentWindow()).ports,
   });
   delete global.__oxide_messaging;
   const mayStore = () => O.mayStore();
@@ -4288,7 +4287,6 @@
     async persist() { return mayStore(); }
   }
   const { MessagePort, MessageChannel } = messaging;
-  realm.ports = messaging.portTable;
   realm.serialize = messaging.serialize;
   realm.origin = () => O.origin();
   realm.fire = (target, type) => dispatch(target, trusted(new Event(type)));
@@ -4581,7 +4579,7 @@
   // ---------------------------------------------------------------- performance
   // Times are relative to when the page's runtime started, which stands in for the
   // navigation start (the renderer doesn't see the network timings).
-  const timeOrigin = Date.now() - O.now();
+  let timeOrigin = 0;
   const perfEntries = [];
   class PerformanceEntry {
     constructor(name, entryType, startTime, duration, detail) {
@@ -4596,11 +4594,14 @@
   // `performance.timing` (legacy, absolute epoch milliseconds). Fields the renderer
   // can't know are the navigation start; the document lifecycle fills in the rest.
   const timing = {};
-  for (const k of ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'fetchStart',
+  const timingNames = ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'fetchStart',
     'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart',
     'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart',
-    'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'])
-    timing[k] = /^(dom(?!Loading)|load|unload|redirect|secure)/.test(k) ? 0 : timeOrigin;
+    'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
+  const startTiming = () => {
+    timeOrigin = Date.now() - O.now();
+    for (const k of timingNames) timing[k] = /^(dom(?!Loading)|load|unload|redirect|secure)/.test(k) ? 0 : timeOrigin;
+  };
   timing.toJSON = function () { const o = {}; for (const k in this) if (typeof this[k] === 'number') o[k] = this[k]; return o; };
   const perfMark = (k) => { timing[k] = timeOrigin + Math.round(O.now()); };
   const navigationEntry = () => {
@@ -4704,7 +4705,8 @@
   };
   const viewportPx = (i) => Math.floor(O.viewport()[i]);
   // ---------------------------------------------------------------- window
-  const document = wrap(0);
+  const document = Object.create(Document.prototype);
+  setId(document, 0);
   Object.assign(global, {
     window: global, self: global, frames: global, opener: null,
     document, NodeList, HTMLCollection, HTMLFormControlsCollection, HTMLOptionsCollection, RadioNodeList, DOMTokenList, DOMStringMap, ValidityState,
@@ -4833,8 +4835,7 @@
   }
   // `getComputedStyle`: live and read-only. The values come from the cascade, run for the
   // element when a property is read.
-  const computedNames = O.computedNames();
-  for (const n of computedNames) cssProperties.add(n);
+  let computedNames = [];
   for (const n of ['margin', 'padding', 'border', 'background', 'font', 'flex', 'grid', 'gap', 'inset', 'overflow', 'outline', 'transition', 'animation', 'border-radius', 'text-decoration', 'list-style', 'mask-image',
     'columns', 'column-rule', 'grid-row', 'grid-column', 'grid-area', 'grid-template', 'container', 'flex-flow', 'place-content', 'place-items', 'place-self',
     'background-position-x', 'background-position-y', 'inline-size', 'block-size', 'min-inline-size', 'min-block-size', 'max-inline-size', 'max-block-size',
@@ -5057,8 +5058,9 @@
   Object.defineProperty(Window.prototype, Symbol.toStringTag, { value: 'Window', configurable: true });
   // Elements by their `id`, and frames by their `name`, are variables of the window unless
   // it has something else of that name.
+  let begun = false; // it has a document
   const named = (k) => {
-    if (typeof k !== 'string') return undefined;
+    if (typeof k !== 'string' || !begun) return undefined;
     const id = O.namedElement(k);
     if (id === null) return undefined;
     const el = wrap(id);
@@ -5693,10 +5695,6 @@
   };
   global.__oxide_media = () => { mediaChanged(); updateChoices(); };
   global.__oxide_resize = () => { clearTimeout(resizeDue); resizeDue = setTimeout(fireResize, 200); };
-  // Images the parser created load like any other.
-  updateImagesIn(0);
-  // So do media elements, once the page's scripts have run.
-  setTimeout(() => global.__oxide_mediaParsed(), 0);
   let followFragment = true;
   global.__oxide_geometry = () => {
     if (followFragment && readyState !== 'loading') scrollToFragment(false);
@@ -5828,9 +5826,33 @@
     if (type !== 'application/wasm') throw new TypeError("Incorrect response MIME type. Expected 'application/wasm'.");
     return res.arrayBuffer();
   }
-  const { compile, instantiate } = WebAssembly;
-  for (const [name, value] of Object.entries({
-    compileStreaming(source, options) { return wasmBytes(source).then((b) => compile(b, options)); },
-    instantiateStreaming(source, imports, options) { return wasmBytes(source).then((b) => instantiate(b, imports, options)); },
-  })) Object.defineProperty(WebAssembly, name, { value, writable: true, enumerable: true, configurable: true });
+  // (V8 adds `WebAssembly` when it starts, not while the snapshot is made.)
+  const streamWasm = () => {
+    const { compile, instantiate } = WebAssembly;
+    for (const [name, value] of Object.entries({
+      compileStreaming(source, options) { return wasmBytes(source).then((b) => compile(b, options)); },
+      instantiateStreaming(source, imports, options) { return wasmBytes(source).then((b) => instantiate(b, imports, options)); },
+    })) Object.defineProperty(WebAssembly, name, { value, writable: true, enumerable: true, configurable: true });
+  };
+
+  // ---------------------------------------------------------------- the page
+  // Everything above is done once, while Oxide is built, and every page starts with what it
+  // left (engine/v8/start.rs). So it can't ask the natives anything: this can. The engine
+  // calls it when the global object gets its document, and takes it away.
+  global.__oxide_begin = () => {
+    begun = true;
+    streamWasm();
+    realm.id = O.realm();
+    const parent = O.parentWindow();
+    if (parent) messaging.sharePorts(windowRealm(parent).ports);
+    realm.ports = messaging.portTable;
+    if (O.isInitial()) readyState = 'complete';
+    startTiming();
+    computedNames = O.computedNames();
+    for (const n of computedNames) cssProperties.add(n);
+    // Images the parser created load like any other.
+    updateImagesIn(0);
+    // So do media elements, once the page's scripts have run.
+    setTimeout(() => global.__oxide_mediaParsed(), 0);
+  };
 })(globalThis);

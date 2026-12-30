@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 pub use self::v8::Memory;
-pub(crate) use self::v8::{Call, Cx, Engine, Import, Module, Setup, Stopper};
+pub(crate) use self::v8::{Call, Cx, Engine, Import, Kind, Module, Stopper};
 
 /// A native function, called from script.
 pub(crate) type Native = fn(&mut Call) -> Result<Value>;
@@ -21,6 +21,8 @@ pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// How a new [`Engine`] is set up.
 pub(crate) struct Options {
+    /// Whose web APIs [`Engine::set_up`] builds.
+    pub kind: Option<Kind>,
     /// Finds imported modules. Without one, every import fails.
     pub loader: Option<Rc<dyn Loader>>,
     /// How long one task may run script before it's stopped (see [`crate::SCRIPT_BUDGET`]).
@@ -31,7 +33,7 @@ pub(crate) struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { loader: None, budget: crate::SCRIPT_BUDGET, heap_limit: None }
+        Self { kind: None, loader: None, budget: crate::SCRIPT_BUDGET, heap_limit: None }
     }
 }
 

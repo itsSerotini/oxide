@@ -344,17 +344,10 @@
   }
 
   // ---------------------------------------------------------------- location & navigator
-  const info = O.info();
-  const workerHref = String(info[0] || '');
-  const workerName = String(info[1] || '');
-  let navData = {};
-  try {
-    navData = JSON.parse(info[2] || '{}') || {};
-  } catch (_) {
-    navData = {};
-  }
-
-  const locParts = O.urlParts(workerHref, '') || [workerHref, '', '', '', '', '', '', '', 'null'];
+  // Whose worker this is comes later: see `__oxide_begin`.
+  let workerHref = '';
+  let isModule = false;
+  let locParts = [];
 
   class WorkerLocation {
     get href() { return locParts[0]; }
@@ -371,27 +364,7 @@
   const location = new WorkerLocation();
 
   class WorkerNavigator {}
-  const navKeys = Object.keys(navData);
-  for (let i = 0; i < navKeys.length; i++) {
-    const key = navKeys[i];
-    // Never expose locks or serviceWorker so feature checks accurately see them absent.
-    if (key === 'locks' || key === 'serviceWorker') continue;
-    const raw = navData[key];
-    const value = Array.isArray(raw) ? Object.freeze(raw.slice()) : raw;
-    Object.defineProperty(WorkerNavigator.prototype, key, {
-      get() { return value; },
-      enumerable: true,
-      configurable: true,
-    });
-  }
   const navigator = new WorkerNavigator();
-
-  const isSecureContext =
-    location.protocol === 'https:' ||
-    location.hostname === 'localhost' ||
-    location.hostname === '127.0.0.1' ||
-    location.hostname === '[::1]' ||
-    location.origin.startsWith('https://');
 
   // ---------------------------------------------------------------- URL
   let blobUrls = 0;
@@ -452,7 +425,7 @@
   const { FileReader, FileReaderSync } = files.readers({ EventTarget, ProgressEvent, dispatch: (t, ev) => { ev.isTrusted = true; dispatch(t, ev); }, base64: (b) => btoa(files.byteString(b)) });
 
   // ---------------------------------------------------------------- performance
-  const workerTimeOrigin = O.timeOrigin();
+  let workerTimeOrigin = 0;
   const perfEntries = [];
 
   function makePerfEntry(name, entryType, startTime, duration, detail) {
@@ -643,7 +616,7 @@
   }
 
   function importScripts(...urls) {
-    if (info[3]) throw new TypeError("Failed to execute 'importScripts': module workers use import.");
+    if (isModule) throw new TypeError("Failed to execute 'importScripts': module workers use import.");
     for (let i = 0; i < urls.length; i++) {
       const err = O.importScript(String(urls[i]));
       if (typeof err === 'string') {
@@ -668,11 +641,8 @@
     StorageManager,
     PromiseRejectionEvent,
     self: global,
-    name: workerName,
     location,
     navigator,
-    origin: location.origin,
-    isSecureContext,
     WorkerGlobalScope,
     DedicatedWorkerGlobalScope,
     WorkerLocation,
@@ -714,9 +684,6 @@
   for (let i = 0; i < globalNames.length; i++) {
     def(global, globalNames[i], globals[globalNames[i]]);
   }
-
-  // As in pages, only where nobody can have changed the scripts on their way.
-  if (isSecureContext) def(global, 'caches', cacheApi.caches);
 
   for (const type of Object.keys(globalHandlers)) {
     Object.defineProperty(global, 'on' + type, {
@@ -783,4 +750,30 @@
 
   // Set prototype last so global inherits EventTarget methods cleanly.
   Object.setPrototypeOf(global, DedicatedWorkerGlobalScope.prototype);
+
+  // Everything above is done once, while Oxide is built, and every worker starts with what
+  // it left (engine/v8/start.rs). So it can't ask the natives anything: this can. The
+  // engine calls it once the worker is there, and takes it away.
+  global.__oxide_begin = () => {
+    const [href, name, nav, module] = O.info();
+    workerHref = String(href || '');
+    isModule = !!module;
+    workerTimeOrigin = O.timeOrigin();
+    locParts = O.urlParts(workerHref, '') || [workerHref, '', '', '', '', '', '', '', 'null'];
+    let navData = {};
+    try { navData = JSON.parse(nav || '{}') || {}; } catch (_) { /* an empty one */ }
+    for (const [key, raw] of Object.entries(navData)) {
+      // Never expose locks or serviceWorker so feature checks accurately see them absent.
+      if (key === 'locks' || key === 'serviceWorker') continue;
+      const value = Array.isArray(raw) ? Object.freeze(raw.slice()) : raw;
+      Object.defineProperty(WorkerNavigator.prototype, key, { get() { return value; }, enumerable: true, configurable: true });
+    }
+    const isSecureContext = location.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
+      || location.origin.startsWith('https://');
+    def(global, 'name', String(name || ''));
+    def(global, 'origin', location.origin);
+    def(global, 'isSecureContext', isSecureContext);
+    // As in pages, only where nobody can have changed the scripts on their way.
+    if (isSecureContext) def(global, 'caches', cacheApi.caches);
+  };
 })(globalThis);

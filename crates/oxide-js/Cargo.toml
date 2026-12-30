@@ -27,3 +27,7 @@ windows-sys.workspace = true
 
 [lints]
 workspace = true
+
+# build.rs makes the snapshot pages start from.
+[build-dependencies]
+v8.workspace = true

@@ -14,7 +14,7 @@ globalThis.__oxide_messaging = function (env) {
 
   // Local port id -> MessagePort owned by this engine.
   // Same-origin windows share theirs, so a port works in whichever it was sent to.
-  const portTable = env.ports || new Map();
+  let portTable = new Map();
 
   // Fixed whitelist so untrusted payloads can never index globalThis.
   const VIEW_LIST = [
@@ -743,6 +743,8 @@ globalThis.__oxide_messaging = function (env) {
     MessageChannel,
     deliverPortMessage,
     transferList,
-    portTable,
+    get portTable() { return portTable; },
+    // A frame has one with the page it is in.
+    sharePorts(table) { portTable = table; },
   };
 };
