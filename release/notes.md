@@ -1,6 +1,8 @@
 Oxide's third release, corrected: a proper installer, updates that come by themselves, and modern CSS.
 
-**What 0.3.1 corrects:** updating from 0.1.0 or 0.2.0 to 0.3.0 ended with the message "Oxide couldn't be updated", although it had worked. If you saw it, nothing is wrong with your Oxide: close the message, and this version comes by itself. Everything below is new since 0.2.0.
+**What 0.3.2 corrects:** on a slow or busy computer, Oxide could think that a new version doesn't work there. An update then went back to the version before, and the setup program reported a failure although everything was in place. If that happened to you, this version comes by itself; there is nothing you have to do.
+
+**What 0.3.1 corrected:** updating from 0.1.0 or 0.2.0 to 0.3.0 ended with the message "Oxide couldn't be updated", although it had worked. If you saw it, nothing is wrong with your Oxide: close the message, and this version comes by itself. Everything below is new since 0.2.0.
 
 **This is still an early version.** Many pages work well, others don't yet. Please don't rely on it for banking or anything else that matters.
 

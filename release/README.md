@@ -124,3 +124,5 @@ has to keep a copy, too.
 Browsers before 0.3.0 start the new package from Oxide's own `Updates\` folder, and wait for it with `--update`. A trial of that way has to start it from there, too: 0.3.0 was tried from another folder, and the fault it had there showed only once it was published. `tests/whole_way.rs` does it right.
 
 Scripts close a trial window by its title, `Oxide`, with `WM_CLOSE`. `taskkill` without `/F` can miss a minimized one, and the window library keeps a visible helper window without a title: closing that one does nothing.
+
+The self-test decides whether a new version is kept, so it has to pass on a computer that has no time for it. In 0.3.0 and 0.3.1 it waited 50 ms after the page's last change, and under full load 123 of 124 failed. `crates/oxide/tests/self_test.rs` starts many at once. Before a release, run `oxide --self-test` of the package while something large is being built.

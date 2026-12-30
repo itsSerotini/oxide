@@ -33,7 +33,7 @@ fn main() {
 mod setup {
     use std::ffi::OsString;
     use std::fs::File;
-    use std::io::BufReader;
+    use std::io::{BufReader, Write};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::rc::Rc;
@@ -100,7 +100,10 @@ mod setup {
             act(o)
         });
         result.unwrap_or_else(|e| {
-            if !silent {
+            if silent {
+                // For whoever started it from a script and keeps what it says.
+                let _ = writeln!(std::io::stderr(), "{e:#}");
+            } else {
                 let _ = window::tell("That didn't work", &format!("{e:#}."));
             }
             if e.is::<InUse>() { 2 } else { 1 }

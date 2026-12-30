@@ -139,7 +139,9 @@ fn window(opening: oxide_ui::Opening) -> anyhow::Result<()> {
 fn self_test() -> anyhow::Result<()> {
     let url = url::Url::parse("data:text/html,<p id=a>no</p><script>a.textContent=[6,7].reduce((x,y)=>x*y)</script>")?;
     let media = oxide_css::media::MediaContext { width: 800.0, height: 600.0, ..Default::default() };
-    let page = load_with_scripts(url, media, &DumpOptions { settle_ms: 50, ..Default::default() })?;
+    // (Waits for what the script writes, not for a time: on a busy computer it comes late, and
+    // a version that fails this is taken back. The setup program gives up after a minute.)
+    let page = load_with_scripts(url, media, &DumpOptions { until: Some("42"), timeout_s: 45, ..Default::default() })?;
     let mut text = oxide_gfx::TextSystem::new();
     let mut m = oxide_ui::webview::PageMeasurer::new(&mut text);
     let (list, _) = oxide_layout::layout_document(&page.document, &page.styles, 800.0, 600.0, &mut m, &|_| None);
@@ -173,6 +175,8 @@ struct DumpOptions {
     filters: Option<std::path::PathBuf>,
     /// How long the page must stay unchanged to count as settled.
     settle_ms: u64,
+    /// Settled is a page that shows this text, and no other.
+    until: Option<&'static str>,
     /// Overall time limit for loading (all navigations together).
     timeout_s: u64,
     /// Follow navigations the page's scripts ask for, as a tab would.
@@ -194,6 +198,7 @@ impl Default for DumpOptions {
             click: None,
             eval: Vec::new(),
             settle_ms: 1500,
+            until: None,
             timeout_s: 30,
             follow: true,
             net: false,
@@ -279,7 +284,11 @@ fn load_with_scripts(
             frames.sync(tab, nav, p, &mut loader);
             tell_geometry(&loader, tab, p, &media, &mut text, &mut laid_out);
         }
-        if page.is_some() && last_change.elapsed() > settle {
+        let settled = |p: &oxide_core::page::Page| match opts.until {
+            Some(text) => p.dump(opts.lines).contains(text),
+            None => last_change.elapsed() > settle,
+        };
+        if page.as_ref().is_some_and(|p| settled(p)) {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
