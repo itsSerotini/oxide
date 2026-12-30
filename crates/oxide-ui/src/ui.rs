@@ -270,6 +270,8 @@ pub struct Ui<'a> {
     pub wants_redraw: bool,
     /// The time pages' animations are at ([`oxide_css::animate::clock`]).
     pub clock: f64,
+    /// Small things that move for ever are painted less often than the screen can show.
+    pub calm: bool,
     /// Whether they move, and when they next do.
     animates: bool,
     wake: Option<f64>,
@@ -307,6 +309,7 @@ impl<'a> Ui<'a> {
             drag_regions: Vec::new(),
             wants_redraw: false,
             clock: oxide_css::animate::clock(),
+            calm: true,
             animates: false,
             wake: None,
         }

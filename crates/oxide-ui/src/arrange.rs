@@ -42,6 +42,7 @@ pub enum Do {
     Pin(TabId, bool),
     Mute(TabId),
     Duplicate(TabId),
+    Sleep(TabId),
     Close(TabId),
     CloseOthers(TabId),
     NewGroup(TabId),
@@ -186,6 +187,9 @@ impl Menu {
                         let (label, icon) = if tab.muted { ("Unmute Tab", Icon::Volume) } else { ("Mute Tab", Icon::VolumeOff) };
                         rows.push(row(label, icon, Do::Mute(t)));
                         rows.push(row("Duplicate Tab", Icon::Copy, Do::Duplicate(t)));
+                        if b.can_sleep(t) {
+                            rows.push(row("Put to Sleep", Icon::Moon, Do::Sleep(t)));
+                        }
                         rows.push(row("Move to Group", Icon::Folder, Do::Part(Part::Groups)));
                         if tab.group.is_some() {
                             rows.push(row("Take Out of Group", Icon::ArrowLeft, Do::LeaveGroup(t)));
@@ -737,6 +741,7 @@ pub fn apply(shell: &mut Shell, what: Do) {
             }
         }
         Do::Duplicate(t) => b.duplicate(t),
+        Do::Sleep(t) => b.put_to_sleep(t),
         Do::Close(t) => {
             b.set_pinned(t, false);
             b.close_tab(t);

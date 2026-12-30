@@ -381,6 +381,13 @@ pub fn layout_for(
     cache.get(&tab).filter(|c| c.nav == nav).map(|c| c.list.clone())
 }
 
+/// Up to this size (px), what moves for ever is a dot or a spinner, not a picture of its own.
+const LITTLE: f32 = 96.0;
+/// Seconds between two frames of a little thing that only changes its looks, and of one that
+/// moves.
+const PULSE: f64 = 1.0 / 30.0;
+const SPIN: f64 = 1.0 / 60.0;
+
 /// Has frames painted while something in a page that was just painted needs another layout
 /// to move on, or when it next will.
 pub fn keep_moving(ui: &mut Ui, cache: &mut HashMap<TabId, CachedLayout>, tab: TabId, page: &Page, frame: Rect, s: &Scrolled<'_>) {
@@ -393,18 +400,20 @@ pub fn keep_moving(ui: &mut Ui, cache: &mut HashMap<TabId, CachedLayout>, tab: T
     let moving: HashSet<NodeId> = page.animations.targets().map(|t| t.node).collect();
     let v = ui.clip().intersect(&frame);
     let view = oxide_layout::Rect::new(v.x, v.y, v.w, v.h);
-    let mut shown = HashSet::new();
+    let mut shown: HashMap<NodeId, f64> = HashMap::new();
     // (Generated content goes by its element. What something else moves counts as in view.)
     let effects = &c.list.effects;
     for r in g.hits.iter().chain(&g.boxes).chain(&g.inlines).filter(|r| moving.contains(&r.node)) {
         let at = r.space.map_or(Placed::UNMOVED, |i| placed[i as usize]);
         let on_screen = at.bounds(r.rect).translate(frame.x - s.page.0, frame.y - s.page.1);
         if !effects.is_empty() || r.rect.w <= 0.0 || r.rect.h <= 0.0 || on_screen.intersects(&view) {
-            shown.insert(r.node);
+            let little = ui.calm && effects.is_empty() && r.rect.w <= LITTLE && r.rect.h <= LITTLE;
+            let step = if little { PULSE } else { 0.0 };
+            shown.entry(r.node).and_modify(|s| *s = s.min(step)).or_insert(step);
         }
     }
-    let next = page.animations.next_layout(ui.clock, |n| shown.contains(&n));
-    c.in_view = Some(shown);
+    let next = page.animations.next_layout(ui.clock, |n| shown.get(&n).copied());
+    c.in_view = Some(shown.into_keys().collect());
     ui.animate_at(next);
 }
 
@@ -1091,7 +1100,12 @@ pub fn paint(
                         all.is_some_and(|r| far(r).translate(o.0, o.1).intersects(&view))
                     };
                     if !e.of.moves || places.iter().any(|t| seen(*t)) || on_way() {
-                        ui.animate_at(next);
+                        let all = places.iter().map(|t| area(*t)).reduce(|a, b| a.union(&b)).unwrap_or(e.bounds);
+                        let little = all.w <= LITTLE && all.h <= LITTLE;
+                        let calm = ui.calm && little && page.animations.is_endless(e.of.target, ui.clock);
+                        let step = if e.of.moves { SPIN } else { PULSE };
+                        let then = calm.then(|| oxide_css::animate::calmly(ui.clock, step));
+                        ui.animate_at(next.map(|n| then.map_or(n, |t| n.max(t))));
                     }
                 }
                 let opacity = if e.of.fades { now.map_or(1.0, |n| n.opacity) } else { 1.0 };

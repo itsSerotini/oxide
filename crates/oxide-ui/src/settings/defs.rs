@@ -311,6 +311,15 @@ fn rows() -> Vec<(Section, Vec<Row>)> {
                 ),
                 ("look.motion-speed", "Motion", "Speed of motion", "", "animation fast slow", number(25.0, 400.0, 25.0, "%"), "100"),
                 (
+                    "look.calm",
+                    "Motion",
+                    "Draw little endless animations less often",
+                    "A dot that pulses all day, 30 times a second; one that turns, 60 times. Saves power.",
+                    "animation spinner battery energy frame rate",
+                    Bool,
+                    "1",
+                ),
+                (
                     "look.pages",
                     "Theme",
                     "Pages are told to be",
