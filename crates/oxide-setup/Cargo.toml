@@ -55,3 +55,7 @@ resvg.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "whole_way"
+harness = false

@@ -25,18 +25,21 @@ pub fn ready(dir: &Path, keys: &[Vec<u8>]) -> Option<(Edition, Vec<u8>)> {
     Some((Edition::read(&note, keys).ok()?, note))
 }
 
-/// Takes away what is in `Next\`, the note first.
+/// Takes away what is in `Next\`, the note first: without it, the rest is nothing. All that can
+/// go does, also when a file is in use: the setup program there, while it runs.
 pub fn clear(dir: &Path) -> std::io::Result<()> {
     let next = next(dir);
     if !crate::own_folder(&next) {
         return Ok(());
     }
     let part = format!("{NOTE}.new");
-    for name in [NOTE, &part].into_iter().chain(FILES) {
-        crate::gone(fs::remove_file(next.join(name)))?;
+    crate::gone(fs::remove_file(next.join(NOTE)))?;
+    let mut done = Ok(());
+    for name in [&part[..]].into_iter().chain(FILES) {
+        done = done.and(crate::gone(fs::remove_file(next.join(name))));
     }
     crate::remove_empty(&next);
-    Ok(())
+    done
 }
 
 /// What goes through is counted and hashed.
