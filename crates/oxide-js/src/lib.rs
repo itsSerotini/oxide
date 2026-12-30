@@ -20,7 +20,7 @@ mod forms;
 mod geometry;
 pub mod idb;
 mod input;
-mod measure;
+pub mod measure;
 mod modules;
 mod motion;
 mod natives;

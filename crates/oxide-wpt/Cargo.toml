@@ -12,6 +12,7 @@ oxide-core.workspace = true
 oxide-css.workspace = true
 oxide-gfx.workspace = true
 oxide-html.workspace = true
+oxide-js.workspace = true
 oxide-layout.workspace = true
 oxide-net.workspace = true
 oxide-ui.workspace = true

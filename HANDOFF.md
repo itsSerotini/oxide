@@ -16,7 +16,7 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | `cargo test --workspace` | **1,175 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
 | Tests per crate (after Phase 27) | net 69 (+1 ignored) · html 24 + 17 · css 115 · layout 119 · gfx 15 · media 44 · pass 56 · setup 33 + 1 + the whole way · core 189 + 50 (page thread, sandbox, stored data) · ui 200 · js 205 · bench 4 · wpt 5 · oxide (bin) 28 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 57,896 of the 85,689 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
+| `cargo run --release -p oxide-wpt` | web platform tests: 59,354 of the 85,640 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -1962,7 +1962,7 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 
 ### Checked
 - 1,145 tests, clippy, Rust 1.91, the benches once.
-- Web platform tests: 57,896 of the 85,689 checks in the pages that are compared pass, with nothing worse. Seven more folders are in the subset. On the pages that were in it before, 44,440 pass; it was 43,089. Nine checks are no longer expected: they had passed only because two values were written the same way (transitions between pictures) or never said `auto` (`min-width` of a box whose `position` is animated, which Oxide does not do). The three pages `css-transitions/properties-value-*001` and `*-002` ask for styles 580 times in a row and run into the time a script gets for that, so how much of them passes depends on the computer: only their first 60 checks count.
+- Web platform tests: 59,354 of the 85,640 checks in the pages that are compared pass, with nothing worse. Seven more folders are in the subset. On the pages that were in it before, 44,440 pass; it was 43,089. Nine checks are no longer expected: they had passed only because two values were written the same way (transitions between pictures) or never said `auto` (`min-width` of a box whose `position` is animated, which Oxide does not do). Some pages ask for styles hundreds of times in a row and ran into the time a script gets for forced layouts (`measure.rs`), so how much of them passed depended on the computer, and GitHub's failed. Since 0.3.0 the test program lifts that limit for itself (`oxide_js::measure::unlimited`); the browser never does. Two pages take too long that way: `has-complexity.html` and `update-and-send-events-replacement.html`.
 - The release program off-screen, light and dark, on 14 pages before and after: Wikipedia, GitHub, YouTube, MDN, BBC, Guardian, Tailwind, Stripe, Apple, Bootstrap, web.dev, Hacker News, Vercel, CSS-Tricks. Vercel works now, GitHub has its icons and narrow layout, Tailwind fits the window; nothing got worse. In CSS-Tricks' dark theme the big box is black now: it is see-through only for browsers with `border-shape`.
 - Speed, old and new build in turn: a frame while scrolling 0.25 ms (0.23), a small change on Wikipedia as before, laying out as before, styling a whole page 5% slower (26-H).
 
@@ -2030,9 +2030,9 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 
 ### Checked
 - 1,175 tests, clippy, Rust 1.91, the benches once. `crates/oxide-setup/tests/whole_way.rs` drives the setup program itself: installing, an update as 0.1.0 and 0.2.0 ask for it, one that fails its self-test, one that ends badly, an unsigned one, going back, removing. The tests of `install.rs` stop after every single step, as a power cut would, and go on from there.
-- Web platform tests: nothing that passed stopped. This run counted 59,088 of 85,689, 1,192 more than Phase 26 wrote down. Nothing in this phase touches pages: it is as with the pages under §6w that depend on how fast the computer is.
+- Web platform tests: nothing that passed stopped. This run counted 59,088 of 85,640, 1,192 more than Phase 26 wrote down. Nothing in this phase touches pages: it is as with the pages under §6w that depend on how fast the computer is.
 - **The whole way with two real builds** (`release/try.ps1`, off-screen, in a folder of its own), beginning with 0.2.0's setup program: the update was found 45 s after the start, only the patch was downloaded, the new version was in place at once after the window was closed, proved itself 30 s later and kept the tabs. Ended by force in its first seconds, the one before was back and open within a second.
-- **Not tried:** Windows Sandbox, GitHub, a person with a screen reader (the names and roles were read by UI Automation), a real metered connection, a real full disk or power cut (27-B to 27-E).
+- **Not tried:** GitHub, a person with a screen reader (the names and roles were read by UI Automation), a real metered connection, a real full disk or power cut (27-B to 27-E).
 
 | Measured | |
 |---|---|

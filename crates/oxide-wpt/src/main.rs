@@ -53,6 +53,7 @@ struct Options {
 
 fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--renderer") {
+        oxide_js::measure::unlimited();
         std::process::exit(oxide_core::renderer::main());
     }
     tracing_subscriber::fmt()

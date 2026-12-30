@@ -166,8 +166,12 @@ function Open-Browser([string]$Page) {
 }
 
 function Close-Browser {
-    foreach ($w in Get-Window) { taskkill /PID $w.ProcessId | Out-Null }
-    Wait-Until 'its windows are closed' 30 { -not (Get-Window) }
+    # (Asked again: one that has just started may not have its window yet.)
+    Wait-Until 'its windows are closed' 60 {
+        $there = @(Get-Window)
+        foreach ($w in $there) { cmd /c "taskkill /PID $($w.ProcessId) >nul 2>&1"; Start-Sleep 2 }
+        -not $there
+    }
 }
 
 function Save-Picture([string]$Name) {

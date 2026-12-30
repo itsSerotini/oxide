@@ -1,32 +1,28 @@
-Oxide's second release: passwords, private windows, find in page, and many more pages that work.
+Oxide's third release: a proper installer, updates that come by themselves, and modern CSS.
 
 **This is still an early version.** Many pages work well, others don't yet. Please don't rely on it for banking or anything else that matters.
 
 **New**
-- **Passwords.** Oxide keeps, fills and makes them, locked on your computer. Bring yours along from another browser or manager as a CSV file, set a main password if you like, or use KeePassXC instead (tried so far only against a stand-in for it).
-- **Private windows** that forget everything when you close them, except files you download and bookmarks you make.
-- **Find in page**, a history you can search and clean up, and bookmarks in folders or on a bar.
-- **Tabs you can arrange:** pin them, group them by name and colour, drag them, and keep things apart in workspaces.
-- **Sites have to ask** before they show notifications or read what you copied.
+- **A setup window** in Oxide's own look, with one button to install. Behind *Options*: the folder, shortcuts, the default browser, and how updates come.
+- **Updates by themselves.** Oxide gets new versions in the background and uses them once you have closed all its windows. It never restarts on its own. In the settings you can choose to be asked first, only told, or neither.
+- **A way back.** If a new version doesn't start on your computer, the one before returns, with your tabs, passwords and settings as they were.
+- **Smaller updates.** From this version on, only what changed is downloaded, and never over a metered connection unless you allow it.
 
 **Pages**
-- Forms work with files, sliders, colours, dates and lists.
-- Moving pictures, AVIF, and pictures in the right size and shape; those missing on Wikipedia are there.
-- Sites can keep data for later (IndexedDB, Cache API), and workers can use the network.
-- The ad blocker also takes tracking parameters out of addresses.
-
-**Safer**
-- An update installs exactly the file that was checked.
-- Web fonts are unpacked in the page's locked-in process.
+- Sites are told correctly what Oxide can do and how wide a box is (`@supports`, container queries), so more of them show their real design.
+- Turned, slanted and mirrored boxes are drawn, clicked and scrolled where they are seen.
+- Better grids, text in columns, numbered counters, style layers, and animations that scripts control.
 
 **Good to know**
-- If you have 0.1.0, Oxide offers you this version by itself. You can't go back to 0.1.0 with the same profile afterwards.
-- Your passwords are only on this computer; there is no sync yet.
-- Windows Hello and connecting to the real KeePassXC haven't been tried by hand yet. If something is wrong there, please [open an issue](https://github.com/itsSerotini/oxide/issues).
+- **If you have 0.1.0 or 0.2.0**, Oxide finds this version by itself and asks you to restart. That is the last time it has to ask. Once 0.3.0 works on your computer, you can't go back to an older version with the same profile.
+- If you had turned off looking for new versions, that stays so.
+- Not there yet: turning in 3D, nested CSS rules, conic gradients.
+- On a computer you share, keep the folder the installer suggests: others may be able to change one like `C:\Oxide`.
+- If something is wrong, please [open an issue](https://github.com/itsSerotini/oxide/issues).
 
 **Installing**
 - For Windows 11, 64 bit. Download `OxideSetup.exe` below and open it. It needs no administrator.
 - Windows will warn that it doesn't know the program, as it has no paid certificate: choose *More info*, then *Run anyway*.
 - If Windows' Smart App Control is on, it blocks Oxide completely, for the same reason.
 
-`OxideUpdate.txt` is for Oxide itself; you don't need it.
+`OxideRelease.txt` and `OxideUpdate.txt` are for Oxide itself; you don't need them.

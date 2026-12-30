@@ -167,8 +167,7 @@ Done on 2026-12-30, with the small fixes: [docs/history.md](docs/history.md) has
 
 | # | What |
 |---|---|
-| 27-A | **Make the key in reserve** (27-e): `release/README.md` says how. Only versions built after that know it, so 0.3.0 should |
-| 27-B | The whole way on a clean Windows: `release/try.ps1 sandbox`, and by hand the setup window with mouse, keyboard and Narrator, *Installed apps*, and the page for the default browser. Smart App Control has to be turned off in the sandbox for it |
+| 27-B | Someone listens to the setup window with Narrator. The rest was done in Windows Sandbox on 2026-12-30: `try.ps1` beginning with 0.2.0, and installing, updating while Oxide is open and removing with the keyboard alone |
 | 20-F | **A certificate for code signing** (costs money every year; the user's decision). Without one Windows warns about the new installer as about the old, and where Smart App Control is on it blocks Oxide completely: seen in Windows Sandbox on 2026-12-28 |
 
 What is left:

@@ -42,6 +42,15 @@ const AFTER_RESIZE: Duration = Duration::from_millis(800);
 /// Changed nodes remembered between layouts. Past that, any may have changed.
 const MAX_GROWN: usize = 1000;
 
+static UNLIMITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets pages of this process force as many layouts as they like. For the web platform tests:
+/// some ask for styles a thousand times, and what they get must not depend on how fast the
+/// computer is. The browser never does this.
+pub fn unlimited() {
+    UNLIMITED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 struct Forced {
     revision: u64,
     laid: Laid,
@@ -91,7 +100,7 @@ impl Measuring {
 
     /// Whether the page may still use up to `share` of its time.
     pub fn has_time(&self, share: f64) -> bool {
-        self.spent < self.allowed().mul_f64(share)
+        self.spent < self.allowed().mul_f64(share) || UNLIMITED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn spend(&mut self, time: Duration) {
