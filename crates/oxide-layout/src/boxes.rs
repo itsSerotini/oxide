@@ -74,7 +74,8 @@ pub enum InlineItem {
         style: Arc<ComputedStyle>,
         node: NodeId,
     },
-    /// An atomic inline: inline-block, inline-flex, inline-table or a replaced element.
+    /// An atomic inline: inline-block, inline-flex, inline-table or a replaced element. Or a
+    /// box out of flow, that only marks where it would be.
     Atomic {
         lbox: Box<LayoutBox>,
         link: Option<NodeId>,
@@ -323,6 +324,16 @@ pub fn build(doc: &Document, styles: &Styles, form: &FormState, sizes: ImageSize
 enum Child {
     Block(LayoutBox),
     Inline(InlineItem),
+}
+
+impl Child {
+    /// A box that ends the line it is in, or if it is out of flow, only has its place there.
+    fn of(b: LayoutBox) -> Self {
+        match b.is_out_of_flow() {
+            true => Self::Inline(InlineItem::Atomic { link: None, lbox: Box::new(b) }),
+            false => Self::Block(b),
+        }
+    }
 }
 
 fn is_link(doc: &Document, n: NodeId) -> bool {
@@ -620,7 +631,7 @@ impl<'a> Builder<'a> {
                 if d.is_inline_level() && ps.float == Float::None {
                     out.push(Child::Inline(InlineItem::Atomic { lbox: Box::new(b), link }));
                 } else {
-                    out.push(Child::Block(b));
+                    out.push(Child::of(b));
                 }
             }
         }
@@ -658,7 +669,7 @@ impl<'a> Builder<'a> {
                     && let Some(b) = self.styles.backdrop(c)
                 {
                     let style = b.clone();
-                    out.push(Child::Block(LayoutBox {
+                    out.push(Child::of(LayoutBox {
                         node: None,
                         attrs: Attrs::NONE,
                         style,
@@ -701,7 +712,7 @@ impl<'a> Builder<'a> {
                     }
                     _ => {
                         if let Some(b) = self.element(c, link) {
-                            out.push(Child::Block(b));
+                            out.push(Child::of(b));
                         }
                     }
                 }
@@ -728,8 +739,9 @@ impl<'a> Builder<'a> {
                     Child::Block(_) => unreachable!(),
                 })
                 .collect();
-            let kind = if has_content(&items) { BoxKind::Inline(items) } else { BoxKind::Block };
-            return LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind, children: Vec::new(), link, order: 0 };
+            let (kind, children) =
+                if has_content(&items) { (BoxKind::Inline(items), Vec::new()) } else { (BoxKind::Block, out_of_flow(items)) };
+            return LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind, children, link, order: 0 };
         }
         let kids = self.block_level_children(children, &style, false);
         LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind: BoxKind::Block, children: kids, link, order: 0 }
@@ -760,11 +772,13 @@ impl<'a> Builder<'a> {
                         link: None,
                         order: 0,
                     });
+                } else {
+                    out.append(&mut out_of_flow(items));
                 }
             }
         };
-        // Boxes out of flow don't end the lines around them: absolutely positioned ones
-        // wait for the end of the run (below its last line), floats go before it.
+        // Boxes out of flow don't end the lines around them: absolutely positioned ones are
+        // in the run (or beside it, in flex containers and tables), floats go before it.
         let mut absolute: Vec<LayoutBox> = Vec::new();
         // Cells, rows and row groups outside a table get one of their own, together with
         // the ones next to them (CSS 2.2 §17.2.1).
@@ -789,6 +803,11 @@ impl<'a> Builder<'a> {
         };
         for c in children {
             match c {
+                Child::Inline(InlineItem::Atomic { lbox, .. })
+                    if lbox.is_out_of_flow() && (flex_container || in_table || !table.0.is_empty()) =>
+                {
+                    absolute.push(*lbox)
+                }
                 Child::Inline(i) => {
                     let blank = matches!(&i, InlineItem::Text { text, .. } if text.chars().all(char::is_whitespace));
                     if blank && !table.0.is_empty() {
@@ -824,6 +843,11 @@ impl<'a> Builder<'a> {
         out.append(&mut absolute);
         out
     }
+}
+
+/// The boxes among items that make no line.
+fn out_of_flow(items: Vec<InlineItem>) -> Vec<LayoutBox> {
+    items.into_iter().filter_map(|i| if let InlineItem::Atomic { lbox, .. } = i { Some(*lbox) } else { None }).collect()
 }
 
 fn is_row_group(d: Display) -> bool {
@@ -881,7 +905,8 @@ fn has_content(items: &[InlineItem]) -> bool {
                 _ => text.chars().any(|c| !c.is_whitespace()),
             }
         }
-        InlineItem::Atomic { .. } | InlineItem::Break { .. } => true,
+        InlineItem::Atomic { lbox, .. } => !lbox.is_out_of_flow(),
+        InlineItem::Break { .. } => true,
         InlineItem::Start { style, .. } => {
             style.background().a > 0 || style.border_width.left > 0.0 || style.padding.left.px > 0.0 || style.padding.right.px > 0.0
         }

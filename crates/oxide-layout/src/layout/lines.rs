@@ -105,6 +105,7 @@ pub(super) fn balanced(pieces: &[Piece], avail: f32) -> Option<f32> {
                     continue;
                 }
                 Piece::Space { w, .. } => *w,
+                Piece::Out { .. } => continue,
                 _ => 0.0,
             };
             if line > 0.0 && line + space + word > limit + 0.01 {

@@ -1253,6 +1253,7 @@ impl<'t> Ctx<'t, '_> {
             };
             f.rect.x = off.0 + col_x[a.cols.start] + m.l + dx.max(0.0);
             f.rect.y = off.1 + row_y.get(a.rows.start).copied().unwrap_or(0.0) + m.t + dy.max(0.0);
+            Self::stack_item(it, &mut f);
             if frag.baseline.is_none() {
                 frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
             }

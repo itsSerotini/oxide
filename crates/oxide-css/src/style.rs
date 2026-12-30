@@ -488,6 +488,8 @@ pub struct ComputedStyle {
     pub composited: Option<crate::animate::Composited>,
     pub display: Display,
     pub position: Position,
+    /// Out of flow, it would be in a line otherwise (`display` doesn't tell any more).
+    pub from_line: bool,
     pub float: Float,
     pub clear: Clear,
     pub inset: Sides<LPA>,
@@ -712,6 +714,7 @@ impl ComputedStyle {
             width_limits: (None, None),
             display: Display::Inline,
             position: Position::Static,
+            from_line: false,
             float: Float::None,
             clear: Clear::None,
             inset: Sides::all(LPA::Auto),
@@ -3437,6 +3440,7 @@ fn cascade_one(
         s.float = Float::None;
     }
     let parent_is_container = matches!(parent.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+    s.from_line = matches!(s.position, Position::Absolute | Position::Fixed) && s.display.is_inline_level();
     if is_root || s.float != Float::None || matches!(s.position, Position::Absolute | Position::Fixed) || parent_is_container {
         s.display = s.display.blockify();
     }

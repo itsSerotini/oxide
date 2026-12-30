@@ -366,6 +366,7 @@ impl<'t> Ctx<'t, '_> {
         for (it, (x, y)) in all.into_iter().zip(places) {
             let mut f = it.f;
             (f.rect.x, f.rect.y) = (off.0 + x, off.1 + y);
+            Self::stack_item(it.b, &mut f);
             if frag.baseline.is_none() {
                 frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
             }

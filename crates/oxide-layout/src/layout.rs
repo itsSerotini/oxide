@@ -898,6 +898,10 @@ enum Piece {
     Atomic {
         idx: usize,
     },
+    /// Where a box out of flow would be.
+    Out {
+        idx: usize,
+    },
     Start {
         style: Arc<ComputedStyle>,
         w: f32,
@@ -1059,6 +1063,23 @@ impl Running {
         self.chars += text.chars().count() as u32;
         self.w += w;
     }
+}
+
+/// How much of a line's free space goes before its text.
+fn line_share(a: TextAlign) -> f32 {
+    match a {
+        TextAlign::Center | TextAlign::WebkitCenter => 0.5,
+        TextAlign::Right | TextAlign::End => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// A positioned inline element, the containing block of what is out of flow in it.
+struct Around<'t> {
+    style: Arc<ComputedStyle>,
+    /// Its padding box: from its start on its first line to its end on its last.
+    rect: Rect,
+    pending: Vec<&'t LayoutBox>,
 }
 
 fn atomic_box(items: &[InlineItem], idx: usize) -> &LayoutBox {
@@ -1518,7 +1539,8 @@ impl<'t> Ctx<'t, '_> {
         let center_children = b.style.text_align == TextAlign::WebkitCenter;
         for child in children {
             if child.is_out_of_flow() {
-                let rect = Rect::new(off.0, off.1 + y + pending, 0.0, 0.0);
+                let share = if child.style.from_line { line_share(b.style.text_align) } else { 0.0 };
+                let rect = Rect::new(off.0 + content_w * share, off.1 + y + pending, 0.0, 0.0);
                 self.defer_absolute(child, StaticPosition { of: child.order, rect, align: (0.0, 0.0) }, frag);
                 continue;
             }
@@ -1615,6 +1637,15 @@ impl<'t> Ctx<'t, '_> {
             _ => max.min(avail).max(min),
         };
         self.clamp_width(b, w, cb_w)
+    }
+
+    /// Items of flex and grid containers have a place in the stack without being positioned.
+    fn stack_item(b: &LayoutBox, f: &mut Fragment) {
+        if let Some(z) = b.style.z_index
+            && b.style.position == Position::Static
+        {
+            (f.positioned, f.stacks, f.z) = (true, true, z);
+        }
     }
 
     /// Leaves an absolutely positioned child of `frag`'s box to its containing block,
@@ -1910,6 +1941,7 @@ impl<'t> Ctx<'t, '_> {
                         last_space = false;
                     }
                 }
+                InlineItem::Atomic { lbox, .. } if lbox.is_out_of_flow() => out.push(Piece::Out { idx }),
                 InlineItem::Atomic { .. } => {
                     out.push(Piece::Atomic { idx });
                     last_space = false;
@@ -1979,6 +2011,25 @@ impl<'t> Ctx<'t, '_> {
         w + dots
     }
 
+    /// Leaves a box out of flow, whose place in a line is `at`, to its containing block.
+    fn mark(&mut self, child: &'t LayoutBox, at: (f32, f32), around: &mut [Around<'t>], frag: &mut Fragment) {
+        let at = StaticPosition { of: child.order, rect: Rect::new(at.0, at.1, 0.0, 0.0), align: (0.0, 0.0) };
+        match around.last_mut() {
+            Some(a) if child.style.position == Position::Absolute => {
+                a.pending.push(child);
+                frag.statics.push(at);
+            }
+            _ => self.defer_absolute(child, at, frag),
+        }
+    }
+
+    /// The edge of an inline element's padding box at `x`: a rectangle without width.
+    fn span_edge(&mut self, s: &Arc<ComputedStyle>, x: f32, baseline: f32, lift: Lift, off: (f32, f32)) -> Rect {
+        let (above, below) = self.m.extent(&FontSpec::from_style(s));
+        let (top, bottom) = (s.padding.top.px, s.padding.bottom.px);
+        Rect::new(off.0 + x + lift.by.0, off.1 + baseline - lift.up - above - top + lift.by.1, 0.0, above + below + top + bottom)
+    }
+
     /// Lays out an inline formatting context. Returns (height, first baseline).
     #[allow(clippy::too_many_arguments)]
     fn inline(
@@ -2019,6 +2070,10 @@ impl<'t> Ctx<'t, '_> {
         let mut open_spans: Vec<(Arc<ComputedStyle>, Lift)> = Vec::new();
         let balanced = if s.text_balance && wraps { balanced(&pieces, content_w - indent) } else { None };
 
+        // What is out of flow in the lines: which of it has been met, and the elements around.
+        let has_marks = pieces.iter().any(|p| matches!(p, Piece::Out { .. }));
+        let mut marked: Vec<usize> = Vec::new();
+        let mut around: Vec<Around<'t>> = Vec::new();
         // An overflowing line of a clipping box ends in an ellipsis.
         let ellipsis = s.text_ellipsis && (b.node.is_none() || s.overflow_x != Overflow::Visible);
         while i < n {
@@ -2037,6 +2092,8 @@ impl<'t> Ctx<'t, '_> {
             let mut w = 0.0f32;
             let mut last_break: Option<usize> = None;
             let mut forced = false;
+            // Whether there is more on it than marks of what is out of flow.
+            let mut begun = false;
             while i < n {
                 let pw = match &pieces[i] {
                     Piece::Break => {
@@ -2046,6 +2103,11 @@ impl<'t> Ctx<'t, '_> {
                     }
                     Piece::Word { w, .. } | Piece::Space { w, .. } | Piece::Start { w, .. } | Piece::End { w, .. } => *w,
                     Piece::Soft { .. } => 0.0,
+                    Piece::Out { .. } => {
+                        line.push((i, 0.0));
+                        i += 1;
+                        continue;
+                    }
                     Piece::Atomic { idx, .. } => {
                         let idx = *idx;
                         atomics.entry(idx).or_insert_with(|| {
@@ -2063,7 +2125,7 @@ impl<'t> Ctx<'t, '_> {
                 };
                 // `overflow-wrap`: a word too long for a line of its own is split where it
                 // stops fitting.
-                if line.is_empty()
+                if !begun
                     && wraps
                     && pw > avail + 0.01
                     && let Piece::Word { text, style, link, deco, of, .. } = &pieces[i]
@@ -2112,11 +2174,11 @@ impl<'t> Ctx<'t, '_> {
                 let is_space = matches!(pieces[i], Piece::Space { .. });
                 // Atomic inlines are soft wrap opportunities on both sides (UAX #14 class ID).
                 let is_atomic = matches!(pieces[i], Piece::Atomic { .. });
-                if is_atomic && wraps && !line.is_empty() {
+                if is_atomic && wraps && begun {
                     last_break = Some(line.len());
                 }
                 if w + pw > balanced.unwrap_or(avail).min(avail) + 0.01
-                    && !line.is_empty()
+                    && begun
                     && !is_space
                     && let Some(bp) = last_break
                 {
@@ -2127,6 +2189,7 @@ impl<'t> Ctx<'t, '_> {
                     break;
                 }
                 line.push((i, pw));
+                begun = true;
                 w += pw;
                 if let Piece::Space { breakable: true, .. } = pieces[i] {
                     last_break = Some(line.len());
@@ -2156,13 +2219,14 @@ impl<'t> Ctx<'t, '_> {
             }
             // Trailing collapsible spaces don't count.
             let mut after = if forced { Join::Break } else { Join::Nothing };
-            while let Some(&(pi, pw)) = line.last() {
-                if matches!(&pieces[pi], Piece::Space { style, .. } if !keeps_spaces(style)) {
-                    line.pop();
-                    w -= pw;
-                    after = after.and(Join::Space);
-                } else {
-                    break;
+            for at in (0..line.len()).rev() {
+                match &pieces[line[at].0] {
+                    Piece::Space { style, .. } if !keeps_spaces(style) => {
+                        w -= line.remove(at).1;
+                        after = after.and(Join::Space);
+                    }
+                    Piece::Out { .. } => {}
+                    _ => break,
                 }
             }
             let cut = match &mut self.clamp {
@@ -2175,7 +2239,14 @@ impl<'t> Ctx<'t, '_> {
             if cut || ellipsis && w > avail + 0.5 {
                 w = self.end_in_ellipsis(b, pieces.to_mut(), &mut line, avail);
             }
-            if line.is_empty() {
+            if line.iter().all(|(pi, _)| matches!(pieces[*pi], Piece::Out { .. })) {
+                for (pi, _) in line {
+                    let Piece::Out { idx } = pieces[pi] else { continue };
+                    let child = atomic_box(items, idx);
+                    let x = if child.style.from_line { lx0 + line_indent + avail * line_share(s.text_align) } else { 0.0 };
+                    marked.push(idx);
+                    self.mark(child, (off.0 + x, off.1 + y), &mut around, frag);
+                }
                 if forced {
                     y += strut.line_height;
                 }
@@ -2237,7 +2308,7 @@ impl<'t> Ctx<'t, '_> {
                             }
                         }
                     }
-                    Piece::Break | Piece::Soft { .. } => {}
+                    Piece::Break | Piece::Soft { .. } | Piece::Out { .. } => {}
                 }
                 lifts.push(lift);
             }
@@ -2254,12 +2325,7 @@ impl<'t> Ctx<'t, '_> {
                 first_baseline = Some(off.1 + baseline);
             }
 
-            let align = match s.text_align {
-                TextAlign::Center | TextAlign::WebkitCenter => (avail - w) / 2.0,
-                TextAlign::Right | TextAlign::End => avail - w,
-                _ => 0.0,
-            }
-            .max(0.0);
+            let align = ((avail - w) * line_share(s.text_align)).max(0.0);
             // `justify`: every line but the last (and those ending in a forced break) gets
             // the free space spread over its breakable spaces.
             let justify_extra = if s.text_align == TextAlign::Justify && !forced && i < n && wraps {
@@ -2321,8 +2387,19 @@ impl<'t> Ctx<'t, '_> {
                 before,
                 lift,
             };
+            let mut begun = false;
             for (&(pi, pw), &lift) in line.iter().zip(&lifts) {
                 match &pieces[pi] {
+                    Piece::Out { idx } => {
+                        let child = atomic_box(items, *idx);
+                        // (A block would be below what is there of the line.)
+                        let at = match child.style.from_line {
+                            true => (x + lift.by.0, y + lift.by.1),
+                            false => (0.0, if begun { y + line_h } else { y }),
+                        };
+                        marked.push(*idx);
+                        self.mark(child, (off.0 + at.0, off.1 + at.1), &mut around, frag);
+                    }
                     // Justified spaces end the run, so each word is placed on its own.
                     Piece::Space { breakable: true, .. } if justify_extra > 0.0 => {
                         flush(&mut run, &mut texts, self.m, &mut before);
@@ -2349,8 +2426,13 @@ impl<'t> Ctx<'t, '_> {
                     }
                     Piece::Start { style, .. } => {
                         flush(&mut run, &mut texts, self.m, &mut before);
-                        span_starts.push((style.clone(), x + margins(style, content_w).l, lift, true));
+                        let start = x + margins(style, content_w).l;
+                        span_starts.push((style.clone(), start, lift, true));
                         open_spans.push((style.clone(), lift));
+                        if has_marks && style.position != Position::Static {
+                            let edge = self.span_edge(style, start + style.border_width.left, baseline, lift, off);
+                            around.push(Around { style: style.clone(), rect: edge, pending: Vec::new() });
+                        }
                     }
                     Piece::End { style, .. } => {
                         flush(&mut run, &mut texts, self.m, &mut before);
@@ -2358,6 +2440,12 @@ impl<'t> Ctx<'t, '_> {
                             let (ss, sx, lift, starts) = span_starts.remove(pos);
                             let end = x + pw - margins(style, content_w).r;
                             self.span_box(&ss, (sx, end), (starts, true), baseline, lift, off, &mut bgs, &mut rings);
+                            if let Some(at) = around.iter().rposition(|a| Arc::ptr_eq(&a.style, style)) {
+                                let mut a = around.remove(at);
+                                let edge = self.span_edge(style, end - style.border_width.right, baseline, lift, off);
+                                (a.rect.w, a.rect.h) = ((edge.x - a.rect.x).max(0.0), (edge.bottom() - a.rect.y).max(0.0));
+                                self.absolutes(a.pending, a.rect, frag);
+                            }
                         }
                         if let Some(pos) = open_spans.iter().rposition(|(s, _)| Arc::ptr_eq(s, style)) {
                             open_spans.remove(pos);
@@ -2365,6 +2453,7 @@ impl<'t> Ctx<'t, '_> {
                     }
                     Piece::Break | Piece::Soft { .. } => {}
                 }
+                begun |= pw > 0.0;
                 x += pw;
             }
             flush(&mut run, &mut texts, self.m, &mut before);
@@ -2375,6 +2464,21 @@ impl<'t> Ctx<'t, '_> {
             }
             y += line_h;
             first_line = false;
+        }
+        // What is out of flow in lines that aren't shown, or in elements that don't end.
+        for p in pieces.iter().filter(|_| has_marks) {
+            if let Piece::Out { idx } = p
+                && !marked.contains(idx)
+            {
+                self.defer_absolute(
+                    atomic_box(items, *idx),
+                    StaticPosition { of: atomic_box(items, *idx).order, rect: Rect::new(off.0, off.1 + y, 0.0, 0.0), align: (0.0, 0.0) },
+                    frag,
+                );
+            }
+        }
+        for a in around {
+            self.absolutes(a.pending, a.rect, frag);
         }
         // Backgrounds of inline elements go under all text.
         frag.inside().items.extend(bgs);
@@ -2849,6 +2953,7 @@ impl<'t> Ctx<'t, '_> {
                 Piece::Word { w, .. } | Piece::Start { w, .. } | Piece::End { w, .. } => (*w, false),
                 Piece::Space { w, breakable, .. } => (*w, *breakable),
                 Piece::Soft { .. } => (0.0, wraps),
+                Piece::Out { .. } => continue,
                 Piece::Atomic { idx, .. } => {
                     let ab = atomic_box(items, *idx);
                     let m = margins(&ab.style, 0.0);
@@ -3309,6 +3414,70 @@ mod tests {
         assert_eq!(one(css, "grid-column:-5/-4", "grid-column:1"), (row(0.0, 40.0), (90.0, 0.0, 100.0, 20.0)));
         // The auto-placement cursor goes as far as items that say where they are.
         assert_eq!(one(css, "grid-column:3;grid-row:2", "grid-column:span 3").1, row(0.0, 340.0));
+    }
+
+    #[test]
+    fn what_is_out_of_flow_keeps_its_place_in_the_line() {
+        let css =
+            format!("{RESET} b, i, u, a {{ font-weight: 400; font-style: normal }} b {{ position: absolute }} a {{ position: relative }}");
+        let at = |html: &str| {
+            let d = lay(html, &css, 200.0);
+            move |s: &str| {
+                texts(&d).into_iter().find(|t| t.0 == s).map(|t| (t.1, t.2)).unwrap_or_else(|| panic!("no {s} in {:?}", texts(&d)))
+            }
+        };
+        // After the word before it, without the space there.
+        let t = at("<div>word <b>abs</b></div>");
+        assert_eq!((t("abs").1, t("abs").0 > t("word").0), (t("word").1, true));
+        // Before the text that follows, which it doesn't push away.
+        let t = at("<div><b>abs</b>text</div>");
+        assert_eq!(t("abs"), t("text"));
+        // An inline element with one in it stays in the line (`<sup>2<span class=hidden>`).
+        let t = at("<div>one<u>two<b>abs</b></u>three</div>");
+        assert_eq!((t("one").1, t("two").1), (t("three").1, t("three").1));
+        assert_eq!(t("abs").0, t("three").0);
+        // A block would be below the line, or at its top if it comes first.
+        let t = at("<div>text<div style='position:absolute'>abs</div></div>");
+        assert!(t("abs").0 == t("text").0 && t("abs").1 > t("text").1);
+        let t = at("<div><div style='position:absolute'>abs</div>text</div>");
+        assert_eq!(t("abs"), t("text"));
+        // In the middle, with a line's text or without any.
+        let t = at("<div style='text-align:center'><b>abs</b></div><div style='text-align:center'><b>two</b></div>");
+        assert_eq!((t("abs").0, t("two")), (100.0, t("abs")));
+        // They take no room, not even as the only thing of a line after a break.
+        let t = at("<div>text<br><b>abs</b></div><div>next</div>");
+        assert_eq!(t("abs").1, t("next").1);
+        // What hides lines hides none of them.
+        let t = at(
+            "<div style='display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden'>a<br>c<b style='position:fixed'>abs</b></div>",
+        );
+        t("abs");
+    }
+
+    #[test]
+    fn inline_elements_hold_what_is_out_of_flow_in_them() {
+        let css = format!(
+            "{RESET} b, a {{ font-weight: 400 }} b {{ position: absolute; right: 0; top: 0; width: 10px; height: 100% }} a {{ position: relative; padding: 0 5px }}"
+        );
+        let html = "<div>some <a>words<b id=in></b></a>more</div>";
+        let (r, more) = (boxes(html, &css, 400.0)["in"], texts(&lay(html, &css, 400.0)).pop().unwrap());
+        assert_eq!((r.w, r.right(), more.0.as_str()), (10.0, more.1, "more"));
+        assert!(r.h > 10.0 && r.h < 30.0, "{r:?}");
+        // One that is fixed is the window's.
+        let r = boxes("<div>some <a>words<b id=in style='position:fixed'></b></a>more</div>", &css, 400.0)["in"];
+        assert_eq!((r.right(), r.h), (400.0, 600.0));
+    }
+
+    #[test]
+    fn items_of_flex_and_grid_containers_have_a_place_in_the_stack() {
+        for (display, z, over) in [("grid", "3", true), ("flex", "3", true), ("block", "3", false), ("flex", "auto", false)] {
+            let css = format!(
+                "{RESET} div {{ display: {display}; position: relative }} b {{ z-index: {z} }} i {{ position: absolute; inset: 0 }}"
+            );
+            let d = lay("<div><b>item</b><i>cover</i></div>", &css, 200.0);
+            let order: Vec<String> = texts(&d).into_iter().map(|t| t.0).collect();
+            assert_eq!(order == ["cover", "item"], over, "{display} {z}: {order:?}");
+        }
     }
 
     #[test]
