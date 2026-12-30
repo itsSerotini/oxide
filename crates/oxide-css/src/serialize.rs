@@ -588,7 +588,17 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "text-transform" => s.text_transform.as_str().into(),
         "text-indent" => lp(s.text_indent),
         "white-space" => s.white_space.as_str().into(),
-        "overflow-wrap" | "word-wrap" => if s.overflow_wrap { "break-word" } else { "normal" }.into(),
+        "overflow-wrap" | "word-wrap" => match (s.wrap_anywhere, s.overflow_wrap) {
+            (true, _) => "anywhere",
+            (_, true) => "break-word",
+            _ => "normal",
+        }
+        .into(),
+        "text-wrap" | "text-wrap-style" if s.text_balance => "balance".into(),
+        "text-wrap" | "text-wrap-mode" => {
+            if matches!(s.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) { "nowrap" } else { "wrap" }.into()
+        }
+        "text-wrap-style" => "auto".into(),
         "word-break" => if s.word_break_all { "break-all" } else { "normal" }.into(),
         "letter-spacing" => {
             if s.letter_spacing == 0.0 {
@@ -598,7 +608,11 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
             }
         }
         "word-spacing" => px(s.word_spacing),
-        "vertical-align" => s.vertical_align.as_str().into(),
+        "vertical-align" => match (s.vertical_align, s.vertical_align.word()) {
+            (_, Some(word)) => word.into(),
+            (VerticalAlign::Raised(by), _) => lp(by),
+            _ => "baseline".into(),
+        },
         "list-style-type" => s.list_style_type.to_css(),
         "counter-reset" => crate::counters::changes_text(&s.counter_reset),
         "counter-increment" => crate::counters::changes_text(&s.counter_increment),
@@ -729,6 +743,7 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
                 let style = |s: &ListStyleType| if *s == ListStyleType::Decimal { String::new() } else { format!(", {}", s.to_css()) };
                 let one = |p: &Part| match p {
                     Part::Text(t) => string(t),
+                    Part::Image(u) => format!("url({})", string(u)),
                     Part::Counter { name, join: None, style: s } => format!("counter({name}{})", style(s)),
                     Part::Counter { name, join: Some(join), style: s } => format!("counters({name}, {}{})", string(join), style(s)),
                 };

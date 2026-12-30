@@ -2883,6 +2883,7 @@ dependencies = [
  "glyphon",
  "pollster",
  "tracing",
+ "ttf-parser",
  "wgpu",
  "winit",
 ]
@@ -2924,6 +2925,7 @@ dependencies = [
  "oxide-css",
  "oxide-html",
  "serde",
+ "unicode-linebreak",
 ]
 
 [[package]]
@@ -3002,6 +3004,16 @@ dependencies = [
  "windows",
  "windows-numerics",
  "winresource",
+]
+
+[[package]]
+name = "oxide-sites"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "image",
+ "serde_json",
 ]
 
 [[package]]

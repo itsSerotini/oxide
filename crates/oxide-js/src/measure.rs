@@ -256,7 +256,11 @@ impl State {
         let (list, new) = oxide_layout::settled(&mut restyler, &doc, &styles, &mut |styles| {
             let styles = self.animated(styles);
             // Pictures keep the size they had: only the browser knows them.
-            let sizes = |n: NodeId| self.box_now(n).map(|b| (b.w, b.h)).filter(|s| s.0 > 0.0 && s.1 > 0.0);
+            let sizes = |of: oxide_layout::boxes::Pictured<'_>| match of {
+                oxide_layout::boxes::Pictured::Node(n) => self.box_now(n),
+                oxide_layout::boxes::Pictured::Url(_) => None,
+            };
+            let sizes = |of: oxide_layout::boxes::Pictured<'_>| sizes(of).map(|b| (b.w, b.h)).filter(|s| s.0 > 0.0 && s.1 > 0.0);
             layouter.layout(&doc, &styles, &self.form, w, h, &mut Approximate, &sizes).0
         });
         let laid = Laid::new(list.geometry, (list.width, list.height), self.doc.len());

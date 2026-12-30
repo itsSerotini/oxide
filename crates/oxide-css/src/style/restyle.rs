@@ -969,6 +969,8 @@ fn inherited_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.text_indent != b.text_indent
         || a.white_space != b.white_space
         || a.overflow_wrap != b.overflow_wrap
+        || a.wrap_anywhere != b.wrap_anywhere
+        || a.text_balance != b.text_balance
         || a.word_break_all != b.word_break_all
         || a.letter_spacing != b.letter_spacing
         || a.word_spacing != b.word_spacing

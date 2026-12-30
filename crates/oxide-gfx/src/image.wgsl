@@ -21,6 +21,9 @@ struct Inst {
     @location(6) radii: vec4<f32>,
     // How it is turned about its corner: what a step right and a step down are.
     @location(7) turn: vec4<f32>,
+    // A rounded rect around it that cuts it off too, and its corners.
+    @location(8) cut: vec4<f32>,
+    @location(9) cut_radii: vec4<f32>,
 };
 
 struct VOut {
@@ -31,6 +34,8 @@ struct VOut {
     @location(4) @interpolate(flat) tint: vec4<f32>,
     @location(5) @interpolate(flat) params: vec4<f32>,
     @location(6) @interpolate(flat) radii: vec4<f32>,
+    @location(7) @interpolate(flat) cut: vec4<f32>,
+    @location(8) @interpolate(flat) cut_radii: vec4<f32>,
 };
 
 @vertex
@@ -45,6 +50,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     out.uv = mix(inst.uv.xy, inst.uv.zw, corner);
     out.round = inst.round * s;
     out.radii = inst.radii * s;
+    out.cut = inst.cut * s;
+    out.cut_radii = inst.cut_radii * s;
     // Clips that end in the middle of a pixel do so wherever they are scrolled to.
     out.clip = inst.clip * s - vec4<f32>(1.0 / 1024.0);
     out.tint = inst.tint;
@@ -57,6 +64,19 @@ fn sd_rrect(p: vec2<f32>, c: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+// How much of the pixel at `p` a rounded rect leaves.
+fn cut_off(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
+    if (all(radii <= vec4<f32>(0.0))) {
+        return 1.0;
+    }
+    let half = rect.zw * 0.5;
+    let c = rect.xy + half;
+    // The corner this is nearest to.
+    let right = p.x >= c.x;
+    let r = select(select(radii.x, radii.y, right), select(radii.w, radii.z, right), p.y >= c.y);
+    return clamp(0.5 - sd_rrect(p, c, half, min(r, min(half.x, half.y))), 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // `pos` is the middle of the pixel, exactly: places passed on from the corners would be
@@ -64,15 +84,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     if (in.pos.x < in.clip.x || in.pos.y < in.clip.y || in.pos.x >= in.clip.z || in.pos.y >= in.clip.w) {
         discard;
     }
-    var cov = 1.0;
-    if (any(in.radii > vec4<f32>(0.0))) {
-        let half = in.round.zw * 0.5;
-        let c = in.round.xy + half;
-        // The corner this is nearest to.
-        let right = in.pos.x >= c.x;
-        let r = select(select(in.radii.x, in.radii.y, right), select(in.radii.w, in.radii.z, right), in.pos.y >= c.y);
-        cov = clamp(0.5 - sd_rrect(in.pos.xy, c, half, min(r, min(half.x, half.y))), 0.0, 1.0);
-    }
+    let cov = cut_off(in.pos.xy, in.round, in.radii) * cut_off(in.pos.xy, in.cut, in.cut_radii);
     var uv = in.uv;
     let lod = in.params.z;
     // Where it isn't tiled, the other side doesn't show at the edges.

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use oxide_css::ComputedStyle;
-use oxide_css::style::FontStyle;
+use oxide_css::style::{FontStyle, LineHeight};
 
 /// The font properties that affect measurement and painting of a text run.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +16,15 @@ pub struct FontSpec {
 }
 
 impl FontSpec {
+    /// The font of text with this style; `line-height: normal` is what the font itself says.
+    pub fn of(s: &ComputedStyle, m: &mut dyn TextMeasurer) -> Self {
+        let mut font = Self::from_style(s);
+        if s.line_height == LineHeight::Normal {
+            font.line_height = m.normal_line(&font);
+        }
+        font
+    }
+
     pub fn from_style(s: &ComputedStyle) -> Self {
         Self {
             family: s.font_family.clone(),
@@ -34,6 +43,14 @@ pub trait TextMeasurer {
     fn width(&mut self, text: &str, font: &FontSpec) -> f32;
     /// Distance from the top of a `font.line_height` line box to the baseline.
     fn baseline(&mut self, font: &FontSpec) -> f32;
+    /// How far the letters of `font` reach above and below the baseline.
+    fn extent(&mut self, font: &FontSpec) -> (f32, f32) {
+        (font.size * 0.92, font.size * 0.26)
+    }
+    /// `line-height: normal` for `font`.
+    fn normal_line(&mut self, font: &FontSpec) -> f32 {
+        LineHeight::Normal.resolve(font.size)
+    }
 }
 
 /// Deterministic metrics for tests: every char is half an em wide.

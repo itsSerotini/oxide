@@ -27,8 +27,8 @@ use crate::page::Page;
 use crate::picture::{MAX_DIM, Movement, Picture, PictureJob, PictureKind};
 
 /// Images fetched per page.
-const MAX_IMAGES: usize = 160;
-const CONCURRENCY: usize = 8;
+const MAX_IMAGES: usize = 2000;
+const CONCURRENCY: usize = 12;
 /// Most bytes of decoded pixels one page may have.
 const MAX_BYTES: usize = 2 << 30;
 /// Files a page's process has to decode at a time, and their bytes: more wait here, as it
@@ -83,6 +83,8 @@ pub struct DecodedImage {
     pub pixels: Arc<[u8]>,
     /// The page may read what it shows (its own origin's, or one that lets it).
     pub clean: bool,
+    /// An SVG without a size of its own ([`Picture::shape_only`]).
+    pub shape_only: bool,
 }
 
 /// What a page's process says a picture is, if it can be one.
@@ -100,6 +102,7 @@ fn checked(p: Picture, clean: bool) -> Option<(DecodedImage, Option<Movement>)> 
             raster_height: h,
             pixels: p.pixels.0.into(),
             clean,
+            shape_only: p.shape_only,
         };
         (img, p.moving)
     })
@@ -748,8 +751,9 @@ impl Shows {
     }
 }
 
-/// Every image the page displays, by its key: `<img>` sources and CSS background and mask
-/// images.
+/// Every image the page displays, by its key: `<img>` sources, CSS background and mask
+/// images, and those in generated content. Without the lazy ones: the page's process asks for
+/// those as they come near (`prelude.js`).
 pub fn image_urls(page: &Page) -> Vec<String> {
     let doc = &page.document;
     let mut out: Vec<String> = Vec::new();
@@ -766,12 +770,15 @@ pub fn image_urls(page: &Page) -> Vec<String> {
         if s.display == Display::None || page.is_hidden(n) {
             continue;
         }
+        let lazy = || !page.no_scripts && e.attr("loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
         if &*e.name == "img"
+            && !lazy()
             && let Some(c) = page.sources.chosen(n)
         {
             push(c.key.clone());
         }
-        for u in s.image_urls() {
+        let generated = [page.styles.before(n), page.styles.after(n)].into_iter().flatten().map(|s| &**s);
+        for u in std::iter::once(s).chain(generated).flat_map(|s| s.image_urls()) {
             if let Ok(u) = page.base.join(u) {
                 push(u.into());
             }
@@ -993,7 +1000,7 @@ pub(crate) mod tests {
 
     fn says(w: u32, h: u32, own: (f32, f32), bytes: usize) -> Picture {
         let moving = Some(Movement { plays: Some(0), delay: 0 });
-        Picture { width: own.0, height: own.1, raster_width: w, raster_height: h, pixels: Blob(vec![9; bytes]), moving }
+        Picture { width: own.0, height: own.1, raster_width: w, raster_height: h, pixels: Blob(vec![9; bytes]), moving, shape_only: false }
     }
 
     #[test]

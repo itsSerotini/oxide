@@ -135,6 +135,9 @@ impl Item {
         let mut rest = Mix(seed);
         rest.floats(&parts.style);
         rest.floats(&q.numbers());
+        if let Some(cut) = q.cut_from() {
+            rest.floats(&cut);
+        }
         let clip = cut(parts.clip.map(|v| units(v, scale)), [-NONE, -NONE, NONE, NONE]);
         let edges = box_of(parts.rect, scale);
         let pad = if parts.plain { 0 } else { units(parts.reach, scale) + PX };
@@ -201,6 +204,11 @@ pub(crate) fn items(scene: &Scene, text: &mut TextSystem, scale: f32, seed: u64,
                 rest.add(u64::from(d.width) << 32 | u64::from(d.height));
                 rest.floats(&d.uv);
                 rest.floats(&d.radii);
+                if !d.cut.is_none() {
+                    let r = d.cut.rect;
+                    rest.floats(&[r.x - d.rect.x, r.y - d.rect.y, r.w, r.h]);
+                    rest.floats(&d.cut.radii);
+                }
                 rest.floats(&[d.opacity]);
                 rest.floats(&d.mask.map_or([-1.0; 4], Color::to_array));
                 if let Some(t) = &d.turn {

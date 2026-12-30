@@ -364,6 +364,7 @@ fn elements_scroll_and_the_wheel_waits_for_the_page() {
     assert_eq!(ask(&mut loader, &|a| matches!(a, PointerAsk::WheelListeners(_))), PointerAsk::WheelListeners(vec![b]));
     let rect = oxide_layout::Rect::new(0.0, 0.0, 100.0, 50.0);
     let space = oxide_layout::geometry::Space {
+        round: [0.0; 4],
         node: Some(b),
         kind: oxide_layout::geometry::SpaceKind::Scroll { user: (true, true) },
         clip: rect,

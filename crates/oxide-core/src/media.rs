@@ -354,6 +354,7 @@ impl MediaHub {
                     raster_height: f.height,
                     pixels: rgba.into(),
                     clean,
+                    shape_only: false,
                 };
                 s.shown = Some((f.pts, Arc::new(img)));
             }

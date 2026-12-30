@@ -346,9 +346,11 @@ impl<'t> Ctx<'t, '_> {
 fn reach(i: &Item) -> Option<(f32, f32)> {
     match i {
         Item::Text { y, font, .. } => Some((*y, *y + font.line_height)),
-        Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Image { rect, .. } | Item::Placeholder { rect } => {
-            Some((rect.y, rect.bottom()))
-        }
+        Item::Rect { rect, .. }
+        | Item::Border { rect, .. }
+        | Item::Layer { rect, .. }
+        | Item::Image { rect, .. }
+        | Item::Placeholder { rect } => Some((rect.y, rect.bottom())),
         Item::Field(_) => None,
     }
 }

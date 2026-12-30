@@ -16,6 +16,8 @@ pub enum Token {
     Number(f32),
     Percentage(f32),
     Dimension(f32, String),
+    /// The value of `unicode-range` as it was written (only in `@font-face`).
+    Ranges(String),
     Whitespace,
     Cdo,
     Cdc,
@@ -84,6 +86,7 @@ impl Token {
             Token::Dimension(n, u) => {
                 let _ = write!(out, "{n}{u}");
             }
+            Token::Ranges(s) => out.push_str(s),
             Token::Whitespace => out.push(' '),
             Token::Cdo => out.push_str("<!--"),
             Token::Cdc => out.push_str("-->"),

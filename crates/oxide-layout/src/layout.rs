@@ -29,9 +29,12 @@ mod columns;
 mod control_tests;
 mod controls;
 mod field;
+mod flex;
 mod grid;
+mod lines;
 mod memo;
 
+use lines::{Lift, balanced, keeps_spaces};
 pub use memo::Layouter;
 use memo::{Given, Memo};
 
@@ -247,7 +250,7 @@ fn padding(s: &ComputedStyle, cb_w: f32) -> Edges {
     Edges { t: p.top.resolve(cb_w), r: p.right.resolve(cb_w), b: p.bottom.resolve(cb_w), l: p.left.resolve(cb_w) }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Margins {
     t: f32,
     r: f32,
@@ -636,9 +639,19 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     }
     if let Some(image) = &s.mask_image
         && image.url().is_some()
+        // (What pictures and gradients are cut isn't drawn: a picture stays whole.)
+        && !s.background_image.iter().flatten().any(|i| i.url().is_some())
     {
-        // Masked boxes show their background colour only through the mask.
-        let color = f.background.take().map(|b| b.color).unwrap_or(s.color);
+        // Masked boxes show their background colour only through the mask; those with a
+        // gradient its first one.
+        let gradient = s.background_image.iter().flatten().find_map(|i| match i {
+            ImageSource::Gradient(g) => g.stops.first().map(|stop| match stop.color {
+                oxide_css::values::ColorValue::Rgba(c) => c,
+                oxide_css::values::ColorValue::CurrentColor => s.color,
+            }),
+            _ => None,
+        });
+        let Some(color) = f.background.take().map(|b| b.color).or(gradient) else { return };
         f.layers = vec![Arc::new(Layer {
             image: image.clone(),
             current: s.color,
@@ -796,8 +809,10 @@ enum Piece {
         of: Of,
     },
     Break,
-    /// A zero-width break opportunity inside a word (`word-break: break-all`).
-    Soft,
+    /// A zero-width break opportunity inside a word; a line that ends there may get a hyphen.
+    Soft {
+        hyphen: bool,
+    },
     Atomic {
         idx: usize,
     },
@@ -942,6 +957,7 @@ struct Running {
     of: Of,
     jumps: Vec<(u32, u32)>,
     before: Join,
+    lift: Lift,
 }
 
 impl Running {
@@ -1071,7 +1087,7 @@ impl<'t> Ctx<'t, '_> {
             BoxKind::Replaced(Replaced::Swatch { .. }) => Some((44.0, 21.0)),
             BoxKind::Replaced(Replaced::Files { many, .. }) => Some(self.file_size(*many, s)),
             BoxKind::Replaced(Replaced::Control { text, width, rows, .. }) => {
-                let font = FontSpec::from_style(s);
+                let font = FontSpec::of(s, self.m);
                 let tw = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };
                 Some((tw, font.line_height * (*rows).max(1) as f32))
             }
@@ -1647,7 +1663,7 @@ impl<'t> Ctx<'t, '_> {
             (Some(marker), _) => marker.to_string(),
             (None, style) => CounterStyles::default().marker(1, style),
         };
-        let font = FontSpec::from_style(s);
+        let font = FontSpec::of(s, self.m);
         let w = self.m.width(&text, &font);
         let base = self.m.baseline(&font);
         let line_base = frag.baseline.unwrap_or(off.1 + base);
@@ -1684,7 +1700,7 @@ impl<'t> Ctx<'t, '_> {
         for (idx, it) in items.iter().enumerate() {
             match it {
                 InlineItem::Text { text, style, link, node } => {
-                    let font = FontSpec::from_style(style);
+                    let font = FontSpec::of(style, self.m);
                     let d = deco.iter().fold((0u8, style.color), |acc, (bits, c)| if *bits != 0 { (acc.0 | bits, *c) } else { acc });
                     let raw = text;
                     let text = transform(raw, style.text_transform, &mut cap_start);
@@ -1747,7 +1763,7 @@ impl<'t> Ctx<'t, '_> {
                                 if !word.is_empty() && style.word_break_all && breakable {
                                     for (ci, ch) in word.chars().enumerate() {
                                         if ci > 0 {
-                                            out.push(Piece::Soft);
+                                            out.push(Piece::Soft { hyphen: false });
                                         }
                                         let text = ch.to_string();
                                         let w = self.m.width(&text, &font);
@@ -1756,9 +1772,14 @@ impl<'t> Ctx<'t, '_> {
                                     }
                                     last_space = false;
                                 } else if !word.is_empty() {
-                                    for (text, from) in parts_of(word, at, of_chars.as_deref()) {
-                                        let (style, w) = (style.clone(), self.m.width(text, &font));
-                                        out.push(Piece::Word { text: text.into(), w, style, link: *link, deco: d, of: of(from) });
+                                    for (word, at, soft) in lines::divide(word, at, breakable) {
+                                        if let Some(hyphen) = soft {
+                                            out.push(Piece::Soft { hyphen });
+                                        }
+                                        for (text, from) in parts_of(word, at, of_chars.as_deref()) {
+                                            let (style, w) = (style.clone(), self.m.width(text, &font));
+                                            out.push(Piece::Word { text: text.into(), w, style, link: *link, deco: d, of: of(from) });
+                                        }
                                     }
                                     last_space = false;
                                 }
@@ -1806,7 +1827,7 @@ impl<'t> Ctx<'t, '_> {
     /// Shortens a line until an ellipsis fits after it within `avail` (at least one
     /// character stays), and puts one there. Returns the line's width.
     fn end_in_ellipsis(&mut self, b: &LayoutBox, pieces: &mut Vec<Piece>, line: &mut Vec<(usize, f32)>, avail: f32) -> f32 {
-        let font = FontSpec::from_style(&b.style);
+        let font = FontSpec::of(&b.style, self.m);
         let dots = self.m.width("…", &font);
         let room = (avail - dots).max(0.0);
         let mut w = 0.0;
@@ -1821,7 +1842,7 @@ impl<'t> Ctx<'t, '_> {
                     edges.push((pi, 0.0));
                 } else if !full && let Piece::Word { text, style, link, deco, of, .. } = &pieces[pi] {
                     let (style, link, deco, of) = (style.clone(), *link, *deco, *of);
-                    let word = FontSpec::from_style(&style);
+                    let word = FontSpec::of(&style, self.m);
                     let mut head = text.clone();
                     let mut hw = pw;
                     while hw > room - w && head.pop().is_some() && !(head.chars().count() <= 1 && kept.is_empty()) {
@@ -1870,7 +1891,7 @@ impl<'t> Ctx<'t, '_> {
         let shared = self.pieces(b, items);
         // Copied only if `overflow-wrap` has to split a word.
         let mut pieces: std::borrow::Cow<'_, [Piece]> = std::borrow::Cow::Borrowed(&shared[..]);
-        let strut = FontSpec::from_style(s);
+        let strut = FontSpec::of(s, self.m);
         let strut_a = self.m.baseline(&strut);
         let strut_d = strut.line_height - strut_a;
         let indent = s.text_indent.resolve(content_w);
@@ -1889,16 +1910,15 @@ impl<'t> Ctx<'t, '_> {
         let mut texts: Vec<Item> = Vec::new();
         // What the next run of text comes after.
         let mut before = Join::Break;
-        // Inline spans open across line boundaries: (style, start x on current line).
-        let mut open_spans: Vec<Arc<ComputedStyle>> = Vec::new();
+        // Inline spans open across line boundaries, and where they put their text.
+        let mut open_spans: Vec<(Arc<ComputedStyle>, Lift)> = Vec::new();
+        let balanced = if s.text_balance && wraps { balanced(&pieces, content_w - indent) } else { None };
 
         // An overflowing line of a clipping box ends in an ellipsis.
         let ellipsis = s.text_ellipsis && (b.node.is_none() || s.overflow_x != Overflow::Visible);
         while i < n {
             // Skip collapsible spaces at the start of a line.
-            while i < n
-                && matches!(&pieces[i], Piece::Space { style, .. } if !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces))
-            {
+            while i < n && matches!(&pieces[i], Piece::Space { style, .. } if !keeps_spaces(style)) {
                 i += 1;
                 before = before.and(Join::Space);
             }
@@ -1920,7 +1940,7 @@ impl<'t> Ctx<'t, '_> {
                         break;
                     }
                     Piece::Word { w, .. } | Piece::Space { w, .. } | Piece::Start { w, .. } | Piece::End { w, .. } => *w,
-                    Piece::Soft => 0.0,
+                    Piece::Soft { .. } => 0.0,
                     Piece::Atomic { idx, .. } => {
                         let idx = *idx;
                         atomics.entry(idx).or_insert_with(|| {
@@ -1947,7 +1967,7 @@ impl<'t> Ctx<'t, '_> {
                 {
                     let (text, style, link, deco, of) = (text.clone(), style.clone(), *link, *deco, *of);
                     let later = |chars: usize| of.map(|(node, at)| (node, at + chars as u32));
-                    let font = FontSpec::from_style(&style);
+                    let font = FontSpec::of(&style, self.m);
                     let bounds: Vec<usize> = text.char_indices().map(|(b, _)| b).skip(1).collect();
                     // Every line measures what is left of the word: a huge one goes in parts.
                     if bounds.len() > LONG_WORD {
@@ -1960,13 +1980,12 @@ impl<'t> Ctx<'t, '_> {
                             let count = part.chars().count();
                             parts.push(Piece::Word { text: part, w, style: style.clone(), link, deco, of: later(chars) });
                             chars += count;
-                            parts.push(Piece::Soft);
+                            parts.push(Piece::Soft { hyphen: false });
                             from = to;
                         }
                         parts.pop();
-                        let v = pieces.to_mut();
-                        v.splice(i..=i, parts);
-                        n = v.len();
+                        n += parts.len() - 1;
+                        pieces.to_mut().splice(i..=i, parts);
                         continue;
                     }
                     // The longest prefix that fits (at least one character).
@@ -1980,9 +1999,9 @@ impl<'t> Ctx<'t, '_> {
                     let (hw, tw) = (self.m.width(&head, &font), self.m.width(&tail, &font));
                     let v = pieces.to_mut();
                     v[i] = Piece::Word { text: head, w: hw, style: style.clone(), link, deco, of };
-                    v.insert(i + 1, Piece::Soft);
+                    v.insert(i + 1, Piece::Soft { hyphen: false });
                     v.insert(i + 2, Piece::Word { text: tail, w: tw, style, link, deco, of: later(lo + 1) });
-                    n = v.len();
+                    n += 2;
                     continue;
                 }
                 let is_space = matches!(pieces[i], Piece::Space { .. });
@@ -1991,7 +2010,7 @@ impl<'t> Ctx<'t, '_> {
                 if is_atomic && wraps && !line.is_empty() {
                     last_break = Some(line.len());
                 }
-                if w + pw > avail + 0.01
+                if w + pw > balanced.unwrap_or(avail).min(avail) + 0.01
                     && !line.is_empty()
                     && !is_space
                     && let Some(bp) = last_break
@@ -2007,7 +2026,7 @@ impl<'t> Ctx<'t, '_> {
                 if let Piece::Space { breakable: true, .. } = pieces[i] {
                     last_break = Some(line.len());
                 }
-                if matches!(pieces[i], Piece::Soft) && wraps {
+                if matches!(pieces[i], Piece::Soft { .. }) && wraps {
                     last_break = Some(line.len());
                 }
                 if is_atomic && wraps {
@@ -2015,11 +2034,25 @@ impl<'t> Ctx<'t, '_> {
                 }
                 i += 1;
             }
+            // A word that was divided at a soft hyphen shows one.
+            if !forced
+                && i < n
+                && let Some(&(pi, _)) = line.last()
+                && matches!(pieces[pi], Piece::Soft { hyphen: true })
+                && let Some(Piece::Word { style, link, deco, .. }) =
+                    line.iter().rev().map(|&(p, _)| &pieces[p]).find(|p| matches!(p, Piece::Word { .. }))
+            {
+                let (style, link, deco) = (style.clone(), *link, *deco);
+                let font = FontSpec::of(&style, self.m);
+                let hw = self.m.width("-", &font);
+                line.push((pieces.len(), hw));
+                w += hw;
+                pieces.to_mut().push(Piece::Word { text: "-".into(), w: hw, style, link, deco, of: None });
+            }
             // Trailing collapsible spaces don't count.
             let mut after = if forced { Join::Break } else { Join::Nothing };
             while let Some(&(pi, pw)) = line.last() {
-                if matches!(&pieces[pi], Piece::Space { style, .. } if !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces))
-                {
+                if matches!(&pieces[pi], Piece::Space { style, .. } if !keeps_spaces(style)) {
                     line.pop();
                     w -= pw;
                     after = after.and(Join::Space);
@@ -2046,40 +2079,69 @@ impl<'t> Ctx<'t, '_> {
                 continue;
             }
 
-            // Vertical metrics.
+            // Vertical metrics, and how far each piece is above the baseline of the block.
             let (mut max_a, mut max_d) = (strut_a, strut_d);
+            let mut lifts: Vec<Lift> = Vec::with_capacity(line.len());
+            let mut spans = open_spans.clone();
+            // Those that go to the top or the bottom of the line, whatever it is.
+            let mut to_edges: Vec<(usize, f32, bool)> = Vec::new();
             for &(pi, _) in &line {
-                let (a, d) = match &pieces[pi] {
-                    Piece::Word { style, .. } | Piece::Space { style, .. } | Piece::Start { style, .. } | Piece::End { style, .. } => {
-                        let f = FontSpec::from_style(style);
+                let (around, at) = spans.last().map_or((s, Lift::NONE), |(s, l)| (&**s, *l));
+                let mut lift = at;
+                match &pieces[pi] {
+                    Piece::Word { style, .. } | Piece::Space { style, .. } => {
+                        let f = FontSpec::of(style, self.m);
                         let a = self.m.baseline(&f);
-                        let shift = match style.vertical_align {
-                            VerticalAlign::Super => -style.font_size * 0.4,
-                            VerticalAlign::Sub => style.font_size * 0.2,
-                            _ => 0.0,
-                        };
-                        (a - shift, f.line_height - a + shift)
+                        max_a = max_a.max(a + at.up);
+                        max_d = max_d.max(f.line_height - a - at.up);
+                    }
+                    Piece::Start { style, .. } => {
+                        let f = FontSpec::of(style, self.m);
+                        let a = self.m.baseline(&f);
+                        lift = at.of_span(style, content_w, content_h);
+                        lift.up += self.lift(style, around, (a, f.line_height - a), f.line_height);
+                        max_a = max_a.max(a + lift.up);
+                        max_d = max_d.max(f.line_height - a - lift.up);
+                        spans.push((style.clone(), lift));
+                    }
+                    Piece::End { style, .. } => {
+                        if let Some(pos) = spans.iter().rposition(|(s, _)| Arc::ptr_eq(s, style)) {
+                            spans.remove(pos);
+                        }
                     }
                     Piece::Atomic { idx, .. } => {
                         let (f, mg) = &atomics[idx];
                         let h = f.rect.h + mg.t + mg.b;
                         let ab = atomic_box(items, *idx);
+                        let a = match f.baseline {
+                            Some(bl) if f.clip.is_none() => mg.t + bl,
+                            _ => h,
+                        };
                         match ab.style.vertical_align {
-                            VerticalAlign::Middle => (h / 2.0 + strut.size * 0.25, h / 2.0 - strut.size * 0.25),
-                            VerticalAlign::Top | VerticalAlign::TextTop => (strut_a, (h - strut_a).max(0.0)),
+                            VerticalAlign::Top => to_edges.push((lifts.len(), h, true)),
+                            VerticalAlign::Bottom => to_edges.push((lifts.len(), h, false)),
                             _ => {
-                                let a = match f.baseline {
-                                    Some(bl) if f.clip.is_none() => mg.t + bl,
-                                    _ => h,
+                                let lh = if matches!(ab.style.vertical_align, VerticalAlign::Raised(l) if l.percent != 0.0) {
+                                    FontSpec::of(&ab.style, self.m).line_height
+                                } else {
+                                    0.0
                                 };
-                                (a, h - a)
+                                lift.up += a + self.lift(&ab.style, around, (a, h - a), lh);
+                                max_a = max_a.max(lift.up);
+                                max_d = max_d.max(h - lift.up);
                             }
                         }
                     }
-                    Piece::Break | Piece::Soft => (0.0, 0.0),
-                };
-                max_a = max_a.max(a);
-                max_d = max_d.max(d);
+                    Piece::Break | Piece::Soft { .. } => {}
+                }
+                lifts.push(lift);
+            }
+            for &(_, h, top) in &to_edges {
+                let more = (h - max_a - max_d).max(0.0);
+                if top { max_d += more } else { max_a += more }
+            }
+            for (at, h, top) in to_edges {
+                lifts[at].up = if top { max_a } else { h - max_d };
             }
             let line_h = max_a + max_d;
             let baseline = y + max_a;
@@ -2104,22 +2166,18 @@ impl<'t> Ctx<'t, '_> {
             let mut x = lx0 + line_indent + align;
 
             // Spans continuing from the previous line start at the line's left edge.
-            let mut span_starts: Vec<(Arc<ComputedStyle>, f32)> = open_spans.iter().map(|s| (s.clone(), x)).collect();
+            let mut span_starts: Vec<(Arc<ComputedStyle>, f32, Lift, bool)> =
+                open_spans.iter().map(|(s, l)| (s.clone(), x, *l, false)).collect();
             // Merge words/spaces of the same style and link into one text item.
             let mut run: Run = None;
             let flush = |run: &mut Run, texts: &mut Vec<Item>, m: &mut dyn TextMeasurer, next: &mut Join| {
-                if let Some(Running { text, x: rx, w: rw, style, link, deco, of, jumps, before, .. }) = run.take() {
+                if let Some(Running { text, x: rx, w: rw, style, link, deco, of, jumps, before, lift, .. }) = run.take() {
                     if style.visibility != Visibility::Visible {
                         *next = before.and(Join::Space);
                         return;
                     }
-                    let font = FontSpec::from_style(&style);
+                    let font = FontSpec::of(&style, m);
                     let a = m.baseline(&font);
-                    let shift = match style.vertical_align {
-                        VerticalAlign::Super => -style.font_size * 0.4,
-                        VerticalAlign::Sub => style.font_size * 0.2,
-                        _ => 0.0,
-                    };
                     let shown = text.trim_end();
                     *next = if shown.is_empty() { before } else { Join::Nothing };
                     if shown.len() < text.len() {
@@ -2130,22 +2188,22 @@ impl<'t> Ctx<'t, '_> {
                         return;
                     }
                     texts.push(Item::Text {
-                        x: off.0 + rx,
-                        y: off.1 + baseline - a + shift,
+                        x: off.0 + rx + lift.by.0,
+                        y: off.1 + baseline - a - lift.up + lift.by.1,
                         width: rw,
                         text,
                         font,
-                        color: style.color,
+                        color: lift.fade(style.color),
                         baseline: a,
                         decoration: deco.0,
-                        decoration_color: deco.1,
+                        decoration_color: lift.fade(deco.1),
                         link,
                         source: of.map(|(node, at)| Source::new(node, at, jumps)),
                         before,
                     });
                 }
             };
-            let begin = |x: f32, style: &Arc<ComputedStyle>, link: &Hit, deco: &(u8, Rgba), of: &Of, before: Join| Running {
+            let begin = |x: f32, style: &Arc<ComputedStyle>, link: &Hit, deco: &(u8, Rgba), of: &Of, before: Join, lift: Lift| Running {
                 text: String::new(),
                 chars: 0,
                 x,
@@ -2156,8 +2214,9 @@ impl<'t> Ctx<'t, '_> {
                 of: *of,
                 jumps: Vec::new(),
                 before,
+                lift,
             };
-            for &(pi, pw) in &line {
+            for (&(pi, pw), &lift) in line.iter().zip(&lifts) {
                 match &pieces[pi] {
                     // Justified spaces end the run, so each word is placed on its own.
                     Piece::Space { breakable: true, .. } if justify_extra > 0.0 => {
@@ -2168,7 +2227,7 @@ impl<'t> Ctx<'t, '_> {
                     p @ (Piece::Word { style, link, deco, of, .. } | Piece::Space { style, link, deco, of, .. }) => {
                         if !run.as_ref().is_some_and(|r| r.goes_on(style, link, of)) {
                             flush(&mut run, &mut texts, self.m, &mut before);
-                            run = Some(begin(x, style, link, deco, of, before));
+                            run = Some(begin(x, style, link, deco, of, before, lift));
                         }
                         let text = if let Piece::Word { text, .. } = p { text } else { " " };
                         run.as_mut().expect("just made").add(text, pw, *of);
@@ -2177,45 +2236,37 @@ impl<'t> Ctx<'t, '_> {
                         flush(&mut run, &mut texts, self.m, &mut before);
                         before = before.and(Join::Object);
                         if let Some((mut f, mg)) = atomics.remove(idx) {
-                            let h = f.rect.h + mg.t + mg.b;
-                            let ab = atomic_box(items, *idx);
-                            let a = match ab.style.vertical_align {
-                                VerticalAlign::Middle => h / 2.0 + strut.size * 0.25,
-                                VerticalAlign::Top | VerticalAlign::TextTop => max_a,
-                                _ => match f.baseline {
-                                    Some(bl) if f.clip.is_none() => mg.t + bl,
-                                    _ => h,
-                                },
-                            };
-                            f.rect.x = off.0 + x + mg.l;
-                            f.rect.y = off.1 + baseline - a + mg.t;
+                            f.rect.x = off.0 + x + mg.l + lift.by.0;
+                            f.rect.y = off.1 + baseline - lift.up + mg.t + lift.by.1;
+                            f.opacity *= lift.opacity;
                             frag.inside().children.push(f);
                         }
                     }
                     Piece::Start { style, .. } => {
                         flush(&mut run, &mut texts, self.m, &mut before);
-                        span_starts.push((style.clone(), x));
-                        open_spans.push(style.clone());
+                        span_starts.push((style.clone(), x + margins(style, content_w).l, lift, true));
+                        open_spans.push((style.clone(), lift));
                     }
                     Piece::End { style, .. } => {
                         flush(&mut run, &mut texts, self.m, &mut before);
-                        if let Some(pos) = span_starts.iter().rposition(|(s, _)| Arc::ptr_eq(s, style)) {
-                            let (ss, sx) = span_starts.remove(pos);
-                            span_rect(&ss, sx, x + pw, baseline, off, &mut bgs, &mut rings);
+                        if let Some(pos) = span_starts.iter().rposition(|(s, ..)| Arc::ptr_eq(s, style)) {
+                            let (ss, sx, lift, starts) = span_starts.remove(pos);
+                            let end = x + pw - margins(style, content_w).r;
+                            self.span_box(&ss, (sx, end), (starts, true), baseline, lift, off, &mut bgs, &mut rings);
                         }
-                        if let Some(pos) = open_spans.iter().rposition(|s| Arc::ptr_eq(s, style)) {
+                        if let Some(pos) = open_spans.iter().rposition(|(s, _)| Arc::ptr_eq(s, style)) {
                             open_spans.remove(pos);
                         }
                     }
-                    Piece::Break | Piece::Soft => {}
+                    Piece::Break | Piece::Soft { .. } => {}
                 }
                 x += pw;
             }
             flush(&mut run, &mut texts, self.m, &mut before);
             before = before.and(after);
             // Spans still open at the end of the line paint up to here.
-            for (ss, sx) in span_starts {
-                span_rect(&ss, sx, x, baseline, off, &mut bgs, &mut rings);
+            for (ss, sx, lift, starts) in span_starts {
+                self.span_box(&ss, (sx, x), (starts, false), baseline, lift, off, &mut bgs, &mut rings);
             }
             y += line_h;
             first_line = false;
@@ -2225,278 +2276,6 @@ impl<'t> Ctx<'t, '_> {
         frag.inside().items.extend(texts);
         frag.inside().items.extend(rings);
         (y, first_baseline)
-    }
-
-    // ---- flexbox -----------------------------------------------------------------------
-
-    fn flex(&mut self, b: &'t LayoutBox, content_w: f32, spec_h: Option<f32>, off: (f32, f32), frag: &mut Fragment) -> f32 {
-        let s = &*b.style;
-        let mut items: Vec<&'t LayoutBox> = Vec::new();
-        for c in &b.children {
-            if c.is_out_of_flow() {
-                continue;
-            }
-            items.push(c);
-        }
-        items.sort_by_key(|c| c.style.order);
-        let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
-        let reverse = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
-        let col_gap = gap(s.column_gap).resolve(content_w);
-        let row_gap = gap(s.row_gap).resolve(spec_h.unwrap_or(0.0));
-        let wrap = s.flex_wrap != FlexWrap::Nowrap;
-
-        if row {
-            // Hypothetical main sizes.
-            struct It<'a> {
-                b: &'a LayoutBox,
-                mg: Margins,
-                hyp: f32,
-                min: f32,
-                max: f32,
-                target: f32,
-            }
-            let by_line = |c: &LayoutBox, mg: &Margins| {
-                let align = match c.style.align_self {
-                    Alignment::Auto => s.align_items,
-                    a => a,
-                };
-                let h = spec_h.filter(|_| !wrap && c.style.height.is_auto() && !mg.auto_t && !mg.auto_b)?;
-                let stretched = matches!(align, Alignment::Normal | Alignment::Stretch);
-                stretched.then(|| width_by_ratio(c, clamp_height(&c.style, h - mg.t - mg.b, content_w, spec_h), content_w))?
-            };
-            let mut its: Vec<It> = Vec::new();
-            for c in items {
-                let mg = margins(&c.style, content_w);
-                let (imin, imax) = self.intrinsic(c);
-                let by_height = width_by_height(c, content_w, spec_h);
-                let basis = match self.width_of(c, c.style.flex_basis, content_w) {
-                    Some(w) => w,
-                    None => match c.style.width.lp() {
-                        Some(w) => border_box_width(&c.style, w, content_w),
-                        // By its `aspect-ratio`, from the height it has or will be stretched to.
-                        None => by_height.or_else(|| by_line(c, &mg)).unwrap_or(imax),
-                    },
-                };
-                let min = match self.width_of(c, c.style.min_width, content_w) {
-                    Some(w) => w,
-                    None if !scrolls(c.style.overflow_x) => {
-                        // Automatic minimum size: the smaller of the specified width and the
-                        // min-content width of the contents (not the item's own width).
-                        let fixed = c.style.width.lp().is_some_and(|w| w.percent == 0.0) || c.style.aspect_ratio.ratio.is_some();
-                        let content = if fixed { self.content_intrinsic(c).0 } else { imin };
-                        // (A picture's own size counts for no more than its height makes of it.)
-                        let content = content.min(by_height.filter(|_| matches!(c.kind, BoxKind::Replaced(_))).unwrap_or(f32::MAX));
-                        content.min(c.style.width.lp().map_or(f32::MAX, |w| border_box_width(&c.style, w, content_w)))
-                    }
-                    None => 0.0,
-                };
-                let max = self.width_of(c, c.style.max_width, content_w).unwrap_or(f32::MAX);
-                let hyp = basis.min(max).max(min);
-                its.push(It { b: c, mg, hyp, min, max, target: hyp });
-            }
-            // Line breaking.
-            let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
-            let mut start = 0;
-            let mut used = 0.0;
-            for (k, it) in its.iter().enumerate() {
-                let outer = it.hyp + it.mg.l + it.mg.r;
-                if wrap && k > start && used + col_gap + outer > content_w {
-                    lines.push(start..k);
-                    start = k;
-                    used = 0.0;
-                }
-                used += if k > start { col_gap } else { 0.0 } + outer;
-            }
-            if start < its.len() {
-                lines.push(start..its.len());
-            }
-            let single_line = lines.len() == 1;
-            let mut y = 0.0;
-            // Each line's children (by index in `frag.children`), for `align-content`.
-            let mut line_children: Vec<std::ops::Range<usize>> = Vec::new();
-            for (li, range) in lines.iter().enumerate() {
-                let gaps = col_gap * (range.len().saturating_sub(1)) as f32;
-                let sum: f32 = its[range.clone()].iter().map(|i| i.hyp + i.mg.l + i.mg.r).sum();
-                let free = content_w - sum - gaps;
-                // Resolve flexible lengths (one pass, then clamp).
-                if free > 0.0 {
-                    let grow: f32 = its[range.clone()].iter().map(|i| i.b.style.flex_grow).sum();
-                    for it in &mut its[range.clone()] {
-                        it.target =
-                            if grow > 0.0 { (it.hyp + free * it.b.style.flex_grow / grow.max(1.0).max(grow)).min(it.max) } else { it.hyp };
-                        if grow > 0.0 && grow < 1.0 {
-                            it.target = (it.hyp + free * it.b.style.flex_grow).min(it.max);
-                        }
-                    }
-                } else if free < 0.0 {
-                    let scaled: f32 = its[range.clone()].iter().map(|i| i.b.style.flex_shrink * i.hyp).sum();
-                    for it in &mut its[range.clone()] {
-                        it.target =
-                            if scaled > 0.0 { (it.hyp + free * it.b.style.flex_shrink * it.hyp / scaled).max(it.min) } else { it.hyp };
-                    }
-                }
-                // Lay out items at their main sizes.
-                let mut frags: Vec<Fragment> = Vec::new();
-                let mut cross = 0.0f32;
-                let stretches = |b: &LayoutBox, mg: &Margins| {
-                    let align = match b.style.align_self {
-                        Alignment::Auto => s.align_items,
-                        a => a,
-                    };
-                    matches!(align, Alignment::Normal | Alignment::Stretch) && b.style.height.is_auto() && !mg.auto_t && !mg.auto_b
-                };
-                for it in &its[range.clone()] {
-                    let w = Some(it.target.max(0.0));
-                    let f = match spec_h.filter(|_| single_line && takes_height(it.b) && stretches(it.b, &it.mg)) {
-                        Some(h) => {
-                            let h = clamp_height(&it.b.style, h - it.mg.t - it.mg.b, content_w, spec_h);
-                            self.block_at_height(it.b, (content_w, spec_h), w, h)
-                        }
-                        None => self.block(it.b, content_w, spec_h, &mut Bfc::default(), (0.0, 0.0), w, false),
-                    };
-                    cross = cross.max(f.rect.h + it.mg.t + it.mg.b);
-                    frags.push(f);
-                }
-                if single_line && let Some(h) = spec_h {
-                    cross = h;
-                }
-                // Main-axis placement: auto margins first, then justify-content.
-                let used: f32 = frags.iter().zip(&its[range.clone()]).map(|(f, i)| f.rect.w + i.mg.l + i.mg.r).sum::<f32>() + gaps;
-                // Negative when the items overflow: centred ones do so on both sides.
-                let mut free = content_w - used;
-                let autos: usize = its[range.clone()].iter().map(|i| i.mg.auto_l as usize + i.mg.auto_r as usize).sum();
-                let auto_share = if autos > 0 { free.max(0.0) / autos as f32 } else { 0.0 };
-                if autos > 0 && free > 0.0 {
-                    free = 0.0;
-                }
-                let (mut x, between) = distribute(s.justify_content, free, frags.len());
-                for (f, it) in frags.iter_mut().zip(&its[range.clone()]) {
-                    x += it.mg.l + if it.mg.auto_l { auto_share } else { 0.0 };
-                    let align = match it.b.style.align_self {
-                        Alignment::Auto => s.align_items,
-                        a => a,
-                    };
-                    let item_cross = f.rect.h + it.mg.t + it.mg.b;
-                    let cy = match align {
-                        Alignment::Center => (cross - item_cross) / 2.0,
-                        Alignment::FlexEnd | Alignment::End | Alignment::SelfEnd => cross - item_cross,
-                        // Laid out at this height already.
-                        _ if single_line && spec_h.is_some() && takes_height(it.b) && stretches(it.b, &it.mg) => 0.0,
-                        _ if stretches(it.b, &it.mg) => {
-                            let h = clamp_height(&it.b.style, cross - it.mg.t - it.mg.b, content_w, spec_h);
-                            self.set_height(it.b, (content_w, spec_h), Some(it.target.max(0.0)), f, h);
-                            0.0
-                        }
-                        _ => 0.0,
-                    };
-                    let fx = if reverse { content_w - x - f.rect.w } else { x };
-                    f.rect.x = off.0 + fx;
-                    f.rect.y = off.1 + y + it.mg.t + cy;
-                    x += f.rect.w + it.mg.r + if it.mg.auto_r { auto_share } else { 0.0 } + col_gap + between;
-                    if frag.baseline.is_none() {
-                        frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
-                    }
-                }
-                let first_child = frag.children().len();
-                frag.inside().children.extend(frags);
-                line_children.push(first_child..frag.children().len());
-                y += cross;
-                if li + 1 < lines.len() {
-                    y += row_gap;
-                }
-            }
-            // align-content: distribute a definite height's free space among the lines.
-            if let Some(h) = spec_h
-                && line_children.len() > 1
-                && h > y
-            {
-                let (free, k) = (h - y, line_children.len() as f32);
-                let (start, between) = match s.align_content {
-                    Alignment::Center => (free / 2.0, 0.0),
-                    Alignment::FlexEnd | Alignment::End => (free, 0.0),
-                    Alignment::SpaceBetween => (0.0, free / (k - 1.0)),
-                    Alignment::SpaceAround => (free / (2.0 * k), free / k),
-                    Alignment::SpaceEvenly => (free / (k + 1.0), free / (k + 1.0)),
-                    _ => (0.0, 0.0),
-                };
-                for (li, range) in line_children.into_iter().enumerate() {
-                    let dy = start + between * li as f32;
-                    for c in &mut frag.inside().children[range] {
-                        c.rect.y += dy;
-                    }
-                }
-            }
-            y
-        } else {
-            // Column direction.
-            let mut frags: Vec<(Fragment, Margins, &'t LayoutBox)> = Vec::new();
-            let mut flexible: Vec<Flexible> = Vec::new();
-            for c in items {
-                let mg = margins(&c.style, content_w);
-                let align = match c.style.align_self {
-                    Alignment::Auto => s.align_items,
-                    a => a,
-                };
-                let stretch =
-                    matches!(align, Alignment::Normal | Alignment::Stretch) && c.style.width.is_auto() && !mg.auto_l && !mg.auto_r;
-                let w = if stretch {
-                    (content_w - mg.l - mg.r).max(0.0)
-                } else {
-                    self.shrink_to_fit(c, (content_w - mg.l - mg.r).max(0.0), (content_w, spec_h))
-                };
-                let f = self.block(c, content_w, spec_h, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
-                let st = &c.style;
-                let outer = |l: LPA| definite(l, spec_h).map(|h| border_box_height(st, h, content_w));
-                // The automatic minimum is the content's height; an item with a height of
-                // its own keeps that (its content isn't measured apart).
-                let min = outer(st.min_height).unwrap_or(if scrolls(st.overflow_y) { 0.0 } else { f.rect.h });
-                flexible.push(Flexible {
-                    base: outer(st.flex_basis).filter(|_| spec_h.is_some()).unwrap_or(f.rect.h),
-                    min,
-                    max: outer(st.max_height.map_or(LPA::Auto, LPA::Lp)).unwrap_or(f32::MAX).max(min),
-                    grow: st.flex_grow,
-                    shrink: st.flex_shrink,
-                });
-                frags.push((f, mg, c));
-            }
-            let gaps = row_gap * frags.len().saturating_sub(1) as f32;
-            if let Some(h) = spec_h {
-                let around: f32 = frags.iter().map(|(_, mg, _)| mg.t + mg.b).sum();
-                for ((f, _, c), size) in frags.iter_mut().zip(flex_sizes(&flexible, h - gaps - around)) {
-                    let w = f.rect.w;
-                    self.set_height(c, (content_w, spec_h), Some(w), f, size);
-                }
-            }
-            let sum: f32 = frags.iter().map(|(f, mg, _)| f.rect.h + mg.t + mg.b).sum::<f32>() + gaps;
-            let free = spec_h.map_or(0.0, |h| h - sum);
-            let (mut y, between) = distribute(s.justify_content, free, frags.len());
-            for (mut f, mg, c) in frags {
-                let align = match c.style.align_self {
-                    Alignment::Auto => s.align_items,
-                    a => a,
-                };
-                let spare = content_w - f.rect.w - mg.l - mg.r;
-                let x = if mg.auto_l && mg.auto_r {
-                    mg.l + spare.max(0.0) / 2.0
-                } else {
-                    match align {
-                        Alignment::Center => mg.l + spare / 2.0,
-                        Alignment::FlexEnd | Alignment::End | Alignment::SelfEnd => mg.l + spare,
-                        _ => mg.l,
-                    }
-                };
-                y += mg.t;
-                f.rect.x = off.0 + x;
-                f.rect.y = off.1 + y;
-                y += f.rect.h + mg.b + row_gap + between;
-                if frag.baseline.is_none() {
-                    frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
-                }
-                frag.inside().children.push(f);
-            }
-            let content = (y - row_gap - between).max(0.0);
-            spec_h.unwrap_or(content)
-        }
     }
 
     // ---- tables ------------------------------------------------------------------------
@@ -2867,7 +2646,7 @@ impl<'t> Ctx<'t, '_> {
                     (w, w)
                 }
                 BoxKind::Replaced(Replaced::Control { text, width, .. }) => {
-                    let font = FontSpec::from_style(s);
+                    let font = FontSpec::of(s, self.m);
                     let w = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };
                     (w, w)
                 }
@@ -2955,9 +2734,16 @@ impl<'t> Ctx<'t, '_> {
         let mut word = 0.0f32; // unbreakable run
         for p in pieces.iter() {
             let (w, breakable) = match p {
+                Piece::Word { text, w, style, .. } if style.wrap_anywhere && wraps => {
+                    // It may break between any two characters: the longest takes the place of the word.
+                    mn = mn.max(word).max(*w / text.chars().count().max(1) as f32);
+                    word = 0.0;
+                    line += w;
+                    continue;
+                }
                 Piece::Word { w, .. } | Piece::Start { w, .. } | Piece::End { w, .. } => (*w, false),
                 Piece::Space { w, breakable, .. } => (*w, *breakable),
-                Piece::Soft => (0.0, wraps),
+                Piece::Soft { .. } => (0.0, wraps),
                 Piece::Atomic { idx, .. } => {
                     let ab = atomic_box(items, *idx);
                     let m = margins(&ab.style, 0.0);
@@ -2992,53 +2778,30 @@ impl<'t> Ctx<'t, '_> {
     }
 }
 
-/// Background/border rectangle of an inline element's span on one line, and its
-/// outline (the focus ring of a focused link, say), which paints over the text.
-fn span_rect(s: &ComputedStyle, x0: f32, x1: f32, baseline: f32, off: (f32, f32), out: &mut Vec<Item>, over: &mut Vec<Item>) {
-    let bg = s.background();
-    let has_border = s.border_width.top > 0.0 || s.border_width.bottom > 0.0;
-    let outline = !matches!(s.outline_style, BorderStyle::None | BorderStyle::Hidden) && s.outline_width > 0.0;
-    if bg.a == 0 && !has_border && !outline {
-        return;
-    }
-    let top = baseline - s.font_size * 0.92 - s.padding.top.px - s.border_width.top;
-    let bottom = baseline + s.font_size * 0.26 + s.padding.bottom.px + s.border_width.bottom;
-    let r = Rect::new(off.0 + x0, off.1 + top, (x1 - x0).max(0.0), bottom - top);
-    let radius = radii(s, r.w);
-    if bg.a > 0 {
-        out.push(Item::Rect { rect: r, color: bg, radius });
-    }
-    if has_border {
-        out.push(Item::Border {
-            rect: r,
-            paint: BorderPaint {
-                widths: [s.border_width.top, s.border_width.right, s.border_width.bottom, s.border_width.left],
-                colors: [
-                    s.resolve_color(s.border_color.top),
-                    s.resolve_color(s.border_color.right),
-                    s.resolve_color(s.border_color.bottom),
-                    s.resolve_color(s.border_color.left),
-                ],
-                radius,
-            },
-        });
-    }
-    if outline && r.w > 0.0 {
-        let d = s.outline_offset + s.outline_width;
-        let c = s.resolve_color(s.outline_color);
-        let ring = Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d);
-        let radius = radius.map(|x| if x > 0.0 { x + d.max(0.0) } else { x });
-        over.push(Item::Border { rect: ring, paint: BorderPaint { widths: [s.outline_width; 4], colors: [c; 4], radius } });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::display::PaintItem;
     use crate::text::FixedMeasurer;
     use oxide_css::{StyleContext, compute_styles, parse_stylesheet};
-    use oxide_html::NodeId;
+
+    fn shown(html: &str, css: &str, width: f32) -> (Document, DisplayList) {
+        let doc = oxide_html::parse(html);
+        let styles = compute_styles(&doc, &[&parse_stylesheet(css)], &StyleContext::default());
+        let list = layout_document(&doc, &styles, width, 600.0, &mut FixedMeasurer, &|_| None).0;
+        (doc, list)
+    }
+
+    /// Where the elements with an `id` are.
+    pub(super) fn boxes(html: &str, css: &str, width: f32) -> HashMap<String, Rect> {
+        let (doc, list) = shown(html, css, width);
+        boxes_by_id(&doc, &list)
+    }
+
+    /// The runs of text that are seen, and where they are.
+    pub(super) fn runs(html: &str, css: &str, width: f32) -> Vec<(f32, f32, String)> {
+        text_lines(&shown(html, css, width).1)
+    }
 
     /// The page's background is that of `<html>`, or of `<body>` if that has none.
     #[test]
@@ -4063,7 +3826,7 @@ mod tests {
             oxide_html::parse("<body style='margin:0'><img src=a.png><img src=b.png style='max-width:100px'><div class=m></div></body>");
         let sheet = parse_stylesheet(".m { width: 16px; height: 16px; background-color: red; mask-image: url(i.svg) }");
         let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
-        let sizes = |_n: NodeId| Some((200.0, 100.0));
+        let sizes = |_: boxes::Pictured<'_>| Some((200.0, 100.0));
         let d = layout_document(&doc, &styles, 800.0, 600.0, &mut FixedMeasurer, &sizes).0;
         let imgs: Vec<Rect> = d
             .items

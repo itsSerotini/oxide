@@ -69,7 +69,7 @@ impl Ctx<'_, '_> {
         h: f32,
         frag: &mut Fragment,
     ) -> bool {
-        let font = FontSpec::from_style(s);
+        let font = FontSpec::of(s, self.m);
         let lh = font.line_height;
         let base = self.m.baseline(&font);
         let editing = field.and_then(|f| f.editing.as_ref());
@@ -230,7 +230,7 @@ impl Ctx<'_, '_> {
         // What the text would take without scrolling (a textarea's `scrollHeight`).
         let widest = xs.iter().filter_map(|x| x.last()).fold(0.0f32, |a, b| a.max(*b));
         frag.content = (origin.0 + widest, origin.1 + if multiline { lines_n as f32 * lh } else { h });
-        frag.baseline = Some(if multiline { origin.1 + base } else { origin.1 + (h - s.line_height_px()) / 2.0 + base });
+        frag.baseline = Some(if multiline { origin.1 + base } else { origin.1 + (h - lh) / 2.0 + base });
         overflow
     }
 }

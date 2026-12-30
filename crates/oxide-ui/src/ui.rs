@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use oxide_css::transform::Affine;
-use oxide_gfx::{Color, Point, Quad, Rect, Scene, TextItem, TextMetrics, TextStyle, TextSystem};
+use oxide_gfx::{Color, Cut, Point, Quad, Rect, Scene, TextItem, TextMetrics, TextStyle, TextSystem};
 
 use crate::icons::{self, Icon};
 use crate::motion::Animations;
@@ -226,10 +226,15 @@ pub const PAGE_LAYERS: usize = 64;
 struct Turning {
     to: Affine,
     clip: Rect,
+    cut: Cut,
     mouse: Option<Point>,
     layer: usize,
     under: Option<Vec<Rect>>,
 }
+
+/// What [`Ui::interrupt`] ended: the turned parts and what cut each off, and what cut off
+/// inside of them.
+type Interrupted = (Vec<(Affine, (Rect, Cut))>, (Rect, Cut));
 
 /// The longest side in pixels of a turned part that is painted whole.
 const MAX_TURNED: f32 = 4096.0;
@@ -259,6 +264,8 @@ pub struct Ui<'a> {
     /// The press of this frame doesn't take the keyboard from what has it.
     pub keeps_focus: bool,
     clip: Rect,
+    /// The rounded box that cuts off too.
+    cut: Cut,
     /// How much larger things are painted than they say.
     zoom: f32,
     /// The turned parts that are being drawn, outermost first.
@@ -296,6 +303,7 @@ impl<'a> Ui<'a> {
             covered: false,
             keeps_focus: false,
             clip: Rect::EVERYTHING,
+            cut: Cut::NONE,
             zoom: 1.0,
             turns: Vec::new(),
             next_hot: None,
@@ -380,10 +388,17 @@ impl<'a> Ui<'a> {
     /// From here on things are drawn apart, and `to` says where on what is around them they
     /// are shown (and where the pointer is among them).
     pub fn begin_turn(&mut self, to: Affine) {
-        let around = Turning { to, clip: self.clip, mouse: self.input.mouse, layer: self.layer, under: self.under.replace(Vec::new()) };
+        let around = Turning {
+            to,
+            clip: self.clip,
+            cut: self.cut,
+            mouse: self.input.mouse,
+            layer: self.layer,
+            under: self.under.replace(Vec::new()),
+        };
         self.turns.push(around);
         self.scene.begin_group();
-        (self.layer, self.clip) = (0, Rect::EVERYTHING);
+        (self.layer, self.clip, self.cut) = (0, Rect::EVERYTHING, Cut::NONE);
         self.input.mouse = self.input.mouse.and_then(|m| to.undone().map(|u| u.point((m.x, m.y)))).map(|(x, y)| Point::new(x, y));
     }
 
@@ -391,7 +406,7 @@ impl<'a> Ui<'a> {
     pub fn end_turn(&mut self, key: Id) {
         let Some(t) = self.turns.pop() else { return };
         let mut scene = self.scene.end_group();
-        (self.clip, self.input.mouse, self.layer, self.under) = (t.clip, t.mouse, t.layer, t.under);
+        (self.clip, self.cut, self.input.mouse, self.layer, self.under) = (t.clip, t.cut, t.mouse, t.layer, t.under);
         let (z, largest) = (self.zoom, t.to.largest());
         let Some(mut r) = scene.reach(self.text).filter(|_| largest.is_finite() && largest > 0.0) else { return };
         // As sharp as it is shown. In steps: while something grows, its picture stays for a
@@ -429,6 +444,7 @@ impl<'a> Ui<'a> {
             clip: self.clip.zoomed(z),
             round: rect,
             radii: [0.0; 4],
+            cut: self.cut.zoomed(z),
             opacity: 1.0,
             mask: None,
             turn,
@@ -453,11 +469,11 @@ impl<'a> Ui<'a> {
     /// Ends the turned parts since there were `n`, for something that goes between what
     /// they show so far and what is to come. `key` is asked for the innermost first, by how
     /// many are around it. Returns what [`Self::again`] wants.
-    pub fn interrupt(&mut self, n: usize, mut key: impl FnMut(usize) -> Id) -> (Vec<(Affine, Rect)>, Rect) {
-        let clip = self.clip;
+    pub fn interrupt(&mut self, n: usize, mut key: impl FnMut(usize) -> Id) -> Interrupted {
+        let clip = (self.clip, self.cut);
         let mut open = Vec::new();
         while let Some(t) = self.turns.get(n..).and_then(|t| t.last()) {
-            open.push((t.to, t.clip));
+            open.push((t.to, (t.clip, t.cut)));
             self.end_turn(key(self.turns.len() - 1 - n));
         }
         open.reverse();
@@ -465,12 +481,12 @@ impl<'a> Ui<'a> {
     }
 
     /// Goes on with what was interrupted.
-    pub fn again(&mut self, (open, clip): (Vec<(Affine, Rect)>, Rect)) {
+    pub fn again(&mut self, (open, clip): Interrupted) {
         for (to, around) in open {
-            self.clip = around;
+            (self.clip, self.cut) = around;
             self.begin_turn(to);
         }
-        self.clip = clip;
+        (self.clip, self.cut) = clip;
     }
 
     /// Where the turned parts put what is being drawn, if any is open.
@@ -479,7 +495,11 @@ impl<'a> Ui<'a> {
     }
 
     fn painted(&self, q: Quad) -> Quad {
-        if self.zoom == 1.0 { q.clip(self.clip) } else { q.zoomed(self.zoom).clip(self.clip.zoomed(self.zoom)) }
+        if self.zoom == 1.0 {
+            q.clip(self.clip).cut(self.cut)
+        } else {
+            q.zoomed(self.zoom).clip(self.clip.zoomed(self.zoom)).cut(self.cut.zoomed(self.zoom))
+        }
     }
 
     pub fn set_layer(&mut self, layer: usize) {
@@ -520,6 +540,22 @@ impl<'a> Ui<'a> {
         let prev = self.clip;
         self.clip = self.clip.intersect(&r);
         prev
+    }
+
+    /// The rounded box that cuts off what is drawn (but text), besides the clip.
+    pub fn cut(&self) -> Cut {
+        self.cut
+    }
+
+    /// Cuts off at `cut` too; returns what [`Self::set_cut`] is to put back.
+    pub fn push_cut(&mut self, cut: Cut) -> Cut {
+        let before = self.cut;
+        self.cut = cut.within(&before);
+        before
+    }
+
+    pub fn set_cut(&mut self, cut: Cut) {
+        self.cut = cut;
     }
 
     pub fn restore_clip(&mut self, prev: Rect) {
@@ -611,6 +647,7 @@ impl<'a> Ui<'a> {
     /// current clip.
     pub fn image(&mut self, mut d: oxide_gfx::ImageDraw) {
         d.clip = self.clip.intersect(&d.clip);
+        d.cut = self.cut;
         if d.clip.w <= 0.0 || d.clip.h <= 0.0 {
             return;
         }
@@ -618,6 +655,7 @@ impl<'a> Ui<'a> {
         if self.zoom != 1.0 {
             (d.rect, d.clip, d.round) = (d.rect.zoomed(self.zoom), d.clip.zoomed(self.zoom), d.round.zoomed(self.zoom));
             d.radii = d.radii.map(|r| r * self.zoom);
+            d.cut = d.cut.zoomed(self.zoom);
         }
         let layer = self.scene.layer(self.layer);
         let mark = layer.under.len();
@@ -666,7 +704,7 @@ impl<'a> Ui<'a> {
         } else {
             let large = TextStyle { size: style.size * z, line_height: style.line_height * z, wrap: style.wrap.map(|w| w * z), ..*style };
             let (key, m) = self.text.layout(&large, s);
-            (key, TextMetrics { width: m.width / z, height: m.height / z, baseline: m.baseline / z })
+            (key, m.scaled(1.0 / z))
         };
         let clip = self.clip;
         if let Some(under) = &mut self.under {

@@ -573,7 +573,7 @@ impl Offscreen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FontRole, ImageDraw, TextItem, TextStyle};
+    use crate::{Cut, FontRole, ImageDraw, TextItem, TextStyle};
 
     struct Random(u64);
 
@@ -631,6 +631,7 @@ mod tests {
                 uv: [0.0, 0.0, 1.0 + r.below(3) as f32, 1.0],
                 clip: Rect::EVERYTHING,
                 round: rect,
+                cut: Cut::NONE,
                 radii: [corner; 4],
                 opacity: 1.0,
                 mask: (r.below(3) == 0).then_some(c),
@@ -660,7 +661,13 @@ mod tests {
                 What::Quad(q) => layer.under.push(q.at(x, y).clip(clip)),
                 What::Image(d) => layer.images.push((
                     layer.under.len(),
-                    ImageDraw { rect: d.rect.translate(x, y), round: d.round.translate(x, y), clip, ..d.clone() },
+                    ImageDraw {
+                        rect: d.rect.translate(x, y),
+                        round: d.round.translate(x, y),
+                        cut: d.cut.translate(x, y),
+                        clip,
+                        ..d.clone()
+                    },
                 )),
                 What::Text(style, words, color) => {
                     let key = text.layout(style, words).0;
@@ -691,6 +698,7 @@ mod tests {
             uv,
             clip,
             round: rect,
+            cut: Cut::NONE,
             radii: [0.0; 4],
             opacity: 1.0,
             mask: None,

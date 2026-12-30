@@ -70,7 +70,7 @@ impl Ctx<'_, '_> {
                 let dot = Rect::new(rect.x + d, rect.y + d, size - 2.0 * d, size - 2.0 * d);
                 inside.items.push(Item::Rect { rect: dot, color: WHITE, radius: [size; 4] });
             } else {
-                let font = FontSpec { size: size * 0.85, line_height: size, weight: 700, italic: false, ..FontSpec::from_style(s) };
+                let font = FontSpec { size: size * 0.85, line_height: size, weight: 700, italic: false, ..FontSpec::of(s, self.m) };
                 let tw = self.m.width("✓", &font);
                 self.write(b, "✓", font, WHITE, (rect.x + (size - tw) / 2.0, rect.y), frag);
             }
@@ -105,7 +105,7 @@ impl Ctx<'_, '_> {
 
     /// The natural size of an `<input type=file>`.
     pub(super) fn file_size(&mut self, many: bool, s: &ComputedStyle) -> (f32, f32) {
-        let font = FontSpec::from_style(s);
+        let font = FontSpec::of(s, self.m);
         (self.file_button(many, &font) + FILE_GAP + 13.0 * font.size, font.line_height + 2.0 * (FILE_PAD.1 + 1.0))
     }
 
@@ -114,7 +114,7 @@ impl Ctx<'_, '_> {
     }
 
     pub(super) fn file(&mut self, b: &LayoutBox, s: &ComputedStyle, (name, many): (&str, bool), r: Rect, frag: &mut Fragment) {
-        let font = FontSpec::from_style(s);
+        let font = FontSpec::of(s, self.m);
         let height = font.line_height + 2.0 * (FILE_PAD.1 + 1.0);
         let button = Rect::new(r.x, r.y + (r.h - height) / 2.0, self.file_button(many, &font), height);
         let radius = [3.0; 4];

@@ -531,7 +531,18 @@ impl<'a> Parser<'a> {
                 (_, false) => {}
             },
             "font-face" if block => {
-                let mut decls = declarations(&self.block_contents(Token::CloseCurly));
+                let start = self.tokens.position();
+                let end = self.tokens.skip_block();
+                let text = source.text.get(start..end).unwrap_or("");
+                let mut decls = parse_style_attribute(text);
+                // (`U+26-2F` makes no sense as numbers and names.)
+                if let Some(d) = decls.iter_mut().find(|d| d.name == "unicode-range")
+                    && let Some(at) = text.to_ascii_lowercase().rfind("unicode-range")
+                    && let Some((_, v)) = text.get(at..).and_then(|t| t.split_once(':'))
+                {
+                    let ranges = v.split([';', '}']).next().unwrap_or("").trim();
+                    d.value = vec![ComponentValue::Token(Token::Ranges(ranges.to_string()))];
+                }
                 if let Some(base) = &source.base {
                     decls.iter_mut().for_each(|d| absolutize(&mut d.value, base));
                 }

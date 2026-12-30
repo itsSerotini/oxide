@@ -1125,7 +1125,10 @@ mod pictures {
                 PictureJob::Decode { id, .. } => {
                     let (width, height, pixels) = (40.0, 20.0, Blob(vec![200; 40 * 20 * 4]));
                     let moving = Some(Movement { plays: None, delay: 100 });
-                    store.answer(id, Some(Picture { width, height, raster_width: 40, raster_height: 20, pixels, moving }));
+                    store.answer(
+                        id,
+                        Some(Picture { width, height, raster_width: 40, raster_height: 20, pixels, moving, shape_only: false }),
+                    );
                 }
                 PictureJob::Frames { id, from, count } => {
                     // (Not while the store asks.)

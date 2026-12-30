@@ -377,7 +377,7 @@ fn web_fonts_are_unpacked_in_the_sandboxed_renderer() {
     });
     wait(&mut loader, |_| (page.fonts.version() > 0).then_some(()));
     let all = page.fonts.all();
-    assert_eq!(all.iter().map(|f| &*f.family).collect::<Vec<_>>(), ["Good"]);
+    assert_eq!(all.iter().map(|f| &*f.face.family).collect::<Vec<_>>(), ["Good"]);
     assert!(all[0].data.starts_with(&[0, 1, 0, 0]) && all[0].data.windows(54).any(|w| w == table));
 }
 

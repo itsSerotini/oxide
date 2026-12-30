@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::{Color, Rect};
+use crate::{Color, Cut, Rect};
 
 /// One image draw, in logical pixels.
 #[derive(Debug, Clone)]
@@ -27,6 +27,8 @@ pub struct ImageDraw {
     /// bottom right, bottom left) are all square.
     pub round: Rect,
     pub radii: [f32; 4],
+    /// Another one: that of what is around it.
+    pub cut: Cut,
     pub opacity: f32,
     /// Mask mode: the image's alpha cuts out this colour.
     pub mask: Option<Color>,
@@ -62,6 +64,7 @@ struct Instance {
     round: [f32; 4],
     radii: [f32; 4],
     turn: [f32; 4],
+    cut: [[f32; 4]; 2],
 }
 
 /// Pictures drawn at less than one over this of their size are read from smaller copies
@@ -136,7 +139,7 @@ pub(crate) struct ImagePipeline {
     pub coarse: f32,
 }
 
-const ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
+const ATTRS: [wgpu::VertexAttribute; 10] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
 
 impl ImagePipeline {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout) -> Self {
@@ -349,6 +352,7 @@ impl ImagePipeline {
                 round: [d.round.x, d.round.y, d.round.w, d.round.h],
                 radii: d.radii,
                 turn: [1.0, 0.0, 0.0, 1.0],
+                cut: d.cut.floats(),
             });
         }
         // Pages say how many there are: past the most a buffer holds, the last are left out.
@@ -382,6 +386,7 @@ impl ImagePipeline {
             clip: [d.clip.x, d.clip.y, d.clip.right(), d.clip.bottom()],
             params: [d.opacity, 0.0, 0.0, 0.0],
             turn: turn.m,
+            cut: d.cut.floats(),
             ..Instance::default()
         }
     }

@@ -21,9 +21,10 @@ pub(crate) struct QuadPipeline {
     count: u32,
 }
 
-const ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+const ATTRS: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
     0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
-    4 => Float32x4, 5 => Float32x4, 6 => Float32x4
+    4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4,
+    8 => Float32x4
 ];
 
 impl QuadPipeline {

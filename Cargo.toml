@@ -15,6 +15,7 @@ members = [
     "crates/oxide-bench",
     "crates/oxide-wpt",
     "crates/oxide-setup",
+    "crates/oxide-sites",
 ]
 default-members = ["crates/oxide"]
 

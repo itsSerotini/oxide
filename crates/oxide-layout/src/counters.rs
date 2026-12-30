@@ -124,6 +124,7 @@ impl Count<'_> {
         for p in parts {
             match p {
                 Part::Text(t) => text += t,
+                Part::Image(_) => {}
                 Part::Counter { name, join: None, style } => {
                     let value = self.counters.iter().rev().find(|c| c.name == *name).map_or(0, |c| c.value);
                     text += &self.written.text(value, style);

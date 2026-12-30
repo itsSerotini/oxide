@@ -13,6 +13,7 @@ winit.workspace = true
 bytemuck.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+ttf-parser.workspace = true
 
 [dev-dependencies]
 pollster.workspace = true

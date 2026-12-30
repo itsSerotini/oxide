@@ -3,9 +3,9 @@
 use std::cell::OnceCell;
 use std::sync::Arc;
 
-use oxide_css::counters::CounterStyles;
-use oxide_css::style::{Display, Float, Overflow, Position};
-use oxide_css::values::{Rgba, clamp_length};
+use oxide_css::counters::{CounterStyles, Part};
+use oxide_css::style::{BgSize, Display, Float, Overflow, Position};
+use oxide_css::values::{LengthPercentage as LP, Rgba, clamp_length};
 use oxide_css::{ComputedStyle, Styles};
 use oxide_html::checked::flag;
 use oxide_html::{Document, FormState, NodeData, NodeId, form};
@@ -288,8 +288,16 @@ impl LayoutBox {
     }
 }
 
-/// Intrinsic sizes of loaded images, by element.
-pub type ImageSizes<'a> = &'a dyn Fn(NodeId) -> Option<(f32, f32)>;
+/// Whose image it is.
+#[derive(Debug, Clone, Copy)]
+pub enum Pictured<'a> {
+    Node(NodeId),
+    /// The address of one in generated content.
+    Url(&'a str),
+}
+
+/// Intrinsic sizes of loaded images.
+pub type ImageSizes<'a> = &'a dyn Fn(Pictured<'_>) -> Option<(f32, f32)>;
 
 struct Builder<'a> {
     doc: &'a Document,
@@ -426,7 +434,7 @@ impl<'a> Builder<'a> {
         };
         Some(match &*e.name {
             "img" => {
-                let intrinsic = (self.sizes)(n);
+                let intrinsic = (self.sizes)(Pictured::Node(n));
                 let (width, height, ratio) = size(intrinsic, intrinsic.unwrap_or((0.0, 0.0)));
                 Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio }
             }
@@ -445,7 +453,7 @@ impl<'a> Builder<'a> {
             "video" => {
                 // Painted by node (the browser shows the current picture); sized by its
                 // pictures once known, else the 300×150 default.
-                let intrinsic = (self.sizes)(n);
+                let intrinsic = (self.sizes)(Pictured::Node(n));
                 let (width, height, ratio) = size(intrinsic, intrinsic.unwrap_or((300.0, 150.0)));
                 Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio }
             }
@@ -573,16 +581,30 @@ impl<'a> Builder<'a> {
     fn pseudo(&self, n: NodeId, ps: &Arc<ComputedStyle>, after: bool, link: Option<NodeId>, out: &mut Vec<Child>) {
         let text = if counters::writes(ps) { self.counted().text(n, after, ps) } else { Counted::default().text(n, after, ps) };
         let text_item = |text: String| InlineItem::Text { text, style: ps.clone(), link: hit_of(ps, link, n), node: None };
+        // (Text beside an image isn't counted in.)
+        let pictures = ps.content.iter().flat_map(|c| c.iter()).any(|p| matches!(p, Part::Image(_)));
+        let items = || -> Vec<InlineItem> {
+            let parts = ps.content.iter().flat_map(|c| c.iter());
+            let item = |p: &Part| match p {
+                Part::Text(t) => Some(text_item(t.to_string())),
+                Part::Image(u) => self.picture(u, ps, link),
+                Part::Counter { .. } => None,
+            };
+            if pictures {
+                parts.filter_map(item).collect()
+            } else {
+                Some(text.clone()).filter(|t| !t.is_empty()).map(text_item).into_iter().collect()
+            }
+        };
         match ps.display {
             Display::Inline => {
                 out.push(Child::Inline(InlineItem::Start { style: ps.clone(), node: n }));
-                if !text.is_empty() {
-                    out.push(Child::Inline(text_item(text)));
-                }
+                out.extend(items().into_iter().map(Child::Inline));
                 out.push(Child::Inline(InlineItem::End { style: ps.clone(), node: n }));
             }
             d => {
-                let kind = if text.is_empty() { BoxKind::Block } else { BoxKind::Inline(vec![text_item(text)]) };
+                let items = items();
+                let kind = if items.is_empty() { BoxKind::Block } else { BoxKind::Inline(items) };
                 let b = LayoutBox { node: None, attrs: Attrs::NONE, style: ps.clone(), kind, children: Vec::new(), link, order: 0 };
                 if d.is_inline_level() && ps.float == Float::None {
                     out.push(Child::Inline(InlineItem::Atomic { lbox: Box::new(b), link }));
@@ -591,6 +613,21 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// An image in generated content: a box of its size with it as the background.
+    fn picture(&self, url: &Arc<str>, ps: &ComputedStyle, link: Option<NodeId>) -> Option<InlineItem> {
+        use oxide_css::paint::{ImageSource, Layers};
+        use oxide_css::values::LengthPercentageAuto as LPA;
+        let (w, h) = (self.sizes)(Pictured::Url(url))?;
+        let mut s = ComputedStyle::inherit(ps);
+        s.display = Display::InlineBlock;
+        (s.width, s.height) = (LPA::Lp(LP::px(w)), LPA::Lp(LP::px(h)));
+        s.background_image = Layers::one(Some(ImageSource::Url(url.clone())));
+        s.background_size = Layers::one(BgSize::Explicit(LPA::Lp(LP::px(w)), LPA::Lp(LP::px(h))));
+        let lbox =
+            LayoutBox { node: None, attrs: Attrs::NONE, style: Arc::new(s), kind: BoxKind::Block, children: Vec::new(), link, order: 0 };
+        Some(InlineItem::Atomic { lbox: Box::new(lbox), link })
     }
 
     fn child(&self, parent: NodeId, c: NodeId, parent_style: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {

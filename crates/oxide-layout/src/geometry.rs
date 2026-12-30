@@ -73,6 +73,8 @@ pub struct Space {
     pub kind: SpaceKind,
     /// The padding box, before any scrolling. Only [`Space::clips`] kinds cut at it.
     pub clip: Rect,
+    /// Its corners: top left, top right, bottom right, bottom left.
+    pub round: [f32; 4],
     /// How far it can scroll, in its own px.
     pub max: (f32, f32),
     /// How large one of its px is on the page (transforms).
@@ -108,6 +110,7 @@ impl Space {
             return;
         }
         self.clip = xf.rect(self.clip);
+        self.round = self.round.map(|r| r * xf.sx.min(xf.sy));
         self.scale = (self.scale.0 * xf.sx, self.scale.1 * xf.sy);
         if let SpaceKind::Sticky { rect, within, .. } = &mut self.kind {
             (*rect, *within) = (xf.rect(*rect), xf.rect(*within));

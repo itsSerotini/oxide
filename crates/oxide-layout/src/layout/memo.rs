@@ -362,6 +362,16 @@ mod tests {
         "position:fixed;top:5px",
         "text-indent:10px",
         "vertical-align:middle",
+        "vertical-align:super",
+        "vertical-align:-3px",
+        "vertical-align:bottom",
+        "position:relative;left:4px;opacity:0.6",
+        "text-wrap:balance",
+        "overflow-wrap:anywhere",
+        "display:flex;flex-direction:column-reverse",
+        "display:flex;flex-wrap:wrap-reverse;align-items:baseline",
+        "display:flex;flex-flow:column wrap;height:60px",
+        "margin:auto",
         "list-style:decimal inside",
         "display:list-item;list-style:upper-roman",
         "width:min-content",
@@ -441,7 +451,10 @@ mod tests {
                     }
                     let ctx = StyleContext { media: MediaContext { width, height: 200.0, ..Default::default() }, ..Default::default() };
                     let styles = compute_styles(&doc, &[&sheet], &ctx);
-                    let sizes = |n: NodeId| n.index().is_multiple_of(2).then_some((40.0, 30.0));
+                    let sizes = |p: crate::boxes::Pictured<'_>| match p {
+                        crate::boxes::Pictured::Node(n) => n.index().is_multiple_of(2).then_some((40.0, 30.0)),
+                        crate::boxes::Pictured::Url(_) => Some((20.0, 10.0)),
+                    };
                     let again = known.layout(&doc, &styles, &form, width, 200.0, &mut FixedMeasurer, &sizes).0;
                     let whole = Layouter::default().layout(&doc, &styles, &form, width, 200.0, &mut FixedMeasurer, &sizes).0;
                     if let Some(d) = again.difference(&whole) {

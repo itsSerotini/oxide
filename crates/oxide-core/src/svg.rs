@@ -5,14 +5,16 @@
 //!
 //! The HTML parser lowercases names, but SVG's are case-sensitive (`viewBox`,
 //! `linearGradient`); the serialiser restores them with the HTML spec's
-//! foreign-content tables. `currentColor` resolves to the element's computed `color`.
-//! CSS `fill`/`stroke` aren't in the cascade yet: only presentation attributes count.
+//! foreign-content tables. `currentColor` resolves to the element's computed `color`, and
+//! what style sheets say of an element (`oxide-css/src/style/svg.rs`) goes before its
+//! attributes. What it refers to elsewhere in the page (`<use href="#sign">`) comes along.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use oxide_css::Styles;
+use oxide_css::values::LengthPercentageAuto as LPA;
+use oxide_css::{ComputedStyle, Styles};
 use oxide_html::{Document, NodeData, NodeId};
 
 use resvg::usvg::{self, roxmltree};
@@ -47,6 +49,7 @@ pub fn rasterize_inline(
     drawn: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut seen = 0;
+    let mut ids = Ids::default();
     let mut stack = vec![Document::ROOT];
     while let Some(n) = stack.pop() {
         let is_svg = doc.element(n).is_some_and(|e| &*e.name == "svg");
@@ -55,17 +58,15 @@ pub fn rasterize_inline(
             if seen > MAX_SVGS {
                 break;
             }
-            let style = styles.get(n);
-            let color = style.map(|s| s.color);
-            let fill = style.map_or(oxide_css::style::Fill::Initial, |s| s.fill);
-            let markup = markup(doc, n, color.map(|c| (c.r, c.g, c.b, c.a)), fill);
+            let markup = markup(doc, n, styles, &mut ids);
             let mut h = std::collections::hash_map::DefaultHasher::new();
             markup.hash(&mut h);
             let hash = h.finish();
             if cache.get(&n) != Some(&hash) {
                 cache.insert(n, hash);
-                // Icons are drawn small: rasterise at twice the SVG's size, at least 48 px.
-                let px = intrinsic_px(doc, n).map_or(48, |s| (s * 2.0).clamp(48.0, 1024.0) as u32);
+                // At twice the size it has, for sharp screens, and at least 48 px.
+                let shown = styles.get(n).and_then(own_size).map(|(w, h)| w.max(h));
+                let px = shown.or(intrinsic_px(doc, n)).map_or(48, |s| (s * 2.0).clamp(48.0, 2048.0) as u32);
                 images.draw(key(n), markup, px, drawn.clone());
             }
             // Nested <svg>s are part of this one's markup.
@@ -124,72 +125,200 @@ pub fn fit(doc: &Document, n: NodeId, (iw, ih): (f32, f32), (w, h): (f32, f32)) 
     (at("xMin", "xMax", w - iw * k), at("YMin", "YMax", h - ih * k), iw * k, ih * k)
 }
 
-/// The `<svg>` at `n` as a standalone SVG document. The root gets the SVG namespace
-/// and, for `currentColor`, the element's computed `color`. Its CSS `fill` (inherited, often
-/// `currentColor` on a wrapper) becomes the root's `fill`, unless the root has its own. A root with
-/// a viewBox is drawn at the viewBox's size.
-pub fn markup(doc: &Document, n: NodeId, color: Option<(u8, u8, u8, u8)>, fill: oxide_css::style::Fill) -> String {
-    let mut out = String::with_capacity(512);
-    write_node(doc, n, 0, color, fill, &mut out);
-    out
+/// The size its style gives an `<svg>`, if that is both ways in px.
+fn own_size(s: &ComputedStyle) -> Option<(f32, f32)> {
+    let px = |l: LPA| l.lp().filter(|l| l.percent == 0.0 && l.px > 0.0).map(|l| l.px);
+    Some((px(s.width)?, px(s.height)?))
 }
 
-fn write_node(doc: &Document, n: NodeId, depth: usize, color: Option<(u8, u8, u8, u8)>, fill: oxide_css::style::Fill, out: &mut String) {
-    let root = depth == 0;
-    match &doc.node(n).data {
-        NodeData::Text(t) => escape(t, false, out),
-        NodeData::Element(e) => {
-            if &*e.name == "script" {
-                return;
+/// The elements of a document by id (found when an SVG refers to something outside it).
+#[derive(Default)]
+pub struct Ids(Option<HashMap<String, NodeId>>);
+
+impl Ids {
+    fn get(&mut self, doc: &Document, id: &str) -> Option<NodeId> {
+        let all = self.0.get_or_insert_with(|| {
+            let mut all = HashMap::new();
+            // (Those in shadow trees too: signs are only in the tree that uses them.)
+            let roots = std::iter::once(Document::ROOT).chain(doc.shadow_hosts().filter_map(|h| doc.shadow_root(h)));
+            for n in roots.flat_map(|r| doc.descendants(r)) {
+                if let Some(id) = doc.element(n).and_then(|e| e.id.as_deref()) {
+                    all.entry(id.to_string()).or_insert(n);
+                }
             }
-            let name = svg_tag(&e.name);
-            out.push('<');
-            out.push_str(name);
-            let vb = root.then(|| e.attr("viewbox").and_then(view_box)).flatten();
-            for a in &e.attrs {
-                let an = svg_attr(&a.name);
-                if root && (an == "xmlns" || an == "color") {
-                    continue;
-                }
-                // The bitmap is the viewBox, whatever the root's own size: [`fit`] places it in
-                // the CSS box. A relative size without a viewBox means nothing here.
-                if root && (an == "width" || an == "height") && (a.value.contains('%') || vb.is_some()) {
-                    continue;
-                }
-                out.push(' ');
-                out.push_str(an);
-                out.push_str("=\"");
-                escape(&a.value, true, out);
-                out.push('"');
-            }
-            if root {
-                out.push_str(" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
-                if let Some((r, g, b, a)) = color {
-                    out.push_str(&format!(" color=\"rgba({r},{g},{b},{})\"", a as f32 / 255.0));
-                }
-                if e.attr("fill").is_none() {
-                    use oxide_css::style::Fill;
-                    use oxide_css::values::ColorValue;
-                    match fill {
-                        Fill::Initial => {}
-                        Fill::None => out.push_str(" fill=\"none\""),
-                        Fill::Color(ColorValue::CurrentColor) => out.push_str(" fill=\"currentColor\""),
-                        Fill::Color(ColorValue::Rgba(c)) => {
-                            out.push_str(&format!(" fill=\"rgba({},{},{},{})\"", c.r, c.g, c.b, c.a as f32 / 255.0));
-                        }
+            all
+        });
+        all.get(id).copied()
+    }
+}
+
+/// The `<svg>` at `n` as a standalone SVG document. The root gets the SVG namespace and
+/// what it inherits from the page: the computed `color`, for `currentColor`, and `fill` and
+/// the like from the elements around it (often `currentColor` on a wrapper). A root with a
+/// viewBox is drawn at the viewBox's size.
+pub fn markup(doc: &Document, n: NodeId, styles: &Styles, ids: &mut Ids) -> String {
+    let mut w = Writer { doc, styles, out: String::with_capacity(512), here: HashSet::new(), refers: Vec::new(), target: n };
+    w.node(n, 0);
+    // What it refers to that is elsewhere, and what that refers to.
+    let mut elsewhere = String::new();
+    let mut copied = 0;
+    while let Some(id) = w.refers.pop() {
+        if w.here.contains(&id) || copied == MAX_ELSEWHERE || elsewhere.len() + w.out.len() > MAX_BYTES {
+            continue;
+        }
+        copied += 1;
+        w.here.insert(id.clone());
+        let Some(target) = ids.get(doc, &id) else { continue };
+        // (One that is around it would have it in itself.)
+        if doc.ancestors(n).any(|a| a == target) {
+            continue;
+        }
+        let whole = std::mem::take(&mut w.out);
+        w.target = target;
+        w.node(target, 1);
+        elsewhere += &std::mem::replace(&mut w.out, whole);
+    }
+    if !elsewhere.is_empty() {
+        let end = w.out.len() - "</svg>".len();
+        w.out.insert_str(end, &format!("<defs>{elsewhere}</defs>"));
+    }
+    w.out
+}
+
+/// Most elements elsewhere in the page that one SVG takes along.
+const MAX_ELSEWHERE: usize = 200;
+
+struct Writer<'a> {
+    doc: &'a Document,
+    styles: &'a Styles,
+    out: String,
+    /// The ids in what is written, and those it refers to.
+    here: HashSet<String>,
+    refers: Vec<String>,
+    /// The one all this is about: it is there whether it is shown or not.
+    target: NodeId,
+}
+
+impl Writer<'_> {
+    /// What style sheets give `n`, by the names of attributes. For a root, also what it
+    /// inherits from the page around it.
+    fn declared(&self, n: NodeId, root: bool) -> Vec<(&'static str, String)> {
+        let of = |n: NodeId| self.styles.get(n).and_then(|s| s.svg.as_deref());
+        let mut all: Vec<(&'static str, Option<String>)> =
+            of(n).into_iter().flatten().map(|(k, v)| (*k, v.as_deref().map(str::to_string))).collect();
+        if root {
+            let own = |k: &str| self.doc.element(n).is_some_and(|e| e.attr(k).is_some());
+            for a in self.doc.ancestors(n) {
+                for (k, v) in of(a).into_iter().flatten().filter(|d| oxide_css::style::svg::is_inherited(d.0)) {
+                    if !own(k) && !all.iter().any(|d| d.0 == *k && d.1.is_some()) {
+                        all.push((k, v.as_deref().map(str::to_string)));
                     }
                 }
             }
-            out.push('>');
-            if depth < MAX_DEPTH {
-                doc.children(n).for_each(|c| write_node(doc, c, depth + 1, color, fill, out));
-            }
-            out.push_str("</");
-            out.push_str(name);
-            out.push('>');
         }
-        _ => {}
+        all.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
     }
+
+    fn attr(&mut self, name: &str, value: &str) {
+        self.refers.extend(names(value).take(100).map(str::to_string));
+        self.out.push(' ');
+        self.out.push_str(name);
+        self.out.push_str("=\"");
+        escape(value, true, &mut self.out);
+        self.out.push('"');
+    }
+
+    fn node(&mut self, n: NodeId, depth: usize) {
+        let root = depth == 0;
+        let doc = self.doc;
+        let e = match &doc.node(n).data {
+            NodeData::Text(t) => return escape(t, false, &mut self.out),
+            NodeData::Element(e) => e,
+            _ => return,
+        };
+        let style = self.styles.get(n);
+        if &*e.name == "script" || n != self.target && style.is_some_and(|s| s.display == oxide_css::style::Display::None) {
+            return;
+        }
+        if let Some(id) = &e.id {
+            self.here.insert(id.to_string());
+        }
+        let name = svg_tag(&e.name);
+        self.out.push('<');
+        self.out.push_str(name);
+        let mut declared = self.declared(n, root);
+        let around = doc.parent_element(n).and_then(|p| self.styles.get(p));
+        if let Some(s) = style {
+            if s.opacity < 1.0 && !root {
+                declared.push(("opacity", s.opacity.to_string()));
+            }
+            if !root && around.is_some_and(|a| a.visibility != s.visibility) {
+                declared.push(("visibility", s.visibility.as_str().into()));
+            }
+        }
+        let vb = root.then(|| e.attr("viewbox").and_then(view_box)).flatten();
+        // Without a viewBox it is as large as its box is.
+        let size = style.filter(|_| root && vb.is_none()).and_then(own_size);
+        for a in &e.attrs {
+            let an = svg_attr(&a.name);
+            if root && (an == "xmlns" || an == "color") || declared.iter().any(|d| d.0 == an) {
+                continue;
+            }
+            // The bitmap is the viewBox, whatever the root's own size: [`fit`] places it in
+            // the CSS box. A relative size without a viewBox means nothing here.
+            if root && (an == "width" || an == "height") && (a.value.contains('%') || vb.is_some() || size.is_some()) {
+                continue;
+            }
+            // (One that comes to nothing.)
+            if an != "style" && a.value.contains("var(") {
+                continue;
+            }
+            if an == "style" && !declared.is_empty() {
+                // What was declared is there already, worked out.
+                let known = |d: &&str| {
+                    let name = d.split(':').next().unwrap_or("").trim();
+                    !d.contains("var(") && !declared.iter().any(|k| k.0.eq_ignore_ascii_case(name))
+                };
+                let rest = a.value.split(';').filter(known).collect::<Vec<_>>().join(";");
+                self.attr("style", &rest);
+                continue;
+            }
+            self.attr(an, &a.value);
+        }
+        if root {
+            self.out.push_str(" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+            if let Some((w, h)) = size {
+                self.out.push_str(&format!(" width=\"{w}\" height=\"{h}\""));
+            }
+        }
+        if let Some(s) = style
+            && (root || around.is_some_and(|a| a.color != s.color))
+        {
+            let c = s.color;
+            self.out.push_str(&format!(" color=\"rgba({},{},{},{})\"", c.r, c.g, c.b, f32::from(c.a) / 255.0));
+        }
+        for (k, v) in &declared {
+            self.attr(k, v);
+        }
+        self.out.push('>');
+        if depth < MAX_DEPTH {
+            doc.children(n).for_each(|c| self.node(c, depth + 1));
+        }
+        self.out.push_str("</");
+        self.out.push_str(name);
+        self.out.push('>');
+    }
+}
+
+/// Whether an SVG file says how large it is, not only what shape it has.
+pub(crate) fn has_size(bytes: &[u8]) -> bool {
+    let text = std::str::from_utf8(&bytes[..bytes.len().min(64 << 10)]).unwrap_or_default();
+    let Some(tag) = text.split_once("<svg").and_then(|(_, rest)| rest.split('>').next()) else { return true };
+    let says = |name: &str| {
+        let value = tag.split(name).skip(1).find_map(|v| v.trim_start().strip_prefix('='));
+        value.is_some_and(|v| !v.trim_start().trim_start_matches(['"', '\'']).split(['"', '\'']).next().unwrap_or_default().contains('%'))
+    };
+    [" width", " height", "\nwidth", "\nheight", "\twidth", "\theight"].iter().any(|n| says(n)) || !tag.contains("viewBox")
 }
 
 /// Parses an SVG. `None` if it is no valid one, or one made to exhaust the browser:
@@ -507,7 +636,9 @@ mod tests {
         let (doc, n) = svg_doc(
             r#"<svg viewBox="0 0 24 24" width="100%" height="100%" style="display:block"><defs><linearGradient id="g" gradientUnits="userSpaceOnUse"><stop offset="0"/></linearGradient></defs><path d="M0 0h24v24z" fill="currentColor"/><script>x</script></svg>"#,
         );
-        let m = markup(&doc, n, Some((255, 0, 0, 255)), oxide_css::style::Fill::Initial);
+        let sheet = oxide_css::parse_stylesheet("svg { color: red }");
+        let styles = oxide_css::compute_styles(&doc, &[&sheet], &oxide_css::StyleContext::default());
+        let m = markup(&doc, n, &styles, &mut Ids::default());
         assert_eq!(
             m,
             "<svg viewBox=\"0 0 24 24\" style=\"display:block\" xmlns=\"http://www.w3.org/2000/svg\" \
@@ -533,7 +664,8 @@ mod tests {
         assert_eq!(at("width=24 height=24", icon, tall), (0.0, 0.0, 24.0, 24.0), "no viewBox: not scaled");
         // The bitmap is the viewBox even when the root's own size has another shape.
         let (doc, n) = svg_doc("<svg viewBox='0 0 10 20' width=40 height=10></svg>");
-        assert!(!markup(&doc, n, None, oxide_css::style::Fill::Initial).contains("width"));
+        let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
+        assert!(!markup(&doc, n, &styles, &mut Ids::default()).contains("width"));
     }
 
     #[test]
@@ -578,9 +710,44 @@ mod tests {
         let img = images.get(&key(n)).expect("rasterised");
         let mid = ((24 * 48 + 24) * 4) as usize;
         assert_eq!(&img.pixels[mid..mid + 4], &[170, 170, 170, 255]);
-        // The root's own fill attribute is kept (CSS on the root itself isn't applied yet).
-        let own = doc.descendants(Document::ROOT).find(|&d| doc.element(d).is_some_and(|e| e.id.as_deref() == Some("own"))).unwrap();
-        assert!(markup(&doc, own, None, styles.get(own).unwrap().fill).contains("fill=\"red\""));
+    }
+
+    fn drawn_as(css: &str, html: &str) -> String {
+        let doc = oxide_html::parse(html);
+        let sheet = oxide_css::parse_stylesheet(css);
+        let styles = oxide_css::compute_styles(&doc, &[&sheet], &oxide_css::StyleContext::default());
+        let all = doc.descendants(Document::ROOT);
+        let n = all.filter(|&n| doc.element(n).is_some_and(|e| &*e.name == "svg")).last().unwrap();
+        markup(&doc, n, &styles, &mut Ids::default())
+    }
+
+    #[test]
+    fn style_sheets_go_before_attributes() {
+        let css = "div { fill: red; stroke: blue } .a { fill: none; stroke: currentColor; stroke-width: 2px; color: lime }
+                   #own { fill: blue } .no { display: none } .half { opacity: .5 }";
+        let m = drawn_as(
+            css,
+            "<div><svg id=own viewBox='0 0 9 9' fill=red stroke=green><path class=a fill=red d=M0,0 /><g class=no></g><g class=half /></svg></div>",
+        );
+        assert!(m.starts_with("<svg id=\"own\" viewBox=\"0 0 9 9\" stroke=\"green\"") && m.contains("fill=\"rgba(0,0,255,1)\""), "{m}");
+        let path = "<path class=\"a\" d=\"M0,0\" color=\"rgba(0,255,0,1)\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\">";
+        assert!(m.contains(path) && !m.contains("\"no\"") && m.contains("<g class=\"half\" opacity=\"0.5\">"), "{m}");
+        let m = drawn_as(css, "<div><svg><path style='--c: red; fill: var(--c); clip-rule: evenodd' /></svg></div>");
+        let v = drawn_as(css, "<div style='--c: red'><svg><path fill='var(--c)' stroke='var(--none)' /></svg></div>");
+        assert!(v.contains("<path fill=\"rgba(255,0,0,1)\">"), "{v}");
+        assert!(m.contains("fill=\"rgba(255,0,0,1)\"") && m.contains("stroke=\"rgba(0,0,255,1)\"") && !m.contains("var("), "{m}");
+    }
+
+    #[test]
+    fn what_it_refers_to_elsewhere_comes_along() {
+        let signs = "<svg style='display:none'><symbol id=sign viewBox='0 0 9 9'><path fill='url(#g)' d=M0,0 /></symbol>
+                     <linearGradient id=g><stop/></linearGradient><path id=other /></svg>";
+        let m = drawn_as("svg { width: 20px; height: 20px }", &format!("{signs}<svg><use href='#sign'/><use href='#none'/></svg>"));
+        assert!(m.contains(" width=\"20\" height=\"20\""), "as large as its box: {m}");
+        assert!(m.ends_with("</linearGradient></defs></svg>") && m.contains("<defs><symbol id=\"sign\"") && !m.contains("other"), "{m}");
+        // One that has itself in it.
+        let m = drawn_as("", "<div id=around><svg><use href='#around'/></svg></div>");
+        assert!(!m.contains("defs"), "{m}");
     }
 
     /// An SVG of 50 by 50 with `defs` (style sheets too) and `body`.

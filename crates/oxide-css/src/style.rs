@@ -12,6 +12,7 @@
 mod control_tests;
 pub mod resolve;
 pub mod restyle;
+pub mod svg;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -235,10 +236,42 @@ keyword_enum!(Alignment {
     SpaceBetween = "space-between", SpaceAround = "space-around", SpaceEvenly = "space-evenly",
     Left = "left", Right = "right", Auto = "auto",
 } default Normal);
-keyword_enum!(VerticalAlign {
-    Baseline = "baseline", Top = "top", Middle = "middle", Bottom = "bottom", TextTop = "text-top",
-    TextBottom = "text-bottom", Sub = "sub", Super = "super",
-} default Baseline);
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum VerticalAlign {
+    #[default]
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+    TextTop,
+    TextBottom,
+    Sub,
+    Super,
+    /// So far above the baseline; percentages are of the line height.
+    Raised(LP),
+}
+
+impl VerticalAlign {
+    const WORDS: [(&str, Self); 8] = [
+        ("baseline", Self::Baseline),
+        ("top", Self::Top),
+        ("middle", Self::Middle),
+        ("bottom", Self::Bottom),
+        ("text-top", Self::TextTop),
+        ("text-bottom", Self::TextBottom),
+        ("sub", Self::Sub),
+        ("super", Self::Super),
+    ];
+
+    fn parse(kw: &str) -> Option<Self> {
+        Self::WORDS.iter().find(|w| w.0 == kw).map(|w| w.1)
+    }
+
+    /// The word for it; `None` for a length.
+    pub fn word(self) -> Option<&'static str> {
+        Self::WORDS.iter().find(|w| w.1 == self).map(|w| w.0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LineHeight {
@@ -478,6 +511,8 @@ pub struct ComputedStyle {
     /// In something `inert`: nothing the pointer can reach, whatever else is said.
     pub inert: bool,
     pub fill: Fill,
+    /// What SVG properties are declared on this very element.
+    pub svg: svg::Declared,
 
     pub color: Rgba,
     pub background_color: ColorValue,
@@ -531,6 +566,10 @@ pub struct ComputedStyle {
     /// `overflow-wrap: break-word | anywhere` (or `word-wrap`): a word too long for its
     /// line may break anywhere.
     pub overflow_wrap: bool,
+    /// Only `anywhere`: that counts for how narrow the text can be, too.
+    pub wrap_anywhere: bool,
+    /// `text-wrap: balance`: lines about as long as each other.
+    pub text_balance: bool,
     /// `word-break: break-all`: words may break between any two characters.
     pub word_break_all: bool,
     /// `text-overflow: ellipsis`.
@@ -613,9 +652,11 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
-    /// The addresses of its background and mask images.
+    /// The addresses of its background and mask images, and those in its generated content.
     pub fn image_urls(&self) -> impl Iterator<Item = &str> {
-        self.background_image.iter().chain([&self.mask_image]).flatten().filter_map(|i| i.url().map(|u| &**u))
+        let content = self.content.iter().flat_map(|c| c.iter());
+        let content = content.filter_map(|p| if let crate::counters::Part::Image(u) = p { Some(&**u) } else { None });
+        self.background_image.iter().chain([&self.mask_image]).flatten().filter_map(|i| i.url().map(|u| &**u)).chain(content)
     }
 
     /// `translate`, `rotate`, `scale` and `transform`, as one.
@@ -671,6 +712,7 @@ impl ComputedStyle {
             scroll_smooth: false,
             inert: false,
             fill: Fill::Initial,
+            svg: None,
             motion: default_motion(),
             color: Rgba::BLACK,
             background_color: ColorValue::Rgba(Rgba::TRANSPARENT),
@@ -708,6 +750,8 @@ impl ComputedStyle {
             text_indent: LP::ZERO,
             white_space: WhiteSpace::Normal,
             overflow_wrap: false,
+            wrap_anywhere: false,
+            text_balance: false,
             text_ellipsis: false,
             line_clamp: None,
             legacy_box: false,
@@ -788,6 +832,8 @@ impl ComputedStyle {
             text_indent: parent.text_indent,
             white_space: parent.white_space,
             overflow_wrap: parent.overflow_wrap,
+            wrap_anywhere: parent.wrap_anywhere,
+            text_balance: parent.text_balance,
             word_break_all: parent.word_break_all,
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
@@ -823,12 +869,19 @@ impl ComputedStyle {
 /// Copies one longhand from `src` (for `inherit` / `initial` / `unset`).
 fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bool {
     macro_rules! copy {
-        ($($n:literal => $($f:ident).+),* $(,)?) => {
+        ($($n:literal => $($f:ident).+ $([$i:literal])?),* $(,)?) => {
             match name {
-                $($n => { dst.$($f).+ = src.$($f).+.clone(); true })*
+                $($n => { dst.$($f).+ $([$i])? = src.$($f).+ $([$i])?.clone(); true })*
                 _ => false,
             }
         };
+    }
+    if svg::is_property(name) {
+        svg::copy(&mut dst.svg, name, &src.svg);
+        if name == "fill" {
+            dst.fill = src.fill;
+        }
+        return true;
     }
     copy!(
         "display" => display, "position" => position, "float" => float, "clear" => clear,
@@ -843,7 +896,9 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "border-bottom-style" => border_style.bottom, "border-left-style" => border_style.left,
         "border-top-color" => border_color.top, "border-right-color" => border_color.right,
         "border-bottom-color" => border_color.bottom, "border-left-color" => border_color.left,
-        "overflow-x" => overflow_x, "overflow-y" => overflow_y, "opacity" => opacity, "visibility" => visibility, "pointer-events" => pointer_events, "fill" => fill,
+        "overflow-x" => overflow_x, "overflow-y" => overflow_y, "opacity" => opacity, "visibility" => visibility, "pointer-events" => pointer_events,
+        "border-top-left-radius" => border_radius[0], "border-top-right-radius" => border_radius[1],
+        "border-bottom-right-radius" => border_radius[2], "border-bottom-left-radius" => border_radius[3],
         "user-select" => user_select, "-webkit-user-select" => user_select, "scroll-behavior" => scroll_smooth,
         "color" => color, "background-color" => background_color, "background-image" => background_image,
         "background-size" => background_size, "background-position" => background_position,
@@ -860,7 +915,7 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight, "font-style" => font_style,
         "line-height" => line_height, "text-align" => text_align, "text-decoration-line" => text_decoration_line,
         "text-decoration-color" => text_decoration_color, "text-transform" => text_transform, "text-indent" => text_indent,
-        "white-space" => white_space, "overflow-wrap" => overflow_wrap, "word-wrap" => overflow_wrap, "word-break" => word_break_all, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
+        "white-space" => white_space, "overflow-wrap" => overflow_wrap, "word-wrap" => overflow_wrap, "text-wrap" => text_balance, "text-wrap-style" => text_balance, "word-break" => word_break_all, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
         "vertical-align" => vertical_align, "list-style-type" => list_style_type, "list-style-position" => list_style_position,
         "border-spacing" => border_spacing, "border-collapse" => border_collapse, "caption-side" => caption_bottom, "table-layout" => table_layout_fixed, "outline-width" => outline_width, "outline-style" => outline_style,
         "outline-color" => outline_color, "outline-offset" => outline_offset, "cursor" => cursor,
@@ -884,6 +939,9 @@ fn is_inherited(name: &str) -> bool {
         "visibility"
             | "pointer-events"
             | "overflow-wrap"
+            | "text-wrap"
+            | "text-wrap-mode"
+            | "text-wrap-style"
             | "word-wrap"
             | "word-break"
             | "color"
@@ -1075,6 +1133,9 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             let sides = if name == "border-inline" { ["border-left", "border-right"] } else { ["border-top", "border-bottom"] };
             return Some(sides.iter().filter_map(|s| expand(s, v, wide)).flatten().collect());
         }
+        "border-radius" => {
+            &["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]
+        }
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => &[],
         _ => return None,
     };
@@ -1113,6 +1174,13 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             }
             let or_auto = |v: Option<Vec<CV>>| v.unwrap_or_else(|| ident_cv("auto"));
             vec![("column-width".into(), or_auto(width)), ("column-count".into(), or_auto(count))]
+        }
+        "border-radius" => {
+            // `a b c d [/ …]`: elliptical radii are reduced to their horizontal part.
+            let across: Vec<CV> = v.iter().take_while(|c| !matches!(c, CV::Token(Token::Delim('/')))).cloned().collect();
+            let Some(sides) = sides_expand(&across) else { return Some(Vec::new()) };
+            let corners = ["top-left", "top-right", "bottom-right", "bottom-left"];
+            corners.iter().zip(sides).map(|(c, v)| (format!("border-{c}-radius"), v)).collect()
         }
         "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" => {
             let [t, r, b, l] = sides_expand(v)?;
@@ -1560,7 +1628,13 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             s.inert = true;
             true
         }
-        "fill" => set!(s.fill, if keyword(v).as_deref() == Some("none") { Some(Fill::None) } else { values::color(v).map(Fill::Color) }),
+        n if svg::is_property(n) => {
+            if n == "fill" {
+                let fill = if keyword(v).as_deref() == Some("none") { Some(Fill::None) } else { values::color(v).map(Fill::Color) };
+                s.fill = fill.unwrap_or(s.fill);
+            }
+            svg::declare(&mut s.svg, n, v, ctx)
+        }
         "color" => set!(
             s.color,
             values::color(v).map(|c| match c {
@@ -1636,14 +1710,42 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "text-decoration-color" => set!(s.text_decoration_color, values::color(v)),
         "text-transform" => set!(s.text_transform, kw_enum(v, TextTransform::parse)),
         "text-indent" => set!(s.text_indent, lp(v)),
-        "overflow-wrap" | "word-wrap" => set!(
-            s.overflow_wrap,
-            match keyword(v).as_deref() {
-                Some("normal") => Some(false),
-                Some("break-word" | "anywhere") => Some(true),
-                _ => None,
+        "overflow-wrap" | "word-wrap" => {
+            let word = keyword(v);
+            if matches!(word.as_deref(), Some("normal" | "break-word" | "anywhere")) {
+                s.wrap_anywhere = word.as_deref() == Some("anywhere");
             }
-        ),
+            set!(
+                s.overflow_wrap,
+                match word.as_deref() {
+                    Some("normal") => Some(false),
+                    Some("break-word" | "anywhere") => Some(true),
+                    _ => None,
+                }
+            )
+        }
+        // (`white-space` sets the mode as well: whichever comes last counts.)
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
+            let words: Vec<_> = v.iter().filter_map(|c| c.ident()).map(str::to_ascii_lowercase).collect();
+            let mode = |w: &str| name != "text-wrap-style" && matches!(w, "wrap" | "nowrap");
+            let style = |w: &str| name != "text-wrap-mode" && matches!(w, "auto" | "balance" | "pretty" | "stable");
+            if words.is_empty() || !words.iter().all(|w| mode(w) || style(w)) {
+                return false;
+            }
+            for c in words {
+                match (c.as_str(), s.white_space) {
+                    ("nowrap", WhiteSpace::Normal | WhiteSpace::PreLine) => s.white_space = WhiteSpace::Nowrap,
+                    ("nowrap", WhiteSpace::PreWrap | WhiteSpace::BreakSpaces) => s.white_space = WhiteSpace::Pre,
+                    ("wrap", WhiteSpace::Nowrap) => s.white_space = WhiteSpace::Normal,
+                    ("wrap", WhiteSpace::Pre) => s.white_space = WhiteSpace::PreWrap,
+                    _ => {}
+                }
+                if name != "text-wrap-mode" {
+                    s.text_balance = c == "balance";
+                }
+            }
+            true
+        }
         "word-break" => set!(
             s.word_break_all,
             match keyword(v).as_deref() {
@@ -1651,7 +1753,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                 Some("break-all") => Some(true),
                 // Deprecated: behaves like `overflow-wrap: anywhere`.
                 Some("break-word") => {
-                    s.overflow_wrap = true;
+                    (s.overflow_wrap, s.wrap_anywhere) = (true, true);
                     Some(false)
                 }
                 _ => None,
@@ -1673,7 +1775,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             s.word_spacing,
             if keyword(v).as_deref() == Some("normal") { Some(0.0) } else { values::single(v).and_then(|c| values::length_px(c, ctx)) }
         ),
-        "vertical-align" => set!(s.vertical_align, kw_enum(v, VerticalAlign::parse)),
+        "vertical-align" => set!(s.vertical_align, kw_enum(v, VerticalAlign::parse).or_else(|| lp(v).map(VerticalAlign::Raised))),
         "column-rule-width" => set!(s.column_rule_width, border_width(v, ctx)),
         "column-rule-style" => set!(s.column_rule_style, kw_enum(v, BorderStyle::parse)),
         "column-rule-color" => set!(s.column_rule_color, values::color(v)),
@@ -1827,7 +1929,13 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                     }
                     // What comes after it is said instead of it.
                     CV::Token(Token::Delim('/')) => break,
-                    // url(): valid, but not rendered yet.
+                    c if crate::paint::image_source(std::slice::from_ref(c), ctx).flatten().is_some_and(|i| i.url().is_some()) => {
+                        next(&mut text, &mut parts);
+                        let image = crate::paint::image_source(std::slice::from_ref(c), ctx).flatten();
+                        parts.extend(image.and_then(|i| i.url().cloned()).map(Part::Image));
+                        any = true;
+                    }
+                    // Valid, but nothing Oxide shows (gradients).
                     _ => any = true,
                 }
             }
@@ -1836,13 +1944,6 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                 s.content = Some(parts.into());
             }
             any
-        }
-        "border-radius" => {
-            // `a b c d [/ …]`: elliptical radii are reduced to their horizontal part.
-            let horiz: Vec<CV> = v.iter().take_while(|c| !matches!(c, CV::Token(Token::Delim('/')))).cloned().collect();
-            let Some([a, b, c, d]) = sides_expand(&horiz) else { return false };
-            let r: Option<Vec<LP>> = [a, b, c, d].iter().map(|x| lp(x)).collect();
-            set!(s.border_radius, r.map(|r| [r[0], r[1], r[2], r[3]]))
         }
         n => {
             if let Some(rest) = n.strip_prefix("margin-")
@@ -1871,7 +1972,9 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                 let mut parts = rest.splitn(2, '-');
                 let side = parts.next().unwrap_or("");
                 let prop = parts.next().unwrap_or("");
-                if let Some(i) = side_index(side) {
+                if let Some(i) = side_index(side)
+                    && !rest.ends_with("-radius")
+                {
                     return match prop {
                         "width" => border_width(v, ctx).map(|w| s.border_width.set(i, w)).is_some(),
                         "style" => kw_enum(v, BorderStyle::parse).map(|b| s.border_style.set(i, b)).is_some(),
@@ -3160,7 +3263,7 @@ fn declare<'a>(
                 let settled;
                 // (The value first: that is quicker, and hardly any is.)
                 let v = if crate::color::unsettled(v, s.dark)
-                    && (name.contains("color") || matches!(name, "background-image" | "mask-image" | "box-shadow" | "fill"))
+                    && (name.contains("color") || matches!(name, "background-image" | "mask-image" | "box-shadow" | "fill" | "stroke"))
                 {
                     settled = crate::color::settle(v, s.dark, if name == "color" { parent.color } else { s.color });
                     &settled
@@ -3285,6 +3388,12 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Declaration> {
         }
         if let Some(h) = e.attr("height").and_then(dim) {
             add("height", &h);
+        }
+    }
+    // SVG's attributes are drawn as they are, unless they say `var()`.
+    for a in &e.attrs {
+        if a.value.contains("var(") && svg::is_property(&a.name) && !a.value.contains([';', '}']) {
+            add(&a.name, &a.value);
         }
     }
     if let Some(a) = e.attr("align") {

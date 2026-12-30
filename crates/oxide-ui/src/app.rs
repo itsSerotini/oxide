@@ -16,7 +16,7 @@ use oxide_core::TabId;
 use oxide_core::loader::Loader;
 use oxide_core::profile::Profile;
 use oxide_core::windows::{Start, Word};
-use oxide_gfx::{Gfx, Point, Scene};
+use oxide_gfx::{Gfx, Point, Rect, Scene};
 use oxide_setup::start;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -765,6 +765,10 @@ impl ApplicationHandler<Wake> for App {
             && let Some(c) = &w.capture
         {
             let now = Instant::now();
+            if c.is_wanted() && w.follow_orders(event_loop) {
+                return;
+            }
+            let Some(c) = &w.capture else { return };
             if c.is_wanted() || w.capture_frame_at.is_none_or(|t| now >= t) {
                 w.capture_frame_at = Some(now + Duration::from_secs(1));
                 w.frame(event_loop);
@@ -804,6 +808,64 @@ fn acts(event: &KeyEvent) -> bool {
 const GEOMETRY_PACE: Duration = Duration::from_millis(100);
 
 impl WindowState {
+    /// Does what a wish for a picture asks for (`capture.rs`). `true`: the window is closed.
+    fn follow_orders(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        use crate::capture::Order;
+        let orders = self.capture.as_mut().map(Capture::orders).unwrap_or_default();
+        if orders.is_empty() {
+            return false;
+        }
+        let tab = self.shell.browser.active_tab().map(|t| t.id);
+        let pane = tab.and_then(|t| self.shell.panes.iter().find(|p| p.0 == t)).map(|p| p.1);
+        for order in orders {
+            match order {
+                Order::Set(key, value) => {
+                    self.shell.settings.set(&key, &value);
+                }
+                Order::Size(w, h) => {
+                    let (now_w, now_h) = self.gfx.logical_size();
+                    if let Some(r) = pane {
+                        let size = winit::dpi::LogicalSize::new((now_w + w - r.w).max(300.0), (now_h + h - r.h).max(200.0));
+                        let _ = self.window.request_inner_size(size);
+                    }
+                }
+                Order::Open(address) => {
+                    let url = self.shell.typed(&address);
+                    self.shell.browser.open_tab(&url);
+                }
+                Order::Scroll(y) => {
+                    if let Some(t) = tab {
+                        self.shell.page_scroll.insert(t, y);
+                        self.shell.scroll_jumps.insert(t);
+                    }
+                }
+                Order::Page => {
+                    let scale = self.gfx.scale();
+                    let whole = self.gfx.logical_size();
+                    if let (Some(r), Some(c)) = (pane, &mut self.capture) {
+                        let r = r.intersect(&Rect::new(0.0, 0.0, whole.0, whole.1));
+                        c.only([r.x, r.y, r.w, r.h].map(|n| (n * scale).round().max(0.0) as u32));
+                    }
+                }
+                Order::Quit => {
+                    if let Some(c) = &self.capture {
+                        c.say("quit");
+                    }
+                    self.close(event_loop, true);
+                    return true;
+                }
+            }
+        }
+        if let (Some(t), Some(c)) = (self.shell.browser.active_tab(), &self.capture) {
+            let of = |m: &std::collections::HashMap<_, f32>| m.get(&t.id).copied().unwrap_or(0.0);
+            let stuck = self.shell.browser.is_unresponsive(t.id);
+            let (height, y) = (of(&self.shell.page_height), of(&self.shell.page_scroll));
+            let loading = t.load_progress().is_some();
+            c.say(&format!("height {height}\nscroll {y}\nloading {loading}\nstuck {stuck}\nurl {}\ntitle {}\n", t.url(), t.title));
+        }
+        false
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         // The user left zen mode (Esc, F11): the page's fullscreen element is done.
         if !self.shell.zen
@@ -860,7 +922,7 @@ impl WindowState {
         if stats.presented && std::mem::take(&mut self.closed) {
             self.gfx.trim_images();
         }
-        if let Some(c) = &self.capture {
+        if let Some(c) = &mut self.capture {
             c.after_frame(&mut self.gfx);
         }
         if stats.presented {

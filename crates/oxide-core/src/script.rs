@@ -490,7 +490,7 @@ pub fn spawn(
         me: broker_tx.clone(),
         sheets_requested: Default::default(),
         sheets_awaited: Default::default(),
-        fonts_requested: crate::fonts::font_faces(&page_for_images.sheets).into_iter().collect(),
+
         tab,
         nav,
         page,
@@ -618,8 +618,7 @@ struct Broker {
     /// Stylesheets fetched since the page loaded, and those a `<link>` waits to hear of.
     sheets_requested: std::collections::HashSet<String>,
     sheets_awaited: std::collections::HashSet<String>,
-    /// Web fonts fetched, by the page loader or here.
-    fonts_requested: std::collections::HashSet<crate::fonts::FontFace>,
+
     nav: u64,
     /// The latest snapshot (sent or not): styles diff against it.
     page: Arc<Page>,
@@ -915,12 +914,9 @@ impl Broker {
         (self.wake)();
     }
 
-    /// Fetches web fonts that stylesheets added since the page loaded declare.
+    /// Fetches web fonts that the page's text needs only now.
     fn fetch_new_fonts(&mut self, page: &Arc<Page>) {
-        let faces: Vec<_> = crate::fonts::font_faces(&page.sheets)
-            .into_iter()
-            .filter(|f| self.fonts_requested.len() < crate::fonts::MAX_FONTS && self.fonts_requested.insert(f.clone()))
-            .collect();
+        let faces = page.fonts.wanted.lock().next(page);
         if faces.is_empty() {
             return;
         }
@@ -1490,6 +1486,7 @@ impl Broker {
                         raster_height: height,
                         pixels: pixels.into(),
                         clean: false,
+                        shape_only: false,
                     };
                     p.images.insert_quiet(crate::image::canvas_key(node), Arc::new(img));
                     self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
@@ -1695,7 +1692,7 @@ impl Broker {
         self.page = snapshot.clone();
         self.draw_svgs(&snapshot);
         self.fetch_new_images(&snapshot);
-        if !Arc::ptr_eq(&snapshot.sheets, &p.sheets) {
+        if dom || restyled != 0 || !Arc::ptr_eq(&snapshot.sheets, &p.sheets) {
             self.fetch_new_fonts(&snapshot);
         }
         if !visible {
@@ -2558,6 +2555,7 @@ mod hostile_tests {
                         raster_height: 1,
                         pixels: crate::ipc::Blob(vec![1; 4]),
                         moving: Some(crate::picture::Movement { plays: Some(self.next() as u32), delay: self.next() as u32 }),
+                        shape_only: false,
                     })),
                 ),
                 37 => FromPage::Frame {

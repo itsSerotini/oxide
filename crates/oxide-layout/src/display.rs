@@ -299,6 +299,13 @@ pub enum Item {
         rect: Rect,
         paint: BorderPaint,
     },
+    /// A picture behind an inline element, whose border box is `rect`.
+    Layer {
+        rect: Rect,
+        radius: Radii,
+        layer: Arc<Layer>,
+        opacity: f32,
+    },
     /// An `<img>`; the painter looks up its decoded image by element.
     Image {
         rect: Rect,
@@ -320,9 +327,11 @@ impl Item {
                 *x += dx;
                 *y += dy;
             }
-            Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Placeholder { rect } | Item::Image { rect, .. } => {
-                *rect = rect.translate(dx, dy)
-            }
+            Item::Rect { rect, .. }
+            | Item::Border { rect, .. }
+            | Item::Layer { rect, .. }
+            | Item::Placeholder { rect }
+            | Item::Image { rect, .. } => *rect = rect.translate(dx, dy),
             Item::Field(f) => f.translate(dx, dy),
         }
     }
@@ -507,9 +516,11 @@ impl Fragment {
             for it in self.items() {
                 match it {
                     Item::Text { x, y, width, font, .. } => add(Rect::new(*x, *y, *width, font.line_height)),
-                    Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Placeholder { rect } | Item::Image { rect, .. } => {
-                        add(*rect)
-                    }
+                    Item::Rect { rect, .. }
+                    | Item::Border { rect, .. }
+                    | Item::Layer { rect, .. }
+                    | Item::Placeholder { rect }
+                    | Item::Image { rect, .. } => add(*rect),
                     // A text field scrolls by itself.
                     Item::Field(_) => {}
                 }
@@ -1062,7 +1073,11 @@ impl Flattener {
             if f.fixed { Some(SpaceKind::Fixed) } else { f.sticky.map(|inset| SpaceKind::Sticky { rect: r, within: at.reach, inset }) };
         let moving = moves.is_some();
         if let Some(kind) = moves {
-            space = Some(self.open(Space { node: f.node, kind, clip: r, max: (0.0, 0.0), scale: (1.0, 1.0), parent: at.space }, 0.0));
+            space =
+                Some(self.open(
+                    Space { node: f.node, kind, clip: r, round: [0.0; 4], max: (0.0, 0.0), scale: (1.0, 1.0), parent: at.space },
+                    0.0,
+                ));
             if f.effect.is_some()
                 && let Some(e) = self.out.effects.last_mut()
             {
@@ -1073,7 +1088,8 @@ impl Flattener {
         if turned {
             let to = f.transform.map_or(Affine::IDENTITY, |(t, origin)| about(&t, origin, r));
             let kind = SpaceKind::Turned { to };
-            let i = self.open(Space { node: f.node, kind, clip: r, max: (0.0, 0.0), scale: (1.0, 1.0), parent: space }, 0.0);
+            let i =
+                self.open(Space { node: f.node, kind, clip: r, round: [0.0; 4], max: (0.0, 0.0), scale: (1.0, 1.0), parent: space }, 0.0);
             (space, turn) = (Some(i), Some((i, moving)));
             if f.effect.is_some()
                 && let Some(e) = self.out.effects.last_mut()
@@ -1150,7 +1166,15 @@ impl Flattener {
             let kind = f.scrolls.map_or(SpaceKind::Clip, |user| SpaceKind::Scroll { user });
             let max = ((content_size.0 - c.w).max(0.0), (content_size.1 - c.h).max(0.0));
             space = Some(self.open(
-                Space { node: f.node, kind, clip: c.translate(x, y), max, scale: (1.0, 1.0), parent: space },
+                Space {
+                    node: f.node,
+                    kind,
+                    clip: c.translate(x, y),
+                    round: inner_radii(f.radius, f.border_widths),
+                    max,
+                    scale: (1.0, 1.0),
+                    parent: space,
+                },
                 if f.visible { opacity } else { 0.0 },
             ));
         }
@@ -1299,7 +1323,25 @@ impl Flattener {
             Item::Rect { rect, color, radius } => {
                 self.out.items.push(PaintItem::Rect { rect: rect.translate(x, y), color: fade(*color, opacity), radius: *radius })
             }
-            Item::Border { rect, paint } => self.out.items.push(PaintItem::Border { rect: rect.translate(x, y), paint: paint.clone() }),
+            Item::Border { rect, paint } => {
+                let mut paint = paint.clone();
+                for c in &mut paint.colors {
+                    *c = fade(*c, opacity);
+                }
+                self.out.items.push(PaintItem::Border { rect: rect.translate(x, y), paint })
+            }
+            Item::Layer { rect, radius, layer, opacity: own } => {
+                self.work += 1;
+                let r = rect.translate(x, y);
+                self.out.items.push(PaintItem::BackgroundImage {
+                    rect: inset(r, layer.clip),
+                    radius: inner_radii(*radius, layer.clip),
+                    area: inset(r, layer.origin),
+                    layer: layer.clone(),
+                    opacity: opacity * own,
+                    scale: (1.0, 1.0),
+                });
+            }
             Item::Placeholder { rect } => self.out.items.push(PaintItem::Placeholder { rect: rect.translate(x, y) }),
             Item::Image { rect, node, fit } => {
                 self.out.items.push(PaintItem::Image { rect: rect.translate(x, y), node: *node, opacity, fit: *fit, scale: (1.0, 1.0) })

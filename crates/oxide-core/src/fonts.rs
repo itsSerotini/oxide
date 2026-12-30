@@ -1,5 +1,5 @@
 //! Web fonts (`@font-face`): collected from a page's stylesheets, fetched after the page
-//! is shown (like images), decoded to plain TrueType/OpenType and kept in the page's
+//! is shown if its text needs them, decoded to plain TrueType/OpenType and kept in the page's
 //! [`FontStore`]. The UI registers them with its text systems under their CSS family
 //! name; layouts are redone when they arrive.
 
@@ -8,18 +8,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::page::Page;
-use oxide_css::{Declaration, Rule, Stylesheet};
+use oxide_css::{Declaration, Rule, Styles, Stylesheet};
+use oxide_html::{Document, NodeId};
 use oxide_net::NetClient;
 
 /// Fonts fetched per page, and the largest one accepted.
-pub(crate) const MAX_FONTS: usize = 32;
+pub(crate) const MAX_FONTS: usize = 64;
 const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
 
 /// A decoded web font, ready for a font database.
 #[derive(Debug)]
 pub struct WebFont {
-    /// The CSS family name pages refer to it by.
-    pub family: String,
+    /// What pages say it is.
+    pub face: FontFace,
     /// TrueType or OpenType data.
     pub data: Arc<Vec<u8>>,
 }
@@ -29,6 +30,8 @@ pub struct WebFont {
 pub struct FontStore {
     fonts: parking_lot::Mutex<Vec<Arc<WebFont>>>,
     version: AtomicU64,
+    /// What was fetched, by the page loader or for its scripts.
+    pub(crate) wanted: parking_lot::Mutex<Wanted>,
 }
 
 impl FontStore {
@@ -52,6 +55,11 @@ impl FontStore {
 pub struct FontFace {
     pub family: String,
     pub url: String,
+    /// The lightest and the heaviest it has.
+    pub weight: (u16, u16),
+    pub italic: bool,
+    /// The characters it is for (`unicode-range`); none: all it has.
+    pub ranges: Vec<(u32, u32)>,
 }
 
 fn declaration<'a>(decls: &'a [Declaration], name: &str) -> Option<&'a Declaration> {
@@ -113,7 +121,14 @@ pub fn font_faces(sheets: &[Stylesheet]) -> Vec<FontFace> {
                     });
                     let url = declaration(decls, "src").and_then(pick_source);
                     if let (Some(family), Some(url)) = (family, url) {
-                        let face = FontFace { family, url };
+                        let italic = declaration(decls, "font-style")
+                            .and_then(|d| d.value.iter().find_map(|c| c.ident()))
+                            .is_some_and(|i| i.eq_ignore_ascii_case("italic") || i.eq_ignore_ascii_case("oblique"));
+                        let ranges = declaration(decls, "unicode-range").map_or(Vec::new(), |d| match &d.value[..] {
+                            [oxide_css::parser::ComponentValue::Token(oxide_css::tokenizer::Token::Ranges(r))] => ranges(r),
+                            _ => Vec::new(),
+                        });
+                        let face = FontFace { family, url, weight: weights(declaration(decls, "font-weight")), italic, ranges };
                         if !out.contains(&face) {
                             out.push(face);
                         }
@@ -128,6 +143,170 @@ pub fn font_faces(sheets: &[Stylesheet]) -> Vec<FontFace> {
         walk(&s.rules, &mut out);
     }
     out
+}
+
+/// What a page's text needs of its fonts: families, weights and slants, and for which characters.
+#[derive(Default)]
+struct Uses {
+    of: std::collections::HashMap<(usize, u16, bool), Use>,
+}
+
+struct Use {
+    families: Arc<Vec<String>>,
+    ascii: u128,
+    others: std::collections::HashSet<char>,
+}
+
+impl Uses {
+    /// What the page shows. (Text that isn't shown needs no font, but asking the parent is enough.)
+    fn of(doc: &Document, styles: &Styles) -> Self {
+        let mut uses = Self::default();
+        for i in 0..doc.len() {
+            let n = NodeId(i as u32);
+            let node = doc.node(n);
+            if let Some(text) = node.text() {
+                if let Some(style) = node.parent.and_then(|p| styles.get(p)) {
+                    uses.add(style, text);
+                }
+            } else if let Some(e) = node.element() {
+                for style in [styles.before(n), styles.after(n)].into_iter().flatten() {
+                    for part in style.content.iter().flat_map(|c| c.iter()) {
+                        match part {
+                            oxide_css::counters::Part::Text(t) => uses.add(style, t),
+                            oxide_css::counters::Part::Image(_) => {}
+                            oxide_css::counters::Part::Counter { .. } => uses.add(style, "1"),
+                        }
+                    }
+                }
+                if matches!(&*e.name, "input" | "textarea" | "select")
+                    && let Some(style) = styles.get(n)
+                {
+                    uses.add(style, "a");
+                    uses.add(style, e.attr("placeholder").unwrap_or_default());
+                    uses.add(style, e.attr("value").unwrap_or_default());
+                }
+            }
+        }
+        uses
+    }
+
+    fn add(&mut self, style: &oxide_css::ComputedStyle, text: &str) {
+        if style.display == oxide_css::style::Display::None || text.trim_ascii().is_empty() {
+            return;
+        }
+        // Children have the very list of their parent, so its address stands for it.
+        let key = (Arc::as_ptr(&style.font_family) as usize, style.font_weight, style.font_style != oxide_css::style::FontStyle::Normal);
+        let of = self.of.entry(key).or_insert_with(|| Use { families: style.font_family.clone(), ascii: 0, others: Default::default() });
+        for c in text.chars() {
+            match c as u32 {
+                c @ 0..128 => of.ascii |= 1 << c,
+                _ => {
+                    of.others.insert(c);
+                }
+            }
+        }
+        // `text-transform` may ask for the other case.
+        const UPPER: u128 = 0x07ff_fffe << 64;
+        of.ascii |= (of.ascii >> 32) & UPPER | (of.ascii & UPPER) << 32;
+    }
+}
+
+impl Use {
+    fn meets(&self, ranges: &[(u32, u32)]) -> bool {
+        ranges.is_empty()
+            || ranges.iter().any(|&(a, b)| {
+                (a..=b.min(127)).any(|c| self.ascii >> c & 1 == 1)
+                    || (b > 127 && self.others.iter().any(|&c| (a..=b).contains(&(c as u32))))
+            })
+    }
+}
+
+/// How far a font for the weights `have` is from `want`, in the order CSS looks for one.
+fn weight_distance(have: (u16, u16), want: u16) -> u32 {
+    let nearest = want.clamp(have.0, have.1);
+    let off = u32::from(nearest.abs_diff(want));
+    let good = match want {
+        400..=500 => nearest > want && nearest <= 500,
+        ..400 => nearest < want,
+        501.. => nearest > want,
+    };
+    match () {
+        _ if off == 0 || good => off,
+        _ if (400..=500).contains(&want) && nearest > want => 2000 + off,
+        _ => 1000 + off,
+    }
+}
+
+/// The fonts that a page declares and its text needs, each given once.
+#[derive(Debug, Default)]
+pub(crate) struct Wanted {
+    given: std::collections::HashSet<FontFace>,
+    /// What these stylesheets declare.
+    sheets: Option<Arc<Vec<Stylesheet>>>,
+    declared: Vec<FontFace>,
+}
+
+impl Wanted {
+    /// The faces that `page` needs now and that weren't given before.
+    pub(crate) fn next(&mut self, page: &Page) -> Vec<FontFace> {
+        self.next_of(&page.document, &page.styles, &page.sheets)
+    }
+
+    fn next_of(&mut self, doc: &Document, styles: &Styles, sheets: &Arc<Vec<Stylesheet>>) -> Vec<FontFace> {
+        if !self.sheets.as_ref().is_some_and(|s| Arc::ptr_eq(s, sheets)) {
+            self.declared = font_faces(sheets);
+            self.sheets = Some(sheets.clone());
+        }
+        if self.given.len() >= MAX_FONTS || self.declared.iter().all(|f| self.given.contains(f)) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (&(_, weight, italic), of) in &Uses::of(doc, styles).of {
+            for family in of.families.iter() {
+                let far = |f: &FontFace| (f.italic != italic, weight_distance(f.weight, weight));
+                let named = || self.declared.iter().filter(|f| f.family.eq_ignore_ascii_case(family));
+                let Some(best) = named().map(far).min() else { continue };
+                for f in named().filter(|f| far(f) == best && of.meets(&f.ranges)) {
+                    if self.given.len() < MAX_FONTS && !self.given.contains(f) {
+                        self.given.insert(f.clone());
+                        out.push(f.clone());
+                    }
+                }
+            }
+        }
+        // In the order of the rules: which of two comes first shouldn't depend on chance.
+        out.sort_by_key(|f| self.declared.iter().position(|d| d == f));
+        out
+    }
+}
+
+/// `unicode-range` as pairs of the first and the last character.
+fn ranges(text: &str) -> Vec<(u32, u32)> {
+    text.split(',')
+        .filter_map(|r| {
+            let r = r.trim().strip_prefix(['u', 'U'])?.strip_prefix('+')?;
+            let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+            let (a, b) = match r.split_once('-') {
+                Some((a, b)) => (hex(a)?, hex(b)?),
+                None => (hex(&r.replace('?', "0"))?, hex(&r.replace('?', "F"))?),
+            };
+            (a <= b).then_some((a, b.min(0x10_ffff)))
+        })
+        .collect()
+}
+
+/// `font-weight` of a rule: one, or the first and the last that the font has.
+fn weights(d: Option<&Declaration>) -> (u16, u16) {
+    use oxide_css::parser::ComponentValue as CV;
+    use oxide_css::tokenizer::Token;
+    let mut all = d.iter().flat_map(|d| &d.value).filter_map(|c| match c {
+        CV::Token(Token::Number(n)) => Some(n.clamp(1.0, 1000.0) as u16),
+        c if c.ident().is_some_and(|i| i.eq_ignore_ascii_case("bold")) => Some(700),
+        _ => None,
+    });
+    let a = all.next().unwrap_or(400);
+    let b = all.next().unwrap_or(a);
+    (a.min(b), a.max(b))
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u16> {
@@ -208,16 +387,17 @@ pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Fetches and decodes the page's web fonts into `page.fonts`, calling `notify` after
-/// each one so the UI can lay the page out again.
+/// Fetches and decodes the web fonts the page's text needs into `page.fonts`, calling
+/// `notify` after each one so the UI can lay the page out again.
 pub async fn load_fonts(net: &NetClient, page: Arc<Page>, notify: Arc<dyn Fn() + Send + Sync>) {
-    load_faces(net, &page, font_faces(&page.sheets), &*notify).await
+    let faces = page.fonts.wanted.lock().next(&page);
+    load_faces(net, &page, faces, &*notify).await
 }
 
 /// Fetches and decodes `faces` into `page.fonts`, calling `notify` after each one.
 pub(crate) async fn load_faces(net: &NetClient, page: &Page, faces: Vec<FontFace>, notify: &(dyn Fn() + Send + Sync)) {
     let mut set = tokio::task::JoinSet::new();
-    for face in faces.into_iter().take(MAX_FONTS) {
+    for face in faces {
         let Ok(url) = page.base.join(&face.url) else { continue };
         let (net, asker, images) = (net.clone(), page.asker.clone(), page.images.clone());
         set.spawn(async move {
@@ -230,8 +410,8 @@ pub(crate) async fn load_faces(net: &NetClient, page: &Page, faces: Vec<FontFace
                 return None;
             }
             let data = if is_plain(&body) { body.to_vec() } else { images.font(body.to_vec()).await? };
-            tracing::debug!(family = %face.family, url = %url.as_str().get(..200).unwrap_or(url.as_str()), bytes = data.len(), "web font loaded");
-            Some(WebFont { family: face.family, data: Arc::new(data) })
+            tracing::debug!(family = %face.family, weight = ?face.weight, url = %url.as_str().get(..200).unwrap_or(url.as_str()), bytes = data.len(), "web font loaded");
+            Some(WebFont { face, data: Arc::new(data) })
         });
     }
     while let Some(r) = set.join_next().await {
@@ -260,6 +440,43 @@ mod tests {
             faces.iter().map(|f| format!("{} {}", f.family, f.url)).collect::<Vec<_>>(),
             ["Brand Sans a.woff2", "Mono m.ttf", "Inline data:font/woff2;base64,AAAA"]
         );
+    }
+
+    #[test]
+    fn font_faces_say_what_they_are_for() {
+        let s = oxide_css::parse_stylesheet(
+            "@font-face { font-family: A; src: url(a); font-weight: 100 900; font-style: oblique 10deg; unicode-range: U+0-7F, u+4??, U+1F600 }
+             @font-face { font-family: B; src: url(b); font-weight: bold }",
+        );
+        let f = font_faces(&[s]);
+        assert_eq!((f[0].weight, f[0].italic), ((100, 900), true));
+        assert_eq!(f[0].ranges, [(0, 0x7f), (0x400, 0x4ff), (0x1f600, 0x1f600)]);
+        assert_eq!((f[1].weight, f[1].italic, f[1].ranges.len()), ((700, 700), false, 0));
+    }
+
+    #[test]
+    fn only_fonts_that_text_needs_are_wanted() {
+        let sheet = oxide_css::parse_stylesheet(
+            "@font-face { font-family: T; src: url(latin); unicode-range: U+0-FF }
+             @font-face { font-family: T; src: url(greek); unicode-range: U+370-3FF }
+             @font-face { font-family: T; src: url(bold); font-weight: 700; unicode-range: U+0-FF }
+             @font-face { font-family: Signs; src: url(signs) }
+             @font-face { font-family: Unused; src: url(unused) }
+             i::before { content: '\\e900'; font-family: Signs; font-style: normal }
+             body { font-family: T }",
+        );
+        let doc = oxide_html::parse("<body>Hello<i></i>");
+        let styles = oxide_css::compute_styles(&doc, &[&sheet], &oxide_css::StyleContext::default());
+        let sheets = Arc::new(vec![sheet]);
+        let mut wanted = Wanted::default();
+        let urls = |w: Vec<FontFace>| w.into_iter().map(|f| f.url).collect::<Vec<_>>();
+        assert_eq!(urls(wanted.next_of(&doc, &styles, &sheets)), ["latin", "signs"]);
+        assert!(wanted.next_of(&doc, &styles, &sheets).is_empty(), "each once");
+        // No weight is as light as asked for: the usual one is nearest.
+        assert_eq!(weight_distance((400, 400), 300).min(weight_distance((700, 700), 300)), weight_distance((400, 400), 300));
+        assert!(weight_distance((500, 500), 400) < weight_distance((300, 300), 400));
+        assert!(weight_distance((300, 300), 400) < weight_distance((600, 600), 400));
+        assert_eq!(weight_distance((100, 900), 640), 0);
     }
 
     /// A minimal sfnt with two tables, wrapped as WOFF (one table compressed).

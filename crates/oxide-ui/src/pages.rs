@@ -723,13 +723,15 @@ fn frames(
         // Something of the page around it may be on top, where the pointer is.
         let topmost = |m: Point| shell.with_scrolled(parent, |l, s| l.hit_at_scrolled(m.x - e.page.0, m.y - e.page.1, s)).flatten();
         let top = ui.input.mouse.and_then(topmost);
-        let around = ui.clip();
+        let (around, around_cut) = (ui.clip(), ui.cut());
         ui.begin_page(e.layer);
         if let Some((to, clip)) = e.turn {
-            ui.push_clip(clip);
+            ui.push_clip(clip.0);
+            ui.push_cut(clip.1);
             ui.begin_turn(to);
         }
         let prev = ui.push_clip(e.clip.intersect(&e.rect));
+        ui.push_cut(e.cut);
         let visible = e.rect.intersect(&ui.clip());
         let was_covered = ui.covered;
         ui.covered |= ui.input.mouse.is_some_and(|m| visible.contains(m)) && top != Some(e.node);
@@ -822,6 +824,7 @@ fn frames(
             ui.end_turn(crate::ui::id(("frame.turn", id)));
             ui.restore_clip(around);
         }
+        ui.set_cut(around_cut);
     }
 }
 

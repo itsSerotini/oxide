@@ -326,7 +326,7 @@ pub fn image_sources(v: &[CV], ctx: &LengthContext) -> Option<Layers<Option<Imag
 }
 
 /// The first layer of a `background-image` / `mask-image` value: `Some(None)` for
-/// `none` or an image Oxide can't show (`image-set()`), `None` if invalid.
+/// `none` or an image Oxide can't show, `None` if invalid.
 pub fn image_source(v: &[CV], ctx: &LengthContext) -> Option<Option<ImageSource>> {
     let first = v.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
     match values::single(first) {
@@ -339,9 +339,48 @@ pub fn image_source(v: &[CV], ctx: &LengthContext) -> Option<Option<ImageSource>
         Some(c @ CV::Function { name, .. }) if name.to_ascii_lowercase().ends_with("gradient") => {
             Some(gradient(c, ctx).map(|g| ImageSource::Gradient(Arc::new(g))))
         }
+        Some(CV::Function { name, args }) if name.trim_start_matches("-webkit-") == "image-set" => image_set(args, ctx),
         Some(CV::Function { .. }) => Some(None),
         _ => None,
     }
+}
+
+/// `image-set()`: the image for a density of 1, or the next one; of a type that can be shown.
+fn image_set(args: &[CV], ctx: &LengthContext) -> Option<Option<ImageSource>> {
+    let mut best: Option<(f32, ImageSource)> = None;
+    for option in split_commas(args) {
+        let (first, rest) = option.split_first()?;
+        let image = match first {
+            CV::Token(Token::String(u)) => Some(ImageSource::Url(Arc::from(u.as_str()))),
+            CV::Function { name, .. } if name.ends_with("image-set") => return None,
+            c => image_source(std::slice::from_ref(*c), ctx)?,
+        };
+        let mut density = 1.0;
+        let mut shown = true;
+        for c in rest {
+            match c {
+                CV::Token(Token::Dimension(n, unit)) => match unit.to_ascii_lowercase().as_str() {
+                    "x" | "dppx" => density = *n,
+                    "dpi" => density = n / 96.0,
+                    "dpcm" => density = n * 2.54 / 96.0,
+                    _ => return None,
+                },
+                CV::Function { name, args } if name.eq_ignore_ascii_case("type") => {
+                    let ty = significant(args).find_map(|c| if let CV::Token(Token::String(t)) = c { Some(t.as_str()) } else { None });
+                    shown = ty.is_some_and(crate::srcset::decodes);
+                }
+                _ => return None,
+            }
+        }
+        // Those too coarse only if there is nothing else.
+        let worth = |d: f32| if d >= 1.0 { d } else { 1000.0 - d };
+        if let Some(image) = image.filter(|_| shown)
+            && best.as_ref().is_none_or(|b| worth(density) < worth(b.0))
+        {
+            best = Some((density, image));
+        }
+    }
+    Some(best.map(|b| b.1))
 }
 
 /// One `box-shadow` layer.

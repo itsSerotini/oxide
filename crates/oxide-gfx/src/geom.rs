@@ -100,3 +100,53 @@ impl Rect {
         (Rect::new(self.x, self.y, self.w, self.h - h), Rect::new(self.x, self.bottom() - h, self.w, h))
     }
 }
+
+/// A rounded rectangle that cuts things off: the box, and its corners (top left, top
+/// right, bottom right, bottom left).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cut {
+    pub rect: Rect,
+    pub radii: [f32; 4],
+}
+
+impl Cut {
+    /// Nothing is cut off.
+    pub const NONE: Cut = Cut { rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, radii: [0.0; 4] };
+
+    pub fn is_none(&self) -> bool {
+        self.radii == [0.0; 4]
+    }
+
+    pub fn zoomed(&self, z: f32) -> Cut {
+        Cut { rect: self.rect.zoomed(z), radii: self.radii.map(|r| r * z) }
+    }
+
+    pub fn translate(&self, dx: f32, dy: f32) -> Cut {
+        Cut { rect: self.rect.translate(dx, dy), ..*self }
+    }
+
+    /// What cuts off inside of both. (Of the corners in different places only the inner
+    /// ones are kept: those of the outer box are seldom reached then.)
+    pub fn within(&self, outer: &Cut) -> Cut {
+        if self.is_none() {
+            return *outer;
+        }
+        let corners = |c: &Cut| {
+            let Rect { x, y, .. } = c.rect;
+            [(x, y), (c.rect.right(), y), (c.rect.right(), c.rect.bottom()), (x, c.rect.bottom())]
+        };
+        let (here, there) = (corners(self), corners(outer));
+        let mut cut = *self;
+        for i in 0..4 {
+            if (here[i].0 - there[i].0).abs() < 1.0 && (here[i].1 - there[i].1).abs() < 1.0 {
+                cut.radii[i] = cut.radii[i].max(outer.radii[i]);
+            }
+        }
+        cut
+    }
+
+    /// The box, and how round it is, as the shaders take it.
+    pub(crate) fn floats(&self) -> [[f32; 4]; 2] {
+        [[self.rect.x, self.rect.y, self.rect.w, self.rect.h], self.radii]
+    }
+}

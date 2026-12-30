@@ -14,9 +14,10 @@ use oxide_css::paint::ImageSource;
 use oxide_css::style::{BgRepeat, BgSize, Cursor};
 use oxide_css::transform::{Affine, Transform};
 use oxide_css::values::LengthPercentage as LP;
-use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
+use oxide_gfx::{Color, Cut, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_gfx::{ImageDraw, PageFonts};
 use oxide_html::NodeId;
+use oxide_layout::boxes::Pictured;
 use oxide_layout::display::{Fit, Layer, Radii, Xf};
 use oxide_layout::geometry::{Placed, SpaceKind, bounds};
 use oxide_layout::texts::{self, Order, Point, Span};
@@ -31,11 +32,13 @@ pub struct PageMeasurer<'a> {
     pub text: &'a mut TextSystem,
     roles: HashMap<usize, FontRole>,
     baselines: HashMap<(u64, u64), f32>,
+    /// `line-height: normal`, by the same names with 0 for the height.
+    lines: HashMap<(u64, u64), f32>,
 }
 
 impl<'a> PageMeasurer<'a> {
     pub fn new(text: &'a mut TextSystem) -> Self {
-        Self { text, roles: HashMap::new(), baselines: HashMap::new() }
+        Self { text, roles: HashMap::new(), baselines: HashMap::new(), lines: HashMap::new() }
     }
 
     fn style(&mut self, f: &FontSpec) -> TextStyle {
@@ -82,6 +85,22 @@ impl TextMeasurer for PageMeasurer<'_> {
         let b = self.text.measure_width(&s, "x").baseline;
         self.baselines.insert(key, b);
         b
+    }
+
+    fn extent(&mut self, font: &FontSpec) -> (f32, f32) {
+        let s = self.style(font);
+        self.text.extent(&s)
+    }
+
+    fn normal_line(&mut self, font: &FontSpec) -> f32 {
+        let key = (font.size.to_bits() as u64, Arc::as_ptr(&font.family) as u64 ^ (font.weight as u64) << 48 ^ (font.italic as u64) << 60);
+        if let Some(l) = self.lines.get(&key) {
+            return *l;
+        }
+        let s = self.style(font);
+        let l = self.text.normal_line(&s);
+        self.lines.insert(key, l);
+        l
     }
 }
 
@@ -311,9 +330,10 @@ pub fn lay_out(text: &mut TextSystem, page: &Page, width: f32, height: f32, now:
 
 fn lay_out_with(known: &mut Known, text: &mut TextSystem, page: &Page, width: f32, height: f32, now: f64) -> (DisplayList, LayoutStats) {
     let mut m = PageMeasurer::new(text);
-    let sizes = |n: NodeId| match page.document.element(n).is_some_and(|e| &*e.name == "video") {
-        true => page.players.size_of(n),
-        false => node_image(page, n).map(|(i, by)| (i.width / by, i.height / by)),
+    let sizes = |of: Pictured<'_>| match of {
+        Pictured::Node(n) if page.document.element(n).is_some_and(|e| &*e.name == "video") => page.players.size_of(n),
+        Pictured::Node(n) => node_image(page, n).map(|(i, by)| (i.width / by, i.height / by)),
+        Pictured::Url(u) => page.images.get(page.base.join(u).ok()?.as_str()).map(|i| (i.width, i.height)),
     };
     // Read first: a picture that comes meanwhile may not be in it.
     let pictures = page.images.version();
@@ -330,11 +350,15 @@ fn lay_out_with(known: &mut Known, text: &mut TextSystem, page: &Page, width: f3
     (list, stats)
 }
 
-/// Adds `page`'s web fonts to `text` (once each).
+/// The text that follows is `page`'s: with its web fonts, and no other page's.
 pub fn register_fonts(text: &mut TextSystem, page: &Page) {
-    for f in page.fonts.all() {
-        text.add_font(&f.family, f.data.clone());
-    }
+    text.use_fonts(page.fonts.all().iter().map(|f| oxide_gfx::WebFace {
+        family: f.face.family.clone(),
+        data: f.data.clone(),
+        weight: f.face.weight,
+        italic: f.face.italic,
+        ranges: f.face.ranges.as_slice().into(),
+    }));
 }
 
 /// What a layout depends on besides the page snapshot: decoded images (intrinsic
@@ -419,13 +443,14 @@ pub struct Embed {
     pub rect: Rect,
     /// The clip in effect where it was painted.
     pub clip: Rect,
+    pub cut: Cut,
     /// The first of the layers left free for it: what the page paints later is above.
     pub layer: usize,
     /// Where the page around it starts on screen (its origin, scrolled).
     pub page: (f32, f32),
     /// It is in something turned: `rect` and `clip` are places in there, and this says
     /// where those are on screen, and what cuts that off.
-    pub turn: Option<(Affine, Rect)>,
+    pub turn: Option<(Affine, (Rect, Cut))>,
 }
 
 /// What painting goes back to after a turned part of a page.
@@ -644,13 +669,14 @@ pub fn paint_safely(
     found: Option<Hits<'_>>,
     failed: &mut Vec<(TabId, u64)>,
 ) -> f32 {
-    let (clip, turns) = (ui.clip(), ui.turns());
+    let (clip, cut, turns) = (ui.clip(), ui.cut(), ui.turns());
     let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         paint(&mut *ui, tab, page, list, frame, s, &mut *actions, &mut *embeds, &mut *selection, found)
     }));
     painted.unwrap_or_else(|_| {
         ui.interrupt(turns, |n| id(("failed", tab, n)));
         ui.restore_clip(clip);
+        ui.set_cut(cut);
         embeds.clear();
         failed.push((tab, nav));
         frame.h
@@ -712,7 +738,7 @@ pub fn paint(
     // Open spaces: the clip and the move around each, and which one to draw scrollbars
     // for, how opaque.
     type Bars = Option<(usize, f32)>;
-    type Open = (Rect, (f32, f32), Bars, Option<Box<Around>>);
+    type Open = ((Rect, Cut), (f32, f32), Bars, Option<Box<Around>>);
     let mut open: Vec<Open> = Vec::new();
     let turns = ui.turns();
     // How the painter turns boxes now, by the space they make; the boxes of the turned parts
@@ -881,13 +907,15 @@ pub fn paint(
                 if page.document.element(*node).is_some_and(|e| &*e.name == "iframe") {
                     // Its page isn't laid out again while something scales it.
                     let r = if let PaintItem::Image { rect, .. } = &list.items[index] { Rect::new(x, y, rect.w, rect.h) } else { r };
-                    let clip = ui.clip();
+                    let (clip, cut) = (ui.clip(), ui.cut());
                     // (Those around the whole page are its embed's.)
                     let (open, inner) = ui.interrupt(turns, |n| key(turned[n]));
                     let turn = open.iter().map(|o| o.0).reduce(|a, b| a.after(&b)).map(|to| (to, open[0].1));
-                    ui.restore_clip(open.first().map_or(inner, |o| o.1));
+                    let around = open.first().map_or(inner, |o| o.1);
+                    ui.restore_clip(around.0);
+                    ui.set_cut(around.1);
                     let layer = ui.layer() + 1;
-                    embeds.push(Embed { node: *node, rect: r, clip, layer, page: (frame.x - scroll_x, frame.y - scroll), turn });
+                    embeds.push(Embed { node: *node, rect: r, clip, cut, layer, page: (frame.x - scroll_x, frame.y - scroll), turn });
                     ui.begin_page(layer + EMBED_LAYERS);
                     ui.again((open, inner));
                     continue;
@@ -955,7 +983,7 @@ pub fn paint(
             }
             PaintItem::PushSpace { space, own } => {
                 let (sp, p) = (&list.geometry.spaces[*space], placed[*space]);
-                let (around, before) = (ui.clip(), effect.as_ref().map_or(moved.get(), |e| e.inside));
+                let (around, before) = ((ui.clip(), ui.cut()), effect.as_ref().map_or(moved.get(), |e| e.inside));
                 if let SpaceKind::Turned { to } = &sp.kind {
                     let to = turning.get(space).copied().unwrap_or(*to);
                     let from = if sp.clip.w < 1e6 { (sp.clip.x.floor(), sp.clip.y.floor()) } else { (0.0, 0.0) };
@@ -963,7 +991,7 @@ pub fn paint(
                     let outside = effect.as_ref().map_or(Affine::shift(before.0, before.1), |e| e.at(e.inside).affine());
                     let to = Affine::shift(o.0, o.1).after(&outside).after(&to).after(&Affine::shift(from.0, from.1));
                     let (back, c) = (to.undone(), Rect::new(sp.clip.x - from.0, sp.clip.y - from.1, sp.clip.w, sp.clip.h));
-                    let Some(back) = back.filter(|_| !is_empty(crate::ui::mapped(&to, c).intersect(&around))) else {
+                    let Some(back) = back.filter(|_| !is_empty(crate::ui::mapped(&to, c).intersect(&around.0))) else {
                         hidden = 1;
                         continue;
                     };
@@ -971,7 +999,7 @@ pub fn paint(
                     turned.push(sp.node);
                     // Something small is drawn whole, wherever it is: its picture stays.
                     let small = c.w < 2000.0 && c.h < 2000.0;
-                    let v = crate::ui::mapped(&back, around);
+                    let v = crate::ui::mapped(&back, around.0);
                     let new = if small { (f32::MIN, f32::MAX) } else { (v.y + from.1, v.bottom() + from.1) };
                     let opacity = effect.as_ref().map_or(1.0, |e| e.opacity);
                     let inner = (opacity < 1.0).then(|| Moving {
@@ -1000,7 +1028,10 @@ pub fn paint(
                             moved.set((0.0, 0.0));
                             let r = e.at(at).rect(sp.clip);
                             let (x, y) = to_screen(r.x, r.y);
-                            ui.push_clip(Rect::new(x, y, r.w, r.h));
+                            let seen = Rect::new(x, y, r.w, r.h);
+                            ui.push_clip(seen);
+                            let k = e.at(at);
+                            ui.push_cut(Cut { rect: seen, radii: sp.round.map(|r| r * k.sx.min(k.sy)) });
                         }
                         e.inside = p.shift;
                     }
@@ -1011,6 +1042,7 @@ pub fn paint(
                                 Some(o) => Rect::new(p.seen.x - o.0, p.seen.y - o.1, p.seen.w, p.seen.h),
                             };
                             ui.push_clip(seen);
+                            ui.push_cut(Cut { rect: seen, radii: sp.round });
                         }
                         if let (Some(node), Some(_)) = (sp.scroller(), own) {
                             let (x, y) = sp.offset(s);
@@ -1046,7 +1078,8 @@ pub fn paint(
                     let (x, y) = to_screen(r.x, r.y);
                     scrollbars(ui, sp, sp.offset(s), Rect::new(x, y, r.w, r.h), opacity * fade);
                 }
-                ui.restore_clip(around);
+                ui.restore_clip(around.0);
+                ui.set_cut(around.1);
             }
             PaintItem::PushEffect(i) => {
                 let e = &list.effects[*i];
@@ -1117,7 +1150,8 @@ pub fn paint(
     }
     ui.interrupt(turns, |n| key(turned[n]));
     if let Some((around, ..)) = open.first() {
-        ui.restore_clip(*around);
+        ui.restore_clip(around.0);
+        ui.set_cut(around.1);
     }
 
     // While a press lasts, the page gets the pointer wherever it goes.
@@ -1333,6 +1367,7 @@ fn draw(img: &DecodedImage, rect: Rect) -> ImageDraw {
         clip: Rect::EVERYTHING,
         round: rect,
         radii: [0.0; 4],
+        cut: Cut::NONE,
         opacity: 1.0,
         mask: None,
         turn: None,
@@ -1431,6 +1466,7 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
         None => (area.w, area.h),
     };
     let (mut tw, mut th) = match layer.size {
+        BgSize::Auto if img.as_ref().is_some_and(|i| i.0.shape_only) => covering(f32::min),
         BgSize::Auto => own.unwrap_or((area.w, area.h)),
         BgSize::Cover => covering(f32::max),
         BgSize::Contain => covering(f32::min),
@@ -1497,6 +1533,7 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
             let mask = None;
             ImageDraw {
                 id,
+                cut: Cut::NONE,
                 version: 0,
                 width,
                 height,
