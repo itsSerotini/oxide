@@ -703,6 +703,8 @@ impl Broker {
             self.publish_motion();
         }
         self.draw_svgs(&p);
+        // (Or the page as loaded, its document, styles and scripts, stays as long as this runs.)
+        drop(p);
         let start = Instant::now();
         loop {
             // Wake up at least every watchdog tick, messages or not, and more often while

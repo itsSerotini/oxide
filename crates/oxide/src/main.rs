@@ -8,6 +8,20 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+unsafe extern "C" {
+    fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+}
+/// `mi_option_page_commit_on_demand`: the crate has no name for it (a test holds the number to
+/// the version in use).
+const COMMIT_ON_DEMAND: std::ffi::c_int = 40;
+
+/// Has the heap ask Windows for memory as it fills, not for whole pages of up to 4 MB for
+/// every size and thread: 50 to 120 MB less for a page.
+fn thrifty_heap() {
+    // SAFETY: a plain setter of the allocator that is linked in.
+    unsafe { mi_option_set(COMMIT_ON_DEMAND, 1) };
+}
+
 const USAGE: &str = "usage: oxide [--private] [--devtools] [<url>...] | oxide --open-link <url> | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--type <text>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>] [--filters <dir>]";
 /// Marks a `--wait` among the evals (they run in order).
 const WAIT: &str = "\u{0}wait ";
@@ -15,6 +29,7 @@ const RESIZE: &str = "\u{0}resize ";
 const TYPE: &str = "\u{0}type ";
 
 fn main() -> anyhow::Result<()> {
+    thrifty_heap();
     // Logs are written without `log_internal_errors`: whoever started Oxide may have taken its
     // output and be gone, and telling of it on the error output, gone too, ends the thread.
     //
@@ -497,6 +512,21 @@ fn tell_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The options around it have the values the allocator gives them: the number is still right.
+    #[test]
+    fn the_heap_option_is_the_one_meant() {
+        unsafe extern "C" {
+            fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        // SAFETY: a plain getter of the allocator that is linked in.
+        let get = |o| unsafe { mi_option_get(COMMIT_ON_DEMAND + o) };
+        // Full pages kept, candidates, address bits (3 before it is the page map), itself, and
+        // the pages taken back from the same and from other threads.
+        assert_eq!([get(-4), get(-3), get(-2), get(1), get(2)], [2, 4, 0, -1, 32]);
+        thrifty_heap();
+        assert_eq!(get(0), 1);
+    }
 
     #[test]
     fn a_link_brings_no_options() {

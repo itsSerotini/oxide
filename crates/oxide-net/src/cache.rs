@@ -94,6 +94,10 @@ impl CacheControl {
     }
 }
 
+/// A body from this size on is only kept on disk, where there is one: reading it takes a
+/// millisecond or two, and it would double what an open page needs.
+const LARGE: usize = 128 << 10;
+
 pub struct HttpCache {
     entries: HashMap<String, CacheEntry>,
     bytes: usize,
@@ -145,6 +149,9 @@ impl HttpCache {
             return None;
         }
         e.last_used = clock;
+        if e.body.len() >= LARGE {
+            return Some(e);
+        }
         // Promote to memory (without writing back to disk).
         self.bytes += e.body.len();
         self.entries.insert(url.to_string(), e.clone());
@@ -180,12 +187,14 @@ impl HttpCache {
             vary,
             last_used: self.clock,
         };
-        if let Some(d) = &self.disk {
-            d.put(url, &entry);
-        }
-        if let Some(old) = self.entries.insert(url.to_string(), entry) {
+        let on_disk = self.disk.as_ref().is_some_and(|d| d.put(url, &entry));
+        if let Some(old) = self.entries.remove(url) {
             self.bytes -= old.body.len();
         }
+        if on_disk && body.len() >= LARGE {
+            return true;
+        }
+        self.entries.insert(url.to_string(), entry);
         self.bytes += body.len();
         self.evict();
         true
@@ -202,6 +211,9 @@ impl HttpCache {
             if let Some(d) = &self.disk {
                 d.refresh(url, e.max_age);
             }
+        } else if let Some(d) = &self.disk {
+            let cc = headers.get(http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).map(CacheControl::parse);
+            d.refresh(url, cc.and_then(|cc| cc.max_age).map(Duration::from_secs));
         }
     }
 
@@ -449,7 +461,8 @@ impl DiskCache {
         })
     }
 
-    pub fn put(&self, key: &str, e: &CacheEntry) {
+    /// Whether it is there now.
+    pub fn put(&self, key: &str, e: &CacheEntry) -> bool {
         let headers: String = e.headers.iter().filter_map(|(k, v)| Some(format!("{k}: {}\n", v.to_str().ok()?))).collect();
         let now = unix_ms(SystemTime::now());
         let r = self.conn.execute(
@@ -470,9 +483,10 @@ impl DiskCache {
         );
         if let Err(err) = r {
             tracing::debug!(error = %err, "disk cache write failed");
-            return;
+            return false;
         }
         self.evict();
+        e.body.len() as u64 <= self.budget
     }
 
     fn codes(&self) -> Vec<String> {
@@ -509,10 +523,11 @@ impl DiskCache {
         self.evict();
     }
 
+    /// (Without a new age the old one counts.)
     pub fn refresh(&self, key: &str, max_age: Option<Duration>) {
         let now = unix_ms(SystemTime::now());
         let _ = self.conn.execute(
-            "UPDATE entries SET stored_at = ?1, last_used = ?1, max_age = ?2 WHERE key = ?3",
+            "UPDATE entries SET stored_at = ?1, last_used = ?1, max_age = COALESCE(?2, max_age) WHERE key = ?3",
             rusqlite::params![now, max_age.map(|d| d.as_secs() as i64), key],
         );
     }
@@ -702,6 +717,34 @@ mod tests {
         let disk = c.disk.as_ref().unwrap();
         assert!(disk.total_bytes() <= 10_000);
         assert!(disk.get("https://a.test/2").is_some());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_body_is_on_disk_only() {
+        let dir = temp_dir("large");
+        let h = headers(&[("cache-control", "max-age=60"), ("etag", "\"v1\"")]);
+        let (large, url) = (Bytes::from(vec![b'x'; LARGE]), "https://a.test/large.js");
+        let mut c = HttpCache::with_disk(8 << 20, &dir.join("http.db"), 8 << 20);
+        // One that was small before.
+        assert!(c.store(url, 200, &h, &Bytes::from_static(b"small")));
+        assert_eq!(c.len(), 1);
+        assert!(c.store(url, 200, &h, &large));
+        assert_eq!((c.len(), c.bytes), (0, 0));
+        assert_eq!(c.get(url).unwrap().body, large);
+        assert_eq!(c.len(), 0, "reading it doesn't bring it back");
+        // A 304 makes it fresh for as long as that says, or else as long as before.
+        c.refresh(url, &headers(&[("cache-control", "max-age=120")]));
+        assert_eq!(c.get(url).unwrap().max_age, Some(Duration::from_secs(120)));
+        c.refresh(url, &HeaderMap::new());
+        assert_eq!(c.get(url).unwrap().max_age, Some(Duration::from_secs(120)));
+        // Without a disk, or where it can't be there, memory has it.
+        for mut c in [HttpCache::new(8 << 20), HttpCache::with_disk(8 << 20, &dir.join("small.db"), 1000)] {
+            assert!(c.store(url, 200, &h, &large));
+            assert_eq!(c.len(), 1);
+            assert_eq!(c.get(url).unwrap().body, large);
+        }
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }
