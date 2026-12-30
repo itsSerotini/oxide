@@ -1964,6 +1964,38 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 - The release program off-screen, light and dark, on 14 pages before and after: Wikipedia, GitHub, YouTube, MDN, BBC, Guardian, Tailwind, Stripe, Apple, Bootstrap, web.dev, Hacker News, Vercel, CSS-Tricks. Vercel works now, GitHub has its icons and narrow layout, Tailwind fits the window; nothing got worse. In CSS-Tricks' dark theme the big box is black now: it is see-through only for browsers with `border-shape`.
 - Speed, old and new build in turn: a frame while scrolling 0.25 ms (0.23), a small change on Wikipedia as before, laying out as before, styling a whole page 5% slower (26-H).
 
+## 6x. Phase 27: a modern installer, and updates by themselves
+
+### The design
+
+**On disk.** Oxide's folder keeps one `oxide.exe` at one address (shortcuts, taskbar pins and Windows' list of browsers point at it), and no program in front of it that every start would have to go through. Beside it:
+
+| What | For |
+|---|---|
+| `Updates\` | what is being downloaded: a package or a patch, and `….part` |
+| `Next\` | the files of the next version, unpacked and checked, with the signed note that names them. The note is written last: with it, the version is ready |
+| `Previous\` | `oxide.exe` of the version before, until the new one has proved itself |
+| `trial.txt` | which version is on trial, which one was before it, how often it was started, and the profiles it opened |
+| `refused.txt` | a version that didn't start here. It isn't taken by itself again |
+| `running.lock` | held (shared) by every window's process; whoever changes the files holds it alone |
+
+**From one version to the next**
+1. A window finds a newer signed note, gets a patch or the package, builds `Next\` in the background at low priority, and compares every file with its hash in the note.
+2. **Changing over** needs Oxide closed: as the last window closes, or else at the next start before a window opens. `Next\setup.exe` does it. It reads the note itself, checks its signature and that the version is newer, and opens each file so that nobody else can write, move or delete it. It hashes that open file and renames *it*, by its handle: nothing can be swapped between check and use. `oxide.exe` is last, and is replaced in one step.
+3. The new `oxide.exe --self-test` runs before anyone needs it (scripts, database, text). If that fails, the old one is back at once.
+4. The first starts are **on trial**. A second program watches (`setup.exe --watch`): if the window's process ends badly, or shows no window within 90 s, the old version comes back and is opened. Three starts that nobody saw succeed count as failure, too (a power cut takes the watcher along).
+5. It has **proved itself** when a window was shown with its profile open, and ran for 30 s or was closed by the user. Then `Previous\`, `trial.txt` and the copies of the profile go. They don't stay longer, as they hold what the user may have deleted since.
+
+**The profile.** Only a database whose format changes needs keeping. While a version is on trial, `oxide_net::schema::migrate` copies a database (`VACUUM INTO`, `<name>.before`) before its first step; without room for the copy it doesn't migrate, and the version fails its trial. Going back puts the copies in place, and only then the old program: so at no moment does an old Oxide meet a new profile. Most updates change no format, copy nothing and lose nothing when they go back.
+
+**Power cuts.** Every step can be done again: `trial.txt` is written before the first file moves; a file that has moved already is checked where it is; a return that was begun is written down first and finished before any window opens.
+
+**Two notes.** `OxideUpdate.txt` stays as it is, for 0.1.0 and 0.2.0. Newer copies read `OxideRelease.txt` (`oxide-release 2`): version, channel, package, the hash of every installed file, and patches from earlier versions. It may be signed with the present key or with one in reserve.
+
+**The setup window** is made of Windows' own controls (buttons, tick boxes, an edit field), so the keyboard and screen readers work as everywhere. They are drawn with Oxide's colours and measures by Direct2D, in software. Oxide's own renderer was measured instead: 8.2 MB for a bare window (3.2 MB packed, and twice in each package), it needs a graphics driver that works, and has nothing for screen readers yet.
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
