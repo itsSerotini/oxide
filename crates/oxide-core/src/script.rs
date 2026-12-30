@@ -27,7 +27,7 @@ use oxide_css::container::Sizes;
 use oxide_css::sheets::{SheetPart, same_sheets};
 use oxide_css::{Restyler, StyleContext, Styles, Stylesheet};
 use oxide_html::NodeId;
-use oxide_js::{FetchHead, FetchResponse, LogLevel};
+use oxide_js::{FetchHead, FetchResponse, LogLevel, Source};
 pub use oxide_js::{FieldRow, KeyInput, MessageTarget, Modifiers, WindowAsk};
 pub use oxide_js::{MAX_CLIP, Notice, NoticeEvent, Permit, Power, SiteAsk, SiteSaid, is_secure};
 use oxide_net::upload::Upload;
@@ -46,7 +46,7 @@ use crate::ipc::{
 pub use crate::ipc::{Hidden, HostMsg, PointerAsk};
 use crate::loader::{LoadEvent, Waker};
 use crate::origin::Principal;
-use crate::page::{Page, fetch_script_text};
+use crate::page::{Page, fetch_script, fetch_script_text};
 use crate::renderer::{Link, run_page};
 use crate::sandbox::Job;
 use crate::watchdog::{WatchAction, Watchdog, WatchdogConfig};
@@ -1299,7 +1299,7 @@ impl Broker {
                     (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.asker.clone());
                 self.request(held, async move {
                     let r = match Url::parse(&url) {
-                        Ok(u) => fetch_script_text(&net, u, &page, &asker).await,
+                        Ok(u) => fetch_script(&net, u, &page, &asker).await,
                         Err(e) => Err(e.to_string()),
                     };
                     tx.send(ToPage::Host(HostMsg::ScriptLoaded(node, url, r)));
@@ -1741,20 +1741,23 @@ const MAX_WHOLE: usize = 32 << 20;
 /// (`importScripts`), or a module. `main`: the one it begins with, which has the page's origin
 /// from then on. So it is of that origin, however often the server sends one elsewhere.
 async fn fetch_worker_script(net: &NetClient, url: &Url, module: bool, main: bool, page: &Url, asker: &Asker) -> Result<String, String> {
-    match (main, module) {
+    let fetched = match (main, module) {
         (true, _) => fetch_checked(net, url, "same-origin", page, asker).await,
-        (false, true) => fetch_module(net, url, page, asker).await,
+        (false, true) => fetch_checked(net, url, "cors", page, asker).await,
         (false, false) => fetch_script_text(net, url.clone(), page, asker).await,
-    }
+    };
+    fetched.map(|(text, _)| text)
 }
 
 /// Fetches a module script the way browsers do: in CORS mode (cookies only for the
 /// page's own origin), and only if it's served as JavaScript.
-pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: &Asker) -> Result<String, String> {
-    fetch_checked(net, url, "cors", page, asker).await
+pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: &Asker) -> Result<Source, String> {
+    let (text, cached) = fetch_checked(net, url, "cors", page, asker).await?;
+    Ok(crate::code::with_code(net, &asker.top, text, true, cached).await)
 }
 
-async fn fetch_checked(net: &NetClient, url: &Url, mode: &str, page: &Url, asker: &Asker) -> Result<String, String> {
+/// The text, and whether the cache has it.
+async fn fetch_checked(net: &NetClient, url: &Url, mode: &str, page: &Url, asker: &Asker) -> Result<(String, bool), String> {
     let req = FetchRequest {
         url: url.to_string(),
         method: "GET".into(),
@@ -1765,7 +1768,7 @@ async fn fetch_checked(net: &NetClient, url: &Url, mode: &str, page: &Url, asker
         redirect: "follow".into(),
         cache: "default".into(),
     };
-    let r = js_fetch(net, req, None, Destination::Script, page, asker).await?;
+    let (r, cached) = js_fetch(net, req, None, Destination::Script, page, asker).await?;
     if !(200..300).contains(&r.status) {
         return Err(format!("HTTP {}", r.status));
     }
@@ -1774,7 +1777,7 @@ async fn fetch_checked(net: &NetClient, url: &Url, mode: &str, page: &Url, asker
     if !is_javascript_mime(&essence) {
         return Err(format!("refused to run a script served as \"{essence}\" (it must be JavaScript)"));
     }
-    Ok(String::from_utf8_lossy(&r.body).into_owned())
+    Ok((String::from_utf8_lossy(&r.body).into_owned(), cached))
 }
 
 /// JavaScript MIME type essences (MIME Sniffing §4.6).
@@ -1833,6 +1836,7 @@ fn cors_allows(r: &oxide_net::Response, origin: &str, credentials: bool) -> bool
 /// - `no-cors` requests get an opaque response (status 0, no body or headers).
 ///
 /// `what`: a script, or anything else the page fetches.
+/// A response, and whether the cache has it.
 async fn js_fetch(
     net: &NetClient,
     req: JsFetch,
@@ -1840,8 +1844,9 @@ async fn js_fetch(
     what: Destination,
     page: &Url,
     asker: &Asker,
-) -> Result<FetchResponse, String> {
+) -> Result<(FetchResponse, bool), String> {
     let (FetchHead { status, status_text, url, headers }, body) = js_open(net, req, body, what, page, asker).await?;
+    let kept = matches!(&body, Body::Net(d) if d.head.kept);
     let body = match body {
         Body::Whole(b) => b,
         Body::Net(mut d) => {
@@ -1855,7 +1860,7 @@ async fn js_fetch(
             all
         }
     };
-    Ok(FetchResponse { status, status_text, url, body, headers })
+    Ok((FetchResponse { status, status_text, url, body, headers }, kept))
 }
 
 /// Where the body of a response comes from.
@@ -2055,7 +2060,7 @@ pub(crate) async fn fetch_cors_image(
         redirect: "follow".into(),
         cache: "default".into(),
     };
-    let r = js_fetch(net, req, None, Destination::Image, page, asker).await?;
+    let (r, _) = js_fetch(net, req, None, Destination::Image, page, asker).await?;
     if !(200..300).contains(&r.status) {
         return Err(format!("HTTP {}", r.status));
     }
@@ -2767,7 +2772,7 @@ mod hostile_tests {
                 cache: "default".into(),
             };
             rt.block_on(js_fetch(&net, req, None, Destination::Fetch, &page, &Asker::page(&page)))
-                .map(|r| String::from_utf8(r.body).unwrap())
+                .map(|(r, _)| String::from_utf8(r.body).unwrap())
         };
         assert_eq!(get("/same", Vec::new()).as_deref(), Ok("own"));
         assert_eq!(get("/open", Vec::new()).as_deref(), Ok("shared"));
@@ -2797,7 +2802,7 @@ mod hostile_tests {
             };
             rt.block_on(js_fetch(&net, req, None, Destination::Fetch, &page, &Asker::page(&page)))
         };
-        assert!(ask("no-cors", "default").is_ok_and(|r| r.body.is_empty()));
+        assert!(ask("no-cors", "default").is_ok_and(|(r, _)| r.body.is_empty()));
         {
             let seen = seen.lock().unwrap();
             assert!(seen.len() == 1 && !seen[0].contains("x-secret") && seen[0].contains("accept-language: de"), "{seen:?}");

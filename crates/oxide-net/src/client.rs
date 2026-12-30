@@ -216,6 +216,8 @@ pub struct Response {
     pub headers: HeaderMap,
     pub body: Bytes,
     pub from_cache: bool,
+    /// The cache has it now.
+    pub kept: bool,
     pub redirects: usize,
     /// The addresses asked before, that redirected here.
     pub way: Vec<Url>,
@@ -236,6 +238,7 @@ impl Response {
             headers,
             body: Bytes::from(body),
             from_cache: false,
+            kept: false,
             redirects: 0,
             way: Vec::new(),
             version: http::Version::HTTP_11,
@@ -533,6 +536,11 @@ impl NetClient {
 
     pub fn cookie_count(&self) -> usize {
         self.inner.cookies.lock().len()
+    }
+
+    /// Does something with the HTTP cache.
+    pub fn with_cache<R>(&self, f: impl FnOnce(&mut HttpCache) -> R) -> R {
+        f(&mut self.inner.cache.lock())
     }
 
     /// Clears the HTTP cache (memory and disk).
@@ -868,6 +876,7 @@ impl NetClient {
                     headers: c.headers.clone(),
                     body: c.body.clone(),
                     from_cache: true,
+                    kept: true,
                     redirects,
                     way: way.clone(),
                     version: http::Version::HTTP_11,
@@ -966,6 +975,7 @@ impl NetClient {
                     headers: c.headers,
                     body: c.body,
                     from_cache: true,
+                    kept: true,
                     redirects,
                     way: way.clone(),
                     version: parts.version,
@@ -973,12 +983,13 @@ impl NetClient {
                 }));
             }
 
-            let head = Response {
+            let mut head = Response {
                 url: url.clone(),
                 status: parts.status,
                 headers: parts.headers.clone(),
                 body: Bytes::new(),
                 from_cache: false,
+                kept: false,
                 redirects,
                 way: way.clone(),
                 version: parts.version,
@@ -987,6 +998,7 @@ impl NetClient {
             let keeps = method == Method::GET && !is_range && !redirect && req.cache != CacheUse::NoStore;
             if parts_wanted {
                 let keeps = keeps && crate::cache::may_keep(parts.status.as_u16(), &parts.headers, &outgoing).is_some();
+                head.kept = keeps;
                 let keep = keeps.then(|| {
                     let (inner, status) = (self.inner.clone(), parts.status.as_u16());
                     let keep = move |headers: &HeaderMap, body: &Bytes| {
@@ -1031,9 +1043,7 @@ impl NetClient {
                 parts.headers.remove(header::CONTENT_ENCODING);
                 parts.headers.remove(header::CONTENT_LENGTH);
             }
-            if keeps {
-                self.inner.cache.lock().store_for(&key, parts.status.as_u16(), &parts.headers, &body, &outgoing);
-            }
+            let kept = keeps && self.inner.cache.lock().store_for(&key, parts.status.as_u16(), &parts.headers, &body, &outgoing);
             tracing::debug!(
                 status = %parts.status,
                 version = ?parts.version,
@@ -1047,6 +1057,7 @@ impl NetClient {
                 headers: parts.headers,
                 body,
                 from_cache: false,
+                kept,
                 redirects,
                 way: way.clone(),
                 version: parts.version,

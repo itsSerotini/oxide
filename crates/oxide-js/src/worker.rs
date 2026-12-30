@@ -388,7 +388,7 @@ impl Loader for Modules {
             let source = cx.blocking(|| hub.host.load_module(&url));
             let module = source
                 .map_err(|e| format!("Failed to load module {url}: {e}"))
-                .and_then(|src| cx.compile_module(&src, url.as_str()).map_err(|e| format!("{e} ({url})")));
+                .and_then(|src| cx.compile_module(&src, None, url.as_str()).map_err(|e| format!("{e} ({url})")));
             self.0.borrow_mut().insert(url.into(), module.clone());
             module
         })
@@ -488,7 +488,7 @@ fn run(hub: &Arc<Hub>, mut init: Init, tx: Sender<ToWorker>, rx: Receiver<ToWork
 
 /// Loads a module worker's modules, and runs them.
 fn run_module(engine: &mut Engine, modules: &Modules, src: &str, url: &Url) -> Result<(), String> {
-    let module = engine.compile_module(src, url.as_str())?;
+    let module = engine.compile_module(src, None, url.as_str())?;
     modules.0.borrow_mut().insert(url.to_string(), Ok(module.clone()));
     engine.load_module(&module)?;
     let done = engine.evaluate_module(&module)?;
@@ -531,7 +531,7 @@ fn due_timers(now: Instant) -> Vec<u32> {
 
 /// The worker's own script: what it throws is reported with its place.
 fn run_script(engine: &mut Engine, src: &str, name: &str) -> Result<(), String> {
-    let script = engine.compile(src, name)?;
+    let script = engine.compile(src, None, name)?;
     engine.run_reporting(&script, "__oxide_uncaught")
 }
 

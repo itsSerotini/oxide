@@ -19,14 +19,20 @@ fn main() -> anyhow::Result<()> {
     // output and be gone, and telling of it on the error output, gone too, ends the thread.
     //
     // A renderer process (started by the browser): its own minimal entry point.
-    if std::env::args().nth(1).as_deref() == Some("--renderer") {
+    // So is one that compiles a script.
+    let entry: Option<fn() -> i32> = match std::env::args().nth(1).as_deref() {
+        Some("--renderer") => Some(oxide_core::renderer::main),
+        Some("--compile") => Some(oxide_core::code::main),
+        _ => None,
+    };
+    if let Some(entry) = entry {
         tracing_subscriber::fmt()
             .with_env_filter(EnvFilter::try_from_env("OXIDE_LOG").unwrap_or_else(|_| EnvFilter::new("warn")))
             .with_writer(std::io::stderr)
             .with_target(false)
             .log_internal_errors(false)
             .init();
-        std::process::exit(oxide_core::renderer::main());
+        std::process::exit(entry());
     }
     // The setup program asks a new version whether it runs here, before a user sees it.
     if std::env::args_os().nth(1).is_some_and(|a| a == "--self-test") {

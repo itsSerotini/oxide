@@ -9,6 +9,7 @@ pub mod arrange;
 mod asks;
 pub mod bookmark_file;
 pub mod bookmarks;
+pub mod code;
 pub mod default_browser;
 pub mod devtools;
 pub mod downloads;

@@ -65,6 +65,11 @@ pub fn natives_of(kind: Kind) -> Vec<(&'static str, i32, *mut c_void)> {
     table.into_iter().map(|(name, f, len)| (name, len as i32, f as *mut c_void)).collect()
 }
 
+/// The snapshot. (Empty: none could be made.)
+pub fn blob() -> &'static [u8] {
+    &BLOB.0
+}
+
 pub fn callbacks() -> &'static Callbacks {
     &KNOWN.callbacks
 }

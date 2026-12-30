@@ -3,6 +3,7 @@
 //! Handles, scopes and callbacks stay in this file and its submodules. An [`Engine`]'s
 //! isolate is entered only while the engine is used, so several may live on one thread.
 
+mod code;
 mod display;
 mod limits;
 mod memory;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 use v8::{Global, Local, PinScope};
 
 use super::{Error, Loader, MAX_ITEMS, Native, Options, Result, Value};
+pub use code::{fingerprint as code_fingerprint, precompile};
 use limits::{HEAP_LIMIT, Limits, Stopped};
 pub use memory::Memory;
 pub(crate) use modules::{Import, Module};
@@ -207,12 +209,13 @@ impl Engine {
         true
     }
 
-    /// Compiles a classic script. Functions inside it are compiled when first called.
-    pub fn compile(&mut self, src: &str, name: &str) -> Result<Script, String> {
+    /// Compiles a classic script, or takes what was `kept` of that. Functions inside it are
+    /// compiled when first called.
+    pub fn compile(&mut self, src: &str, kept: Option<&[u8]>, name: &str) -> Result<Script, String> {
         let limits = self.shared.limits.clone();
         limits.exempt(|| {
             self.attempt(|scope| {
-                let script = compile(scope, src, name)?;
+                let script = compile(scope, src, kept, name)?;
                 Some(Global::new(scope, script))
             })
         })
@@ -248,7 +251,7 @@ impl Engine {
     /// Runs `src` and returns its value as `String()` gives it.
     pub fn eval_to_string(&mut self, src: &str) -> Result<String, String> {
         self.attempt(|scope| {
-            let v = compile(scope, src, "")?.run(scope)?;
+            let v = compile(scope, src, None, "")?.run(scope)?;
             Some(v.to_string(scope)?.to_rust_string_lossy(scope))
         })
     }
@@ -256,7 +259,7 @@ impl Engine {
     /// Runs `src` and returns its value as a console shows it.
     pub fn eval_to_display(&mut self, src: &str) -> Result<String, String> {
         self.attempt(|scope| {
-            let v = compile(scope, src, "")?.run(scope)?;
+            let v = compile(scope, src, None, "")?.run(scope)?;
             Some(display::display(scope, v))
         })
     }
@@ -400,10 +403,9 @@ fn origin<'s>(scope: &PinScope<'s, '_>, name: &str, module: bool) -> v8::ScriptO
     v8::ScriptOrigin::new(scope, string(scope, name).into(), 0, 0, false, -1, None, false, false, module, None)
 }
 
-fn compile<'s>(scope: &mut PinScope<'s, '_>, src: &str, name: &str) -> Option<Local<'s, v8::Script>> {
-    let code = v8::String::new(scope, src)?;
+fn compile<'s>(scope: &mut PinScope<'s, '_>, src: &str, kept: Option<&[u8]>, name: &str) -> Option<Local<'s, v8::Script>> {
     let origin = origin(scope, name, false);
-    v8::Script::compile(scope, code, Some(&origin))
+    code::compile_with(scope, src, kept, &origin, |scope, source, how, why| v8::script_compiler::compile(scope, source, how, why))
 }
 
 fn to_js<'s>(scope: &mut PinScope<'s, '_>, v: &Value) -> Local<'s, v8::Value> {
@@ -635,7 +637,7 @@ impl<'s> Call<'_, 's, '_> {
     /// Runs a classic script in the global scope, now.
     pub fn run_script(&mut self, src: &str, name: &str) -> Result<()> {
         let limits = shared(self.scope).limits.clone();
-        let script = limits.exempt(|| compile(self.scope, src, name)).ok_or(Error::Pending(()))?;
+        let script = limits.exempt(|| compile(self.scope, src, None, name)).ok_or(Error::Pending(()))?;
         script.run(self.scope).map(|_| ()).ok_or(Error::Pending(()))
     }
 

@@ -343,6 +343,9 @@ impl Loader {
         if matches!(mode, crate::script::RendererMode::Process { .. }) && self.job.is_none() {
             self.job = crate::sandbox::Job::new();
         }
+        if let crate::script::RendererMode::Process { exe } = &mode {
+            crate::code::compile_with(exe.clone());
+        }
         self.renderer = mode;
     }
 

@@ -217,6 +217,14 @@ mod imp {
                 eprintln!("console error: {}", e.text.replace('\n', " | ").chars().take(300).collect::<String>());
             }
         }
+        // Its scripts are compiled for the next visit first, as they would be in a window.
+        let (start, left) = (Instant::now(), oxide_core::code::waiting());
+        while profile.is_some() && oxide_core::code::waiting() > 0 && start.elapsed().as_secs() < 180 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if left > 0 {
+            println!("compiled_later_s {:.1} ({} KB)", start.elapsed().as_secs_f64(), left >> 10);
+        }
     }
 }
 

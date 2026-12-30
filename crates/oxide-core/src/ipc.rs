@@ -19,7 +19,7 @@ use oxide_css::ElementState;
 use oxide_css::animate::{Control, Effect, MAX_EFFECTS, MAX_SCRIPT_SIZE, MAX_SEEN, MAX_SEEN_SIZE, Part, ScriptEffect, Seen, Target, Val};
 use oxide_html::{Document, FormState, NodeId};
 pub use oxide_js::Blob;
-use oxide_js::{BodyPart, ChosenFile, FileId, HostAnswer, KeyInput, LogLevel};
+use oxide_js::{BodyPart, ChosenFile, FileId, HostAnswer, KeyInput, LogLevel, Source};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -101,9 +101,9 @@ pub enum HostMsg {
     /// The size it is shown at, and what the user wants of pages.
     Resize(oxide_css::media::MediaContext),
     Wants(oxide_js::Wants),
-    ScriptLoaded(NodeId, String, Result<String, String>),
+    ScriptLoaded(NodeId, String, Result<Source, String>),
     /// The answer to [`FromPage::LoadModule`]: a module's URL and source.
-    ModuleLoaded(String, Result<String, String>),
+    ModuleLoaded(String, Result<Source, String>),
     /// What became of an image a page shows (the answer to [`FromPage::LoadImage`], also
     /// sent for images the page didn't ask about): its intrinsic size, `None` if it failed.
     ImageLoaded {

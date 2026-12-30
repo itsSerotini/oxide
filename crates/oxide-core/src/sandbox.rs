@@ -516,3 +516,13 @@ pub fn lower_current_process() -> SandboxReport {
         SandboxReport::default()
     }
 }
+
+/// What this process does can wait for what the user does.
+pub fn lower_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+        // SAFETY: a plain call on this process.
+        unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
+    }
+}

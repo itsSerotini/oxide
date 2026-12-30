@@ -107,7 +107,7 @@ fn prepare(scope: &mut PinScope, realm: u32) -> Option<()> {
                 let s = Local::new(scope, &shared.prepared.0.borrow()[i]);
                 s.bind_to_current_context(scope)
             } else {
-                let s = compile(scope, src, name)?;
+                let s = compile(scope, src, None, name)?;
                 let unbound = s.get_unbound_script(scope);
                 shared.prepared.0.borrow_mut().push(Global::new(scope, unbound));
                 s

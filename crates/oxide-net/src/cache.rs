@@ -99,13 +99,14 @@ pub struct HttpCache {
     bytes: usize,
     budget: usize,
     clock: u64,
+    cleared: u64,
     /// Second tier on disk: entries survive restarts. Memory misses fall through to it.
     disk: Option<DiskCache>,
 }
 
 impl HttpCache {
     pub fn new(budget: usize) -> Self {
-        Self { entries: HashMap::new(), bytes: 0, budget, clock: 0, disk: None }
+        Self { entries: HashMap::new(), bytes: 0, budget, clock: 0, cleared: 0, disk: None }
     }
 
     /// A cache with a disk tier at `path` (an SQLite database), capped at `disk_budget`
@@ -204,8 +205,42 @@ impl HttpCache {
         }
     }
 
+    /// Whether what is put here outlasts the browser.
+    pub fn lasts(&self) -> bool {
+        self.disk.is_some()
+    }
+
+    /// What was made of a script and kept under `name` ([`HttpCache::keep_code`]).
+    pub fn code(&self, name: &str) -> Option<Vec<u8>> {
+        self.disk.as_ref()?.code(name)
+    }
+
+    /// The names there is code under.
+    pub fn codes(&self) -> Vec<String> {
+        self.disk.as_ref().map(DiskCache::codes).unwrap_or_default()
+    }
+
+    pub fn has_code(&self, name: &str) -> bool {
+        self.disk.as_ref().is_some_and(|d| d.has(&code_key(name)))
+    }
+
+    /// Keeps code made of a script, on disk only and among the responses: it has their limit
+    /// (and a smaller one of its own), and goes when they do. Not if the cache was cleared
+    /// since [`HttpCache::cleared`] was `then`: the script may be among what had to go.
+    pub fn keep_code(&self, name: &str, code: &[u8], then: u64) {
+        if let Some(d) = self.disk.as_ref().filter(|_| self.cleared == then) {
+            d.put_code(name, code);
+        }
+    }
+
+    /// How often the cache was cleared, all of it or a part.
+    pub fn cleared(&self) -> u64 {
+        self.cleared
+    }
+
     /// Drops every entry, in memory and on disk.
     pub fn clear(&mut self) {
+        self.cleared += 1;
         self.entries.clear();
         self.bytes = 0;
         if let Some(d) = &self.disk {
@@ -215,12 +250,14 @@ impl HttpCache {
 
     /// Forgets what there is in memory.
     pub fn forget(&mut self) {
+        self.cleared += 1;
         self.entries.clear();
         self.bytes = 0;
     }
 
     /// Drops entries stored (or revalidated) at or after `since`, in memory and on disk.
     pub fn clear_since(&mut self, since: SystemTime) {
+        self.cleared += 1;
         let age = SystemTime::now().duration_since(since).unwrap_or_default();
         let cutoff = Instant::now().checked_sub(age);
         self.entries.retain(|_, e| cutoff.is_some_and(|c| e.stored_at < c));
@@ -327,6 +364,15 @@ fn decode_vary(s: &str) -> Vary {
         .collect()
 }
 
+/// Most that is kept of what was made of scripts, of the disk tier's bytes.
+const CODE_BUDGET: u64 = 96 << 20;
+
+/// Its key among the responses. No address is written like it, so no request finds it, and an
+/// Oxide from before there was such code only ever throws it out.
+fn code_key(name: &str) -> String {
+    format!("oxide-code:{name}")
+}
+
 /// Milliseconds since the Unix epoch (wall clock, for persisted timestamps).
 pub(crate) fn unix_ms(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
@@ -429,6 +475,40 @@ impl DiskCache {
         self.evict();
     }
 
+    fn codes(&self) -> Vec<String> {
+        let all = self.conn.prepare("SELECT substr(key, 12) FROM entries WHERE key > 'oxide-code:' AND key < 'oxide-code;'");
+        all.and_then(|mut q| q.query_map([], |r| r.get(0))?.collect()).unwrap_or_default()
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.conn.query_row("SELECT 1 FROM entries WHERE key = ?1", [key], |_| Ok(())).is_ok()
+    }
+
+    fn code(&self, name: &str) -> Option<Vec<u8>> {
+        let key = code_key(name);
+        let code = self.conn.query_row("SELECT body FROM entries WHERE key = ?1", [&key], |r| r.get(0)).ok()?;
+        let _ = self.conn.execute("UPDATE entries SET last_used = ?1 WHERE key = ?2", rusqlite::params![unix_ms(SystemTime::now()), key]);
+        Some(code)
+    }
+
+    fn put_code(&self, name: &str, code: &[u8]) {
+        if code.len() as u64 > CODE_BUDGET / 4 {
+            return;
+        }
+        // (As a response it would be one that is never fresh.)
+        let put = self.conn.execute(
+            "INSERT OR REPLACE INTO entries (key, status, headers, body, stored_at, max_age, no_cache, last_used)
+             VALUES (?1, 0, '', ?2, ?3, 0, 1, ?3)",
+            rusqlite::params![code_key(name), code, unix_ms(SystemTime::now())],
+        );
+        if let Err(e) = put {
+            tracing::debug!(error = %e, "disk cache write failed");
+            return;
+        }
+        self.evict_where("key > 'oxide-code:' AND key < 'oxide-code;'", CODE_BUDGET.min(self.budget));
+        self.evict();
+    }
+
     pub fn refresh(&self, key: &str, max_age: Option<Duration>) {
         let now = unix_ms(SystemTime::now());
         let _ = self.conn.execute(
@@ -449,12 +529,17 @@ impl DiskCache {
     }
 
     fn evict(&self) {
-        let mut total = self.total_bytes();
-        while total > self.budget {
-            let oldest: Option<(String, i64)> = self
-                .conn
-                .query_row("SELECT key, LENGTH(body) FROM entries ORDER BY last_used ASC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
-                .ok();
+        self.evict_where("1", self.budget);
+    }
+
+    /// Takes out of these rows the ones not used for longest, until the rest is at most `most`
+    /// bytes.
+    fn evict_where(&self, rows: &str, most: u64) {
+        let all = format!("SELECT COALESCE(SUM(LENGTH(body)), 0) FROM entries WHERE {rows}");
+        let mut total = self.conn.query_row(&all, [], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64;
+        let last = format!("SELECT key, LENGTH(body) FROM entries WHERE {rows} ORDER BY last_used ASC LIMIT 1");
+        while total > most {
+            let oldest: Option<(String, i64)> = self.conn.query_row(&last, [], |r| Ok((r.get(0)?, r.get(1)?))).ok();
             let Some((key, len)) = oldest else { break };
             let _ = self.conn.execute("DELETE FROM entries WHERE key = ?1", [&key]);
             total = total.saturating_sub(len as u64);
@@ -473,6 +558,46 @@ mod tests {
             h.append(*k, HeaderValue::from_static(v));
         }
         h
+    }
+
+    #[test]
+    fn code_is_kept_with_the_responses() {
+        let dir = temp_dir("code");
+        let path = dir.join("http.db");
+        let mut c = HttpCache::with_disk(1 << 20, &path, 1 << 20);
+        assert!(c.lasts());
+        c.keep_code("a", b"one", c.cleared());
+        assert!(c.has_code("a") && !c.has_code("b"));
+        assert_eq!(c.codes(), ["a"]);
+        assert_eq!(HttpCache::with_disk(1 << 20, &path, 1 << 20).code("a").as_deref(), Some(&b"one"[..]));
+        // No address finds it.
+        assert!(c.get("oxide-code:a").is_none_or(|e| !e.is_fresh(Instant::now()) && !e.has_validators() && e.status == 0));
+        // It goes when the user clears the cache, and what was begun before that isn't kept.
+        let before = c.cleared();
+        c.clear_since(SystemTime::now() - Duration::from_secs(60));
+        assert!(!c.has_code("a"));
+        c.keep_code("a", b"one", before);
+        assert!(!c.has_code("a"));
+        c.keep_code("a", b"one", c.cleared());
+        c.clear();
+        assert!(!c.has_code("a"));
+        // A cache in memory (a private window's) keeps none.
+        let c = HttpCache::new(1 << 20);
+        c.keep_code("a", b"one", 0);
+        assert!(!c.lasts() && c.code("a").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_disk_tier_has_room_for_so_much() {
+        let dir = temp_dir("code-room");
+        let c = HttpCache::with_disk(1 << 20, &dir.join("http.db"), 1000);
+        for name in ["a", "b", "c"] {
+            c.keep_code(name, &[0; 400], 0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!c.has_code("a") && c.has_code("b") && c.has_code("c"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
