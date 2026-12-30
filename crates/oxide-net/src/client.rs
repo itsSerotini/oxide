@@ -21,6 +21,7 @@ use crate::cookies::{Ask, Asker, CookieJar};
 use crate::download::{Download, Fetched, Keep};
 use crate::filter::Verdict;
 use crate::http3::{Answer, Failed, Http3};
+use crate::preflight::{Allowed, Asked, Preflights};
 use crate::upload::{Sending, Upload};
 use crate::{HttpsMode, NetError};
 
@@ -360,6 +361,7 @@ struct Inner {
     /// What is on its way to the cache before anybody needs it.
     coming: Coming,
     cache: Mutex<HttpCache>,
+    preflights: Mutex<Preflights>,
     cookies: Mutex<CookieJar>,
     policy: parking_lot::RwLock<Arc<Policy>>,
 }
@@ -521,6 +523,7 @@ impl NetClient {
                     Some(dir) => HttpCache::with_disk(CACHE_BUDGET, &dir.join("Cache").join("http.db"), DISK_CACHE_BUDGET),
                     None => HttpCache::new(CACHE_BUDGET),
                 }),
+                preflights: Mutex::default(),
                 cookies: Mutex::new(profile.map_or_else(CookieJar::default, |dir| CookieJar::open(&dir.join("cookies.db")))),
                 policy: parking_lot::RwLock::new(Arc::new(Policy { https: mode, ..Policy::default() })),
             }),
@@ -656,16 +659,33 @@ impl NetClient {
     pub fn clear_cache(&self) {
         self.inner.cache.lock().clear();
         self.inner.http3.forget();
+        self.inner.preflights.lock().clear();
+    }
+
+    /// What the server answered when it was asked the same not long ago.
+    pub fn preflight(&self, asked: &Asked) -> Option<Allowed> {
+        self.inner.preflights.lock().get(asked, Instant::now())
+    }
+
+    /// Keeps a server's answer as long as its `Access-Control-Max-Age` (`age`) wants.
+    pub fn keep_preflight(&self, asked: Asked, allowed: Allowed, age: Option<&str>) {
+        self.inner.preflights.lock().keep(asked, allowed, age, Instant::now());
+    }
+
+    pub fn forget_preflight(&self, asked: &Asked) {
+        self.inner.preflights.lock().forget(asked);
     }
 
     /// Clears what the HTTP cache stored at or after `since` (memory and disk).
     pub fn clear_cache_since(&self, since: std::time::SystemTime) {
         self.inner.cache.lock().clear_since(since);
+        self.inner.preflights.lock().clear();
     }
 
     /// Another window has cleared the HTTP cache: this one forgets what it has of it in memory.
     pub fn cache_was_cleared(&self) {
         self.inner.cache.lock().forget();
+        self.inner.preflights.lock().clear();
     }
 
     /// Another window has deleted the cookies, or those set at or after `since`: this one

@@ -15,6 +15,7 @@ pub mod cookies;
 mod download;
 pub mod filter;
 mod http3;
+pub mod preflight;
 pub mod resume;
 pub mod schema;
 pub mod upload;
