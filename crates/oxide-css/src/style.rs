@@ -2671,7 +2671,7 @@ input[type=hidden i] { display: none; }
 nobr { white-space: nowrap; }
 fieldset { margin-left: 2px; margin-right: 2px; border: 2px groove gray; padding: 0.35em 0.75em 0.625em; }
 legend { padding-left: 2px; padding-right: 2px; }
-button, input, select, textarea { color: fieldtext; font-size: 13.333px; font-weight: normal; font-style: normal; font-family: sans-serif; appearance: auto; }
+button, input, select, textarea { color: fieldtext; font-size: 13.333px; font-weight: normal; font-style: normal; font-family: sans-serif; appearance: auto; line-height: normal; letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start; }
 input, textarea, select { border: 2px inset #767676; padding: 1px 2px; background-color: field; }
 textarea { font-family: monospace; }
 select { border-width: 1px; padding: 1px 0 1px 4px; box-sizing: border-box; }

@@ -61,6 +61,7 @@ const PRELUDE: &str = include_str!("prelude.js");
 const CSSOM: &str = include_str!("cssom.js");
 const ANIMATIONS: &str = include_str!("animations.js");
 const MATRIX: &str = include_str!("matrix.js");
+const XML: &str = include_str!("xml.js");
 /// The names of the scripts the browser's own interfaces are made of.
 const OWN_SCRIPTS: &[&str] = &[
     "shared.js",
@@ -71,6 +72,7 @@ const OWN_SCRIPTS: &[&str] = &[
     "cssom.js",
     "animations.js",
     "matrix.js",
+    "xml.js",
     "forms.js",
     "permits.js",
     "prelude.js",
@@ -223,6 +225,7 @@ impl Runtime {
             (CSSOM, "cssom.js"),
             (ANIMATIONS, "animations.js"),
             (MATRIX, "matrix.js"),
+            (XML, "xml.js"),
             (forms::FORMS, "forms.js"),
             (permits::PERMITS, "permits.js"),
             (PRELUDE, "prelude.js"),

@@ -915,7 +915,7 @@ fn set_observing(c: &mut Call) -> Result<Value> {
 
 fn attr_names(c: &mut Call) -> Result<Value> {
     let names: Vec<String> = on_node(c, Vec::new(), |st, id| {
-        st.doc.element(id).map(|e| e.attrs.iter().map(|x| x.name.to_string()).collect()).unwrap_or_default()
+        st.doc.element(id).map(|e| e.attrs.iter().map(|x| st.doc.attribute_name(id, &x.name).to_string()).collect()).unwrap_or_default()
     });
     Ok(Value::list(names.iter().map(|n| s(n))))
 }

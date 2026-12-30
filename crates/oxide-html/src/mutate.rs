@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 
 use smallvec::SmallVec;
 
+use crate::svg_names;
 use crate::dom::{Atom, Attr, Document, ElementData, NodeData, NodeId};
 use crate::tree_builder::{Ns, TreeBuilder};
 
@@ -239,6 +240,13 @@ impl Document {
         out
     }
 
+    /// An attribute's name as SVG writes it, if the element is of it.
+    pub fn attribute_name<'a>(&self, n: NodeId, name: &'a str) -> &'a str {
+        let own = svg_names::attribute(name);
+        let is_svg = |n: NodeId| self.element(n).is_some_and(|e| &*e.name == "svg");
+        if own != name && std::iter::successors(Some(n), |n| self.node(*n).parent).any(is_svg) { own } else { name }
+    }
+
     fn serialize_into(&self, node: NodeId, out: &mut String) {
         enum Step {
             Open(NodeId),
@@ -250,17 +258,17 @@ impl Document {
                 Step::Open(n) => n,
                 Step::Close(n) => {
                     if let Some(e) = self.element(n) {
-                        let _ = write!(out, "</{}>", e.name);
+                        let _ = write!(out, "</{}>", svg_names::tag(&e.name));
                     }
                     continue;
                 }
             };
             let raw = match &self.node(n).data {
                 NodeData::Element(e) => {
-                    let _ = write!(out, "<{}", e.name);
+                    let _ = write!(out, "<{}", svg_names::tag(&e.name));
                     for a in &e.attrs {
                         let v = a.value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;");
-                        let _ = write!(out, " {}=\"{v}\"", a.name);
+                        let _ = write!(out, " {}=\"{v}\"", self.attribute_name(n, &a.name));
                     }
                     out.push('>');
                     if is_void(&e.name) {

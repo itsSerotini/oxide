@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use oxide_css::values::LengthPercentageAuto as LPA;
 use oxide_css::{ComputedStyle, Styles};
-use oxide_html::{Document, NodeData, NodeId};
+use oxide_html::{Document, NodeData, NodeId, svg_names};
 
 use resvg::usvg::{self, roxmltree};
 
@@ -243,7 +243,7 @@ impl Writer<'_> {
         if let Some(id) = &e.id {
             self.here.insert(id.to_string());
         }
-        let name = svg_tag(&e.name);
+        let name = svg_names::tag(&e.name);
         self.out.push('<');
         self.out.push_str(name);
         let mut declared = self.declared(n, root);
@@ -260,7 +260,7 @@ impl Writer<'_> {
         // Without a viewBox it is as large as its box is.
         let size = style.filter(|_| root && vb.is_none()).and_then(own_size);
         for a in &e.attrs {
-            let an = svg_attr(&a.name);
+            let an = svg_names::attribute(&a.name);
             if root && (an == "xmlns" || an == "color") || declared.iter().any(|d| d.0 == an) {
                 continue;
             }
@@ -510,115 +510,6 @@ fn escape(s: &str, attr: bool, out: &mut String) {
             c => out.push(c),
         }
     }
-}
-
-/// SVG element names the HTML parser lowercased (HTML spec, "adjust SVG tag names").
-fn svg_tag(lower: &str) -> &str {
-    const NAMES: &[&str] = &[
-        "altGlyph",
-        "altGlyphDef",
-        "altGlyphItem",
-        "animateColor",
-        "animateMotion",
-        "animateTransform",
-        "clipPath",
-        "feBlend",
-        "feColorMatrix",
-        "feComponentTransfer",
-        "feComposite",
-        "feConvolveMatrix",
-        "feDiffuseLighting",
-        "feDisplacementMap",
-        "feDistantLight",
-        "feDropShadow",
-        "feFlood",
-        "feFuncA",
-        "feFuncB",
-        "feFuncG",
-        "feFuncR",
-        "feGaussianBlur",
-        "feImage",
-        "feMerge",
-        "feMergeNode",
-        "feMorphology",
-        "feOffset",
-        "fePointLight",
-        "feSpecularLighting",
-        "feSpotLight",
-        "feTile",
-        "feTurbulence",
-        "foreignObject",
-        "glyphRef",
-        "linearGradient",
-        "radialGradient",
-        "textPath",
-    ];
-    NAMES.iter().copied().find(|n| n.eq_ignore_ascii_case(lower)).unwrap_or(lower)
-}
-
-/// SVG attribute names the HTML parser lowercased (HTML spec, "adjust SVG attributes").
-fn svg_attr(lower: &str) -> &str {
-    const NAMES: &[&str] = &[
-        "attributeName",
-        "attributeType",
-        "baseFrequency",
-        "baseProfile",
-        "calcMode",
-        "clipPathUnits",
-        "diffuseConstant",
-        "edgeMode",
-        "filterUnits",
-        "glyphRef",
-        "gradientTransform",
-        "gradientUnits",
-        "kernelMatrix",
-        "kernelUnitLength",
-        "keyPoints",
-        "keySplines",
-        "keyTimes",
-        "lengthAdjust",
-        "limitingConeAngle",
-        "markerHeight",
-        "markerUnits",
-        "markerWidth",
-        "maskContentUnits",
-        "maskUnits",
-        "numOctaves",
-        "pathLength",
-        "patternContentUnits",
-        "patternTransform",
-        "patternUnits",
-        "pointsAtX",
-        "pointsAtY",
-        "pointsAtZ",
-        "preserveAlpha",
-        "preserveAspectRatio",
-        "primitiveUnits",
-        "refX",
-        "refY",
-        "repeatCount",
-        "repeatDur",
-        "requiredExtensions",
-        "requiredFeatures",
-        "specularConstant",
-        "specularExponent",
-        "spreadMethod",
-        "startOffset",
-        "stdDeviation",
-        "stitchTiles",
-        "surfaceScale",
-        "systemLanguage",
-        "tableValues",
-        "targetX",
-        "targetY",
-        "textLength",
-        "viewBox",
-        "viewTarget",
-        "xChannelSelector",
-        "yChannelSelector",
-        "zoomAndPan",
-    ];
-    NAMES.iter().copied().find(|n| n.eq_ignore_ascii_case(lower)).unwrap_or(lower)
 }
 
 #[cfg(test)]

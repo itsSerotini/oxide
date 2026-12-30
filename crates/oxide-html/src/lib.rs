@@ -13,6 +13,7 @@ pub mod form;
 mod mutate;
 pub mod shadow;
 pub mod sheets;
+pub mod svg_names;
 pub mod tokenizer;
 pub mod tree_builder;
 

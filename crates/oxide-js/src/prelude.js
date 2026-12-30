@@ -978,7 +978,7 @@
   class NamedNodeMap {
     get length() { return O.attrNames(this._el.__oxideId).length; }
     item(i) { const n = O.attrNames(this._el.__oxideId)[i]; return n === undefined ? null : attrNode(this._el, n); }
-    getNamedItem(name) { const n = String(name).toLowerCase(); return O.getAttr(this._el.__oxideId, n) === null ? null : attrNode(this._el, n); }
+    getNamedItem(name) { const k = String(name).toLowerCase(), n = O.attrNames(this._el.__oxideId).find((a) => a.toLowerCase() === k); return n === undefined ? null : attrNode(this._el, n); }
     getNamedItemNS(_, local) { return this.getNamedItem(local); }
     setNamedItem(attr) {
       const old = this.getNamedItem(attr.name);
@@ -2559,8 +2559,21 @@
     pauseAnimations() {}, unpauseAnimations() {}, suspendRedraw() { return 0; }, unsuspendRedraw() {}, forceRedraw() {},
   });
 
+  // Elements of XML that are neither of HTML nor of SVG: their namespace and name.
+  const xmlNames = new Map();
+  class XMLElement extends Element {
+    get tagName() { return xmlNames.get(this.__oxideId).name; }
+    get nodeName() { return this.tagName; }
+    get localName() { return this.tagName.replace(/^.*:/, ''); }
+    get prefix() { const n = this.tagName, i = n.indexOf(':'); return i < 0 ? null : n.slice(0, i); }
+    get namespaceURI() { return xmlNames.get(this.__oxideId).ns; }
+    get innerHTML() { return toXmlInside(this); }
+    get outerHTML() { return toXml(this, null, false); }
+  }
+
   // The interface of an element's wrapper.
   function elementProto(id) {
+    if (xmlNames.has(id)) return XMLElement.prototype;
     const name = O.nodeName(id).toLowerCase();
     let isSvg = name === 'svg' || svgCreated.has(id);
     if (!isSvg && svgTags.has(name))
@@ -2792,6 +2805,10 @@
     const id = O.cloneNode(node.__oxideId, !!deep);
     if (fragments.has(node.__oxideId)) fragments.add(id);
     if (svgCreated.has(node.__oxideId)) svgCreated.add(id);
+    if (xmlNames.has(node.__oxideId)) {
+      const all = (n) => [n, ...(deep ? O.qsa(n, '*', false) : [])], to = all(id);
+      all(node.__oxideId).forEach((n, i) => { if (xmlNames.has(n)) xmlNames.set(to[i], xmlNames.get(n)); });
+    }
     const clone = wrap(id);
     if (deep) {
       const from = [node.__oxideId, ...O.elementsNamed('template', node.__oxideId)];
@@ -3193,6 +3210,44 @@
     get childNodes() { return [this.documentElement]; }
     get firstChild() { return this.documentElement; }
   }
+  // One whose root is not an <html>.
+  class XMLDocument extends DetachedDocument {
+    get contentType() { return this.__type; }
+    get head() { return null; }
+    get body() { return null; }
+    get title() { const t = this.querySelector('title'); return t && t.namespaceURI !== null ? t.textContent : ''; }
+    querySelector(s) { return this.querySelectorAll(s)[0] ?? null; }
+    querySelectorAll(s) {
+      const root = this.documentElement;
+      return wrapAll([...(root.matches(String(s)) ? [root.__oxideId] : []), ...qsa(this.__html, s, false)]);
+    }
+    getElementsByTagName(t) {
+      const k = String(t).toLowerCase(), local = k.replace(/^.*:/, '');
+      return listOf(HTMLCollection, [...this.querySelectorAll(local === '*' ? '*' : CSS.escape(local))].filter((e) => local === '*' || e.tagName.toLowerCase() === k));
+    }
+    getElementsByTagNameNS(ns, t) {
+      return listOf(HTMLCollection, [...this.querySelectorAll(t === '*' ? '*' : CSS.escape(String(t)))].filter((e) => ns === '*' || e.namespaceURI === (ns || null)));
+    }
+    createElement(t) { return this.createElementNS(null, t); }
+    createElementNS(ns, t) { return wrap(xmlElement(ns || null, String(t))); }
+  }
+  function xmlElement(ns, name) {
+    if (ns === SVG_NS || ns === HTML_NS) return document.createElementNS(ns, name).__oxideId;
+    const id = O.createElement(name.replace(/^.*:/, ''));
+    xmlNames.set(id, { ns, name });
+    return id;
+  }
+  const parseXml = global.__oxide_xml({
+    element: xmlElement, text: (s) => O.createText(s), comment: (s) => O.createComment(s),
+    append: (p, n) => O.insertBefore(p, n, -1), attribute: (n, _ns, k, v) => O.setAttr(n, k, v),
+  });
+  delete global.__oxide_xml;
+  function createXmlDocument(root, type) {
+    const d = Object.create(XMLDocument.prototype);
+    otherDocuments.set(root, d);
+    for (const [k, value] of [['__html', root], ['__oxideId', root], ['__type', type]]) Object.defineProperty(d, k, { value });
+    return d;
+  }
   function createDetachedDocument(title) {
     const html = O.createElement('html');
     O.insertBefore(html, O.createElement('head'), -1);
@@ -3206,7 +3261,21 @@
     return d;
   }
   class DOMParser {
-    parseFromString(str, _type) {
+    parseFromString(str, type) {
+      type = String(type);
+      if (type !== 'text/html') {
+        if (!/^((text|application)\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(type))
+          throw new TypeError(`Failed to execute 'parseFromString' on 'DOMParser': The provided value '${type}' is not a valid enum value of type SupportedType.`);
+        let root = parseXml(String(str));
+        if (typeof root === 'string') {
+          const why = root;
+          root = O.createElement('html');
+          O.setInnerHTML(root, '<body><parsererror></parsererror></body>');
+          const error = wrap(O.qsa(root, 'parsererror', true)[0]);
+          error.textContent = `This page contains the following errors: ${why}`;
+        }
+        return createXmlDocument(root, type);
+      }
       const d = createDetachedDocument();
       O.setInnerHTML(d.__html, String(str));
       return d;
@@ -3219,6 +3288,7 @@
   const XML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '\t': '&#9;', '\n': '&#10;', '\r': '&#13;' };
   const escapeXml = (s, attribute) => String(s).replace(attribute ? /[&<>"\t\n\r]/g : /[&<>]/g, (c) => XML_ESCAPES[c]);
   const XML_VOID = /^(area|base|basefont|bgsound|br|col|embed|frame|hr|img|input|keygen|link|meta|param|source|track|wbr)$/;
+  const toXmlInside = (node) => Array.from(node.childNodes, (c) => toXml(c, node.namespaceURI, false)).join('');
   function toXml(node, ns, xlink) {
     const all = (n) => Array.from(n.childNodes, (c) => toXml(c, ns, xlink)).join('');
     switch (node.nodeType) {
@@ -4767,7 +4837,7 @@
     WheelEvent, DragEvent, CompositionEvent, TouchEvent, AnimationEvent, TransitionEvent, ClipboardEvent, PopStateEvent, HashChangeEvent,
     PageTransitionEvent, BeforeUnloadEvent, PromiseRejectionEvent, SubmitEvent, FormDataEvent, ToggleEvent, MediaQueryListEvent,
     SecurityPolicyViolationEvent,
-    ...net.globals, URL, URLSearchParams, Storage, DOMParser, XMLSerializer,
+    ...net.globals, URL, URLSearchParams, Storage, DOMParser, XMLDocument, XMLSerializer,
     TextEncoder, TextDecoder, Blob, File, NodeFilter, TreeWalker, NodeIterator,
     MessageChannel, MessagePort, MessageEvent, BroadcastChannel, Worker, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
     ImageData, ImageBitmap, createImageBitmap, Path2D, TextMetrics, Image, Audio, Option, MutationRecord, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, MediaError,

@@ -206,6 +206,34 @@ fn dynamic_scripts_are_requested_once_and_fire_load() {
 }
 
 #[test]
+fn xml_and_svg_have_documents_of_their_own() {
+    let mut r = rt("<body></body>");
+    let parse = |text: &str, ty: &str, show: &str| format!("(() => {{ const d = new DOMParser().parseFromString({text:?}, {ty:?}), e = d.documentElement; return String({show}) }})()");
+    let sign = "<?xml version='1.0'?><!DOCTYPE svg PUBLIC 'a' 'b'><!-- made by hand --><svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 9'><linearGradient id='g'/><path d='M0 0'/><path/></svg>";
+    for (show, want) in [
+        ("[e.tagName, e instanceof SVGElement, d.contentType, d.body, e.getAttribute('viewBox'), e.attributes[1].name]", "svg,true,image/svg+xml,,0 0 9 9,viewBox"),
+        ("[d.querySelectorAll('path').length, d.querySelector('svg') === e, e.firstChild.nextSibling.tagName, e.firstElementChild.tagName]", "2,true,path,linearGradient"),
+        ("(document.body.append(document.importNode(e, true)), document.body.innerHTML)", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 9 9\"><linearGradient id=\"g\"></linearGradient><path d=\"M0 0\"></path><path></path></svg>"),
+    ] {
+        assert_eq!(r.eval(&parse(sign, "image/svg+xml", show)).unwrap(), want, "{show}");
+    }
+    let feed = "<rss xmlns:media='urn:m' version='2.0'><item><pubDate>1 &lt; 2 &#65;</pubDate><link>x</link><media:content url='u'/><b><![CDATA[<i>&]]></b></item></rss>";
+    for (show, want) in [
+        ("[e.tagName, d.querySelector('pubDate').textContent, d.querySelector('link').textContent, d.querySelector('b').textContent]", "rss,1 < 2 A,x,<i>&"),
+        ("[...d.getElementsByTagName('media:content')].map((m) => [m.localName, m.prefix, m.namespaceURI, m.getAttribute('url')])", "content,media,urn:m,u"),
+        ("d.getElementsByTagName('content').length + ' ' + d.getElementsByTagNameNS('*', 'content').length", "0 1"),
+        ("d.querySelector('pubDate').outerHTML + e.cloneNode(true).querySelector('pubDate').tagName", "<pubDate>1 &lt; 2 A</pubDate>pubDate"),
+    ] {
+        assert_eq!(r.eval(&parse(feed, "text/xml", show)).unwrap(), want, "{show}");
+    }
+    for wrong in ["", "x", "<a>", "<a></b>", "<a b></a>", "<a b=c/>", "<a>&nbsp;</a>", "<a/><b/>", "<x:a/>", "<a b='1' b='2'/>", "<a>&</a>", "<!-- <a/>"] {
+        assert_eq!(r.eval(&parse(wrong, "application/xml", "d.getElementsByTagName('parsererror').length")).unwrap(), "1", "{wrong}");
+    }
+    assert_eq!(r.eval(&parse("<p>a", "text/html", "[d.contentType, d.body.innerHTML]")).unwrap(), "text/html,<p>a</p>");
+    assert_eq!(r.eval("try { new DOMParser().parseFromString('', 'text/plain') } catch (e) { e.name }").unwrap(), "TypeError");
+}
+
+#[test]
 fn functions_of_the_browser_do_not_show_how_they_are_made() {
     let mut r = rt("");
     let native = "/^function \\w*\\(\\) \\{ \\[native code\\] \\}$/";
