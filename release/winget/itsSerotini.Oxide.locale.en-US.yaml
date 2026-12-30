@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: itsSerotini.Oxide
+PackageVersion: {VERSION}
+PackageLocale: en-US
+Publisher: Oxide
+PublisherUrl: https://github.com/itsSerotini
+PackageName: Oxide
+PackageUrl: https://github.com/itsSerotini/oxide
+License: MPL-2.0
+LicenseUrl: https://github.com/itsSerotini/oxide/blob/main/LICENSE.txt
+ShortDescription: A web browser written from scratch in Rust.
+Tags:
+- browser
+- rust
+- web
+ReleaseNotesUrl: https://github.com/itsSerotini/oxide/releases/tag/v{VERSION}
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

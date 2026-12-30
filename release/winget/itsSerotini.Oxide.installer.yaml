@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: itsSerotini.Oxide
+PackageVersion: {VERSION}
+Platform:
+- Windows.Desktop
+MinimumOSVersion: 10.0.22000.0
+InstallerType: exe
+Scope: user
+InstallModes:
+- interactive
+- silent
+InstallerSwitches:
+  Silent: --quiet
+  SilentWithProgress: --quiet
+  InstallLocation: --dir "<INSTALLPATH>"
+UpgradeBehavior: install
+# Oxide updates itself: "winget upgrade --all" leaves it alone.
+RequireExplicitUpgrade: true
+ExpectedReturnCodes:
+- InstallerReturnCode: 2
+  ReturnResponse: packageInUse
+- InstallerReturnCode: 3
+  ReturnResponse: cancelledByUser
+AppsAndFeaturesEntries:
+- DisplayName: Oxide
+  Publisher: Oxide
+  ProductCode: Oxide
+Installers:
+- Architecture: x64
+  InstallerUrl: {URL}
+  InstallerSha256: {SHA256}
+ManifestType: installer
+ManifestVersion: 1.6.0

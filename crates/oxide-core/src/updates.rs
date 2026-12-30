@@ -18,6 +18,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aws_lc_rs::digest;
@@ -131,6 +132,8 @@ struct Shared {
     state: Mutex<State>,
     wishes: Mutex<Wishes>,
     asked: Mutex<Asked>,
+    /// It looks for new versions.
+    started: AtomicBool,
     /// `wishes` or `asked` is another.
     news: tokio::sync::Notify,
 }
@@ -183,6 +186,7 @@ impl Updates {
             state: Mutex::new(state),
             wishes: Mutex::default(),
             asked: Mutex::default(),
+            started: AtomicBool::new(false),
             news: tokio::sync::Notify::new(),
         }))
     }
@@ -190,7 +194,21 @@ impl Updates {
     pub fn set_wishes(&self, w: Wishes) {
         let had = std::mem::replace(&mut *self.0.wishes.lock(), w);
         if had != w {
+            // Who wants no more new versions doesn't get the one that waits either. (One they got
+            // by hand since then stays: this isn't the start.)
+            if w.how == How::Never && self.0.started.load(Ordering::SeqCst) {
+                self.let_go();
+            }
             self.0.news.notify_one();
+        }
+    }
+
+    fn let_go(&self) {
+        if let Some(c) = &self.0.config
+            && !start::on_trial()
+            && stage::clear(&c.dir).is_ok()
+        {
+            *self.0.state.lock() = State::Idle;
         }
     }
 
@@ -243,6 +261,7 @@ impl Updates {
         if self.0.config.is_none() {
             return;
         }
+        self.0.started.store(true, Ordering::SeqCst);
         let me = self.clone();
         rt.spawn(async move {
             let mut wait = FIRST;
@@ -360,6 +379,11 @@ impl Updates {
         }
         done?;
         clear(&c.dir, None);
+        // (Turned off while it came.)
+        if gentle && self.wishes().how == How::Never {
+            self.let_go();
+            return Ok((State::Idle, OFTEN));
+        }
         Ok((is_ready(&c.dir, v), OFTEN))
     }
 
@@ -425,7 +449,11 @@ fn clear(dir: &Path, keep: Option<&Path>) {
 }
 
 fn request(url: Url, destination: Destination) -> Request {
-    Request { credentials: false, headers: vec![("cache-control".into(), "no-cache".into())], destination, ..Request::document(url) }
+    // (An address on this computer, where new versions are tried out, isn't to be asked for over
+    // HTTPS first. See `address`: all others are.)
+    let top_level = (url.scheme() == "http").then(|| url.clone());
+    let headers = vec![("cache-control".into(), "no-cache".into())];
+    Request { credentials: false, headers, destination, top_level, ..Request::document(url) }
 }
 
 /// A thread that gives way to all others, on the disk too.
@@ -684,7 +712,7 @@ mod tests {
             let config =
                 Config { keys: vec![key.public_key().as_ref().to_vec()], url: url("note"), early: Some(url("early")), dir: dir.clone() };
             let up = Updates::with(Some(config), State::Idle);
-            Self { key, at, served, dir, up, net: NetClient::new(HttpsMode::Permissive) }
+            Self { key, at, served, dir, up, net: NetClient::new(HttpsMode::HttpsFirst) }
         }
 
         fn files(v: Version) -> Vec<(&'static str, Vec<u8>)> {
@@ -905,6 +933,14 @@ mod tests {
         stage::clear(&m.dir).unwrap();
         m.announce("note", &m.edition(Version(99, 0, 2), Channel::Stable));
         assert_eq!(m.look(Asked::Nothing).await, Ok(State::Ready(Version(99, 0, 2), false)), "the one after it is");
+        // Turned off, the one that waits goes. At the start, it is one that was asked for.
+        m.wish(How::Never, false);
+        assert!(stage::next(&m.dir).exists());
+        m.wish(How::Auto, false);
+        m.up.0.started.store(true, Ordering::SeqCst);
+        m.wish(How::Never, false);
+        assert!(!stage::next(&m.dir).exists());
+        m.wish(How::Auto, false);
         // Another window is at it.
         stage::clear(&m.dir).unwrap();
         let other = std::fs::File::create(m.dir.join(UPDATES).join(GETTING)).unwrap();
