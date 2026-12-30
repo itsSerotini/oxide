@@ -437,6 +437,29 @@ impl TextSystem {
         m
     }
 
+    /// How wide each of `letters` is on its own, in px.
+    pub fn advances(&mut self, style: &TextStyle, letters: impl Iterator<Item = char>) -> Vec<f32> {
+        // (Shaped at once, with spaces between them that keep them apart. A space is what is
+        // between two others.)
+        let mut text = String::from("x");
+        let at: Vec<usize> = letters
+            .map(|c| {
+                text.push(' ');
+                text.push(c);
+                text.len() - c.len_utf8()
+            })
+            .collect();
+        text.push_str(" x");
+        let mut buffer = self.scratch.take().unwrap_or_else(|| Buffer::new(&mut self.font_system, Metrics::new(16.0, 20.0)));
+        self.shape_into(&mut buffer, style, &text);
+        let mut wide = vec![0.0; text.len()];
+        for g in buffer.layout_runs().flat_map(|r| r.glyphs.iter()) {
+            wide[g.start] += g.w;
+        }
+        self.scratch = Some(buffer);
+        at.into_iter().map(|i| wide[i]).collect()
+    }
+
     pub(crate) fn ink(&mut self, key: TextKey) -> Ink {
         let Some(e) = self.entries.get_mut(&key.0) else { return Ink::default() };
         if let Some(ink) = e.ink {

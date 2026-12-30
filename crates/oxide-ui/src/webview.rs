@@ -20,7 +20,7 @@ use oxide_html::NodeId;
 use oxide_layout::display::{Fit, Layer, Radii, Xf};
 use oxide_layout::geometry::{Placed, SpaceKind, bounds};
 use oxide_layout::texts::{self, Order, Point, Span};
-use oxide_layout::{DisplayList, FontSpec, LayoutStats, PaintItem, Scrolled, TextMeasurer};
+use oxide_layout::{DisplayList, FontSpec, FontWidths, LayoutStats, PaintItem, Scrolled, TextMeasurer};
 
 use crate::shell::{Action, PageEvent};
 use crate::ui::{Align, CursorKind, Ui, id};
@@ -31,11 +31,32 @@ pub struct PageMeasurer<'a> {
     pub text: &'a mut TextSystem,
     roles: HashMap<usize, FontRole>,
     baselines: HashMap<(u64, u64), f32>,
+    /// The fonts that were measured, by where their family is.
+    used: HashMap<(usize, u16, bool), Arc<Vec<String>>>,
+    last: (usize, u16, bool),
 }
+
+/// Most fonts of one page that its scripts are told the widths of.
+const FONTS_TOLD: usize = 64;
 
 impl<'a> PageMeasurer<'a> {
     pub fn new(text: &'a mut TextSystem) -> Self {
-        Self { text, roles: HashMap::new(), baselines: HashMap::new() }
+        Self { text, roles: HashMap::new(), baselines: HashMap::new(), used: HashMap::new(), last: (0, 0, false) }
+    }
+
+    /// Adds the fonts that were measured to those that are `known`.
+    pub fn note_fonts(&mut self, known: &mut Arc<Vec<FontWidths>>) {
+        const SIZE: f32 = 100.0;
+        for ((_, weight, italic), family) in std::mem::take(&mut self.used) {
+            let font = FontSpec { family, size: SIZE, line_height: SIZE, weight, italic, letter_spacing: 0.0 };
+            if known.len() >= FONTS_TOLD || known.iter().any(|k| k.is_of(&font)) {
+                continue;
+            }
+            let baseline = (self.baseline(&font) - SIZE / 2.0) / SIZE;
+            let style = self.style(&font);
+            let widths = self.text.advances(&style, FontWidths::letters()).iter().map(|w| (w / SIZE * 1000.0).round() as u16).collect();
+            Arc::make_mut(known).push(FontWidths { family: font.family, weight, italic, baseline, widths });
+        }
     }
 
     fn style(&mut self, f: &FontSpec) -> TextStyle {
@@ -66,6 +87,11 @@ fn font_style(f: &FontSpec, role: FontRole) -> TextStyle {
 
 impl TextMeasurer for PageMeasurer<'_> {
     fn width(&mut self, text: &str, font: &FontSpec) -> f32 {
+        let key = (Arc::as_ptr(&font.family) as usize, font.weight, font.italic);
+        if key != self.last {
+            self.last = key;
+            self.used.entry(key).or_insert_with(|| font.family.clone());
+        }
         let s = self.style(font);
         self.text.measure_width(&s, text).width
     }
@@ -280,6 +306,7 @@ struct Known {
     layouter: oxide_layout::Layouter,
     /// Works out what is in containers, whose size only a layout tells.
     restyler: oxide_css::Restyler,
+    fonts: Arc<Vec<FontWidths>>,
 }
 
 impl PageLayouter {
@@ -318,7 +345,7 @@ fn lay_out_with(known: &mut Known, text: &mut TextSystem, page: &Page, width: f3
     // Read first: a picture that comes meanwhile may not be in it.
     let pictures = page.images.version();
     let mut stats = LayoutStats::default();
-    let Known { layouter, restyler } = known;
+    let Known { layouter, restyler, fonts } = known;
     let mut lay_out = |styles: &Arc<oxide_css::Styles>| {
         let styles = page.animations.laid_out(&page.document, styles, now);
         let (list, s) = layouter.layout(&page.document, &styles, &page.form, width, height, &mut m, &sizes);
@@ -327,6 +354,8 @@ fn lay_out_with(known: &mut Known, text: &mut TextSystem, page: &Page, width: f3
     };
     let (mut list, _) = oxide_layout::settled(restyler, &page.document, &page.styles, &mut lay_out);
     list.pictures = pictures;
+    m.note_fonts(fonts);
+    Arc::make_mut(&mut list.geometry).fonts = fonts.clone();
     (list, stats)
 }
 
@@ -1588,6 +1617,30 @@ mod worker_tests {
         assert_eq!(resized.width, 400.0);
         // Another navigation never sees this one's layout.
         assert!(layout_for(&mut cache, Some(&mut worker), TabId(1), 8, &page("<p>next</p>"), 400.0, 600.0, &mut text, 0.0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn scripts_measure_nearly_what_is_painted() {
+        let mut text = TextSystem::new();
+        let mut m = PageMeasurer::new(&mut text);
+        let mut known = Arc::default();
+        let text = "The quick brown fox (it is 12 years old) jumps over “the lazy dog”, and Åse agrees: why not?";
+        for (family, weight) in [("sans-serif", 400), ("serif", 400), ("monospace", 400), ("sans-serif", 700), ("sans-serif", 400)] {
+            let family = Arc::new(vec![family.to_string()]);
+            let font = FontSpec { family, size: 16.0, line_height: 24.0, weight, italic: false, letter_spacing: 0.0 };
+            let (real, baseline) = (m.width(text, &font), m.baseline(&font));
+            m.note_fonts(&mut known);
+            let k = known.iter().find(|k| k.is_of(&font)).unwrap();
+            let sum: f32 = text.chars().map(|c| k.width(c).unwrap_or(0.45) * 16.0).sum();
+            assert!((sum / real - 1.0).abs() < 0.02, "{:?} {weight}: {sum} for {real}", font.family);
+            assert!((12.0 + k.baseline * 16.0 - baseline).abs() < 1.0, "{} for {baseline}", 12.0 + k.baseline * 16.0);
+        }
+        assert_eq!(known.len(), 4, "each once");
     }
 }
 

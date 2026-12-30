@@ -198,6 +198,8 @@ pub struct Geometry {
     pub containers: Vec<(NodeId, (f32, f32))>,
     /// The tracks of grids, for `getComputedStyle`.
     pub grids: Vec<(NodeId, std::sync::Arc<oxide_css::grid::Tracks>)>,
+    /// The fonts the page has text in.
+    pub fonts: std::sync::Arc<Vec<crate::text::FontWidths>>,
 }
 
 /// A point of the page, as each space has it: which place of the unscrolled page is there

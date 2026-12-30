@@ -27,7 +27,7 @@ pub use geometry::{Geometry, Scrolled};
 pub use layout::{LayoutStats, Layouter, layout_document, layout_document_with};
 use oxide_css::{Restyler, Styles};
 use oxide_html::Document;
-pub use text::{FixedMeasurer, FontSpec, TextMeasurer};
+pub use text::{FixedMeasurer, FontSpec, FontWidths, TextMeasurer};
 
 /// How often the page is laid out for one answer at most, for containers in containers.
 const MAX_ROUNDS: usize = 16;

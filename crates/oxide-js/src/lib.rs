@@ -884,6 +884,7 @@ impl Runtime {
         natives::with(|st| {
             let nodes = st.nodes_in(revision);
             let sizes = geometry.containers.iter().copied().collect();
+            st.measuring.fonts_are(&geometry.fonts);
             st.laid = geometry::Laid::new(geometry, page, nodes);
             st.pictures_laid = st.pictures_laid.max(pictures);
             st.image_came.take_if(|i| i.1 <= pictures);

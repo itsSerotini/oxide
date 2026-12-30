@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxide_html::{Document, NodeId};
-use oxide_layout::{FontSpec, Layouter, TextMeasurer};
+use oxide_layout::{FontSpec, FontWidths, Layouter, TextMeasurer};
 
 use crate::geometry::Laid;
 use crate::natives::State;
@@ -73,6 +73,8 @@ pub(crate) struct Measuring {
     /// halfway through its changes.
     forced: Option<Forced>,
     layouter: Layouter,
+    /// The fonts the page has text in, as the browser's last layout said.
+    fonts: Arc<Vec<FontWidths>>,
     spent: Duration,
     since: Instant,
 }
@@ -87,6 +89,7 @@ impl Default for Measuring {
             resized: false,
             forced: None,
             layouter: Layouter::default(),
+            fonts: Arc::default(),
             spent: Duration::ZERO,
             since: Instant::now(),
         }
@@ -94,6 +97,15 @@ impl Default for Measuring {
 }
 
 impl Measuring {
+    /// The browser's layout measured with these.
+    pub fn fonts_are(&mut self, fonts: &Arc<Vec<FontWidths>>) {
+        if *fonts != self.fonts {
+            self.fonts = fonts.clone();
+            // What it remembers was measured without them.
+            self.layouter = Layouter::default();
+        }
+    }
+
     fn allowed(&self) -> Duration {
         BURST + self.since.elapsed().mul_f64(SHARE)
     }
@@ -253,11 +265,12 @@ impl State {
         let mut restyler = std::mem::take(self.restyler());
         let doc = self.styled_document().unwrap_or_else(|| Arc::new(self.doc.clone()));
         let (w, h) = self.viewport;
+        let mut fonts = Fonts::new(self.measuring.fonts.clone());
         let (list, new) = oxide_layout::settled(&mut restyler, &doc, &styles, &mut |styles| {
             let styles = self.animated(styles);
             // Pictures keep the size they had: only the browser knows them.
             let sizes = |n: NodeId| self.box_now(n).map(|b| (b.w, b.h)).filter(|s| s.0 > 0.0 && s.1 > 0.0);
-            layouter.layout(&doc, &styles, &self.form, w, h, &mut Approximate, &sizes).0
+            layouter.layout(&doc, &styles, &self.form, w, h, &mut fonts, &sizes).0
         });
         let laid = Laid::new(list.geometry, (list.width, list.height), self.doc.len());
         *self.restyler() = restyler;
@@ -275,11 +288,34 @@ impl State {
     }
 }
 
-/// Text widths from the average proportions of a sans-serif face.
-struct Approximate;
+/// Text widths from those of the page's fonts, or from the average proportions of a sans-serif
+/// face where they aren't known (yet).
+struct Fonts {
+    known: Arc<Vec<FontWidths>>,
+    /// Which of them a font is, by where its family is (held, so that nothing else gets there).
+    found: HashMap<(usize, u16, bool), (Arc<Vec<String>>, Option<usize>)>,
+}
 
-impl TextMeasurer for Approximate {
+impl Fonts {
+    fn new(known: Arc<Vec<FontWidths>>) -> Self {
+        Self { known, found: HashMap::new() }
+    }
+
+    /// The font itself, or else the one of its family that is most like it.
+    fn find(&mut self, font: &FontSpec) -> Option<&FontWidths> {
+        let key = (Arc::as_ptr(&font.family) as usize, font.weight, font.italic);
+        let (_, i) = self.found.entry(key).or_insert_with(|| {
+            let of = self.known.iter().enumerate().filter(|(_, k)| k.family == font.family);
+            let best = of.min_by_key(|(_, k)| (k.weight.abs_diff(font.weight), k.italic != font.italic));
+            (font.family.clone(), best.map(|b| b.0))
+        });
+        i.map(|i| &self.known[i])
+    }
+}
+
+impl TextMeasurer for Fonts {
     fn width(&mut self, text: &str, font: &FontSpec) -> f32 {
+        let known = self.find(font);
         let mono = font.family.first().is_some_and(|f| f.to_ascii_lowercase().contains("mono"));
         let em = |c: char| match c {
             _ if mono => 0.6,
@@ -296,10 +332,39 @@ impl TextMeasurer for Approximate {
             _ => 0.56,
         };
         let bold = if font.weight >= 600 && !mono { 1.06 } else { 1.0 };
-        text.chars().map(|c| em(c) * bold * font.size + font.letter_spacing).sum()
+        let em = |c| known.and_then(|k| k.width(c)).unwrap_or_else(|| em(c) * bold);
+        text.chars().map(|c| em(c) * font.size + font.letter_spacing).sum()
     }
 
     fn baseline(&mut self, font: &FontSpec) -> f32 {
-        (font.line_height - font.size * 1.17) / 2.0 + font.size * 0.93
+        match self.find(font) {
+            Some(known) => font.line_height / 2.0 + known.baseline * font.size,
+            None => (font.line_height - font.size * 1.17) / 2.0 + font.size * 0.93,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_as_wide_as_in_the_pages_fonts() {
+        let family = Arc::new(vec!["Site Sans".to_string()]);
+        let of = |weight, widths| FontWidths { family: family.clone(), weight, italic: false, baseline: 0.3, widths };
+        let mut m = Fonts::new(Arc::new(vec![of(400, vec![500; 191]), of(700, vec![600; 191])]));
+        let mut font = FontSpec { family: family.clone(), size: 20.0, line_height: 30.0, weight: 400, italic: false, letter_spacing: 1.0 };
+        assert_eq!((m.width("abÿ", &font), m.baseline(&font)), (33.0, 21.0));
+        // One of the same name, elsewhere in memory, and a weight nothing is in yet.
+        (font.family, font.weight) = (Arc::new(vec!["Site Sans".into()]), 600);
+        assert_eq!(m.width("ab", &font), 26.0);
+        // A letter that isn't in it, and a font nobody knows, are guessed.
+        assert!((m.width("漢", &font) - 22.2).abs() < 0.01);
+        font.family = Arc::new(vec!["Other".into()]);
+        assert!((m.width("m", &font) - (0.86 * 1.06 * 20.0 + 1.0)).abs() < 0.01);
+        // Broken tables are only ever wrong.
+        let mut m = Fonts::new(Arc::new(vec![of(400, vec![])]));
+        font.family = family;
+        assert!(m.width("mm", &font) > 30.0);
     }
 }

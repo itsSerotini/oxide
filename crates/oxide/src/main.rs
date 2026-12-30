@@ -498,7 +498,8 @@ fn tell_geometry(
     }
     *laid_out = now;
     let mut m = oxide_ui::webview::PageMeasurer::new(text);
-    let (list, _) = oxide_layout::layout_document(&page.document, &page.styles, media.width, media.height, &mut m, &|_| None);
+    let (mut list, _) = oxide_layout::layout_document(&page.document, &page.styles, media.width, media.height, &mut m, &|_| None);
+    m.note_fonts(&mut std::sync::Arc::make_mut(&mut list.geometry).fonts);
     let msg = oxide_core::script::HostMsg::Layout {
         revision: list.revision,
         pictures: u64::MAX,
