@@ -3,8 +3,12 @@
 //! ```text
 //! oxide-pack build <oxide.exe> <oxide-setup.exe> <out.exe>   one program that installs Oxide
 //! oxide-pack keygen <key file> [<public file>]               a new key, and its public half
-//! oxide-pack sign <key file> <package.exe> <url> <note>      the note that announces it
-//! oxide-pack check <public key> <package.exe> <note>         what the browser would say to it
+//! oxide-pack patch <old.exe> <new.exe> <out.patch>           what is different between two packages
+//! oxide-pack sign <key file> <package.exe> <url> <note>      the note for browsers before 0.3.0
+//! oxide-pack edition <key file> <stable|early> <package.exe> <url> <note> [<old.exe> <patch> <url>]...
+//!                                                            the note for all others
+//! oxide-pack check <public key>[,<public key>] <package.exe> <note>
+//!                                                            what the browser would say to either
 //! ```
 
 use std::io::Write;
@@ -15,7 +19,8 @@ use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::digest;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use oxide_setup::package::{self, Package};
-use oxide_setup::release::{MAX_PACKAGE, Release, hex, this_version, unhex};
+use oxide_setup::release::{Edition, Installed, MAX_PACKAGE, Patch, Piece, Release, hex, this_version, unhex};
+use oxide_setup::{BROWSER, delta, stage};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -25,15 +30,10 @@ fn main() -> Result<()> {
         ["keygen", file] => keygen(file, None),
         ["keygen", file, public] => keygen(file, Some(public)),
         ["sign", key, package, url, note] => sign(key, package, url, note),
-        ["check", key, package, note] => {
-            let r = Release::read(&std::fs::read(note)?, &unhex(key).context("no public key")?)?;
-            ensure!(hash(package)? == (r.size, r.sha256), "the note is for another package");
-            println!("Oxide {}: {} bytes from {}", r.version, r.size, r.url);
-            Ok(())
-        }
-        _ => bail!(
-            "usage: oxide-pack build <oxide.exe> <oxide-setup.exe> <out.exe> | keygen <key file> [<public file>] | sign <key file> <package.exe> <url> <note> | check <public key> <package.exe> <note>"
-        ),
+        ["patch", old, new, out] => patch(old, new, out),
+        ["edition", key, channel, package, url, note, ref patches @ ..] => edition(key, channel, package, url, note, patches),
+        ["check", keys, package, note] => check(keys, package, note),
+        _ => bail!("see the beginning of crates/oxide-setup/src/bin/oxide-pack.rs"),
     }
 }
 
@@ -140,13 +140,125 @@ fn hash(package: &str) -> Result<(u64, [u8; 32])> {
     Ok((b.len() as u64, digest::digest(&digest::SHA256, &b).as_ref().try_into()?))
 }
 
+fn check(keys: &str, package: &str, note: &str) -> Result<()> {
+    let keys = keys.split(',').map(|k| unhex(k).context("no public key")).collect::<Result<Vec<_>>>()?;
+    let text = std::fs::read(note)?;
+    let (version, piece, more) = match Edition::read(&text, &keys) {
+        Ok(e) => {
+            let mut p = open(package)?;
+            for f in &e.files {
+                ensure!(
+                    p.files.iter().any(|g| (&g.name, g.size, g.sha256) == (&f.name, f.size, f.sha256)),
+                    "another {} is in the package",
+                    f.name
+                );
+                p.unpack(&f.name, &mut std::io::sink())?;
+            }
+            let from = e.patches.iter().map(|p| format!(", {} KB from {}", p.piece.size >> 10, p.from)).collect::<String>();
+            (e.version, e.package, format!(" ({}{from})", e.channel.name()))
+        }
+        // (Browsers before 0.3.0 know the first key only.)
+        Err(second) => {
+            let r = Release::read(&text, &keys[0]).with_context(|| format!("{second:#}"))?;
+            (r.version, Piece { size: r.size, sha256: r.sha256, url: r.url }, String::new())
+        }
+    };
+    ensure!(hash(package)? == (piece.size, piece.sha256), "the note is for another package");
+    println!("Oxide {version}{more}: {} bytes from {}", piece.size, piece.url);
+    Ok(())
+}
+
+type File = std::io::BufReader<std::fs::File>;
+
+fn open(package: &str) -> Result<Package<File>> {
+    let f = std::fs::File::open(package).with_context(|| package.to_string())?;
+    Package::open(std::io::BufReader::new(f))?.with_context(|| format!("{package} isn't a package"))
+}
+
+fn file(p: &mut Package<File>, name: &str) -> Result<Vec<u8>> {
+    let mut b = Vec::new();
+    p.unpack(name, &mut b)?;
+    Ok(b)
+}
+
+/// The files that changed: the programs as what is different in them, the others whole.
+fn patch(old: &str, new: &str, out: &str) -> Result<()> {
+    let (mut old, mut new) = (open(old)?, open(new)?);
+    ensure!(old.version < new.version, "{} isn't older than {}", old.version, new.version);
+    let mut files = Vec::new();
+    for f in new.files.clone() {
+        let before = old.files.iter().find(|g| g.name == f.name).cloned();
+        if before.as_ref().is_some_and(|b| b.sha256 == f.sha256) {
+            continue;
+        }
+        let bytes = file(&mut new, &f.name)?;
+        if before.is_some() && f.name.ends_with(".exe") {
+            let mut steps = Vec::new();
+            bsdiff::diff(&file(&mut old, &f.name)?, &bytes, &mut steps)?;
+            files.push((format!("{}{}", f.name, delta::ENDING), steps));
+        } else {
+            files.push((f.name, bytes));
+        }
+    }
+    let mut bytes = Vec::new();
+    let files: Vec<_> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+    package::write_bare(new.version, &files, &mut bytes)?;
+    std::fs::write(out, &bytes)?;
+    println!("{out}: from {} to {}, {} KB", old.version, new.version, bytes.len() >> 10);
+    Ok(())
+}
+
+fn key_of(file: &str) -> Result<Ed25519KeyPair> {
+    Ed25519KeyPair::from_pkcs8(&std::fs::read(file).with_context(|| file.to_string())?).ok().context("not a key")
+}
+
+/// GitHub's address, or this computer's for trying it out.
+fn address(url: &str) -> Result<String> {
+    let here = url.starts_with("http://127.0.0.1:");
+    ensure!((url.starts_with("https://") || here) && !url.contains(char::is_whitespace), "the address must be an https one");
+    Ok(url.into())
+}
+
+fn edition(key: &str, channel: &str, package: &str, url: &str, note: &str, patches: &[&str]) -> Result<()> {
+    let key = key_of(key)?;
+    let p = open(package)?;
+    let piece = |file: &str, url: &str| -> Result<Piece> {
+        let (size, sha256) = hash(file)?;
+        ensure!(size <= MAX_PACKAGE, "{file} is too large");
+        Ok(Piece { size, sha256, url: address(url)? })
+    };
+    let files = p.files.iter().map(|f| Installed { name: f.name.clone(), size: f.size, sha256: f.sha256 }).collect();
+    let mut e = Edition { version: p.version, channel: channel.parse()?, package: piece(package, url)?, files, patches: Vec::new() };
+    let (patches, []) = patches.as_chunks::<3>() else { bail!("each patch needs its old package, its file and its address") };
+    for [old, patch, url] in patches {
+        let mut old = open(old)?;
+        let base = old.files.iter().find(|f| f.name == BROWSER).context("no browser in the old package")?.sha256;
+        // As it will be done where that version is installed.
+        let dir = std::env::temp_dir().join(format!("oxide-pack-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let tried = (|| {
+            for f in old.files.clone() {
+                std::fs::write(dir.join(&f.name), file(&mut old, &f.name)?)?;
+            }
+            stage::from_patch(&dir, b"", &e, std::fs::File::open(patch)?)
+        })();
+        std::fs::remove_dir_all(&dir)?;
+        tried.with_context(|| format!("{patch} doesn't make Oxide {} of {}", e.version, old.version))?;
+        e.patches.push(Patch { from: old.version, base, piece: piece(patch, url)? });
+    }
+    let text = e.text();
+    let signed = format!("{text}signature {}\n", hex(key.sign(text.as_bytes()).as_ref()));
+    ensure!(Edition::read(signed.as_bytes(), &[key.public_key().as_ref().to_vec()])? == e, "the note can't be read back");
+    std::fs::write(note, signed)?;
+    println!("{note}: Oxide {} ({channel}), {} patches", e.version, e.patches.len());
+    Ok(())
+}
+
 fn sign(key: &str, package: &str, url: &str, note: &str) -> Result<()> {
-    ensure!(url.starts_with("https://") && !url.contains(char::is_whitespace), "the address must be an https one");
-    let key = Ed25519KeyPair::from_pkcs8(&std::fs::read(key).with_context(|| key.to_string())?).ok().context("not a key")?;
-    let p = Package::open(std::fs::File::open(package)?)?.context("not a package")?;
+    let (key, p) = (key_of(key)?, open(package)?);
     let (size, sha256) = hash(package)?;
     ensure!(size <= MAX_PACKAGE, "the package is too large");
-    let r = Release { version: p.version, size, sha256, url: url.into() };
+    let r = Release { version: p.version, size, sha256, url: address(url)? };
     let text = r.text();
     let signed = format!("{text}signature {}\n", hex(key.sign(text.as_bytes()).as_ref()));
     ensure!(Release::read(signed.as_bytes(), key.public_key().as_ref())? == r, "the note can't be read back");

@@ -108,6 +108,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Threading", "Win32_Security", "Win32_Storage_Packaging_Appx", "Win32_System_LibraryLoader", "Win32_System_WinRT"] }
 # What `windows` waits with (the same version as it brings).
 windows-future = "0.3"
+# Points and matrices of `windows` (the same version as it brings).
+windows-numerics = "0.3"
+# Makes the patches between two versions of Oxide, as a release is made (Phase 27). What applies them is our own.
+bsdiff = "0.2.1"
 cookie = "0.18"
 psl = "2.1"   # public-suffix list, compiled in (cookie sites)
 # The ad blocker's matcher (MPL-2.0). Not `single-thread`: requests are checked on any thread.

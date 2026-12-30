@@ -12,7 +12,7 @@ use crate::release::Version;
 const MAGIC: &[u8; 8] = b"OXIDEPK1";
 const MAX_INDEX: u32 = 64 << 10;
 /// The most one file may be.
-const MAX_FILE: u64 = 1 << 30;
+pub const MAX_FILE: u64 = 1 << 30;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Index {
@@ -25,7 +25,7 @@ pub struct Entry {
     pub name: String,
     pub size: u64,
     packed: u64,
-    sha256: [u8; 32],
+    pub sha256: [u8; 32],
 }
 
 /// The end of a program's own bytes: that of its last section.
@@ -79,7 +79,12 @@ fn unsigned(program: &[u8]) -> Result<Vec<u8>> {
 
 /// Writes `program` with `files` behind it.
 pub fn write(program: &[u8], version: Version, files: &[(&str, Vec<u8>)], out: &mut impl Write) -> Result<()> {
-    let program = unsigned(program)?;
+    out.write_all(&unsigned(program)?)?;
+    write_bare(version, files, out)
+}
+
+/// Writes `files` alone, behind nothing: a patch.
+pub fn write_bare(version: Version, files: &[(&str, Vec<u8>)], out: &mut impl Write) -> Result<()> {
     let mut index = Index { version: version.to_string(), files: Vec::new() };
     let mut data = Vec::new();
     for (name, bytes) in files {
@@ -92,7 +97,6 @@ pub fn write(program: &[u8], version: Version, files: &[(&str, Vec<u8>)], out: &
         index.files.push(Entry { name: name.to_string(), size: bytes.len() as u64, packed: (data.len() - from) as u64, sha256 });
     }
     let index = postcard::to_stdvec(&index)?;
-    out.write_all(&program)?;
     out.write_all(MAGIC)?;
     out.write_all(&u32::try_from(index.len())?.to_le_bytes())?;
     out.write_all(&index)?;
@@ -112,6 +116,15 @@ impl<F: Read + Seek> Package<F> {
     /// What `file`, a program, carries. `None` if nothing.
     pub fn open(mut file: F) -> Result<Option<Self>> {
         let end = end_of_program(&mut file)?;
+        Self::open_at(file, end)
+    }
+
+    /// What a file of [`write_bare`] has.
+    pub fn open_bare(file: F) -> Result<Option<Self>> {
+        Self::open_at(file, 0)
+    }
+
+    fn open_at(mut file: F, end: u64) -> Result<Option<Self>> {
         file.seek(SeekFrom::Start(end))?;
         let mut head = [0; 12];
         if file.read_exact(&mut head).is_err() || &head[..8] != MAGIC {
@@ -126,6 +139,19 @@ impl<F: Read + Seek> Package<F> {
         let twice = |(i, f): (usize, &Entry)| index.files[..i].iter().any(|g| g.name.eq_ignore_ascii_case(&f.name));
         ensure!(!index.files.iter().enumerate().any(twice), "the package is damaged");
         Ok(Some(Self { file, data: end + 12 + u64::from(len), version: index.version.parse()?, files: index.files }))
+    }
+
+    /// Gives one of its files to `f`, which has to check what it makes of it.
+    pub fn reading(&mut self, name: &str, f: impl FnOnce(&mut dyn Read) -> Result<()>) -> Result<()> {
+        let mut at = self.data;
+        for e in &self.files {
+            if e.name == name {
+                self.file.seek(SeekFrom::Start(at))?;
+                return f(&mut flate2::read::DeflateDecoder::new((&mut self.file).take(e.packed)).take(e.size));
+            }
+            at = at.checked_add(e.packed).context("the package is damaged")?;
+        }
+        anyhow::bail!("the package has no {name}")
     }
 
     /// Writes one of its files to `out`, and checks that it arrived whole.
