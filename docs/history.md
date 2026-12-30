@@ -646,7 +646,7 @@ How it is built: HANDOFF §6o. Open:
 | 20-3 | Picture-in-picture | A video plays in a small window of its own above the others |
 | 20-4 | Tab previews | Pointing at a tab shows a picture of its page |
 
-(This list was sorted anew on 2026-12-25: `NEXT_STEPS.md` has Phases 20 to 29 as they are now.)
+(This list was sorted anew on 2026-12-25: `NEXT_STEPS.md` has the phases as they are now. On 2026-12-30 Phase 36, the installer, became 27, and 27 to 35 became 28 to 36: older notes and commits use the old numbers.)
 
 ### Phase 20 as it was done (2026-12-25) — tabs you can arrange
 

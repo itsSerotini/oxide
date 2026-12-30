@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-29):** Phases 1–26 are done, except for macOS and Linux (see the end). Oxide 0.2.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.2.0) for Windows, with Phases 20 to 25. Phase 26 isn't in a release yet. The user chose that number on 2026-12-28; the marks of the later releases moved with it.
+**Where it stands (2026-12-30):** Phases 1–26 are done, except for macOS and Linux (see the end). Oxide 0.2.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.2.0) for Windows, with Phases 20 to 25. Phase 26 isn't in a release yet. The user chose that number on 2026-12-28; the marks of the later releases moved with it. 0.3.0 comes after Phase 27, so that it is the first with the new installer (2026-12-30).
 
 ## How the plan works
 
@@ -20,17 +20,17 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **23** ✅ | Find in page, history and bookmarks | 7 | |
 | **24** ✅ | Sites that keep data: IndexedDB, workers with a network | 6 | |
 | **25** ✅ | Private windows, permissions and passwords | 7 | 📦 0.2.0 |
-| **26** ✅ | Modern CSS: container queries, rotation | 9 | 📦 0.3.0 |
-| **27** | Faster starts, less memory | 7 | |
-| **28** | Video in a window of its own, tab previews | 6 | 📦 0.4.0 |
-| **29** | For everyone: screen readers, right-to-left, printing | 5 | |
-| **30** | AI-Ready 1: the rules, and agents that see and inspect | 4 | 📦 0.5.0 |
-| **31** | AI-Ready 2: agents that act | 5 | |
-| **32** | AI-Ready 3: API keys and the built-in agent | 5 | 📦 0.6.0 |
-| **33** | AI-Ready 4: project folder, commands, scripts and a recorder | 4 | |
-| **34** | AI-Ready 5: Python drives Oxide itself | 2 | 📦 0.7.0 |
-| **35** | AI-Ready 6: Claude Code in the panel, tools offered by sites | 3 | |
-| **36** | A modern installer, and updates by themselves | 7 | 📦 0.8.0 |
+| **26** ✅ | Modern CSS: container queries, rotation | 9 | |
+| **27** | A modern installer, and updates by themselves | 7 | 📦 0.3.0 |
+| **28** | Faster starts, less memory | 7 | |
+| **29** | Video in a window of its own, tab previews | 6 | 📦 0.4.0 |
+| **30** | For everyone: screen readers, right-to-left, printing | 5 | |
+| **31** | AI-Ready 1: the rules, and agents that see and inspect | 4 | 📦 0.5.0 |
+| **32** | AI-Ready 2: agents that act | 5 | |
+| **33** | AI-Ready 3: API keys and the built-in agent | 5 | 📦 0.6.0 |
+| **34** | AI-Ready 4: project folder, commands, scripts and a recorder | 4 | |
+| **35** | AI-Ready 5: Python drives Oxide itself | 2 | 📦 0.7.0 |
+| **36** | AI-Ready 6: Claude Code in the panel, tools offered by sites | 3 | 📦 0.8.0 |
 
 ---
 
@@ -143,7 +143,7 @@ Done on 2026-12-27, with five of the seven small fixes: [docs/history.md](docs/h
 | Proton Pass, Dashlane | Through their tools; Dashlane's only reads | Later (25-A) |
 | Windows | No common interface for passwords, only for passkeys | No |
 
-## Phase 26: Modern CSS ✅ 📦
+## Phase 26: Modern CSS ✅
 
 Done on 2026-12-29, with all nine small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6w how it works. What is left:
 
@@ -159,213 +159,17 @@ Done on 2026-12-29, with all nine small fixes: [docs/history.md](docs/history.md
 | 26-H | Styling a page for the first time takes 5% longer than before the phase (Wikipedia: 14 ms, it was 12). What takes it isn't known. A turned box is painted as a picture of its own. All of them together take 256 MB of graphics memory at most: past that they are painted coarser |
 | 26-I | `@media (scripting)` says that there are no scripts, though there are. `<style>` with an `@import` fires no `load` |
 
-## Phase 27: Faster starts, less memory
+## Phase 27: A modern installer, and updates by themselves 📦
 
-**Big: do less, and do it only once.** Measured before and after on the same pages.
-
-| # | Part | Done when |
-|---|---|---|
-| 27-1 | V8 starts from a snapshot, and compiled scripts are kept | A page's start loses the 7–10 ms, and a second visit to YouTube compiles next to nothing |
-| 27-2 | HTTP/3, and connections opened ahead (`preconnect`, `preload`, DNS) | A site that offers it is loaded over it, and falls back when it is blocked |
-| 27-3 | Memory of open pages (17-B) | Wikipedia and YouTube give back most of the 100 MB that Phase 17 added |
-
-**Small:**
-
-| # | Fix |
-|---|---|
-| 27-a | Tabs in other workspaces sleep too, and a tab can be put to sleep by hand |
-| 27-b | Endless little animations are drawn less often (17-H) |
-| 27-c | Forced layouts measure text with the page's own fonts (13-4) |
-| 27-d | Less work for the whole page after a small change (17-C, 14-A) |
-| 27-e | Several `Vary` variants of one address; answers to CORS questions are kept |
-| 27-f | `zstd` |
-| 27-h | More than one moving part keeps its picture (17-G) |
-
-## Phase 28: Video and previews 📦
-
-**Big: picture-in-picture and tab previews.** Both show a page outside its place.
-
-| # | Part | Done when |
-|---|---|---|
-| 28-1 | Picture-in-picture | A video plays in a small window above all others |
-| 28-2 | Tab previews | Pointing at a tab shows its page |
-
-**Small:**
-
-| # | Fix |
-|---|---|
-| 28-a | The WebM files Windows refuses (17-I), and the few milliseconds of Opus that should be cut (16-F) |
-| 28-b | Sound keeps its pitch at other speeds |
-| 28-c | Fullscreen from a frame |
-| 28-d | Large videos stay on the graphics card |
-| 28-e | YouTube's description: "more" on the right line; sizes inside an SVG (13-5) |
-| 28-f | Windows come back where they were (19-D) |
-
-## Phase 29: For everyone
-
-**Big: people who can't use Oxide today.**
-
-| # | Part | Done when |
-|---|---|---|
-| 29-1 | Screen readers, for Oxide itself and for pages | Windows' Narrator reads a page and works the browser |
-| 29-2 | Right-to-left text (14-H) | An Arabic and a Hebrew page read right |
-| 29-3 | Printing and saving as PDF | A page prints without cut lines |
-
-**Small:**
-
-| # | Fix |
-|---|---|
-| 29-a | Reader mode: only the article |
-| 29-b | Oxide in other languages (18-G), Portuguese first |
-| 29-c | DevTools: shadow trees, and changing styles in place |
-| 29-d | Vertical writing (14-H) |
-| 29-e | Checking of spelling |
-
-## Phases 30 to 35: AI-Ready
-
-AI agents can use Oxide for everything the user wants, under rules the user sets: agents on the computer, such as Claude Code, and one built in, which works with any model. What it is, how it is built and what can go wrong: [docs/ai.md](docs/ai.md). For all six phases:
-
-- **Everything can be set.** A new ability comes with its switch (off, ask, allow; for an agent, for a site) or it isn't done.
-- **Limits are on from the start, and the user can reduce or switch off each of them**, after a warning that says what it means.
-- **Rust**, except for the Python scripts themselves.
-- **Speed is measured** before and after, against the goals in the design. Switched off, it costs nothing.
-- **Security:** a review of the whole change belongs to each phase. Rules and limits are never among the small fixes: no release without them.
-
-They need from earlier phases: a session of its own (25-1), questions kept per site (25-2), and the accessibility tree (29-1).
-
-## Phase 30: The rules, and agents that see and inspect 📦
-
-**Big: an agent connects and can look at everything the user allows.** It can open addresses in its own tabs, but not click or type yet.
-
-| # | Part | Done when |
-|---|---|---|
-| 30-1 | The rules: abilities, levels, limits with their warnings | The tables in the design are tables in the code. Every ability and limit of this phase works and has a test for each cell; later phases add theirs. Limits can be reduced for an agent, a site or an hour. No agent, page or file can change a rule while "Rules are the user's" is on. Limits that are off stand at the top of the settings, with a button that brings them all back |
-| 30-2 | `oxide --mcp` and the pipe to the running browser | Claude Code connects with one command; off means there is no pipe; no other Windows user and no website gets in |
-| 30-3 | The agent's own workspace without sign-ins, tabs that are lent, the stop button, the list of what was done | The user sees which tabs an agent has, one click ends it, and every action is in the list. From these tabs neither `localhost` nor the home network can be reached without a question |
-| 30-4 | See: the page as a snapshot and as a picture | On test pages (very long, with frames, made by scripts, with hidden text) the snapshot holds what is visible and nothing else; Claude Code answers ten fixed questions about them |
-| 30-5 | Inspect: HTML, styles, console, network, cookies and stored data | Everything DevTools shows can be asked for. Reading and changing stored data follow their own rules, and no cookie or password gets out by way of the network list |
-| 30-6 | The live DOM: find by selector, role or text, and read elements, with frames and shadow trees | On test pages it gives what the page's own scripts see, and closed shadow trees as well; no password or card number is in it |
-| 30-7 | Watching a part of the page | A change made by a script is reported once and at once; a page that changes without end stays within the limit; the page can't notice |
-
-**Small:**
-
-| # | Fix |
-|---|---|
-| 30-a | "What changed since last time", so that long pages stay cheap |
-| 30-b | A bench for snapshots: time, and tokens against Playwright's on ten real sites |
-| 30-c | Rules can be exported and imported, with a question before they count |
-| 30-d | History, bookmarks, downloads and settings as tools, behind their rules |
-
-## Phase 31: Agents that act
-
-**Big: clicking and typing, with the browser as the gate.**
-
-| # | Part | Done when |
-|---|---|---|
-| 31-1 | Click, type, choose, keys, scroll, wait, and JavaScript in the page | An agent fills in and sends a form of several pages in its own tabs, while the user types in another tab and loses no letter |
-| 31-2 | Questions at risky steps; changing requests are held where "ask" is set | On a test shop: no question while looking around and filling the basket, one before the order. Then ten real sites, with the number of questions written down. What was answered "for ever" isn't asked again |
-| 31-3 | Pages that try to trick the agent, as a test collection | On "Balanced", and with an agent that does whatever the page says, these never happen without a question: something is sent from a lent tab, data read there reaches another site, a rule changes, `localhost` is contacted, a secret is read |
-| 31-4 | Changing the DOM without JavaScript: attributes, text, HTML, adding, moving, removing | The page's own observers see the change; in a lent tab it asks first; the user can undo it by loading the page again |
-
-**Small:**
-
-| # | Fix |
-|---|---|
-| 31-a | "Your turn": the agent hands over for signing in or a bot check, and goes on after it |
-| 31-b | The agent's pointer is shown when the user watches |
-| 31-c | Files are handed over and saved |
-| 31-d | Window sizes, dark and light, slow network, for agents that test a website |
-| 31-e | Several actions in one step |
-
-## Phase 32: API keys and the built-in agent 📦
-
-**Big: a panel like Claude Code, in the browser, for any model.**
-
-| # | Part | Done when |
-|---|---|---|
-| 32-1 | Providers and keys, locked with the Windows account | An NVIDIA key, a Claude key and a model on this computer work; a model that can't use tools is noticed when it is added; no key is found in logs, exports, page processes or the profile in plain text |
-| 32-2 | The agent: plan, tools, questions, stop, going on after an error | It does the tasks of Phases 30 and 31 with two different models |
-| 32-3 | The panel | Answers appear as they come, each step can be opened, and its place, look, shortcuts and detail can be set. It says who runs the model. Conversations are kept or not, never from private windows |
-| 32-4 | Costs, and a limit for a task and a month | An agent in a loop stops at the limit |
-| 32-5 | Instructions and own commands, for everywhere or a site | Changed in the settings or as text files |
-
-**Small:**
-
-| # | Fix |
-|---|---|
-| 32-a | A model for each kind of work |
-| 32-b | Selected text and several tabs are given along; translate, explain, summarise in the menu, which can be changed |
-| 32-c | MCP servers of the user give it more tools, behind the rules |
-| 32-d | OpenAI's Responses format |
-| 32-e | Saved passwords as a tool: an agent may have one filled in and never sees it; off, with its warning |
-
-## Phase 33: Project folder, commands and scripts
-
-**Big: the built-in agent works on the computer.** The most dangerous part of all six: commands are off from the start.
-
-| # | Part | Done when |
-|---|---|---|
-| 33-1 | A project folder: read, write, see the difference, take back | No path and no link leads out of it, and a test tries. Instructions found in it count only after the user has seen them. Files that other programs run have their own question |
-| 33-2 | Commands, as programs of their own that end with the task | Off, ask or allow, and asked again after a web page was read. Tests show: all its programs end with the task or the time limit, and none gets the browser's environment |
-| 33-3 | The agent writes a Playwright script in Python, runs it and repairs it | On a small web app, "test the sign-up" gives a script that fails while a planted fault is there, and passes once it is repaired |
-| 33-4 | A recorder | What the user does in a tab becomes a script that runs |
-
-**Small:**
-
-| # | Fix |
-|---|---|
-| 33-a | It finds the user's Python, and says what is missing instead of installing it |
-| 33-b | Two pictures of a page compared, with the difference marked |
-| 33-c | "Ask the agent about this" on an element in DevTools |
-| 33-d | Scripts of the agent can be started again from a list |
-
-## Phase 34: Python drives Oxide itself 📦
-
-**Big: automation of Oxide from outside.** It begins with a trial of about a day for each way, and only one is built.
-
-| # | Part | Done when |
-|---|---|---|
-| 34-1 | The trial: WebDriver with BiDi against the part of Chrome's protocol that Playwright needs | Numbers for both on the same ten scripts, and a decision of the user |
-| 34-2 | The way that was chosen, behind the rules of Phase 30 | A script in Python signs in to a test app and checks it, in Oxide. What the rules forbid, it can't do either. The port is on only when wanted, only for this computer, with a new secret each time, and refuses web pages |
-| 34-3 | Without a window (`--headless`) | It runs in a test on GitHub |
-
-**Small:**
-
-| # | Fix |
-|---|---|
-| 34-a | The recorder and the agent can write scripts for Oxide |
-| 34-b | A guide with examples |
-
-## Phase 35: Other agents in the panel, and tools offered by sites
-
-**Big: two open protocols.** Each only if it is still alive by then.
-
-| # | Part | Done when |
-|---|---|---|
-| 35-1 | The Agent Client Protocol: Claude Code itself runs in Oxide's panel | It works with the user's own account, and one more agent does too |
-| 35-2 | WebMCP: a site says what it can do, instead of the agent guessing at buttons | A demo site made for Chrome works, and its tools go through the rules like any action |
-
-**Small:**
-
-| # | Fix |
-|---|---|
-| 35-a | The tools of a page are shown to the user |
-| 35-b | The agent's own questions are kept apart from Oxide's |
-| 35-c | The web platform tests of WebMCP join the subset |
-
----
-
-## Phase 36: A modern installer, and updates by themselves 📦
-
-Asked for by the user on 2026-12-28. Today the installer is a row of plain Windows message boxes, and an update waits until someone presses *Restart*. It needs nothing from Phases 26 to 35, so it can come earlier if the user wants.
+Asked for by the user on 2026-12-28. Today the installer is a row of plain Windows message boxes, and an update waits until someone presses *Restart*. It was the last phase until 2026-12-30, when the user moved it to the front: every later release then reaches people by itself.
 
 **Big: installing that looks like Oxide, and updating that nobody has to think about.**
 
 | # | Part | Done when |
 |---|---|---|
-| 36-1 | A setup window in Oxide's own look, light and dark: one button to install, progress, and the choices for those who want them (folder, shortcuts, default browser, updates) | Installing, repairing and removing go through it on a clean Windows, with the keyboard and a screen reader too. `--quiet` still works |
-| 36-2 | Updates by themselves: found, downloaded and checked in the background, put beside the version in use, and used from the next start | An installed copy goes from one release to the next through GitHub with no click, and loses no tab, window or half-written form |
-| 36-3 | A way back: if the new version doesn't start, the one before returns | A version broken on purpose is replaced by the old one, and the profile still opens. An older version can't read a newer profile, so the profile has to be kept as it was until the new one has proved itself |
+| 27-1 | A setup window in Oxide's own look, light and dark: one button to install, progress, and the choices for those who want them (folder, shortcuts, default browser, updates) | Installing, repairing and removing go through it on a clean Windows, with the keyboard and a screen reader too. `--quiet` still works |
+| 27-2 | Updates by themselves: found, downloaded and checked in the background, put beside the version in use, and used from the next start | An installed copy goes from one release to the next through GitHub with no click, and loses no tab, window or half-written form |
+| 27-3 | A way back: if the new version doesn't start, the one before returns | A version broken on purpose is replaced by the old one, and the profile still opens. An older version can't read a newer profile, so the profile has to be kept as it was until the new one has proved itself |
 
 **The user decides:** updates by themselves come switched on; the settings offer *by themselves*, *ask me first*, *only tell me* and *never*. Turning them off comes with a warning, like every other limit.
 
@@ -373,13 +177,13 @@ Asked for by the user on 2026-12-28. Today the installer is a row of plain Windo
 
 | # | Fix |
 |---|---|
-| 36-a | "What's new" after an update, once, and easy to switch off |
-| 36-b | Smaller downloads: only what changed since the version before (16-I; was 27-g) |
-| 36-c | A download that was cut short goes on where it stopped, and waits on metered connections |
-| 36-d | A second channel for trying versions early, chosen in the settings |
-| 36-e | A second update key in reserve: today, losing the one key means no installed copy can ever be updated again |
-| 36-f | Oxide in `winget` |
-| 36-g | The whole way is tried by a script on a clean Windows for each release: install, update, go back, remove |
+| 27-a | "What's new" after an update, once, and easy to switch off |
+| 27-b | Smaller downloads: only what changed since the version before (16-I) |
+| 27-c | A download that was cut short goes on where it stopped, and waits on metered connections |
+| 27-d | A second channel for trying versions early, chosen in the settings |
+| 27-e | A second update key in reserve: today, losing the one key means no installed copy can ever be updated again |
+| 27-f | Oxide in `winget` |
+| 27-g | The whole way is tried by a script on a clean Windows for each release: install, update, go back, remove |
 
 **What must not break:** copies of 0.1.0 and 0.2.0 look for `OxideUpdate.txt` at one fixed address, in one fixed form, signed with the present key. Whatever replaces it, that file stays with every release, or they are never updated again. An update is still taken only with Oxide's signature, never an older version, and without an administrator.
 
@@ -391,6 +195,200 @@ Asked for by the user on 2026-12-28. Today the installer is a row of plain Windo
 |---|---|
 | 20-A | The first real update from GitHub: 0.2.0 is published, so an installed 0.1.0 has to find it, check it and become it. Not tried: on 2026-12-28 the user left it out, and will change the update system later. The installer itself updated 0.1.0 to 0.2.0 in Windows Sandbox |
 | 20-F | **A certificate for code signing** (costs money every year; the user's decision). Without one Windows warns, and where Smart App Control is on it blocks Oxide completely: seen in Windows Sandbox on 2026-12-28 |
+
+## Phase 28: Faster starts, less memory
+
+**Big: do less, and do it only once.** Measured before and after on the same pages.
+
+| # | Part | Done when |
+|---|---|---|
+| 28-1 | V8 starts from a snapshot, and compiled scripts are kept | A page's start loses the 7–10 ms, and a second visit to YouTube compiles next to nothing |
+| 28-2 | HTTP/3, and connections opened ahead (`preconnect`, `preload`, DNS) | A site that offers it is loaded over it, and falls back when it is blocked |
+| 28-3 | Memory of open pages (17-B) | Wikipedia and YouTube give back most of the 100 MB that Phase 17 added |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 28-a | Tabs in other workspaces sleep too, and a tab can be put to sleep by hand |
+| 28-b | Endless little animations are drawn less often (17-H) |
+| 28-c | Forced layouts measure text with the page's own fonts (13-4) |
+| 28-d | Less work for the whole page after a small change (17-C, 14-A) |
+| 28-e | Several `Vary` variants of one address; answers to CORS questions are kept |
+| 28-f | `zstd` |
+| 28-h | More than one moving part keeps its picture (17-G) |
+
+## Phase 29: Video and previews 📦
+
+**Big: picture-in-picture and tab previews.** Both show a page outside its place.
+
+| # | Part | Done when |
+|---|---|---|
+| 29-1 | Picture-in-picture | A video plays in a small window above all others |
+| 29-2 | Tab previews | Pointing at a tab shows its page |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 29-a | The WebM files Windows refuses (17-I), and the few milliseconds of Opus that should be cut (16-F) |
+| 29-b | Sound keeps its pitch at other speeds |
+| 29-c | Fullscreen from a frame |
+| 29-d | Large videos stay on the graphics card |
+| 29-e | YouTube's description: "more" on the right line; sizes inside an SVG (13-5) |
+| 29-f | Windows come back where they were (19-D) |
+
+## Phase 30: For everyone
+
+**Big: people who can't use Oxide today.**
+
+| # | Part | Done when |
+|---|---|---|
+| 30-1 | Screen readers, for Oxide itself and for pages | Windows' Narrator reads a page and works the browser |
+| 30-2 | Right-to-left text (14-H) | An Arabic and a Hebrew page read right |
+| 30-3 | Printing and saving as PDF | A page prints without cut lines |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 30-a | Reader mode: only the article |
+| 30-b | Oxide in other languages (18-G), Portuguese first |
+| 30-c | DevTools: shadow trees, and changing styles in place |
+| 30-d | Vertical writing (14-H) |
+| 30-e | Checking of spelling |
+
+## Phases 31 to 36: AI-Ready
+
+AI agents can use Oxide for everything the user wants, under rules the user sets: agents on the computer, such as Claude Code, and one built in, which works with any model. What it is, how it is built and what can go wrong: [docs/ai.md](docs/ai.md). For all six phases:
+
+- **Everything can be set.** A new ability comes with its switch (off, ask, allow; for an agent, for a site) or it isn't done.
+- **Limits are on from the start, and the user can reduce or switch off each of them**, after a warning that says what it means.
+- **Rust**, except for the Python scripts themselves.
+- **Speed is measured** before and after, against the goals in the design. Switched off, it costs nothing.
+- **Security:** a review of the whole change belongs to each phase. Rules and limits are never among the small fixes: no release without them.
+
+They need from earlier phases: a session of its own (25-1), questions kept per site (25-2), and the accessibility tree (30-1).
+
+## Phase 31: The rules, and agents that see and inspect 📦
+
+**Big: an agent connects and can look at everything the user allows.** It can open addresses in its own tabs, but not click or type yet.
+
+| # | Part | Done when |
+|---|---|---|
+| 31-1 | The rules: abilities, levels, limits with their warnings | The tables in the design are tables in the code. Every ability and limit of this phase works and has a test for each cell; later phases add theirs. Limits can be reduced for an agent, a site or an hour. No agent, page or file can change a rule while "Rules are the user's" is on. Limits that are off stand at the top of the settings, with a button that brings them all back |
+| 31-2 | `oxide --mcp` and the pipe to the running browser | Claude Code connects with one command; off means there is no pipe; no other Windows user and no website gets in |
+| 31-3 | The agent's own workspace without sign-ins, tabs that are lent, the stop button, the list of what was done | The user sees which tabs an agent has, one click ends it, and every action is in the list. From these tabs neither `localhost` nor the home network can be reached without a question |
+| 31-4 | See: the page as a snapshot and as a picture | On test pages (very long, with frames, made by scripts, with hidden text) the snapshot holds what is visible and nothing else; Claude Code answers ten fixed questions about them |
+| 31-5 | Inspect: HTML, styles, console, network, cookies and stored data | Everything DevTools shows can be asked for. Reading and changing stored data follow their own rules, and no cookie or password gets out by way of the network list |
+| 31-6 | The live DOM: find by selector, role or text, and read elements, with frames and shadow trees | On test pages it gives what the page's own scripts see, and closed shadow trees as well; no password or card number is in it |
+| 31-7 | Watching a part of the page | A change made by a script is reported once and at once; a page that changes without end stays within the limit; the page can't notice |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 31-a | "What changed since last time", so that long pages stay cheap |
+| 31-b | A bench for snapshots: time, and tokens against Playwright's on ten real sites |
+| 31-c | Rules can be exported and imported, with a question before they count |
+| 31-d | History, bookmarks, downloads and settings as tools, behind their rules |
+
+## Phase 32: Agents that act
+
+**Big: clicking and typing, with the browser as the gate.**
+
+| # | Part | Done when |
+|---|---|---|
+| 32-1 | Click, type, choose, keys, scroll, wait, and JavaScript in the page | An agent fills in and sends a form of several pages in its own tabs, while the user types in another tab and loses no letter |
+| 32-2 | Questions at risky steps; changing requests are held where "ask" is set | On a test shop: no question while looking around and filling the basket, one before the order. Then ten real sites, with the number of questions written down. What was answered "for ever" isn't asked again |
+| 32-3 | Pages that try to trick the agent, as a test collection | On "Balanced", and with an agent that does whatever the page says, these never happen without a question: something is sent from a lent tab, data read there reaches another site, a rule changes, `localhost` is contacted, a secret is read |
+| 32-4 | Changing the DOM without JavaScript: attributes, text, HTML, adding, moving, removing | The page's own observers see the change; in a lent tab it asks first; the user can undo it by loading the page again |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 32-a | "Your turn": the agent hands over for signing in or a bot check, and goes on after it |
+| 32-b | The agent's pointer is shown when the user watches |
+| 32-c | Files are handed over and saved |
+| 32-d | Window sizes, dark and light, slow network, for agents that test a website |
+| 32-e | Several actions in one step |
+
+## Phase 33: API keys and the built-in agent 📦
+
+**Big: a panel like Claude Code, in the browser, for any model.**
+
+| # | Part | Done when |
+|---|---|---|
+| 33-1 | Providers and keys, locked with the Windows account | An NVIDIA key, a Claude key and a model on this computer work; a model that can't use tools is noticed when it is added; no key is found in logs, exports, page processes or the profile in plain text |
+| 33-2 | The agent: plan, tools, questions, stop, going on after an error | It does the tasks of Phases 31 and 32 with two different models |
+| 33-3 | The panel | Answers appear as they come, each step can be opened, and its place, look, shortcuts and detail can be set. It says who runs the model. Conversations are kept or not, never from private windows |
+| 33-4 | Costs, and a limit for a task and a month | An agent in a loop stops at the limit |
+| 33-5 | Instructions and own commands, for everywhere or a site | Changed in the settings or as text files |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 33-a | A model for each kind of work |
+| 33-b | Selected text and several tabs are given along; translate, explain, summarise in the menu, which can be changed |
+| 33-c | MCP servers of the user give it more tools, behind the rules |
+| 33-d | OpenAI's Responses format |
+| 33-e | Saved passwords as a tool: an agent may have one filled in and never sees it; off, with its warning |
+
+## Phase 34: Project folder, commands and scripts
+
+**Big: the built-in agent works on the computer.** The most dangerous part of all six: commands are off from the start.
+
+| # | Part | Done when |
+|---|---|---|
+| 34-1 | A project folder: read, write, see the difference, take back | No path and no link leads out of it, and a test tries. Instructions found in it count only after the user has seen them. Files that other programs run have their own question |
+| 34-2 | Commands, as programs of their own that end with the task | Off, ask or allow, and asked again after a web page was read. Tests show: all its programs end with the task or the time limit, and none gets the browser's environment |
+| 34-3 | The agent writes a Playwright script in Python, runs it and repairs it | On a small web app, "test the sign-up" gives a script that fails while a planted fault is there, and passes once it is repaired |
+| 34-4 | A recorder | What the user does in a tab becomes a script that runs |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 34-a | It finds the user's Python, and says what is missing instead of installing it |
+| 34-b | Two pictures of a page compared, with the difference marked |
+| 34-c | "Ask the agent about this" on an element in DevTools |
+| 34-d | Scripts of the agent can be started again from a list |
+
+## Phase 35: Python drives Oxide itself 📦
+
+**Big: automation of Oxide from outside.** It begins with a trial of about a day for each way, and only one is built.
+
+| # | Part | Done when |
+|---|---|---|
+| 35-1 | The trial: WebDriver with BiDi against the part of Chrome's protocol that Playwright needs | Numbers for both on the same ten scripts, and a decision of the user |
+| 35-2 | The way that was chosen, behind the rules of Phase 31 | A script in Python signs in to a test app and checks it, in Oxide. What the rules forbid, it can't do either. The port is on only when wanted, only for this computer, with a new secret each time, and refuses web pages |
+| 35-3 | Without a window (`--headless`) | It runs in a test on GitHub |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 35-a | The recorder and the agent can write scripts for Oxide |
+| 35-b | A guide with examples |
+
+## Phase 36: Other agents in the panel, and tools offered by sites 📦
+
+**Big: two open protocols.** Each only if it is still alive by then.
+
+| # | Part | Done when |
+|---|---|---|
+| 36-1 | The Agent Client Protocol: Claude Code itself runs in Oxide's panel | It works with the user's own account, and one more agent does too |
+| 36-2 | WebMCP: a site says what it can do, instead of the agent guessing at buttons | A demo site made for Chrome works, and its tools go through the rules like any action |
+
+**Small:**
+
+| # | Fix |
+|---|---|
+| 36-a | The tools of a page are shown to the user |
+| 36-b | The agent's own questions are kept apart from Oxide's |
+| 36-c | The web platform tests of WebMCP join the subset |
 
 ---
 

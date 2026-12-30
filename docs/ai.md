@@ -1,6 +1,6 @@
 # Oxide and AI: the design
 
-A plan, agreed with the user on 2026-12-26. Nothing of it is built. The phases (30 to 35) are in [NEXT_STEPS.md](../NEXT_STEPS.md).
+A plan, agreed with the user on 2026-12-26. Nothing of it is built. The phases (31 to 36) are in [NEXT_STEPS.md](../NEXT_STEPS.md).
 
 ## What it is
 
@@ -138,7 +138,7 @@ The panel ── agent loop ── provider (HTTPS) ──────┤
 
 **The way in from outside.** Agents start their MCP servers themselves and talk over stdin and stdout, so `oxide --mcp` is a small bridge that passes messages on through a pipe which only the same Windows user can open. No network port, so websites can't reach it. The Rust SDK for MCP (`rmcp`, Apache-2.0) is a candidate; to be weighed against writing the little that is needed.
 
-**The snapshot.** The page as people would describe it: headings, links, buttons, fields with names and states, and text, each with a short reference to act on. It is the accessibility tree that screen readers need too (29-1), built once for both. Only what can be seen, with a note when something was left out; frames marked with their site; short, with parts on demand and "what changed since last time". An old reference gives an error, never a click on something else. The full HTML is there too, as its own tool, and so is the network. Cookies, `Authorization` headers and what was typed into password and card fields are blacked out everywhere, unless the rule for stored data or secrets lets them through.
+**The snapshot.** The page as people would describe it: headings, links, buttons, fields with names and states, and text, each with a short reference to act on. It is the accessibility tree that screen readers need too (30-1), built once for both. Only what can be seen, with a note when something was left out; frames marked with their site; short, with parts on demand and "what changed since last time". An old reference gives an error, never a click on something else. The full HTML is there too, as its own tool, and so is the network. Cookies, `Authorization` headers and what was typed into password and card fields are blacked out everywhere, unless the rule for stored data or secrets lets them through.
 
 **The DOM.** The page as it is now, after its scripts have run, not the HTML that came from the server (that can be had too).
 
@@ -178,6 +178,6 @@ The longest wait will be for the model, which Oxide can't make faster. It can as
 
 ## Open
 
-- Whether the agent of Phase 32 may work with several tabs at the same time, or several agents at once.
-- Which of the two ways of Phase 34 is taken. The trial decides.
-- Phase 35 needs two things of others: the Agent Client Protocol (Claude Code and Codex use an adapter today) and WebMCP (a draft that Chrome and Edge try out). What isn't alive by then is dropped.
+- Whether the agent of Phase 33 may work with several tabs at the same time, or several agents at once.
+- Which of the two ways of Phase 35 is taken. The trial decides.
+- Phase 36 needs two things of others: the Agent Client Protocol (Claude Code and Codex use an adapter today) and WebMCP (a draft that Chrome and Edge try out). What isn't alive by then is dropped.

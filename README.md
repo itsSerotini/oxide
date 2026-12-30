@@ -94,11 +94,11 @@ Phases 1 to 26 are done. These are planned, in this order; plans can change.
 
 | Phase | What it brings |
 |---|---|
-| **27** | **Faster starts, less memory:** scripts that needn't be compiled again, HTTP/3 |
-| **28** | **Video and previews:** a video in a small window above all others, and a look at a tab by pointing at it |
-| **29** | **For everyone:** screen readers, right-to-left text, printing and PDF, reader mode, Oxide in other languages |
-| **30–35** | **AI-Ready:** see below |
-| **36** | **A modern installer and automatic updates:** setup in Oxide's own look, smaller updates that install themselves (you can switch that off) |
+| **27** | **A modern installer and automatic updates:** setup in Oxide's own look, smaller updates that install themselves (you can switch that off) |
+| **28** | **Faster starts, less memory:** scripts that needn't be compiled again, HTTP/3 |
+| **29** | **Video and previews:** a video in a small window above all others, and a look at a tab by pointing at it |
+| **30** | **For everyone:** screen readers, right-to-left text, printing and PDF, reader mode, Oxide in other languages |
+| **31–36** | **AI-Ready:** see below |
 
 **Also thought of, without a date:** an Oxide Account that keeps passwords the same on several computers (the groundwork is there, the service isn't), more password managers, extensions and WebGL.
 
