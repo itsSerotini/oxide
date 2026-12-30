@@ -586,6 +586,8 @@ pub async fn load_page_with(
     let title = document.title();
     asker.referrer = referrer_meta(&document).or(said).unwrap_or_default();
 
+    tracing::trace!(url = %final_url, "parsed");
+
     // 3. Stylesheets, fetched concurrently, kept in document order.
     progress(0.7);
     let t = Instant::now();
@@ -633,15 +635,18 @@ pub async fn load_page_with(
     stats.stylesheets = sheets.len();
     stats.style_rules = sheets.iter().map(Stylesheet::style_rule_count).sum();
 
+    tracing::trace!(url = %final_url, "stylesheets are there");
     // Scripts are fetched now and run later on the tab's script thread.
     let scripts = if sandbox.no_scripts { Vec::new() } else { fetch_scripts(net, &document, &base, principal.url(), &asker).await };
     let scripts = Arc::new(scripts);
 
+    tracing::trace!(url = %final_url, "scripts are there");
     // 4. Cascade (rayon inside, so keep it off the async workers).
     progress(0.92);
     let t = Instant::now();
     let sheets = Arc::new(sheets);
     let hiding = crate::hiding::Hiding::of(net.filters(), &loaded_from, &asker.top).await;
+    tracing::trace!(url = %final_url, "what is hidden is known");
     let (sheets_for_style, hides) = (sheets.clone(), hiding.clone());
     let (document, styles) = tokio::task::spawn_blocking(move || {
         let hide = hides.map(|h| h.sheet(&document));

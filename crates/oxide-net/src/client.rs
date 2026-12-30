@@ -28,6 +28,9 @@ const MAX_BODY: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a site may take to answer over HTTPS where HTTP is the other way.
 const HTTPS_FIRST_WAIT: Duration = Duration::from_secs(6);
+/// An HTTP/2 connection that says nothing for so long while it is waited for is asked whether
+/// it is still there, and given up if that isn't answered either: some go silent on the way.
+const SILENCE: (Duration, Duration) = (Duration::from_secs(3), Duration::from_secs(5));
 /// More than are ever open at once.
 const KNOWN_CONNECTIONS: usize = 1024;
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
@@ -435,8 +438,7 @@ impl NetClient {
             .enable_http1()
             .enable_http2()
             .wrap_connector(http);
-        let client =
-            Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(90)).pool_max_idle_per_host(8).build(https.clone());
+        let client = shared(SILENCE).build(https.clone());
         let fresh = Client::builder(TokioExecutor::new()).pool_max_idle_per_host(0).build(https);
         Self {
             inner: Arc::new(Inner {
@@ -665,6 +667,12 @@ impl NetClient {
             }
             Err(e) => e,
         };
+        if let Some(again) = &again
+            && went_silent(&e)
+        {
+            tracing::debug!(url = %again.uri(), "a connection went silent: asking again");
+            return self.inner.client.request(again.clone()).await;
+        }
         let (Some(again), Some(c)) = (again.filter(|_| has_ended(&e)), e.connect_info()) else { return Err(e) };
         let mut about = http::Extensions::new();
         c.get_extras(&mut about);
@@ -778,10 +786,12 @@ impl NetClient {
         // address to ask again without. (Once: it may answer by leading back.)
         let mut plain: Option<Url> = None;
         let mut fell_back = false;
+        // Whether it was asked again because a connection ended in the middle of the answer.
+        let mut repeated = false;
         if upgraded {
             plain = Some(req.url.clone());
         }
-        loop {
+        'ask: loop {
             // Each address on the way, or a redirect would lead past it.
             match self.judged(&url, req.destination, (req.top_level.as_ref(), req.document.as_ref()), &method).await {
                 Verdict::Passes => {}
@@ -1021,7 +1031,16 @@ impl NetClient {
             let total = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
             let mut buf = BytesMut::with_capacity(total.unwrap_or(16 * 1024).min(MAX_BODY as u64) as usize);
             while let Some(frame) = body.frame().await {
-                let frame = frame.map_err(|e| NetError::Http(e.to_string()))?;
+                let frame = match frame {
+                    Ok(f) => f,
+                    // Nobody has seen any of it yet.
+                    Err(e) if parts.version == http::Version::HTTP_2 && method.is_safe() && !repeated => {
+                        tracing::debug!(%url, error = %e, "a connection ended in the middle: asking again");
+                        repeated = true;
+                        continue 'ask;
+                    }
+                    Err(e) => return Err(NetError::Http(e.to_string())),
+                };
                 if let Some(data) = frame.data_ref() {
                     buf.extend_from_slice(data);
                     if buf.len() > MAX_BODY {
@@ -1069,6 +1088,19 @@ fn cache_key(url: &Url) -> String {
     let mut u = url.clone();
     u.set_fragment(None);
     u.into()
+}
+
+/// A client that keeps its connections for the requests that follow.
+fn shared(silence: (Duration, Duration)) -> hyper_util::client::legacy::Builder {
+    let mut b = Client::builder(TokioExecutor::new());
+    b.timer(hyper_util::rt::TokioTimer::new()).http2_keep_alive_interval(silence.0).http2_keep_alive_timeout(silence.1);
+    b.pool_idle_timeout(Duration::from_secs(90)).pool_max_idle_per_host(8);
+    b
+}
+
+/// Whether a connection was given up because it didn't answer (`SILENCE`).
+fn went_silent(e: &hyper_util::client::legacy::Error) -> bool {
+    std::error::Error::source(e).and_then(|s| s.downcast_ref::<hyper::Error>()).is_some_and(hyper::Error::is_timeout)
 }
 
 /// Whether a request failed because its connection ended, not for what was said on it.
@@ -1380,6 +1412,68 @@ mod tests {
         assert_eq!(ask(at("c")).await, (true, 1), "the one that ended isn't used");
         assert_eq!(ask(post("d")).await, (false, 1), "what may change something is never sent twice");
         assert_eq!(ask(at("never")).await, (false, 1), "a new connection has no such excuse");
+    }
+
+    /// A server whose first HTTP/2 connection goes silent: with the network cable cut, so to
+    /// speak, before the answer or in the middle of it.
+    #[tokio::test]
+    async fn a_silent_connection_is_given_up_and_its_page_asked_for_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const HEADERS: &[u8] = &[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88]; // (`:status: 200`)
+        let ask = async |method: Method, says_something: bool| {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = server.local_addr().unwrap().port();
+            let connections = Arc::new(Mutex::new(0));
+            let count = connections.clone();
+            let task = tokio::spawn(async move {
+                let mut open = Vec::new();
+                while let Ok((mut c, _)) = server.accept().await {
+                    let first = std::mem::replace(&mut *count.lock(), 1) == 0;
+                    if !first {
+                        *count.lock() = 2;
+                    }
+                    let mut head = [0; 9];
+                    let mut preface = [0; 24];
+                    c.read_exact(&mut preface).await.unwrap();
+                    c.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+                    // Until its request is there (frame type 1).
+                    loop {
+                        c.read_exact(&mut head).await.unwrap();
+                        let mut rest = vec![0; usize::from(head[1]) << 8 | usize::from(head[2])];
+                        c.read_exact(&mut rest).await.unwrap();
+                        if head[3] == 1 {
+                            break;
+                        }
+                    }
+                    if !first || says_something {
+                        c.write_all(HEADERS).await.unwrap();
+                        c.write_all(&[0, 0, 2, 0, u8::from(!first), 0, 0, 0, 1, b'o', b'k']).await.unwrap();
+                    }
+                    open.push(c);
+                }
+            });
+            let mut net = NetClient::new(HttpsMode::Permissive);
+            let https = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_provider_and_webpki_roots(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .unwrap()
+                .https_or_http()
+                .enable_http1()
+                .build();
+            let second = Duration::from_secs(1);
+            Arc::get_mut(&mut net.inner).unwrap().client = shared((second, second)).http2_only(true).build(https);
+            let mut req = Request::document(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+            if method == Method::POST {
+                req = req.with_body(method, Some(Bytes::from_static(b"x").into()), Some("text/plain"));
+            }
+            let ok = net.fetch(req, &|_, _| {}).await.is_ok_and(|r| &r.body[..] == b"ok");
+            task.abort();
+            let n = *connections.lock();
+            (ok, n)
+        };
+        assert_eq!(ask(Method::GET, true).await, (true, 2), "in the middle");
+        assert_eq!(ask(Method::GET, false).await, (true, 2), "before the answer");
+        assert_eq!(ask(Method::POST, false).await, (false, 1), "what may change something is never sent twice");
+        assert_eq!(ask(Method::POST, true).await, (false, 1));
     }
 
     #[test]

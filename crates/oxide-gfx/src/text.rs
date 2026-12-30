@@ -7,7 +7,7 @@ use glyphon::{
 };
 
 use crate::faces::{self, Loaded, Member, Pick, WebFace};
-use crate::{Rect, TextItem};
+use crate::{Color, Rect, TextItem};
 
 /// Which typeface family a run uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +79,8 @@ struct Entry {
     buffer: Buffer,
     metrics: TextMetrics,
     last_used: u64,
+    /// Whether it is a page's.
+    paged: bool,
     /// Where its glyphs can be, from its top-left corner (worked out when asked for).
     ink: Option<Ink>,
 }
@@ -480,7 +482,10 @@ impl TextSystem {
         let _span = tracing::trace_span!("text.shape", len = text.len()).entered();
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(style.size.max(0.1), style.line_height.max(0.1)));
         let metrics = self.shape_into(&mut buffer, style, text);
-        self.entries.insert(key, Entry { buffer, metrics, size: style.size, last_used: frame, ink: None });
+        self.entries.insert(
+            key,
+            Entry { buffer, metrics, size: style.size, last_used: frame, paged: matches!(style.role, FontRole::Family(_)), ink: None },
+        );
         (TextKey(key), metrics)
     }
 
@@ -548,11 +553,13 @@ impl TextSystem {
         scale: f32,
     ) {
         let entries = &self.entries;
-        let areas = items.iter().flat_map(|it| [(it, false), (it, true)]).filter_map(|(it, again)| {
+        let times = [(false, false), (true, false), (false, true), (true, true)];
+        let areas = items.iter().flat_map(|it| times.map(|t| (it, t))).filter_map(|(it, (again, thicker))| {
             let e = entries.get(&it.key.0)?;
             if again && !e.metrics.fake_bold {
                 return None;
             }
+            let more = if thicker { Some(thickening(it.color)).filter(|m| e.paged && *m > 0.05)? } else { 1.0 };
             let aside = if again { (e.size * scale / 24.0).round().max(1.0) } else { 0.0 };
             if e.size * scale > MAX_GLYPHS || it.clip.w <= 0.0 || it.clip.h <= 0.0 {
                 return None;
@@ -564,7 +571,7 @@ impl TextSystem {
                 top: on_pixel(it.y * scale) - (e.metrics.drop * scale).round(),
                 scale,
                 bounds: bounds(&c, scale),
-                default_color: it.color.to_glyphon(),
+                default_color: Color { a: it.color.a * more, ..it.color }.to_glyphon(),
                 custom_glyphs: &[],
             })
         });
@@ -587,6 +594,14 @@ impl Default for TextSystem {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// How opaque text of a colour is to be drawn a second time. Light text on dark looks thinner
+/// than dark on light, and other browsers on Windows make up for it: what covers a part `a` of
+/// a pixel then covers `a + m·a·(1 - a)`. (Measured with white and grey text in Edge.)
+fn thickening(c: Color) -> f32 {
+    let light = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    (0.95 * light * light).min(1.0)
 }
 
 #[cfg(test)]

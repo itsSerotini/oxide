@@ -3278,6 +3278,48 @@ mod tests {
         assert_eq!(at("d"), (0.0, 80.0, 117.0), "an implicit third row");
     }
 
+    #[test]
+    fn grids_fit_their_tracks_to_what_is_in_them() {
+        let one = |css: &str, a: &str, b: &str| {
+            let html = format!(
+                "<!doctype html><body style='margin:0'><div class=g style='{css}'><p id=a style='{a}'></p><p id=b style='{b}'></p></div>"
+            );
+            let p = places(&html, ".g{display:grid;width:600px} p{margin:0;min-height:20px}", 800.0);
+            (p["a"], p["b"])
+        };
+        let row = |x: f32, w: f32| (x, 0.0, w, 20.0);
+        // (As Edge has them.) Tracks of `auto-fit` that nothing is in go away, with their gaps.
+        assert_eq!(one("grid-template-columns:repeat(auto-fit,minmax(100px,1fr))", "", ""), (row(0.0, 300.0), row(300.0, 300.0)));
+        assert_eq!(
+            one("grid-template-columns:repeat(auto-fit,90px);gap:10px;justify-content:center", "", ""),
+            (row(205.0, 90.0), row(305.0, 90.0))
+        );
+        assert_eq!(one("grid-template-columns:repeat(auto-fit,100px)", "", "grid-column:4"), (row(0.0, 100.0), row(100.0, 100.0)));
+        assert_eq!(
+            one("grid-template-columns:repeat(auto-fill,100px);justify-content:center", "", ""),
+            (row(0.0, 100.0), row(100.0, 100.0))
+        );
+        // As wide as the content, up to a limit.
+        let (a, b) = one("grid-template-columns:fit-content(150px) fit-content(150px)", "padding-left:18px", "padding-left:400px");
+        assert_eq!((a.2, b.0), (18.0, 18.0));
+        let wide = "<!doctype html><body style='margin:0'><div class=g><p id=a>a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a</p></div>";
+        assert_eq!(places(wide, ".g{display:grid;width:600px;grid-template-columns:fit-content(150px)}", 800.0)["a"].2, 150.0);
+        // Before the first line.
+        let css = "grid-template-columns:100px 200px;grid-auto-columns:40px 50px";
+        assert_eq!(one(css, "grid-column:-5/-4", "grid-column:1"), (row(0.0, 40.0), (90.0, 0.0, 100.0, 20.0)));
+        // The auto-placement cursor goes as far as items that say where they are.
+        assert_eq!(one(css, "grid-column:3;grid-row:2", "grid-column:span 3").1, row(0.0, 340.0));
+    }
+
+    #[test]
+    fn grid_items_line_up_by_their_baselines() {
+        let html = "<!doctype html><body style='margin:0'><div class=g><p id=a>x</p><p id=b>x</p><p id=c>x</p><p id=d>x</p></div>";
+        let css = ".g{display:grid;grid-template-columns:1fr 1fr;align-items:baseline;font:10px/10px a} p{margin:0} #b{padding-top:30px} #c{align-self:start}";
+        let p = places(html, css, 200.0);
+        assert_eq!((p["a"].1, p["b"].1, p["b"].3), (30.0, 0.0, 40.0));
+        assert_eq!((p["c"].1, p["d"].1), (40.0, 40.0));
+    }
+
     fn text_lines(d: &DisplayList) -> Vec<(f32, f32, String)> {
         d.items
             .iter()

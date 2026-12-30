@@ -133,6 +133,10 @@ pub const PROPERTIES: &[&str] = &[
     "margin-left",
     "margin-right",
     "margin-top",
+    "mask-image",
+    "mask-position",
+    "mask-repeat",
+    "mask-size",
     "max-height",
     "max-width",
     "min-height",
@@ -300,6 +304,31 @@ fn list<T>(list: &[T], one: impl Fn(&T) -> String) -> String {
     list.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
+fn bg_size(b: BgSize) -> String {
+    match b {
+        BgSize::Auto => "auto".into(),
+        BgSize::Cover => "cover".into(),
+        BgSize::Contain => "contain".into(),
+        BgSize::Explicit(w, LPA::Auto) => lpa(w),
+        BgSize::Explicit(w, h) => format!("{} {}", lpa(w), lpa(h)),
+    }
+}
+
+/// Always as percentages when zero, as browsers write the initial value.
+fn bg_position((x, y): (LP, LP)) -> String {
+    let one = |v: LP| if v.is_zero() { "0%".into() } else { lp(v) };
+    format!("{} {}", one(x), one(y))
+}
+
+fn bg_repeat(r: (BgRepeat, BgRepeat)) -> String {
+    match r {
+        (BgRepeat::Repeat, BgRepeat::No) => "repeat-x".into(),
+        (BgRepeat::No, BgRepeat::Repeat) => "repeat-y".into(),
+        (x, y) if x == y => x.as_str().into(),
+        (x, y) => format!("{} {}", x.as_str(), y.as_str()),
+    }
+}
+
 fn layers<T>(list: &crate::paint::Layers<T>, one: impl Fn(&T) -> String) -> String {
     list.iter().map(one).collect::<Vec<_>>().join(", ")
 }
@@ -352,6 +381,9 @@ pub fn goes_by_layout(s: &ComputedStyle, name: &str) -> bool {
 pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> {
     if name.starts_with("--") {
         return s.custom.get(name).map(|v| crate::parser::to_css(v));
+    }
+    if name.starts_with("-webkit-mask") {
+        return property(s, &name[8..], layout);
     }
     let color = |c: ColorValue| rgba(s.resolve_color(c));
     let all = |names: [&str; 4]| -> Option<String> {
@@ -426,7 +458,9 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         let used = layout.tracks.as_deref().filter(|_| grid);
         crate::grid::track_list_text(
             list,
-            used.map(|t| if columns { (t.columns.as_slice(), t.listed[0]) } else { (t.rows.as_slice(), t.listed[1]) }),
+            used.map(|t| {
+                if columns { (t.columns.as_slice(), t.listed[0], t.before[0]) } else { (t.rows.as_slice(), t.listed[1], t.before[1]) }
+            }),
         )
     };
     let name = crate::style::physical(name);
@@ -497,24 +531,13 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "color" => rgba(s.color),
         "background-color" => color(s.background_color),
         "background-image" => layers(&s.background_image, |i| image(s, i)),
-        "background-size" => layers(&s.background_size, |b| match *b {
-            BgSize::Auto => "auto".into(),
-            BgSize::Cover => "cover".into(),
-            BgSize::Contain => "contain".into(),
-            BgSize::Explicit(w, LPA::Auto) => lpa(w),
-            BgSize::Explicit(w, h) => format!("{} {}", lpa(w), lpa(h)),
-        }),
-        "background-position" => {
-            // Always as percentages when zero, as browsers write the initial value.
-            let one = |v: LP| if v.is_zero() { "0%".into() } else { lp(v) };
-            layers(&s.background_position, |p| format!("{} {}", one(p.0), one(p.1)))
-        }
-        "background-repeat" => layers(&s.background_repeat, |r| match *r {
-            (BgRepeat::Repeat, BgRepeat::No) => "repeat-x".into(),
-            (BgRepeat::No, BgRepeat::Repeat) => "repeat-y".into(),
-            (x, y) if x == y => x.as_str().into(),
-            (x, y) => format!("{} {}", x.as_str(), y.as_str()),
-        }),
+        "background-size" => layers(&s.background_size, |b| bg_size(*b)),
+        "background-position" => layers(&s.background_position, |p| bg_position(*p)),
+        "background-repeat" => layers(&s.background_repeat, |r| bg_repeat(*r)),
+        "mask-image" => image(s, &s.mask_image),
+        "mask-size" => bg_size(s.mask_size),
+        "mask-position" => bg_position(s.mask_position),
+        "mask-repeat" => bg_repeat(s.mask_repeat),
         "background-origin" => layers(&s.background_origin, |b| b.as_str().into()),
         "background-clip" => layers(&s.background_clip, |b| b.as_str().into()),
         "background-attachment" => layers(&s.background_attachment, |a| a.as_str().into()),
@@ -881,6 +904,9 @@ mod tests {
             ("grid-template-areas: 'a a' '. b'", "grid-template-areas", "\"a a\" \". b\""),
             ("grid-area: a", "grid-area", "a"),
             ("grid-row: 1 / span 2", "grid-row", "1 / span 2"),
+            ("mask: url(a.svg) 0 5px / contain no-repeat", "mask-image", "url(\"a.svg\")"),
+            ("mask: url(a.svg) 0 5px / contain no-repeat", "-webkit-mask-position", "0% 5px"),
+            ("grid-template-rows: fit-content(5px)", "grid-template-rows", "fit-content(5px)"),
             ("grid-column: 2", "grid-column", "2"),
             ("columns: 3 10px", "columns", "10px 3"),
             ("transition: color 1s ease-in 2s, all 3s", "transition", "color 1s ease-in 2s, 3s"),

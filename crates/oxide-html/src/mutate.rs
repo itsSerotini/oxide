@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 
 use smallvec::SmallVec;
 
-use crate::svg_names;
 use crate::dom::{Atom, Attr, Document, ElementData, NodeData, NodeId};
+use crate::svg_names;
 use crate::tree_builder::{Ns, TreeBuilder};
 
 pub fn is_void(n: &str) -> bool {

@@ -82,9 +82,11 @@ impl Capture {
         if self.read || !self.is_wanted() {
             return Vec::new();
         }
+        // (Whoever writes it may still hold it: then with the next frame.)
+        let Ok(text) = std::fs::read_to_string(&self.want) else { return Vec::new() };
         self.read = true;
         self.part = None;
-        orders(&std::fs::read_to_string(&self.want).unwrap_or_default())
+        orders(&text)
     }
 
     /// Only this part of the window goes into the picture.
@@ -98,8 +100,10 @@ impl Capture {
         let _ = std::fs::write(said, text);
     }
 
+    /// (A wish that came after the orders were looked for waits for the next frame:
+    /// its orders would be lost with it.)
     pub fn before_frame(&self, gfx: &mut Gfx) {
-        if self.is_wanted() {
+        if self.read {
             gfx.capture_next_frame();
         }
     }
