@@ -10,6 +10,7 @@
 //! measures from outside: when 1 and then all of the wanted elements have text, and how
 //! much CPU the page thread has used, read from Windows' thread times every 50 ms. Sites
 //! and networks vary: take the median of several loads, alternating what's compared.
+//! With a profile folder, what it caches is there the next time: run it twice for a second visit.
 
 #[cfg(windows)]
 mod imp {
@@ -114,9 +115,9 @@ mod imp {
         doc.descendants(Document::ROOT).filter(|&n| connected(n) && !doc.text_content(n).trim().is_empty()).count()
     }
 
-    pub fn load(url: &str, selector: &str, count: usize) {
+    pub fn load(url: &str, selector: &str, count: usize, profile: Option<&std::path::Path>) {
         let media = MediaContext { width: 1280.0, height: 800.0, ..Default::default() };
-        let mut loader = Loader::new(oxide_net::HttpsMode::HttpsOnly, Arc::new(|| {})).expect("loader");
+        let mut loader = Loader::with_profile(oxide_net::HttpsMode::HttpsOnly, Arc::new(|| {}), profile).expect("loader");
         let exe = std::env::current_exe().unwrap().parent().unwrap().with_file_name("oxide.exe");
         loader.set_renderer(RendererMode::Process { exe });
         let tab = oxide_core::TabId(1);
@@ -207,6 +208,9 @@ mod imp {
         }
         if let Some(log) = loader.devtools_log(tab) {
             let log = log.lock();
+            let sum = |cached: bool| log.network.iter().filter(|r| r.from_cache == cached).fold((0, 0), |(n, b), r| (n + 1, b + r.bytes));
+            let ((n, bytes), (kept, kept_bytes)) = (sum(false), sum(true));
+            println!("requests {n} ({} KB), from the cache {kept} ({} KB)", bytes >> 10, kept_bytes >> 10);
             let errors: Vec<_> = log.console.iter().filter(|e| e.level == oxide_core::devtools::LogLevel::Error).collect();
             println!("console_errors {}", errors.len());
             for e in errors.iter().take(5) {
@@ -221,12 +225,12 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [url, selector, count] = &args[..] else {
-        eprintln!("usage: page_load <url> <selector> <count>");
+    let [url, selector, count, profile @ ..] = &args[..] else {
+        eprintln!("usage: page_load <url> <selector> <count> [<profile folder>]");
         std::process::exit(2);
     };
     #[cfg(windows)]
-    imp::load(url, selector, count.parse().expect("a number"));
+    imp::load(url, selector, count.parse().expect("a number"), profile.first().map(std::path::Path::new));
     #[cfg(not(windows))]
-    eprintln!("Windows only: can't measure {url} {selector} {count}");
+    eprintln!("Windows only: can't measure {url} {selector} {count} {profile:?}");
 }

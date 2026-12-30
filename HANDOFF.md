@@ -2045,6 +2045,28 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 
 ---
 
+## 6y. Phase 28: faster starts, less memory
+
+### The design
+
+**The snapshot (28-1).** Every page and worker ran 630 KB of Oxide's own scripts before its first line: 24.5 ms (7–10 ms in Phase 11, when there were fewer web APIs).
+- `oxide-js/build.rs` runs these scripts once, while Oxide is built, and keeps the heap they leave: one context for pages, one for workers. It uses the very V8 library the program links, so the two always fit. The snapshot is part of `oxide.exe`: no file that could be missing, old or swapped, nothing new for installed copies, and Windows shares its memory between all page processes.
+- While it is made there is no page. So Oxide's scripts may ask the natives nothing as they load: what depends on the page is done in `__oxide_begin()`, which runs in each new realm. A native that is called too early fails the build.
+- Natives are in the snapshot by their place in `natives.txt`. If that list, the version of V8 or its flags don't match, the scripts are run as before.
+
+**Compiled scripts are kept (28-1).** V8 believes what is in its code cache: whoever can write there runs what they like. A page's process may be taken over by the page, so it never writes, and is never asked.
+- The browser gives a script's text, as it came from the network, to a **process of its own** that only compiles (`oxide --compile`): the same sandbox as a page's, one script, then it ends. A script that breaks the compiler gets no further than its own entry.
+- An entry belongs to the exact text (SHA-256), whether it is a module, the site at the top (like cookies, so that no site can measure what another one had loaded), Oxide's version, V8's version and flags. A SHA-256 over the code is checked before use, and V8 checks version, flags and length again. What doesn't fit is compiled as before.
+- It is kept as rows of the HTTP cache (`Cache/http.db`), under keys no address can have: limits, "clear data" and older versions of Oxide treat them like any other entry, without a new file or format. Only scripts that may be cached themselves. Private windows keep none.
+
+**HTTP/3 (28-2).** `quinn` and `h3`, with the certificate checks and roots of the other connections. A server is asked over it only after it said so (`Alt-Svc`) over a connection that was checked, for the same host. It goes in where a request that already passed the blocker, the HTTPS rule, cookies and the cache is sent, so all of these hold. While nobody knows whether UDP gets through, the ordinary way starts a moment later and the first answer counts; where it failed it is left alone for a while.
+
+**Connections ahead (28-2).** `preconnect`, `dns-prefetch` and `preload` in the page's own HTML, seen by the browser: with the same rules as a request the page makes.
+
+**Memory (28-3).** Measured first: what holds it, then the biggest parts.
+
+---
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
