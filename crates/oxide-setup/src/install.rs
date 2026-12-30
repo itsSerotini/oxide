@@ -467,7 +467,11 @@ fn change_over(place: &Place, version: Version, files: &[Installed]) -> Result<(
     for p in FILES.iter().flat_map(|f| [".new", ".old"].map(|e| place.dir.join(format!("{f}{e}")))) {
         let _ = fs::remove_file(p);
     }
-    clear_updates(place)
+    // The new version is in place, whatever stays there: browsers before 0.3.0 start this
+    // very program from that folder, and it can't be deleted while it runs. The new browser
+    // does it when it next looks for versions.
+    let _ = clear_updates(place);
+    Ok(())
 }
 
 /// Installs what `package` carries, over an older version if there is one, or over what
@@ -697,13 +701,15 @@ fn with(p: &Path, ending: &str) -> PathBuf {
 /// Takes away what the browser downloaded.
 fn clear_updates(place: &Place) -> Result<()> {
     let updates = place.dir.join(UPDATES);
+    let mut done = Ok(());
     for f in files_in(&updates).iter().filter(|f| is_update(name_of(f)) || name_of(f) == GETTING) {
-        gone(fs::remove_file(f))?;
+        // (All that can go does.)
+        done = done.and(gone(fs::remove_file(f)));
     }
     if own_folder(&updates) {
         remove_empty(&updates);
     }
-    Ok(())
+    Ok(done?)
 }
 
 /// Windows' list of apps, and of browsers.

@@ -90,7 +90,7 @@ The full list is in [docs/features.md](docs/features.md). Something broken? [Ope
 
 ## What comes next
 
-Phases 1 to 27 are done; the new installer and the automatic updates come with 0.3.0. These are planned, in this order; plans can change.
+Phases 1 to 27 are done; the new installer and the automatic updates came with 0.3. These are planned, in this order; plans can change.
 
 | Phase | What it brings |
 |---|---|

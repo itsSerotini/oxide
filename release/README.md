@@ -120,3 +120,5 @@ itself, so a new manifest isn't needed for each version.
 A version on trial keeps each database as it was before it changes its format (HANDOFF §6x). That goes by
 `oxide_net::schema::migrate`. Whoever changes a format that isn't a step there, such as that of the locked passwords,
 has to keep a copy, too.
+
+Browsers before 0.3.0 start the new package from Oxide's own `Updates\` folder, and wait for it with `--update`. A trial of that way has to start it from there, too: 0.3.0 was tried from another folder, and the fault it had there showed only once it was published. `tests/whole_way.rs` does it right.

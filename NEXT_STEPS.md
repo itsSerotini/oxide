@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-30):** Phases 1–27 are done, except for macOS and Linux (see the end). Oxide 0.2.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.2.0) for Windows, with Phases 20 to 25. Phases 26 and 27 aren't in a release yet. The user chose that number on 2026-12-28; the marks of the later releases moved with it. 0.3.0 comes next: the first with the new installer (2026-12-30).
+**Where it stands (2026-12-30):** Phases 1–27 are done, except for macOS and Linux (see the end). Oxide 0.3.0 is [published](https://github.com/itsSerotini/oxide/releases) for Windows, with everything up to Phase 27; 0.3.1 corrects the end of the update from 0.1.0 and 0.2.0. The user chose that number on 2026-12-28; the marks of the later releases moved with it. 0.3.0 comes next: the first with the new installer (2026-12-30).
 
 ## How the plan works
 
@@ -174,7 +174,7 @@ What is left:
 
 | # | What |
 |---|---|
-| 20-A | The first real update from GitHub: an installed 0.1.0 or 0.2.0 has to find 0.3.0, check it and become it. It can be tried only once 0.3.0 is published |
+| 20-A | The real update from GitHub, once more with 0.3.1. On 2026-12-30 a published 0.2.0 found 0.3.0 by itself, checked it and became it, but the setup program then said that it had failed: it couldn't delete the package it was running from |
 | 27-C | An update by itself through GitHub: from 0.3.0 to the version after it, with a patch |
 | 27-D | `winget` (27-f): the manifests are ready. Handing them in is a step in public that the user decides on; whether they take a package without a certificate isn't known |
 | 27-E | A real metered connection, a full disk and a real power cut weren't tried: only what the code does when it is told of them, or stops between any two steps |

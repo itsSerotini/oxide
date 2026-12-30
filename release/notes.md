@@ -1,4 +1,6 @@
-Oxide's third release: a proper installer, updates that come by themselves, and modern CSS.
+Oxide's third release, corrected: a proper installer, updates that come by themselves, and modern CSS.
+
+**What 0.3.1 corrects:** updating from 0.1.0 or 0.2.0 to 0.3.0 ended with the message "Oxide couldn't be updated", although it had worked. If you saw it, nothing is wrong with your Oxide: close the message, and this version comes by itself. Everything below is new since 0.2.0.
 
 **This is still an early version.** Many pages work well, others don't yet. Please don't rely on it for banking or anything else that matters.
 
@@ -14,7 +16,7 @@ Oxide's third release: a proper installer, updates that come by themselves, and 
 - Better grids, text in columns, numbered counters, style layers, and animations that scripts control.
 
 **Good to know**
-- **If you have 0.1.0 or 0.2.0**, Oxide finds this version by itself and asks you to restart. That is the last time it has to ask. Once 0.3.0 works on your computer, you can't go back to an older version with the same profile.
+- **If you have 0.1.0 or 0.2.0**, Oxide finds this version by itself and asks you to restart. That is the last time it has to ask. Once this version works on your computer, you can't go back to an older version with the same profile.
 - If you had turned off looking for new versions, that stays so.
 - Not there yet: turning in 3D, nested CSS rules, conic gradients.
 - On a computer you share, keep the folder the installer suggests: others may be able to change one like `C:\Oxide`.

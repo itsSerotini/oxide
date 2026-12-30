@@ -205,9 +205,14 @@ mod way {
         assert!(w.root.join("Profile").join("cookies.db").exists());
     }
 
-    fn update_as_before(w: &Way, package: &Path, pid: u32) {
+    fn update_as_before(w: &Way, from: &Path, pid: u32) {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+        // Where those browsers have it, and start it: it can't be deleted while it runs.
+        let updates = w.dir.join("Updates");
+        fs::create_dir_all(&updates).unwrap();
+        let package = &updates.join("oxide-9.9.9.exe");
+        fs::copy(from, package).unwrap();
         let f = fs::File::open(package).unwrap();
         // SAFETY: the handle is open here.
         unsafe { SetHandleInformation(HANDLE(f.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.unwrap();
