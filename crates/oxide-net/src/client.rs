@@ -1095,7 +1095,7 @@ impl NetClient {
             if parts.status == StatusCode::NOT_MODIFIED
                 && let Some(c) = cached
             {
-                self.inner.cache.lock().refresh(&key, &parts.headers);
+                self.inner.cache.lock().refresh_for(&key, &parts.headers, &outgoing);
                 progress(c.body.len() as u64, Some(c.body.len() as u64));
                 return Ok(whole(Response {
                     url,

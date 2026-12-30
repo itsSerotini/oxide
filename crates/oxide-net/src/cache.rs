@@ -4,7 +4,7 @@
 //! `max-age`; revalidates stale or `no-cache` entries with `If-None-Match` /
 //! `If-Modified-Since`. Evicts least-recently-used entries past a byte budget.
 //! Honours `Vary`: an entry remembers the request headers it names and only answers a
-//! request that matches them (one variant per URL; `Vary: *` is never stored).
+//! request that matches them (`Vary: *` is never stored).
 //! A disk tier ([`DiskCache`], SQLite) keyed the same way keeps entries across restarts.
 
 use std::collections::HashMap;
@@ -131,23 +131,32 @@ impl HttpCache {
         self.get_for(url, &HeaderMap::new())
     }
 
-    /// The stored response for `url`, if its `Vary` headers match `request`'s. Only one
-    /// variant is kept per URL: a mismatch is a miss, and storing the new response
-    /// replaces the old one.
+    /// The stored response for `url` whose `Vary` headers match `request`'s.
     pub fn get_for(&mut self, url: &str, request: &HeaderMap) -> Option<CacheEntry> {
+        self.find(url, request).map(|(_, e)| e)
+    }
+
+    /// The same, with its key. The newest answer of an address is under the address itself, and
+    /// says what it varies by; those to other requests are under keys of their own.
+    fn find(&mut self, url: &str, request: &HeaderMap) -> Option<(String, CacheEntry)> {
+        let newest = self.entry(url)?;
+        if vary_matches(&newest.vary, request) {
+            return Some((url.to_string(), newest));
+        }
+        let vary: Vary = newest.vary.into_iter().map(|(n, _)| (n.clone(), request_value(request, &n))).collect();
+        let key = variant_key(url, &vary);
+        let e = self.entry(&key)?;
+        (e.vary == vary).then_some((key, e))
+    }
+
+    fn entry(&mut self, url: &str) -> Option<CacheEntry> {
         self.clock += 1;
         let clock = self.clock;
         if let Some(e) = self.entries.get_mut(url) {
-            if !vary_matches(&e.vary, request) {
-                return None;
-            }
             e.last_used = clock;
             return Some(e.clone());
         }
         let mut e = self.disk.as_ref()?.get(url)?;
-        if !vary_matches(&e.vary, request) {
-            return None;
-        }
         e.last_used = clock;
         if e.body.len() >= LARGE {
             return Some(e);
@@ -187,6 +196,15 @@ impl HttpCache {
             vary,
             last_used: self.clock,
         };
+        // What answered another request makes room, and stays.
+        if !entry.vary.is_empty()
+            && let Some(old) = self.vary_of(url)
+            && old != entry.vary
+            && old.iter().map(|v| &v.0).eq(entry.vary.iter().map(|v| &v.0))
+        {
+            self.rename(url, &variant_key(url, &old));
+            self.remove(&variant_key(url, &entry.vary));
+        }
         let on_disk = self.disk.as_ref().is_some_and(|d| d.put(url, &entry));
         if let Some(old) = self.entries.remove(url) {
             self.bytes -= old.body.len();
@@ -200,8 +218,39 @@ impl HttpCache {
         true
     }
 
-    /// A 304 refreshes the stored entry's age (and any updated freshness headers).
-    pub fn refresh(&mut self, url: &str, headers: &HeaderMap) {
+    fn vary_of(&self, key: &str) -> Option<Vary> {
+        self.entries.get(key).map(|e| e.vary.clone()).or_else(|| self.disk.as_ref()?.vary(key))
+    }
+
+    fn rename(&mut self, from: &str, to: &str) {
+        if let Some(d) = &self.disk {
+            let _ = d.conn.execute("UPDATE OR REPLACE entries SET key = ?2 WHERE key = ?1", [from, to]);
+        }
+        if let Some(e) = self.entries.remove(from)
+            && let Some(old) = self.entries.insert(to.to_string(), e)
+        {
+            self.bytes -= old.body.len();
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(d) = &self.disk {
+            let _ = d.conn.execute("DELETE FROM entries WHERE key = ?1", [key]);
+        }
+        if let Some(e) = self.entries.remove(key) {
+            self.bytes -= e.body.len();
+        }
+    }
+
+    /// A 304 to `request` refreshes the age of the entry it is about (and any updated freshness
+    /// headers).
+    pub fn refresh_for(&mut self, url: &str, headers: &HeaderMap, request: &HeaderMap) {
+        if let Some((key, _)) = self.find(url, request) {
+            self.refresh(&key, headers);
+        }
+    }
+
+    fn refresh(&mut self, url: &str, headers: &HeaderMap) {
         if let Some(e) = self.entries.get_mut(url) {
             e.stored_at = Instant::now();
             if let Some(cc) = headers.get(http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()) {
@@ -301,6 +350,14 @@ impl HttpCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// Where the answer to the request with these headers is kept while another has the address.
+/// (No address has a line break in it, so none is written like it, and an Oxide from before
+/// there were such only ever throws it out.)
+fn variant_key(url: &str, vary: &[(String, Option<String>)]) -> String {
+    let fnv = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    format!("{url}\n{:016x}", encode_vary(vary).bytes().fold(0xcbf2_9ce4_8422_2325, fnv))
 }
 
 /// The request headers a response depends on, and what they were.
@@ -489,6 +546,11 @@ impl DiskCache {
         e.body.len() as u64 <= self.budget
     }
 
+    fn vary(&self, key: &str) -> Option<Vary> {
+        let vary = self.conn.query_row("SELECT vary FROM entries WHERE key = ?1", [key], |r| r.get::<_, Option<String>>(0)).ok()?;
+        Some(vary.as_deref().map(decode_vary).unwrap_or_default())
+    }
+
     fn codes(&self) -> Vec<String> {
         let all = self.conn.prepare("SELECT substr(key, 12) FROM entries WHERE key > 'oxide-code:' AND key < 'oxide-code;'");
         all.and_then(|mut q| q.query_map([], |r| r.get(0))?.collect()).unwrap_or_default()
@@ -664,7 +726,7 @@ mod tests {
         // The newer variant replaces the old one.
         assert!(c.store_for("https://a/x", 200, &h, &Bytes::from_static(b"<p>"), &doc));
         assert_eq!(&c.get_for("https://a/x", &doc).unwrap().body[..], b"<p>");
-        assert!(c.get_for("https://a/x", &img).is_none());
+        assert_eq!(&c.get_for("https://a/x", &img).unwrap().body[..], b"png", "the first is still there");
         // Responses that don't vary match any request.
         assert!(c.store_for("https://a/y", 200, &headers(&[("cache-control", "max-age=60")]), &Bytes::from_static(b"y"), &img));
         assert!(c.get_for("https://a/y", &doc).is_some());
@@ -717,6 +779,39 @@ mod tests {
         let disk = c.disk.as_ref().unwrap();
         assert!(disk.total_bytes() <= 10_000);
         assert!(disk.get("https://a.test/2").is_some());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_address_has_an_answer_for_each_kind_of_request() {
+        let dir = temp_dir("variants");
+        let db = dir.join("http.db");
+        let url = "https://a.test/v";
+        let h = headers(&[("cache-control", "max-age=60"), ("vary", "Origin")]);
+        let of = |o: &'static str| headers(&[("origin", o)]);
+        let body = |c: &mut HttpCache, o| c.get_for(url, &of(o)).map(|e| String::from_utf8(e.body.to_vec()).unwrap());
+        for c in [&mut HttpCache::new(1 << 20), &mut HttpCache::with_disk(1 << 20, &db, 1 << 20)] {
+            for o in ["one", "two", "three"] {
+                assert!(c.store_for(url, 200, &h, &Bytes::from(o), &of(o)));
+            }
+            for o in ["one", "two", "three"] {
+                assert_eq!(body(c, o).as_deref(), Some(o));
+            }
+            assert!(body(c, "four").is_none() && c.get(url).is_none());
+            // A new answer takes the place of its own kind alone.
+            assert!(c.store_for(url, 200, &h, &Bytes::from("new"), &of("one")));
+            assert_eq!(["one", "two", "three"].map(|o| body(c, o).unwrap()), ["new", "two", "three"]);
+            assert_eq!((c.len(), c.bytes), (3, 11));
+            // A 304 is about one of them.
+            c.refresh_for(url, &headers(&[("cache-control", "max-age=999")]), &of("two"));
+            assert_eq!(["one", "two"].map(|o| c.get_for(url, &of(o)).unwrap().max_age.unwrap().as_secs()), [60, 999]);
+        }
+        let mut c = HttpCache::with_disk(1 << 20, &db, 1 << 20);
+        assert_eq!(["one", "two", "three"].map(|o| body(&mut c, o).unwrap()), ["new", "two", "three"], "after a restart");
+        // One that varies by something else, or by nothing, answers for itself.
+        assert!(c.store_for(url, 200, &headers(&[("cache-control", "max-age=60")]), &Bytes::from("all"), &of("one")));
+        assert_eq!(body(&mut c, "two").as_deref(), Some("all"));
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }
