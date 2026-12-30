@@ -9,17 +9,18 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, Method, StatusCode, header};
 use http_body_util::BodyExt;
-use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{HttpConnector, HttpInfo};
 use hyper_util::rt::TokioExecutor;
 use parking_lot::Mutex;
 use url::Url;
 
+use crate::ahead::{Ahead, Coming, Connector};
 use crate::cache::HttpCache;
 use crate::cookies::{Ask, Asker, CookieJar};
 use crate::download::{Download, Fetched, Keep};
 use crate::filter::Verdict;
+use crate::http3::{Answer, Failed, Http3};
 use crate::upload::{Sending, Upload};
 use crate::{HttpsMode, NetError};
 
@@ -295,14 +296,46 @@ pub struct NetClient {
     timeout: Duration,
     /// Never without HTTPS, whatever the user wants of pages.
     secure: Option<bool>,
+    /// It asks before anybody needs the answer, and so waits for nobody who does.
+    early: bool,
+}
+
+/// Both ends of connections.
+#[derive(Default)]
+pub(crate) struct Answered(Mutex<VecDeque<(SocketAddr, SocketAddr)>>);
+
+impl Answered {
+    pub fn add(&self, ends: (SocketAddr, SocketAddr)) {
+        let mut known = self.0.lock();
+        if !known.contains(&ends) {
+            known.push_back(ends);
+        }
+        if known.len() > KNOWN_CONNECTIONS {
+            known.pop_front();
+        }
+    }
+
+    fn has(&self, ends: (SocketAddr, SocketAddr)) -> bool {
+        self.0.lock().contains(&ends)
+    }
+}
+
+/// Both ends of the connection these are about.
+pub(crate) fn ends(e: &http::Extensions) -> Option<(SocketAddr, SocketAddr)> {
+    e.get::<HttpInfo>().map(|i| (i.local_addr(), i.remote_addr()))
 }
 
 struct Inner {
-    client: Client<HttpsConnector<HttpConnector>, Sending>,
+    client: Client<Ahead, Sending>,
     /// Keeps no connection, so each request has a new one.
-    fresh: Client<HttpsConnector<HttpConnector>, Sending>,
+    fresh: Client<Connector, Sending>,
     /// Both ends of the connections that answered last.
-    answered: Mutex<VecDeque<(SocketAddr, SocketAddr)>>,
+    answered: Arc<Answered>,
+    /// Connections nobody has used yet.
+    ahead: Ahead,
+    http3: Arc<Http3>,
+    /// What is on its way to the cache before anybody needs it.
+    coming: Coming,
     cache: Mutex<HttpCache>,
     cookies: Mutex<CookieJar>,
     policy: parking_lot::RwLock<Arc<Policy>>,
@@ -328,6 +361,10 @@ pub struct Policy {
     pub notifications: Permit,
     /// Reading it.
     pub clipboard: Permit,
+    /// Servers that offer HTTP/3 aren't asked over it.
+    pub no_http3: bool,
+    /// Nothing is done before a page needs it.
+    pub nothing_ahead: bool,
     /// Those the user reads, the best first (none: Oxide's own).
     pub languages: Vec<String>,
     /// Sites whose pages are treated otherwise ([`crate::cookies::site_of`]).
@@ -423,25 +460,40 @@ impl NetClient {
     /// Like [`NetClient::new`]; with `profile`, cookies persist in `profile/cookies.db`
     /// and the HTTP cache gets a disk tier in `profile/Cache/http.db`.
     pub fn with_storage(mode: HttpsMode, profile: Option<&std::path::Path>) -> Self {
+        let mozilla = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        Self::trusting(mode, profile, mozilla)
+    }
+
+    /// Trusts servers with a certificate of `roots`.
+    pub(crate) fn trusting(mode: HttpsMode, profile: Option<&std::path::Path>, roots: rustls::RootCertStore) -> Self {
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("the provider supports the default TLS versions")
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_nodelay(true);
         http.set_connect_timeout(Some(Duration::from_secs(10)));
         let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .expect("ring provider supports the default TLS versions")
+            .with_tls_config(tls)
             .https_or_http()
             .enable_http1()
             .enable_http2()
             .wrap_connector(http);
+        let answered = Arc::new(Answered::default());
+        let ahead = Ahead::new(https.clone(), answered.clone());
         let client =
-            Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(90)).pool_max_idle_per_host(8).build(https.clone());
+            Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(90)).pool_max_idle_per_host(8).build(ahead.clone());
         let fresh = Client::builder(TokioExecutor::new()).pool_max_idle_per_host(0).build(https);
         Self {
             inner: Arc::new(Inner {
                 client,
                 fresh,
-                answered: Mutex::default(),
+                answered,
+                ahead,
+                http3: Arc::new(Http3::new(roots)),
+                coming: Coming::default(),
                 cache: Mutex::new(match profile {
                     Some(dir) => HttpCache::with_disk(CACHE_BUDGET, &dir.join("Cache").join("http.db"), DISK_CACHE_BUDGET),
                     None => HttpCache::new(CACHE_BUDGET),
@@ -453,6 +505,7 @@ impl NetClient {
             filters: None,
             timeout: TIMEOUT,
             secure: None,
+            early: false,
         }
     }
 
@@ -531,6 +584,7 @@ impl NetClient {
 
     /// What every request from now on is made by, of all clones of this client.
     pub fn set_policy(&self, policy: Policy) {
+        self.inner.http3.switch(!policy.no_http3);
         *self.inner.policy.write() = Arc::new(policy);
     }
 
@@ -543,9 +597,42 @@ impl NetClient {
         f(&mut self.inner.cache.lock())
     }
 
+    /// Finds the address of a host that is about to be asked for something, and connects to it
+    /// if `connect`. As for a request: over HTTPS, and not if the ad blocker is against it.
+    /// Nothing is sent but what every connection begins with.
+    pub async fn prepare(&self, url: &Url, by: &Asker, connect: bool) {
+        if self.policy().nothing_ahead {
+            return;
+        }
+        let Ok(url) = self.upgrade(url.clone(), Some(&by.top)).and_then(|u| u.join("/").map_err(|e| NetError::InvalidUrl(e.to_string())))
+        else {
+            return;
+        };
+        let judged = self.judged(&url, Destination::Fetch, (Some(&by.top), Some(&by.document)), &Method::GET).await;
+        let (Verdict::Passes, Some(host), Ok(uri)) = (judged, url.host_str(), url.as_str().parse::<http::Uri>()) else { return };
+        if connect && !self.inner.http3.has(&uri) {
+            self.inner.ahead.open(&uri);
+        } else if !connect {
+            let _ = tokio::net::lookup_host((host.trim_matches(['[', ']']), url.port_or_known_default().unwrap_or(443))).await;
+        }
+    }
+
+    /// Gets what a page is about to ask for into the cache. What may not be kept isn't taken.
+    pub async fn preload(&self, req: Request) {
+        if self.policy().nothing_ahead {
+            return;
+        }
+        let Ok(url) = self.upgrade(req.url.clone(), req.top_level.as_ref()) else { return };
+        let Some(_on_its_way) = self.inner.coming.begin(cache_key(&url)) else { return };
+        let me = Self { early: true, ..self.clone() };
+        let Ok(mut r) = me.open(req).await else { return };
+        while r.head.kept && !r.head.from_cache && matches!(r.chunk().await, Ok(Some(_))) {}
+    }
+
     /// Clears the HTTP cache (memory and disk).
     pub fn clear_cache(&self) {
         self.inner.cache.lock().clear();
+        self.inner.http3.forget();
     }
 
     /// Clears what the HTTP cache stored at or after `since` (memory and disk).
@@ -649,21 +736,32 @@ impl NetClient {
         }
     }
 
-    /// Sends a request. A server may end a connection it has kept just as it is used again:
+    /// Sends a request to `url`: over HTTP/3 if there is a connection of that kind, else over TCP.
+    async fn send(&self, url: &Url, req: http::Request<Sending>) -> Result<http::Response<Answer>, NetError> {
+        let req = match self.inner.http3.send(req).await {
+            Ok(r) => return Ok(r),
+            Err(Failed::Unsent(req)) => *req,
+            Err(Failed::Lost(e)) => return Err(e),
+        };
+        let asked = req.uri().clone();
+        let r = self.send_tcp(req).await.map_err(|e| classify(url, e))?;
+        if let Some((_, address)) = ends(r.extensions()) {
+            self.inner.http3.learn(&asked, r.headers(), address);
+        }
+        Ok(r.map(Answer::Tcp))
+    }
+
+    /// Sends a request over TCP. A server may end a connection it has kept just as it is used again:
     /// what changes nothing is then asked for once more, on another one.
-    async fn send(&self, req: http::Request<Sending>) -> Result<http::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
-        let ends = |e: &http::Extensions| e.get::<HttpInfo>().map(|i| (i.local_addr(), i.remote_addr()));
+    async fn send_tcp(
+        &self,
+        req: http::Request<Sending>,
+    ) -> Result<http::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
         let again = req.method().is_safe().then(|| req.clone());
         let e = match self.inner.client.request(req).await {
             Ok(r) => {
                 if let Some(c) = ends(r.extensions()) {
-                    let mut known = self.inner.answered.lock();
-                    if !known.contains(&c) {
-                        known.push_back(c);
-                    }
-                    if known.len() > KNOWN_CONNECTIONS {
-                        known.pop_front();
-                    }
+                    self.inner.answered.add(c);
                 }
                 return Ok(r);
             }
@@ -672,14 +770,13 @@ impl NetClient {
         let (Some(again), Some(c)) = (again.filter(|_| has_ended(&e)), e.connect_info()) else { return Err(e) };
         let mut about = http::Extensions::new();
         c.get_extras(&mut about);
-        if !ends(&about).is_some_and(|c| self.inner.answered.lock().contains(&c)) {
+        if !ends(&about).is_some_and(|c| self.inner.answered.has(c)) {
             return Err(e);
         }
         tracing::debug!(url = %again.uri(), error = %e, "a kept connection had ended: asking again");
         // (All requests of an HTTP/2 connection end with it, and share the next one. Others may
         // find more connections that have ended.)
-        let client = if c.is_negotiated_h2() { &self.inner.client } else { &self.inner.fresh };
-        client.request(again).await
+        if c.is_negotiated_h2() { self.inner.client.request(again).await } else { self.inner.fresh.request(again).await }
     }
 
     /// A request with redirects, cache (GET only), cookies, decompression and an
@@ -857,6 +954,14 @@ impl NetClient {
             }
             // Only non-range GET is cached; other methods and byte-range requests hit the network.
             let looks = method == Method::GET && !is_range && !matches!(req.cache, CacheUse::NoStore | CacheUse::Reload);
+            // What was asked for ahead is waited for, or it would come twice.
+            if looks
+                && !self.early
+                && req.cache == CacheUse::Default
+                && let Some(coming) = self.inner.coming.find(&key)
+            {
+                coming.await;
+            }
             let cached = if looks { self.inner.cache.lock().get_for(&key, &outgoing) } else { None };
             let any_age = matches!(req.cache, CacheUse::Force | CacheUse::Only);
             if cached.is_none() && req.cache == CacheUse::Only {
@@ -897,7 +1002,7 @@ impl NetClient {
                 }
             }
             let http_req = builder.body(body_bytes.clone().unwrap_or_default().send()).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
-            let asked = self.send(http_req);
+            let asked = self.send(&url, http_req);
             // A site without HTTPS may not even say so: it has less time where there is another way.
             let first = plain.is_some()
                 && self.secure != Some(true)
@@ -907,11 +1012,11 @@ impl NetClient {
                 && policy.https_for(&url) == HttpsMode::HttpsFirst;
             let answer = if first {
                 match tokio::time::timeout(HTTPS_FIRST_WAIT, asked).await {
-                    Ok(a) => a.map_err(|e| classify(&url, e)),
+                    Ok(a) => a,
                     Err(_) => Err(NetError::Timeout),
                 }
             } else {
-                asked.await.map_err(|e| classify(&url, e))
+                asked.await
             };
             let resp = match answer {
                 Ok(r) => r,
@@ -1024,7 +1129,7 @@ impl NetClient {
             let total = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
             let mut buf = BytesMut::with_capacity(total.unwrap_or(16 * 1024).min(MAX_BODY as u64) as usize);
             while let Some(frame) = body.frame().await {
-                let frame = frame.map_err(|e| NetError::Http(e.to_string()))?;
+                let frame = frame?;
                 if let Some(data) = frame.data_ref() {
                     buf.extend_from_slice(data);
                     if buf.len() > MAX_BODY {

@@ -146,8 +146,7 @@ fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, Stri
 }
 
 /// Fetches external scripts concurrently; results stay in document order.
-async fn fetch_scripts(net: &NetClient, doc: &Document, base: &Url, page: &Url, asker: &Asker) -> Vec<PageScript> {
-    let found = collect_scripts(doc, base);
+async fn fetch_scripts(net: NetClient, found: Vec<(NodeId, Option<Url>, String, bool)>, page: Url, asker: Asker) -> Vec<PageScript> {
     let mut set = tokio::task::JoinSet::new();
     let mut out: Vec<Option<PageScript>> = vec![None; found.len()];
     for (i, (node, url, inline, module)) in found.into_iter().enumerate() {
@@ -580,6 +579,12 @@ pub async fn load_page_with(
     progress(0.7);
     let t = Instant::now();
     let base = sheets::base_url(&document, &loaded_from);
+    crate::ahead::follow(net, crate::ahead::hints(&document, &base, &media), principal.url(), &asker);
+    // Scripts are fetched beside them, and run later on the tab's script thread.
+    let mut scripts = tokio::task::JoinSet::new();
+    if !sandbox.no_scripts {
+        scripts.spawn(fetch_scripts(net.clone(), collect_scripts(&document, &base), principal.url().clone(), asker.clone()));
+    }
     let store = Arc::new(SheetStore::default());
     let mut set = tokio::task::JoinSet::new();
     let turns = Arc::new(tokio::sync::Semaphore::new(SHEETS_AT_A_TIME));
@@ -623,8 +628,7 @@ pub async fn load_page_with(
     stats.stylesheets = sheets.len();
     stats.style_rules = sheets.iter().map(Stylesheet::style_rule_count).sum();
 
-    // Scripts are fetched now and run later on the tab's script thread.
-    let scripts = if sandbox.no_scripts { Vec::new() } else { fetch_scripts(net, &document, &base, principal.url(), &asker).await };
+    let scripts = scripts.join_next().await.and_then(Result::ok).unwrap_or_default();
     let scripts = Arc::new(scripts);
 
     // 4. Cascade (rayon inside, so keep it off the async workers).

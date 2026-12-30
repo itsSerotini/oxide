@@ -7,10 +7,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header;
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
 
 use crate::NetError;
 use crate::client::{NetObserver, NetRecord, Response};
+use crate::http3::Answer;
 
 /// How long a server may send nothing.
 const STALL: Duration = Duration::from_secs(60);
@@ -92,7 +92,7 @@ impl Drop for Report {
 }
 
 enum Source {
-    Net(Box<Incoming>),
+    Net(Answer),
     /// From the cache.
     Whole(Bytes),
     End,
@@ -176,7 +176,7 @@ fn is_bomb(got: u64, made: u64) -> bool {
 }
 
 impl Download {
-    pub(crate) fn live(mut head: Response, body: Incoming) -> Self {
+    pub(crate) fn live(mut head: Response, body: Answer) -> Self {
         let get = |h: &header::HeaderName| head.headers.get(h).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
         let announced = get(&header::CONTENT_LENGTH).and_then(|v| v.trim().parse().ok());
         let encoding = get(&header::CONTENT_ENCODING).unwrap_or_default();
@@ -194,13 +194,13 @@ impl Download {
         Self { announced, codings, ..Self::whole(head) }.over(body)
     }
 
-    fn over(mut self, body: Incoming) -> Self {
-        self.source = Source::Net(Box::new(body));
+    fn over(mut self, body: Answer) -> Self {
+        self.source = Source::Net(body);
         self
     }
 
     /// What a page fetches, which gets it without its codings.
-    pub(crate) fn in_parts(mut head: Response, body: Incoming, keep: Option<Keep>) -> Self {
+    pub(crate) fn in_parts(mut head: Response, body: Answer, keep: Option<Keep>) -> Self {
         let all = head.headers.get_all(header::CONTENT_ENCODING).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",");
         let names: Vec<&str> = all.split(',').map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("identity")).collect();
         let codings: Vec<Coding> =
@@ -316,7 +316,7 @@ impl Download {
                 }
                 Source::Net(body) => match tokio::time::timeout(self.stall, body.frame()).await {
                     Err(_) => return Err(NetError::Timeout),
-                    Ok(Some(Err(e))) => return Err(NetError::Http(e.to_string())),
+                    Ok(Some(Err(e))) => return Err(e),
                     Ok(Some(Ok(frame))) => match frame.into_data() {
                         Ok(d) => d,
                         Err(_) => continue,

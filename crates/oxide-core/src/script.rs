@@ -1756,6 +1756,17 @@ pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: 
     Ok(crate::code::with_code(net, &asker.top, text, true, cached).await)
 }
 
+/// The request [`fetch_module`] begins with.
+pub(crate) fn module_request(url: Url, page: &Url, asker: &Asker) -> Request {
+    let same_origin = url.origin() == page.origin();
+    let mut r = Request::subresource(url, Destination::Script, asker);
+    (r.follow, r.credentials) = (false, same_origin);
+    if !same_origin {
+        r.browser_headers.push(("origin".into(), page.origin().ascii_serialization()));
+    }
+    r
+}
+
 /// The text, and whether the cache has it.
 async fn fetch_checked(net: &NetClient, url: &Url, mode: &str, page: &Url, asker: &Asker) -> Result<(String, bool), String> {
     let req = FetchRequest {
