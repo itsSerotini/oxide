@@ -328,13 +328,7 @@ impl Anonymous {
 }
 
 /// Builds the box tree for the document element. `None` if it renders nothing.
-pub fn build(
-    doc: &Document,
-    styles: &Styles,
-    form: &FormState,
-    sizes: ImageSizes<'_>,
-    anonymous: &mut Anonymous,
-) -> Option<LayoutBox> {
+pub fn build(doc: &Document, styles: &Styles, form: &FormState, sizes: ImageSizes<'_>, anonymous: &mut Anonymous) -> Option<LayoutBox> {
     let root = doc.document_element()?;
     anonymous.before = std::mem::take(&mut anonymous.of);
     let b = Builder {

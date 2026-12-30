@@ -288,12 +288,15 @@ impl State {
     }
 }
 
+/// A font's families, and which of the known ones it is.
+type Found = (Arc<Vec<String>>, Option<usize>);
+
 /// Text widths from those of the page's fonts, or from the average proportions of a sans-serif
 /// face where they aren't known (yet).
 struct Fonts {
     known: Arc<Vec<FontWidths>>,
     /// Which of them a font is, by where its family is (held, so that nothing else gets there).
-    found: HashMap<(usize, u16, bool), (Arc<Vec<String>>, Option<usize>)>,
+    found: HashMap<(usize, u16, bool), Found>,
 }
 
 impl Fonts {
