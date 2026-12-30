@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-30):** Phases 1–27 are done, except for macOS and Linux (see the end). Oxide 0.3.1 is [published](https://github.com/itsSerotini/oxide/releases) for Windows, with everything up to Phase 27. It corrects the end of the update from 0.1.0 and 0.2.0, which 0.3.0 reported as failed. 0.3.2 corrects the self-test, which failed on busy computers, so that updates were taken back. The user chose the number 0.3.0 on 2026-12-28; the marks of the later releases moved with it.
+**Where it stands (2026-12-30):** Phases 1–27 are done, except for macOS and Linux (see the end). Oxide 0.3.2 is [published](https://github.com/itsSerotini/oxide/releases) for Windows, with everything up to Phase 27. 0.3.1 corrected the end of the update from 0.1.0 and 0.2.0, which 0.3.0 reported as failed. 0.3.2 corrected the self-test, which failed on busy computers, so that updates were taken back. The user chose the number 0.3.0 on 2026-12-28; the marks of the later releases moved with it.
 
 ## How the plan works
 
@@ -162,7 +162,7 @@ Done on 2026-12-29, with all nine small fixes: [docs/history.md](docs/history.md
 
 ## Phase 27: A modern installer, and updates by themselves ✅ 📦
 
-Done on 2026-12-30, with the small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6x how it works. Published as 0.3.0 and 0.3.1. Both real ways through GitHub were tried on 2026-12-30: 0.3.0 got 0.3.1 by itself with the 427 KB patch, and 0.2.0 became 0.3.1 after *Restart*, without a message (20-A, 27-C). What must not break: 0.1.0 and 0.2.0 find new versions only through `OxideUpdate.txt`, so that file stays with every release (`release/README.md`).
+Done on 2026-12-30, with the small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6x how it works. Published as 0.3.0, 0.3.1 and 0.3.2. Both real ways through GitHub were tried on 2026-12-30: 0.3.0 got 0.3.1 by itself with the 427 KB patch, and 0.2.0 became 0.3.1 after *Restart*, without a message (20-A, 27-C). What must not break: 0.1.0 and 0.2.0 find new versions only through `OxideUpdate.txt`, so that file stays with every release (`release/README.md`).
 
 **For the user:**
 
