@@ -1134,6 +1134,59 @@ fn uncaught_errors_reach_the_window() {
     expect(&mut r, &[("seen.join()", "ErrorEvent,Uncaught TypeError: a|a,ErrorEvent,Uncaught Error: b|b")]);
 }
 
+/// Libraries that measure pages listen for `load` in the window while it captures, and
+/// listen once more for each that comes: with those of pictures there is no end to it.
+#[test]
+fn the_load_of_a_picture_stays_out_of_the_window() {
+    let mut r = rt("<body><img id=i></body>");
+    run(
+        &mut r,
+        "window.seen = []; const say = (who) => () => seen.push(who);
+         addEventListener('load', say('window'), true); addEventListener('error', say('error'), true);
+         document.addEventListener('load', say('document'), true); i.addEventListener('load', say('picture'));
+         i.dispatchEvent(new Event('load')); i.dispatchEvent(new Event('error'));",
+    );
+    expect(&mut r, &[("seen.join()", "document,picture,error")]);
+}
+
+#[test]
+fn what_old_libraries_ask_for_is_there() {
+    let mut r = rt("<body><a id=a style='top:1px;float:left;opacity:.5;margin:-.5em .25em'></a><script id=s type=x>a && b</script></body>");
+    expect(
+        &mut r,
+        &[
+            ("a.style.opacity + ' ' + a.style.margin", "0.5 -0.5em 0.25em"),
+            ("a.style.opacity = '.25', a.style.opacity", "0.25"),
+            ("a.style.backgroundImage = 'url(x/.5.png)', a.style.backgroundImage", "url(x/.5.png)"),
+            ("s.innerHTML", "a && b"),
+            ("window.name = { a: 1 }, window.name.length + typeof window.name", "15string"),
+            ("navigator.javaEnabled() + ' ' + navigator.connection.saveData + ' ' + navigator.connection.effectiveType", "false false 4g"),
+        ],
+    );
+}
+
+#[test]
+fn matrices_and_points() {
+    let mut r = rt("<body><canvas id=c></canvas></body>");
+    expect(
+        &mut r,
+        &[
+            ("String(new DOMMatrix())", "matrix(1, 0, 0, 1, 0, 0)"),
+            ("String(new DOMMatrix('translate(10px, 5px) scale(2)'))", "matrix(2, 0, 0, 2, 10, 5)"),
+            ("new WebKitCSSMatrix('none').isIdentity", "true"),
+            ("String(new DOMMatrix([1, 2, 3, 4, 5, 6]).inverse())", "matrix(-2, 1, 1.5, -0.5, 1, -2)"),
+            ("String(new DOMMatrix().translate(3, 4).scale(2).translateSelf(1, 1))", "matrix(2, 0, 0, 2, 5, 6)"),
+            ("new DOMMatrix().rotate(90).transformPoint({ x: 1 }).y", "1"),
+            ("const m = new DOMMatrix(); m.e = 7; m.m41 + ' ' + m.is2D", "7 true"),
+            ("const d = new DOMMatrix().translate(0, 0, 5); d.is2D + ' ' + d.m43 + ' ' + String(d).slice(0, 9)", "false 5 matrix3d("),
+            ("DOMPoint.fromPoint({ x: 2 }).matrixTransform({ a: 3 }).x", "6"),
+            ("const g = c.getContext('2d'); g.translate(2, 3); g.getTransform() instanceof DOMMatrix && g.getTransform().f", "3"),
+            ("try { new DOMMatrix('nonsense(1)') } catch (e) { e.name }", "SyntaxError"),
+            ("new DOMMatrix([0, 0, 0, 0, 0, 0]).inverse().is2D", "false"),
+        ],
+    );
+}
+
 #[test]
 fn scripts_that_throw_reach_the_window_too() {
     let mut r = rt("<body></body>");
@@ -1618,15 +1671,18 @@ fn the_first_choice_is_the_right_one() {
     let media = oxide_css::media::MediaContext { device_pixel_ratio: 2.0, ..Default::default() };
     let mut r = Runtime::with_media(doc, "https://example.test/".parse().unwrap(), media);
     r.set_media(media);
-    let asked: Vec<String> = r
-        .take_requests()
-        .into_iter()
-        .filter_map(|q| if let crate::HostRequest::LoadImage { url } = q { Some(url) } else { None })
-        .collect();
-    assert_eq!(asked, ["https://example.test/large.png", "https://example.test/lazy.png"]);
+    let asked = |r: &mut Runtime| -> Vec<String> {
+        let image = |q| if let crate::HostRequest::LoadImage { url } = q { Some(url) } else { None };
+        r.take_requests().into_iter().filter_map(image).collect()
+    };
+    assert_eq!(asked(&mut r), ["https://example.test/large.png"]);
     assert!(r.images_pending());
     r.image_loaded("https://example.test/large.png", None, 1);
     assert!(!r.images_pending());
+    // The lazy one once it is near, or not lazy any more.
+    r.eval("document.images[1].loading = 'eager'").unwrap();
+    assert_eq!(asked(&mut r), ["https://example.test/lazy.png"]);
+    assert!(r.images_pending());
     assert!(r.image_came().is_none());
     r.image_loaded("https://example.test/lazy.png", Some((3.0, 2.0)), 1);
     assert!(r.image_came().is_some(), "load waits for a layout with it");

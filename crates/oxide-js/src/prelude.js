@@ -346,7 +346,8 @@
   function parentTarget(t, ev) {
     if (t === global) return null;
     if (t[UP]) return t[UP];
-    if (t === document) return global;
+    // (`load` events of pictures and scripts stay out of the window: its own is another.)
+    if (t === document) return ev && ev.type === 'load' ? null : global;
     if (typeof t.__oxideId === 'number') {
       const p = O.parent(t.__oxideId);
       if (p !== null) return wrap(p);
@@ -698,12 +699,14 @@
     out.push(s.slice(start));
     return out;
   }
+  // `.5` is said as `0.5`: libraries find out by that what a browser can do.
+  const number = (v) => (v.includes('.') && !/["'(]/.test(v) ? v.replace(/(^|[\s,+-])\.(?=\d)/g, '$10.') : v);
   const propertyName = (k) => { k = String(k).trim(); return k.startsWith('--') ? k : k.toLowerCase(); };
   function parseStyle(s) {
     const m = new Map();
     for (const part of splitDeclarations(s || '')) {
       const i = part.indexOf(':');
-      if (i > 0) { const k = propertyName(part.slice(0, i)); m.delete(k); m.set(k, part.slice(i + 1).trim()); }
+      if (i > 0) { const k = propertyName(part.slice(0, i)); m.delete(k); m.set(k, number(part.slice(i + 1).trim())); }
     }
     return m;
   }
@@ -722,7 +725,7 @@
       const m = this._read();
       const name = propertyName(k);
       const value = v === null || v === undefined ? '' : String(v).trim();
-      if (value === '') { if (!m.delete(name)) return; } else m.set(name, value + (String(priority || '').toLowerCase() === 'important' ? ' !important' : ''));
+      if (value === '') { if (!m.delete(name)) return; } else m.set(name, number(value) + (String(priority || '').toLowerCase() === 'important' ? ' !important' : ''));
       this._write(joinStyle(m));
     }
     removeProperty(k) {
@@ -1785,11 +1788,33 @@
     let w = imageWaiting.get(key);
     if (!w) imageWaiting.set(key, (w = new Set()));
     w.add(img);
-    if (!imageRequested.has(key)) {
-      imageRequested.add(key);
-      if (!O.loadImage(key, String(O.getAttr(img.__oxideId, 'loading')).toLowerCase() === 'lazy')) setTimeout(() => global.__oxide_imageLoaded(key, false), 0);
-    }
+    if (imageRequested.has(key)) return;
+    if (String(O.getAttr(img.__oxideId, 'loading')).toLowerCase() === 'lazy') { observeLazy(img); return; }
+    requestImage(key, false);
   }
+  const requestImage = (key, lazy) => {
+    imageRequested.add(key);
+    if (!O.loadImage(key, lazy)) setTimeout(() => global.__oxide_imageLoaded(key, false), 0);
+  };
+  // Lazy ones wait until they are near what the window shows (as far as in Chrome).
+  let lazily = null;
+  const lazyImages = () => lazily || (lazily = new IntersectionObserver((entries) => {
+    for (const e of entries) if (e.isIntersecting) eagerly(e.target);
+  }, { rootMargin: '1250px' }));
+  // Nothing is near before the first layout. (In case nobody lays the page out, they
+  // don't wait for ever.)
+  let early = null;
+  const observeLazy = (img) => {
+    if (O.laidOut()) { lazyImages().observe(img); return; }
+    if (!early) { early = []; setTimeout(watchEarly, 3000); }
+    early.push(img);
+  };
+  const watchEarly = () => { const all = early || []; early = null; for (const img of all) lazyImages().observe(img); };
+  const eagerly = (img, near = true) => {
+    if (lazily) lazily.unobserve(img);
+    const st = imgStates.get(img);
+    if (st && st.key && !st.done && !imageRequested.has(st.key)) requestImage(st.key, near);
+  };
   const updateImagesIn = (root) => {
     if (root === null || root === undefined || nodeDocument(root) !== document) return;
     if (O.nodeName(root) === 'IMG') updateImage(wrap(root));
@@ -1812,6 +1837,7 @@
     const insertBefore = O.insertBefore, remove = O.remove;
     const ofImages = new Set(['src', 'srcset', 'sizes', 'crossorigin', 'media', 'type']);
     const attrChanged = (id, name) => {
+      if (String(name).toLowerCase() === 'loading' && O.nodeName(id) === 'IMG') { if (String(O.getAttr(id, 'loading')).toLowerCase() !== 'lazy') eagerly(wrap(id), false); return; }
       if (!ofImages.has(String(name).toLowerCase())) return;
       const el = O.nodeName(id);
       if (el === 'IMG') updateImage(wrap(id));
@@ -3647,7 +3673,7 @@
       const v = [a, b, c, d, e, f].map(Number); if (v.every(Number.isFinite)) this._s.m = v;
     }
     resetTransform() { this._s.m = [1, 0, 0, 1, 0, 0]; }
-    getTransform() { const [a, b, c, d, e, f] = this._s.m; return { a, b, c, d, e, f, m11: a, m12: b, m21: c, m22: d, m41: e, m42: f, is2D: true, isIdentity: a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0 }; }
+    getTransform() { return new DOMMatrix(this._s.m); }
     translate(x, y) { this.transform(1, 0, 0, 1, x, y); }
     scale(x, y) { this.transform(x, 0, 0, y, 0, 0); }
     rotate(r) { const c = Math.cos(r), s = Math.sin(r); this.transform(c, s, -s, c, 0, 0); }
@@ -4282,6 +4308,14 @@
   global.__oxide_idbNext = idb.next;
   global.__oxide_idbEnded = idb.ended;
   // `navigator.storage`. Nothing is thrown out by itself to make room.
+  // What the connection is like isn't told: the same good one for everybody.
+  class NetworkInformation extends EventTarget {
+    get effectiveType() { return '4g'; }
+    get downlink() { return 10; }
+    get rtt() { return 50; }
+    get saveData() { return false; }
+  }
+  eventHandler(NetworkInformation.prototype, 'change');
   class StorageManager {
     async estimate() { if (!mayStore()) throw new TypeError('This document may not keep anything.'); return idb.estimate(); }
     async persisted() { return mayStore(); }
@@ -4719,7 +4753,7 @@
     MessageChannel, MessagePort, MessageEvent, BroadcastChannel, Worker, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
     ImageData, ImageBitmap, createImageBitmap, Path2D, TextMetrics, Image, Audio, Option, MutationRecord, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, MediaError,
     MutationObserver, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, PerformanceObserver, Performance, PerformanceNavigation, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, IntersectionObserver, IntersectionObserverEntry,
-    sessionStorage: sessionStorageArea, StorageEvent,
+    sessionStorage: sessionStorageArea, StorageEvent, NetworkInformation,
     ...idb.globals, ...cacheApi.globals, StorageManager,
     navigator: {
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
@@ -4728,6 +4762,8 @@
       // No plugins, and PDFs don't open in the browser.
       plugins: Object.assign(Object.create(PluginArray.prototype), { length: 0 }), mimeTypes: Object.assign(Object.create(MimeTypeArray.prototype), { length: 0 }),
       pdfViewerEnabled: false,
+      javaEnabled: () => false,
+      connection: new NetworkInformation(),
       storage: new StorageManager(),
       sendBeacon: (url, data) => { startFetch(url, { method: 'POST', body: data, mode: 'no-cors', credentials: 'include' }).catch(() => {}); return true; },
       get clipboard() { return permits.clipboard(); }, get permissions() { return permits.permissions; },
@@ -4872,6 +4908,10 @@
     setTimer: (f, ms) => addTimer(f, ms, false, [], false), clearTimer: global.clearTimeout,
   });
   delete global.__oxide_animations;
+  const matrices = global.__oxide_matrix({ parse: (css) => O.matrixOf(css), DOMException });
+  delete global.__oxide_matrix;
+  const { DOMMatrix } = matrices;
+  Object.assign(global, matrices, { WebKitCSSMatrix: DOMMatrix });
   global.__oxide_motionCame = () => { animations.came(); if (iterating) iterate(); };
   Object.assign(global, animations.globals);
   // Rules and animations scripts change are handed over together, a little later; what
@@ -4937,6 +4977,9 @@
   // The tabs this page has opened, by number and by name; and the page that opened this one.
   const tabs = new Map(), tabsByName = new Map();
   let openerWindow = null, tabCount = 0;
+  // Whatever a page gives its window as a name becomes text.
+  let windowName = '';
+  Object.defineProperty(global, 'name', { get: () => windowName, set(v) { windowName = String(v); }, enumerable: true, configurable: true });
   global.__oxide_setOpened = (name) => { openerWindow = new RemoteWindow('opener'); global.name = name; };
   global.__oxide_windowClosed = (which) => {
     const w = which ? tabs.get(which) : openerWindow;
@@ -5699,6 +5742,7 @@
   setTimeout(() => global.__oxide_mediaParsed(), 0);
   let followFragment = true;
   global.__oxide_geometry = () => {
+    if (early) watchEarly();
     if (followFragment && readyState !== 'loading') scrollToFragment(false);
     fireResize(); recheckIntersections(); recheckResizes();
   };

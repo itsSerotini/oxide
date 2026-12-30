@@ -135,10 +135,13 @@ impl Limits {
     /// The budget thread.
     fn run(&self) {
         let (mut task, mut used) = (0, Duration::ZERO);
+        // `OXIDE_SLOW=<seconds>`: where a script is that has run for so long.
+        let slow = std::env::var("OXIDE_SLOW").ok().and_then(|s| s.parse().ok()).map(Duration::from_secs_f32);
+        let mut told = Duration::ZERO;
         while !self.closed.load(SeqCst) {
             let now = self.task.load(SeqCst);
             if now != task {
-                (task, used) = (now, Duration::ZERO);
+                (task, used, told) = (now, Duration::ZERO, Duration::ZERO);
             }
             if task % 2 == 0 {
                 self.parked.store(true, SeqCst);
@@ -155,6 +158,12 @@ impl Limits {
             if self.exempt.load(SeqCst) == 0 {
                 used += t.elapsed().min(tick * 2);
             }
+            if slow.is_some_and(|s| used >= told + s)
+                && let Some(i) = self.isolate.get()
+            {
+                told = used;
+                i.request_interrupt(tell_where, std::ptr::null_mut());
+            }
             if used >= budget {
                 let _deciding = self.decide.lock().unwrap_or_else(|e| e.into_inner());
                 self.firing.store(true, SeqCst);
@@ -167,6 +176,24 @@ impl Limits {
             }
         }
     }
+}
+
+/// Writes down where the running script is.
+unsafe extern "C" fn tell_where(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void) {
+    // SAFETY: V8 calls this on the isolate's own thread, between two steps of its script.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    v8::scope!(let scope, &mut isolate);
+    // SAFETY: the two only differ in a marker for whether a context has been entered. One
+    // has: a script is running.
+    let scope = unsafe { &mut *std::ptr::from_mut(scope).cast::<v8::PinScope<'_, '_>>() };
+    let Some(stack) = v8::StackTrace::current_stack_trace(scope, 12) else { return };
+    let mut text = String::new();
+    for frame in (0..stack.get_frame_count()).filter_map(|i| stack.get_frame(scope, i)) {
+        let of = |s: Option<v8::Local<v8::String>>| s.map(|s| s.to_rust_string_lossy(scope)).unwrap_or_default();
+        let (name, file) = (of(frame.get_function_name(scope)), of(frame.get_script_name_or_source_url(scope)));
+        text += &format!("\n  {name} {file}:{}:{}", frame.get_line_number(), frame.get_column());
+    }
+    eprintln!("a script has been running for a while:{text}");
 }
 
 /// V8 calls this when garbage collection can't keep the heap under its limit; returning

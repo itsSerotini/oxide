@@ -60,6 +60,7 @@ pub use worker::{WorkerEvent, WorkerHost, WorkerInbox};
 const PRELUDE: &str = include_str!("prelude.js");
 const CSSOM: &str = include_str!("cssom.js");
 const ANIMATIONS: &str = include_str!("animations.js");
+const MATRIX: &str = include_str!("matrix.js");
 /// Scripts that take longer than this (parse, compile and run) are logged at info.
 const SLOW_SCRIPT: Duration = Duration::from_millis(100);
 /// How long the events of databases may go on before others get their turn.
@@ -205,6 +206,7 @@ impl Runtime {
             (worker::CACHES, "caches.js"),
             (CSSOM, "cssom.js"),
             (ANIMATIONS, "animations.js"),
+            (MATRIX, "matrix.js"),
             (forms::FORMS, "forms.js"),
             (permits::PERMITS, "permits.js"),
             (PRELUDE, "prelude.js"),

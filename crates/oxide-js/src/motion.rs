@@ -386,6 +386,22 @@ fn iterations(_: &mut Call) -> Result<Value> {
 }
 
 /// `easing(text)`: an easing function as CSS writes it (`null`: none).
+/// `matrixOf(css)`: what a `transform` comes to, as the six numbers of `matrix()`. Nothing if
+/// it isn't one, or if it depends on how large a box is.
+fn matrix_of(c: &mut Call) -> Result<Value> {
+    let v = oxide_css::parser::parse_values(&c.str(0)?);
+    let whole = match oxide_css::transform::transform(&v, &oxide_css::values::LengthContext::new(16.0, 16.0, (0.0, 0.0))) {
+        Some(None) => Some(oxide_css::transform::Transform::IDENTITY),
+        Some(Some(f)) => Some(f.whole()),
+        None => None,
+    };
+    let sized = whole.filter(|t| t.resolve((0.0, 0.0)) == t.resolve((1.0, 1.0)));
+    Ok(sized.map_or(Value::Null, |t| {
+        let m = t.resolve((0.0, 0.0));
+        Value::list([m.a, m.b, m.c, m.d, m.e, m.f].map(f64::from))
+    }))
+}
+
 fn easing(c: &mut Call) -> Result<Value> {
     Ok(parse_easing(&c.str(0)?).map(|e| e.to_css()).into())
 }
@@ -447,6 +463,7 @@ fn effects(_: &mut Call) -> Result<Value> {
 
 pub(crate) const NATIVES: &[(&str, Native, usize)] = &[
     ("easing", easing, 1),
+    ("matrixOf", matrix_of, 1),
     ("effect", effect, 7),
     ("effects", effects, 0),
     ("frameTime", frame_time, 0),

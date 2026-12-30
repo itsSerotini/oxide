@@ -228,8 +228,12 @@ impl Document {
         if include_self {
             self.serialize_into(node, &mut out);
         } else {
+            let raw = self.element(node).is_some_and(|e| is_raw(&e.name));
             for c in self.children(node) {
-                self.serialize_into(c, &mut out);
+                match self.node(c).text() {
+                    Some(t) if raw => out.push_str(t),
+                    _ => self.serialize_into(c, &mut out),
+                }
             }
         }
         out
@@ -263,7 +267,7 @@ impl Document {
                         continue;
                     }
                     todo.push(Step::Close(n));
-                    matches!(&*e.name, "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext")
+                    is_raw(&e.name)
                 }
                 NodeData::Text(t) => {
                     out.push_str(&t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\u{a0}', "&nbsp;"));
@@ -288,6 +292,11 @@ impl Document {
             }
         }
     }
+}
+
+/// Elements whose text is taken as it stands: `&` and `<` mean nothing in it.
+fn is_raw(name: &str) -> bool {
+    matches!(name, "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext")
 }
 
 fn sync_cached(e: &mut ElementData, changed: &str) {
@@ -341,5 +350,10 @@ mod tests {
         assert_eq!(d.serialize(div, true), "<div><p class=\"x\">a &amp; <b>b</b></p><br>tail</div>");
         d.set_text_content(div, "<plain>");
         assert_eq!(d.serialize(div, false), "&lt;plain&gt;");
+        // What a script says is given as it is: pages take it from there to run it.
+        d.set_inner_html(div, "<script>a && b < c</script>");
+        let script = d.children(div).next().unwrap();
+        assert_eq!(d.serialize(script, false), "a && b < c");
+        assert_eq!(d.serialize(div, false), "<script>a && b < c</script>");
     }
 }

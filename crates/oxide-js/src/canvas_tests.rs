@@ -63,8 +63,8 @@ fn page(html: &str, shelf: Shelf) -> (Runtime, Arc<Shelf>) {
     r.eval(
         "var $ = (id) => document.getElementById(id), x = c.getContext('2d');
          var at = (X, Y, ctx = x) => ctx.getImageData(X, Y, 1, 1).data.join();
-         var name = (f) => { try { f(); return 'ok' } catch (e) { return e.name } };
-         var reads = (cv = c) => [name(() => cv.getContext('2d').getImageData(0, 0, 1, 1)), name(() => cv.toDataURL()), name(() => cv.toBlob(() => {}))].join();
+         var nameOf = (f) => { try { f(); return 'ok' } catch (e) { return e.name } };
+         var reads = (cv = c) => [nameOf(() => cv.getContext('2d').getImageData(0, 0, 1, 1)), nameOf(() => cv.toDataURL()), nameOf(() => cv.toBlob(() => {}))].join();
          var sub = (w, h) => { const e = document.createElement('canvas'); e.width = w; e.height = h; return e };",
     )
     .unwrap();
@@ -134,18 +134,18 @@ fn what_is_no_picture_yet_draws_nothing() {
     );
     check(
         &mut r,
-        "name(() => x.drawImage($('none'), 0, 0)) + name(() => x.createPattern($('none'), ''))",
+        "nameOf(() => x.drawImage($('none'), 0, 0)) + nameOf(() => x.createPattern($('none'), ''))",
         "InvalidStateErrorInvalidStateError",
     );
     check(
         &mut r,
-        "[null, {}, 'x', document.body].map((v) => name(() => x.drawImage(v, 0, 0))).join()",
+        "[null, {}, 'x', document.body].map((v) => nameOf(() => x.drawImage(v, 0, 0))).join()",
         "TypeError,TypeError,TypeError,TypeError",
     );
-    check(&mut r, "name(() => x.drawImage(sub(0, 5), 0, 0)) + name(() => x.drawImage(c, 0))", "InvalidStateErrorTypeError");
+    check(&mut r, "nameOf(() => x.drawImage(sub(0, 5), 0, 0)) + nameOf(() => x.drawImage(c, 0))", "InvalidStateErrorTypeError");
     check(
         &mut r,
-        "name(() => new ImageBitmap()) + name(() => new CanvasPattern()) + name(() => x.createPattern(c, 'both'))",
+        "nameOf(() => new ImageBitmap()) + nameOf(() => new CanvasPattern()) + nameOf(() => x.createPattern(c, 'both'))",
         "TypeErrorTypeErrorSyntaxError",
     );
 }
@@ -273,10 +273,10 @@ fn image_bitmaps() {
     // It goes nowhere where that could be forgotten: not to a worker, a frame or a copy.
     check(
         &mut r,
-        "[name(() => structuredClone(out.far)), name(() => postMessage(out.quad, '*')), name(() => new MessageChannel().port1.postMessage({ a: [out.far] }))].join()",
+        "[nameOf(() => structuredClone(out.far)), nameOf(() => postMessage(out.quad, '*')), nameOf(() => new MessageChannel().port1.postMessage({ a: [out.far] }))].join()",
         "DataCloneError,DataCloneError,DataCloneError",
     );
-    check(&mut r, "out.quad.close(); out.quad.close(); out.quad.width + name(() => x.drawImage(out.quad, 0, 0))", "0InvalidStateError");
+    check(&mut r, "out.quad.close(); out.quad.close(); out.quad.width + nameOf(() => x.drawImage(out.quad, 0, 0))", "0InvalidStateError");
 }
 
 /// Workers have no canvases, and nothing that makes a picture into pixels.
@@ -285,7 +285,7 @@ fn odd_numbers_and_forged_ones() {
     let (mut r, _) = page("<img id=i src=/red.png>", Shelf::default());
     check(
         &mut r,
-        "[1e30, -1e30, NaN, Infinity].map((v) => name(() => { x.getImageData(v, v, 2, 2); x.putImageData(x.createImageData(2, 2), v, v) })).join()",
+        "[1e30, -1e30, NaN, Infinity].map((v) => nameOf(() => { x.getImageData(v, v, 2, 2); x.putImageData(x.createImageData(2, 2), v, v) })).join()",
         "ok,ok,ok,ok",
     );
     // Sizes that aren't those of the data, and lists of stops that say they are longer.
