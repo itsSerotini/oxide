@@ -795,12 +795,29 @@ How it is built and what was checked: HANDOFF §6x. What is left: `NEXT_STEPS.md
 | 27-f (in part) | Oxide in `winget` | The manifests are made and checked; nothing was submitted |
 | 27-g ✅ | A script tries the whole way | `release/try.ps1`. Tried in a folder of its own, not yet in Windows Sandbox |
 
+### Phase 28 as it was done (2026-12-30) — faster starts, less memory
+
+How it is built, all numbers and what was checked: HANDOFF §6y. What is left: `NEXT_STEPS.md`, 28-A to 28-G.
+
+| # | Part | Result |
+|---|---|---|
+| 28-1 ✅ | V8 starts from a snapshot, compiled scripts are kept | Oxide's scripts are ready in 3 ms instead of 14; a page process starts in 19 ms instead of 32. YouTube's main script compiles in 50 ms on a second visit instead of 200. Its visits as a whole vary more than that |
+| 28-2 ✅ | HTTP/3, and connections opened ahead | YouTube and Cloudflare come over it. A network that blocks it costs no time |
+| 28-3 ✅ (17-B) | Memory of open pages | 230 to 370 MB less for each window. Most of it was room the graphics driver and the heap held without using it. Scrolling and small changes didn't get slower |
+| 28-a ✅ | Tabs put to sleep by hand | Those in other workspaces slept already |
+| 28-b ✅ (17-H) | Endless little animations are drawn less often | Wikipedia's dot: 8% of a core instead of 18% |
+| 28-c ✅ (13-4) | Forced layouts know the page's own fonts | As widths of Latin letters. Canvas text still estimates |
+| 28-d (in part; 17-C, 14-A) | Less work after a small change | The layout takes 6 to 7 ms instead of 9 to 11 on Wikipedia. The whole document still goes from one process to the other |
+| 28-e ✅ | Several `Vary` variants; answers to CORS questions are kept | |
+| 28-f ✅ | `zstd` | With a decoder in Rust |
+| 28-h ✅ (17-G) | Up to four parts that move at once keep their picture | 10% of the window is painted instead of 61%. No time gained on a fast graphics card |
+
 ## Milestone 4 — Performance (interleave with 2–3)
 
 Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low memory per tab.
 
 - ✅ **Incremental restyle** after DOM mutations and a Bloom filter for descendant selectors (Phase 17), and layout that keeps what stays the same.
-- ✅ **Large JavaScript (found in Phase 8):** V8 (Phase 11) compiles lazily; YouTube's whole results page takes 1.6 s of page-thread time. Left: a startup snapshot of the prelude (7–10 ms per page) and caching compiled code per script.
+- ✅ **Large JavaScript (found in Phase 8):** V8 (Phase 11) compiles lazily; YouTube's whole results page takes 1.6 s of page-thread time. A startup snapshot, and compiled scripts that are kept, since Phase 28.
 - **Large CSS:** YouTube's 3.8 MB now parses and styles in ~150 ms (measured 2026-12-18), down from the ~2 s noted earlier; re-measure before working on it. `cssparser` is still pinned and unused.
 - **Compositor:** ✅ damage tracking and a kept picture that scrolling moves (Phase 17). Mipmaps since Phase 22. Left: an image atlas.
 - ✅ **Benchmarks:** `crates/oxide-bench` (Phase 10): criterion benches for parse, cascade, restyle, layout and JavaScript on generated fixtures, run once in CI.
@@ -808,7 +825,7 @@ Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low m
 ## Milestone 5 — Remaining items from the original vision
 
 These are in `original-prompt.md` and not built yet:
-- **Network:** HTTP/3 (`quinn`/`h3`), the content blocker (`adblock`), DNS prefetch.
+- **Network:** ✅ HTTP/3 and DNS prefetch (Phase 28), ✅ the content blocker.
 - **Browser features:** ✅ downloads (Phase 16), ✅ IndexedDB (Phase 24); left: picture-in-picture, tab hover previews.
 - **Testing:** ✅ (Phase 14) a **WPT subset runner**, starting with `css/`, `html/syntax` and `dom/` tests that the headless `--dump --js` path can already run.
 - **Platforms:** macOS and Linux builds and packaging (`.icns`, `.desktop`), and an installer.

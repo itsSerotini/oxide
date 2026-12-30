@@ -1,6 +1,6 @@
-# Oxide — Handoff after Phase 27
+# Oxide — Handoff after Phase 28
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; Phase 25 (private windows, permissions, passwords) is in §6v; Phase 26 (modern CSS) is in §6w; Phase 27 (the installer, updates by themselves) is in §6x; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; Phase 25 (private windows, permissions, passwords) is in §6v; Phase 26 (modern CSS) is in §6w; Phase 27 (the installer, updates by themselves) is in §6x; Phase 28 (faster starts, less memory) is in §6y; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
 Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17, §6o, §1, §3.1 and §8 for Phase 18, §6p, §1 and §8 for Phase 19's first part, §6q for Phase 20 and §6r for Phase 21. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
@@ -8,15 +8,15 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 
 ## 1. Project snapshot & current status
 
-**What works end to end:** type a URL, or pass it on the command line. Oxide fetches it over HTTPS (HTTP/1.1 or HTTP/2), decodes the charset, parses the HTML5 into an arena DOM and fetches stylesheets and `@import`s concurrently. It then runs the cascade (parallel selector matching, `::before`/`::after`), builds the box tree and lays out block, inline, float, flex, table and positioned content. The result is a display list painted with wgpu inside the framed viewport. Images stream in after first paint and trigger a relayout. `<video>` and `<audio>` play via MSE, MP4 and WebM with hardware-isolated OS decoding, WASAPI audio output and fullscreen. Pages can start dedicated Web Workers, and CSS transitions, `@keyframes` animations and `element.animate()` run (§6n). Links show hover feedback and navigate, and files are saved. Ads and trackers are blocked. Scrolling is smooth. Nearly everything about the browser can be set on `oxide://settings` (§6o).
+**What works end to end:** type a URL, or pass it on the command line. Oxide fetches it over HTTPS (HTTP/1.1, HTTP/2 or HTTP/3), decodes the charset, parses the HTML5 into an arena DOM and fetches stylesheets and `@import`s concurrently. It then runs the cascade (parallel selector matching, `::before`/`::after`), builds the box tree and lays out block, inline, float, flex, table and positioned content. The result is a display list painted with wgpu inside the framed viewport. Images stream in after first paint and trigger a relayout. `<video>` and `<audio>` play via MSE, MP4 and WebM with hardware-isolated OS decoding, WASAPI audio output and fullscreen. Pages can start dedicated Web Workers, and CSS transitions, `@keyframes` animations and `element.animate()` run (§6n). Links show hover feedback and navigate, and files are saved. Ads and trackers are blocked. Scrolling is smooth. Nearly everything about the browser can be set on `oxide://settings` (§6o).
 
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **1,175 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **1,205 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 27) | net 69 (+1 ignored) · html 24 + 17 · css 115 · layout 119 · gfx 15 · media 44 · pass 56 · setup 33 + 1 + the whole way · core 189 + 50 (page thread, sandbox, stored data) · ui 200 · js 205 · bench 4 · wpt 5 · oxide (bin) 28 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 59,354 of the 85,640 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 28) | net 84 (+1 ignored) · html 24 + 17 · css 116 · layout 119 · gfx 16 · media 44 · pass 56 · setup 33 + 1 + the whole way · core 193 + 50 (page thread, sandbox, stored data) · ui 201 · js 212 · bench 4 · wpt 5 · oxide (bin and processes) 30 |
+| `cargo run --release -p oxide-wpt` | web platform tests: 59,625 of the 85,640 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -2049,21 +2049,82 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 
 ### The design
 
-**The snapshot (28-1).** Every page and worker ran 630 KB of Oxide's own scripts before its first line: 24.5 ms (7–10 ms in Phase 11, when there were fewer web APIs).
-- `oxide-js/build.rs` runs these scripts once, while Oxide is built, and keeps the heap they leave: one context for pages, one for workers. It uses the very V8 library the program links, so the two always fit. The snapshot is part of `oxide.exe`: no file that could be missing, old or swapped, nothing new for installed copies, and Windows shares its memory between all page processes.
+**The snapshot (28-1).** Every page and worker ran 630 KB of Oxide's own scripts before its first line: about 14 ms on a quiet computer, 24 ms on a busy one (7–10 ms in Phase 11, when there were fewer web APIs).
+- `oxide-js/build.rs` runs these scripts once, while Oxide is built, and keeps the heap they leave: one context for pages, one for workers. It uses the very V8 library the program links, so the two always fit. The snapshot (2.2 MB) is part of `oxide.exe`: no file that could be missing, old or swapped, nothing new for installed copies, and Windows shares its memory between all page processes.
 - While it is made there is no page. So Oxide's scripts may ask the natives nothing as they load: what depends on the page is done in `__oxide_begin()`, which runs in each new realm. A native that is called too early fails the build.
 - Natives are in the snapshot by their place in `natives.txt`. If that list, the version of V8 or its flags don't match, the scripts are run as before.
 
 **Compiled scripts are kept (28-1).** V8 believes what is in its code cache: whoever can write there runs what they like. A page's process may be taken over by the page, so it never writes, and is never asked.
-- The browser gives a script's text, as it came from the network, to a **process of its own** that only compiles (`oxide --compile`): the same sandbox as a page's, one script, then it ends. A script that breaks the compiler gets no further than its own entry.
+- The browser gives a script's text, as it came from the network, to a **process of its own** that only compiles (`oxide --compile`): the same sandbox as a page's, one script, then it ends. It does so 4 s after the script came, so that the page has loaded by then. A script that breaks the compiler gets no further than its own entry.
 - An entry belongs to the exact text (SHA-256), whether it is a module, the site at the top (like cookies, so that no site can measure what another one had loaded), Oxide's version, V8's version and flags. A SHA-256 over the code is checked before use, and V8 checks version, flags and length again. What doesn't fit is compiled as before.
-- It is kept as rows of the HTTP cache (`Cache/http.db`), under keys no address can have: limits, "clear data" and older versions of Oxide treat them like any other entry, without a new file or format. Only scripts that may be cached themselves. Private windows keep none.
+- It is kept as rows of the HTTP cache (`Cache/http.db`), under keys no address can have, up to 96 MB: "clear data" and older versions of Oxide treat them like any other entry, without a new file or format. Only scripts from 24 KB to 16 MB that may be cached themselves. Private windows keep none.
 
-**HTTP/3 (28-2).** `quinn` and `h3`, with the certificate checks and roots of the other connections. A server is asked over it only after it said so (`Alt-Svc`) over a connection that was checked, for the same host. It goes in where a request that already passed the blocker, the HTTPS rule, cookies and the cache is sent, so all of these hold. While nobody knows whether UDP gets through, the ordinary way starts a moment later and the first answer counts; where it failed it is left alone for a while.
+**HTTP/3 (28-2).** `quinn` and `h3`, with the certificate checks and roots of the other connections.
+- A server is asked over it only after it said so (`Alt-Svc`) over a connection that was checked, for the same host and port, at the address that said it: a page can't send Oxide anywhere this way. Offers are in memory only.
+- It goes in where a request that already passed the blocker, the HTTPS rule, cookies and the cache is sent, so all of these hold.
+- The connection is opened **beside** the ordinary one, and requests move to it once it stands. So a network that lets no UDP through costs nothing: nobody waits. Only where one stood before does a new one get 150 ms. One that dies on the way is given up after 3 s without an answer, and requests that may be sent twice go over TCP again. A host where it failed is left alone for 5 minutes to an hour; after four such hosts it is taken for blocked everywhere.
+- Closed after 60 s without use.
 
-**Connections ahead (28-2).** `preconnect`, `dns-prefetch` and `preload` in the page's own HTML, seen by the browser: with the same rules as a request the page makes.
+**Ahead of time (28-2).** `preconnect`, `dns-prefetch`, `preload` and `modulepreload` in the page's own HTML, seen by the browser: with the same rules (addresses, blocker, cookies, partitions) as a request the page makes, so a site learns no more from them than from an `<img>`. At most 8 connections and 24 files for a page. Scripts are fetched beside the style sheets now, not after them.
 
-**Memory (28-3).** Measured first: what holds it, then the biggest parts.
+**Memory (28-3).** Measured first. The most was in the browser's process and had little to do with pages:
+- **Graphics memory** was taken in blocks of 64 to 256 MB. Small blocks (`MemoryHints::MemoryUsage`) are 175 MB less, for each window.
+- **The heap** (mimalloc) took whole pages of 64 KB and more at once, used or not. Now it takes memory as it fills (`thrifty_heap()` in `main.rs`; the option is asked for by its number, and a test checks that it is still the one meant): 50 to 120 MB less.
+- **Kept twice:** a page's first document, styles and scripts stayed with its broker for as long as the page was open, and the HTTP cache held bodies in memory that were on the disk as well. Bodies over 128 KB are on the disk only, where there is one.
+
+### The small fixes
+- **28-a, sleep.** Tabs in other workspaces slept already: the clock looks at all of them. New is doing it by hand (*Put to Sleep* in a tab's menu, a command, a shortcut of one's own). `Browser::can_sleep` says which tabs may.
+- **28-b, calm.** An endless animation of something up to 96 px moves 30 times a second, one that turns or moves 60 times (`calmly()` in `oxide-css/src/animate.rs`). *Look → Motion → Draw little endless animations less often* turns it off.
+- **28-c, forced layouts** measure with the widths of the page's own fonts (`FontWidths`: Latin letters, up to 64 fonts), which the browser tells the page's process. The fonts themselves stay out of it. Canvas `measureText` still estimates.
+- **28-d, small changes.** Two styles that are the same one aren't compared any more, and anonymous boxes share theirs.
+- **28-e, the cache** keeps an answer for each kind of request (`Vary`): the newest under the address, the others under keys of their own, which older versions never ask for. Answers to CORS questions are kept for as long as the server says, two hours at most (5 s if it says nothing), for the site at the top, the origin, the address and with or without cookies; in memory (`preflight.rs`).
+- **28-f, `zstd`:** `ruzstd` decodes it, in Rust. The usual library is C, and what comes from the network is decoded in the browser's process. A body may refer back 8 MB at most, as RFC 9659 says.
+- **28-h, moving parts:** up to four that don't overlap keep their picture, each its own way (`damage.rs`).
+
+### New crates
+
+| Crate | Licence | Why |
+|---|---|---|
+| `quinn`, `h3`, `h3-quinn` | MIT / Apache-2.0, MIT | HTTP/3, on the `rustls` that is there already |
+| `ruzstd` | MIT | `zstd` in Rust |
+
+### Lessons
+- What a page seems to cost may be the graphics driver's. Half of what Phase 28 gave back was neither page nor picture, but room in blocks nobody used.
+- A page of 10 MB of scripts says little about small savings: YouTube's visits differ by more than a second from one to the next. The compiling of each script, which the log shows, says it at once.
+- `slow script … kept=true` in the log is the way to see whether kept code was used.
+
+### Measured
+
+Oxide 0.3.1 against the end of the phase, in turn, on the same evening. Phase 29 was being built on the same computer during some of it.
+
+| | 0.3.1 | Now |
+|---|---|---|
+| A page's scripts are ready (30 times, three runs) | 14.6, 14.6, 14.1 ms | 2.9, 2.9, 3.2 ms |
+| The same, for the first page of a process | 24.6, 19.7, 21.5 ms | 8.1, 6.1, 6.0 ms |
+| A new page process | 33.1, 31.5, 31.0 ms | 18.5, 19.0, 19.0 ms |
+| A worker | 39.0, 39.0, 38.5 ms | 21.0, 23.0, 20.9 ms |
+| YouTube's main script (9.6 MB) on a second visit: compiled in | 229, 179 ms | 55, 50 ms |
+| … and run in | 268, 213 ms | 173, 175 ms |
+| Memory of a window with example.com (private, two runs) | 505, 523 MB | 277, 282 MB |
+| … Hacker News | 547, 550 MB | 314, 312 MB |
+| … Wikipedia | 1,019, 978 MB | 659, 645 MB |
+| … YouTube's results | 1,294, 1,282 MB | 972, 960 MB |
+| Wikipedia at rest, with its dot | 18.1% of a core | 8.0% |
+| A small change on Wikipedia, laid out in (median of six kinds, two runs) | 10.9, 9.3 ms | 7.2, 5.9 ms |
+| Scrolling Wikipedia, a frame (median; 99%) | 0.33, 0.28 ms; 0.64, 0.87 | 0.30, 0.29 ms; 0.63, 0.73 |
+| Three lists that scroll at once: painted again | 61% of the window | 10% |
+| Browser start, until the first picture (median) | 0.92 s | 0.87 s |
+| `oxide.exe` / packed | 83.1 / 32.7 MB | 87.2 / 33.9 MB |
+
+- **A visit to YouTube as a whole** got faster by less than it varies: all results after 2.3–2.7 s before and 2.7 s now in one series, 2.8–4.6 s and 2.9–5.7 s in another. An earlier series on a quiet computer had 2.49/2.54/2.59 s before and 2.23/2.40/2.57 s after. Its network is what takes the time.
+- **A page that uses kept code** takes 40–60 MB more at its peak: the code comes whole, where V8 would have compiled only what runs.
+- **HTTP/3:** 28 of 69 files on YouTube came over it, 46 of 48 on Cloudflare's site. Wikipedia offers none.
+- **Three lists at once** take the same time on this graphics card (0.4 ms); it should matter on slower ones, which weren't tried.
+
+### Checked
+- 1,205 tests, clippy, Rust 1.91, the benches once. Among them: kept code that was changed, cut short, or made for another text or version; a compile process that isn't confined; a snapshot of something else, and starts without one; servers over HTTP/3 that go silent, that no UDP gets through to, or that have a wrong certificate; `zstd` that is broken, cut short, asks for 2 GB of window or grows without end.
+- Web platform tests: 59,625 of 85,640 subtests, 271 more than before, and nothing that passed stopped. The list of expectations wasn't changed: some depend on how fast the computer is.
+- **Blocked UDP** was tried with servers on this computer that refuse it and that swallow it, not on a real network that does.
 
 ---
 
@@ -2142,7 +2203,7 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ### 8.1 Next steps
 
-[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 21 on: one big thing and several small fixes per phase. The limits listed in §6c–§6x have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
+[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 21 on: one big thing and several small fixes per phase. The limits listed in §6c–§6y have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
 
 ### 8.2 Attention points (gotchas)
 
@@ -2207,7 +2268,7 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 - **Phase 8 debugging recipes.** `--dump --js --eval` runs in the live page after it settles; give slow pages `--settle 45000 --timeout 240` (settled means no new DOM snapshot for that long, and YouTube publishes nothing during its ~20 s compile). YouTube catches errors inside its scheduler (`yt.logging.errors.log`): if something silently doesn't render, call the component's method from `--eval` to surface the error. A temporary `console.log(new Error().stack)` in the prelude finds who sets an attribute; don't commit it. Fetch the site's scripts with curl to read code at an error's `line:col`. The renderer logs each classic script's size and parse, compile and run time ("slow script" at info when over 100 ms, else "script" at debug).
 - **Answer feature tests for what is implemented.** `CSS.supports`, `canPlayType`, missing interfaces: pages pick code paths from them, and claiming support for something Oxide doesn't render (clip-path, transitions) sends them down paths that wait forever (YouTube's guide waited for `transitionend`).
 - **Interfaces belong on their prototypes.** Polyfills (ShadyDOM, Polymer) read and patch descriptors on specific interface prototypes, and some only define a method when the base lacks it. New element members go on the interface that has them in the spec (`give`/`reflect` in the prelude), not on `Element.prototype`.
-- **`Vary` keeps one variant per URL.** Requests that alternate between variants (for example a document and an image at one URL) refetch each time. Store several variants if that shows up in practice.
+- **Oxide's own scripts run while it is built** (§6y): nothing of a page is there yet. What asks a native belongs in `__oxide_begin()`, and a new native changes `natives.txt`.
 - **`restyle_for_state` (incremental hover/focus restyle)** doesn't cover state selectors that reach siblings (`a:hover + b`). Those need a full `compute_styles`.
 - **Google search** first serves a JS check page; Oxide now runs it to the end, and Google then answers with a 429 `/sorry` page whose reCAPTCHA widget renders in an iframe. Don't try to disguise Oxide (user-agent spoofing, faking fingerprints) or otherwise get around bot detection. The legitimate path is letting the user solve the captcha in the app (its worker runs since Phase 10).
 - **Debugging pages headless:**

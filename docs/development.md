@@ -107,6 +107,19 @@ All third-party dependencies are pinned once in the root [`Cargo.toml`](../Cargo
 
 A build of your own never looks for updates: it knows no key and no address. `release\try.ps1` makes two that do, with a key of their own and a server on your computer, and tries installing, updating, going back and removing in a folder of its own. `oxide --self-test` is what the setup program asks a new version before anyone uses it: it shows a page to itself, without a window or a profile, and ends with 0 if that went well.
 
+## Measuring
+
+Build with `cargo build --release -p oxide -p oxide-bench --examples --bins`: the examples start the `oxide.exe` beside them. Measure two builds in turn and several times, with nothing else building.
+
+| Example | What it measures |
+|---|---|
+| `starts` | How long a page, its process and a worker take to start |
+| `page_load <url> <selector> <count> [profile]` | A visit. With the same profile twice, the second one has a cache |
+| `scroll [url] [seconds]` | Frames while scrolling; `--parts`, `--moving`, and `--compare` checks that nothing is painted wrong |
+| `changes <url>` | Small changes of a page |
+
+`OXIDE_LOG=info` shows how long each large script took to compile and run, and whether it was kept (`slow script … kept=true`).
+
 ## Updating V8
 
 V8 gets security fixes about once a month, and a browser should follow them. On the third of each month (or when started by hand: *Actions → V8 update → Run workflow*) a GitHub workflow looks for a newer release, does steps 1 to 3 below, and leaves the result on a branch `v8-update/<version>` with a summary in its commit message, whether the checks passed or not. It merges nothing: steps 4 to 6 and the merge are for a person. A red run means that a check failed. To update by hand:
@@ -116,4 +129,4 @@ V8 gets security fixes about once a month, and a browser should follow them. On 
 3. Run `cargo update -p v8`, `cargo test --workspace`, clippy, the web platform tests and `cargo +1.91 check --workspace --all-targets`. The crate declares no minimum Rust version, so an update can raise it.
 4. Try without `--no-turboshaft-loop-unrolling` in `crates/oxide-js/src/engine/v8/platform.rs`: if `the_time_limit_stops_every_kind_of_loop` passes, V8 fixed that bug and the flag can go.
 5. Check that [`licenses/V8.txt`](../licenses/V8.txt) still covers what the library contains, and update the version in it.
-6. Load a few real sites, and play a video.
+6. Load a few real sites, and play a video. The snapshot of Oxide's own scripts is made anew by the build, and what was kept of the scripts of sites no longer counts: nothing to do for either.
