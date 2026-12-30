@@ -95,9 +95,10 @@ Phases 1 to 27 are done; the new installer and the automatic updates came with 0
 | Phase | What it brings |
 |---|---|
 | **28** | **Faster starts, less memory:** scripts that needn't be compiled again, HTTP/3 |
-| **29** | **Video and previews:** a video in a small window above all others, and a look at a tab by pointing at it |
-| **30** | **For everyone:** screen readers, right-to-left text, printing and PDF, reader mode, Oxide in other languages |
-| **31–36** | **AI-Ready:** see below |
+| **29** | **Overall internet compatibility:** most sites look right. 50 popular sites are compared with another browser and repaired, and Oxide learns the CSS that is still missing |
+| **30** | **Video and previews:** a video in a small window above all others, and a look at a tab by pointing at it |
+| **31** | **For everyone:** screen readers, right-to-left text, printing and PDF, reader mode, Oxide in other languages |
+| **32–37** | **AI-Ready:** see below |
 
 **Also thought of, without a date:** an Oxide Account that keeps passwords the same on several computers (the groundwork is there, the service isn't), more password managers, extensions and WebGL.
 
