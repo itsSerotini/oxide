@@ -122,3 +122,5 @@ A version on trial keeps each database as it was before it changes its format (H
 has to keep a copy, too.
 
 Browsers before 0.3.0 start the new package from Oxide's own `Updates\` folder, and wait for it with `--update`. A trial of that way has to start it from there, too: 0.3.0 was tried from another folder, and the fault it had there showed only once it was published. `tests/whole_way.rs` does it right.
+
+Scripts close a trial window by its title, `Oxide`, with `WM_CLOSE`. `taskkill` without `/F` can miss a minimized one, and the window library keeps a visible helper window without a title: closing that one does nothing.

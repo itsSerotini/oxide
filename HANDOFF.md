@@ -2032,7 +2032,7 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 - 1,175 tests, clippy, Rust 1.91, the benches once. `crates/oxide-setup/tests/whole_way.rs` drives the setup program itself: installing, an update as 0.1.0 and 0.2.0 ask for it, one that fails its self-test, one that ends badly, an unsigned one, going back, removing. The tests of `install.rs` stop after every single step, as a power cut would, and go on from there.
 - Web platform tests: nothing that passed stopped. This run counted 59,088 of 85,640, 1,192 more than Phase 26 wrote down. Nothing in this phase touches pages: it is as with the pages under §6w that depend on how fast the computer is.
 - **The whole way with two real builds** (`release/try.ps1`, off-screen, in a folder of its own), beginning with 0.2.0's setup program: the update was found 45 s after the start, only the patch was downloaded, the new version was in place at once after the window was closed, proved itself 30 s later and kept the tabs. Ended by force in its first seconds, the one before was back and open within a second.
-- **Not tried:** GitHub, a person with a screen reader (the names and roles were read by UI Automation), a real metered connection, a real full disk or power cut (27-B to 27-E).
+- **Not tried:** a person with a screen reader (the names and roles were read by UI Automation), a real metered connection, a real full disk or power cut (27-B, 27-E).
 
 | Measured | |
 |---|---|

@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-30):** Phases 1–27 are done, except for macOS and Linux (see the end). Oxide 0.3.0 is [published](https://github.com/itsSerotini/oxide/releases) for Windows, with everything up to Phase 27; 0.3.1 corrects the end of the update from 0.1.0 and 0.2.0. The user chose that number on 2026-12-28; the marks of the later releases moved with it. 0.3.0 comes next: the first with the new installer (2026-12-30).
+**Where it stands (2026-12-30):** Phases 1–27 are done, except for macOS and Linux (see the end). Oxide 0.3.1 is [published](https://github.com/itsSerotini/oxide/releases) for Windows, with everything up to Phase 27. It corrects the end of the update from 0.1.0 and 0.2.0, which 0.3.0 reported as failed. The user chose the number 0.3.0 on 2026-12-28; the marks of the later releases moved with it.
 
 ## How the plan works
 
@@ -161,9 +161,9 @@ Done on 2026-12-29, with all nine small fixes: [docs/history.md](docs/history.md
 
 ## Phase 27: A modern installer, and updates by themselves ✅ 📦
 
-Done on 2026-12-30, with the small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6x how it works. 0.3.0 can be made. What must not break: 0.1.0 and 0.2.0 find new versions only through `OxideUpdate.txt`, so that file stays with every release (`release/README.md`).
+Done on 2026-12-30, with the small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6x how it works. Published as 0.3.0 and 0.3.1. Both real ways through GitHub were tried on 2026-12-30: 0.3.0 got 0.3.1 by itself with the 427 KB patch, and 0.2.0 became 0.3.1 after *Restart*, without a message (20-A, 27-C). What must not break: 0.1.0 and 0.2.0 find new versions only through `OxideUpdate.txt`, so that file stays with every release (`release/README.md`).
 
-**For the user, before 0.3.0:**
+**For the user:**
 
 | # | What |
 |---|---|
@@ -174,8 +174,6 @@ What is left:
 
 | # | What |
 |---|---|
-| 20-A | The real update from GitHub, once more with 0.3.1. On 2026-12-30 a published 0.2.0 found 0.3.0 by itself, checked it and became it, but the setup program then said that it had failed: it couldn't delete the package it was running from |
-| 27-C | An update by itself through GitHub: from 0.3.0 to the version after it, with a patch |
 | 27-D | `winget` (27-f): the manifests are ready. Handing them in is a step in public that the user decides on; whether they take a package without a certificate isn't known |
 | 27-E | A real metered connection, a full disk and a real power cut weren't tried: only what the code does when it is told of them, or stops between any two steps |
 | 27-F | Whoever never closes Oxide hears of a new version after three days, and has to press *Restart*. What was typed into pages is lost then; keeping it would need forms to be saved |
