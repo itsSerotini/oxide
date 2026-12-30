@@ -596,3 +596,21 @@ fn addresses_that_nobody_can_change_on_the_way() {
         assert_eq!(crate::is_secure(&url::Url::parse(url).unwrap()), secure, "{url}");
     }
 }
+
+#[test]
+fn a_form_that_lacks_something_says_so_and_is_not_sent() {
+    let sent = |form: &str, button: &str| {
+        let mut r = page(&format!("<form action=/go {form}><input name=q required value=''><button id=b {button}>Go</button></form>"));
+        run(
+            &mut r,
+            "window.seen = []; document.querySelector('form').addEventListener('submit', () => seen.push('submit')); document.querySelector('input').addEventListener('invalid', () => seen.push('invalid')); document.getElementById('b').click();",
+        );
+        let asked = r.take_requests();
+        let complains = asked.iter().filter(|q| matches!(q, HostRequest::Complain { text, .. } if !text.is_empty())).count();
+        let goes = asked.iter().filter(|q| matches!(q, HostRequest::Navigate(_))).count();
+        (r.eval("seen.join()").unwrap(), complains, goes)
+    };
+    assert_eq!(sent("", ""), ("invalid".into(), 1, 0));
+    assert_eq!(sent("novalidate", ""), ("submit".into(), 0, 1));
+    assert_eq!(sent("", "formnovalidate"), ("submit".into(), 0, 1));
+}

@@ -162,6 +162,18 @@ fn open_picker(c: &mut Call) -> Result<Value> {
     Ok(Value::Undefined)
 }
 
+/// `complain(id, text)`: the browser says at this field what is wrong with it.
+fn complain(c: &mut Call) -> Result<Value> {
+    if let Some(node) = id_arg(c, 0) {
+        let text = c.str(1)?.chars().take(300).collect();
+        with(|st| {
+            st.requests.retain(|r| !matches!(r, HostRequest::Complain { .. }));
+            st.requests.push(HostRequest::Complain { node, text });
+        });
+    }
+    Ok(Value::Undefined)
+}
+
 /// `recentlyUsed()`: whether the user did something in the page just now.
 fn recently_used(_: &mut Call) -> Result<Value> {
     Ok(with(|st| st.acted.is_some_and(|t| t.elapsed() < RECENT)).into())
@@ -283,6 +295,7 @@ pub(crate) const NATIVES: &[(&str, Native, usize)] = &[
     ("sliderAt", slider_at, 2),
     ("sliderBy", slider_by, 2),
     ("openPicker", open_picker, 1),
+    ("complain", complain, 2),
     ("recentlyUsed", recently_used, 0),
     ("valueKept", value_kept, 1),
     ("isInert", is_inert, 1),

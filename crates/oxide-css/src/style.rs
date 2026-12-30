@@ -4256,6 +4256,43 @@ mod tests {
         assert_eq!(a.text_decoration_line, DECORATION_UNDERLINE);
     }
 
+    /// What `getComputedStyle` says of an element with these declarations.
+    fn said(declared: &str, names: &[&str]) -> Vec<String> {
+        let (d, s) = styles("<div id=a>x</div>", &format!("#a {{ {declared} }}"));
+        let of = |n: &&str| crate::serialize::property(by_id(&d, &s, "a"), n, &Default::default()).unwrap_or_default();
+        names.iter().map(of).collect()
+    }
+
+    #[test]
+    fn the_order_of_font_and_its_parts_counts() {
+        let all = ["font-size", "font-weight", "line-height"];
+        assert_eq!(said("font: 700 20px/30px Arial; font-weight: 400", &all), ["20px", "400", "30px"]);
+        assert_eq!(said("font-size: 40px; font: 700 20px/30px Arial", &all), ["20px", "700", "30px"]);
+        assert_eq!(said("font: 700 20px/30px Arial; font-size: 2em", &all), ["32px", "700", "30px"]);
+    }
+
+    #[test]
+    fn a_fixed_width_font_alone_is_smaller() {
+        let (d, s) =
+            styles("<pre id=a></pre><pre id=b></pre><pre id=c></pre>", "#b { font-family: Consolas, monospace } #c { font-size: 16px }");
+        assert_eq!(["a", "b", "c"].map(|i| by_id(&d, &s, i).font_size), [13.0, 16.0, 16.0]);
+    }
+
+    #[test]
+    fn prefixes_of_other_browsers_are_understood() {
+        let names = ["user-select", "box-sizing", "position", "background-image"];
+        let got = said(
+            "-webkit-user-select: none; -webkit-box-sizing: border-box; position: -webkit-sticky; background: -webkit-linear-gradient(red, blue)",
+            &names,
+        );
+        assert_eq!(got[..3], ["none", "border-box", "sticky"]);
+        // Nothing is around the screen that would be in the way.
+        assert_eq!(
+            said("padding: env(safe-area-inset-top, 7px) calc(3px + env(who-knows, 4px))", &["padding-top", "padding-left"]),
+            ["0px", "7px"]
+        );
+    }
+
     #[test]
     fn media_queries_and_blockification() {
         let doc = oxide_html::parse("<div id=f><span id=s>x</span></div><span id=fl>y</span>");

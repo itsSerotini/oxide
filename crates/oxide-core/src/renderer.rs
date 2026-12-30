@@ -425,19 +425,23 @@ impl Renderer {
 
         let (no, loaded) = (doc.no, doc.load == Load::Done);
         self.docs.push(doc);
-        // Classic scripts in document order, then module scripts (deferred, also in
-        // document order once their imports have loaded).
+        // They are in the order they run in; module scripts do once their imports have loaded.
         let scripts = if init.no_scripts || loaded { &[][..] } else { &init.scripts[..] };
-        for s in scripts.iter().filter(|s| !s.module) {
+        if !init.no_scripts && !loaded {
+            self.rt.start_async_scripts();
+            self.service(no);
+        }
+        for s in scripts {
+            if s.module {
+                self.rt.run_module(Some(s.node), s.external.then_some(s.name.as_str()), s.source.clone());
+                self.service(no);
+                continue;
+            }
             self.rt.mark_script(s.node);
             match &s.source {
                 Ok(src) => self.rt.run_script(Some(s.node), src, &s.name),
                 Err(e) => link.send(FromPage::Log(oxide_js::LogLevel::Warn, format!("script {} failed to load: {e}", s.name))),
             }
-            self.service(no);
-        }
-        for s in scripts.iter().filter(|s| s.module) {
-            self.rt.run_module(Some(s.node), s.external.then_some(s.name.as_str()), s.source.clone());
             self.service(no);
         }
         self.settle();
@@ -486,7 +490,8 @@ impl Renderer {
                 self.docs[i].load = Load::Frames(Instant::now() + FRAMES_WAIT);
                 self.finish_loading(no);
             }
-            Load::Frames(until) if Instant::now() < until && (self.rt.images_pending() || self.awaits_frames(i)) => {}
+            Load::Frames(until)
+                if Instant::now() < until && (self.rt.images_pending() || self.rt.scripts_pending() || self.awaits_frames(i)) => {}
             // Scripts measure pictures at `load`, so it comes after a layout that has them.
             Load::Frames(until) if Instant::now() < until && self.rt.image_came().is_some() => {
                 let due = self.rt.image_came().map_or(until, |t| t + PICTURE_WAIT);
@@ -657,6 +662,10 @@ impl Renderer {
                 HostRequest::OpenPicker(node) => {
                     self.publish(no);
                     link.send(FromPage::OpenPicker(node));
+                }
+                HostRequest::Complain { node, text } => {
+                    self.publish(no);
+                    link.send(FromPage::Complain { node, text });
                 }
                 // A frame that was put in just now can be the one.
                 HostRequest::OpenTab(ref open) if !open.target.is_empty() => {
@@ -858,6 +867,7 @@ fn request(link: &dyn Link, req: HostRequest, sandbox: Option<String>) {
         // `Renderer::service` has these, and `ask` the others.
         HostRequest::Media(_)
         | HostRequest::OpenPicker(_)
+        | HostRequest::Complain { .. }
         | HostRequest::Fetch { .. }
         | HostRequest::FetchTook { .. }
         | HostRequest::FetchAbort { .. }

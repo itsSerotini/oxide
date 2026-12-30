@@ -61,10 +61,26 @@ const PRELUDE: &str = include_str!("prelude.js");
 const CSSOM: &str = include_str!("cssom.js");
 const ANIMATIONS: &str = include_str!("animations.js");
 const MATRIX: &str = include_str!("matrix.js");
+/// The names of the scripts the browser's own interfaces are made of.
+const OWN_SCRIPTS: &[&str] = &[
+    "shared.js",
+    "messaging.js",
+    "net.js",
+    "idb.js",
+    "caches.js",
+    "cssom.js",
+    "animations.js",
+    "matrix.js",
+    "forms.js",
+    "permits.js",
+    "prelude.js",
+];
 /// Scripts that take longer than this (parse, compile and run) are logged at info.
 const SLOW_SCRIPT: Duration = Duration::from_millis(100);
 /// How long the events of databases may go on before others get their turn.
 const IDB_TURN: Duration = Duration::from_millis(8);
+
+pub use natives::is_async_script;
 
 /// Script `type` values that run as classic scripts (HTML §4.12.1.1).
 pub fn is_classic_script(ty: Option<&str>) -> bool {
@@ -416,6 +432,16 @@ impl Runtime {
         natives::with(|st| st.mark_script_started(node));
     }
 
+    /// Asks for the `<script async src>`s that the parser found.
+    pub fn start_async_scripts(&mut self) {
+        natives::with(|st| st.start_async_scripts());
+    }
+
+    /// Whether scripts of the page are still being fetched, which `load` waits for.
+    pub fn scripts_pending(&self) -> bool {
+        natives::with(|st| !st.scripts_out.is_empty())
+    }
+
     /// The user went to another history entry of this document's (Back, Forward).
     pub fn traverse_history(&mut self, entry: u32) {
         self.call_global("__oxide_traverse", &[Value::from(entry as f64)]);
@@ -504,6 +530,13 @@ impl Runtime {
 
     /// Executes a dynamically inserted `<script src>` (or fires its `error` event).
     pub fn run_loaded_script(&mut self, node: NodeId, source: Result<String, String>, url: &str) {
+        // Those that are to run in their order wait for the ones before them.
+        for (node, source, url) in natives::with(|st| st.script_came(node, source, url)) {
+            self.run_one_loaded(node, source, &url);
+        }
+    }
+
+    fn run_one_loaded(&mut self, node: NodeId, source: Result<String, String>, url: &str) {
         match source {
             Ok(src) => {
                 self.run_script(Some(node), &src, url);

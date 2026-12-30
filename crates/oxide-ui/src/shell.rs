@@ -259,6 +259,10 @@ pub struct Shell {
     pub select: Option<crate::select_popup::SelectPopup>,
     /// The open picker of a colour or date, if any.
     pub picker: Option<crate::pickers::Picker>,
+    /// What became of something the user asked for, and since when that is being said.
+    pub said: Option<(String, std::time::Instant)>,
+    /// What is wrong with a field of the page, if that is being said.
+    pub complaint: Option<crate::complaint::Complaint>,
     /// Where each page (tab or frame) was drawn this frame, and its scroll.
     pub views: HashMap<TabId, (oxide_gfx::Rect, (f32, f32))>,
     /// The same for the frame before the one being drawn: what the pointer was aimed at.
@@ -333,6 +337,8 @@ impl Shell {
             selections: HashMap::new(),
             select: None,
             picker: None,
+            complaint: None,
+            said: None,
             views: HashMap::new(),
             drawn: HashMap::new(),
             turned: HashMap::new(),

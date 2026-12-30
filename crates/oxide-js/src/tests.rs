@@ -206,6 +206,51 @@ fn dynamic_scripts_are_requested_once_and_fire_load() {
 }
 
 #[test]
+fn functions_of_the_browser_do_not_show_how_they_are_made() {
+    let mut r = rt("");
+    let native = "/^function \\w*\\(\\) \\{ \\[native code\\] \\}$/";
+    for f in ["setTimeout", "fetch", "document.querySelector", "HTMLElement", "Function.prototype.toString", "Array.prototype.map"] {
+        assert_eq!(r.eval(&format!("{native}.test(Function.prototype.toString.call({f}))")).unwrap(), "true", "{f}");
+    }
+    assert_eq!(r.eval("(function own(a) { return a })+''").unwrap(), "function own(a) { return a }");
+    assert_eq!(r.eval("try { Function.prototype.toString.call({}) } catch (e) { e.name }").unwrap(), "TypeError");
+}
+
+#[test]
+fn scripts_told_to_run_in_their_order() {
+    let mut r = rt("<body><script async src=own.js></script></body>");
+    r.start_async_scripts();
+    r.start_async_scripts();
+    r.run_script(
+        None,
+        "window.ran = ''; window.asyncs = [];
+         for (const n of ['a', 'b', 'c']) {
+           const s = document.createElement('script');
+           asyncs.push(s.async);
+           s.src = n;
+           if (n !== 'c') s.async = false;
+           asyncs.push(s.async);
+           document.body.appendChild(s);
+         }",
+        "t",
+    );
+    assert_eq!(r.eval("asyncs.join()").unwrap(), "true,false,true,false,true,true");
+    let asked: Vec<_> = r
+        .take_requests()
+        .into_iter()
+        .filter_map(|q| if let HostRequest::LoadScript { node, url } = q { Some((node, url)) } else { None })
+        .collect();
+    assert_eq!(asked.len(), 4);
+    for i in [2, 3, 1, 0] {
+        assert!(r.scripts_pending());
+        let name = asked[i].1.rsplit('/').next().unwrap();
+        r.run_loaded_script(asked[i].0, Ok(format!("ran += '{name} '")), &asked[i].1);
+    }
+    assert_eq!(r.eval("ran").unwrap(), "c a b own.js ");
+    assert!(!r.scripts_pending());
+}
+
+#[test]
 fn lifecycle_events_and_location() {
     let mut r = rt("<body></body>");
     r.run_script(

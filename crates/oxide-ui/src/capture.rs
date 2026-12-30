@@ -115,7 +115,7 @@ impl Capture {
     }
 }
 
-fn save(file: &Path, w: u32, h: u32, rgba: Vec<u8>, part: Option<[u32; 4]>) -> anyhow::Result<()> {
+pub(crate) fn save(file: &Path, w: u32, h: u32, rgba: Vec<u8>, part: Option<[u32; 4]>) -> anyhow::Result<()> {
     let mut picture = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| anyhow::anyhow!("a {w}x{h} frame with too few bytes"))?;
     if let Some([x, y, w, h]) = part {
         picture = image::imageops::crop(&mut picture, x, y, w, h).to_image();

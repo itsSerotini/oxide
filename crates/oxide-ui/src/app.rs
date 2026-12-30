@@ -200,6 +200,8 @@ struct WindowState {
     quitting: bool,
     capture: Option<Capture>,
     capture_frame_at: Option<Instant>,
+    /// The next frame is kept, with this page (`looks_wrong.rs`).
+    looks_wrong: Option<TabId>,
     /// The viewport size last sent to each tab's broker, and the latest one shown.
     viewports: std::collections::HashMap<oxide_core::TabId, (u64, oxide_css::media::MediaContext)>,
     /// (In px of the window.)
@@ -434,6 +436,7 @@ impl App {
             prefs,
             capture,
             capture_frame_at: None,
+            looks_wrong: None,
             viewports: Default::default(),
             last_viewport: None,
             geometry_sent: Default::default(),
@@ -538,6 +541,14 @@ impl ApplicationHandler<Wake> for App {
                 if w.clicks.in_page(&w.shell, tab) && w.open_picker(tab, nav, node) {
                     // It doesn't come back by itself when the user closes it.
                     w.clicks.spend(&w.shell, tab);
+                    changed = true;
+                }
+                continue;
+            }
+            // Something is missing in a form that the user wanted to send.
+            if let LoadEvent::Complain { tab, nav, node, text } = ev {
+                if w.shell.on_screen(tab, nav) {
+                    w.shell.complaint = Some(crate::complaint::Complaint { tab, nav, node, text, until: None });
                     changed = true;
                 }
                 continue;
@@ -917,10 +928,17 @@ impl WindowState {
         if let Some(c) = &self.capture {
             c.before_frame(&mut self.gfx);
         }
+        if self.looks_wrong.is_some() {
+            self.gfx.capture_next_frame();
+        }
         let stats = self.gfx.render(&self.scene, theme.p().bg_sidebar);
         // (What was drawn before still counts as seen.)
         if stats.presented && std::mem::take(&mut self.closed) {
             self.gfx.trim_images();
+        }
+        if let Some(tab) = self.looks_wrong.take_if(|_| stats.presented) {
+            let picture = self.gfx.take_capture();
+            self.keep_what_looks_wrong(tab, picture);
         }
         if let Some(c) = &mut self.capture {
             c.after_frame(&mut self.gfx);
@@ -1399,7 +1417,36 @@ impl WindowState {
             M::Copy(url) => set_clipboard(url.as_str()),
             M::SavePage => self.save_page(self.shell.frames.root_of(tab)),
             M::Reload => self.shell.browser.reload(self.shell.frames.root_of(tab)),
+            M::LooksWrong => self.looks_wrong = Some(self.shell.frames.root_of(tab)),
         }
+    }
+
+    /// Keeps the picture and the text of a page on this computer. Nothing is sent.
+    fn keep_what_looks_wrong(&mut self, tab: TabId, picture: Option<(u32, u32, Vec<u8>)>) {
+        let (Some(t), Some((_, page)), Some((w, h, rgba))) = (self.shell.browser.tab_any(tab), self.shell.page_of(tab), picture) else {
+            return;
+        };
+        let pane = self.shell.panes.iter().find(|p| p.0 == tab).map(|p| p.1);
+        let scale = self.gfx.scale();
+        let whole = self.gfx.logical_size();
+        let part = pane.map(|r| r.intersect(&Rect::new(0.0, 0.0, whole.0, whole.1)));
+        let wrong = crate::looks_wrong::LooksWrong {
+            address: t.url().to_owned(),
+            title: t.title.clone(),
+            size: part.map_or(whole, |r| (r.w, r.h)),
+            scale,
+            zoom: self.shell.zoom_of(tab),
+            scroll: self.shell.page_scroll.get(&tab).copied().unwrap_or(0.0),
+            picture: (w, h, rgba, part.map(|r| [r.x, r.y, r.w, r.h].map(|n| (n * scale).round().max(0.0) as u32))),
+            page: page.clone(),
+        };
+        let dir = self.loader.downloads().dir();
+        let said = match dir.ok_or_else(|| anyhow::anyhow!("there is no downloads folder")).and_then(|d| wrong.save(&d)) {
+            Ok(at) => format!("Kept in {}. Nothing was sent.", at.display()),
+            Err(e) => format!("This couldn't be kept: {e}"),
+        };
+        self.shell.said = Some((said, Instant::now()));
+        self.window.request_redraw();
     }
 
     /// Saves the page of a tab where the user says: with its pictures and styles, or if it is

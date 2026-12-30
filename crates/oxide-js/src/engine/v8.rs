@@ -614,6 +614,13 @@ impl<'s> Call<'_, 's, '_> {
         self.args.get(i as i32).number_value(self.scope).map(Some).ok_or(Error::Pending(()))
     }
 
+    /// Whether argument `i` is a function from one of the scripts named in `names`.
+    pub fn is_function_of(&mut self, i: usize, names: &[&str]) -> bool {
+        let Ok(f) = Local::<v8::Function>::try_from(self.args.get(i as i32)) else { return false };
+        let Some(name) = f.get_script_origin(self.scope).resource_name() else { return false };
+        name.is_string() && names.contains(&name.to_rust_string_lossy(self.scope).as_str())
+    }
+
     pub fn truthy(&self, i: usize) -> bool {
         self.args.get(i as i32).boolean_value(self.scope)
     }

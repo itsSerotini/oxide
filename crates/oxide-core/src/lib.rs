@@ -828,6 +828,7 @@ impl Browser {
             | LoadEvent::PostMessage { .. }
             | LoadEvent::Copy { .. }
             | LoadEvent::OpenPicker { .. }
+            | LoadEvent::Complain { .. }
             | LoadEvent::Site { .. }
             | LoadEvent::OpenTab { .. }
             | LoadEvent::TellWindow { .. }

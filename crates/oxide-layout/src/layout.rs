@@ -2922,6 +2922,51 @@ mod tests {
     }
 
     #[test]
+    fn looks_of_text_and_lines_reach_the_display_list() {
+        use crate::display::BorderPaint;
+        use oxide_css::look::LineStyle::{Dashed, Solid, Wavy};
+        let (_, d) = shown(
+            "<p id=a>one</p><p id=b>two</p><p id=c>three</p>",
+            "p { margin: 0 } #a { border: 2px dashed red; border-left-style: solid; text-shadow: 1px 2px 3px red, 0 0 1px blue }
+             #b { background: linear-gradient(red, blue); -webkit-background-clip: text; color: transparent }
+             #c { text-decoration: underline wavy green 2px; filter: blur(2px) }",
+            400.0,
+        );
+        let borders: Vec<&BorderPaint> =
+            d.items.iter().filter_map(|i| if let PaintItem::Border { paint, .. } = i { Some(paint) } else { None }).collect();
+        assert_eq!(borders.iter().map(|b| b.lines).collect::<Vec<_>>(), [[Dashed, Dashed, Dashed, Solid], [Wavy; 4]]);
+        let look = |t: &str| {
+            d.items.iter().find_map(|i| match i {
+                PaintItem::Text { text, look, .. } if text == t => Some(look.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(look("one").unwrap().unwrap().shadows.len(), 2);
+        assert!(look("two").unwrap().unwrap().fill.is_some());
+        assert!(!d.items.iter().any(|i| matches!(i, PaintItem::BackgroundImage { .. })), "it is only in the text");
+        assert_eq!((look("three").unwrap().is_none(), d.filters.len()), (true, 1));
+    }
+
+    #[test]
+    fn what_shows_its_back_is_not_seen() {
+        let back = "transform: rotateY(180deg); backface-visibility: hidden";
+        let (_, d) = shown("<div id=a>front</div><div id=b>back</div>", &format!("#b {{ {back} }}"), 400.0);
+        let texts: Vec<_> =
+            d.items.iter().filter_map(|i| if let PaintItem::Text { text, .. } = i { Some(&**text) } else { None }).collect();
+        assert_eq!(texts, ["front"]);
+    }
+
+    #[test]
+    fn widths_of_the_smaller_or_larger_of_two() {
+        let b = boxes(
+            "<div id=a>x</div><div id=b>x</div><div id=c>x</div>",
+            "#a { width: min(100%, 200px) } #b { width: max(50%, 100px) } #c { width: clamp(100px, 50%, 150px) }",
+            400.0,
+        );
+        assert_eq!(["a", "b", "c"].map(|i| b[i].w), [200.0, 192.0, 150.0]);
+    }
+
+    #[test]
     fn transforms_shadows_gradients_and_corner_radii_reach_the_display_list() {
         let doc = oxide_html::parse(
             "<body style='margin:0'><div id=a style='width:100px;height:50px;transform:translate(10px, 20px) scale(2);transform-origin:0 0;\

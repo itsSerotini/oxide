@@ -156,6 +156,13 @@ pub enum LoadEvent {
         nav: u64,
         node: oxide_html::NodeId,
     },
+    /// What is wrong with a field of a form that wasn't sent.
+    Complain {
+        tab: TabId,
+        nav: u64,
+        node: oxide_html::NodeId,
+        text: String,
+    },
     /// The page wants something else of a window.
     TellWindow {
         tab: TabId,

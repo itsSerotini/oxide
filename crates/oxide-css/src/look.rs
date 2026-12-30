@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock};
 
 use crate::paint::{self, Shadow};
 use crate::parser::ComponentValue as CV;
-use crate::style::{BorderStyle, keyword_enum};
+use crate::style::keyword_enum;
 use crate::tokenizer::Token;
 use crate::values::{self, ColorValue, LengthContext, LengthPercentage as LP, Rgba, significant};
 
@@ -415,11 +415,6 @@ impl Look {
     pub fn is_hidden(&self) -> bool {
         self.backface_hidden && self.turned.is_some_and(|m| crate::transform::shows_back(&m))
     }
-}
-
-/// Whether a side of a border is drawn in pieces.
-pub fn is_broken(s: BorderStyle) -> bool {
-    matches!(s, BorderStyle::Dotted | BorderStyle::Dashed | BorderStyle::Double)
 }
 
 #[cfg(test)]

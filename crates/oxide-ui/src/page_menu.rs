@@ -17,6 +17,8 @@ pub enum MenuAction {
     Copy(Url),
     SavePage,
     Reload,
+    /// The picture and the page are kept on this computer, to be looked at later.
+    LooksWrong,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,7 +33,7 @@ pub struct PageMenu {
 
 impl PageMenu {
     pub fn new(tab: TabId, nav: u64, link: Option<Url>, image: Option<Url>, at: Point) -> Self {
-        use MenuAction::{Copy, OpenInTab, Reload, Save, SaveAs, SavePage};
+        use MenuAction::{Copy, LooksWrong, OpenInTab, Reload, Save, SaveAs, SavePage};
         let mut rows = Vec::new();
         if let Some(u) = link {
             rows.push(("Open Link in New Tab", OpenInTab(u.clone())));
@@ -46,7 +48,7 @@ impl PageMenu {
             rows.push(("Copy Image Address", Copy(u)));
         }
         if rows.is_empty() {
-            rows.extend([("Reload Page", Reload), ("Save Page As…", SavePage)]);
+            rows.extend([("Reload Page", Reload), ("Save Page As…", SavePage), ("Looks Wrong Here", LooksWrong)]);
         }
         Self { tab, nav, rows, at, hover: None }
     }

@@ -1421,6 +1421,12 @@ impl Broker {
                 self.events.send(LoadEvent::OpenPicker { tab: self.tab, nav: self.nav, node });
                 (self.wake)();
             }
+            FromPage::Complain { node, text } => {
+                if text.len() <= 4096 && self.page.document.get_element(node).is_some() {
+                    self.events.send(LoadEvent::Complain { tab: self.tab, nav: self.nav, node, text });
+                    (self.wake)();
+                }
+            }
             FromPage::Copy(text) => {
                 if text.len() <= 16 << 20 {
                     self.events.send(LoadEvent::Copy { tab: self.tab, nav: self.nav, text });
@@ -2414,7 +2420,7 @@ mod hostile_tests {
 
         fn message(&mut self) -> FromPage {
             let (node, id) = (self.node(), self.of(&[0u32, 1, 2, u32::MAX]));
-            match self.next() % 57 {
+            match self.next() % 58 {
                 0 | 1 => {
                     // The state below names more nodes than an empty page has, which ends the
                     // browser's trust: rare, so that most pages live to send the rest.
@@ -2488,6 +2494,7 @@ mod hostile_tests {
                 17 => FromPage::EvalResult(Ok(self.text())),
                 18 => FromPage::Copy(self.text()),
                 19 => FromPage::OpenPicker(node),
+                57 => FromPage::Complain { node, text: self.text() },
                 56 => FromPage::Site(match self.next() % 5 {
                     0 => oxide_js::SiteAsk::Power(id, oxide_js::Power::Clipboard),
                     1 => oxide_js::SiteAsk::ReadClip(id),
@@ -2650,6 +2657,7 @@ mod hostile_tests {
                     LoadEvent::History { change: HistoryChange::Push { url, .. } | HistoryChange::Replace { url, .. }, .. } => {
                         assert!(!url.contains('\n') && Url::parse(&url).is_ok(), "{url}");
                     }
+                    LoadEvent::Complain { node, text, .. } => assert!(node.index() < 20 && text.len() <= 4096),
                     LoadEvent::OpenPicker { node, .. } => assert!(node.index() < 20),
                     LoadEvent::Download { url, name, .. } => assert!(url.host_str() == Some("site.example") && name.len() <= 1024),
                     LoadEvent::SaveData { name, mime, .. } => assert!(name.len() <= 1024 && mime.len() <= 256),

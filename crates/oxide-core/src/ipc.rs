@@ -522,6 +522,11 @@ pub enum FromPage {
     /// Show the picker of this control: a `<select>`'s options, a colour, a date, or the
     /// file window.
     OpenPicker(NodeId),
+    /// Say at this field what is wrong with it.
+    Complain {
+        node: NodeId,
+        text: String,
+    },
     /// A piece of a file the user gave to one of the renderer's documents: the asking
     /// thread blocks until [`ToPage::FileRead`] with the same id.
     ReadFileSync {

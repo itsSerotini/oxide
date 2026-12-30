@@ -1565,7 +1565,12 @@
   for (const p of P(['HTMLCanvasElement', 'HTMLImageElement', 'HTMLIFrameElement', 'HTMLVideoElement', 'HTMLEmbedElement', 'HTMLObjectElement',
     'HTMLInputElement', 'HTMLSourceElement'])) give(p, ['width', 'height']);
   give(H.HTMLCanvasElement.prototype, ['getContext', 'toDataURL', 'toBlob']);
-  reflect(H.HTMLScriptElement.prototype, 'bool', ['async', 'defer', 'noModule']);
+  reflect(H.HTMLScriptElement.prototype, 'bool', ['defer', 'noModule']);
+  // One that a script made is async until it is told otherwise.
+  const asyncSaid = new WeakSet();
+  Object.defineProperty(H.HTMLScriptElement.prototype, 'async', accessor(
+    function () { return this.hasAttribute('async') || (!asyncSaid.has(this) && !this.isConnected); },
+    function (v) { asyncSaid.add(this); this.toggleAttribute('async', !!v); O.inOrder(this.__oxideId, !v); }));
   reflect(H.HTMLScriptElement.prototype, 'str', ['event']);
   const textAlias = accessor(function () { return this.textContent; }, function (v) { this.textContent = v; });
   Object.defineProperty(H.HTMLScriptElement.prototype, 'text', textAlias);
@@ -1648,14 +1653,32 @@
   const validationMessage = (el) => {
     const v = validityOf(el);
     if (!willValidate(el) || v.valid) return '';
-    return customValidity.get(el) || (v.valueMissing ? 'Please fill out this field.' : v.typeMismatch ? `Please enter a valid ${inputType(el)}.`
-      : v.patternMismatch ? 'Please match the requested format.' : 'Please enter a valid value.');
+    if (customValidity.get(el)) return customValidity.get(el);
+    const ty = el.tagName === 'INPUT' ? inputType(el) : '', n = el.value.length;
+    if (v.valueMissing) {
+      return ty === 'checkbox' ? 'Please check this box if you want to go on.' : ty === 'radio' ? 'Please choose one of these.'
+        : ty === 'file' ? 'Please choose a file.' : el.tagName === 'SELECT' ? 'Please choose one from the list.' : 'Please fill out this field.';
+    }
+    if (v.typeMismatch) return ty === 'url' ? 'Please enter a web address.' : 'Please enter an email address.';
+    if (v.patternMismatch) return 'Please match the requested format.' + (el.title ? ' ' + el.title : '');
+    if (v.tooShort) return `Please use at least ${el.minLength} characters (there are ${n}).`;
+    if (v.tooLong) return `Please use at most ${el.maxLength} characters (there are ${n}).`;
+    if (v.rangeUnderflow) return `Please choose nothing below ${el.getAttribute('min')}.`;
+    if (v.rangeOverflow) return `Please choose nothing above ${el.getAttribute('max')}.`;
+    return 'Please enter a valid value.';
   };
-  const reportValidity = (el) => {
-    if (checkValidity(el)) return true;
-    if (el.focus) el.focus();
-    return false;
+  // Checks fields, and says at the first bad one what is wrong, unless the page does so itself.
+  const reportAll = (fields) => {
+    const bad = Array.from(fields).filter((e) => willValidate(e) && !validityOf(e).valid);
+    const ours = bad.filter((e) => dispatch(e, trusted(new Event('invalid', { cancelable: true }))));
+    const first = ours.find((e) => e.isConnected);
+    if (first) {
+      first.focus();
+      O.complain(first.__oxideId, validationMessage(first));
+    }
+    return !bad.length;
   };
+  const reportValidity = (el) => reportAll([el]);
   for (const p of P(['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLButtonElement', 'HTMLFieldSetElement', 'HTMLOutputElement'])) {
     Object.defineProperties(p, {
       validity: accessor(function () { return validityOf(this); }),
@@ -1670,11 +1693,7 @@
   }
   Object.assign(H.HTMLFormElement.prototype, {
     checkValidity() { return this.elements.filter((e) => !checkValidity(e)).length === 0; },
-    reportValidity() {
-      const bad = this.elements.filter((e) => !checkValidity(e));
-      if (bad.length) bad[0].focus();
-      return !bad.length;
-    },
+    reportValidity() { return reportAll(this.elements); },
   });
   Object.defineProperty(H.HTMLFormElement.prototype, 'length', accessor(function () { return this.elements.length; }));
   Object.defineProperty(H.HTMLSelectElement.prototype, 'selectedOptions', accessor(function () { return listOf(HTMLCollection, selectedOptions(this)); }));
@@ -5205,6 +5224,8 @@
   const entryText = ([k, v]) => [k, isBlob(v) ? v.name : v];
   function submitForm(form, submitter) {
     if (!form) return;
+    // (One that isn't right isn't sent, unless the page looks after that itself.)
+    if (!form.hasAttribute('novalidate') && !(submitter && submitter.hasAttribute('formnovalidate')) && !reportAll(form.elements)) return;
     const ev = new Event('submit', { bubbles: true, cancelable: true });
     ev.submitter = submitter || null;
     ev.isTrusted = true;
@@ -5872,6 +5893,12 @@
     if (type !== 'application/wasm') throw new TypeError("Incorrect response MIME type. Expected 'application/wasm'.");
     return res.arrayBuffer();
   }
+  // A function of the browser's doesn't show how it is made; scripts ask which are its own.
+  const asText = Function.prototype.toString;
+  Object.defineProperty(Function.prototype, 'toString', {
+    value: { toString() { return O.isOwn(this) ? `function ${this.name}() { [native code] }` : asText.call(this); } }.toString,
+    writable: true, configurable: true,
+  });
   const { compile, instantiate } = WebAssembly;
   for (const [name, value] of Object.entries({
     compileStreaming(source, options) { return wasmBytes(source).then((b) => compile(b, options)); },

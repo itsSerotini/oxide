@@ -118,8 +118,10 @@ pub struct PageScript {
     pub external: bool,
 }
 
-/// Parser-inserted scripts to run, in document order: classic scripts and module
-/// scripts. `nomodule` fallbacks are skipped, since modules are supported.
+/// Parser-inserted scripts, in the order they run: those the parser would stop at, then the
+/// ones for when it is done (`defer`, and modules), each in document order. `nomodule`
+/// fallbacks are skipped, since modules are supported. So are `async` ones, which hold nothing
+/// up: the page asks for them itself (`Runtime::start_async_scripts`).
 fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, String, bool)> {
     let mut out = Vec::new();
     for n in doc.descendants(Document::ROOT) {
@@ -129,7 +131,7 @@ fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, Stri
         }
         let ty = e.attr("type").map(|t| t.trim().to_ascii_lowercase());
         let module = ty.as_deref() == Some("module");
-        if !module && (!oxide_js::is_classic_script(ty.as_deref()) || e.attr("nomodule").is_some()) {
+        if !module && (!oxide_js::is_classic_script(ty.as_deref()) || e.attr("nomodule").is_some()) || oxide_js::is_async_script(e) {
             continue;
         }
         match e.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
@@ -141,6 +143,8 @@ fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, Stri
             None => out.push((n, None, doc.text_content(n), module)),
         }
     }
+    let waits = |n: NodeId| doc.element(n).is_some_and(|e| e.attr("defer").is_some() && e.attr("src").is_some());
+    out.sort_by_key(|(n, _, _, module)| *module || waits(*n));
     out
 }
 

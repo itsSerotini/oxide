@@ -87,7 +87,7 @@ fn element_interfaces_follow_the_platform() {
         ("document.createElement('img') instanceof HTMLImageElement && new Image() instanceof HTMLImageElement", "true"),
         ("Node.ELEMENT_NODE === d.ELEMENT_NODE && Node.DOCUMENT_POSITION_CONTAINED_BY", "16"),
         ("typeof HTMLElement === 'function' && Object.getPrototypeOf(HTMLElement) === Element", "true"),
-        ("document.createElement('script').async + ':' + document.createElement('button').type", "false:submit"),
+        ("document.createElement('script').async + ':' + document.createElement('button').type", "true:submit"),
         ("document.createDocumentFragment() instanceof Element", "false"),
     ];
     for (src, want) in checks {
@@ -310,7 +310,7 @@ fn css_namespace_answers_for_what_oxide_implements() {
     // render clip-path, so it must say so.
     let mut r = rt("<body></body>");
     let checks = [
-        ("CSS.supports('display', 'grid') + ':' + CSS.supports('clip-path', 'inset(0 0 0 0)')", "true:false"),
+        ("CSS.supports('display', 'grid') + ':' + CSS.supports('clip-path', 'inset(0 0 0 0)')", "true:true"),
         (
             "CSS.supports('(display: flex) and (not (display: nope))') + ':' + CSS.supports('(clip-path: none) or (color: red)')",
             "true:true",

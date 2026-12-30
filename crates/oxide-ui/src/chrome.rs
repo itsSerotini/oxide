@@ -104,6 +104,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     crate::passwords::draw::list(ui, shell, w, h, actions);
     crate::select_popup::draw(ui, shell, w, h, actions);
     crate::pickers::draw(ui, shell, w, h, actions);
+    crate::complaint::draw(ui, shell, w, h);
     crate::page_menu::draw(ui, shell, w, h, actions);
     crate::library::bar::draw_menu(ui, shell, w, h, actions);
     ui.set_layer(LAYER_OVERLAY + 2);
@@ -163,8 +164,29 @@ fn tip(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32) {
     ui.label(&badge, &keys, inner, p.text_tertiary, Align::End, None);
 }
 
+/// Says what became of something the user asked for.
+fn said_note(ui: &mut Ui, shell: &mut Shell, area: Rect) {
+    const SHOWN: f32 = 6.0;
+    let Some((text, since)) = &shell.said else { return };
+    let gone = ui.now.saturating_duration_since(*since).as_secs_f32();
+    if gone >= SHOWN {
+        shell.said = None;
+        return;
+    }
+    ui.animate_at(Some(ui.clock + f64::from(SHOWN - gone) + 0.01));
+    let tk = ui.theme.tokens;
+    let p = *ui.theme.p();
+    let style = tk.type_.body;
+    let w = (ui.measure(&style, text).width.ceil() + 2.0 * tk.space.s4).min(area.w - 2.0 * tk.space.s4).max(0.0);
+    let r = Rect::new(area.right() - tk.space.s4 - w, area.y + tk.space.s4, w, tk.space.s8);
+    ui.quad(Quad::shadow(r.translate(0.0, 2.0), tk.radius.md, 8.0, p.shadow));
+    ui.panel(r, p.bg_elevated, tk.radius.md, p.border_strong);
+    ui.label(&style, text, r.inset_xy(tk.space.s4, 0.0), p.text_primary, Align::Start, Some(p.bg_elevated));
+}
+
 /// Says how large a page is shown, after the user changed that.
 fn zoom_note(ui: &mut Ui, shell: &mut Shell, area: Rect) {
+    said_note(ui, shell, area);
     const SHOWN: f32 = 1.5;
     let Some(since) = shell.zoomed else { return };
     let gone = ui.now.saturating_duration_since(since).as_secs_f32();

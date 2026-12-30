@@ -780,6 +780,7 @@ impl FrameTree {
             | LoadEvent::PostMessage { tab, nav, .. }
             | LoadEvent::Copy { tab, nav, .. }
             | LoadEvent::OpenPicker { tab, nav, .. }
+            | LoadEvent::Complain { tab, nav, .. }
             | LoadEvent::Site { tab, nav, .. }
             | LoadEvent::Fullscreen { tab, nav, .. } => (*tab, *nav),
         };
@@ -856,6 +857,7 @@ impl FrameTree {
             | LoadEvent::PostMessage { .. }
             | LoadEvent::Copy { .. }
             | LoadEvent::OpenPicker { .. }
+            | LoadEvent::Complain { .. }
             | LoadEvent::Site { .. }
             | LoadEvent::OpenTab { .. }
             | LoadEvent::TellWindow { .. }

@@ -117,6 +117,11 @@ pub enum HostRequest {
     Copy(String),
     /// Show the picker of this control: a list of options, files, colours or dates.
     OpenPicker(NodeId),
+    /// Say at this field what is wrong with it.
+    Complain {
+        node: NodeId,
+        text: String,
+    },
     /// A `localStorage` change to persist: (`None` key: `clear()`; `None` value: removal).
     Storage {
         key: Option<String>,
@@ -332,6 +337,11 @@ pub(crate) struct State {
     /// `<canvas>` bitmaps.
     pub canvases: crate::canvas::Canvases,
     /// What they have to draw with.
+    /// Scripts asked for, which `load` waits for, and those of them that run in the order
+    /// they were put in (`script.async = false`), with what came for them.
+    pub scripts_out: HashSet<NodeId>,
+    in_order: HashSet<NodeId>,
+    script_line: std::collections::VecDeque<(NodeId, Option<LoadedScript>)>,
     /// Images asked for that `load` waits for.
     pub images_out: HashSet<String>,
     /// When the last image came, and the version of the pictures a layout with it knows,
@@ -562,6 +572,9 @@ impl State {
             local_storage: Vec::new(),
             local_storage_persists: false,
             canvases: Default::default(),
+            scripts_out: HashSet::new(),
+            in_order: HashSet::new(),
+            script_line: Default::default(),
             images_out: HashSet::new(),
             image_came: None,
             pictures_laid: 0,
@@ -1049,6 +1062,20 @@ pub(crate) enum InsertedScript {
     Module { node: NodeId, url: Option<String>, source: String },
 }
 
+/// `inOrder(id, on)`: whether a script runs in the order it was put in (`async = false`).
+fn in_order(c: &mut Call) -> Result<Value> {
+    let on = c.truthy(1);
+    if let Some(n) = id_arg(c, 0) {
+        with(|st| if on { st.in_order.insert(n) } else { st.in_order.remove(&n) });
+    }
+    Ok(Value::Undefined)
+}
+
+/// `isOwn(value)`: whether it is a function of the browser's, not of the page's.
+fn is_own(c: &mut Call) -> Result<Value> {
+    Ok(Value::Bool(c.is_function_of(0, crate::OWN_SCRIPTS)))
+}
+
 /// Starts scripts once they're connected: `<script src>` loads through the host, and
 /// inline classic and all module scripts are queued for the runtime. Scripts created
 /// by `innerHTML` (`by_parser`) don't run inline, as in browsers.
@@ -1089,7 +1116,13 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool, connected: bool)
                 st.inserted_scripts.push(InsertedScript::Module { node: n, url, source });
             }
             (false, Some(url)) if url.starts_with("blob:") => st.inserted_scripts.push(InsertedScript::Blob { node: n, url }),
-            (false, Some(url)) => st.requests.push(HostRequest::LoadScript { node: n, url }),
+            (false, Some(url)) => {
+                if st.in_order.contains(&n) {
+                    st.script_line.push_back((n, None));
+                }
+                st.scripts_out.insert(n);
+                st.requests.push(HostRequest::LoadScript { node: n, url });
+            }
             (false, None) if src.is_none() => {
                 let source = st.doc.text_content(n);
                 if !source.trim().is_empty() {
@@ -1101,7 +1134,48 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool, connected: bool)
     }
 }
 
+/// What came for a script: its text and URL.
+type LoadedScript = (std::result::Result<String, String>, String);
+
+/// Whether the parser goes on, and other scripts run, without waiting for this one.
+pub fn is_async_script(e: &oxide_html::ElementData) -> bool {
+    e.attr("async").is_some() && e.attr("src").is_some_and(|s| !s.trim().is_empty())
+}
+
 impl State {
+    pub fn start_async_scripts(&mut self) {
+        let all: Vec<NodeId> = self
+            .doc
+            .descendants(Document::ROOT)
+            .filter(|&n| self.doc.element(n).is_some_and(|e| &*e.name == "script" && is_async_script(e)))
+            .collect();
+        for n in all {
+            queue_scripts(self, n, false, true);
+        }
+    }
+
+    /// A script came: those that can run now.
+    pub fn script_came(
+        &mut self,
+        node: NodeId,
+        source: std::result::Result<String, String>,
+        url: &str,
+    ) -> Vec<(NodeId, std::result::Result<String, String>, String)> {
+        self.scripts_out.remove(&node);
+        let url = url.to_owned();
+        let Some(place) = self.script_line.iter_mut().find(|(n, came)| *n == node && came.is_none()) else {
+            return vec![(node, source, url)];
+        };
+        place.1 = Some((source, url));
+        let mut out = Vec::new();
+        while let Some((_, Some(_))) = self.script_line.front() {
+            if let Some((n, Some((source, url)))) = self.script_line.pop_front() {
+                out.push((n, source, url));
+            }
+        }
+        out
+    }
+
     /// `root` came from [`crate::write`]: what any insertion brings about, except running
     /// its classic scripts, which is up to the writer.
     pub fn added_by_parser(&mut self, root: NodeId) {
@@ -2340,6 +2414,8 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("portSend", port_send, 4),
         ("newPortId", new_port_id, 0),
         ("submit", submit, 5),
+        ("inOrder", in_order, 2),
+        ("isOwn", is_own, 1),
         ("takeMutations", take_mutations, 0),
         ("setObserving", set_observing, 1),
         ("getCookie", get_cookie, 0),

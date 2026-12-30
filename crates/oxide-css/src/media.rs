@@ -217,7 +217,7 @@ fn feature(f: &[CV], ctx: &MediaContext) -> bool {
                 "orientation" => (kw == "landscape") == (ctx.width >= ctx.height),
                 "hover" | "any-hover" => kw == "hover",
                 "pointer" | "any-pointer" => kw == "fine",
-                "scripting" => kw == "none",
+                "scripting" => kw == "enabled",
                 "forced-colors" | "inverted-colors" => kw == "none",
                 "prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" => kw == "no-preference",
                 "display-mode" => kw == "browser",
