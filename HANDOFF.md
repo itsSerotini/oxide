@@ -1,6 +1,6 @@
-# Oxide — Handoff after Phase 26
+# Oxide — Handoff after Phase 27
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; Phase 25 (private windows, permissions, passwords) is in §6v; Phase 26 (modern CSS) is in §6w; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; Phase 25 (private windows, permissions, passwords) is in §6v; Phase 26 (modern CSS) is in §6w; Phase 27 (the installer, updates by themselves) is in §6x; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
 
 Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17, §6o, §1, §3.1 and §8 for Phase 18, §6p, §1 and §8 for Phase 19's first part, §6q for Phase 20 and §6r for Phase 21. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
@@ -13,9 +13,9 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **1,145 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **1,174 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 26) | net 67 (+1 ignored) · html 24 + 17 · css 115 · layout 119 · gfx 14 · media 44 · pass 56 · setup 14 + 1 · core 184 + 50 (page thread, sandbox, stored data) · ui 198 · js 205 · bench 4 · wpt 5 · oxide (bin) 28 (renderer processes) |
+| Tests per crate (after Phase 27) | net 68 (+1 ignored) · html 24 + 17 · css 115 · layout 119 · gfx 15 · media 44 · pass 56 · setup 33 + 1 + the whole way · core 189 + 50 (page thread, sandbox, stored data) · ui 200 · js 205 · bench 4 · wpt 5 · oxide (bin) 28 (renderer processes) |
 | `cargo run --release -p oxide-wpt` | web platform tests: 57,896 of the 85,689 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
@@ -1434,6 +1434,8 @@ From the inside out: a frame's `load`, the `<iframe>` element's, then the page's
 
 ### Windows installer (`crates/oxide-setup`)
 
+(As it was until 0.2.0. Phase 27 changed how it looks, how updates come and how they are put in place: §6x.)
+
 - **One file:** `oxide-pack build` puts `oxide.exe`, the setup program and the licences behind a small program. It installs for one user in `%LOCALAPPDATA%\Programs\Oxide`, without an administrator; pages' AppContainers work from there.
 - **Replacing files:** the new ones are written and checked beside the old ones, then take their names one by one in single steps, and all go back if one fails. An attempt that was cut short is no obstacle for the next. One setup program runs at a time.
 - **Removing** takes the program, the Start menu entry and the registry entry. It asks about the profile, and deletes only files it knows. A program or profile folder that is a link was moved by the user: Oxide's files behind it go, the folder there stays, and so does the link while something is left in it. Links *inside* the profile are left alone.
@@ -1974,9 +1976,10 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 |---|---|
 | `Updates\` | what is being downloaded: a package or a patch, and `….part` |
 | `Next\` | the files of the next version, unpacked and checked, with the signed note that names them. The note is written last: with it, the version is ready |
-| `Previous\` | `oxide.exe` of the version before, until the new one has proved itself |
+| `Previous\` | the files of the version before (all but its setup program), until the new one has proved itself |
 | `trial.txt` | which version is on trial, which one was before it, how often it was started, and the profiles it opened |
 | `refused.txt` | a version that didn't start here. It isn't taken by itself again |
+| `choices.txt` | how updates come, as chosen while installing. The first start puts it into the settings |
 | `running.lock` | held (shared) by every window's process; whoever changes the files holds it alone |
 
 **From one version to the next**
@@ -1984,15 +1987,61 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 2. **Changing over** needs Oxide closed: as the last window closes, or else at the next start before a window opens. `Next\setup.exe` does it. It reads the note itself, checks its signature and that the version is newer, and opens each file so that nobody else can write, move or delete it. It hashes that open file and renames *it*, by its handle: nothing can be swapped between check and use. `oxide.exe` is last, and is replaced in one step.
 3. The new `oxide.exe --self-test` runs before anyone needs it (scripts, database, text). If that fails, the old one is back at once.
 4. The first starts are **on trial**. A second program watches (`setup.exe --watch`): if the window's process ends badly, or shows no window within 90 s, the old version comes back and is opened. Three starts that nobody saw succeed count as failure, too (a power cut takes the watcher along).
-5. It has **proved itself** when a window was shown with its profile open, and ran for 30 s or was closed by the user. Then `Previous\`, `trial.txt` and the copies of the profile go. They don't stay longer, as they hold what the user may have deleted since.
+5. It has **proved itself** 30 s after a window was shown with its profile open. The window's own loop has to notice that: one that hangs proves nothing. Closing it earlier proves nothing either, but doesn't count against it. Then `Previous\`, `trial.txt` and the copies of the profile go. They don't stay longer, as they hold what the user may have deleted since.
 
-**The profile.** Only a database whose format changes needs keeping. While a version is on trial, `oxide_net::schema::migrate` copies a database (`VACUUM INTO`, `<name>.before`) before its first step; without room for the copy it doesn't migrate, and the version fails its trial. Going back puts the copies in place, and only then the old program: so at no moment does an old Oxide meet a new profile. Most updates change no format, copy nothing and lose nothing when they go back.
+**The profile.** Only a database whose format changes needs keeping. While a version is on trial, `oxide_net::schema::migrate` copies a database (`VACUUM INTO`, `<name>.before`) before its first step; without room for the copy it doesn't migrate, and the version fails its trial. Going back puts the copies in place, and only then the old program: so at no moment does an old Oxide meet a new profile. Most updates change no format, copy nothing and lose nothing when they go back. A profile is noted in `trial.txt` before it is opened, and copies left there from an earlier trial go first.
 
 **Power cuts.** Every step can be done again: `trial.txt` is written before the first file moves; a file that has moved already is checked where it is; a return that was begun is written down first and finished before any window opens.
 
-**Two notes.** `OxideUpdate.txt` stays as it is, for 0.1.0 and 0.2.0. Newer copies read `OxideRelease.txt` (`oxide-release 2`): version, channel, package, the hash of every installed file, and patches from earlier versions. It may be signed with the present key or with one in reserve.
+**Two notes.** `OxideUpdate.txt` stays as it is, for 0.1.0 and 0.2.0. Newer copies read `OxideRelease.txt` (`oxide-release 2`): version, channel, package, the hash of every installed file, and patches from earlier versions. It may be signed with the present key or with one in reserve. A note for the early channel says so in what is signed: served in the other's place, it is refused by those who didn't ask for it.
 
 **The setup window** is made of Windows' own controls (buttons, tick boxes, an edit field), so the keyboard and screen readers work as everywhere. They are drawn with Oxide's colours and measures by Direct2D, in software. Oxide's own renderer was measured instead: 8.2 MB for a bare window (3.2 MB packed, and twice in each package), it needs a graphics driver that works, and has nothing for screen readers yet.
+
+### Where it is
+
+| File | What |
+|---|---|
+| `oxide-setup/src/release.rs` | both notes: written, read, signature first. `VERSION` is this program's (`OXIDE_TRY_VERSION` only for trying out) |
+| `package.rs`, `delta.rs` | the package, and patches (bsdiff's steps, packed): read and written in pieces, so that 83 MB never have to be in memory |
+| `stage.rs` | `Next\` from a package or a patch. Only the names in `FILES`, each once: a package can't name a path |
+| `install.rs` | installing, changing over, going back, removing. `cut()` is where the tests cut the power |
+| `trial.rs`, `start.rs` | what is known of a trial, and what the browser does with it: `begin()` before a window, `shown()`, `proved()`, `end()` |
+| `window/` | the setup window. `flow.rs` is what it asks and says, without a window |
+| `metered.rs` | whether the connection costs by use, as Windows knows it |
+| `oxide-core/src/updates.rs` | looking, downloading, `Wishes` (the settings), `State` (what the bar says) |
+| `oxide-net/src/schema.rs` | `keep_copies()`, `failed_on_trial()` |
+| `oxide-ui/src/updates.rs` | the bar: when it says something, and what |
+| `release/try.ps1` | the whole way with two real builds |
+
+- **Quiet by default.** With *by themselves*, the bar says nothing until a version has waited for three days (for those who never close Oxide). After the first start that worked, it says once which version this is.
+- **Getting it** is slow on purpose: 2 MB a second at most, unpacked by a thread with Windows' background priority, in one window at a time (`getting.lock`), 45 s after the start at the earliest. Asked for by hand, it goes at full speed.
+- **On trial nothing new is got:** there is only one version to go back to.
+- **Turning updates off** (*never*) throws away one that waits. Who had turned them off before 0.3.0 (`updates.auto`) has *never* now; the old key is kept in step, so that an older version still understands it.
+- **An older version can't be installed** over a newer one, by hand either. Going back is only for what was just replaced.
+- **What the setup program ends with:** 0, 1 (failed), 2 (Oxide is open), 3 (the user said no). `winget` knows the last two.
+- **`--root <folder>`** puts everything there, under *Oxide (trial)* in the registry. One trial at a time: they share a lock.
+
+- **Only what was chosen counts:** `choices.txt` is written if the user picked something while installing. What the window only showed must not turn on again what an old profile has turned off.
+
+### Lessons
+- An update that is only tested piece by piece isn't tested. The first trial with two real builds found what 40 tests hadn't: as Oxide comes, every address is asked over HTTPS only, the server of the trial too, and the tests had used another mode. Now the updater has a rule of its own: HTTPS on every hop whatever is set, and plain only on this computer.
+- A program can't remove the folder it runs from: `setup.exe` in `Next\` stays until the next version is made ready, or a file at a time goes.
+- A form of a file that an old version reads can never change. So the new note has a name of its own.
+
+### Checked
+- 1,174 tests, clippy, Rust 1.91, the benches once. `crates/oxide-setup/tests/whole_way.rs` drives the setup program itself: installing, an update as 0.1.0 and 0.2.0 ask for it, one that fails its self-test, one that ends badly, an unsigned one, going back, removing. The tests of `install.rs` stop after every single step, as a power cut would, and go on from there.
+- Web platform tests: nothing that passed stopped. This run counted 59,088 of 85,689, 1,192 more than Phase 26 wrote down. Nothing in this phase touches pages: it is as with the pages under §6w that depend on how fast the computer is.
+- **The whole way with two real builds** (`release/try.ps1`, off-screen, in a folder of its own), beginning with 0.2.0's setup program: the update was found 45 s after the start, only the patch was downloaded, the new version was in place at once after the window was closed, proved itself 30 s later and kept the tabs. Ended by force in its first seconds, the one before was back and open within a second.
+- **Not tried:** Windows Sandbox, GitHub, a person with a screen reader (the names and roles were read by UI Automation), a real metered connection, a real full disk or power cut (27-B to 27-E).
+
+| Measured | |
+|---|---|
+| Start, until the profile is open (16 times each, in turn) | 25.4 ms installed, 25.3 ms not installed, 25.0 ms before the phase |
+| Making a version ready from a patch | 0.3 s in the background, no more memory than before (at a glance every quarter of a second) |
+| Package | 36.3 MB (it was 35.6) |
+| Setup program | 2.28 MB (it was 1.84) |
+| Patch between two builds of the same code | 81 KB |
+| Patch across this whole phase | 3.3 MB |
 
 ---
 
@@ -2071,7 +2120,7 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 
 ### 8.1 Next steps
 
-[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 21 on: one big thing and several small fixes per phase. The limits listed in §6c–§6w have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
+[`NEXT_STEPS.md`](NEXT_STEPS.md) has the plan from Phase 21 on: one big thing and several small fixes per phase. The limits listed in §6c–§6x have their places there. [`docs/history.md`](docs/history.md) has the finished phases and explains the numbers of the gaps (14-C, 19-F).
 
 ### 8.2 Attention points (gotchas)
 

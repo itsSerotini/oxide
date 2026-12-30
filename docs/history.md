@@ -778,6 +778,23 @@ How it is built and what was checked: HANDOFF §6w. What is left: `NEXT_STEPS.md
 | 26-i ✅ | Time stands still for animations while a script runs | The four checks of `background-position-interpolation.html` are expected again |
 | New ✅ | `@property` | Found when real sites were compared: since `@supports` tells the truth, Tailwind's pages rely on it. Without it they had lost their lines and shadows |
 
+### Phase 27 as it was done (2026-12-30) — a modern installer, and updates by themselves
+
+How it is built and what was checked: HANDOFF §6x. What is left: `NEXT_STEPS.md`, 27-A to 27-F.
+
+| # | Part | Result |
+|---|---|---|
+| 27-1 ✅ | A setup window in Oxide's look | Windows' own controls, drawn in Oxide's colours: the keyboard and screen readers work, and it needs no graphics driver. Oxide's own renderer would have added 3.2 MB twice to each package |
+| 27-2 ✅ | Updates by themselves | Got in the background, put in place when Oxide is closed. Tried with two real builds and a server on the same computer, not yet through GitHub. A start takes no longer |
+| 27-3 ✅ | A way back | A new version is on trial until it has run for 30 seconds. Ending badly, showing no window or not reading the profile brings the one before back, with its profile |
+| 27-a ✅ | "What's new" after an update | Once, with a button that turns it off |
+| 27-b ✅ (16-I) | Smaller downloads | Patches from earlier versions; the whole package if none fits |
+| 27-c ✅ | Downloads go on where they stopped | And wait on metered connections |
+| 27-d ✅ | A channel for early versions | Chosen in the settings, after a warning |
+| 27-e ✅ | A second key in reserve | The code knows one, `release/README.md` says how. The user makes the key itself |
+| 27-f (in part) | Oxide in `winget` | The manifests are made and checked; nothing was submitted |
+| 27-g ✅ | A script tries the whole way | `release/try.ps1`. Tried in a folder of its own, not yet in Windows Sandbox |
+
 ## Milestone 4 — Performance (interleave with 2–3)
 
 Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low memory per tab.

@@ -30,7 +30,7 @@ You need Windows 11, 64 bit.
 
 If Windows' **Smart App Control** is on, it blocks Oxide and offers no *Run anyway*, for the same reason. You can see whether it is on under *Windows Security → App & browser control*. Turning it off makes Windows less strict with every program, so think about whether you want that.
 
-Oxide looks for new versions itself (you can turn that off in the settings) and accepts only those signed with its own key. To remove it, use *Installed apps* in Windows' settings.
+Oxide gets new versions itself, in the background, and uses them once you have closed it: it never restarts on its own. It accepts only those signed with its own key, and if one doesn't start on your computer, the version before comes back. In the settings you can have it ask first, only tell you, or never look. (0.1.0 and 0.2.0 still ask you to press *Restart*.) To remove it, use *Installed apps* in Windows' settings.
 
 ## What you get
 
@@ -90,11 +90,10 @@ The full list is in [docs/features.md](docs/features.md). Something broken? [Ope
 
 ## What comes next
 
-Phases 1 to 26 are done. These are planned, in this order; plans can change.
+Phases 1 to 27 are done; the new installer and the automatic updates come with 0.3.0. These are planned, in this order; plans can change.
 
 | Phase | What it brings |
 |---|---|
-| **27** | **A modern installer and automatic updates:** setup in Oxide's own look, smaller updates that install themselves (you can switch that off) |
 | **28** | **Faster starts, less memory:** scripts that needn't be compiled again, HTTP/3 |
 | **29** | **Video and previews:** a video in a small window above all others, and a look at a tab by pointing at it |
 | **30** | **For everyone:** screen readers, right-to-left text, printing and PDF, reader mode, Oxide in other languages |

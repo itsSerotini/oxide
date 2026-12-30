@@ -46,6 +46,7 @@ cargo run -- --dump <url> --js --type <text>        # also type into the focused
 | `OXIDE_TRACE_DOM` | Log destructive DOM operations performed by scripts |
 | `OXIDE_SAMPLE` | Profile the page thread into this file (Windows release builds, with `OXIDE_SINGLE_PROCESS=1`) |
 | `OXIDE_CAPTURE` | Testing: keep the window off-screen and write its next frame to this PNG whenever `<file>.want` exists |
+| `OXIDE_SETUP_LOOK` | Testing, with `OXIDE_CAPTURE`, which counts for the setup program too: `dark` or `light` |
 | `OXIDE_CHOOSE` | Testing, with `OXIDE_CAPTURE`: the files a page gets when it asks for some (`path;path`), instead of a window of the system |
 | `OXIDE_V8_FLAGS` | Flags for V8, e.g. `--jitless` |
 
@@ -102,7 +103,9 @@ All third-party dependencies are pinned once in the root [`Cargo.toml`](../Cargo
 
 ## The Windows installer, and releases
 
-`OxideSetup.exe` installs Oxide for the current user and adds it to the browsers Windows offers for links. To make one, and to publish a release: [release/README.md](../release/README.md). How signed updates work: [HANDOFF.md](../HANDOFF.md) §6m.
+`OxideSetup.exe` installs Oxide for the current user and adds it to the browsers Windows offers for links. To make one, and to publish a release: [release/README.md](../release/README.md). How updates work: [HANDOFF.md](../HANDOFF.md) §6x.
+
+A build of your own never looks for updates: it knows no key and no address. `release\try.ps1` makes two that do, with a key of their own and a server on your computer, and tries installing, updating, going back and removing in a folder of its own. `oxide --self-test` is what the setup program asks a new version before anyone uses it: it shows a page to itself, without a window or a profile, and ends with 0 if that went well.
 
 ## Updating V8
 

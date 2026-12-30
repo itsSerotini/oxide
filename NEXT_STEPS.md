@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-30):** Phases 1–26 are done, except for macOS and Linux (see the end). Oxide 0.2.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.2.0) for Windows, with Phases 20 to 25. Phase 26 isn't in a release yet. The user chose that number on 2026-12-28; the marks of the later releases moved with it. 0.3.0 comes after Phase 27, so that it is the first with the new installer (2026-12-30).
+**Where it stands (2026-12-30):** Phases 1–27 are done, except for macOS and Linux (see the end). Oxide 0.2.0 is [published](https://github.com/itsSerotini/oxide/releases/tag/v0.2.0) for Windows, with Phases 20 to 25. Phases 26 and 27 aren't in a release yet. The user chose that number on 2026-12-28; the marks of the later releases moved with it. 0.3.0 comes next: the first with the new installer (2026-12-30).
 
 ## How the plan works
 
@@ -21,7 +21,7 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **24** ✅ | Sites that keep data: IndexedDB, workers with a network | 6 | |
 | **25** ✅ | Private windows, permissions and passwords | 7 | 📦 0.2.0 |
 | **26** ✅ | Modern CSS: container queries, rotation | 9 | |
-| **27** | A modern installer, and updates by themselves | 7 | 📦 0.3.0 |
+| **27** ✅ | A modern installer, and updates by themselves | 7 | 📦 0.3.0 |
 | **28** | Faster starts, less memory | 7 | |
 | **29** | Video in a window of its own, tab previews | 6 | 📦 0.4.0 |
 | **30** | For everyone: screen readers, right-to-left, printing | 5 | |
@@ -159,42 +159,27 @@ Done on 2026-12-29, with all nine small fixes: [docs/history.md](docs/history.md
 | 26-H | Styling a page for the first time takes 5% longer than before the phase (Wikipedia: 14 ms, it was 12). What takes it isn't known. A turned box is painted as a picture of its own. All of them together take 256 MB of graphics memory at most: past that they are painted coarser |
 | 26-I | `@media (scripting)` says that there are no scripts, though there are. `<style>` with an `@import` fires no `load` |
 
-## Phase 27: A modern installer, and updates by themselves 📦
+## Phase 27: A modern installer, and updates by themselves ✅ 📦
 
-Asked for by the user on 2026-12-28. Today the installer is a row of plain Windows message boxes, and an update waits until someone presses *Restart*. It was the last phase until 2026-12-30, when the user moved it to the front: every later release then reaches people by itself.
+Done on 2026-12-30, with the small fixes: [docs/history.md](docs/history.md) has the list, HANDOFF §6x how it works. 0.3.0 can be made. What must not break: 0.1.0 and 0.2.0 find new versions only through `OxideUpdate.txt`, so that file stays with every release (`release/README.md`).
 
-**Big: installing that looks like Oxide, and updating that nobody has to think about.**
-
-| # | Part | Done when |
-|---|---|---|
-| 27-1 | A setup window in Oxide's own look, light and dark: one button to install, progress, and the choices for those who want them (folder, shortcuts, default browser, updates) | Installing, repairing and removing go through it on a clean Windows, with the keyboard and a screen reader too. `--quiet` still works |
-| 27-2 | Updates by themselves: found, downloaded and checked in the background, put beside the version in use, and used from the next start | An installed copy goes from one release to the next through GitHub with no click, and loses no tab, window or half-written form |
-| 27-3 | A way back: if the new version doesn't start, the one before returns | A version broken on purpose is replaced by the old one, and the profile still opens. An older version can't read a newer profile, so the profile has to be kept as it was until the new one has proved itself |
-
-**The user decides:** updates by themselves come switched on; the settings offer *by themselves*, *ask me first*, *only tell me* and *never*. Turning them off comes with a warning, like every other limit.
-
-**Small:**
-
-| # | Fix |
-|---|---|
-| 27-a | "What's new" after an update, once, and easy to switch off |
-| 27-b | Smaller downloads: only what changed since the version before (16-I) |
-| 27-c | A download that was cut short goes on where it stopped, and waits on metered connections |
-| 27-d | A second channel for trying versions early, chosen in the settings |
-| 27-e | A second update key in reserve: today, losing the one key means no installed copy can ever be updated again |
-| 27-f | Oxide in `winget` |
-| 27-g | The whole way is tried by a script on a clean Windows for each release: install, update, go back, remove |
-
-**What must not break:** copies of 0.1.0 and 0.2.0 look for `OxideUpdate.txt` at one fixed address, in one fixed form, signed with the present key. Whatever replaces it, that file stays with every release, or they are never updated again. An update is still taken only with Oxide's signature, never an older version, and without an administrator.
-
-**For the user to decide first:** a certificate for code signing (20-F). Without one Windows warns about the new installer as about the old, and where Smart App Control is on it blocks it completely, however good it looks. It costs money every year.
-
-**Left from the release of 0.2.0:**
+**For the user, before 0.3.0:**
 
 | # | What |
 |---|---|
-| 20-A | The first real update from GitHub: 0.2.0 is published, so an installed 0.1.0 has to find it, check it and become it. Not tried: on 2026-12-28 the user left it out, and will change the update system later. The installer itself updated 0.1.0 to 0.2.0 in Windows Sandbox |
-| 20-F | **A certificate for code signing** (costs money every year; the user's decision). Without one Windows warns, and where Smart App Control is on it blocks Oxide completely: seen in Windows Sandbox on 2026-12-28 |
+| 27-A | **Make the key in reserve** (27-e): `release/README.md` says how. Only versions built after that know it, so 0.3.0 should |
+| 27-B | The whole way on a clean Windows: `release/try.ps1 sandbox`, and by hand the setup window with mouse, keyboard and Narrator, *Installed apps*, and the page for the default browser. Smart App Control has to be turned off in the sandbox for it |
+| 20-F | **A certificate for code signing** (costs money every year; the user's decision). Without one Windows warns about the new installer as about the old, and where Smart App Control is on it blocks Oxide completely: seen in Windows Sandbox on 2026-12-28 |
+
+What is left:
+
+| # | What |
+|---|---|
+| 20-A | The first real update from GitHub: an installed 0.1.0 or 0.2.0 has to find 0.3.0, check it and become it. It can be tried only once 0.3.0 is published |
+| 27-C | An update by itself through GitHub: from 0.3.0 to the version after it, with a patch |
+| 27-D | `winget` (27-f): the manifests are ready. Handing them in is a step in public that the user decides on; whether they take a package without a certificate isn't known |
+| 27-E | A real metered connection, a full disk and a real power cut weren't tried: only what the code does when it is told of them, or stops between any two steps |
+| 27-F | Whoever never closes Oxide hears of a new version after three days, and has to press *Restart*. What was typed into pages is lost then; keeping it would need forms to be saved |
 
 ## Phase 28: Faster starts, less memory
 
