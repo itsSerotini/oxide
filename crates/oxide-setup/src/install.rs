@@ -72,13 +72,14 @@ pub struct Choices {
     pub menu: bool,
     /// A shortcut on the desktop.
     pub desktop: bool,
-    /// How new versions come: a value of the setting `updates.how`.
-    pub updates: String,
+    /// How new versions come: a value of the setting `updates.how`. `None`: the user said
+    /// nothing, and a profile that is there from before keeps its own.
+    pub updates: Option<String>,
 }
 
 impl Default for Choices {
     fn default() -> Self {
-        Self { menu: true, desktop: false, updates: "auto".into() }
+        Self { menu: true, desktop: false, updates: None }
     }
 }
 
@@ -753,7 +754,9 @@ pub fn choose(place: &Place, choices: &Choices) -> Result<()> {
         }
     }
     // The browser's settings are in its profile, which only it writes to.
-    fs::write(place.dir.join(CHOICES), format!("updates {}\n", choices.updates))?;
+    if let Some(how) = &choices.updates {
+        fs::write(place.dir.join(CHOICES), format!("updates {how}\n"))?;
+    }
     Ok(())
 }
 
@@ -1382,7 +1385,9 @@ mod tests {
     fn choices_are_kept_for_the_first_start() {
         let (place, _sweep) = place("choices");
         put_in(&place, ONE);
-        choose(&place, &Choices { menu: true, desktop: true, updates: "ask".into() }).unwrap();
+        choose(&place, &Choices { menu: true, desktop: true, updates: None }).unwrap();
+        assert!(!place.dir.join(CHOICES).exists(), "nothing was said");
+        choose(&place, &Choices { menu: true, desktop: true, updates: Some("ask".into()) }).unwrap();
         assert_eq!(has_shortcuts(&place), [true, true]);
         assert_eq!(fs::read_to_string(place.dir.join(CHOICES)).unwrap(), "updates ask\n");
         choose(&place, &Choices { desktop: false, ..Choices::default() }).unwrap();

@@ -120,9 +120,9 @@ impl Installing {
                 items.push(check(DEFAULT, "Open links of other programs in Oxide", self.default));
                 items.push(Item::Note("New versions of Oxide".into()));
                 for (i, (how, label)) in UPDATES.iter().enumerate() {
-                    items.push(Item::Radio { id: HOW + i as Id, label: label.to_string(), on: self.choices.updates == *how });
+                    items.push(Item::Radio { id: HOW + i as Id, label: label.to_string(), on: self.updates() == *how });
                 }
-                if self.choices.updates != "auto" {
+                if self.updates() != "auto" {
                     items.push(Item::Warning(UPDATES_WARNING.into()));
                 }
             }
@@ -135,6 +135,10 @@ impl Installing {
         screen(title.clone(), head(items, &title))
     }
 
+    fn updates(&self) -> &str {
+        self.choices.updates.as_deref().unwrap_or("auto")
+    }
+
     /// Takes over what the user has put in.
     fn read(&mut self, view: &dyn View) {
         if !self.options {
@@ -144,8 +148,10 @@ impl Installing {
         if self.had.is_none() {
             self.folder = view.text(FOLDER);
             self.default = view.is_on(DEFAULT);
-            if let Some(i) = (0..UPDATES.len()).find(|i| view.is_on(HOW + *i as Id)) {
-                self.choices.updates = UPDATES[i].0.into();
+            // (What is only shown wasn't chosen.)
+            let how = (0..UPDATES.len()).find(|i| view.is_on(HOW + *i as Id)).map(|i| UPDATES[i].0);
+            if let Some(how) = how.filter(|h| *h != self.updates()) {
+                self.choices.updates = Some(how.into());
             }
         }
     }
@@ -200,10 +206,10 @@ impl Flow for Installing {
                 None => Next::Stay,
             },
             (At::Asking, HOW..) => {
-                let before = self.choices.updates == "auto";
+                let before = self.updates() == "auto";
                 self.read(view);
                 // The warning comes and goes.
-                if before != (self.choices.updates == "auto") { Next::Show(self.asking()) } else { Next::Stay }
+                if before != (self.updates() == "auto") { Next::Show(self.asking()) } else { Next::Stay }
             }
             (At::Done, GO) => {
                 (self.open)(&self.place, self.default);
@@ -420,7 +426,7 @@ mod tests {
         let to = std::env::temp_dir().join("oxide-flow-none");
         assert!(matches!(f.press(GO, &Put(vec![DESKTOP, HOW + 3], to.display().to_string(), None)), Next::Work(..)));
         assert_eq!(f.place.dir, to);
-        assert_eq!(f.choices, Choices { menu: false, desktop: true, updates: "never".into() });
+        assert_eq!(f.choices, Choices { menu: false, desktop: true, updates: Some("never".into()) });
         // A folder with other things in it gets one of Oxide's own.
         assert_eq!(f.place.in_folder(r"C:\Windows\").unwrap().dir, Path::new(r"C:\Windows\Oxide"));
     }

@@ -160,7 +160,8 @@ function Get-Window {
 }
 
 function Open-Browser([string]$Page) {
-    $script:window = Start-Process $exe $Page -PassThru
+    # (Without one it opens the tabs there were.)
+    $script:window = if ($Page) { Start-Process $exe $Page -PassThru } else { Start-Process $exe -PassThru }
     $null = $script:window.Handle
 }
 
@@ -188,7 +189,7 @@ function Install-Old {
 }
 
 function Update-Browser {
-    Open-Browser 'data:text/html,<title>Tried</title><h1>A page</h1>'
+    Open-Browser 'data:text/html,<title>Tried</title><h1>Tried</h1>'
     Wait-Until "$New was got in the background and is ready" 180 { Test-Path "$dir\Next\OxideRelease.txt" }
     if (-not (Get-Window)) { throw 'The window has closed.' }
     if ((Get-Installed) -ne $Old) { throw 'It was changed while in use.' }
@@ -203,7 +204,7 @@ try {
     Update-Browser
     if ((Get-Content "$work\server.txt") -notcontains "/$New.patch from 0") { throw 'It got more than what had changed.' }
     Say 'only what had changed was downloaded'
-    Open-Browser ''
+    Open-Browser
     Wait-Until "$New proved itself, and the version before is gone" 90 { -not (Test-Path "$dir\trial.txt") -and -not (Test-Path "$dir\Previous") }
     if (Get-ChildItem $prof -Recurse -Filter '*.before*') { throw 'Copies of the profile are left.' }
     Save-Picture 'updated'
@@ -213,7 +214,7 @@ try {
 
     Install-Old
     Update-Browser
-    Open-Browser ''
+    Open-Browser
     Wait-Until 'it is watched' 30 { (Get-Content "$dir\trial.txt" -Raw -ErrorAction SilentlyContinue) -match 'starts 1' }
     Start-Sleep 5
     $window.Kill()

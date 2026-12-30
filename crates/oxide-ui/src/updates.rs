@@ -62,7 +62,7 @@ fn words(bar: &UpdateBar, state: &State, how: How) -> Option<Words> {
     match bar.note {
         Some(Note::Updated(v)) => {
             let more = "Your tabs, passwords and settings are as they were.".into();
-            return Some((format!("This is Oxide {v}"), more, vec![("What's new", A::News(v)), close, ("Don't say this", A::Silent)]));
+            return Some((format!("This is Oxide {v}"), more, vec![("What's new", A::News(v)), close, ("Don't show again", A::Silent)]));
         }
         Some(Note::TakenBack(v)) => {
             let more = "So you have the version before again, and it isn't taken another time by itself.".into();

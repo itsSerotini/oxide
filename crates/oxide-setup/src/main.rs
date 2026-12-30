@@ -204,9 +204,7 @@ mod setup {
             choices.menu &= !o.no_menu;
             choices.desktop |= o.desktop;
             let said = o.no_menu || o.desktop || o.updates.is_some();
-            if let Some(how) = o.updates {
-                choices.updates = how;
-            }
+            choices.updates = o.updates;
             let p = Mutex::new(p);
             add(&place, &p, (had.is_none() || said).then_some(&choices), had, &|_| {})?;
             return Ok(0);
