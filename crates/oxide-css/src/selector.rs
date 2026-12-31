@@ -260,6 +260,22 @@ pub fn parse_list(input: &[CV]) -> Option<Vec<Selector>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Whether `c` could match `el` if `:scope` were the right element: all else it says holds.
+fn fits(c: &Compound, doc: &Document, state: &ElementState, el: NodeId) -> bool {
+    if !names_scope(c) {
+        return compound_matches(c, doc, state, el);
+    }
+    let Some(e) = doc.element(el) else { return true };
+    c.tag.as_ref().is_none_or(|t| *t == e.name)
+        && c.id.as_ref().is_none_or(|id| e.id.as_ref() == Some(id))
+        && c.classes.iter().all(|cl| e.classes.contains(cl))
+        && c.attrs.iter().all(|a| attr_matches(a, e.attr(&a.name)))
+        && c.pseudos.iter().all(|p| match p {
+            Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(|s| fits(s.subject(), doc, state, el)),
+            _ => true,
+        })
+}
+
 /// Whether `:scope` is anywhere in it.
 fn names_scope(c: &Compound) -> bool {
     c.pseudos.iter().any(|p| match p {
@@ -420,7 +436,7 @@ impl Selector {
 
     /// Whether it could match `el` for some `:scope`, going by what it says of `el` itself.
     pub fn fits_itself(&self, doc: &Document, state: &ElementState, el: NodeId) -> bool {
-        names_scope(self.subject()) || compound_matches(self.subject(), doc, state, el)
+        fits(self.subject(), doc, state, el)
     }
 }
 
