@@ -325,3 +325,22 @@ fn the_default_browser_is_the_users_choice() {
     b.frame();
     assert!(b.state.focus_order.contains(&id(("settings.place", "Default browser"))));
 }
+
+#[test]
+fn go_there_scrolls_to_what_it_names() {
+    for (title, _, section, goal) in PLACES {
+        let mut b = Bench::new(Section::General);
+        b.size = (1200.0, 500.0);
+        b.write(id("settings.search"), title);
+        b.frame();
+        b.press(id(("settings.place", title)));
+        for _ in 0..3 {
+            b.frame();
+        }
+        assert_eq!(b.shell.settings_page.section, *section, "{goal}");
+        // The control after the title has the keyboard, so the title was found, and is in view.
+        let at = b.state.focus_rect.unwrap_or_else(|| panic!("{goal} is nowhere to be seen"));
+        assert!(at.y > 0.0 && at.bottom() < b.size.1, "{goal} is out of view: {at:?}");
+        assert!(b.shell.settings_page.goal.is_none(), "it doesn't pull the page back");
+    }
+}

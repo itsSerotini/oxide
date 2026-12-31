@@ -612,6 +612,16 @@ impl<'a> Ui<'a> {
         self.clip = prev;
     }
 
+    /// How many controls the keyboard can go to have been drawn so far.
+    pub(crate) fn focusables(&self) -> usize {
+        self.focus_order.len()
+    }
+
+    /// The `n`th of them.
+    pub(crate) fn focusable(&self, n: usize) -> Option<Id> {
+        self.focus_order.get(n).copied()
+    }
+
     /// The keyboard goes only through what is drawn from here on.
     pub fn forget_focus_order(&mut self) {
         self.focus_order.clear();

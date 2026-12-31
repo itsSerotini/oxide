@@ -35,9 +35,17 @@ impl Page<'_, '_> {
     pub(super) fn heading(&mut self, title: &str) {
         let tk = self.ui.theme.tokens;
         self.y += tk.space.s8;
+        self.mark(title);
         self.text(&tk.type_.title, title, self.ui.theme.p().text_primary);
         self.y += tk.space.s2;
         self.line();
+    }
+
+    /// Notes where `title` is drawn, if it is the one a "Go there" looks for.
+    fn mark(&mut self, title: &str) {
+        if self.st.seek == Some(title) && self.st.sought.is_none() {
+            self.st.sought = Some((self.y, self.ui.focusables()));
+        }
     }
 
     fn line(&mut self) {
@@ -53,6 +61,7 @@ impl Page<'_, '_> {
     /// A row with a title. Returns where its control of `size` goes: beside the text, or
     /// below it if there is no room. `reset`: the setting to put back to the default.
     pub(super) fn row(&mut self, title: &str, detail: &str, (cw, ch): (f32, f32), reset: Option<&str>) -> Rect {
+        self.mark(title);
         let tk = self.ui.theme.tokens;
         let p = *self.ui.theme.p();
         let room = self.room();

@@ -102,6 +102,12 @@ pub struct SettingsPage {
     /// Where the wheel is for something on the page, not the page.
     wheel: Vec<Rect>,
     focus: Option<Id>,
+    /// A "Go there" of the search: the title to scroll to, and in how many frames more.
+    goal: Option<(&'static str, u8)>,
+    /// The title looked for while this frame is drawn, and where it was: its height, and how
+    /// many controls came before it.
+    seek: Option<&'static str>,
+    sought: Option<(f32, usize)>,
     drawn: bool,
     /// The page was just opened: the search field gets the keyboard.
     pub start: bool,
@@ -259,14 +265,20 @@ struct Page<'a, 'u> {
 }
 
 /// What can be found by a search and is no setting.
-const PLACES: &[(&str, &str, Section)] = &[
-    ("Export and import all settings", "export import backup file copy move transfer save load", Section::Data),
-    ("Reset everything", "reset defaults restore factory", Section::Data),
-    ("Sites with settings of their own", "site exceptions permissions per site allow block", Section::Privacy),
-    ("Default browser", "default browser links open other programs system windows choose", Section::General),
-    ("Clear browsing data", "clear delete history cookies cache", Section::Privacy),
-    ("Delete what one site keeps", "clear delete site data cookies storage databases", Section::Privacy),
-    ("All your passwords", "password find show edit import export csv main master login", Section::Passwords),
+/// Each with the title of the heading or row of its part that it leads to.
+const PLACES: &[(&str, &str, Section, &str)] = &[
+    ("Export and import all settings", "export import backup file copy move transfer save load", Section::Data, "One file with everything"),
+    ("Reset everything", "reset defaults restore factory", Section::Data, "Reset"),
+    (
+        "Sites with settings of their own",
+        "site exceptions permissions per site allow block",
+        Section::Privacy,
+        "Sites with settings of their own",
+    ),
+    ("Default browser", "default browser links open other programs system windows choose", Section::General, "Default browser"),
+    ("Clear browsing data", "clear delete history cookies cache", Section::Privacy, "Clear browsing data now"),
+    ("Delete what one site keeps", "clear delete site data cookies storage databases", Section::Privacy, "Delete what one site keeps"),
+    ("All your passwords", "password find show edit import export csv main master login", Section::Passwords, "All your passwords"),
 ];
 
 /// Settings a search shows at most.
@@ -285,6 +297,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, (tab, url): (TabId, &str), frame: Re
     st.urls.retain(|t, _| shell.browser.tab_any(*t).is_some());
     st.drawn = true;
     st.wheel.clear();
+    (st.seek, st.sought) = (st.goal.map(|g| g.0), None);
     let (revision, before) = (shell.settings.revision(), (st.section, st.query.clone()));
 
     let wide = frame.w >= 720.0 && frame.h >= 440.0;
@@ -342,6 +355,23 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, (tab, url): (TabId, &str), frame: Re
         st.keep_drafts(&mut shell.settings);
         shell.page_scroll.insert(tab, 0.0);
         shell.scroll_jumps.insert(tab);
+        ui.wants_redraw = true;
+    }
+    // "Go there": to the setting, and the keyboard to its control. Twice, since the page can
+    // only be scrolled as far as the frame before was long. Then never again, found or not.
+    if st.seek.take().is_some()
+        && let Some((title, left_frames)) = st.goal.take()
+    {
+        if let Some((y, controls)) = st.sought.take() {
+            let to = (scroll + y - (frame.y + tk.space.s12)).clamp(0.0, (end - top + tk.space.s8 - frame.h).max(0.0));
+            shell.page_scroll.insert(tab, to);
+            shell.scroll_jumps.insert(tab);
+            if let Some(control) = ui.focusable(controls) {
+                (ui.state.focus, ui.state.focus_visible) = (Some(control), true);
+                st.focus = Some(control);
+            }
+        }
+        st.goal = (left_frames > 1).then_some((title, left_frames - 1));
         ui.wants_redraw = true;
     }
     ui.wants_redraw |= shell.settings.revision() != revision;
@@ -433,7 +463,7 @@ impl Page<'_, '_> {
         let mut found: Vec<(u32, &'static Def)> = all().iter().filter_map(|d| Some((d.found_by(&words)?, d))).collect();
         found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         let places: Vec<_> =
-            PLACES.iter().filter(|(t, more, _)| words.iter().all(|w| t.to_lowercase().contains(w) || more.contains(w.as_str()))).collect();
+            PLACES.iter().filter(|(t, more, ..)| words.iter().all(|w| t.to_lowercase().contains(w) || more.contains(w.as_str()))).collect();
         let n = found.len() + places.len();
         let title = match n {
             0 => "Nothing found".into(),
@@ -445,11 +475,12 @@ impl Page<'_, '_> {
         if n == 0 {
             self.hint("Try another word, or look through the parts of the list.");
         }
-        for (title, _, section) in places {
+        for (title, _, section, goal) in places {
             let w = crate::widgets::button_width(self.ui, "Go there");
             let r = self.row(title, section.title(), (w, self.ui.theme.tokens.space.s8), None);
             if crate::widgets::button(self.ui, id(("settings.place", title)), r, "Go there", false, true) {
                 self.st.show(*section);
+                self.st.goal = Some((goal, 2));
                 self.st.drawn = true;
             }
         }
