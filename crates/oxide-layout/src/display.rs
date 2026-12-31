@@ -2,6 +2,7 @@
 //! list in page coordinates: painting order (CSS 2.1 Appendix E, simplified), overflow
 //! clips, opacity, and link hit-regions.
 
+use oxide_css::usual::{HasUsual, Usual};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -582,32 +583,14 @@ pub struct Fragment {
     /// `position: relative` offset, applied when painting.
     pub rel: (f32, f32),
     pub(crate) inside: Arc<Inside>,
+    /// What few boxes have ([`FragmentRare`]); its fields are read and written as ones of this.
+    pub rare: Usual<FragmentRare>,
     pub background: Option<Background>,
     pub border: Option<BorderPaint>,
-    /// `outline`, drawn outside the border box (offset by `.1`) after the content.
-    pub outline: Option<Box<(BorderPaint, f32)>>,
-    /// The first is on top.
-    pub layers: Vec<Arc<Layer>>,
-    /// What its text is painted in (`background-clip: text`).
-    pub text_fill: Option<Arc<Layer>>,
-    /// What it is cut off by, with all that is in it.
-    pub shape: Option<Cutting>,
-    /// It is painted apart, and shown through this.
-    pub filter: Option<Arc<Filtered>>,
-    /// What is behind it is seen through this.
-    pub behind: Option<Arc<Filtered>>,
-    /// The gradient that masks it, and its colour.
-    pub fade: Option<(Arc<oxide_css::paint::Gradient>, Rgba)>,
     /// It is turned away from the user, and isn't seen then.
     pub away: bool,
     /// It scrolls without scrollbars.
     pub no_bars: bool,
-    /// `box-shadow`, and its `currentcolor`.
-    pub shadows: Option<(Arc<[Shadow]>, Rgba)>,
-    /// `transform` and its origin, resolved against the border box when painting.
-    pub transform: Option<Box<(Transform, (LP, LP))>>,
-    /// The painter moves or fades it.
-    pub effect: Option<Composited>,
     /// Clip descendants to the padding box (`overflow` other than visible).
     pub clip: Option<Rect>,
     /// The clip can scroll its content (`overflow` other than `clip`): whether the user
@@ -632,9 +615,6 @@ pub struct Fragment {
     pub stacked_in: Option<NodeId>,
     /// A box that is only there for what is in it, and doesn't hold sticky boxes.
     pub loose: bool,
-    /// `position: sticky`: how far from each edge of what scrolls it stays (top, right,
-    /// bottom, left).
-    pub sticky: Option<Box<[Option<f32>; 4]>>,
     pub positioned: bool,
     /// CSS `zoom` (0: none).
     pub zoom: f32,
@@ -648,8 +628,6 @@ pub struct Fragment {
     pub visible: bool,
     /// `pointer-events: none`: painted, but the pointer goes through it.
     pub no_hit: bool,
-    /// Whose `::backdrop` this is.
-    pub backdrop_of: Option<NodeId>,
     pub node: Option<NodeId>,
     pub link: Option<NodeId>,
     /// First line's baseline from the border-box top.
@@ -660,10 +638,62 @@ pub struct Fragment {
     pub(crate) statics: Vec<StaticPosition>,
     /// The box is the containing block of the absolutely positioned boxes in it.
     pub(crate) contains_absolute: bool,
+}
+
+/// What few boxes of a page have, kept apart so that every other one stays small. A write to
+/// one of these makes the box its own copy: write only what isn't there already.
+#[derive(Debug, Clone, Default)]
+pub struct FragmentRare {
+    /// `outline`, drawn outside the border box (offset by `.1`) after the content.
+    pub outline: Option<Box<(BorderPaint, f32)>>,
+    /// The first is on top.
+    pub layers: Vec<Arc<Layer>>,
+    /// What its text is painted in (`background-clip: text`).
+    pub text_fill: Option<Arc<Layer>>,
+    /// What it is cut off by, with all that is in it.
+    pub shape: Option<Cutting>,
+    /// It is painted apart, and shown through this.
+    pub filter: Option<Arc<Filtered>>,
+    /// What is behind it is seen through this.
+    pub behind: Option<Arc<Filtered>>,
+    /// The gradient that masks it, and its colour.
+    pub fade: Option<(Arc<oxide_css::paint::Gradient>, Rgba)>,
+    /// `box-shadow`, and its `currentcolor`.
+    pub shadows: Option<(Arc<[Shadow]>, Rgba)>,
+    /// `transform` and its origin, resolved against the border box when painting.
+    pub transform: Option<Box<(Transform, (LP, LP))>>,
+    /// The painter moves or fades it.
+    pub effect: Option<Composited>,
+    /// `position: sticky`: how far from each edge of what scrolls it stays (top, right,
+    /// bottom, left).
+    pub sticky: Option<Box<[Option<f32>; 4]>>,
+    /// Whose `::backdrop` this is.
+    pub backdrop_of: Option<NodeId>,
     /// The size of its content box, if what is in it can ask for that (`container-type`).
     pub(crate) container: Option<(f32, f32)>,
     /// The tracks it has as a grid.
     pub(crate) grid: Option<std::sync::Arc<oxide_css::grid::Tracks>>,
+}
+
+impl std::ops::Deref for Fragment {
+    type Target = FragmentRare;
+
+    fn deref(&self) -> &FragmentRare {
+        &self.rare
+    }
+}
+
+impl std::ops::DerefMut for Fragment {
+    fn deref_mut(&mut self) -> &mut FragmentRare {
+        self.rare.make_mut()
+    }
+}
+
+impl HasUsual for FragmentRare {
+    fn usual() -> &'static Self {
+        static USUAL: std::sync::LazyLock<FragmentRare> = std::sync::LazyLock::new(Default::default);
+        &USUAL
+    }
 }
 
 /// The static position of an absolutely positioned box: where it goes on an axis it has
@@ -1791,4 +1821,15 @@ pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba
     fl.end_effect(effect);
     fl.out.geometry = Arc::new(fl.geo);
     fl.out
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn a_box_stays_small_and_needs_nothing_of_its_own_for_being_made() {
+        assert!(std::mem::size_of::<Fragment>() <= 320, "{}", std::mem::size_of::<Fragment>());
+        assert!(Fragment::new().rare.is_usual());
+    }
 }

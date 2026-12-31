@@ -315,7 +315,9 @@ impl<'t> Ctx<'t, '_> {
                 pieces.push(p);
             }
             (f.background, f.border, f.shadows) = (None, None, None);
-            f.layers.clear();
+            if !f.layers.is_empty() {
+                f.layers.clear();
+            }
         }
         let inside = f.inside();
         for i in &mut inside.items {

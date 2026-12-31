@@ -193,18 +193,18 @@ impl Ctx<'_, '_> {
         let top = baseline - lift.up - above - pad[0] - s.border_width.top;
         let height = above + below + pad[0] + pad[2] + s.border_width.top + s.border_width.bottom;
         let r = Rect::new(off.0 + x.0 + lift.by.0, off.1 + top + lift.by.1, width, height);
-        if let Some(bg) = f.background {
+        if let Some(bg) = &f.background {
             let i = bg.inset;
             let rect = Rect::new(r.x + i[3], r.y + i[0], (r.w - i[1] - i[3]).max(0.0), (r.h - i[0] - i[2]).max(0.0));
             under.push(Item::Rect { rect, color: lift.fade(bg.color), radius: bg.radius });
         }
-        if let Some(layer) = f.text_fill {
+        if let Some(layer) = f.text_fill.clone() {
             under.push(Item::Fill { rect: r, layer });
         }
         for layer in f.layers.iter().rev() {
             under.push(Item::Layer { rect: r, radius: f.radius, layer: layer.clone(), opacity: lift.opacity });
         }
-        if let Some(mut paint) = f.border {
+        if let Some(mut paint) = f.border.clone() {
             paint.colors = paint.colors.map(|c| lift.fade(c));
             if !ends.0 {
                 paint.widths[3] = 0.0;
@@ -214,7 +214,7 @@ impl Ctx<'_, '_> {
             }
             under.push(Item::Border { rect: r, paint });
         }
-        if let Some((mut paint, offset)) = f.outline.map(|o| *o)
+        if let Some((mut paint, offset)) = f.outline.as_deref().cloned()
             && r.w > 0.0
         {
             let d = offset + paint.widths[0];

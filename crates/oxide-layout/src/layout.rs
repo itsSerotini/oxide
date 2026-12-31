@@ -65,6 +65,17 @@ pub struct LayoutStats {
 
 /// Lays out a styled document for a `viewport_w × viewport_h` viewport, with no form
 /// state (default control values, nothing focused).
+/// Writes one of the few things a box has, unless that would only say it has none (which
+/// costs it a copy of its own).
+macro_rules! put {
+    ($field:expr, $value:expr) => {{
+        let value = $value;
+        if value.is_some() || $field.is_some() {
+            $field = value;
+        }
+    }};
+}
+
 pub fn layout_document(
     doc: &Document,
     styles: &Styles,
@@ -172,13 +183,13 @@ fn lay_out(
     let mut lent = Vec::new();
     if has_own {
         frag.background = None;
-        lent = std::mem::take(&mut frag.layers);
+        lent = if frag.layers.is_empty() { Vec::new() } else { std::mem::take(&mut frag.layers) };
     } else if let Some(b) = body.filter(|b| b.node.is_some() && b.style.mask_image.is_none())
         && let Some(i) = frag.children().iter().position(|c| c.node == b.node)
     {
         let body = &mut frag.inside().children[i];
         body.background = None;
-        lent = std::mem::take(&mut body.layers);
+        lent = if body.layers.is_empty() { Vec::new() } else { std::mem::take(&mut body.layers) };
         let (bd, pd) = (border(&root.style), padding(&root.style, viewport_w));
         let boxes = |b| origin_box(b, [bd.t, bd.r, bd.b, bd.l], [pd.t, pd.r, pd.b, pd.l]);
         let shown = b.style.background_image.iter().enumerate().filter(|(_, image)| image.is_some());
@@ -670,28 +681,30 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     f.visible = s.visibility == Visibility::Visible;
     f.loose = f.node.is_none() || s.display == Display::Inline && s.position == Position::Static;
     f.no_hit = s.pointer_events == oxide_css::style::PointerEvents::None;
-    f.backdrop_of = s.backdrop_of;
+    put!(f.backdrop_of, s.backdrop_of);
     // What the painter fades is opaque here.
     f.opacity = if s.composited.is_some_and(|c| c.fades) { 1.0 } else { s.opacity };
-    f.effect = s.composited;
+    put!(f.effect, s.composited);
     f.away = s.look.is_hidden();
     f.no_bars = s.look.scrollbar == oxide_css::look::Scrollbar::None;
-    f.filter = s.filtered().map(Arc::new);
-    f.behind = s.behind().map(Arc::new);
-    f.fade = s.faded().map(|g| (g.clone(), s.color));
-    f.shape = match (&s.look.clip_path, s.look.clip) {
+    put!(f.filter, s.filtered().map(Arc::new));
+    put!(f.behind, s.behind().map(Arc::new));
+    put!(f.fade, s.faded().map(|g| (g.clone(), s.color)));
+    let shape = match (&s.look.clip_path, s.look.clip) {
         (Some(shape), _) => Some(display::Cutting::Shape(shape.clone())),
         (None, Some(sides)) => Some(display::Cutting::Sides(sides)),
         _ => None,
     };
+    put!(f.shape, shape);
     if !s.box_shadow.is_empty() {
         f.shadows = Some((s.box_shadow.shared(), s.color));
     }
-    f.transform = Some(s)
+    let transform = Some(s)
         .filter(|s| s.is_transformed())
         .and_then(|s| s.whole_transform())
         .filter(|t| *t != oxide_css::transform::Transform::IDENTITY)
         .map(|t| Box::new((t, s.transform_origin)));
+    put!(f.transform, transform);
     use oxide_css::paint::Gradient;
     use oxide_css::paint::ImageSource;
     use oxide_css::style::{BgAttachment, BgBox};
@@ -761,9 +774,14 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
         }))
     };
     let in_text = |i: usize| *s.background_clip.get(i) == BgBox::Text;
-    f.layers = s.background_image.iter().enumerate().filter(|(i, _)| !in_text(*i)).filter_map(layer).collect();
+    let layers: Vec<_> = s.background_image.iter().enumerate().filter(|(i, _)| !in_text(*i)).filter_map(layer).collect();
+    if !layers.is_empty() || !f.layers.is_empty() {
+        f.layers = layers;
+    }
     let first = s.background_image.iter().enumerate().filter(|(i, _)| in_text(*i)).find_map(layer);
-    f.text_fill = first.or(f.text_fill.take());
+    if first.is_some() {
+        f.text_fill = first;
+    }
 }
 
 /// The colour of a side of something raised or sunk, in the dark or in the light.
@@ -1487,7 +1505,7 @@ impl<'t> Ctx<'t, '_> {
         frag.border_widths = [bd.t, bd.r, bd.b, bd.l];
         frag.padding = [pd.t, pd.r, pd.b, pd.l];
         frag.zoom = if s.zoom == 1.0 { 0.0 } else { s.zoom };
-        frag.container = (container != ContainerType::Normal).then_some((content_w, h));
+        put!(frag.container, (container != ContainerType::Normal).then_some((content_w, h)));
         let (ox, oy) = (s.overflow_x, s.overflow_y);
         let overflow = (ox, oy) != (Overflow::Visible, Overflow::Visible) && (b.node.is_none() || b.node != self.viewport_overflow);
         if clip_content || overflow {
@@ -1527,7 +1545,7 @@ impl<'t> Ctx<'t, '_> {
             if s.position == Position::Sticky {
                 let px = |l: LPA| definite(l, None);
                 let inset = [px(s.inset.top), px(s.inset.right), px(s.inset.bottom), px(s.inset.left)];
-                frag.sticky = inset.iter().any(Option::is_some).then(|| Box::new(inset));
+                put!(frag.sticky, inset.iter().any(Option::is_some).then(|| Box::new(inset)));
             }
             if s.position == Position::Fixed {
                 (frag.cut_by, frag.stacked_in) = (b.attrs.cut_by, b.attrs.stacked_in);
