@@ -2,3 +2,6 @@
 *.log
 
 /dist
+
+# Claude Code: settings, agents and worktrees of this computer
+/.claude/
