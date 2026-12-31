@@ -399,16 +399,18 @@ impl<'t> Ctx<'t, '_> {
 
     /// Puts the items where they go in the container. Its baseline is that of the first.
     fn put_items(&mut self, all: Vec<Item<'t>>, places: Vec<(f32, f32)>, off: (f32, f32), frag: &mut Fragment) {
+        let mut baseline = frag.baseline;
+        let children = &mut frag.inside().children;
+        children.reserve(all.len());
         for (it, (x, y)) in all.into_iter().zip(places) {
             let mut f = it.f;
             (f.rect.x, f.rect.y) = (off.0 + x, off.1 + y);
             Self::stack_item(it.b, &mut f);
-            if frag.baseline.is_none() {
-                // (An item without one, like a picture, stands on its bottom edge.)
-                frag.baseline = Some(f.rect.y + f.baseline.unwrap_or(f.rect.h));
-            }
-            frag.inside().children.push(f);
+            // (An item without one, like a picture, stands on its bottom edge.)
+            baseline = baseline.or_else(|| Some(f.rect.y + f.baseline.unwrap_or(f.rect.h)));
+            children.push(f);
         }
+        frag.baseline = baseline;
     }
 }
 

@@ -20,6 +20,7 @@ pub struct FontSpec {
 
 impl FontSpec {
     /// The font of text with this style; `line-height: normal` is what the font itself says.
+    #[inline]
     pub fn of(s: &ComputedStyle, m: &mut dyn TextMeasurer) -> Self {
         let mut font = Self::from_style(s);
         if s.line_height == LineHeight::Normal {
@@ -28,6 +29,7 @@ impl FontSpec {
         font
     }
 
+    #[inline]
     pub fn from_style(s: &ComputedStyle) -> Self {
         Self {
             family: s.font_family.clone(),
@@ -36,7 +38,7 @@ impl FontSpec {
             weight: s.font_weight,
             italic: s.font_style != FontStyle::Normal,
             letter_spacing: s.letter_spacing,
-            features: s.letters.features().map(Arc::new),
+            features: s.letters.features(),
         }
     }
 }

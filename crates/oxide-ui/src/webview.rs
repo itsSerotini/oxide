@@ -32,6 +32,8 @@ use crate::ui::{Align, CursorKind, Shown, Ui, id};
 pub struct PageMeasurer<'a> {
     pub text: &'a mut TextSystem,
     roles: HashMap<usize, FontRole>,
+    /// The one asked for before: words that follow each other mostly have the same.
+    last: Option<(usize, FontRole)>,
     baselines: HashMap<(u64, u64), f32>,
     /// `line-height: normal`, by the same names with 0 for the height.
     lines: HashMap<(u64, u64), f32>,
@@ -39,19 +41,16 @@ pub struct PageMeasurer<'a> {
 
 impl<'a> PageMeasurer<'a> {
     pub fn new(text: &'a mut TextSystem) -> Self {
-        Self { text, roles: HashMap::new(), baselines: HashMap::new(), lines: HashMap::new() }
+        Self { text, roles: HashMap::new(), last: None, baselines: HashMap::new(), lines: HashMap::new() }
     }
 
     fn style(&mut self, f: &FontSpec) -> TextStyle {
         let key = Arc::as_ptr(&f.family) as usize;
-        let role = match self.roles.get(&key) {
-            Some(r) => *r,
-            None => {
-                let r = self.text.resolve_family(&f.family);
-                self.roles.insert(key, r);
-                r
-            }
+        let role = match self.last {
+            Some((k, r)) if k == key => r,
+            _ => *self.roles.entry(key).or_insert_with(|| self.text.resolve_family(&f.family)),
         };
+        self.last = Some((key, role));
         let features = f.features.as_ref().map_or(0, |f| self.text.features(f));
         font_style(f, role, features)
     }

@@ -245,17 +245,20 @@ pub struct Deco {
     pub lines: u8,
     pub color: Rgba,
     pub style: LineStyle,
-    /// In px; `None`: by the font.
-    pub width: Option<f32>,
-    /// How far an underline is from the baseline; `None`: by the font.
-    pub offset: Option<f32>,
+    /// In px, or [`Deco::BY_FONT`].
+    pub width: f32,
+    /// How far an underline is from the baseline, or [`Deco::BY_FONT`].
+    pub offset: f32,
 }
 
 impl Deco {
-    pub const NONE: Self = Self { lines: 0, color: Rgba::TRANSPARENT, style: LineStyle::Solid, width: None, offset: None };
+    pub const NONE: Self =
+        Self { lines: 0, color: Rgba::TRANSPARENT, style: LineStyle::Solid, width: Self::BY_FONT, offset: Self::BY_FONT };
+    /// (No length is that long. Every word has one of these: they are kept small.)
+    const BY_FONT: f32 = f32::INFINITY;
 
     pub(crate) fn of(s: &ComputedStyle) -> Self {
-        let px = |l: Option<LP>| l.map(|l| l.resolve(s.font_size));
+        let px = |l: Option<LP>| l.map_or(Self::BY_FONT, |l| l.resolve(s.font_size));
         Self {
             lines: s.text_decoration_line,
             color: s.resolve_color(s.text_decoration_color),
@@ -268,9 +271,10 @@ impl Deco {
     /// Paints the lines of a run that starts at `x`, `width` wide.
     fn paint(&self, x: f32, base: f32, width: f32, size: f32, opacity: f32, out: &mut Vec<PaintItem>) {
         use oxide_css::style::{DECORATION_LINE_THROUGH, DECORATION_OVERLINE, DECORATION_UNDERLINE};
-        let t = self.width.unwrap_or(size / 14.0).max(1.0);
+        let or = |l: f32, by_font: f32| if l == Self::BY_FONT { by_font } else { l };
+        let t = or(self.width, size / 14.0).max(1.0);
         let color = fade(self.color, opacity);
-        let under = self.offset.unwrap_or(size * 0.12);
+        let under = or(self.offset, size * 0.12);
         for (bit, dy) in
             [(DECORATION_UNDERLINE, under), (DECORATION_OVERLINE, -size * 0.9), (DECORATION_LINE_THROUGH, -size * 0.3 - (t - 1.0) / 2.0)]
         {
@@ -581,7 +585,7 @@ pub struct Fragment {
     pub background: Option<Background>,
     pub border: Option<BorderPaint>,
     /// `outline`, drawn outside the border box (offset by `.1`) after the content.
-    pub outline: Option<(BorderPaint, f32)>,
+    pub outline: Option<Box<(BorderPaint, f32)>>,
     /// The first is on top.
     pub layers: Vec<Arc<Layer>>,
     /// What its text is painted in (`background-clip: text`).
@@ -601,7 +605,7 @@ pub struct Fragment {
     /// `box-shadow`, and its `currentcolor`.
     pub shadows: Option<(Arc<[Shadow]>, Rgba)>,
     /// `transform` and its origin, resolved against the border box when painting.
-    pub transform: Option<(Transform, (LP, LP))>,
+    pub transform: Option<Box<(Transform, (LP, LP))>>,
     /// The painter moves or fades it.
     pub effect: Option<Composited>,
     /// Clip descendants to the padding box (`overflow` other than visible).
@@ -630,7 +634,7 @@ pub struct Fragment {
     pub loose: bool,
     /// `position: sticky`: how far from each edge of what scrolls it stays (top, right,
     /// bottom, left).
-    pub sticky: Option<[Option<f32>; 4]>,
+    pub sticky: Option<Box<[Option<f32>; 4]>>,
     pub positioned: bool,
     /// CSS `zoom` (0: none).
     pub zoom: f32,
@@ -716,7 +720,7 @@ impl Fragment {
             add(Rect::new(0.0, 0.0, self.content.0 + pr, self.content.1 + pb));
             for c in self.children().iter().filter(|c| !c.fixed) {
                 let mut r = c.extent();
-                if let Some((t, origin)) = c.transform {
+                if let Some((t, origin)) = c.transform.as_deref().copied() {
                     r = bounds(&about(&t, origin, Rect::new(0.0, 0.0, c.rect.w, c.rect.h)), r);
                 }
                 let mut r = r.translate(c.rect.x + c.rel.0, c.rect.y + c.rel.1);
@@ -1288,11 +1292,12 @@ impl<'f> Flattener<'f> {
         // This box's transform, about its origin, applied to everything it paints.
         // (What is seen through a filter is painted apart, like something turned; and so is what
         // gets narrower but not lower, with the letters in it.)
-        let turned = f.transform.is_some_and(|(t, _)| !t.is_upright() || (t.m[0] - t.m[3]).abs() > 1e-3)
+        let transform = f.transform.as_deref().copied();
+        let turned = transform.is_some_and(|(t, _)| !t.is_upright() || (t.m[0] - t.m[3]).abs() > 1e-3)
             || f.effect.is_some_and(|e| e.turns)
             || f.filter.is_some()
             || f.fade.is_some();
-        let mut xf = f.transform.filter(|_| !turned).map(|(t, origin)| Xf::of(&t, origin, r));
+        let mut xf = transform.filter(|_| !turned).map(|(t, origin)| Xf::of(&t, origin, r));
         if f.effect.is_some()
             && let Some(e) = self.out.effects.last_mut()
         {
@@ -1304,8 +1309,11 @@ impl<'f> Flattener<'f> {
         let child_chain: Vec<Xf> = if turned { Vec::new() } else { chain.iter().copied().chain(xf).collect() };
         // Fixed and sticky boxes move on their own when things scroll.
         let mut space = at.space;
-        let moves =
-            if f.fixed { Some(SpaceKind::Fixed) } else { f.sticky.map(|inset| SpaceKind::Sticky { rect: r, within: at.reach, inset }) };
+        let moves = if f.fixed {
+            Some(SpaceKind::Fixed)
+        } else {
+            f.sticky.as_deref().map(|&inset| SpaceKind::Sticky { rect: r, within: at.reach, inset })
+        };
         let moving = moves.is_some();
         if let Some(kind) = moves {
             space =
@@ -1322,13 +1330,13 @@ impl<'f> Flattener<'f> {
         let mask = f.fade.as_ref().and_then(|(g, c)| Fade::of(g, *c, (r.x, r.y), (r.w, r.h)));
         // (Under all of it, and not a part of what is painted apart. Where something turned
         // is seen through, what is behind it stays as it is.)
-        if let Some(behind) = f.behind.as_ref().filter(|_| painted && !f.transform.is_some_and(|_| turned)) {
+        if let Some(behind) = f.behind.as_ref().filter(|_| painted && !(turned && transform.is_some())) {
             let filter = if mask.is_some() { Arc::new(Filtered { fade: mask, ..(**behind).clone() }) } else { behind.clone() };
             self.out.items.push(PaintItem::Behind { rect: r, radius: f.radius, filter, opacity });
         }
         let mut turn = None;
         if turned {
-            let to = f.transform.map_or(Affine::IDENTITY, |(t, origin)| about(&t, origin, r));
+            let to = transform.map_or(Affine::IDENTITY, |(t, origin)| about(&t, origin, r));
             let kind = SpaceKind::Turned { to };
             let i =
                 self.open(Space { node: f.node, kind, clip: r, round: [0.0; 4], max: (0.0, 0.0), scale: (1.0, 1.0), parent: space }, 0.0);
@@ -1489,7 +1497,7 @@ impl<'f> Flattener<'f> {
         if f.clip.is_some() {
             self.out.items.push(PaintItem::PopSpace);
         }
-        if painted && let Some((o, offset)) = &f.outline {
+        if painted && let Some((o, offset)) = f.outline.as_deref() {
             let d = offset + o.widths[0];
             let mut paint = o.clone();
             for c in &mut paint.colors {

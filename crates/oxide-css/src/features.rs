@@ -1,7 +1,7 @@
 //! Which of a font's own ways to draw letters are used: `font-feature-settings` and the
 //! properties of `font-variant`.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::parser::ComponentValue as CV;
 use crate::tokenizer::Token;
@@ -23,6 +23,24 @@ pub struct Letters {
     pub caps: u16,
     pub position: u16,
     pub kerning: u16,
+    made: Made,
+}
+
+/// The features all of it comes to, once text asked for them (thousands of words do). A copy,
+/// which is what gets changed, works them out for itself.
+#[derive(Debug, Default)]
+struct Made(OnceLock<Option<Arc<Vec<Feature>>>>);
+
+impl Clone for Made {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Made {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 pub fn usual() -> Arc<Letters> {
@@ -161,7 +179,12 @@ pub fn settings(v: &[CV]) -> Option<Vec<Feature>> {
 
 impl Letters {
     /// All that text is shaped with, `None` where that is as usual.
-    pub fn features(&self) -> Option<Vec<Feature>> {
+    #[inline]
+    pub fn features(&self) -> Option<Arc<Vec<Feature>>> {
+        self.made.0.get_or_init(|| self.make().map(Arc::new)).clone()
+    }
+
+    fn make(&self) -> Option<Vec<Feature>> {
         let named =
             [(KERNING, self.kerning), (LIGATURES, self.ligatures), (CAPS, self.caps), (NUMERIC, self.numeric), (POSITION, self.position)];
         if self.settings.is_empty() && named.iter().all(|n| n.1 == 0) {
@@ -209,7 +232,7 @@ mod tests {
     #[test]
     fn features_of_fonts_are_asked_for_by_name_and_by_tag() {
         let l = letters("div { font-variant: tabular-nums small-caps } p { font-feature-settings: 'numr', \"liga\" off, 'tnum' 0 }");
-        assert_eq!(l.features().unwrap(), [(*b"smcp", 1), (*b"numr", 1), (*b"liga", 0), (*b"tnum", 0)]);
+        assert_eq!(*l.features().unwrap(), [(*b"smcp", 1), (*b"numr", 1), (*b"liga", 0), (*b"tnum", 0)]);
         assert_eq!(l.settings_to_css(), "\"numr\", \"liga\" 0, \"tnum\" 0");
         assert_eq!(l.variant_to_css(), "small-caps tabular-nums");
         assert_eq!(letters("div { font-variant-ligatures: none } p { font-variant: normal }").features(), None);

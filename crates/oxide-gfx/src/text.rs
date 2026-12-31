@@ -91,14 +91,34 @@ struct Entry {
     ink: Option<Ink>,
 }
 
+/// For keys that [`TextSystem::key`] made: they are hashes already.
+#[derive(Default, Clone, Copy)]
+struct AsItIs(u64);
+
+type Hashed = std::hash::BuildHasherDefault<AsItIs>;
+
+impl Hasher for AsItIs {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = bytes.iter().fold(self.0, |h, b| h.rotate_left(8) ^ u64::from(*b));
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key;
+    }
+}
+
 /// Shaping cache. Text is shaped once and reused while it stays on screen, so steady-state
 /// frames do no shaping and no string allocation.
 pub struct TextSystem {
     font_system: FontSystem,
     swash: SwashCache,
-    entries: HashMap<u64, Entry>,
+    entries: HashMap<u64, Entry, Hashed>,
     /// Width-only measurements for layout (no buffer kept).
-    widths: HashMap<u64, TextMetrics>,
+    widths: HashMap<u64, TextMetrics, Hashed>,
     scratch: Option<Buffer>,
     frame: u64,
     /// Sets of features of fonts that text was asked for with, from 1 on.
@@ -225,8 +245,8 @@ impl TextSystem {
         Self {
             font_system,
             swash: SwashCache::new(),
-            entries: HashMap::new(),
-            widths: HashMap::new(),
+            entries: HashMap::default(),
+            widths: HashMap::default(),
             scratch: None,
             frame: 0,
             features: Vec::new(),

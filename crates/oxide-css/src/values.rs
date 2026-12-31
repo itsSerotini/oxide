@@ -45,6 +45,7 @@ pub struct LengthPercentage {
 pub const MAX_LENGTH: f32 = 33_554_428.0;
 
 /// `v` as a length that layout can count with.
+#[inline]
 pub fn clamp_length(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(-MAX_LENGTH, MAX_LENGTH) }
 }
@@ -63,6 +64,7 @@ impl LengthPercentage {
         Self { px, percent: 0.0 }
     }
 
+    #[inline]
     pub fn resolve(self, reference: f32) -> f32 {
         clamp_length(self.px + self.percent * reference / 100.0)
     }
@@ -104,10 +106,12 @@ pub enum LengthPercentageAuto {
 impl LengthPercentageAuto {
     pub const ZERO: Self = Self::Lp(LengthPercentage::ZERO);
 
+    #[inline]
     pub fn is_auto(self) -> bool {
         matches!(self, Self::Auto)
     }
 
+    #[inline]
     pub fn lp(self) -> Option<LengthPercentage> {
         match self {
             Self::Auto | Self::Content(_) => None,

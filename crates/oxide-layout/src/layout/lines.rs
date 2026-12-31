@@ -167,6 +167,20 @@ impl Ctx<'_, '_> {
         under: &mut Vec<Item>,
         over: &mut Vec<Item>,
     ) {
+        // Most of them have nothing to show but their text.
+        let lined = |st: oxide_css::style::BorderStyle, w: f32| {
+            !matches!(st, oxide_css::style::BorderStyle::None | oxide_css::style::BorderStyle::Hidden) && w > 0.0
+        };
+        let b = super::border(s);
+        if s.background().a == 0
+            && b.h() == 0.0
+            && b.v() == 0.0
+            && !lined(s.outline_style, s.outline_width)
+            && s.mask_image.is_none()
+            && s.background_image.iter().all(Option::is_none)
+        {
+            return;
+        }
         let mut f = Fragment::new();
         let width = (x.1 - x.0).max(0.0);
         let pad = [s.padding.top.px, s.padding.right.px, s.padding.bottom.px, s.padding.left.px];
@@ -200,7 +214,7 @@ impl Ctx<'_, '_> {
             }
             under.push(Item::Border { rect: r, paint });
         }
-        if let Some((mut paint, offset)) = f.outline
+        if let Some((mut paint, offset)) = f.outline.map(|o| *o)
             && r.w > 0.0
         {
             let d = offset + paint.widths[0];

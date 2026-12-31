@@ -664,10 +664,8 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     }
     if !matches!(s.outline_style, BorderStyle::None | BorderStyle::Hidden) && s.outline_width > 0.0 {
         let c = s.resolve_color(s.outline_color);
-        f.outline = Some((
-            BorderPaint { lines: [line_of(s.outline_style); 4], ..BorderPaint::plain(s.outline_width, c, radius) },
-            s.outline_offset,
-        ));
+        let paint = BorderPaint { lines: [line_of(s.outline_style); 4], ..BorderPaint::plain(s.outline_width, c, radius) };
+        f.outline = Some(Box::new((paint, s.outline_offset)));
     }
     f.visible = s.visibility == Visibility::Visible;
     f.loose = f.node.is_none() || s.display == Display::Inline && s.position == Position::Static;
@@ -689,7 +687,11 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     if !s.box_shadow.is_empty() {
         f.shadows = Some((s.box_shadow.clone(), s.color));
     }
-    f.transform = s.whole_transform().filter(|t| *t != oxide_css::transform::Transform::IDENTITY).map(|t| (t, s.transform_origin));
+    f.transform = Some(s)
+        .filter(|s| s.is_transformed())
+        .and_then(|s| s.whole_transform())
+        .filter(|t| *t != oxide_css::transform::Transform::IDENTITY)
+        .map(|t| Box::new((t, s.transform_origin)));
     use oxide_css::paint::Gradient;
     use oxide_css::paint::ImageSource;
     use oxide_css::style::{BgAttachment, BgBox};
@@ -1154,6 +1156,12 @@ fn atomic_box(items: &[InlineItem], idx: usize) -> &LayoutBox {
 }
 
 impl<'t> Ctx<'t, '_> {
+    /// [`Ctx::is_late`], looking at the clock only now and then: for what is asked at every line.
+    fn runs_late(&mut self) -> bool {
+        self.blocks += 1;
+        self.late || self.blocks.is_multiple_of(16) && self.is_late()
+    }
+
     /// Whether the layout has taken too long: what is left is to stay empty.
     fn is_late(&mut self) -> bool {
         self.late = self.late || Instant::now() > self.until;
@@ -1519,7 +1527,7 @@ impl<'t> Ctx<'t, '_> {
             if s.position == Position::Sticky {
                 let px = |l: LPA| definite(l, None);
                 let inset = [px(s.inset.top), px(s.inset.right), px(s.inset.bottom), px(s.inset.left)];
-                frag.sticky = inset.iter().any(Option::is_some).then_some(inset);
+                frag.sticky = inset.iter().any(Option::is_some).then(|| Box::new(inset));
             }
             if s.position == Position::Fixed {
                 (frag.cut_by, frag.stacked_in) = (b.attrs.cut_by, b.attrs.stacked_in);
@@ -1606,10 +1614,13 @@ impl<'t> Ctx<'t, '_> {
     /// nothing in it, all its margins. And whether nothing is between the top and the bottom
     /// margin of `b`, so that they are one (CSS 2 §8.3.1).
     fn collapsed_top(&mut self, b: &LayoutBox, cb_w: f32) -> (f32, bool) {
-        let s = &b.style;
-        let own = margins(s, cb_w);
+        let own = margins(&b.style, cb_w);
         if !Self::can_absorb_top(b, cb_w) {
             return (own.t, false);
+        }
+        if b.children.is_empty() {
+            let nothing = Self::ends_where_it_starts(b, cb_w);
+            return (if nothing { collapse(own.t, own.b) } else { own.t }, nothing);
         }
         let key = (b.order, cb_w.to_bits());
         if let Some(known) = self.tops.get(&key) {
@@ -1630,9 +1641,7 @@ impl<'t> Ctx<'t, '_> {
         }
         nothing = nothing && Self::ends_where_it_starts(b, cb_w);
         let all = (if nothing { collapse(m, own.b) } else { m }, nothing);
-        if !b.children.is_empty() {
-            self.tops.insert(key, all);
-        }
+        self.tops.insert(key, all);
         all
     }
 
@@ -2234,7 +2243,7 @@ impl<'t> Ctx<'t, '_> {
                 i += 1;
                 before = before.and(Join::Space);
             }
-            if i >= n || self.is_late() {
+            if i >= n || self.runs_late() {
                 break;
             }
             if let Some(c) = &mut self.clamp
@@ -2436,11 +2445,16 @@ impl<'t> Ctx<'t, '_> {
             let mut spans = open_spans.clone();
             // Those that go to the top or the bottom of the line, whatever it is.
             let mut to_edges: Vec<(usize, f32, bool)> = Vec::new();
+            // The style of the text before and its place: words of one say nothing new.
+            let mut met: Option<(&Arc<ComputedStyle>, f32)> = None;
             for &(pi, _) in &line {
                 let (around, at) = spans.last().map_or((s, Lift::NONE), |(s, l)| (&**s, *l));
                 let mut lift = at;
                 match &pieces[pi] {
+                    Piece::Word { style, .. } | Piece::Space { style, .. }
+                        if met.is_some_and(|(s, up)| Arc::ptr_eq(s, style) && up == at.up) => {}
                     Piece::Word { style, .. } | Piece::Space { style, .. } => {
+                        met = Some((style, at.up));
                         let f = FontSpec::of(style, self.m);
                         let a = self.m.baseline(&f);
                         max_a = max_a.max(a + at.up);
