@@ -1,0 +1,59 @@
+# How the sites looked beside Edge: before Phase 29 (2026-12-30, 0129043) and after it (2026-12-31).
+# right: as in Edge. small: small faults, everything can be read and used. broken: parts are
+# missing, lie over each other or never come.
+# The pictures were taken ten seconds after opening a page, two pages at a time. They are
+# not in the repository. Marks are a person's or an agent's judgement: look again before relying on one.
+
+# name            before   after
+google            right    right    gets the simple page by the name of the browser
+bing              small    right
+duckduckgo        right    right    one card fewer: no offer for this browser
+wikipedia         small    right
+g1                broken   right
+globo             broken   small    pictures and the weather sign come late
+uol               broken   small    the header and some cards are still grey after ten seconds
+folha             broken   right
+estadao           small    small    the second menu and some pictures come late
+terra             small    small    widgets and the cookie box come late
+cnnbrasil         small    right
+bbc               broken   right
+guardian          small    right    the cookie box covers most
+cnn               broken   small    the menu is measured with letters that are not quite as wide, so an entry less or more
+npr               broken   right
+amazon            broken   right
+kabum             small    right
+nike              broken   right
+allbirds          broken   right
+aliexpress        small    small    both browsers get a check; its frame is cut off
+ikea              small    small    the big sale text is measured before its font is there
+apple             small    right
+samsung           small    right
+reddit            broken   right    Edge gets a check, so by itself
+x                 broken   right    Edge is refused, so by itself
+instagram         small    small    gets another stylesheet by the name of the browser
+facebook          small    small    gets another stylesheet by the name of the browser
+linkedin          small    small    the button of Google comes late or not
+pinterest         small    right
+youtube           right    right    no microphone
+netflix           broken   small    letters thinner, the curved line is straight
+twitch            small    right
+spotify           small    small    gets the page for phones by the name of the browser
+imdb              right    right    Edge is refused, so by itself
+steam             small    right
+microsoft         broken   right
+github            right    right
+notion            small    small    letters wider than they should be (optical size)
+figma             broken   right
+stripe            broken   right
+mdn               small    small    the chapter one is in is not marked; the demo is narrower
+python            small    right
+webdev            broken   small    the card in the heading loads for ever
+rustdoc           small    right
+booking           small    right
+airbnb            small    small    a grey box behind a moving sign
+govbr             small    right
+nubank            broken   right
+inter             small    right
+bradesco          broken   broken   its server refuses pictures by the name of the browser
+
+# In all: right 5, then 33. small 26, then 16. broken 19, then 1.
