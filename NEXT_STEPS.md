@@ -26,14 +26,14 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **28** ✅ | Faster starts, less memory | 7 | |
 | **29** ✅ | Overall internet compatibility: most sites look right | 9 | 📦 0.4.0 |
 | **30** | Fast and steady | 10 | 📦 0.5.0 |
-| **31** | Writing: rich text editors | 5 | |
+| **31** | Writing: rich text editors | 4 | |
 | **32** | Safe sites: the rules sites set | 7 | 📦 0.6.0 |
 | **33** | Sites as apps: service workers, offline | 5 | |
 | **34** | Signing in and moving in: passkeys, first run | 6 | 📦 0.7.0 |
 | **35** | Documents: PDF, printing | 4 | |
 | **36** | Sites look right, again | 6 | |
 | **37** | Video and sound | 7 | 📦 0.8.0 |
-| **38** | WebGL | 2 | |
+| **38** | WebGL | 3 | |
 | **39** | Calls: camera, microphone, screen sharing | 3 | 📦 0.9.0 |
 | **40** | For everyone: screen readers, right-to-left, languages | 5 | |
 | **41** | Ready for the public | 7 | 📦 0.10.0 |
@@ -263,8 +263,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 | 31-a | Checking of spelling (was 31-e) |
 | 31-b | Finding text typed into fields, and placeholders (23-A) |
 | 31-c | Where files would drop is shown; folders; upload progress (21-D) |
-| 31-d | `canvas` text with shaping |
-| 31-e | Typing with an IME in editors |
+| 31-d | Typing with an IME in editors |
 
 ## Phase 32: Safe sites 📦
 
@@ -351,7 +350,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 
 | # | Part | Done when |
 |---|---|---|
-| 36-1 | The faults seen on the 50 sites (29-D, 29-L) | At least 45 of 50 look right |
+| 36-1 | The faults seen on the 50 sites (29-D, 29-L) | At least 45 of 50 look right, not counting sites whose faults depend on 29-A |
 | 36-2 | Gaps in CSS (29-C, 29-E, 29-F, 26-B, 26-D to 26-H) | Colours outside sRGB, scroll snapping, scroll anchoring and `stretch` work on their test pages |
 
 **Small:**
@@ -401,6 +400,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 |---|---|
 | 38-a | `OffscreenCanvas`, also in workers (22-D) |
 | 38-b | Canvas conic gradients and the rest of 22-D |
+| 38-c | `canvas` text with shaping |
 
 ## Phase 39: Calls 📦
 
@@ -445,7 +445,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 
 | # | Part | Done when |
 |---|---|---|
-| 41-1 | A certificate for code signing (20-F, costs money; the user decides) | Windows no longer warns about the installer |
+| 41-1 | A certificate for code signing (20-F, costs money; the user decides) | The installer and programs are signed, and Smart App Control lets them run. What SmartScreen still says is written down |
 | 41-2 | Fuzzing, a tighter sandbox, and parsing out of the browser process (25-D, 25-E, 25-F) | A fuzzer runs on its own; a review finds nothing open |
 | 41-3 | The task list | Every task of `docs/tasks.md` that needs no account passes |
 
@@ -524,7 +524,7 @@ They need from earlier phases: a session of its own (25-1), questions kept per s
 | # | Part | Done when |
 |---|---|---|
 | 44-1 | Providers and keys, locked with the Windows account | An NVIDIA key, a Claude key and a model on this computer work; a model that can't use tools is noticed when it is added; no key is found in logs, exports, page processes or the profile in plain text |
-| 44-2 | The agent: plan, tools, questions, stop, going on after an error | It does the tasks of Phases 32 and 33 with two different models |
+| 44-2 | The agent: plan, tools, questions, stop, going on after an error | It does the tasks of Phases 42 and 43 with two different models |
 | 44-3 | The panel | Answers appear as they come, each step can be opened, and its place, look, shortcuts and detail can be set. It says who runs the model. Conversations are kept or not, never from private windows |
 | 44-4 | Costs, and a limit for a task and a month | An agent in a loop stops at the limit |
 | 44-5 | Instructions and own commands, for everywhere or a site | Changed in the settings or as text files |
