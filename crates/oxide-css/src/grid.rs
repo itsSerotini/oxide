@@ -226,6 +226,22 @@ pub fn auto_tracks(v: &[CV], ctx: &LengthContext) -> Option<Arc<[Track]>> {
     (!t.is_empty()).then(|| Arc::from(t))
 }
 
+/// The names in a row: dots are one of their own, with or without blanks around them.
+fn cells(row: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in row.split_whitespace() {
+        let mut dots = None;
+        for ch in word.chars() {
+            match (out.last_mut(), dots == Some(ch == '.')) {
+                (Some(last), true) => last.push(ch),
+                _ => out.push(ch.into()),
+            }
+            dots = Some(ch == '.');
+        }
+    }
+    out
+}
+
 /// `grid-template-areas`: `none` or one string per row. Every named area must be a
 /// rectangle; otherwise the value is invalid.
 pub fn template_areas(v: &[CV]) -> Option<Option<Arc<GridAreas>>> {
@@ -234,7 +250,7 @@ pub fn template_areas(v: &[CV]) -> Option<Option<Arc<GridAreas>>> {
     }
     let rows: Vec<Vec<String>> = significant(v)
         .map(|c| match c {
-            CV::Token(Token::String(s)) => Some(s.split_whitespace().map(str::to_string).collect()),
+            CV::Token(Token::String(s)) => Some(cells(s)),
             _ => None,
         })
         .collect::<Option<_>>()?;
@@ -566,6 +582,9 @@ mod tests {
         assert_eq!(a.get("head"), Some((0..1, 0..2)));
         assert_eq!(a.get("main"), Some((1..2, 1..2)));
         assert_eq!(a.get("foot"), Some((2..3, 1..2)));
+        // Spotify's footer.
+        let a = template_areas(&parse_values("'.country' 'links copyright' 'lang..'")).unwrap().unwrap();
+        assert_eq!((a.cols, a.get("country"), a.get("lang")), (2, Some((0..1, 1..2)), Some((2..3, 0..1))));
         assert!(template_areas(&parse_values("'a b' 'b a'")).is_none(), "not rectangles");
         assert!(template_areas(&parse_values("'a b' 'c'")).is_none(), "ragged rows");
     }

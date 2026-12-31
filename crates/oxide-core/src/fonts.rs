@@ -120,10 +120,13 @@ pub fn font_faces(sheets: &[Stylesheet]) -> Vec<FontFace> {
             match r {
                 Rule::FontFace(decls) => {
                     let family = declaration(decls, "font-family").and_then(|d| {
-                        d.value.iter().find_map(|c| match c {
+                        let quoted = d.value.iter().find_map(|c| match c {
                             oxide_css::parser::ComponentValue::Token(oxide_css::tokenizer::Token::String(s)) => Some(s.trim().to_string()),
-                            c => c.ident().map(str::to_string),
-                        })
+                            _ => None,
+                        });
+                        // (Without quotes a name may be of several words.)
+                        let words = || d.value.iter().filter_map(|c| c.ident()).collect::<Vec<_>>().join(" ");
+                        quoted.or_else(|| Some(words()).filter(|w| !w.is_empty()))
                     });
                     let url = declaration(decls, "src").and_then(pick_source);
                     if let (Some(family), Some(url)) = (family, url) {
@@ -436,7 +439,7 @@ mod tests {
     fn font_faces_pick_a_usable_source() {
         let s = oxide_css::parse_stylesheet(
             "@font-face { font-family: 'Brand Sans'; src: url(a.eot?#iefix) format('embedded-opentype'), url(a.woff2) format('woff2'), url(a.woff) format('woff') }
-             @media screen { @font-face { font-family: Mono; src: local(Mono), url(m.ttf) } }
+             @media screen { @font-face { font-family: Mono  Two; src: local(Mono), url(m.ttf) } }
              @font-face { font-family: Nope; src: url(x.svg) format('svg') }
              @font-face { font-family: Inline; src: url(x.eot), url(data:font/woff2;base64,AAAA) }
              p { font-family: 'Brand Sans' }",
@@ -444,7 +447,7 @@ mod tests {
         let faces = font_faces(&[s]);
         assert_eq!(
             faces.iter().map(|f| format!("{} {}", f.family, f.url)).collect::<Vec<_>>(),
-            ["Brand Sans a.woff2", "Mono m.ttf", "Inline data:font/woff2;base64,AAAA"]
+            ["Brand Sans a.woff2", "Mono Two m.ttf", "Inline data:font/woff2;base64,AAAA"]
         );
     }
 
