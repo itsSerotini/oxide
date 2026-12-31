@@ -1026,6 +1026,30 @@ struct Slot<'t> {
     rowspan: usize,
 }
 
+/// What the cells of a column say about its width.
+#[derive(Debug, Clone, Copy)]
+enum Told {
+    Nothing,
+    Width,
+    /// Of the table's: 1 is all of it.
+    Share(f32),
+}
+
+impl Told {
+    /// A share counts more than a width, and the largest one most.
+    fn with(self, other: Self) -> Self {
+        match (self, other) {
+            (Told::Share(a), Told::Share(b)) => Told::Share(a.max(b)),
+            (Told::Share(p), _) | (_, Told::Share(p)) => Told::Share(p),
+            (Told::Width, _) | (_, Told::Width) => Told::Width,
+            _ => Told::Nothing,
+        }
+    }
+}
+
+/// How wide a table can want to be: some of what its columns say needs one without end.
+const MAX_WISH: f32 = 1e6;
+
 /// Absolutely positioned boxes waiting for their containing block to be laid out.
 #[derive(Default)]
 struct AbsFrame<'t> {
@@ -1412,6 +1436,8 @@ impl<'t> Ctx<'t, '_> {
         }
         let mut h = match by_ratio {
             Some(h) if s.min_height.is_auto() && !scrolls(s.overflow_y) => h.max(content_h),
+            // A cell is never less high than what is in it.
+            _ if matches!(b.kind, BoxKind::TableCell) => spec_h.unwrap_or(0.0).max(content_h),
             _ => spec_h.unwrap_or(content_h),
         };
         if forced_h.is_none() {
@@ -2665,21 +2691,27 @@ impl<'t> Ctx<'t, '_> {
         (slots, ncols)
     }
 
-    /// Column min/max widths (border-box, without spacing).
-    fn table_columns(&mut self, slots: &[Slot<'t>], ncols: usize) -> (Vec<f32>, Vec<f32>) {
+    /// Column min/max widths (border-box, without spacing), and what they are told to be.
+    fn table_columns(&mut self, slots: &[Slot<'t>], ncols: usize) -> (Vec<f32>, Vec<f32>, Vec<Told>) {
         let mut mins = vec![0.0f32; ncols];
         let mut maxs = vec![0.0f32; ncols];
+        let mut told = vec![Told::Nothing; ncols];
         let mut spanning = Vec::new();
         for sl in slots {
             let c = sl.cell;
             let (mut mn, mut mx) = self.intrinsic(c);
-            if let Some(w) = c.style.width.lp().filter(|w| w.percent == 0.0) {
-                let w = border_box_width(&c.style, w, 0.0);
-                // A fixed cell width is a floor for both, as in browsers.
-                mn = mn.max(w.min(mn.max(w)));
-                mx = w.max(mn);
+            let mut says = Told::Nothing;
+            if let Some(w) = c.style.width.lp() {
+                says = if w.percent > 0.0 { Told::Share((w.percent / 100.0).min(1.0)) } else { Told::Width };
+                if w.percent == 0.0 {
+                    // It is never narrower than its longest word, whatever it says.
+                    mn = self.content_intrinsic(c).0;
+                    mn = self.clamp_intrinsic_width(c, mn);
+                    mx = border_box_width(&c.style, w, 0.0).max(mn);
+                }
             }
             if sl.colspan == 1 {
+                told[sl.col] = told[sl.col].with(says);
                 mins[sl.col] = mins[sl.col].max(mn);
                 maxs[sl.col] = maxs[sl.col].max(mx);
             } else {
@@ -2705,7 +2737,71 @@ impl<'t> Ctx<'t, '_> {
         for i in 0..ncols {
             maxs[i] = maxs[i].max(mins[i]);
         }
-        (mins, maxs)
+        // All shares together are no more than everything.
+        let mut left = 1.0;
+        for t in &mut told {
+            if let Told::Share(p) = t {
+                *p = p.min(left);
+                left -= *p;
+            }
+        }
+        (mins, maxs, told)
+    }
+
+    /// How wide columns want to be together: wide enough for each share to hold its column.
+    fn columns_wish(maxs: &[f32], told: &[Told]) -> f32 {
+        let (mut wish, mut rest, mut shares) = (maxs.iter().sum::<f32>(), 0.0, 0.0);
+        for (max, t) in maxs.iter().zip(told) {
+            match t {
+                Told::Share(p) => {
+                    shares += p;
+                    wish = wish.max(max / p.max(0.001));
+                }
+                _ => rest += max,
+            }
+        }
+        if rest > 0.0 && shares > 0.0 { wish.max(rest / (1.0 - shares).max(0.001)) } else { wish }.min(MAX_WISH)
+    }
+
+    /// Shares `target` px among columns (CSS Tables 3 §4.5.2): each gets what it needs at
+    /// least, then shares get what they say, then those told a width have it, then the others
+    /// what they want; what is left goes to those told nothing.
+    fn sized_columns(mins: &[f32], maxs: &[f32], told: &[Told], target: f32) -> Vec<f32> {
+        let guess = |k: usize| -> Vec<f32> {
+            let of = |i: usize| match told[i] {
+                Told::Share(p) if k >= 1 => (p * target).max(mins[i]),
+                Told::Width if k >= 2 => maxs[i],
+                Told::Nothing if k >= 3 => maxs[i],
+                _ => mins[i],
+            };
+            (0..mins.len()).map(of).collect()
+        };
+        let sum = |v: &[f32]| v.iter().sum::<f32>();
+        let mut low = guess(0);
+        if sum(&low) >= target {
+            return low;
+        }
+        for k in 1..=3 {
+            let high = guess(k);
+            let (a, b) = (sum(&low), sum(&high));
+            if b >= target {
+                let part = (target - a) / (b - a).max(0.001);
+                return low.iter().zip(&high).map(|(l, h)| l + (h - l) * part).collect();
+            }
+            low = high;
+        }
+        let free = target - sum(&low);
+        for kind in [Told::Nothing, Told::Width, Told::Share(0.0)] {
+            let takes: Vec<f32> = (0..low.len())
+                .map(|i| if std::mem::discriminant(&told[i]) == std::mem::discriminant(&kind) { maxs[i] } else { 0.0 })
+                .collect();
+            let all = sum(&takes);
+            if all > 0.0 {
+                return low.iter().zip(&takes).map(|(l, t)| l + free * t / all).collect();
+            }
+        }
+        // Nothing in any of them.
+        low.iter().map(|l| l + free / mins.len() as f32).collect()
     }
 
     /// The widths of `table-layout: fixed` columns in `target` px: from the `<col>`s, then
@@ -2759,10 +2855,8 @@ impl<'t> Ctx<'t, '_> {
         let collapse = s.border_collapse;
         let spacing = if collapse { 0.0 } else { s.border_spacing };
         let (slots, ncols) = self.table_slots(&rows);
-        let (mins, maxs) = self.table_columns(&slots, ncols);
+        let (mins, maxs, told) = self.table_columns(&slots, ncols);
         let spacing_total = spacing * (ncols as f32 + 1.0);
-        let sum_min: f32 = mins.iter().sum();
-        let sum_max: f32 = maxs.iter().sum();
         let bdpd = border(s).h() + padding(s, cb_w).h();
         let avail = if width_fixed { avail_w } else { (cb_w - bdpd - margins(s, cb_w).l - margins(s, cb_w).r).max(0.0) };
         let target = (avail - spacing_total).max(0.0);
@@ -2770,19 +2864,9 @@ impl<'t> Ctx<'t, '_> {
             Vec::new()
         } else if s.table_layout_fixed && s.width.lp().is_some() {
             self.fixed_columns(b, &slots, ncols, target)
-        } else if sum_max <= target {
-            if width_fixed && sum_max > 0.0 {
-                maxs.iter().map(|m| m + (target - sum_max) * m / sum_max).collect()
-            } else if width_fixed {
-                vec![target / ncols as f32; ncols]
-            } else {
-                maxs.clone()
-            }
-        } else if sum_min < target {
-            let k = (target - sum_min) / (sum_max - sum_min).max(0.001);
-            mins.iter().zip(&maxs).map(|(mn, mx)| mn + (mx - mn) * k).collect()
         } else {
-            mins.clone()
+            let wish = if width_fixed { target } else { target.min(Self::columns_wish(&maxs, &told)) };
+            Self::sized_columns(&mins, &maxs, &told, wish)
         };
         let mut table_w = cols.iter().sum::<f32>() + if ncols > 0 { spacing_total } else { 0.0 };
         let caption_w = self.captions_width(&captions) - bdpd;
@@ -3074,11 +3158,11 @@ impl<'t> Ctx<'t, '_> {
                 BoxKind::Table => {
                     let (rows, captions) = Self::table_rows(b);
                     let (slots, ncols) = self.table_slots(&rows);
-                    let (mins, maxs) = self.table_columns(&slots, ncols);
+                    let (mins, maxs, told) = self.table_columns(&slots, ncols);
                     let spacing = if s.border_collapse { 0.0 } else { s.border_spacing };
                     let sp = spacing * (mins.len() as f32 + 1.0);
                     let least = self.captions_width(&captions) - edges;
-                    ((mins.iter().sum::<f32>() + sp).max(least), (maxs.iter().sum::<f32>() + sp).max(least))
+                    ((mins.iter().sum::<f32>() + sp).max(least), (Self::columns_wish(&maxs, &told) + sp).max(least))
                 }
             };
             // Fields in percent are compressible, too: search boxes make room for their buttons.
@@ -4075,6 +4159,29 @@ mod tests {
         let t = texts(&d);
         assert_eq!(t[0].1, 0.0);
         assert_eq!(t[1].1, 195.0);
+    }
+
+    #[test]
+    fn cells_hold_what_is_in_them_whatever_they_are_told() {
+        let css = format!("{RESET}table{{border-spacing:0}}td{{padding:0}}img{{width:50px;height:30px}}");
+        let widths = |table: &str, cells: &str| {
+            let r = by_red(&lay(&format!("<!doctype html><table style='{table}'><tr>{cells}</table>"), &css, 400.0));
+            let mut keys: Vec<_> = r.keys().copied().collect();
+            keys.sort_unstable();
+            keys.iter().map(|k| (r[k].w.round(), r[k].h.round())).collect::<Vec<_>>()
+        };
+        let a = "<td style='width:10px;height:10px;background:#010000'><img>";
+        // Microsoft's sign beside its note about cookies.
+        let r = widths("", &format!("{a}<td style='background:#020000'>aa"));
+        assert_eq!(r.iter().map(|r| r.0).collect::<Vec<_>>(), [50.0, 10.0]);
+        assert!(r[0].1 >= 30.0 && r[0].1 == r[1].1, "{r:?}");
+        // What is left goes to those that are told nothing.
+        assert_eq!(widths("width:100%", &format!("{a}<td style='background:#020000'>aa"))[1].0, 350.0);
+        // Shares, and what a table has to be for them.
+        let share = |p: u32, n: u8| format!("<td style='width:{p}%;background:#0{n}0000'>aa");
+        assert_eq!(widths("width:100%", &format!("{}{}", share(25, 1), share(75, 2))).iter().map(|r| r.0).collect::<Vec<_>>(), [100.0, 300.0]);
+        assert_eq!(widths("", &format!("<td style='background:#010000'>aa{}", share(80, 2))).iter().map(|r| r.0).collect::<Vec<_>>(), [10.0, 40.0]);
+        assert_eq!(widths("", &format!("<td style='background:#010000'>aa{}", share(100, 2))).iter().map(|r| r.0).collect::<Vec<_>>(), [10.0, 390.0]);
     }
 
     #[test]
