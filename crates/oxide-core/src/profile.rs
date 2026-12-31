@@ -398,14 +398,15 @@ impl Profile {
     /// that ends before it is gone goes on with it next time. Each order is noted by itself:
     /// put together with another, it would take what is between them, too.
     pub fn order_clearing(&mut self, since: Option<SystemTime>) -> Result<(i64, i64), ProfileError> {
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // (Read once nobody else can write: what another window writes while this one waits
-        // for its turn isn't taken for a date in the future.)
+        // The steps reach to the moment of the order, before any waiting.
         let (since, until) = (since_ms(since), now_ms());
-        // (What is dated after this moment, by a clock that was wrong, goes at once: the
-        // steps only reach to the moment of the order, or they would take what comes later.)
-        forget_visits(&tx, "at > ?1", &until)?;
-        tx.execute("DELETE FROM history WHERE last_visit > ?1", [until])?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // (What is dated in the future, by a clock that was wrong, goes at once. The future
+        // begins now that nobody else can write: what another window wrote while this one
+        // waited for its turn is between the two moments, and stays.)
+        let now = now_ms();
+        forget_visits(&tx, "at > ?1", &now)?;
+        tx.execute("DELETE FROM history WHERE last_visit > ?1", [now])?;
         tx.execute("INSERT OR IGNORE INTO stamps (what, n) VALUES (?1, 0)", [note_of(since, until)])?;
         tx.commit()?;
         Ok((since, until))
