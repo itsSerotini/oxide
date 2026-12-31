@@ -396,7 +396,7 @@ mod tests {
     fn motion(css: &str) -> Arc<Motion> {
         let doc = oxide_html::parse("<div></div>");
         let styles = compute_styles(&doc, &[&parse_stylesheet(&format!("div {{ {css} }}"))], &StyleContext::default());
-        styles.get(doc.find_element("div").unwrap()).unwrap().motion.clone()
+        styles.get(doc.find_element("div").unwrap()).unwrap().motion.clone().into_arc()
     }
 
     #[test]

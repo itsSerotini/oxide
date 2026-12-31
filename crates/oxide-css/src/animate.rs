@@ -25,6 +25,7 @@ use crate::paint::Shadow;
 use crate::parser::Declaration;
 use crate::style::{ComputedStyle, Display, Styles, StylesOrigin, Visibility};
 use crate::transform::{Functions, Transform};
+use crate::usual::Usual;
 use crate::values::{ColorValue, LengthPercentage as LP, LengthPercentageAuto as LPA, MAX_LENGTH, Rgba, clamp_length};
 
 /// Seconds since this process first asked.
@@ -107,8 +108,18 @@ macro_rules! fields {
 fields!(
     f32 => Number, ColorValue => Color, LP => Length, LPA => Size, Option<LP> => Most, (LP, LP) => Position,
     Option<Functions> => Transform, Option<f32> => Rotate, Option<(LP, LP)> => Translate, Option<(f32, f32)> => Scale, Visibility => Visibility,
-    Arc<[Shadow]> => Shadows,
+
 );
+
+impl Field for Usual<[Shadow]> {
+    fn val(&self) -> Val {
+        Val::Shadows(self.shared())
+    }
+
+    fn of(v: Val) -> Option<Self> {
+        if let Val::Shadows(s) = v { Some(Usual::new(s)) } else { None }
+    }
+}
 
 impl Field for Rgba {
     fn val(&self) -> Val {

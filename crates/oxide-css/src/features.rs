@@ -226,7 +226,7 @@ mod tests {
         let doc = oxide_html::parse("<div><p>x</p></div>");
         let sheet = crate::parse_stylesheet(css);
         let styles = crate::compute_styles(&doc, &[&sheet], &crate::StyleContext::default());
-        styles.get(doc.find_element("p").unwrap()).unwrap().letters.clone()
+        styles.get(doc.find_element("p").unwrap()).unwrap().letters.clone().into_arc()
     }
 
     #[test]

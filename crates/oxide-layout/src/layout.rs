@@ -685,7 +685,7 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
         _ => None,
     };
     if !s.box_shadow.is_empty() {
-        f.shadows = Some((s.box_shadow.clone(), s.color));
+        f.shadows = Some((s.box_shadow.shared(), s.color));
     }
     f.transform = Some(s)
         .filter(|s| s.is_transformed())

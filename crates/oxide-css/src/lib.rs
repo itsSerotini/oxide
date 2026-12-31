@@ -33,6 +33,7 @@ pub mod style;
 pub mod supports;
 pub mod tokenizer;
 pub mod transform;
+pub mod usual;
 pub mod values;
 
 pub use parser::{Declaration, Rule, Stylesheet, parse_stylesheet};

@@ -31,6 +31,7 @@ use crate::parser::{
 };
 use crate::selector::{Ancestors, ElementState, PseudoElement, Selector};
 use crate::tokenizer::Token;
+use crate::usual::Usual;
 use crate::values::{
     self, ColorValue, ContentSize, LengthContext, LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, keyword, significant,
 };
@@ -478,9 +479,9 @@ pub struct ComputedStyle {
     /// How deep the element is in the tree ([`MAX_DEPTH`]).
     pub depth: u16,
     /// See [`crate::look`].
-    pub look: Arc<Look>,
-    pub text_look: Arc<TextLook>,
-    pub letters: Arc<features::Letters>,
+    pub look: Usual<Look>,
+    pub text_look: Usual<TextLook>,
+    pub letters: Usual<features::Letters>,
     /// `appearance: auto`: a control may look as the browser wants it.
     pub appearance: bool,
     /// And does: the page says nothing of its background and borders.
@@ -569,7 +570,7 @@ pub struct ComputedStyle {
     pub mask_position: (LP, LP),
     pub mask_repeat: (BgRepeat, BgRepeat),
     /// `box-shadow` layers, outermost first (empty: none).
-    pub box_shadow: Arc<[crate::paint::Shadow]>,
+    pub box_shadow: Usual<[crate::paint::Shadow]>,
     /// `transform`; its origin is further down.
     pub transform: Option<crate::transform::Functions>,
     /// The `translate`, `rotate` (in degrees) and `scale` properties, applied around
@@ -578,7 +579,7 @@ pub struct ComputedStyle {
     pub rotate: Option<f32>,
     pub scale: Option<(f32, f32)>,
     /// `transition-*` and `animation-*` (not inherited). Shared: most elements have none.
-    pub motion: Arc<crate::motion::Motion>,
+    pub motion: Usual<crate::motion::Motion>,
     pub transform_origin: (LP, LP),
 
     pub font_family: Arc<Vec<String>>,
@@ -640,11 +641,11 @@ pub struct ComputedStyle {
     pub justify_items: Alignment,
     pub justify_self: Alignment,
     // Grid containers and items.
-    pub grid_template_columns: Arc<[crate::grid::TrackEntry]>,
-    pub grid_template_rows: Arc<[crate::grid::TrackEntry]>,
+    pub grid_template_columns: Usual<[crate::grid::TrackEntry]>,
+    pub grid_template_rows: Usual<[crate::grid::TrackEntry]>,
     pub grid_template_areas: Option<Arc<crate::grid::GridAreas>>,
-    pub grid_auto_columns: Arc<[crate::grid::Track]>,
-    pub grid_auto_rows: Arc<[crate::grid::Track]>,
+    pub grid_auto_columns: Usual<[crate::grid::Track]>,
+    pub grid_auto_rows: Usual<[crate::grid::Track]>,
 
     pub grid_auto_flow: crate::grid::Flow,
     pub grid_row_start: crate::grid::GridLine,
@@ -745,13 +746,19 @@ impl ComputedStyle {
 
     /// Initial values (CSS "initial" for every property).
     pub fn initial() -> Self {
+        Self::initial_with(Arc::new(vec!["serif".into()]), Arc::default())
+    }
+
+    /// [`Self::initial`] with what every element takes from its parent and would be made for
+    /// nothing otherwise.
+    fn initial_with(font_family: Arc<Vec<String>>, custom: Arc<CustomProperties>) -> Self {
         ComputedStyle {
             inherits_more: false,
             depth: 0,
             composited: None,
-            look: crate::look::usual(),
-            text_look: crate::look::usual_text(),
-            letters: features::usual(),
+            look: Usual::USUAL,
+            text_look: Usual::USUAL,
+            letters: Usual::USUAL,
             appearance: false,
             native: false,
             font_absolute: false,
@@ -793,7 +800,7 @@ impl ComputedStyle {
             inert: false,
             fill: Fill::Initial,
             svg: None,
-            motion: default_motion(),
+            motion: Usual::USUAL,
             color: Rgba::BLACK,
             background_color: ColorValue::Rgba(Rgba::TRANSPARENT),
             background_image: Layers::one(None),
@@ -813,13 +820,13 @@ impl ComputedStyle {
             mask_size: BgSize::Auto,
             mask_position: (LP::ZERO, LP::ZERO),
             mask_repeat: (BgRepeat::Repeat, BgRepeat::Repeat),
-            box_shadow: Arc::from([]),
+            box_shadow: Usual::USUAL,
             transform: None,
             translate: None,
             rotate: None,
             scale: None,
             transform_origin: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }),
-            font_family: Arc::new(vec!["serif".into()]),
+            font_family,
             font_size: 16.0,
             font_weight: 400,
             font_style: FontStyle::Normal,
@@ -861,11 +868,11 @@ impl ComputedStyle {
             align_content: Alignment::Normal,
             justify_items: Alignment::Normal,
             justify_self: Alignment::Auto,
-            grid_template_columns: Arc::from([]),
-            grid_template_rows: Arc::from([]),
+            grid_template_columns: Usual::USUAL,
+            grid_template_rows: Usual::USUAL,
             grid_template_areas: None,
-            grid_auto_columns: Arc::from([crate::grid::Track::AUTO]),
-            grid_auto_rows: Arc::from([crate::grid::Track::AUTO]),
+            grid_auto_columns: Usual::USUAL,
+            grid_auto_rows: Usual::USUAL,
             grid_auto_flow: Default::default(),
             grid_row_start: crate::grid::GridLine::Auto,
             grid_row_end: crate::grid::GridLine::Auto,
@@ -881,7 +888,7 @@ impl ComputedStyle {
             break_inside_avoid: false,
             row_gap: None,
             column_gap: None,
-            custom: Arc::default(),
+            custom,
             content: None,
             counter_reset: None,
             counter_increment: None,
@@ -894,45 +901,42 @@ impl ComputedStyle {
 
     /// Initial values for non-inherited properties, parent's for inherited ones.
     pub fn inherit(parent: &ComputedStyle) -> Self {
-        ComputedStyle {
-            visibility: parent.visibility,
-            pointer_events: parent.pointer_events,
-            // (What `auto` comes to.)
-            user_select: if parent.user_select == UserSelect::Text { UserSelect::Auto } else { parent.user_select },
-            inert: parent.inert,
-            fill: parent.fill,
-            text_look: parent.text_look.clone(),
-            letters: parent.letters.clone(),
-            font_absolute: parent.font_absolute,
-            cursor: parent.cursor,
-            color: parent.color,
-            font_family: parent.font_family.clone(),
-            font_size: parent.font_size,
-            font_weight: parent.font_weight,
-            font_style: parent.font_style,
-            line_height: parent.line_height,
-            text_align: parent.text_align,
-            text_transform: parent.text_transform,
-            text_indent: parent.text_indent,
-            white_space: parent.white_space,
-            overflow_wrap: parent.overflow_wrap,
-            wrap_anywhere: parent.wrap_anywhere,
-            text_balance: parent.text_balance,
-            word_break_all: parent.word_break_all,
-            letter_spacing: parent.letter_spacing,
-            word_spacing: parent.word_spacing,
-            list_style_type: parent.list_style_type.clone(),
-            list_style_position: parent.list_style_position,
-            border_spacing: parent.border_spacing,
-            border_collapse: parent.border_collapse,
-            caption_bottom: parent.caption_bottom,
-            color_scheme: parent.color_scheme,
-            zoom: parent.zoom,
-            dark: parent.dark,
-            custom: parent.custom.clone(),
-            containers: parent.containers.clone(),
-            ..Self::initial()
-        }
+        let mut s = Self::initial_with(parent.font_family.clone(), parent.custom.clone());
+        s.visibility = parent.visibility;
+        s.pointer_events = parent.pointer_events;
+        // (What `auto` comes to.)
+        s.user_select = if parent.user_select == UserSelect::Text { UserSelect::Auto } else { parent.user_select };
+        s.inert = parent.inert;
+        s.fill = parent.fill;
+        s.text_look = parent.text_look.clone();
+        s.letters = parent.letters.clone();
+        s.font_absolute = parent.font_absolute;
+        s.cursor = parent.cursor;
+        s.color = parent.color;
+        s.font_size = parent.font_size;
+        s.font_weight = parent.font_weight;
+        s.font_style = parent.font_style;
+        s.line_height = parent.line_height;
+        s.text_align = parent.text_align;
+        s.text_transform = parent.text_transform;
+        s.text_indent = parent.text_indent;
+        s.white_space = parent.white_space;
+        s.overflow_wrap = parent.overflow_wrap;
+        s.wrap_anywhere = parent.wrap_anywhere;
+        s.text_balance = parent.text_balance;
+        s.word_break_all = parent.word_break_all;
+        s.letter_spacing = parent.letter_spacing;
+        s.word_spacing = parent.word_spacing;
+        s.list_style_type = parent.list_style_type.clone();
+        s.list_style_position = parent.list_style_position;
+        s.border_spacing = parent.border_spacing;
+        s.border_collapse = parent.border_collapse;
+        s.caption_bottom = parent.caption_bottom;
+        s.color_scheme = parent.color_scheme;
+        s.zoom = parent.zoom;
+        s.dark = parent.dark;
+        s.containers = parent.containers.clone();
+        s
     }
 
     /// Whether widths of it go by how wide a "0" is.
@@ -1067,7 +1071,7 @@ fn copy_look(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> Option
     macro_rules! copy {
         ($which:ident: $($f:ident),+) => {
             if $(dst.$which.$f != src.$which.$f)||+ {
-                let to = Arc::make_mut(&mut dst.$which);
+                let to = dst.$which.make_mut();
                 $(to.$f = src.$which.$f.clone();)+
             }
         };
@@ -1753,7 +1757,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             return false;
         }
         if m != *s.motion {
-            s.motion = Arc::new(m);
+            s.motion = Usual::new(m);
         }
         return true;
     }
@@ -1776,7 +1780,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             match $val {
                 Some(x) => {
                     if $s.$which.$field != x {
-                        Arc::make_mut(&mut $s.$which).$field = x;
+                        $s.$which.make_mut().$field = x;
                     }
                     true
                 }
@@ -1946,7 +1950,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         // (Seen to before all others.)
         "zoom" => zoom(v).is_some(),
         "mask-image" => set!(s.mask_image, crate::paint::image_source(v, ctx)),
-        "box-shadow" => set!(s.box_shadow, crate::paint::box_shadow(v, ctx)),
+        "box-shadow" => set!(s.box_shadow, crate::paint::box_shadow(v, ctx).map(Usual::new)),
         "transform" => set!(s.transform, crate::transform::transform(v, ctx)),
         "translate" => set!(s.translate, crate::transform::translate(v, ctx)),
         "rotate" => set!(s.rotate, crate::transform::rotate(v, ctx)),
@@ -2237,11 +2241,11 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "align-content" => set!(s.align_content, alignment(v)),
         "justify-items" => set!(s.justify_items, alignment(v)),
         "justify-self" => set!(s.justify_self, alignment(v)),
-        "grid-template-columns" => set!(s.grid_template_columns, crate::grid::track_list(v, ctx)),
-        "grid-template-rows" => set!(s.grid_template_rows, crate::grid::track_list(v, ctx)),
+        "grid-template-columns" => set!(s.grid_template_columns, crate::grid::track_list(v, ctx).map(Usual::new)),
+        "grid-template-rows" => set!(s.grid_template_rows, crate::grid::track_list(v, ctx).map(Usual::new)),
         "grid-template-areas" => set!(s.grid_template_areas, crate::grid::template_areas(v)),
-        "grid-auto-columns" => set!(s.grid_auto_columns, crate::grid::auto_tracks(v, ctx)),
-        "grid-auto-rows" => set!(s.grid_auto_rows, crate::grid::auto_tracks(v, ctx)),
+        "grid-auto-columns" => set!(s.grid_auto_columns, crate::grid::auto_tracks(v, ctx).map(Usual::new)),
+        "grid-auto-rows" => set!(s.grid_auto_rows, crate::grid::auto_tracks(v, ctx).map(Usual::new)),
         "grid-auto-flow" => set!(s.grid_auto_flow, crate::grid::Flow::parse(v)),
         "grid-row-start" => set!(s.grid_row_start, crate::grid::grid_line(&significant(v).collect::<Vec<_>>())),
         "grid-row-end" => set!(s.grid_row_end, crate::grid::grid_line(&significant(v).collect::<Vec<_>>())),
@@ -3405,9 +3409,9 @@ fn cascade_element(
             let letters = |s: &ComputedStyle| (s.font_size, s.font_weight, s.font_style, s.letter_spacing);
             let other = letters(&s) != letters(&own) || s.font_family != own.font_family;
             let placeholder = Some((color, other.then(|| Arc::new(s))));
-            Arc::make_mut(&mut own.look).placeholder = placeholder;
+            own.look.make_mut().placeholder = placeholder;
         } else {
-            let look = Arc::make_mut(&mut own.look);
+            let look = own.look.make_mut();
             look.marker = (s.color != own.color).then_some(ColorValue::Rgba(s.color));
             look.no_marker = s.display == Display::None || s.content.as_ref().is_some_and(|c| c.is_empty());
         }
@@ -3418,7 +3422,7 @@ fn cascade_element(
         && (scrolls(own.overflow_x) || scrolls(own.overflow_y))
         && let Some(kind) = scrollbar_of(&m.scrollbar)
     {
-        Arc::make_mut(&mut own.look).scrollbar = kind;
+        own.look.make_mut().scrollbar = kind;
     }
     ElementStyles { own, before, after, rules }
 }
@@ -3670,7 +3674,7 @@ fn cascade_one(
     }
     turn_in_space(&mut s, parent);
     if s.look.clip.is_some() && !matches!(s.position, Position::Absolute | Position::Fixed) {
-        Arc::make_mut(&mut s.look).clip = None;
+        s.look.make_mut().clip = None;
     }
     if s.inert {
         s.pointer_events = PointerEvents::None;
@@ -3726,7 +3730,7 @@ fn turn_in_space(s: &mut ComputedStyle, parent: &ComputedStyle) {
         (a, b) => a.or(b),
     };
     if s.look.turned != turned {
-        Arc::make_mut(&mut s.look).turned = turned;
+        s.look.make_mut().turned = turned;
     }
 }
 
@@ -5115,10 +5119,4 @@ mod supports_tests {
         assert!(super::supports("mix-blend-mode", "multiply") && !super::supports("mix-blend-mode", "mix"));
         assert!(!super::supports("no-such-property", "1px"));
     }
-}
-
-/// The shared initial `transition-*`/`animation-*` values.
-fn default_motion() -> Arc<crate::motion::Motion> {
-    static M: OnceLock<Arc<crate::motion::Motion>> = OnceLock::new();
-    M.get_or_init(|| Arc::new(crate::motion::Motion::default())).clone()
 }
