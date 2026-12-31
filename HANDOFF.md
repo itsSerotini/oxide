@@ -2270,7 +2270,7 @@ It is still slower than before, more so on the bench pages, where measuring text
 ### Phase 28's leftovers (28-B, 28-E)
 
 - **28-E:** a part that scrolls wholly inside another one is cut out of it, and both move their own pixels (eight pieces at most, `damage.rs`). Parts that overlap otherwise are still painted again.
-- **28-B:** kept code is opened without a second copy. **Not done:** the two smaller copies (`Blob::visit_bytes`, the start of `ipc::frame`), and letting go of the second window picture while nothing scrolls (about 8 MB at 1920x1080). The browser's memory with one YouTube video (measured later, release build, private bytes): 268 MB with a new tab, about 520 to 550 MB while it plays (plus about 440 to 500 MB for the page), 446 MB twenty seconds after the tab is closed. With fourteen tabs and a long video it reached 1.5 GB. What holds it was not looked for.
+- **28-B:** kept code is opened without a second copy. **Not done:** the two smaller copies (`Blob::visit_bytes`, the start of `ipc::frame`), and letting go of the second window picture while nothing scrolls (about 8 MB at 1920x1080). The browser's memory with one YouTube video (measured later, release build, private bytes): 268 MB with a new tab, about 520 to 550 MB while it plays (plus about 440 to 500 MB for the page), 446 MB twenty seconds after the tab is closed. With fourteen tabs and a long video it reached 1.5 GB. What holds it was not looked for. The same video's page is there (top of the page, `--times 3`) after 3.6 s in Oxide and 1.7 s in Edge (28-F).
 
 ### What still comes late (30-2)
 
