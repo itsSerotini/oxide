@@ -198,7 +198,7 @@ What is left:
 
 ## Phase 29: Overall internet compatibility ✅
 
-Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 known sites 33 look right beside Edge, 16 have small faults and one is broken; before it were 5, 26 and 19. What is left:
+Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 known sites 30 look right beside Edge, 19 have small faults and one is broken; before it were 5, 26 and 19. What is left:
 
 | # | What |
 |---|---|
@@ -213,6 +213,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 | 29-I | Several repairs have no test of their own yet: SVGs that fill a box, clipping at round corners, `image-set()` and `content: url()`, the look of form controls, light text |
 | 29-J | Speed: styling is about 15 % slower than before the phase and layout 2 to 11 % on real pages, up to 25 % on the small bench page (HANDOFF.md, 6z). A `ComputedStyle` is 1,328 bytes and is copied for every element: put what is rarely set behind one `Arc` |
 | 29-K | Web platform tests that passed before: `elementFromPoint` on list bullets, `<noscript>` in documents without scripts, `font-variant` read back from its shorthand, an SVG as a flex item with `max-height`, whole `matrix3d()` between two keyframes |
+| 29-L | Seen in the last pictures, causes not looked for: Amazon's tiles have no words under them, Samsung shows the shadow of a closed box under its header and no sign for the chat, NPR's player and buttons come after more than ten seconds |
 
 ## Phase 30: Video and previews 📦
 

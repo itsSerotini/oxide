@@ -76,7 +76,7 @@ Oxide gets new versions itself, in the background, and uses them once you have c
 
 ## What works, and what doesn't
 
-Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Of 50 known sites that were put beside Edge on 2026-12-31, 33 looked right, 16 had small faults and one was broken ([the list](crates/oxide-sites/marks.txt)). Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 61,537 single checks pass there today, and none of them may stop passing. It is far from all of the web.
+Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Of 50 known sites that were put beside Edge on 2026-12-31, 30 looked right, 19 had small faults and one was broken ([the list](crates/oxide-sites/marks.txt)). Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 61,537 single checks pass there today, and none of them may stop passing. It is far from all of the web.
 
 Good to know before you try it:
 

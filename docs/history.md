@@ -802,7 +802,7 @@ How it is built, and the causes: HANDOFF §6z. What is left: `NEXT_STEPS.md`, 29
 | # | Part | Result |
 |---|---|---|
 | 29-1 ✅ | 50 sites beside Edge | `cargo run --release -p oxide-sites`; the marks are in `crates/oxide-sites/marks.txt`. Sites that only showed a check to both browsers were replaced |
-| 29-2 ✅ | Repairs, the most frequent causes first | Right: 5 before, 33 after. Small faults: 26, then 16. Broken: 19, then 1 (Bradesco, whose server refuses pictures because of Oxide's name) |
+| 29-2 ✅ | Repairs, the most frequent causes first | Right: 5 before, 30 after. Small faults: 26, then 19. Broken: 19, then 1 (Bradesco, whose server refuses pictures because of Oxide's name) |
 | 29-3 ✅ | Pages that stop responding | Reddit, Globo and Netflix hung on a picture's `load` event that reached the window. CNN's menu waited for a size that never changed |
 | 29-4 ✅ (26-A, 26-C, 22-B) | Nesting, dotted and dashed lines, conic gradients, `background-clip: text`, `image-set()`, turning in space | And `filter`, `backdrop-filter`, `mix-blend-mode`, `clip-path`, text shadows. `css-nesting` is in the web tests' subset |
 | 29-a ✅ | Interfaces scripts stumbled over | `DOMMatrix`, `navigator.connection`, `javaEnabled()`, `removeAttribute` on styles; also XML documents |

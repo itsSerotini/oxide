@@ -19,15 +19,15 @@ cnnbrasil         small    right
 bbc               broken   right
 guardian          small    right    the cookie box covers most
 cnn               broken   small    the menu is measured with letters that are not quite as wide, so an entry less or more
-npr               broken   right
-amazon            broken   right
+npr               broken   small    the player and some buttons come late
+amazon            broken   small    no words under the round-cornered tiles; the first card comes late
 kabum             small    right
 nike              broken   right
 allbirds          broken   right
 aliexpress        small    small    both browsers get a check; its frame is cut off
 ikea              small    small    the big sale text is measured before its font is there
 apple             small    right
-samsung           small    right
+samsung           small    small    the shadow of a closed box shows under the header; no sign for the chat
 reddit            broken   right    Edge gets a check, so by itself
 x                 broken   right    Edge is refused, so by itself
 instagram         small    small    gets another stylesheet by the name of the browser
@@ -56,4 +56,4 @@ nubank            broken   right
 inter             small    right
 bradesco          broken   broken   its server refuses pictures by the name of the browser
 
-# In all: right 5, then 33. small 26, then 16. broken 19, then 1.
+# In all: right 5, then 30. small 26, then 19. broken 19, then 1.

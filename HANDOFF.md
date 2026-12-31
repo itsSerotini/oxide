@@ -2052,7 +2052,7 @@ Fifty known sites were put beside Edge, before and after. Repairs are for what t
 | | Right | Small faults | Broken |
 |---|---|---|---|
 | Before (`0129043`) | 5 | 26 | 19 |
-| After | 33 | 16 | 1 |
+| After | 30 | 19 | 1 |
 
 ### Comparing (`crates/oxide-sites`)
 
@@ -2088,12 +2088,40 @@ Fifty known sites were put beside Edge, before and after. Repairs are for what t
 
 ### Putting it together with Phase 28
 
-A trial merge with `8c8ca5e` gave 15 small clashes in 10 files: `NEXT_STEPS.md`, `core/page.rs`, `js/lib.rs`, `js/measure.rs`, `js/modules.rs`, `prelude.js`, `layout/text.rs`, `net/client.rs`, `net/lib.rs` and `ui/webview.rs`. (Commit `803354f` came later and changed `measure.rs` again.) To look after:
+For the session that merges this branch into `main` after Phase 28. `git merge-tree --write-tree --name-only main claude/phase29-846c4d` against `5832490` clashes in 15 files and changes nothing: `Cargo.lock`, four documents (`HANDOFF.md`, `NEXT_STEPS.md`, `README.md`, `docs/history.md`), `core/page.rs`, `gfx/renderer.rs`, `js/{lib,measure,modules}.rs`, `prelude.js`, `layout/text.rs`, `net/{client,lib}.rs` and `ui/webview.rs`. None of what follows was tried: it comes from reading both sides. A clean merge of a file doesn't mean that it is right.
 
-- `matrix.js` and `xml.js` belong in the snapshot, and new natives in `natives.txt`.
-- Measuring for scripts must know both the page's fonts (28-c) and this phase's font features and line heights.
-- Asking again after a silent connection, and `Referer`, must also hold for HTTP/3 and for requests made early.
-- The order of scripts must stay as it is here when they are fetched early.
+**Start-up scripts and the snapshot (§6y)**
+
+- `matrix.js` and `xml.js` are new. They are in the list in `js/lib.rs` before `forms.js` and `prelude.js`; there they belong in the list of `engine/v8/start.rs`, in the same place. They ask no native while they load.
+- Seven natives are new and belong in `natives.txt`: `awaitImports`, `complain`, `eventParent`, `inOrder`, `isOwn`, `matrixOf`, `takeSlotChanges`. `finishedRect` takes a third argument (how near is near enough), and `metrics` answers with a ninth number, the `zoom`.
+- State of a page that `prelude.js` now keeps in variables at the top is only made there, not filled: `windowName`, `slotsHeard`, `early` and `lazily` (pictures that wait). They may stay outside `__oxide_begin()`. If something new does ask a native too early, the build fails and names the lines; move just those.
+- `Function.prototype.toString` asks `isOwn`, which goes by the names of the scripts (`OWN_SCRIPTS` in `js/lib.rs`). Check that functions from the snapshot still have those names: `document.createElement.toString()` must say `[native code]`. Give `OWN_SCRIPTS` the names `start.rs` uses.
+
+**Measuring text**
+
+- `FontSpec` has a new field, `features`, so every place that builds one by hand needs it (`features: None`). On `main` those are in `ui/webview.rs` (two) and `js/measure.rs` (a test).
+- `TextMeasurer` has two more functions: `extent` (how far letters reach) and `normal_line` (`line-height: normal`, by the font's own numbers). Both have rough answers of their own, so **`Fonts` in `js/measure.rs` builds without them and measures wrongly**: lines get another height than on the screen. The browser should send both numbers with `FontWidths`, and `Fonts` should answer from them.
+- Layout asks for `FontSpec::of(style, measurer)`. `FontSpec::from_style` doesn't know the font's line height: use it only where that doesn't matter.
+- `measure.rs` has other rules for when a script gets a new layout: `bring_up_to_date`, and `denied` with `PATIENCE`. Keep these, and Phase 28's `Fonts` in place of `Approximate`. Its pictures are asked for by `Pictured` now.
+- `boxes::build` has a fifth argument there. Fragments keep `outline`, `transform` and `sticky` in a `Box` here.
+
+**Silent connections and `Referer`**
+
+- `net/client.rs`: the shared client is made by `shared(SILENCE)`, which asks a quiet HTTP/2 connection after 3 s whether it is still there, and gives it up 5 s later. Then `GET` and the like are asked once more, before the answer (`went_silent`) or in the middle of it (`'ask`, `repeated`). What may change something is never sent twice. On `main` the first part belongs in `send_tcp`. The second looks for `HTTP_2`: decide whether it should hold for HTTP/3 as well.
+- `Referer` is put among the headers before a request is sent, so HTTP/3 has it too if that stays before `send`. `Request` and `Asker` have a field `referrer`.
+- `page.rs` learns the page's policy from the header and `<meta name=referrer>` and puts it in `asker`. **That must come before `ahead::follow`**, or what is fetched early goes with the usual policy although the page asked for less.
+
+**Order of scripts**
+
+- `collect_scripts` gives first those the parser would stop at, then `defer` and modules. `async` ones aren't in it: the page asks for them itself (`Runtime::start_async_scripts`), and `load` waits for them (`scripts_pending`).
+- Scripts put in by scripts run as they come, unless `async = false`: those wait for each other (`inOrder`, `script_came`).
+- Fetching early (`ahead.rs`) may only fill the cache. It must not change when something runs. Modules a page made itself (`blob:`) never go to the network.
+
+**Afterwards**
+
+1. All checks, then `cargo run --release -p oxide-wpt`. Pages about boxes placed against inline elements should pass again with real fonts. Look at what got worse before `-- --update`: `expectations.txt` can merge without a clash and still be out of date.
+2. Speed on both sides, built the same way (`cargo bench -p oxide-bench --bench pipeline`).
+3. The fifty sites again: `cargo build --release -p oxide -p oxide-sites`, then `target/release/oxide-sites --out <folder> --jobs 3 --wait 10`. It takes a quarter of an hour or so and opens no window in front. `<folder>/index.html` has Edge on the left. Look at every picture and compare with `marks.txt`. Names after the options take some sites only; `--only oxide` leaves Edge out. CNN, IKEA, Reddit, Globo, Netflix and LinkedIn first: they depend on what both phases changed.
 
 ### Lessons
 
@@ -2107,7 +2135,7 @@ All of it on the last commit of the phase that changes code (`c2601f5`), on Wind
 
 - Format, clippy without a warning, 1,287 tests, `cargo +1.91 check --workspace --all-targets`, the benches once.
 - Web platform tests: 61,537 of the 87,744 checks in the pages that are compared pass (59,354 of 85,640 before). `css/css-nesting` is new in the subset. **65 pages pass fewer or other checks than before and were recorded so.** Most passed for a wrong reason: `style.setProperty()` kept any nonsense, so a test that sets a value and reads it back passed without Oxide knowing the value, and turning in space did nothing. Others (`position-absolute-in-inline*`) count on the width of a test font while a script measures, which is estimated here; Phase 28 measures with the page's fonts. Real losses that are left: 29-K in [NEXT_STEPS.md](NEXT_STEPS.md).
-- Twelve sites were photographed again with the last code: no difference that isn't the site's own.
+- All fifty sites were photographed again with the last code. Nothing got worse, but three marks had been too kind: Amazon, NPR and Samsung have small faults (29-L), which the pictures from before show too. So 30 are right, not 33 as an earlier commit says.
 
 **Speed**, beside the commit the phase began with, both built the same way:
 
