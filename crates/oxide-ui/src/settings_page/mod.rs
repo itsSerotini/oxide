@@ -297,7 +297,8 @@ const PLACES: &[(&str, &str, Section, &str)] = &[
     ("Delete what one site keeps", "clear delete site data cookies storage databases", Section::Privacy, "Delete what one site keeps"),
     ("All your passwords", "password find show edit import export csv main master login", Section::Passwords, "All your passwords"),
     ("Check for updates", "update upgrade new newer version latest release look", Section::Info, "Version"),
-    ("Website and installed version", "info about oxide website web page address number", Section::Info, "Version"),
+    ("Installed version", "info about oxide number", Section::Info, "Version"),
+    ("Oxide's website", "info about web page address homepage", Section::Info, "Website"),
 ];
 
 /// Settings a search shows at most.
