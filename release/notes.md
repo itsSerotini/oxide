@@ -1,27 +1,23 @@
-Oxide's fourth release: most sites look right now, pages start faster, and Oxide needs much less memory.
+Oxide 0.5.0: pages get there sooner, closed tabs come back, and windows return to where you left them.
 
 **This is still an early version.** Many pages work well, others don't yet. Please don't rely on it for banking or anything else that matters.
 
-**Sites look right**
-- We put 50 well-known sites beside Microsoft Edge. 30 of them look right now, 19 have small faults and one is broken. Before this version it was 5, 26 and 19.
-- Reddit, Globo and Netflix no longer stop responding while they load, and neither do the hidden frames many news sites have, which kept the processor busy.
-- Fonts have the right weight and size, and characters a font lacks are taken from another one instead of being shown as empty boxes.
-- Nested CSS rules, dotted and dashed lines, conic gradients, text filled with a picture, blurred backgrounds, cut-out shapes, blending, and boxes turned in 3D.
-- Forms say at the field what is missing.
-- Pictures further down a page are fetched when you get near them.
-- **Looks Wrong Here**, in the menu of a page, keeps a picture of it on your computer, so you can show us what is wrong. Nothing is sent.
+**Faster**
+- Working out how a page looks is 4 to 9% faster than in 0.4.0, placing it on the screen 3 to 14% faster, and small changes 2 to 10% faster.
+- A page no longer waits for a slow script before it shows, and a server that says nothing is asked a second time.
+- Clearing a long history or a full cache no longer stops the window.
 
-**Faster, and lighter**
-- A page is ready for its scripts in a fraction of the time, and scripts of sites you come back to don't have to be prepared again.
-- 250 to 450 MB less memory for each window, on the pages we measured.
-- HTTP/3, and connections that are opened before they are needed. Older servers aren't asked for more than six files at once any more, which some took for an attack.
-- Tabs can be put to sleep by hand.
+**New**
+- **Ctrl+Shift+T** brings back a tab, group or workspace you closed.
+- A tab, or a whole group, can go to another window or to a window of its own: by dragging it, or from its menu. The page loads again there.
+- Links such as `mailto:` and `tel:` open in your own program, after you say so.
+- **Settings → Info** shows your version and the website, and has a button that looks for a new version.
 
 **Good to know**
-- **If you have 0.3.0 or later**, this version comes by itself. From 0.1.0 or 0.2.0, Oxide finds it and asks you to restart. Once it works on your computer, you can't go back to an older version with the same profile.
-- Working out how a page looks takes a little longer than in 0.3.2, as there is more to work out. We are on it.
-- Some sites, such as Google, Instagram and Spotify, give Oxide a simpler page because they don't know it.
-- On a computer you share, keep the folder the installer suggests: others may be able to change one like `C:\Oxide`.
+- **Windows now come back where they were.** Your profile changes for that: **you can't go back to an older version of Oxide with it.**
+- **If you have 0.3.0 or later**, this version comes by itself. From 0.1.0 or 0.2.0, Oxide finds it and asks you to restart.
+- Some news sites, such as Terra and Estadão, still load later than in other browsers.
+- You can't yet write in most rich text editors, such as those of web mail. That comes next.
 - If something is wrong, please [open an issue](https://github.com/itsSerotini/oxide/issues).
 
 **Installing**

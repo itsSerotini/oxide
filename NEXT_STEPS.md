@@ -206,7 +206,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 
 | # | What |
 |---|---|
-| 29-A | **Decided:** the name stays; requests carry `https://oxide.techtini.dev`. Google, Spotify, Instagram and Facebook may give a name they don't know simpler pages. **Since the new address Bradesco's server refuses the whole page** (before: only its pictures). Whether to keep the address there is the user's to say. |
+| 29-A | **Decided:** the name stays; requests carry `https://oxide.techtini.dev`. Google, Spotify, Instagram and Facebook may give a name they don't know simpler pages. Since the new address Bradesco's server refuses the whole page (before: only its pictures); the user keeps the address. |
 | 29-B | `Referer` when a tab goes to another page, `document.referrer`, and `referrerPolicy` of `fetch()` |
 | 29-C | Heights of `-webkit-fill-available` and `stretch`; `<col width>` in tables of automatic width; children placed against an inline element |
 | 29-D | Fonts: optical size (Notion's letters are too wide), no ligatures with `letter-spacing`, page fonts in SVG text, `document.fonts` says that fonts aren't loaded. Netflix's letters are too thin for a reason not found |
@@ -253,7 +253,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 - **30-e, in part.** 28-A was built, made styling 21% slower and was taken out. 28-C: the `Link` header is read, `103 Early Hints` is not. 28-E: a moving part inside another one is done; other overlaps are painted again. 28-B: one copy less; the browser's memory is still large.
 - **30-j** was only a two-core stand-in; it goes on to 41-e.
 
-To decide: whether to keep the new address, given Bradesco.
+The new address stays (the user's decision of 2026-12-31).
 
 ## Phase 31: Writing
 
