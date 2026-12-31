@@ -2255,6 +2255,12 @@ It is still slower than before, more so on the bench pages, where measuring text
 - Pages load again there: what was typed into them is lost. Pinned tabs and a window's only tab stay. Private windows neither send nor receive (they have no profile).
 - **Not tried by hand:** dragging between two real windows and two screens.
 
+### Sending only what changed (28-A): tried, left out
+
+- Today a change on a long Wikipedia article (4,575 nodes, 509 KiB as bytes, `examples/changes.rs`) costs about 1 ms of copying: to bytes 0.25, back 0.59, checking 0.06, comparing 0.09.
+- The design's first step, the document's nodes in shared pieces, was built and measured: with pieces of 64 or of 256 nodes, styling the large bench page is **21% slower** (small page 2%), and layout up to 22% with 64. The plan's limit was 1%, so it was taken out again: it would cost every page more than it saves on a change.
+- What could be tried instead: patches built from a list of changed nodes, the arena staying as it is. That list is what the design was to avoid, as one forgotten write makes a wrong picture.
+
 ### A slow computer (30-j, a stand-in only)
 
 Two cores (`start /affinity 3`) beside all, this computer, medians in ms: a page's runtime 2.9 / 3.9, a page in its own process 18.5 / 22.0, a worker 22.0 / 24.5; a scrolled frame 0.25 / 0.28 to 0.32. Neither a slow processor nor a simple graphics card: the row goes on to 41-e.
