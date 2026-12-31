@@ -339,11 +339,22 @@ fn fills(b: &LayoutBox) -> bool {
 /// The width a box gets from the height it says it has, if it says nothing of its width.
 fn width_by_height(b: &LayoutBox, cb_w: f32, cb_h: Option<f32>) -> Option<f32> {
     let s = &*b.style;
-    if let BoxKind::Replaced(Replaced::Image { ratio: Some(r), .. }) = b.kind {
-        // (Its own size goes by a height in px already.)
-        let share = s.height.lp().filter(|h| h.percent != 0.0 && s.width.is_auto())?;
-        let h = clamp_height(s, border_box_height(s, share.resolve(cb_h?), cb_w), cb_w, cb_h);
+    if let BoxKind::Replaced(Replaced::Image { ratio: Some(r), height, .. }) = b.kind {
+        // (Its own size goes by heights in px already.)
         let (bd, pd) = (border(s), padding(s, cb_w));
+        let percent = |l: &LP| l.percent != 0.0;
+        let own = match s.height.lp().filter(|_| s.width.is_auto()) {
+            Some(share) if percent(&share) => border_box_height(s, share.resolve(cb_h?), cb_w),
+            None if s.width.is_auto() && height > 0.0 && (s.max_height.as_ref().is_some_and(percent) || s.min_height.lp().is_some_and(|l| percent(&l))) => {
+                let own = height + bd.v() + pd.v();
+                if (clamp_height(s, own, cb_w, Some(cb_h?)) - own).abs() < 0.5 {
+                    return None;
+                }
+                own
+            }
+            _ => return None,
+        };
+        let h = clamp_height(s, own, cb_w, cb_h);
         return Some(clamp_length((h - bd.v() - pd.v()).max(0.0) * r) + bd.h() + pd.h());
     }
     if !s.width.is_auto() || s.aspect_ratio.ratio.is_none() {
@@ -1330,6 +1341,10 @@ impl<'t> Ctx<'t, '_> {
                     Replaced::Image { ratio: Some(r), .. } if (content_w - rw).abs() > 0.5 => clamp_length(content_w / r),
                     _ => rh,
                 });
+                let h = match (r, forced_h) {
+                    (Replaced::Image { .. }, None) => (clamp_height(s, h + bd.v() + pd.v(), cb_w, cb_h) - bd.v() - pd.v()).max(0.0),
+                    _ => h,
+                };
                 match r {
                     Replaced::Image { by_node: true, node, .. } => {
                         frag.inside().items.push(Item::Image {
@@ -2913,7 +2928,7 @@ impl<'t> Ctx<'t, '_> {
         let percent = |l: LPA| l.lp().is_some_and(|l| l.percent != 0.0);
         let fixed = s.width.lp().filter(|w| w.percent == 0.0).map(|w| border_box_width(s, w, 0.0));
         let fixed = fixed.or_else(|| {
-            self.tall_counts |= percent(s.height);
+            self.tall_counts |= follows_height(s, false);
             width_by_height(b, 0.0, self.tall.around)
         });
         let result = match fixed {
@@ -4422,6 +4437,22 @@ mod tests {
         let ys: Vec<f32> = texts(&d).iter().map(|t| t.2).collect();
         assert_eq!(ys.len(), 3);
         assert!(ys[0] < ys[2], "inline-blocks should wrap: {ys:?}");
+    }
+
+    #[test]
+    fn pictures_keep_to_their_least_and_greatest_heights() {
+        let css = "body{margin:0}div{width:100px}img{display:block;object-fit:cover}";
+        let html = "<div><img id=a style='width:100%;min-height:80px'></div><div><img id=b style='width:100%;max-height:20px'></div>\
+             <div style='height:30px'><img id=c style='max-width:100%;max-height:100%'></div>\
+             <div style='height:300px'><img id=d style='max-width:100%;max-height:100%'></div>";
+        let doc = oxide_html::parse(html);
+        let styles = compute_styles(&doc, &[&parse_stylesheet(css)], &StyleContext::default());
+        let list = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| Some((200.0, 100.0))).0;
+        let b = boxes_by_id(&doc, &list);
+        let sizes = ["a", "b", "c", "d"].map(|n| (b[n].w, b[n].h));
+        assert_eq!(sizes, [(100.0, 80.0), (100.0, 20.0), (60.0, 30.0), (100.0, 50.0)]);
+        let drawn = list.items.iter().filter_map(|i| if let PaintItem::Image { rect, .. } = i { Some((rect.w, rect.h)) } else { None });
+        assert_eq!(drawn.collect::<Vec<_>>(), sizes);
     }
 
     #[test]
